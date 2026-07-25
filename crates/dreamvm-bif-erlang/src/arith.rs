@@ -5,7 +5,7 @@
 //! `rem/2`, which are integer-only). `/2`, `div/2`, and `rem/2` additionally
 //! raise `error:badarith` on division by zero.
 //!
-//! ## Overflow and BigInt promotion (v0.4 P2)
+//! ## Overflow and BigInt promotion
 //!
 //! When two `Int(i64)` operands overflow, the BIF promotes both to `BigInt`
 //! and re-does the operation, matching OTP's transparent bignum promotion.
@@ -15,19 +15,11 @@
 //! Mixed-arity rules:
 //! - `Int + BigInt`, `BigInt + Int`, `BigInt + BigInt`: operate in BigInt space.
 //! - `Float + Int/BigInt` or `Int/BigInt + Float`: convert integer to `f64`,
-//!   return Float. OTP source: `erts_mixed_plus` `do_float` label (line ~439).
+//!   return Float.
 //!
-//! ## OTP sources
-//!
-//! - `erts/emulator/beam/erl_arith.c`, `erts_mixed_plus` (line 314),
-//!   `erts_mixed_minus`, `erts_mixed_times`, `intdiv_2` (line 95),
-//!   `rem_2` (line 108).
-//! - SMALL+SMALL path in `erts_mixed_plus` (line 336): `IS_SSMALL(ires)` check
-//!   returns a small integer if the sum fits; otherwise boxes a bignum.
-//! - Sign convention for `intdiv_2` (line 100): `signed_val(a) / signed_val(b)`,
-//!   truncates toward zero -- same as Rust `i64 /` and `BigInt /`.
-//! - Sign convention for `rem_2` (line 117): `signed_val(a) % signed_val(b)`,
-//!   result sign follows dividend -- same as Rust `i64 %` and `BigInt %`.
+//! `intdiv/2` truncates toward zero (same as Rust `i64 /` and `BigInt /`).
+//! `rem/2`'s result sign follows the dividend (same as Rust `i64 %` and
+//! `BigInt %`).
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};

@@ -1,25 +1,23 @@
-//! `erlang:phash2/1` and `erlang:phash2/2` -- the portable term hash.
+//! `erlang:phash2/1` and `erlang:phash2/2`: the portable term hash.
 //!
 //! `phash2` is the canonical OTP portable hash. Maps, ETS partitioning, and
-//! a great deal of user code depend on its *exact* values, so this is a
-//! BEAM-exact reimplementation of OTP's `make_hash2`, not an approximation.
+//! a great deal of user code depend on its exact values, so this is a
+//! bit-exact reimplementation of OTP's `make_hash2`, not an approximation.
 //! A subtly-wrong `phash2` is a silent BEAM-compat bug.
 //!
 //! ## What OTP computes
 //!
-//! The 32-bit core is `make_hash2(term)` (OTP `erts/emulator/beam/
-//! erl_term_hashing.c`, `make_hash2_helper`). The two BIFs mask/reduce it:
+//! The 32-bit core is `make_hash2(term)` (OTP's `make_hash2_helper`). The two
+//! BIFs mask and reduce it:
 //!
-//! - `phash2(T)` returns `make_hash2(T) & ((1 << 27) - 1)` -- a value in
-//!   `0 .. 2^27 - 1`. OTP source: `bif.c` `phash2_1`:
-//!   `make_small(hash & ((1L << 27) - 1))`.
-//! - `phash2(T, Range)` returns `make_hash2(T) % Range` -- a value in
+//! - `phash2(T)` returns `make_hash2(T) & ((1 << 27) - 1)`, a value in
+//!   `0 .. 2^27 - 1`.
+//! - `phash2(T, Range)` returns `make_hash2(T) % Range`, a value in
 //!   `0 .. Range - 1`. `Range` must be in `1 .. 2^32`; the special case
-//!   `Range == 2^32` returns the full 32-bit hash unreduced. OTP source:
-//!   `bif.c` `phash2_2`: `final_hash = hash % range` (range 0 means 2^32).
+//!   `Range == 2^32` returns the full 32-bit hash unreduced (range 0 means
+//!   2^32).
 //!
-//! `Range` outside `1 .. 2^32` raises `badarg`. OTP source: `phash2_2`
-//! rejects `((u >> 16) >> 16) != 0` (i.e. `>= 2^32`) and `u == 0`.
+//! `Range` outside `1 .. 2^32` raises `badarg`.
 //!
 //! ## The algorithm (Bob Jenkins `lookup2` MIX over a per-type schedule)
 //!

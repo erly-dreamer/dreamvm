@@ -1,41 +1,31 @@
 //! Checksum BIFs on the `erlang` module:
-//! - `erlang:md5/1` -- MD5 digest of iodata.
-//! - `erlang:md5_init/0` -- start a streaming MD5 context.
-//! - `erlang:md5_update/2` -- feed data into a streaming MD5 context.
-//! - `erlang:md5_final/1` -- finalize a streaming MD5 and return the digest.
-//! - `erlang:crc32/1` -- CRC32 (zlib/ISO 3309) of iodata.
-//! - `erlang:crc32/2` -- continue CRC32 from a previous value.
-//! - `erlang:crc32_combine/3` -- combine two CRC32 values.
-//! - `erlang:adler32/1` -- Adler-32 checksum of iodata.
-//! - `erlang:adler32/2` -- continue Adler-32 from a previous value.
-//! - `erlang:adler32_combine/3` -- combine two Adler-32 values.
+//! - `erlang:md5/1` - MD5 digest of iodata.
+//! - `erlang:md5_init/0` - start a streaming MD5 context.
+//! - `erlang:md5_update/2` - feed data into a streaming MD5 context.
+//! - `erlang:md5_final/1` - finalize a streaming MD5 and return the digest.
+//! - `erlang:crc32/1` - CRC32 (zlib/ISO 3309) of iodata.
+//! - `erlang:crc32/2` - continue CRC32 from a previous value.
+//! - `erlang:crc32_combine/3` - combine two CRC32 values.
+//! - `erlang:adler32/1` - Adler-32 checksum of iodata.
+//! - `erlang:adler32/2` - continue Adler-32 from a previous value.
+//! - `erlang:adler32_combine/3` - combine two Adler-32 values.
 //!
 //! ## MD5 state representation
 //!
 //! OTP stores the streaming MD5 state as an opaque binary (raw C struct bytes).
-//! DREAM stores it as a 16-byte "context handle" binary: the first 16 bytes are
-//! a truncated UUID-style handle, and the actual state is in a thread-local map.
+//! DREAM stores it as a fixed-format binary that encodes the `md5::Md5` digest
+//! state. Since nobody serialises these across VMs, any stable encoding works.
 //!
-//! Actually, DREAM takes a simpler approach: we store the state as a fixed-format
-//! binary that encodes the `md5::Md5` digest state using `serde`/custom encoding.
-//! Since nobody serialises these across VMs, any stable encoding works.
-//!
-//! Implementation: the streaming MD5 state is stored as a binary containing:
+//! The streaming MD5 state is stored as a binary containing:
 //! `[magic(4): 0x4D443530, count(8): u64_be, state(16): 4xu32_be, buf_len(4): u32_be, buf(64): bytes]`
 //! Total: 4 + 8 + 16 + 4 + 64 = 96 bytes.
 //! This is entirely opaque; real code only passes it between md5_init/update/final.
 //!
 //! ## CRC32 / Adler32
 //!
-//! These return integers (not binaries). The OTP values match the zlib
+//! These return integers (not binaries). The values match the zlib
 //! implementations. DREAM uses `crc32fast` for CRC32 and implements Adler-32
 //! directly (matching zlib's algorithm exactly).
-//!
-//! OTP sources:
-//! - `erts/emulator/beam/erl_bif_chksum.c`: `md5_1`, `md5_init_0`, `md5_update_2`,
-//!   `md5_final_1`, `crc32_{1,2,3}`, `adler32_{1,2,3}`, `crc32_combine_3`,
-//!   `adler32_combine_3`.
-//! - `erts/emulator/zlib/adler32.c`: adler32 combine formula (mod 65521).
 
 use std::sync::OnceLock;
 

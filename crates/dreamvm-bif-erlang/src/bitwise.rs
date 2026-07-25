@@ -3,7 +3,7 @@
 //! All six raise `error:badarith` on non-integer arguments. The shift BIFs
 //! additionally raise `error:system_limit` on shift counts that would
 //! produce a bignum exceeding `BIG_ARITY_MAX` (i.e. an absurd memory
-//! allocation request -- the shift would succeed mathematically but the
+//! allocation request; the shift would succeed mathematically but the
 //! result would be larger than any user code could reasonably handle).
 //!
 //! ## Bignum semantics
@@ -11,18 +11,12 @@
 //! `num_bigint::BigInt`'s bitwise ops use two's-complement-on-paper
 //! semantics for negative operands, matching OTP's `big_band` / `big_bor`
 //! / `big_bxor`. Results that fit in `i64` are demoted via
-//! `Term::bigint_or_int`, mirroring OTP's "normalize-to-small" invariant
-//! (`erl_arith.c` `maybe_shrink`).
+//! `Term::bigint_or_int`, mirroring OTP's "normalize-to-small" invariant.
 //!
-//! ## OTP sources
+//! ## Shift semantics
 //!
-//! - `erts/emulator/beam/erl_arith.c`: `erts_band` (line 1302),
-//!   `erts_bor` (line 1329), `erts_bxor` (line 1356),
-//!   `erts_bnot` (line 1383), `erts_shift` (line 138, factored by
-//!   `erts_bsl` / `erts_bsr`).
-//! - `erts_shift` left/right unification: a negative shift count flips
-//!   direction (`erl_arith.c` line 150-160).
-//! - SYSTEM_LIMIT on overly-large left shifts: `erl_arith.c` line 221.
+//! OTP's `erts_shift` unifies left and right shift: a negative shift count
+//! flips direction.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};

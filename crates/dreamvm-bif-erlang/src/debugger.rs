@@ -7,7 +7,7 @@
 //! debugger for the node (`erl_debugger:register/1`); it then sets line
 //! breakpoints, and gets a `{debugger_event, Session, Event}` message every
 //! time a process hits one. This module is DREAM's home for the two pieces
-//! of VM-global state OTP keeps in `erts/emulator/beam/erl_debugger.c`:
+//! of VM-global state OTP keeps in C:
 //!
 //!   1. the registered debugger pid + its session token
 //!      (OTP's `static Eterm debugger_pid` / `static Uint32 debugger_ref`);
@@ -15,11 +15,10 @@
 //!      (OTP flips a per-line instruction flag in the code; DREAM keeps a
 //!      side registry consulted by the interpreter's `line`-marker hook).
 //!
-//! # The hit / suspend / resume protocol (verified against OTP source)
+//! # The hit / suspend / resume protocol
 //!
 //! When a process hits an installed breakpoint, the compiler-instrumented
-//! line calls the pure-Erlang `erts_internal:breakpoint(M, F, A, Line)`
-//! (`erts/preloaded/src/erts_internal.erl`):
+//! line calls the pure-Erlang `erts_internal:breakpoint(M, F, A, Line)`:
 //!
 //! ```erlang
 //! breakpoint(Module, Function, Arity, Line) ->

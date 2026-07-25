@@ -8,23 +8,19 @@
 //! ## Compiled patterns (`cp()`)
 //!
 //! OTP represents compiled patterns as `{Tag, MagicRef}` where `Tag` is
-//! `bm` (Boyer-Moore, single-pattern) or `ac` (Aho-Corasick, multi-pattern).
-//! Source: `erts/emulator/beam/erl_bif_binary.c` `do_binary_match_compile`
-//! (~line 1004): a single binary uses BM; a list with >1 element uses AC.
+//! `bm` (Boyer-Moore, single-pattern) or `ac` (Aho-Corasick, multi-pattern):
+//! a single binary uses BM; a list with more than one element uses AC.
 //!
-//! DREAM uses the `aho-corasick` crate (BurntSushi) for both arms -- the AC
-//! automaton degenerates correctly to a single-pattern scan and the code is
-//! simpler.  The compiled AC state is carried as the opaque program of a MAGIC
+//! DREAM uses the `aho-corasick` crate for both arms (the AC automaton
+//! degenerates correctly to a single-pattern scan and the code is simpler).
+//! The compiled AC state is carried as the opaque program of a MAGIC
 //! reference (so `is_reference/1` is true for it, matching OTP), and the outer
 //! tuple keeps the OTP shape: `{bm, Ref}` for single-pattern, `{ac, Ref}` for
 //! multi.
 //!
 //! Callers that send a raw binary or list of binaries (no pre-compilation) are
-//! handled inline by building a throw-away automaton on each call -- the same
-//! cost as the old naive scan but with correct multi-pattern semantics.
-//!
-//! OTP source: `lib/stdlib/src/binary.erl`,
-//! `erts/emulator/beam/erl_bif_binary.c`.
+//! handled inline by building a throw-away automaton on each call, the same
+//! cost as the naive scan but with correct multi-pattern semantics.
 
 use std::sync::Arc;
 

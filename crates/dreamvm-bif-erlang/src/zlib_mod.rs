@@ -1,10 +1,9 @@
 //! `zlib:*` BIF surface.
 //!
-//! OTP's `zlib` module is backed by a C NIF (`erts/preloaded/src/zlib.erl` +
-//! native NIF) that links the canonical zlib C library. DREAM reimplements the
-//! surface using the `flate2` crate with the `zlib` feature -- the same
-//! canonical zlib via `libz-sys`. The backend choice is load-bearing for
-//! BEAM-compat: deflate output is not byte-deterministic across
+//! OTP's `zlib` module is backed by a C NIF that links the canonical zlib C
+//! library. DREAM reimplements the surface using the `flate2` crate with the
+//! `zlib` feature, the same canonical zlib via `libz-sys`. The backend choice
+//! matters for byte-identity: deflate output is not byte-deterministic across
 //! implementations, and the pure-Rust `zlib-rs` / `miniz_oxide` backends
 //! diverge from OTP's output on larger inputs. Compressed output (`compress`,
 //! `gzip`, `zip`, and the `term_to_binary [compressed]` / `beam_lib:strip/1`
@@ -15,25 +14,25 @@
 //! ## Scope
 //!
 //! ### One-shot operations (stateless):
-//! - `zlib:compress/1`   -- zlib (deflate with header+checksum)
-//! - `zlib:uncompress/1` -- zlib decompress
-//! - `zlib:zip/1`        -- raw deflate (no header)
-//! - `zlib:unzip/1`      -- raw inflate (no header)
-//! - `zlib:gzip/1`       -- gzip compress
-//! - `zlib:gunzip/1`     -- gzip decompress
+//! - `zlib:compress/1` - zlib (deflate with header+checksum)
+//! - `zlib:uncompress/1` - zlib decompress
+//! - `zlib:zip/1` - raw deflate (no header)
+//! - `zlib:unzip/1` - raw inflate (no header)
+//! - `zlib:gzip/1` - gzip compress
+//! - `zlib:gunzip/1` - gzip decompress
 //!
 //! ### Streaming operations (stateful via Repr::Resource):
-//! - `zlib:open/0`                  -- allocate stream, return `ZlibStreamResource`
-//! - `zlib:close/1`                 -- release stream
-//! - `zlib:set_controlling_process/2` -- transfer stream ownership (owner-enforced)
-//! - `zlib:deflateInit/1,2,6`       -- initialize deflate stream
-//! - `zlib:deflateSetDictionary/2`  -- set preset dictionary; returns adler32
-//! - `zlib:deflate/2,3`             -- feed data, return compressed output
-//! - `zlib:deflateEnd/1`            -- finalise deflate
-//! - `zlib:inflateInit/1,2`         -- initialize inflate stream
-//! - `zlib:inflate/2,3`             -- feed compressed data, return decompressed output
-//! - `zlib:safeInflate/2`           -- incremental inflate; returns {continue,Out}|{finished,Out}
-//! - `zlib:inflateEnd/1`            -- finalise inflate
+//! - `zlib:open/0` - allocate stream, return `ZlibStreamResource`
+//! - `zlib:close/1` - release stream
+//! - `zlib:set_controlling_process/2` - transfer stream ownership (owner-enforced)
+//! - `zlib:deflateInit/1,2,6` - initialize deflate stream
+//! - `zlib:deflateSetDictionary/2` - set preset dictionary; returns adler32
+//! - `zlib:deflate/2,3` - feed data, return compressed output
+//! - `zlib:deflateEnd/1` - finalise deflate
+//! - `zlib:inflateInit/1,2` - initialize inflate stream
+//! - `zlib:inflate/2,3` - feed compressed data, return decompressed output
+//! - `zlib:safeInflate/2` - incremental inflate; returns {continue,Out}|{finished,Out}
+//! - `zlib:inflateEnd/1` - finalise inflate
 //!
 //! ## OTP compatibility notes
 //!
@@ -253,8 +252,8 @@ pub(crate) enum InflateMode {
 ///
 /// Holds a live libz-sys `z_stream` (`RawDeflate`) so that `deflateSetDictionary/2`
 /// can set a preset dictionary and `deflateParams/3` can change the level/strategy
-/// mid-stream while keeping ONE inflatable stream -- exactly as OTP's NIF does.
-/// See `zlib_deflate_ffi` for why no safe wrapper exists (ADR 0021).
+/// mid-stream while keeping one inflatable stream, exactly as OTP's NIF does.
+/// See `zlib_deflate_ffi` for why no safe wrapper exists.
 pub(crate) struct DeflateStream {
     pub(crate) mode: ZlibMode,
     pub(crate) enc: RawDeflate,
@@ -1425,12 +1424,11 @@ pub fn bif_zlib_inflate_reset(z: Term) -> Result<Term, Exception> {
 /// 3. `save_progress(Z, deflate, Progress)`: defer the Progress so the NEXT
 ///    `deflate` call returns it (DREAM carries it on `DeflateStream::saved`).
 ///
-/// `deflateParams/3` itself returns `ok`. Both `Level` and `Strategy` ARE applied
-/// to the live `z_stream` (see `zlib_deflate_ffi` for why the FFI is necessary,
-/// ADR 0021).
+/// `deflateParams/3` itself returns `ok`. Both `Level` and `Strategy` are applied
+/// to the live `z_stream` (see `zlib_deflate_ffi` for why the FFI is necessary).
 ///
-/// OTP source: `erts/preloaded/src/zlib.erl` `deflateParams/3`;
-/// `erts/emulator/nifs/common/zlib_nif.c` `zlib_deflateParams`.
+/// OTP's `deflateParams/3` does `deflate(Z, <<>>, sync)` then the param-change
+/// NIF.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateParams", arity = 3, cost = 10)]
 pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<Term, Exception> {
     let level = parse_level_int(&level)?;

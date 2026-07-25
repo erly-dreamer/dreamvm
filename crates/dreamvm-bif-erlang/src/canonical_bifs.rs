@@ -1,22 +1,21 @@
 //! Canonical OTP C-BIF set for `erlang:is_builtin/3`.
 //!
-//! `erlang:is_builtin(M, F, A)` returns `true` iff `M:F/A` is a *built-in
-//! function implemented in the emulator* -- not merely a function DREAM
-//! happens to implement as a Rust BIF. The two sets differ: DREAM implements
-//! many stdlib functions natively (e.g. `erlang:binary_to_integer/1`,
-//! `unicode:characters_to_binary/1`, `lists:reverse/1`) that C BEAM
-//! implements in Erlang. Those are NOT builtins for the purposes of
-//! `is_builtin/3`, even though DREAM serves them from `BIF_REGISTRY`.
+//! `erlang:is_builtin(M, F, A)` returns `true` iff `M:F/A` is a built-in
+//! function implemented in the emulator, not merely a function DREAM happens
+//! to implement as a Rust BIF. The two sets differ: DREAM implements many
+//! stdlib functions natively (e.g. `erlang:binary_to_integer/1`,
+//! `unicode:characters_to_binary/1`, `lists:reverse/1`) that C BEAM implements
+//! in Erlang. Those are not builtins for the purposes of `is_builtin/3`, even
+//! though DREAM serves them from `BIF_REGISTRY`.
 //!
 //! ## OTP semantics (the authority)
 //!
-//! `erts/emulator/beam/beam_common.c` `erts_is_builtin(Mod, Name, arity)`:
-//! returns true iff the export exists with `ep->bif_number != -1` -- i.e. the
-//! MFA is declared in `erts/emulator/beam/bif.tab` (as `bif`, `ubif`, or
-//! `hbif`) -- plus three instruction-implemented special cases handled inline
-//! by `erts_is_builtin`: `erlang:apply/2`, `erlang:apply/3`, and
-//! `erlang:yield/0` (none appear in `bif.tab`). `is_builtin_3` in `bif.c`
-//! delegates straight to `erts_is_builtin`.
+//! OTP's `erts_is_builtin(Mod, Name, arity)` returns true iff the export
+//! exists with `ep->bif_number != -1`, i.e. the MFA is declared in
+//! `erts/emulator/beam/bif.tab` (as `bif`, `ubif`, or `hbif`), plus three
+//! instruction-implemented special cases handled inline by `erts_is_builtin`:
+//! `erlang:apply/2`, `erlang:apply/3`, and `erlang:yield/0` (none appear in
+//! `bif.tab`).
 //!
 //! ## This table
 //!

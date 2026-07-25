@@ -6,35 +6,29 @@
 //! depend on the API surface being defined.
 //!
 //! DREAM stores the token on `ProcessFlags::seq_trace_token`. Local-node
-//! propagation across send/receive is wired at v0.6: when a process with
-//! an active token sends a message, the token (with incremented serial) is
-//! embedded in the message envelope; the receiver installs it on
-//! `remove_message`. `seq_trace_info/1` reads back the stored values
-//! BEAM-faithfully, and `seq_trace_print/{1,2}` returns `false` when no
-//! token is set (matching OTP's behaviour for an inactive print flag).
+//! propagation across send/receive is wired: when a process with an active
+//! token sends a message, the token (with incremented serial) is embedded in
+//! the message envelope; the receiver installs it on `remove_message`.
+//! `seq_trace_info/1` reads back the stored values matching OTP's behaviour,
+//! and `seq_trace_print/{1,2}` returns `false` when no token is set (matching
+//! OTP's behaviour for an inactive print flag).
 //!
 //! The token's `label` is an arbitrary term (OTP 21+), not just an integer:
 //! `erts_seq_trace` stores `arg2` verbatim and the label rides the events and
 //! the dist wire as whatever the caller set. `seq_trace/2` materializes a
 //! default token before reading the prior value, so it answers the default
-//! (`0` / `false` / `{0,0}`) -- never `[]` -- when no token existed.
+//! (`0` / `false` / `{0,0}`), never `[]`, when no token existed.
 //!
-//! Cross-node propagation is wired (observability O6): a remote send carries
-//! the token as the trailing 5-tuple `{Flags, Label, Serial, Sender, LastCnt}`
-//! on the dist `_TT` opcodes (`DOP_SEND_TT` / `DOP_REG_SEND_TT` /
-//! `DOP_SEND_SENDER_TT` / `DOP_EXIT_TT`), encoded via
-//! `SeqTraceToken::to_token_tuple` and decoded via
-//! `SeqTraceToken::try_from_dist_term` (see `dreamvm-distribution`). OTP's
+//! Cross-node propagation is wired: a remote send carries the token as the
+//! trailing 5-tuple `{Flags, Label, Serial, Sender, LastCnt}` on the dist
+//! `_TT` opcodes (`DOP_SEND_TT` / `DOP_REG_SEND_TT` / `DOP_SEND_SENDER_TT` /
+//! `DOP_EXIT_TT`), encoded via `SeqTraceToken::to_token_tuple` and decoded
+//! via `SeqTraceToken::try_from_dist_term` (see `dreamvm-distribution`). OTP's
 //! standalone `DOP_SEQ_TRACE_TOKEN` op 6 is unused in the modern protocol; the
-//! `_TT`-opcode carrier is the BEAM-faithful mechanism. The `seq_trace` *event*
+//! `_TT`-opcode carrier is the mechanism OTP uses. The `seq_trace` event
 //! surface (`{seq_trace, Label, {send|receive|print, {Lastcnt, Serial}, Sender,
 //! Receiver, Msg} [, Timestamp]}` messages to the node-global system seq tracer)
 //! is wired below.
-//!
-//! OTP source:
-//! - `erts/preloaded/src/erlang.erl::seq_trace/2`, `seq_trace_print/1,2`,
-//!   `seq_trace_info/1` (exports + specs around lines 502 / 6042 / 8784).
-//! - `erts/emulator/beam/bif.c::seq_trace_2` + `seq_trace_info_1`.
 
 use dreamvm_error::Exception;
 use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken};

@@ -1,33 +1,28 @@
 //! Host libc `wcwidth(3)` for the `prim_tty:wcwidth/1` BIF.
 //!
-//! OTP's `prim_tty_nif.c::wcwidth_nif` calls the SYSTEM libc
-//! `wcwidth((wchar_t)i)` directly: the column width comes from the host's
-//! glibc character tables, not from any Erlang-side table. To byte-match the
-//! SAME host's C BEAM, DREAM must call the SAME `wcwidth` -- the `unicode-width`
-//! crate (UAX#11) is NOT a substitute: it disagrees with host glibc on, e.g.,
-//! regional-indicator `U+1F1E6` and heavy-heart `U+2764` (width 1 in glibc, not
-//! in `unicode-width`). No safe Rust wrapper exposes `wcwidth(3)`; `std` /
-//! `socket2` / `rustix` have nothing for it. So this is **necessary-FFI unsafe**
-//! per ADR 0021 (one audited module behind `#[allow(unsafe_code)]`), NOT
-//! perf-unsafe (ADR 0009). The rest of the crate stays safe under
-//! `unsafe_code = "deny"` (see `Cargo.toml`).
+//! OTP's `prim_tty:wcwidth_nif` calls the system libc `wcwidth((wchar_t)i)`
+//! directly: the column width comes from the host's glibc character tables,
+//! not from any Erlang-side table. To match the same host's C BEAM, DREAM must
+//! call the same `wcwidth`. The `unicode-width` crate (UAX#11) is not a
+//! substitute: it disagrees with host glibc on, for example, regional-indicator
+//! `U+1F1E6` and heavy-heart `U+2764` (width 1 in glibc, not in
+//! `unicode-width`). No safe Rust wrapper exposes `wcwidth(3)`; `std`,
+//! `socket2`, and `rustix` have nothing for it. So this is narrowly scoped,
+//! audited FFI isolated to one module behind `#[allow(unsafe_code)]`. The rest
+//! of the crate stays safe under `unsafe_code = "deny"` (see `Cargo.toml`).
 //!
 //! ## Locale
 //!
-//! `wcwidth(3)` consults the process `LC_CTYPE` locale. In the default "C" /
-//! "POSIX" locale glibc returns -1 (not_printable) for essentially every
+//! `wcwidth(3)` consults the process `LC_CTYPE` locale. In the default "C" or
+//! "POSIX" locale glibc returns -1 (not printable) for essentially every
 //! non-ASCII codepoint. OTP's `setlocale_nif` calls `setlocale(LC_CTYPE, "")`
 //! at `prim_tty:init/1` to activate the host's environment locale before any
-//! `wcwidth` call. DREAM mirrors that exactly: [`wcwidth`] runs a one-time
+//! `wcwidth` call. DREAM mirrors that: [`wcwidth`] runs a one-time
 //! `setlocale(LC_CTYPE, "")` guarded by a `Once` before the first lookup, so the
-//! BIF observes the SAME locale -- and therefore the SAME widths -- that the
-//! host's C BEAM does. On a host whose env points at an UNGENERATED UTF-8 locale
+//! BIF observes the same locale, and therefore the same widths, that the host's
+//! C BEAM does. On a host whose env points at an ungenerated UTF-8 locale,
 //! `setlocale("")` falls back to "C"; both DREAM and C BEAM then return
-//! not_printable for non-ASCII, so they still agree byte-for-byte.
-//!
-//! OTP citation: `erts/emulator/nifs/common/prim_tty_nif.c::wcwidth_nif`
-//! (`width = wcwidth((wchar_t)i); if (width == -1) return {error,not_printable}`)
-//! and `setlocale_nif` (`setlocale(LC_CTYPE, "")`).
+//! not_printable for non-ASCII, so they still agree byte for byte.
 #![allow(unsafe_code)]
 
 use std::sync::Once;
@@ -60,13 +55,13 @@ fn ensure_locale() {
     });
 }
 
-/// Host libc `wcwidth(cp)` in the OTP-faithful locale.
+/// Host libc `wcwidth(cp)` after the OTP-mirroring locale setup.
 ///
-/// Returns the terminal column width: -1 (not printable), 0 (combining /
+/// Returns the terminal column width: -1 (not printable), 0 (combining or
 /// zero-width), 1 (single column), or 2 (wide). `cp` is passed straight to
 /// `wcwidth((wchar_t)cp)` exactly as OTP's `wcwidth_nif` passes the
-/// `enif_get_int` result -- no codepoint filtering, so surrogates / negatives /
-/// out-of-range values cleanly return -1 the same way C BEAM does.
+/// `enif_get_int` result: no codepoint filtering, so surrogates, negatives,
+/// and out-of-range values cleanly return -1 the same way C BEAM does.
 pub fn wcwidth(cp: i32) -> i32 {
     ensure_locale();
     // SAFETY: `wcwidth` is a pure table lookup over the active locale; it reads
@@ -78,10 +73,10 @@ pub fn wcwidth(cp: i32) -> i32 {
 /// Whether the active `LC_CTYPE` codeset is UTF-8 (after [`ensure_locale`]).
 ///
 /// Mirrors OTP `setlocale_nif`'s `strcmp(nl_langinfo(CODESET), "UTF-8") == 0`
-/// check. Used only by tests to pick the host-faithful expected widths: a host
-/// with a generated UTF-8 locale yields the wide/combining tables; a "C"-locale
-/// host yields not_printable for non-ASCII. Both regimes match the host's own
-/// C BEAM, which is the property under test.
+/// check. Used only by tests to pick the host-matching expected widths: a host
+/// with a generated UTF-8 locale yields the wide and combining tables; a
+/// "C"-locale host yields not_printable for non-ASCII. Both regimes match the
+/// host's own C BEAM, which is the property under test.
 #[cfg(test)]
 pub fn locale_is_utf8() -> bool {
     ensure_locale();

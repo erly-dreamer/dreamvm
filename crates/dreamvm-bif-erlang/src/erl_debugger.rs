@@ -1,39 +1,39 @@
 //! `erl_debugger` public BIFs (OTP 28+ process debugger).
 //!
 //! The native surface behind `lib/kernel/src/erl_debugger.erl` (whose Erlang
-//! bodies are all `erlang:nif_error(undef)` -- the real implementations live in
-//! `erts/emulator/beam/erl_debugger.c`). This module implements the
-//! *attach + breakpoint-install* half of the debugger; the hit / suspend /
-//! resume half is the pure-Erlang `erts_internal:breakpoint/4` plus the
-//! native `erts_internal:notify_breakpoint_hit/3` intercept (see
-//! [`crate::debugger`] for the protocol and the shared registry).
+//! bodies are all `erlang:nif_error(undef)`; the real implementations live in
+//! `erl_debugger.c`). This module implements the attach and breakpoint-install
+//! half of the debugger; the hit, suspend, and resume half is the pure-Erlang
+//! `erts_internal:breakpoint/4` plus the native
+//! `erts_internal:notify_breakpoint_hit/3` intercept (see [`crate::debugger`]
+//! for the protocol and the shared registry).
 //!
 //! ## Implemented (the attach + install core + auto-hit + badkey taxonomy)
 //!
-//! - `supported/0` -- DREAM models the debugger as always available (it has no
+//! - `supported/0` - DREAM models the debugger as always available (it has no
 //!   `+D` emulator-flag layer to gate on). OTP returns `false` unless started
 //!   with `+D`; a differential comparison therefore runs the reference with
 //!   `erl +D`, under which OTP also returns `true`.
-//! - `instrumentations/0` / `toggle_instrumentations/1` -- the
+//! - `instrumentations/0` / `toggle_instrumentations/1` - the
 //!   `line_breakpoint` instrumentation. DREAM's `line` markers load and run on
 //!   every module, so line breakpoints need no per-module opt-in; the toggle is
 //!   accepted for API parity.
-//! - `register/1`, `unregister/2`, `whereis/0` -- the single-debugger
+//! - `register/1`, `unregister/2`, `whereis/0` - the single-debugger
 //!   registration, mirroring OTP's `debugger_pid` / `debugger_ref` globals.
-//! - `breakpoint/3` -- install / remove a line breakpoint at `(Module, Line)`.
-//!   A worker that RUNS an installed line auto-suspends via the interpreter's
+//! - `breakpoint/3` - install or remove a line breakpoint at `(Module, Line)`.
+//!   A worker that runs an installed line auto-suspends via the interpreter's
 //!   `line`-marker hook (`dreamvm-interp` `ProcessImpl::op_line_marker`),
 //!   delivering the same `{breakpoint, Pid, {M,F,A}, Line, Resume}` event OTP's
-//!   `+beam_debug_info` executable line raises -- no explicit
+//!   `+beam_debug_info` executable line raises; no explicit
 //!   `erts_internal:breakpoint/4` call is needed. The `{error, {badkey,
 //!   Module}}` verdict for a not-loaded module is supplied by the interpreter
-//!   intercept `try_intercept_erl_debugger_breakpoint_badkey` (the layer-6
-//!   `#[bif]` cannot see the code table); argument-shape `badarg` stays here.
+//!   intercept `try_intercept_erl_debugger_breakpoint_badkey` (the BIF
+//!   cannot see the code table); argument-shape `badarg` stays here.
 //!
 //! ## Residual (substrate-blocked; documented, not implemented here)
 //!
-//! Two classes remain `nif_error(undef)` (their honest preloaded
-//! `erl_debugger.beam` bodies), each for a *precise* substrate reason:
+//! Two classes remain `nif_error(undef)` (their preloaded `erl_debugger.beam`
+//! bodies), each for a precise substrate reason:
 //!
 //! 1. **Suspended-process register / stack inspection** -- `stack_frames/2`,
 //!    `peek_stack_frame_slot/4`, `xregs_count/1`, `peek_xreg/3`. OTP reads a

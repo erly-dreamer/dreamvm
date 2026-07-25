@@ -4,26 +4,14 @@
 //! and process-dictionary stubs. These are all used by gen_server, gen,
 //! proc_lib, supervisor, gen_statem, and application.beam files.
 //!
-//! ## OTP sources
-//!
-//! - `erts/emulator/beam/bif.c` -- hd/1, tl/1, length/1, element/2,
-//!   tuple_size/1, delete_element/2, insert_element/3,
-//!   max/2, min/2, and/2, or/2, get/1, put/2, node/1.
-//! - `erts/emulator/beam/erl_map.c` -- map_size/1, map_get/2, is_map_key/2.
-//!
 //! ## Process dictionary registrations
 //!
 //! All seven pdict BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
 //! `get_keys/{0,1}`) appear in `BIF_REGISTRY` as registration stubs; the
 //! `dreamvm-interp` pdict intercept serves the real calls against the live
-//! process. The stub bodies raise a typed `error:dream_pdict_misroute` if
-//! a dispatch path reaches them. Full rationale (and the dynamic-apply
-//! caveat) lives on the pdict section comment above `bif_get_0`.
-//!
-//! ## Node stub (v0.4)
-//!
-//! `erlang:node/1` returns `nonode@nohost` for all inputs. Real distribution
-//! support lands at v0.5.
+//! process. The stub bodies raise a typed `error:dream_pdict_misroute` if a
+//! dispatch path reaches them. Full rationale (and the dynamic-apply caveat)
+//! lives on the pdict section comment above `bif_get_0`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -2967,7 +2955,7 @@ fn fun_info_value(closure: &dreamvm_term::FunClosure, key: &str) -> Option<Term>
 /// observable proplist is `[pid, module, new_index, new_uniq, index, uniq,
 /// name, arity, env, type]` for a local fun and `[module, name, arity, env,
 /// type]` for an external `fun M:F/A` (the local-only keys drop out as
-/// `undefined`). Verified differentially against OTP 29.0.1 (ADR 0008).
+/// `undefined`). Verified differentially against OTP 29.0.1.
 ///
 /// `refc` is deliberately NOT in OTP's `/1` key list, so it never appears here
 /// even though `fun_info/2` answers it.

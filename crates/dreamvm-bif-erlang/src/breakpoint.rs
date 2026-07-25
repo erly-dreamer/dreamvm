@@ -1,22 +1,22 @@
-//! Debugger breakpoint registry -- the `erts_debug:breakpoint/2` reroute set.
+//! Debugger breakpoint registry: the `erts_debug:breakpoint/2` reroute set.
 //!
 //! # What this is
 //!
 //! OTP's `int`/`debugger` makes a module "interpreted" by calling the native
 //! BIF `erts_debug:breakpoint({Mod, '_', '_'}, true)`. In the C BEAM this
-//! reroutes *every call* to the matched MFAs so they land in
+//! reroutes every call to the matched MFAs so they land in
 //! `error_handler:breakpoint(M, F, A)` instead of the module's native code.
-//! `error_handler:breakpoint/3` then calls `(int()):eval(M, F, A)` ->
-//! `dbg_debugged:eval/3` -> `dbg_ieval:eval/3`, the pure-Erlang
+//! `error_handler:breakpoint/3` then calls `(int()):eval(M, F, A)` then
+//! `dbg_debugged:eval/3` then `dbg_ieval:eval/3`, the pure-Erlang
 //! meta-interpreter. The meta-interpreter reads the module's abstract code
 //! from `dbg_iserver` (loaded by `int:i/1` via `code:load_binary`); it never
 //! calls the module's native bytecode, so the reroute does not recurse
 //! through the interpreted module.
 //!
-//! DREAM supplies the reroute; OTP's pure-Erlang `dbg_ieval`/`dbg_iserver`/
-//! `dbg_iload` do the rest. This registry is the bridge: the
+//! DREAM supplies the reroute; OTP's pure-Erlang `dbg_ieval`, `dbg_iserver`,
+//! and `dbg_iload` do the rest. This registry is the bridge: the
 //! `erts_debug:breakpoint/2` intercept populates it, and the interpreter's
-//! call-dispatch choke-point (`dispatch_resolved_mfa`) checks it -- gated by
+//! call-dispatch choke-point (`dispatch_resolved_mfa`) checks it, gated by
 //! [`any_breakpoint_active`] so the lookup is a single relaxed atomic load
 //! (near-free) when no module is interpreted, which is the overwhelmingly
 //! common case.
@@ -25,23 +25,14 @@
 //!
 //! The registry keys on **module**: an entry means "calls into this module
 //! reroute to `error_handler:breakpoint/3`". OTP's `int:i/1` always installs
-//! the whole-module wildcard `{Mod, '_', '_'}` (`int.erl:891`), and once
-//! `dbg_ieval` takes over the *entire* call is meta-interpreted (local calls
-//! included, evaluated from abstract code) -- so module granularity at the
-//! external-call boundary is exactly what the debugger needs. The per-MFA
-//! `{Mod, F, A}` form is still *counted* correctly for the BIF return value
-//! (see the intercept) but the reroute set is whole-module: a single matched
-//! MFA marks its module interpreted, mirroring the fact that the debugger
-//! never interprets a strict subset of a module.
-//!
-//! OTP source:
-//! - `erts/emulator/beam/beam_debug.c::erts_debug_breakpoint_2`
-//! - `lib/kernel/src/erts_debug.erl:50-66` ("Reroutes calls to the given MFA
-//!   to error_handler:breakpoint/3")
-//! - `lib/kernel/src/error_handler.erl:133` (`breakpoint(M,F,A) ->
-//!   (int()):eval(M,F,A)`)
-//! - `lib/debugger/src/dbg_ieval.erl` (the meta-interpreter; reads abstract
-//!   code, never re-enters native bytecode)
+//! the whole-module wildcard `{Mod, '_', '_'}`, and once `dbg_ieval` takes
+//! over the entire call is meta-interpreted (local calls included, evaluated
+//! from abstract code), so module granularity at the external-call boundary
+//! is exactly what the debugger needs. The per-MFA `{Mod, F, A}` form is
+//! still counted correctly for the BIF return value (see the intercept) but
+//! the reroute set is whole-module: a single matched MFA marks its module
+//! interpreted, mirroring the fact that the debugger never interprets a
+//! strict subset of a module.
 
 use std::sync::atomic::Ordering;
 

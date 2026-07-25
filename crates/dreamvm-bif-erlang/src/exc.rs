@@ -6,28 +6,10 @@
 //! reason visible to `try`/`catch` is the first argument, identical to
 //! `error/1`.
 //!
-//! ## OTP sources
+//! ## Exception classes
 //!
-//! - `erts/emulator/beam/bif.c` lines 1426-1529.
-//! - `error_1` (line 1426):
-//!   ```c
-//!   BIF_P->fvalue = BIF_ARG_1;
-//!   BIF_ERROR(BIF_P, EXC_ERROR);
-//!   ```
-//!   Sets `fvalue` to the reason term and raises `EXC_ERROR` (class Error).
-//!
-//! - `exit_1` (line 1526):
-//!   ```c
-//!   BIF_P->fvalue = BIF_ARG_1;
-//!   BIF_ERROR(BIF_P, EXC_EXIT);
-//!   ```
-//!   Sets `fvalue` and raises `EXC_EXIT` (class Exit).
-//!
-//! - `throw_1` (line 4122, `bif.c`):
-//!   ```c
-//!   BIF_P->fvalue = BIF_ARG_1;
-//!   BIF_ERROR(BIF_P, EXC_THROWN);
-//!   ```
+//! OTP's three raising BIFs differ only in the exception class they set on
+//! the process before unwinding:
 //!   Sets `fvalue` and raises `EXC_THROWN` (class Throw).
 
 use dreamvm_error::Exception;

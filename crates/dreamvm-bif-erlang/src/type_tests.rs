@@ -10,13 +10,6 @@
 //! These BIF bodies delegate to those helpers so the ETS match-spec evaluator
 //! (`eval_guard`) and these BIFs always agree. Adding a new `Repr` variant
 //! requires updating only the `Term::is_*` helper, not both sites.
-//!
-//! ## OTP sources
-//!
-//! - `erts/emulator/beam/erl_bif_op.c` lines 133-155 (`is_atom_1`,
-//!   `is_integer_1`).
-//! - `is_atom_1` (line 133): `if (is_atom(BIF_ARG_1)) BIF_RET(am_true); BIF_RET(am_false);`
-//! - `is_integer_1` (line 149): `if (is_integer(BIF_ARG_1)) BIF_RET(am_true); BIF_RET(am_false);`
 
 use std::sync::OnceLock;
 

@@ -1,15 +1,14 @@
 //! Host OS introspection shared by `os:version/0` and the
 //! `erlang:system_info/1` keys `os_version` / `c_compiler_used`.
 //!
-//! `os:version/0` is defined in OTP as `erlang:system_info(os_version)`
-//! (`lib/kernel/src/os.erl::version/0`), so the kernel-version triple is
-//! authored once here and consumed from both the BIF surface
-//! (`stdlib::bif_os_version_0`) and the `system_info` dispatch in
+//! `os:version/0` is defined in OTP as `erlang:system_info(os_version)`, so
+//! the kernel-version triple is authored once here and consumed from both the
+//! BIF surface (`stdlib::bif_os_version_0`) and the `system_info` dispatch in
 //! `dreamvm-interp`.
 
 /// Parse the leading integer of `s`, splitting on the first `.`.
 ///
-/// Mirrors OTP's `get_number` (`erts/emulator/sys/unix/sys.c:837`):
+/// Mirrors OTP's `get_number`:
 /// - if the string does not start with a digit, return `(0, "")`;
 /// - if there is a `.`, parse the run before it and advance past the dot;
 /// - otherwise parse the leading digits (C `atoi` stops at the first
@@ -36,11 +35,11 @@ fn atoi_prefix(s: &str) -> i64 {
 /// The host OS kernel version as `{Major, Minor, Release}`, derived from the
 /// `uname` release string exactly as OTP's `os_version` does.
 ///
-/// OTP source: `erts/emulator/sys/unix/sys.c::os_version` -- three successive
-/// `get_number` calls over `utsname.release` (e.g. `"7.0.12-arch1-1"` ->
-/// `(7, 0, 12)`; `atoi` stops at the `-`). On a non-unix host (or when the
-/// release cannot be read) every component is 0, matching OTP's `get_number`
-/// returning 0 on a non-numeric release string.
+/// Mirrors OTP's `os_version`: three successive `get_number` calls over
+/// `utsname.release` (e.g. `"7.0.12-arch1-1"` -> `(7, 0, 12)`; `atoi` stops
+/// at the `-`). On a non-unix host (or when the release cannot be read) every
+/// component is 0, matching OTP's `get_number` returning 0 on a non-numeric
+/// release string.
 pub fn os_version_triple() -> (i64, i64, i64) {
     let release = uname_release().unwrap_or_default();
     let (major, rest) = get_number(&release);

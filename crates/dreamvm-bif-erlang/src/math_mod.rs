@@ -2,8 +2,7 @@
 //!
 //! OTP ships `math.erl` as a NIF module: every entry resolves to
 //! `erlang:nif_error(undef)` in the loaded `.beam`, and the real bodies
-//! live in `erts/emulator/beam/erl_math.c`. DREAM owns the BIF surface
-//! directly.
+//! live in OTP's math C module. DREAM owns the BIF surface directly.
 //!
 //! ## Semantics
 //!
@@ -11,31 +10,28 @@
 //! `badarg`. The argument is coerced to `f64`; BigInts that exceed the
 //! `f64` range (~`|n| > 2^1023`) cannot be represented as a finite double
 //! and raise `badarith` immediately, mirroring OTP's `big_to_double`
-//! returning `-1` and the BIF jumping to its `badarith:` label
-//! (`erl_math.c::math_call_1`). After the math function runs, a
-//! non-finite result (NaN or +/-inf) raises `badarith` per
-//! `ERTS_FP_ERROR_THOROUGH`. `acos`/`asin` rely on this NaN-result check
-//! to surface domain errors (OTP additionally guards on `errno != 0`
-//! via `math_call_errno_1`; for Rust's `f64::asin`/`acos` the
-//! NaN-in-result path catches every out-of-domain input, so the
-//! observable behaviour matches).
+//! returning `-1` and the BIF jumping to its `badarith:` label. After the
+//! math function runs, a non-finite result (NaN or +/-inf) raises
+//! `badarith` per `ERTS_FP_ERROR_THOROUGH`. `acos`/`asin` rely on this
+//! NaN-result check to surface domain errors (OTP additionally guards on
+//! `errno != 0` via `math_call_errno_1`; for Rust's `f64::asin`/`acos` the
+//! NaN-in-result path catches every out-of-domain input, so the observable
+//! behaviour matches).
 //!
-//! `math:pi/0` and `math:tau/0` are not NIFs in OTP -- they have real
-//! Erlang bodies returning literal constants (`math.erl`, OTP stdlib).
-//! DREAM intercepts them as BIFs so the VM does not need to dispatch
-//! through a loaded `math.beam` call frame for trivial constant returns.
-//! Values match OTP verbatim: `pi() -> 3.1415926535897932` and
-//! `tau() -> 6.2831853071795864` (`~/github/erlang/otp/lib/stdlib/src/math.erl`).
+//! `math:pi/0` and `math:tau/0` are not NIFs in OTP; they have real Erlang
+//! bodies returning literal constants. DREAM intercepts them as BIFs so the
+//! VM does not need to dispatch through a loaded `math.beam` call frame for
+//! trivial constant returns. Values match OTP verbatim:
+//! `pi() -> 3.1415926535897932` and `tau() -> 6.2831853071795864`.
 //!
-//! `math:erf/1` and `math:erfc/1` are real native BIFs. OTP's
-//! `erts/emulator/beam/erl_math.c` delegates to the host libm's
-//! `erf`/`erfc`; Rust's std has no `erf`/`erfc`, so DREAM delegates to
-//! the `libm` crate -- the pure-safe-Rust port of the FreeBSD/Sun
+//! `math:erf/1` and `math:erfc/1` are real native BIFs. OTP delegates to the
+//! host libm's `erf`/`erfc`; Rust's std has no `erf`/`erfc`, so DREAM
+//! delegates to the `libm` crate, the pure-safe-Rust port of the FreeBSD/Sun
 //! `s_erf.c`, the same algorithm family the C BEAM links against. This
-//! matches OTP bit-exactly across the well-conditioned region and to
-//! within 1 ULP in the deep tail (where the residual reflects the host
-//! glibc's rounding rather than the Sun reference). See the `erf`/`erfc`
-//! BIF bodies for the differential evidence.
+//! matches OTP bit-exactly across the well-conditioned region and to within
+//! 1 ULP in the deep tail (where the residual reflects the host glibc's
+//! rounding rather than the Sun reference). See the `erf`/`erfc` BIF bodies
+//! for the differential evidence.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};

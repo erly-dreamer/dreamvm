@@ -1,4 +1,4 @@
-//! `erlang:dist_ctrl_*` BIFs -- the API a custom distribution-transport
+//! `erlang:dist_ctrl_*` BIFs: the API a custom distribution-transport
 //! controller process speaks to the ERTS dist subsystem.
 //!
 //! DREAM does not implement custom dist transports: it runs distribution
@@ -6,15 +6,10 @@
 //! `inet_tcp_dist` / `inet_tls_dist` controllers call these BIFs in their
 //! gen_server bodies; DREAM never enters that code path.
 //!
-//! These stubs exist so auto-loaded OTP modules that reach them get a
-//! loud honest error (`badarg`) instead of a silent `undef`. Any caller
-//! reaching them in DREAM is itself a bug -- a user who really wants
-//! these to work needs an alternate VM.
-//!
-//! OTP source: `~/github/erlang/otp/erts/preloaded/src/erlang.erl` lines
-//! 12369..12534 (six functions, all body `erlang:nif_error(undef)` in OTP
-//! itself; the real implementations are C BIFs registered against the
-//! same names).
+//! These stubs exist so auto-loaded OTP modules that reach them get a loud
+//! typed error (`badarg`) instead of a silent `undef`. Any caller reaching
+//! them in DREAM is itself a bug; a user who really wants these to work
+//! needs an alternate VM.
 
 use std::sync::OnceLock;
 

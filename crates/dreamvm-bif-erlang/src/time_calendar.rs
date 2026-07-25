@@ -3,36 +3,28 @@
 //! `erlang:universaltime/0`, `erlang:localtime_to_universaltime/1,2`,
 //! `erlang:universaltime_to_posixtime/1`, and `erlang:is_builtin/3`.
 //!
-//! ## OTP sources
-//!
-//! - `erts/preloaded/src/erlang.erl` -- NIF stubs for `now/0`, `date/0`,
-//!   `time/0`, `localtime/0`, `universaltime/0`, etc.
-//! - `erts/emulator/beam/bif.c` -- `now_0`, `time_0`, `date_0`,
-//!   `localtime_0`, `universaltime_0`, `localtime_to_universaltime_1`,
-//!   `localtime_to_universaltime_2`, `universaltime_to_posixtime_1`,
-//!   `is_builtin_3`.
-//! - Howard Hinnant's days-from-civil and civil-from-days algorithms
-//!   (<http://howardhinnant.github.io/date_algorithms.html>) for the
-//!   POSIX <-> calendar conversions.
+//! The POSIX-to-calendar conversions use Howard Hinnant's days-from-civil and
+//! civil-from-days algorithms
+//! (<http://howardhinnant.github.io/date_algorithms.html>).
 //!
 //! ## `erlang:now/0` monotonicity
 //!
 //! OTP's `now/0` guarantees strictly increasing values: if two calls happen
 //! within the same microsecond the result is bumped by one. DREAM keeps a
 //! process-global `AtomicI64` `LAST_NOW_US` tracking the last emitted value
-//! and bumps if needed -- the same technique OTP uses (`bif.c: now_0`). The
-//! bump is bounded to a few microseconds of correction; it does not attempt
-//! to guarantee monotonicity past a wall-clock jump of more than 1 second.
+//! and bumps if needed, the same technique OTP uses. The bump is bounded to a
+//! few microseconds of correction; it does not attempt to guarantee
+//! monotonicity past a wall-clock jump of more than 1 second.
 //!
 //! ## Timezone for local-time BIFs
 //!
 //! `erlang:date/0`, `erlang:time/0`, `erlang:localtime/0`, and
 //! `erlang:localtime_to_universaltime/{1,2}` use `chrono::Local` to read the
 //! host's timezone (via `iana-time-zone`, chrono's `clock` feature). A missing
-//! or unparseable `TZ` env var falls back to UTC -- chrono's documented
+//! or unparseable `TZ` env var falls back to UTC, chrono's documented
 //! behaviour, and acceptable for the headless single-tenant daemon. A full
-//! libc `localtime_r` integration with proper DST offsets is not different at
-//! v0.6 for a headless server; chrono delivers the same semantics.
+//! libc `localtime_r` integration with proper DST offsets is not different for
+//! a headless server; chrono delivers the same semantics.
 //!
 //! ## `erlang:is_builtin/3`
 //!

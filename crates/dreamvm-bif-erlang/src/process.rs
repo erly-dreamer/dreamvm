@@ -9791,9 +9791,9 @@ fn bif_erts_internal_process_flag_3(
 pub const ERTS_INTERNAL_PROCESS_DISPLAY_2_COST: u32 = 2;
 
 /// Resolves an `AtomIndex` to its name for the human-readable `process_display`
-/// dump. The AtomIndex carries the canonical name (ADR 0004); read it directly.
-/// A by_index table lookup would miss post the immediate-atom flip (task #40) --
-/// a Term-atom's index is a process-global registry index, not this table's.
+/// dump. The AtomIndex carries the canonical name; read it directly. A
+/// by_index table lookup would miss post the immediate-atom flip: a Term-atom's
+/// index is a process-global registry index, not this table's.
 fn process_display_atom_name(_table: &ProcessTable, idx: &dreamvm_term::AtomIndex) -> String {
     idx.atom().as_str().to_string()
 }
@@ -10437,7 +10437,7 @@ type ProcessBifModuleIndex = HashMap<&'static str, ProcessBifFunctionIndex>;
 ///
 /// Built once at VM startup alongside `BifTable`. Preserved for backward
 /// compatibility with `dreamvm-interp`'s `ProcessBifCtx` dispatch path.
-/// The BIF bodies now call macro-generated `_inner` functions (ADR 0003).
+/// The BIF bodies call macro-generated `_inner` functions.
 ///
 /// The table is built by [`ProcessBifTable::new`] from
 /// [`PROCESS_BIF_REGISTRY`], the collected

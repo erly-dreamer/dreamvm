@@ -1,17 +1,15 @@
-//! `erts_debug:*` BIFs -- debug/inspection surface.
+//! `erts_debug:*` BIFs: debug and inspection surface.
 //!
 //! # Coverage
 //!
 //! OTP exports 20 BIFs from `erts_debug` (plus 6 Erlang-implemented helpers).
 //! DREAM implements the ones with real production callers here; the rest are
-//! honest `error:undef` stubs so callers that catch errors degrade gracefully.
-//!
-//! See `docs/process/erts-debug-surface-audit.md` for the full decision table.
+//! `error:undef` stubs so callers that catch errors degrade gracefully.
 //!
 //! # Sizing approximation
 //!
 //! DREAM's in-memory representation does not match BEAM's `Eterm` word layout,
-//! so the exact word counts diverge. The BEAM-faithful contract is "a finite
+//! so the exact word counts diverge. The BEAM-compatible contract is "a finite
 //! non-negative integer" reported consistently across runs; many BEAM tools use
 //! these values comparatively (smaller vs larger). We return an approximation
 //! derived from the `Repr` tree:
@@ -22,12 +20,6 @@
 //! - Map (SortedMap / HamtMap): 4 + sum of {Key, Val} flat sizes per entry.
 //! - Binary: 4 + ceil(bytes / 8) words (header + data).
 //! - BigInt: 3 + ceil(bits / 64) (rough; actual BEAM bignum layout).
-//!
-//! OTP source:
-//! - `erts/preloaded/src/erts_debug.erl`
-//! - `erts/emulator/beam/erl_debug.c`
-//! - `erts/emulator/beam/beam_debug.c`
-//! - `erts/emulator/beam/erl_bif_info.c`
 
 use std::sync::OnceLock;
 

@@ -12,24 +12,24 @@
 //! is a cheap pointer-derived value.
 //!
 //! `ExportRegistry` implements the [`ExportLookup`] trait
-//! (`dreamvm-bif-traits`, layer 5) so it can be installed on a
+//! (`dreamvm-bif-traits`) so it can be installed on a
 //! `dreamvm-process::ProcessTable` as `Arc<dyn ExportLookup>` without forcing
-//! `dreamvm-process` to depend on this crate (both are layer 6; a direct dep
-//! would create a same-layer cycle). Each `Scheduler` constructs one and
-//! shares it with its owned `ProcessTable`, so two `Scheduler` instances in
-//! the same process no longer share export state (the prior process-wide
-//! `static` made `function_exported/3` on Scheduler B return `true` for
-//! modules only Scheduler A had loaded; surfaced only in multi-Vm test runs
-//! because production has one Scheduler per process).
+//! `dreamvm-process` to depend on this crate (both are at the same layer; a
+//! direct dep would create a same-layer cycle). Each `Scheduler` constructs
+//! one and shares it with its owned `ProcessTable`, so two `Scheduler`
+//! instances in the same process no longer share export state (the prior
+//! process-wide `static` made `function_exported/3` on Scheduler B return
+//! `true` for modules only Scheduler A had loaded; surfaced only in multi-Vm
+//! test runs because production has one Scheduler per process).
 //!
 //! Module removal: [`ExportRegistry::unregister_module`] drops a module's
 //! entries from both sets when `code:delete/1` removes its current code
-//! generation, so `erlang:function_exported/3` returns `false` post-delete --
-//! matching OTP, where a deleted module's current code is gone (verified against
-//! OTP 29.0.1: `function_exported/3` flips `false` on `code:delete`, before
-//! `code:purge`). Both sets key on the module atom, so removal is naturally
-//! module-scoped (see `unregister_module`). A subsequent reload re-asserts the
-//! exports via the registration path.
+//! generation, so `erlang:function_exported/3` returns `false` post-delete,
+//! matching OTP, where a deleted module's current code is gone (verified
+//! against OTP 29.0.1: `function_exported/3` flips `false` on `code:delete`,
+//! before `code:purge`). Both sets key on the module atom, so removal is
+//! naturally module-scoped (see `unregister_module`). A subsequent reload
+//! re-asserts the exports via the registration path.
 
 use std::collections::HashSet;
 use std::sync::RwLock;

@@ -15,9 +15,6 @@
 //! All event builders finish through [`finish_trace_message`]. It preserves
 //! OTP's `{trace, ...}` shape by default and produces `{trace_ts, ...}` when a
 //! timestamp flag is active.
-//!
-//! OTP sources: `erts/emulator/beam/erl_trace.c`, `erl_bif_trace.c`, and
-//! `erts/emulator/nifs/common/erl_tracer_nif.c`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -395,8 +392,8 @@ fn term_nil() -> Term {
 /// is a convenience derived from `ts_type(flags) != 0` for callers that only
 /// need the boolean.
 ///
-/// `cpu_timestamp` is v0.6-OUT per ADR 0016: it is NOT decoded into a TS bit,
-/// so requesting it leaves events in the plain `{trace, ...}` form (the loud-
+/// `cpu_timestamp` is not supported: it is not decoded into a TS bit, so
+/// requesting it leaves events in the plain `{trace, ...}` form (the loud
 /// `notsup` stance, not a silent NOW-timestamp substitution).
 fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
     let mut flags: u32 = 0;

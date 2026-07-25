@@ -1,16 +1,15 @@
-//! `dreamvm_test:` -- the pillar-3 virtual-time test veneer.
+//! `dreamvm_test:`: the virtual-time test veneer.
 //!
-//! The BEAM-facing door onto the testing-experience pillar-3 clock
-//! (`docs/design/beam-test-veneer.md`): Erlang-visible `dreamvm_test:*`
-//! functions backed by Rust, the same scheduler-owned `VirtualClock` the Rust
-//! `TestClock` handle drives. One substrate, two doors.
+//! The BEAM-facing door onto the testing-experience virtual clock: Erlang-visible
+//! `dreamvm_test:*` functions backed by Rust, the same scheduler-owned
+//! `VirtualClock` the Rust `TestClock` handle drives. One substrate, two doors.
 //!
-//! Every verb is `capability = "clock"` (ADR 0036): on a VM constructed without
-//! the `clock` capability the whole module is absent from the BIF table --
-//! `function_exported/3` is false, `call_ext` lowering never resolves it, and
-//! a call raises `undef`. A production VM cannot observe the surface. Enabling
-//! the capability at construction admits these verbs AND installs the virtual
-//! clock they read, so the two are one decision.
+//! Every verb is `capability = "clock"`: on a VM constructed without the `clock`
+//! capability the whole module is absent from the BIF table,
+//! `function_exported/3` is false, `call_ext` lowering never resolves it, and a
+//! call raises `undef`. A production VM cannot observe the surface. Enabling the
+//! capability at construction admits these verbs and installs the virtual clock
+//! they read, so the two are one decision.
 //!
 //! The verbs run on the caller's scheduler slot, reaching the current VM's clock
 //! through the same `current_or_fallback()` thread-local every stateful BIF
@@ -30,15 +29,14 @@ fn ok() -> Term {
     Term::atom(Atom::known("ok"))
 }
 
-/// Native-module-export Layer 2 (ADR 0036): the capability tags whose verbs
-/// live under a native-exported test module, or `&[]` if `module` is not one.
+/// The capability tags whose verbs live under a native-exported test module,
+/// or `&[]` if `module` is not one.
 ///
 /// A native-exported test module is a full Rust-backed Erlang module with no
 /// `.beam` (`dreamvm_test`). Its verbs may span several capabilities (`clock`
-/// for the pillar-3 clock, `doubles` for `rust/2`), so it is advertised as
-/// present when ANY of them is enabled. Kept a small explicit map for the
-/// current single module; a broader inventory-populated registry is the
-/// deferred general L2 (`docs/design/native-module-export.md`).
+/// for the clock, `doubles` for `rust/2`), so it is advertised as present when
+/// any of them is enabled. Kept a small explicit map for the current single
+/// module; a broader inventory-populated registry is deferred.
 fn native_module_tags(module: &str) -> &'static [&'static str] {
     match module {
         "dreamvm_test" => &["clock", "doubles"],

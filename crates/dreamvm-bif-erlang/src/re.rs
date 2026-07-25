@@ -1,15 +1,13 @@
 //! `re:` module BIFs.
 //!
-//! OTP's `re` is a PCRE2 wrapper (`erts/emulator/beam/erl_bif_re.c`).
-//! `re.beam` cannot be IR-lowered by DREAM (uses `bs_get_float2`, opcode
-//! 118), so the user-module bodies are all `erlang:nif_error(undef)` stubs.
-//! Native BIFs are required.
+//! OTP's `re` is a PCRE2 wrapper. `re.beam` cannot be IR-lowered by DREAM (it
+//! uses `bs_get_float2`, opcode 118), so the user-module bodies are all
+//! `erlang:nif_error(undef)` stubs. Native BIFs are required.
 //!
 //! DREAM backs `re` with the pure-Rust `fancy-regex` crate. `fancy-regex`
 //! delegates the RE2-expressible parts of a pattern to the `regex` crate's
 //! fast path and runs its own backtracking VM only for the PCRE-only
-//! constructs (lookahead, lookbehind, backreferences, conditionals). See
-//! the *re: engine decision* note in `docs/crates/dreamvm-bif-erlang.md`.
+//! constructs (lookahead, lookbehind, backreferences, conditionals).
 //!
 //! Behaviour vs OTP's PCRE2:
 //!
@@ -61,27 +59,27 @@
 //!
 //! ## The `c-pcre2` feature (default OFF) closes the C-only tail
 //!
-//! Everything in the honest-error boundary below is the DEFAULT (pure-Rust
+//! Everything in the unsupported-construct list below is the DEFAULT (pure-Rust
 //! `fancy-regex`) behaviour. The opt-in `c-pcre2` Cargo feature routes the
-//! genuinely C-only tail -- `{newline, cr|any}`, strict `{newline, crlf}`, `\X`,
-//! `(?R)`/`(?0)` recursion, subroutine/`(?(DEFINE)...)` calls, and `dupnames` --
-//! to the SAME libpcre2 engine OTP's `re` is built on, matching OTP byte-for-byte
-//! (see `re_pcre2.rs` and [`compile_engine`]). Everything `fancy-regex` accepts
-//! (already oracle-verified identical to OTP) keeps the fast pure-Rust path even
-//! with the feature on. The feature is FFI behind a per-crate gate per ADR 0021;
-//! the default build is unchanged. The paragraphs below describe the default
-//! build's honest boundary.
+//! genuinely C-only tail, namely `{newline, cr|any}`, strict `{newline, crlf}`,
+//! `\X`, `(?R)`/`(?0)` recursion, subroutine/`(?(DEFINE)...)` calls, and
+//! `dupnames`, to the same libpcre2 engine OTP's `re` is built on, matching OTP
+//! byte for byte (see `re_pcre2.rs` and [`compile_engine`]). Everything
+//! `fancy-regex` accepts (already oracle-verified identical to OTP) keeps the
+//! fast pure-Rust path even with the feature on. The feature is FFI behind a
+//! per-crate gate; the default build is unchanged. The paragraphs below
+//! describe the default build's unsupported boundary.
 //!
-//! ## Honest-error boundary (PCRE2 features the engine cannot do)
+//! ## Unsupported-construct boundary (PCRE2 features the engine cannot do)
 //!
 //! `fancy-regex` covers most PCRE constructs OTP code exercises (lookaround,
 //! backreferences, named groups, conditionals, atomic groups, possessive
-//! quantifiers, `\K`, `\R`, POSIX classes, `\p{...}`, inline flags, comments --
+//! quantifiers, `\K`, `\R`, POSIX classes, `\p{...}`, inline flags, comments,
 //! all verified against OTP 29.0.1 in `tests/oracles/re_oracle.toml`). The
-//! constructs it cannot do honestly (raised loud, never a silent mismatch;
-//! tracked for the future feature-gated libpcre2 backend):
+//! constructs it cannot do are surfaced as typed errors (`{error, _}` /
+//! `badarg`), never a silent mismatch:
 //!
-//! - **`\X` (extended grapheme cluster)** -- needs the full UAX #29 segmentation
+//! - **`\X` (extended grapheme cluster)** needs the full UAX #29 segmentation
 //!   algorithm (base + combining marks, ZWJ emoji, regional indicators, Hangul),
 //!   which no pure-Rust regex engine expresses as a match construct. A partial
 //!   base+marks approximation would silently diverge on emoji/RI/Hangul, so `\X`
@@ -139,7 +137,7 @@
 //! re-attaches and runs, while a pattern whose program has been GC'd (or whose
 //! compiling process has died) fails with `badarg`, exactly as OTP 29.0.1 does.
 //!
-//! ## Option coverage (OTP 29 / `erl_bif_re.c` lines 446-532)
+//! ## Option coverage (OTP 29)
 //!
 //! | OTP option            | Mapping                                              |
 //! |-----------------------|------------------------------------------------------|
@@ -155,8 +153,8 @@
 //! | `{newline, lf}`       | default -- `\n` is the line terminator               |
 //! | `{newline, anycrlf}`  | `RegexBuilder::crlf(true)` -- `\r\n`, `\r`, `\n`    |
 //! | `{newline, crlf}`     | `RegexBuilder::crlf(true)` (approx; see module note) |
-//! | `{newline, cr}`       | HONEST `notsup` -- no CR-only mode in the engine     |
-//! | `{newline, any}`      | HONEST `notsup` -- no Unicode line-sep mode          |
+//! | `{newline, cr}`       | `notsup`: no CR-only mode in the engine              |
+//! | `{newline, any}`      | `notsup`: no Unicode line-sep mode                    |
 //! | `dupnames`            | PCRE2-only -- accepted, discarded, tracing warn      |
 //! | `dollar_endonly`      | suppress the default `$` before-final-newline rewrite|
 //! | `bsr_anycrlf`         | rewrite `\R` -> `(?>\r\n|[\r\n])` (CR/LF/CRLF only)  |
@@ -194,12 +192,12 @@
 //! is excluded), whereas DREAM's engine `.` excludes both `\r` and `\n`
 //! unconditionally. This is a second documented residual gap for `crlf`.
 //!
-//! `{newline, cr}` and `{newline, any}` are HONEST `notsup`: the engine
-//! has no CR-only mode and no Unicode-line-separator mode respectively.
-//! A wrong match is worse than an honest error, so these conventions
-//! raise `error:badarg` at compile time (and at `re:run` inline-pattern
-//! time). An already-compiled MP created via other means would not carry
-//! the convention in the resource, so these only fire on new compilations.
+//! `{newline, cr}` and `{newline, any}` raise `notsup`: the engine has no
+//! CR-only mode and no Unicode-line-separator mode respectively. A wrong match
+//! is worse than a typed error, so these conventions raise `error:badarg` at
+//! compile time (and at `re:run` inline-pattern time). An already-compiled MP
+//! created via other means would not carry the convention in the resource, so
+//! these only fire on new compilations.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -3848,9 +3846,9 @@ mod tests {
         }
     }
 
-    /// DT-3a end-to-end regression: dialyzer's `pp_spec/1` calls
+    /// Regression check: dialyzer's `pp_spec/1` calls
     /// `re:run(Sig, RE, [{capture,all_but_first,list},dotall,unicode])` where
-    /// `Sig` is the **deep iolist** `erl_pp:form/2` returns. Before GAP-8 this
+    /// `Sig` is the deep iolist `erl_pp:form/2` returns. Before the fix this
     /// `badarg`'d, so DREAM fell into the unwrapped-signature fallback and the
     /// default-indentation warning text diverged from C BEAM. With the iodata
     /// subject path, the captured group matches OTP byte-for-byte. Ground

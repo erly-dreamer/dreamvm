@@ -1,42 +1,40 @@
 //! Opt-in libpcre2 backend for the `re` module (`c-pcre2` feature, default OFF).
 //!
-//! OTP's `re` IS libpcre2 (`erts/emulator/beam/erl_bif_re.c` wraps PCRE2), so a
-//! pattern routed here matches BYTE-FOR-BYTE what OTP does -- it is the very same
-//! engine. This backend exists to close the genuinely C-only tail that the
-//! pure-Rust `fancy-regex` default cannot match faithfully:
+//! OTP's `re` is libpcre2, so a pattern routed here matches byte for byte what
+//! OTP does: it is the very same engine. This backend exists to close the
+//! genuinely C-only tail that the pure-Rust `fancy-regex` default cannot match:
 //!
-//! - `{newline, cr}` / `{newline, any}` -- no CR-only / Unicode-line-sep mode in
-//!   `fancy-regex` (honest `notsup` on the default path).
-//! - strict `{newline, crlf}` -- `fancy-regex` only approximates it.
+//! - `{newline, cr}` / `{newline, any}` - no CR-only or Unicode-line-sep mode in
+//!   `fancy-regex` (typed `notsup` on the default path).
+//! - strict `{newline, crlf}` - `fancy-regex` only approximates it.
 //! - `\X` (extended grapheme clusters, UAX #29).
 //! - whole-pattern recursion `(?R)` / `(?0)`, subroutine calls `(?1)`/`(?&name)`,
 //!   and `(?(DEFINE)...)` subpattern definitions.
-//! - `dupnames` (duplicate named groups) -- `fancy-regex` silently shadows.
+//! - `dupnames` (duplicate named groups) - `fancy-regex` silently shadows.
 //!
-//! The DEFAULT (fancy-regex) path stays the fast, oracle-verified engine for
+//! The default (`fancy-regex`) path stays the fast, oracle-verified engine for
 //! everything it accepts (which is already byte-identical to OTP); only the tail
 //! above is routed here (see `super::compile_engine`). This module is therefore
-//! ADDITIVE -- it does not touch the default path's behaviour.
+//! additive: it does not touch the default path's behaviour.
 //!
 //! ## Why raw bytes (not the fancy path's decoded-`str` + remap)
 //!
 //! OTP runs PCRE2 directly on the subject binary. This backend does the same:
-//! it feeds the RAW flattened subject bytes to `pcre2::bytes::Regex`, so reported
-//! offsets are already byte offsets into the original binary -- OTP `index`
-//! semantics, with NO latin1 remap or UTF-8 offset translation. Under `unicode`
+//! it feeds the raw flattened subject bytes to `pcre2::bytes::Regex`, so reported
+//! offsets are already byte offsets into the original binary (OTP `index`
+//! semantics), with no latin1 remap or UTF-8 offset translation. Under `unicode`
 //! the subject is validated UTF-8 upstream (`super::run_inner`) and PCRE2_UTF is
-//! set, so `.`/offsets are codepoint/byte-accurate exactly as OTP. Non-`unicode`
-//! runs byte-oriented (PCRE2 without UTF), which is precisely OTP's non-unicode
-//! byte mode.
+//! set, so `.` and offsets are codepoint/byte-accurate exactly as OTP. Non-`unicode`
+//! runs byte-oriented (PCRE2 without UTF), which is OTP's non-unicode byte mode.
 //!
 //! ## Pattern preparation
 //!
 //! PCRE2 natively understands the constructs `fancy-regex` needed rewrites for
 //! (`\Q...\E`, `\g{name}`, a literal `[` inside a class, `extended`, `$`/`\Z`
-//! end-anchors, `\R`), so those rewrites are NOT applied here -- the pattern is
+//! end-anchors, `\R`), so those rewrites are not applied here. The pattern is
 //! passed through with only: leading newline/BSR control verbs (`(*CR)` etc.),
 //! `(?U)` for `ungreedy`, `\A` for `anchored`, and the `no_auto_capture` group
-//! demotion. This minimal transform keeps the engine == OTP.
+//! demotion. This minimal transform keeps the engine identical to OTP.
 
 use std::collections::HashMap;
 

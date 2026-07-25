@@ -6,12 +6,11 @@
 //! the linker-collected distributed slice; `BifTable::new` walks that slice to
 //! build the merged dispatch table at VM startup.
 //!
-//! At v0.2, the BIF bodies are written via `#[bif]` (ADR 0003). The macro
+//! The `#[bif]` attribute is the single authoring surface for MFA wiring. It
 //! generates `<name>_inner(arg1, ...) -> Result<Term, Exception>` (the raw
 //! body), `<name>_cost(&arg1, ...) -> u32` (the cost function), and the
 //! `<name>_shim` registry callback. The shim is submitted to inventory so each
-//! BIF no longer needs a hand-written registry entry -- the `#[bif]` macro
-//! is now the single authoring surface for the whole MFA wiring.
+//! BIF needs no hand-written registry entry.
 
 use std::sync::LazyLock;
 
@@ -328,11 +327,11 @@ impl BifTable {
     }
 
     /// Build a BIF table admitting the unconditional BIFs plus every
-    /// capability-gated BIF whose tag is in `enabled` (ADR 0036).
+    /// capability-gated BIF whose tag is in `enabled`.
     ///
     /// A capability-tagged BIF (`#[bif(capability = "...")]`) whose tag is not
-    /// in `enabled` is left out of `by_mfa` -- the name->`BifRef` map that
-    /// `call_ext` lowering and `function_exported/3` consult -- so it is
+    /// in `enabled` is left out of `by_mfa`, the name-to-`BifRef` map that
+    /// `call_ext` lowering and `function_exported/3` consult, so it is
     /// unresolvable and absent, not merely erroring, on a production VM (whose
     /// enabled set is empty). Its `entries` slot is still reserved so the
     /// `BifRef` index space is identical across VMs with different capability

@@ -1,4 +1,4 @@
-//! Small-integer (`Int op Int`) fast path for `gc_bif`/`bif` dispatch (A2).
+//! Small-integer (`Int op Int`) fast path for `gc_bif`/`bif` dispatch.
 //!
 //! `fib`, `sieve`, bit-syntax field masking, and every integer-bound workload
 //! route their `+`/`-`/`*`, `div`/`rem`, the six comparisons, and the bitwise
@@ -10,7 +10,7 @@
 //!
 //! This module is the single source of truth for the inlined `Int,Int`
 //! evaluation. [`IntFastOp::eval`] reproduces the `(Repr::Int, Repr::Int)`
-//! arm of the corresponding BIF body **byte-for-byte** -- same `checked_*`
+//! arm of the corresponding BIF body exactly: same `checked_*`
 //! overflow-to-bignum promotion, same div/rem zero -> `badarith`, same
 //! truncation and i64::MIN edge cases, same total-order comparison (two small
 //! integers compare numerically under both `=:=`/`==` and the ordering ops).
@@ -22,7 +22,7 @@
 //! Because the fast path is a verbatim copy of the BIF body's `Int,Int` arm,
 //! its results are provably identical to the generic path; the existing
 //! `.beam` arithmetic/comparison fixtures are the proof and a fast-path
-//! parity test pins the overflow / div-by-zero / i64::MIN cases.
+//! parity test pins the overflow, div-by-zero, and i64::MIN cases.
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;

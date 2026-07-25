@@ -1,10 +1,10 @@
-//! Scheduler wall-time accounting -- per-scheduler busy-time vs wall-time.
+//! Scheduler wall-time accounting: per-scheduler busy-time vs wall-time.
 //!
 //! OTP's `scheduler_wall_time` feature tracks, per scheduler, two clocks:
 //!
-//! - `ActiveTime` -- the time the scheduler spent *executing* (running a
-//!   process / doing scheduler work), i.e. not idle/sleeping.
-//! - `TotalTime` -- the wall-clock time elapsed since the feature was enabled.
+//! - `ActiveTime` - the time the scheduler spent executing (running a
+//!   process or doing scheduler work), i.e. not idle or sleeping.
+//! - `TotalTime` - the wall-clock time elapsed since the feature was enabled.
 //!
 //! `ActiveTime / TotalTime` is the scheduler's utilisation, in `[0, 1]`. The
 //! feature is disabled by default (zero cost), enabled with
@@ -12,26 +12,18 @@
 //! `erlang:statistics(scheduler_wall_time)`, which returns a list of
 //! `{SchedulerId, ActiveTime, TotalTime}` triples sorted by scheduler id (or
 //! the atom `undefined` when the feature has never been enabled). Tools such as
-//! `recon`, `observer`, and DREAM's own Phase-0.5 attribution probe use it to
-//! compute scheduler utilisation.
-//!
-//! OTP source: `erts/emulator/beam/erl_process.c`
-//! (`erts_sched_wall_time_request` / `ERTS_SCHED_WTIME_*`, the per-scheduler
-//! `sched_wall_time` accounting bracketed around each context switch by
-//! `sched_wall_time_change`); the refcounted enable/disable lives in
-//! `erts_internal:system_flag_scheduler_wall_time/1` ->
-//! `kernel_refc:scheduler_wall_time/1`.
+//! `recon` and `observer` use it to compute scheduler utilisation.
 //!
 //! # The DREAM accounting
 //!
-//! DREAM is multi-scheduler (ADR 0014: N OS-thread schedulers), so the
-//! per-scheduler clocks exist for real. The scheduler run-loop already times
-//! every dispatch slot (`slot_elapsed`, the `Dispatcher::run` span); that busy
-//! span, summed per scheduler-id, *is* `ActiveTime`. `TotalTime` is the wall
-//! clock since the feature was enabled, read at gather time from a single
-//! shared enable epoch. The relationship `ActiveTime <= TotalTime` holds by
-//! construction: a scheduler cannot have spent more wall time executing than
-//! has elapsed since the epoch.
+//! DREAM is multi-scheduler (N OS-thread schedulers), so the per-scheduler
+//! clocks exist for real. The scheduler run-loop already times every dispatch
+//! slot (`slot_elapsed`, the `Dispatcher::run` span); that busy span, summed
+//! per scheduler-id, is `ActiveTime`. `TotalTime` is the wall clock since the
+//! feature was enabled, read at gather time from a single shared enable epoch.
+//! The relationship `ActiveTime <= TotalTime` holds by construction: a
+//! scheduler cannot have spent more wall time executing than has elapsed
+//! since the epoch.
 //!
 //! ## What differs from OTP (documented approximation)
 //!
@@ -39,15 +31,15 @@
 //! (`sched_wall_time_change(esdp, 1)` on entry, `... 0` on exit), so its
 //! `ActiveTime` also includes the small slice of scheduler bookkeeping between
 //! picking a process and running it. DREAM charges `ActiveTime` as the dispatch
-//! slot span only -- the time actually running BEAM code in the slot -- and
-//! does *not* count the per-slot aux drains (timers, signal wakeups) as active.
-//! The aux drains are scheduler work, but they run whether or not a process is
+//! slot span only, the time actually running BEAM code in the slot, and does
+//! not count the per-slot aux drains (timers, signal wakeups) as active. The
+//! aux drains are scheduler work, but they run whether or not a process is
 //! runnable, so folding them into `active` would inflate utilisation on an
-//! otherwise-idle scheduler. The result is a slightly *conservative*
-//! utilisation vs OTP (DREAM's `active` is a lower bound on "scheduler was
-//! doing useful work"), which is the honest choice for a utilisation metric.
-//! It is not a fabricated value: every microsecond counted is a microsecond a
-//! process actually ran.
+//! otherwise-idle scheduler. The result is a slightly conservative utilisation
+//! vs OTP (DREAM's `active` is a lower bound on "scheduler was doing useful
+//! work"), which is the correct choice for a utilisation metric. It is not a
+//! fabricated value: every microsecond counted is a microsecond a process
+//! actually ran.
 //!
 //! # Unit
 //!

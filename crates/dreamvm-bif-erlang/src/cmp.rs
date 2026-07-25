@@ -12,21 +12,15 @@
 //! `==` requires a separate helper that checks numeric coercion; see
 //! [`beam_eq`].
 //!
-//! ## OTP sources
+//! ## Arithmetic vs total-order comparison
 //!
-//! - `erts/emulator/beam/erl_bif_op.c` lines 93-131 (`sgt_2`, `sge_2`,
-//!   `slt_2`, `sle_2`, `seq_2`, `seqeq_2`).
-//! - `seq_2` (line 113): calls `eq(BIF_ARG_1, BIF_ARG_2)`, which is OTP's
-//!   loose equality (coerces numerics). `seqeq_2` (line 118): calls
-//!   `CMP_EQ(BIF_ARG_1, BIF_ARG_2)`, which is exact equality.
-//! - Ordering BIFs use `CMP_GT`, `CMP_GE`, `CMP_LT`, `CMP_LE` which
-//!   delegate to `erts_cmp(a, b, 0, 0)` -- ARITHMETIC comparison
-//!   (`exact == 0`), NOT the exact total term order. The difference is
-//!   observable only on numerically-equal integer/float pairs: `1 < 1.0`
-//!   is `false` because they compare equal arithmetically, whereas the
-//!   exact order (`erts_cmp_compound(.., 1, ..)`, used by maps /
-//!   `term_to_binary` / sort keys) applies an integer-before-float
-//!   tie-break. DREAM routes these BIFs through `Term::cmp_arith`.
+//! OTP's ordering BIFs use arithmetic comparison (`erts_cmp` with
+//! `exact == 0`), not the exact total term order. The difference is
+//! observable only on numerically-equal integer/float pairs: `1 < 1.0`
+//! is `false` because they compare equal arithmetically, whereas the
+//! exact order (used by maps, `term_to_binary`, and sort keys) applies an
+//! integer-before-float tie-break. DREAM routes these BIFs through
+//! `Term::cmp_arith`.
 
 use std::cmp::Ordering;
 use std::sync::OnceLock;

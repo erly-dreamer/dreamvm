@@ -7,8 +7,8 @@
 //!
 //! `term_to_binary/2` supports OTP's compression and minor-version options.
 //! `binary_to_term/2` supports `safe` and `used`, plus DREAM's
-//! `{max_term_depth, N}` and `{max_term_size, N}` limits. OTP's
-//! `erts/emulator/beam/external.c` is the behavioral authority.
+//! `{max_term_depth, N}` and `{max_term_size, N}` limits. OTP's external-term
+//! implementation is the behavioral authority.
 
 use dreamvm_bif_traits::ExportLookup;
 use dreamvm_error::Exception;
@@ -382,11 +382,18 @@ pub enum EncodeError {
     Encode,
 }
 
-/// Encode `term` to external-term-format bytes with `opts` -- the Rust-callable
+/// Encode `term` to external-term-format bytes with `opts`, the Rust-callable
 /// twin of `erlang:term_to_binary/2`, byte-identical for the same options.
 ///
 /// A caller holding an [`dreamvm_term::OffHeapTerm`] (the design's `OwnedTerm`)
 /// passes it directly; it derefs to `&Term`.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::DeterministicAndLocal`] when `opts` sets both
+/// `deterministic` and `local` (OTP rejects the combination with `badarg`),
+/// or [`EncodeError::Encode`] when the term cannot be encoded to the
+/// external term format.
 pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, EncodeError> {
     // OTP's post-parse mutual-exclusion (see `check_t2b_option_combo`).
     if opts.deterministic && opts.local {
@@ -1650,9 +1657,9 @@ mod tests {
     /// because DREAM's default map encoding is *already* canonical (the
     /// `dreamvm-term` sorted-map invariant), identical to the no-option form too.
     ///
-    /// This is the real ETF map-order parity contract (task #33): plain
+    /// This is the real ETF map-order parity contract: plain
     /// `term_to_binary` map order is unspecified in OTP (atom-id order for small
-    /// maps, HAMT-hash order for large -- neither reproducible across OTP node
+    /// maps, HAMT-hash order for large; neither reproducible across OTP node
     /// restarts), so the only order a caller can rely on across a DREAM/OTP
     /// boundary is `[deterministic]`. DREAM matches it exactly.
     ///

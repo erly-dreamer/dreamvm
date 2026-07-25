@@ -1,15 +1,14 @@
-//! `dreamvm:` module -- DREAM-native observability BIFs (NIF-3).
+//! `dreamvm:` module: DREAM-native observability BIFs.
 //!
 //! The `dreamvm:` namespace is first-party (not an OTP module): it exposes
-//! DREAM's own runtime introspection. NIF-3 adds `dreamvm:resource_info/0,1`, a
+//! DREAM's own runtime introspection. It adds `dreamvm:resource_info/0,1`, a
 //! live view of the NIF resource types registered via `#[resource]` and their
 //! host-process-wide live-instance counts (the count each type's allocations
-//! bumps at construction and decrements at drop -- see `dreamvm_resources`).
+//! bumps at construction and decrements at drop; see `dreamvm_resources`).
 //!
 //! This is a diagnostic surface, not a BEAM-compat one: there is no OTP
 //! `erlang:resource_info` to differentially match. It is a purely additive
-//! extension (CLAUDE.md: extensions are additive; pure-BEAM code never calls
-//! `dreamvm:*`).
+//! extension (pure-BEAM code never calls `dreamvm:*`).
 
 use dreamvm_bif_traits::{EnvOps, NativeSpawnError};
 use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
@@ -347,9 +346,9 @@ pub fn bif_dreamvm_native_types_0(env: &mut dyn EnvOps) -> Result<Term, Exceptio
 /// Fiber homes acknowledge body init before returning success. Their body runs
 /// on later scheduler slots while an off-scheduler bridge waits, so the
 /// scheduler thread never blocks. The daemon's pre-relocation boot phase is the
-/// one explicit exception: ADR 0033 forbids polling a fiber before the scheduler
-/// reaches its final OS thread, so boot-time fiber children acknowledge after
-/// pid/name/link creation and begin running after relocation.
+/// one explicit exception: the design forbids polling a fiber before the
+/// scheduler reaches its final OS thread, so boot-time fiber children
+/// acknowledge after pid/name/link creation and begin running after relocation.
 ///
 /// stability: experimental
 #[dreamvm_bif_macro::bif(

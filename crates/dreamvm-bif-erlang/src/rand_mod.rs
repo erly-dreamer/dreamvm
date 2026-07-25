@@ -1,36 +1,36 @@
 //! `rand:` module BIFs.
 //!
 //! `rand.beam` cannot be IR-lowered by DREAM (it uses `bs_get_float2`,
-//! opcode 118), so the public surface needs native implementations -- the
-//! user-module bodies would otherwise stay shadowed by `erlang:nif_error(undef)`
+//! opcode 118), so the public surface needs native implementations. Without
+//! them the user-module bodies would stay shadowed by `erlang:nif_error(undef)`
 //! load failures and earlier stubs that lied about their return shape.
 //!
 //! ## What this module ships
 //!
 //! Process-implicit API (stores state in `Process::rand_state`; writes `rand_seed`
 //! pdict key via `Process::pending_pdict_writes` drained by the interp):
-//! - `rand:seed/1`       -- seed-and-store via an `Alg` atom; returns a state().
-//! - `rand:seed/2`       -- seed-and-store via `(Alg, Seed)`; returns a state().
-//! - `rand:uniform/0`    -- next float in `[0.0, 1.0)`.
-//! - `rand:uniform/1`    -- next integer in `1..=N` (positive integer N).
-//! - `rand:normal/0`     -- standard normal N(0,1) draw.
-//! - `rand:normal/2`     -- N(mean, variance) draw.
-//! - `rand:export_seed/0` -- return the current process seed in export form.
+//! - `rand:seed/1` - seed-and-store via an `Alg` atom; returns a state().
+//! - `rand:seed/2` - seed-and-store via `(Alg, Seed)`; returns a state().
+//! - `rand:uniform/0` - next float in `[0.0, 1.0)`.
+//! - `rand:uniform/1` - next integer in `1..=N` (positive integer N).
+//! - `rand:normal/0` - standard normal N(0,1) draw.
+//! - `rand:normal/2` - N(mean, variance) draw.
+//! - `rand:export_seed/0` - return the current process seed in export form.
 //!
-//! - `rand:uniform_real/0` -- full-precision float in `(0.0, 1.0]`.
-//! - `rand:bytes/1`      -- a `binary()` of N uniformly distributed bytes.
-//! - `rand:jump/0`       -- jump the state by the algorithm's jump polynomial.
+//! - `rand:uniform_real/0` - full-precision float in `(0.0, 1.0]`.
+//! - `rand:bytes/1` - a `binary()` of N uniformly distributed bytes.
+//! - `rand:jump/0` - jump the state by the algorithm's jump polynomial.
 //!
 //! State-passing API (purely functional, no pdict write):
-//! - `rand:seed_s/1`     -- produce a fresh state from alg atom or state tuple.
-//! - `rand:seed_s/2`     -- produce a fresh state from `(Alg, Seed)`.
-//! - `rand:uniform_s/1`  -- returns `{Float, NewState}` from a state.
-//! - `rand:uniform_s/2`  -- returns `{Int, NewState}` from `(N, State)`.
-//! - `rand:uniform_real_s/1` -- `{Float, NewState}`, full-precision `(0.0,1.0]`.
-//! - `rand:bytes_s/2`    -- `{Binary, NewState}` of N random bytes.
-//! - `rand:jump/1`       -- `NewState` jumped from a state.
-//! - `rand:normal_s/1`   -- returns `{Float, NewState}`, standard normal N(0,1).
-//! - `rand:normal_s/3`   -- returns `{Float, NewState}`, N(mean, variance).
+//! - `rand:seed_s/1` - produce a fresh state from alg atom or state tuple.
+//! - `rand:seed_s/2` - produce a fresh state from `(Alg, Seed)`.
+//! - `rand:uniform_s/1` - returns `{Float, NewState}` from a state.
+//! - `rand:uniform_s/2` - returns `{Int, NewState}` from `(N, State)`.
+//! - `rand:uniform_real_s/1` - `{Float, NewState}`, full-precision `(0.0,1.0]`.
+//! - `rand:bytes_s/2` - `{Binary, NewState}` of N random bytes.
+//! - `rand:jump/1` - `NewState` jumped from a state.
+//! - `rand:normal_s/1` - returns `{Float, NewState}`, standard normal N(0,1).
+//! - `rand:normal_s/3` - returns `{Float, NewState}`, N(mean, variance).
 //!
 //! ## Algorithms
 //!

@@ -4,45 +4,42 @@
 //! Also hosts the per-VM cookie registry consulted by `get_cookie` and
 //! written by `set_cookie`.
 //!
-//! ## OTP sources
+//! ## halt semantics
 //!
-//! - `halt/0,1,2`: `erts/preloaded/src/erlang.erl` `halt/0,1,2`; the real
-//!   BIF body is `halt_2` in `erts/emulator/beam/bif.c`, which calls
-//!   `erts_halt(code, timeout)` (flush=true) or `erts_exit(code)`
-//!   (flush=false). OTP's halt bypasses all catch frames and does NOT run
-//!   the `init:stop` application-shutdown walk.
+//! OTP's `halt` bypasses all catch frames and does not run the `init:stop`
+//! application-shutdown walk.
 //!
-//!   The `flush` option is honoured: `flush=true` (the default for `halt/0`,
-//!   `halt/1`-integer, and `halt/2` unless `{flush,false}` is given) drains
-//!   pending io before the OS exit (OTP `exit()` flushes stdio + runs the
-//!   async-port drain via `system_cleanup`/`erts_exit_flush_async`);
-//!   `flush=false` exits immediately (OTP `_exit()`, no drain).
+//! The `flush` option is honoured: `flush=true` (the default for `halt/0`,
+//! `halt/1`-integer, and `halt/2` unless `{flush,false}` is given) drains
+//! pending io before the OS exit; `flush=false` exits immediately with no drain.
 //!
-//!   DREAM honours flush by routing the flush=true integer-status path
-//!   through the scheduler's halt-drain (the same `SchedulerIo::pending_halt`
-//!   channel `init:stop` uses, but *without* the application-shutdown walk).
-//!   The intercept lives in `dreamvm-interp`'s `dispatch_erlang_runtime_bif`
-//!   because only the interpreter holds the `ProcessBifCtx::halt_request`
-//!   handle to the scheduler. These BIF bodies remain the immediate-exit
-//!   fallthrough: they are reached for `flush=false`, `abort`, the slogan
-//!   form, and any off-slot caller (e.g. the daemon) that has no scheduler
-//!   drain to arm.
+//! DREAM honours flush by routing the flush=true integer-status path through
+//! the scheduler's halt-drain (the same `SchedulerIo::pending_halt` channel
+//! `init:stop` uses, but without the application-shutdown walk). The intercept
+//! lives in `dreamvm-interp`'s `dispatch_erlang_runtime_bif` because only the
+//! interpreter holds the `ProcessBifCtx::halt_request` handle to the scheduler.
+//! These BIF bodies remain the immediate-exit fallthrough: they are reached for
+//! `flush=false`, `abort`, the slogan form, and any off-slot caller (e.g. the
+//! daemon) that has no scheduler drain to arm.
 //!
-//! - `disconnect_node/1`: `erts/preloaded/src/erlang.erl` `disconnect_node/1`
-//!   delegates to `net_kernel:disconnect/1`. DREAM has no `net_kernel`; the
-//!   BIF reads the daemon-maintained node pool snapshot for the `false`
-//!   (not-connected) case and queues the disconnect for the event loop.
-//!   Self-disconnect and non-distributed returns `ignored`.
+//! ## disconnect_node
 //!
-//! - `set_cookie/{1,2}` / `get_cookie/{0,1}`: `erts/preloaded/src/erlang.erl`
-//!   delegates to `auth:set_cookie` / `auth:get_cookie`. DREAM has no
-//!   running `auth` gen_server; instead these BIFs write and read a
-//!   per-VM cookie store (a `RwLock<CookieStore>` in a `OnceLock`).
+//! OTP's `erlang:disconnect_node/1` delegates to `net_kernel:disconnect/1`.
+//! DREAM has no `net_kernel`; the BIF reads the daemon-maintained node pool
+//! snapshot for the `false` (not-connected) case and queues the disconnect for
+//! the event loop. Self-disconnect and non-distributed returns `ignored`.
+//!
+//! ## set_cookie / get_cookie
+//!
+//! OTP's `erlang:set_cookie/{1,2}` and `erlang:get_cookie/{0,1}` delegate to
+//! `auth:set_cookie` and `auth:get_cookie`. DREAM has no running `auth`
+//! gen_server; instead these BIFs write and read a per-VM cookie store (a
+//! `RwLock<CookieStore>` in a `OnceLock`).
 //!
 //! ## Cookie store design
 //!
-//! OTP's `auth` tracks a *default cookie* (applies to all nodes without an
-//! explicit entry) and per-node overrides.  DREAM mirrors this:
+//! OTP's `auth` tracks a default cookie (applies to all nodes without an
+//! explicit entry) and per-node overrides. DREAM mirrors this:
 //!
 //! - `DEFAULT_COOKIE`: the VM-wide default, read by `get_cookie/0` and
 //!   written by `set_cookie/1`.
@@ -291,15 +288,14 @@ pub struct ConnectedPeers {
 /// Snapshot the connected-peer pool for the break-menu distribution render.
 ///
 /// This is the layer-clean read hatch the scheduler's break-info renderer uses
-/// for the `d` key: the connected-node / dist-entry table is owned by the
+/// for the `d` key: the connected-node and dist-entry table is owned by the
 /// daemon-loop `DreamNode` (`dreamvm-node`, a higher layer the scheduler thread
-/// cannot depend on under ADR 0014 / the layer DAG), but the daemon already
-/// MIRRORS it into this per-VM pool store after every `poll_all` cycle so
-/// `erlang:nodes/{0,1,2}` can answer BEAM-side. `dreamvm_sched` (layer 7)
-/// already depends on this crate (layer 6), so it reads the mirror here rather
-/// than routing a redundant query back to the daemon -- and it is single-sourced
-/// with `nodes/0` by construction. On a non-distributed / escript VM the pool is
-/// empty, so both vectors are empty.
+/// cannot depend on), but the daemon already mirrors it into this per-VM pool
+/// store after every `poll_all` cycle so `erlang:nodes/{0,1,2}` can answer
+/// BEAM-side. `dreamvm_sched` already depends on this crate, so it reads the
+/// mirror here rather than routing a redundant query back to the daemon, and it
+/// is single-sourced with `nodes/0` by construction. On a non-distributed or
+/// escript VM the pool is empty, so both vectors are empty.
 ///
 /// Routes through [`current_or_fallback`]. The break-menu renderer in
 /// `dreamvm-sched` runs on the scheduler thread and may fire outside a normal
@@ -893,7 +889,7 @@ pub fn bif_setnode_2(node_name: Term, creation: Term) -> Result<Term, Exception>
     Err(Exception::badarg_no_interner())
 }
 
-/// Read the per-VM `is_alive` override (task #39b).
+/// Read the per-VM `is_alive` override.
 ///
 /// Replaces the prior `static IS_ALIVE_OVERRIDE: AtomicBool` global. The
 /// flag lives on the slot-scoped `VmRegistries`; off-slot callers (and
@@ -903,7 +899,7 @@ pub(crate) fn is_alive_override() -> bool {
     vm.is_alive.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Set the per-VM `is_alive` override (task #39b).
+/// Set the per-VM `is_alive` override.
 ///
 /// Replaces direct stores into the prior `static IS_ALIVE_OVERRIDE`. Test
 /// code uses this in place of `IS_ALIVE_OVERRIDE.store(...)`.
@@ -1353,7 +1349,7 @@ fn is_node_in_pool(node_name: &str) -> bool {
 ///
 /// Used by `bif_disconnect_node` to detect a self-disconnect attempt.
 /// Returns owned rather than `&'static str` because the underlying atom
-/// now lives behind a per-VM `RwLock` (task #39c).
+/// now lives behind a per-VM `RwLock`.
 fn local_node_name_str() -> String {
     live_node_atom()
         .map(|a| a.as_str().to_owned())

@@ -1016,10 +1016,10 @@ fn send_io_request_to_pid(
 /// Without this routing the device pid fell into `Device::Stdout`, so
 /// `io:format/3` to an open file wrote to stdout and left the file empty.
 ///
-/// **Critical correctness point (B-CT-IOFMT):** `Format` and `Args` are
-/// forwarded **UNEVALUATED** -- DREAM does NOT render them locally. OTP's
-/// io_server applies `io_lib:Func(Format, Args)` itself. Rendering BIF-side
-/// (the prior behaviour) diverged from C BEAM in two ways:
+/// Critical correctness point: `Format` and `Args` are forwarded unevaluated;
+/// DREAM does not render them locally. OTP's io_server applies
+/// `io_lib:Func(Format, Args)` itself. Rendering BIF-side (the prior behaviour)
+/// diverged from C BEAM in two ways:
 ///   1. A custom io_server that pattern-matches the function form (e.g. CT's
 ///      `test_server_gl:io_req/3` stripping a `["$tc_html", Fmt]` sentinel from
 ///      the unevaluated `Format`) never saw the shape it relies on.

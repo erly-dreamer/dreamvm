@@ -1,38 +1,86 @@
-//! BIF implementations for Erlang and closely related runtime modules.
+//! Implement the `erlang:` built-in functions (BIFs) and the closely related
+//! runtime modules (arithmetic, comparison, process, tracing, code loading,
+//! binary, Unicode, regular expressions, terminal, and zlib) for DREAM's BEAM
+//! runtime.
 //!
-//! This crate contains arithmetic, comparison, process, tracing, code-loading,
-//! binary, Unicode, regular-expression, terminal, and zlib operations used by
-//! DREAM's BEAM runtime. BIFs are registered by module/function/arity and
-//! resolved into a VM-local [`BifTable`] during startup.
+//! Most application authors do not call this crate directly. It is wired into
+//! the VM during startup: each BIF is registered by module, function, and
+//! arity, resolved into a VM-local [`BifTable`], and dispatched by the
+//! scheduler. The Rust-facing surface (such as [`phash2`] and
+//! [`term_to_external`]) is re-exported by the `dreamvm-native` facade.
 //!
-//! Most BIF bodies use `#[dreamvm_bif_macro::bif]`. The macro generates the
-//! scheduler wrapper, reduction-cost function, and link-time registration.
-//! Operations that require a process table or an [`Env`](dreamvm_bif_traits::Env)
-//! use the separate process-aware registries exported by this crate.
+//! ```no_run
+//! use dreamvm_bif_erlang::{BifTable, phash2, term_to_external, EncodeOptions};
+//! use dreamvm_term::Term;
 //!
-//! ## Runtime boundaries
+//! // The scheduler collects BIFs linked into the binary at startup.
+//! let _table = BifTable::new();
 //!
-//! The scheduler remains the owner of process state. Process-aware BIFs receive
-//! that state through explicit traits and tables rather than reaching into the
-//! interpreter. I/O-capable operations either return a trap for asynchronous
-//! work or use the runtime-owned host abstractions for their subsystem.
+//! // phash2 mirrors erlang:phash2/1 from native Rust code.
+//! let _h = phash2(&Term::int(42));
 //!
-//! Safe Rust is the default. Two modules contain narrowly scoped FFI under ADR
-//! 0021: `zlib_deflate_ffi` preserves live `deflateParams/3` stream semantics,
-//! and `wcwidth_ffi` uses the same host `wcwidth(3)` behavior as OTP's terminal
-//! code. The optional `c-pcre2` feature uses PCRE2 through its safe Rust wrapper
-//! for regex features the default backend cannot represent.
+//! // term_to_external mirrors erlang:term_to_binary/2.
+//! let _bytes = term_to_external(&Term::int(42), &EncodeOptions::default());
+//! ```
 //!
-//! ## Verification
+//! ## Background: the `erlang:` BIF set
 //!
-//! Unit and integration tests cover dispatch shape and local invariants. Oracle
-//! and differential tests compare BEAM-visible results with the OTP version
-//! pinned by `mise.toml`. Run `cargo test -p dreamvm-bif-erlang`; enable
-//! `c-pcre2` separately when changing the optional regex backend.
+//! In BEAM, a BIF (built-in function) is a primitive operation implemented by
+//! the runtime rather than Erlang source. The `erlang:` module is the central
+//! BIF set: arithmetic (`+/2`, `*/2`), term operations
+//! (`element/2`, `length/1`), process control (`spawn/3`, `link/1`,
+//! `monitor/2`), tracing, and many others. OTP ships them as a mix of C NIFs,
+//! `gc_bif` instructions inlined into bytecode, and Erlang fallbacks.
+//!
+//! This crate implements that BIF set (and the runtime modules that share its
+//! term, process, and resource machinery) in safe Rust. Each BIF is authored
+//! with the `#[dreamvm_bif_macro::bif]` attribute, which generates the registry
+//! shim, the reduction-cost function, and link-time registration. Three
+//! execution shapes exist: stateless BIFs (resolved through [`BifTable`]),
+//! process-aware BIFs (resolved through [`ProcessBifTable`], needing the caller
+//! pid or a mutable process table), and environment BIFs (needing the
+//! interpreter-owned [`Env`](dreamvm_bif_traits::Env)). Every path returns a
+//! `NativeOutcome`: a value, an exception, a trap, or a mailbox wait.
+//!
+//! ## Main entry points
+//!
+//! - [`BifTable`] collects link-time BIF registrations and resolves them into
+//!   VM-local dispatch indices.
+//! - [`ExportRegistry`] holds the typed seams used by code loading and native
+//!   import validation.
+//! - [`VmRegistries`] owns mutable per-VM state shared by scheduler threads
+//!   (prepared code, spawn defaults, cookies, tracing sessions, and more).
+//! - [`phash2`] and [`term_to_external`] are the Rust-callable twins of
+//!   `erlang:phash2/2` and external-term encoding.
+//!
+//! ## Related crates
+//!
+//! This crate is the largest member of the `dreamvm-bif-*` family, which
+//! implements the BEAM module BIF sets: `dreamvm-bif-maps`, `dreamvm-bif-lists`,
+//! `dreamvm-bif-file`, `dreamvm-bif-inet`, `dreamvm-bif-ssl`,
+//! `dreamvm-bif-crypto`, `dreamvm-bif-os-mon`, `dreamvm-bif-pg`, and others.
+//! `dreamvm-bif-traits` defines the runtime-neutral traits generated by the
+//! BIF macro; `dreamvm-bif-macro` is the attribute macro itself. Application
+//! authors should depend on `dreamvm-native` rather than this crate directly.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Safe Rust is the default; the crate uses `unsafe_code = "deny"`. Two modules
+//! open narrowly scoped, audited FFI blocks: `zlib_deflate_ffi` holds a live
+//! `libz-sys` stream so `zlib:deflateParams/3` can change a stream mid-flight
+//! without breaking byte identity with OTP, and `wcwidth_ffi` calls the host
+//! libc `wcwidth(3)` used by OTP's terminal code. The optional `c-pcre2`
+//! feature selects PCRE2 (via its safe Rust wrapper) for regex constructs the
+//! default backend cannot represent.
+//!
+//! The scheduler owns process state; process-aware BIFs receive it through
+//! explicit traits and tables rather than reaching into the interpreter.
+//! Distribution BIFs can queue connect, disconnect, node-flag, and
+//! `net_kernel:start` requests, but a higher runtime driver must service them.
 
 // Safe Rust is the default. The crate uses `unsafe_code = "deny"` so the two
-// ADR 0021 FFI modules can open only their own audited blocks. No other module
-// should contain unsafe code.
+// audited FFI modules can open only their own blocks. No other module should
+// contain unsafe code.
 
 mod arith;
 mod binary_mod;

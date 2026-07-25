@@ -11,29 +11,28 @@
 //! ## Why a thread-local access channel rather than `ProcessBifCtx`
 //! threading
 //!
-//! The [`crate::lifecycle`] and [`crate::trace`] BIFs are authored with
-//! the `#[bif]` macro (ADR 0003). That macro's generated wrappers do not
-//! carry a `ProcessBifCtx` reference into the body, and extending it to
-//! do so would invade every BIF crate. The thread-local keeps that constraint
-//! at the dispatch boundary. Cross-VM isolation follows from each VM installing
-//! its own `Arc<VmRegistries>`.
+//! The [`crate::lifecycle`] and [`crate::trace`] BIFs are authored with the
+//! `#[bif]` macro. That macro's generated wrappers do not carry a
+//! `ProcessBifCtx` reference into the body, and extending it to do so would
+//! invade every BIF crate. The thread-local keeps that constraint at the
+//! dispatch boundary. Cross-VM isolation follows from each VM installing its
+//! own `Arc<VmRegistries>`.
 //!
 //! ## Off-slot access
 //!
-//! The daemon's `seed_default_cookie` / `seed_node_alive` /
-//! `seed_live_node` calls take an explicit `&Arc<VmRegistries>` -- the
-//! daemon gets it from `Scheduler::vm_registries()`. This means
-//! pre-slot seeds write into the scheduler's actual Arc. Daemon queues and
-//! snapshots likewise use APIs that accept an explicit VM handle.
+//! The daemon's `seed_default_cookie`, `seed_node_alive`, and
+//! `seed_live_node` calls take an explicit `&Arc<VmRegistries>`: the daemon
+//! gets it from `Scheduler::vm_registries()`. This means pre-slot seeds write
+//! into the scheduler's actual Arc. Daemon queues and snapshots likewise use
+//! APIs that accept an explicit VM handle.
 //!
 //! ## What is NOT in here
 //!
 //! The per-VM socket-delivery registry (`SocketDeliveryRegistry`) and the
 //! per-VM async-BIF attribution state (`AsyncBifVmState`) live in
-//! `dreamvm-resources` (layer 5), not on this struct -- those modules already
-//! live there, and the `Scheduler` owns one `Arc` of each alongside the
-//! `Arc<VmRegistries>` here, installing all three into thread-locals at slot
-//! start.
+//! `dreamvm-resources`, not on this struct. Those modules already live there,
+//! and the `Scheduler` owns one `Arc` of each alongside the `Arc<VmRegistries>`
+//! here, installing all three into thread-locals at slot start.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -660,7 +659,7 @@ impl VmRegistries {
         Self::with_spawn_defaults(Arc::new(SpawnDefaultsStore::new()))
     }
 
-    /// Record the construction-time test capability tags for this VM (ADR 0036).
+    /// Record the construction-time test capability tags for this VM.
     /// Called once during scheduler construction with the same set that built
     /// the BIF table. Idempotent per tag.
     pub fn set_test_capabilities(&self, tags: &[&'static str]) {
@@ -672,8 +671,8 @@ impl VmRegistries {
         }
     }
 
-    /// Whether test capability `tag` is enabled on this VM (ADR 0036). Used by
-    /// the introspection paths so a capability-gated BIF reports as present only
+    /// Whether test capability `tag` is enabled on this VM. Used by the
+    /// introspection paths so a capability-gated BIF reports as present only
     /// on a VM that enabled its tag.
     #[must_use]
     pub fn has_test_capability(&self, tag: &str) -> bool {

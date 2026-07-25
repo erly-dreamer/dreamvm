@@ -3,35 +3,34 @@
 //! `erlang:system_profile(ProfilerPid, Options)` registers a profiler process
 //! that receives `{profile, ...}` messages when the requested activities occur.
 //! The config store + the `system_profile/0,2` BIFs live in [`crate::trace`];
-//! this module is the *emitter* -- it reads the registered target via
+//! this module is the emitter: it reads the registered target via
 //! [`crate::trace::system_profile_target`] and delivers the profile messages to
 //! the profiler process. The scheduler (`dreamvm-sched`) calls these emit
 //! helpers at the process- and scheduler-activity transition points.
 //!
 //! ## Message shapes (OTP, pinned to 29.0.1)
 //!
-//! `runnable_procs` (`erts/emulator/beam/erl_trace.c::profile_runnable_proc`,
-//! `TUPLE5`):
+//! `runnable_procs` (`profile_runnable_proc`, `TUPLE5`):
 //!
 //! ```text
 //! {profile, Pid, Activity, {Module, Function, Arity} | 0, Ts}
 //! ```
 //!
-//! `Activity` is `active` (a previously-inactive process became runnable /
+//! `Activity` is `active` (a previously-inactive process became runnable or
 //! scheduled in) or `inactive` (a running process was scheduled out and is no
 //! longer runnable). The 4th element is the process's current `{M,F,A}` or the
 //! integer `0` when no current MFA is known.
 //!
-//! `scheduler` (`erts/emulator/beam/erl_trace.c::profile_scheduler`, `TUPLE6`):
+//! `scheduler` (`profile_scheduler`, `TUPLE6`):
 //!
 //! ```text
 //! {profile, scheduler, SchedulerId, Activity, NoOfActiveSchedulers, Ts}
 //! ```
 //!
 //! `Ts` is the timestamp in the configured form (default `{MegaSecs, Secs,
-//! MicroSecs}` -- OTP's `erts_system_profile_ts_type` defaults to
-//! `ERTS_TRACE_FLG_NOW_TIMESTAMP`, `erl_process.c:450`). `monotonic_timestamp`
-//! and `strict_monotonic_timestamp` options select the integer / `{Mono,
+//! MicroSecs}`; OTP's `erts_system_profile_ts_type` defaults to
+//! `ERTS_TRACE_FLG_NOW_TIMESTAMP`). `monotonic_timestamp` and
+//! `strict_monotonic_timestamp` options select the integer and `{Mono,
 //! Unique}` forms, reusing the same timestamp builder as the trace surface.
 //!
 //! ## Timestamp is mandatory in the profile tuple

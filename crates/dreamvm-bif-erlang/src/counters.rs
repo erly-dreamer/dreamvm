@@ -1,18 +1,16 @@
-//! `counters:` module BIFs (v0.5 B4).
+//! `counters:` module BIFs.
 //!
 //! Phoenix LiveView's HEEx engine calls `counters:new/2`, `counters:get/2`,
-//! and `counters:add/3` on every template-compile / diff pass
+//! and `counters:add/3` on every template-compile and diff pass
 //! (`phoenix_live_view/engine.ex`). Without them no LiveView `render`
 //! completes. This module implements the full public `counters` surface.
 //!
 //! ## OTP semantics
 //!
-//! `counters` is a fixed-size array of 64-bit signed counters
-//! (`erts/preloaded/src/counters.erl`,
-//! `erts/emulator/beam/erl_bif_counters.c`):
+//! `counters` is a fixed-size array of 64-bit signed counters:
 //!
 //! - Counters are 64-bit signed integers, initialised to zero.
-//! - `add`/`sub`/`put` wrap around at overflow / underflow (two's-complement
+//! - `add`/`sub`/`put` wrap around at overflow or underflow (two's-complement
 //!   modulo 2^64).
 //! - Indexes are one-based; a counter array of size N holds counters 1..N.
 //! - `new(Size, Opts)` returns an opaque `counters_ref()`:
@@ -23,7 +21,7 @@
 //! ## DREAM representation
 //!
 //! OTP's two backends (`atomics` and `write_concurrency`) differ only in their
-//! concurrency / read-consistency tradeoffs; the *value* semantics are
+//! concurrency and read-consistency tradeoffs; the value semantics are
 //! identical (a counters object is a counters object). DREAM backs both with a
 //! single representation: a `CountersResource` holding a `Vec<AtomicI64>`,
 //! stored as a `Repr::Resource` term.
@@ -32,13 +30,14 @@
 //! `{atomics, Resource}` or `{write_concurrency, Resource}`. Erlang code that
 //! pattern-matches the tag, passes the ref between processes, or stores it in
 //! ETS sees the same two-tuple OTP produces. The inner `reference()` is a
-//! DREAM `Repr::Resource` rather than a magic ref -- an additive extension that
+//! DREAM `Repr::Resource` rather than a magic ref, an additive extension that
 //! pure-BEAM code never inspects (the ref is opaque in OTP too).
 //!
 //! Atomics give correct behaviour under the future multi-scheduler (today DREAM
 //! is single-scheduler, but `AtomicI64` costs nothing extra and keeps the
-//! invariant honest). No `unsafe` here; the crate is `unsafe_code = "deny"` with
-//! one audited FFI module (`zlib_deflate_ffi`, ADR 0021), not this one.
+//! invariant consistent). No `unsafe` here; the crate is
+//! `unsafe_code = "deny"` with one audited FFI module (`zlib_deflate_ffi`), not
+//! this one.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -212,10 +211,9 @@ fn incr_arg(t: &Term) -> Result<i64, Exception> {
 /// Decode a *decrement* argument for `sub/3`, returning the bit pattern of
 /// `-Decr`.
 ///
-/// OTP `counters:sub/3` (`erts/preloaded/src/counters.erl:171`) computes
-/// `Incr = -Decr` with arbitrary precision, then applies the `add` path's
-/// `get_incr` range (`-2^63 .. 2^64-1`). A `Decr` whose negation falls outside
-/// that range is `badarg`.
+/// OTP `counters:sub/3` computes `Incr = -Decr` with arbitrary precision, then
+/// applies the `add` path's `get_incr` range (`-2^63 .. 2^64-1`). A `Decr` whose
+/// negation falls outside that range is `badarg`.
 fn decr_arg(t: &Term) -> Result<i64, Exception> {
     // Fast path: a small-integer decrement negates within i64 (small ints are
     // i61-bounded, so `-n` never overflows), skipping the per-call `BigInt`.

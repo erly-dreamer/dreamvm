@@ -1,13 +1,8 @@
-//! `erlang:decode_packet/3` -- HTTP / line / sized packet decoding.
+//! `erlang:decode_packet/3`: HTTP, line, and sized packet decoding.
 //!
 //! OTP exposes a BIF that parses out one "packet" from the head of a binary
 //! buffer per protocol grammar. This module reproduces the OTP grammar for
 //! all packet types OTP supports.
-//!
-//! OTP source: `erts/emulator/beam/erl_bif_port.c` (`decode_packet_3`),
-//! `erts/emulator/beam/packet_parser.c` (`packet_get_length`,
-//! `packet_parse_http`), `erts/emulator/beam/packet_parser.h`
-//! (`packet_get_body`).
 //!
 //! ## Return shape
 //!
@@ -19,9 +14,9 @@
 //! - `Rest`: the remaining buffer after the consumed packet.
 //! - `{more, N}`: more bytes needed, where `N` is the projected total packet
 //!   length when known (`packet_sz > bin_sz`), else the atom `undefined`
-//!   (`packet_sz == 0`). OTP source: `erl_bif_port.c:1560-1568`.
+//!   (`packet_sz == 0`).
 //! - `{error, invalid}`: a malformed packet. OTP returns `{error, invalid}`
-//!   whenever `packet_get_length` or `packet_parse` returns `< 0`.
+//!   whenever the length or parse step fails.
 //!
 //! ## The two-phase OTP model
 //!
@@ -35,7 +30,7 @@
 //! ## OTP semantics: `http` vs `http_bin`
 //!
 //! OTP's `packet_callback_args.string_as_bin` selects the string encoding used
-//! by `http_bld_string` (`erl_bif_port.c:1275-1291`):
+//! by `http_bld_string`:
 //!
 //! - `http_bin` / `httph_bin` (`string_as_bin = 1`): unknown methods and all
 //!   URI fields / header values / header onames emitted as **binaries**.

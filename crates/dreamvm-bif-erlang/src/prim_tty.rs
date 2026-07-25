@@ -1,56 +1,55 @@
-//! `prim_tty` NIF surface (v0.6, Phase 1 of the interactive shell path).
+//! `prim_tty` NIF surface.
 //!
-//! Implements the synchronous half of OTP's
-//! `erts/emulator/nifs/common/prim_tty_nif.c` NIF table so that
-//! `prim_tty.beam` (kernel/src/prim_tty.erl) can be driven from
-//! Erlang without raising `error:undef` at every NIF stub.
+//! Implements the synchronous half of OTP's `prim_tty` NIF table so that
+//! `prim_tty.beam` (`kernel/src/prim_tty.erl`) can be driven from Erlang
+//! without raising `error:undef` at every NIF stub.
 //!
-//! ## Scope (Phase 1)
+//! ## Synchronous NIFs
 //!
 //! Implemented natively:
 //!
-//! - `tty_create/1`        -- opens a TTY handle resource for the given fd
-//! - `tty_init/2`          -- snapshots existing termios and applies raw mode
-//! - `tty_is_open/2`       -- fd liveness probe
-//! - `tty_window_size/1`   -- TIOCGWINSZ via `rustix::termios::tcgetwinsize`
-//! - `tty_encoding/1`      -- returns `utf8` (DREAM is UTF-8 internally)
-//! - `setlocale/1`         -- probes LC_CTYPE for UTF-8
-//! - `tty_select/2`        -- registers reader interest and arms a
+//! - `tty_create/1` - opens a TTY handle resource for the given fd
+//! - `tty_init/2` - snapshots existing termios and applies raw mode
+//! - `tty_is_open/2` - fd liveness probe
+//! - `tty_window_size/1` - TIOCGWINSZ via `rustix::termios::tcgetwinsize`
+//! - `tty_encoding/1` - returns `utf8` (DREAM is UTF-8 internally)
+//! - `setlocale/1` - probes LC_CTYPE for UTF-8
+//! - `tty_select/2` - registers reader interest and arms a
 //!   one-shot readability watcher (tokio task awaiting
 //!   `AsyncFd::readable()`) that delivers `{select, TTY, Ref,
-//!   ready_input}` to the reader process via `native_message_inbox` -- the
+//!   ready_input}` to the reader process via `native_message_inbox`, the
 //!   `enif_select(ERL_NIF_SELECT_READ)` equivalent.
-//! - `write_nif/2`         -- iovec write to the TTY fd
-//! - `read_nif/3`          -- ONE synchronous non-blocking read,
+//! - `write_nif/2` - iovec write to the TTY fd
+//! - `read_nif/3` - one synchronous non-blocking read,
 //!   mirroring the C NIF: `{ok, Binary}` on data, `{ok, <<>>}` on
 //!   EAGAIN/EINTR (both re-arm the select watcher before returning),
 //!   `{error, closed}` on EOF/EIO (no re-arm). The read never blocks
 //!   (fd is `O_NONBLOCK` from `tty_init/2`), so no scheduler trap is
 //!   needed and the reader process stays responsive to `disable` /
 //!   `stop` messages.
-//! - `sizeof_wchar/0`      -- returns 4 (Unix glibc/musl)
-//! - `isprint/1`           -- POSIX printability test (libc-equivalent via
+//! - `sizeof_wchar/0` - returns 4 (Unix glibc/musl)
+//! - `isprint/1` - POSIX printability test (libc-equivalent via
 //!   Rust's `char::is_alphanumeric` family)
-//! - `wcwidth/1`           -- single-codepoint terminal width
-//! - `wcswidth/1`          -- list-of-codepoints terminal width
+//! - `wcwidth/1` - single-codepoint terminal width
+//! - `wcswidth/1` - list-of-codepoints terminal width
 //!
-//! Phase 2 -- terminfo NIFs backed by the pure-Rust `terminfo` crate:
+//! Terminfo NIFs backed by the pure-Rust `terminfo` crate:
 //!
-//! - `setupterm_nif/0` -- loads the system terminfo entry for the `TERM`
+//! - `setupterm_nif/0` - loads the system terminfo entry for the `TERM`
 //!   env var into a process-global `OnceLock`. Returns `ok` on success,
 //!   `{error, {no_term, _}}` when `TERM` is unset or the entry cannot be
-//!   found / parsed.
-//! - `tigetnum_nif/1` -- numeric capability lookup by short name (e.g.
+//!   found or parsed.
+//! - `tigetnum_nif/1` - numeric capability lookup by short name (e.g.
 //!   `"co\0"` -> `{ok, 80}`); returns `{error, undefined}` if the
 //!   capability is not present or terminfo not loaded.
-//! - `tigetflag_nif/1` -- boolean capability lookup; returns `true` /
+//! - `tigetflag_nif/1` - boolean capability lookup; returns `true` /
 //!   `false`.
-//! - `tigetstr_nif/1` -- string capability lookup; returns `{ok, Binary}`
+//! - `tigetstr_nif/1` - string capability lookup; returns `{ok, Binary}`
 //!   on hit, `false` on miss (matches OTP's NULL-return semantics).
-//! - `tinfo_nif/0` -- metadata map; structurally valid but bool/num/str
-//!   lists are empty (no consumer on the boot path needs the contents --
+//! - `tinfo_nif/0` - metadata map; structurally valid but bool/num/str
+//!   lists are empty (no consumer on the boot path needs the contents,
 //!   only the introspection example in `io_ansi:tinfo/0` doc).
-//! - `tputs_nif/2` -- expand a terminfo parameterised string via
+//! - `tputs_nif/2` - expand a terminfo parameterised string via
 //!   `terminfo::expand` with up to 9 numeric parameters. Returns
 //!   `{ok, Binary}`.
 //!

@@ -1,4 +1,4 @@
-//! Microstate accounting (msacc) -- per-scheduler thread-state timing.
+//! Microstate accounting (msacc): per-scheduler thread-state timing.
 //!
 //! OTP's microstate accounting tracks, per VM thread, how long the thread
 //! spends in each of a small set of *states* (`emulator`, `gc`, `sleep`, ...).
@@ -11,11 +11,7 @@
 //! [#{type => scheduler, id => 1, counters => #{emulator => Ns, gc => Ns, ...}}, ...]
 //! ```
 //!
-//! OTP source: `erts/emulator/beam/erl_msacc.{c,h}` (the state set + the
-//! gather/reset machinery), `erts/emulator/beam/bif.c::system_flag_2` (the
-//! `am_microstate_accounting` enable/disable/reset switch).
-//!
-//! # The faithful subset DREAM accounts
+//! # The subset DREAM accounts
 //!
 //! DREAM emits one record for every total normal scheduler, including an
 //! offline scheduler under `+S N:M`. OTP additionally reports its dirty,
@@ -26,28 +22,27 @@
 //! fixed total rather than the online count.
 //!
 //! OTP's default (non-extended) build defines 7 states:
-//! `aux`, `check_io`, `emulator`, `gc`, `other`, `port`, `sleep`
-//! (`erl_msacc.h:61-67`). DREAM's scheduler run-loop maps cleanly onto a
-//! subset of these; the rest have no DREAM analogue and are *omitted* rather
-//! than fabricated as bogus zero counters (the BEAM-compat discipline: flag
-//! loud, never fabricate -- a fake `check_io => 0` would misrepresent a poll
-//! thread DREAM does not run). The stock `msacc` library consumes the
-//! `counters` map dynamically (`maps:fold` / `maps:map` over whatever keys are
-//! present -- `lib/runtime_tools/src/msacc.erl:308-426`), so omitting states
-//! is consumed correctly: percentages are computed over the present keys.
+//! `aux`, `check_io`, `emulator`, `gc`, `other`, `port`, `sleep`. DREAM's
+//! scheduler run-loop maps cleanly onto a subset of these; the rest have no
+//! DREAM analogue and are omitted rather than fabricated as bogus zero
+//! counters (a fake `check_io => 0` would misrepresent a poll thread DREAM
+//! does not run). The stock `msacc` library consumes the `counters` map
+//! dynamically (`maps:fold` and `maps:map` over whatever keys are present),
+//! so omitting states is consumed correctly: percentages are computed over
+//! the present keys.
 //!
 //! DREAM accounts these five, measured at the scheduler slot boundary:
 //!
-//! - [`MsaccState::Emulator`] -- time running BEAM code in the dispatch slot
+//! - [`MsaccState::Emulator`] - time running BEAM code in the dispatch slot
 //!   (the `Dispatcher::run` span, already wall-clocked as `slot_elapsed`).
-//! - [`MsaccState::Gc`] -- time in a GC sweep (`gc_minor`/`gc_major`, the
+//! - [`MsaccState::Gc`] - time in a GC sweep (`gc_minor`/`gc_major`, the
 //!   `gc_elapsed` span).
-//! - [`MsaccState::Aux`] -- time in the per-slot scheduler drains (timers,
+//! - [`MsaccState::Aux`] - time in the per-slot scheduler drains (timers,
 //!   signal wakeups, async-io delivery, dist inbox, host ops, cross-scheduler
 //!   inbox): the scheduler's auxiliary bookkeeping around the dispatch.
-//! - [`MsaccState::Sleep`] -- time parked idle (`park_until_next_timer` /
+//! - [`MsaccState::Sleep`] - time parked idle (`park_until_next_timer` /
 //!   `park_for_io`): the scheduler waiting for work.
-//! - [`MsaccState::Other`] -- catch-all for the remaining `run_one` overhead
+//! - [`MsaccState::Other`] - catch-all for the remaining `run_one` overhead
 //!   not attributed to the four states above.
 //!
 //! Omitted (no faithful DREAM source):

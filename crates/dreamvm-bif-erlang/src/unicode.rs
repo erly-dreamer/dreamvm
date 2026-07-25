@@ -5,21 +5,17 @@
 //! exceptions when DREAM autoloads `unicode.beam` without supplying the
 //! native bindings. The wrappers (`characters_to_list/1`,
 //! `characters_to_binary/1`, ...) catch the undef and re-raise via
-//! `erlang:error/3` carrying their argument list -- which makes
-//! `unicode:characters_to_list/2` the FIRST primitive on Elixir's boot path
+//! `erlang:error/3` carrying their argument list, which makes
+//! `unicode:characters_to_list/2` the first primitive on Elixir's boot path
 //! (called from `string:to_integer/1` via `elixir:parse_otp_release/0`).
 //!
 //! DREAM provides native implementations of the chardata conversion BIFs.
-//! The model is "flatten chardata to a list of codepoints" -- the same
-//! contract as OTP's `unicode_string_to_charlist` and friends.
+//! The model is "flatten chardata to a list of codepoints", the same contract
+//! as OTP's `unicode_string_to_charlist` and friends.
 //!
-//! ## OTP sources
-//!
-//! - `lib/stdlib/src/unicode.erl` -- the wrapper module.
-//! - `erts/emulator/nifs/common/erl_unicode_nif.c` -- the NIF bodies.
-//! - The chardata grammar lives in `unicode.erl`'s type spec:
-//!   `chardata() = charlist() | unicode_binary()`,
-//!   `charlist() = maybe_improper_list(char() | unicode_binary() | charlist(),
+//! The chardata grammar lives in `unicode.erl`'s type spec:
+//! `chardata() = charlist() | unicode_binary()`,
+//! `charlist() = maybe_improper_list(char() | unicode_binary() | charlist(),
 //!                 unicode_binary() | [])`.
 
 use dreamvm_error::Exception;

@@ -1,10 +1,8 @@
-//! `prim_buffer` NIF surface (v0.6).
+//! `prim_buffer` NIF surface.
 //!
-//! OTP's `prim_buffer` module is a mutable byte buffer backed by a C NIF
-//! (`erts/preloaded/src/prim_buffer.erl` +
-//! `erts/emulator/nifs/common/prim_buffer_nif.c`). It exists to break out
-//! buffering logic from NIF/driver code, and is the substrate under
-//! `file:read_line/1` and other buffered I/O paths.
+//! OTP's `prim_buffer` module is a mutable byte buffer backed by a C NIF. It
+//! exists to break out buffering logic from NIF and driver code, and is the
+//! substrate under `file:read_line/1` and other buffered I/O paths.
 //!
 //! DREAM wraps the buffer state in a `Mutex<Vec<u8>>` behind a
 //! `Repr::Resource` term. The Mutex is required by `ErasedResource`'s
@@ -25,10 +23,6 @@
 //! | `prim_buffer:find_byte_index/2`| `find_nif`         |
 //! | `prim_buffer:try_lock/1`       | `trylock_nif`      |
 //! | `prim_buffer:unlock/1`         | `unlock_nif`       |
-//!
-//! OTP sources:
-//! - `erts/preloaded/src/prim_buffer.erl`
-//! - `erts/emulator/nifs/common/prim_buffer_nif.c`
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};

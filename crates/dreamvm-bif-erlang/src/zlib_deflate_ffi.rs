@@ -1,25 +1,24 @@
 //! Raw libz-sys `z_stream` for the stateful `zlib:deflate*` path.
 //!
-//! OTP's `zlib:deflateParams/3` changes the compression level/strategy on a
-//! LIVE `z_stream` (its NIF calls the C `deflateParams` directly), so the
-//! pre- and post-change output chunks form ONE inflatable stream. There is no
-//! safe Rust wrapper for that exact operation:
+//! `zlib:deflateParams/3` changes the compression level or strategy on a live
+//! `z_stream`, so the pre- and post-change output chunks form one inflatable
+//! stream. No safe Rust wrapper provides that exact operation:
 //!
 //! - `flate2::Compress::set_level` over the C `zlib` backend calls
 //!   `deflateParams` with `next_out == NULL` (the state after `compress_vec`),
-//!   which zlib rejects with `Z_STREAM_ERROR` -- flate2 then *panics*.
+//!   which zlib rejects with `Z_STREAM_ERROR`, and flate2 then panics.
 //! - flate2's pure-Rust `zlib-rs` backend's `set_level` works, but its deflate
-//!   output is NOT byte-identical to OTP's zlib on larger inputs, which would
-//!   break the non-negotiable `compress`/`gzip`/`zip` byte-identity guard.
+//!   output is not byte-identical to OTP's zlib on larger inputs, which would
+//!   break the required `compress`/`gzip`/`zip` byte-identity guard.
 //!
-//! So this module drives a `z_stream` directly via libz-sys -- the SAME C zlib
-//! flate2's `zlib` feature already links -- giving control of `next_out` while
+//! So this module drives a `z_stream` directly via libz-sys, the same C zlib
+//! flate2's `zlib` feature already links, giving control of `next_out` while
 //! keeping streaming deflate output byte-identical to OTP.
 //!
-//! This is **necessary-FFI unsafe** per ADR 0021 (no safe wrapper for the exact
-//! op; isolated to one audited module), NOT perf-unsafe (ADR 0009). The
-//! `#[allow(unsafe_code)]` below covers ONLY this module; the rest of the crate
-//! is safe Rust under `unsafe_code = "deny"` (see `Cargo.toml`).
+//! This is narrowly scoped, audited FFI: no safe wrapper exists for the exact
+//! operation, so it is isolated to this one module. The `#[allow(unsafe_code)]`
+//! below covers only this module; the rest of the crate is safe Rust under
+//! `unsafe_code = "deny"` (see `Cargo.toml`).
 //!
 //! ## Safety model
 //!
@@ -28,20 +27,17 @@
 //!   its own internal allocator (it null-checks those fields and substitutes
 //!   `zcalloc`/`zcfree`; it never calls the zeroed pointers). We never
 //!   materialise a typed `z_stream` value (which would form invalid null `fn`
-//!   pointers) -- every field is read/written through the raw pointer.
-//! - The heap allocation gives a STABLE address, which `deflateInit2_` requires:
+//!   pointers); every field is read or written through the raw pointer.
+//! - The heap allocation gives a stable address, which `deflateInit2_` requires:
 //!   it stores a back-pointer (`state->strm = strm`) that must stay valid for the
 //!   stream's life. Moving a `RawDeflate` only moves the `Box` pointer, not the
 //!   heap `z_stream`, so the back-pointer stays valid.
 //! - `deflateEnd` runs exactly once, in `Drop`, freeing zlib's internal state.
 //! - `next_in`/`next_out` only point at borrowed slices for the duration of a
 //!   single FFI call and are reset to NULL afterwards; no dangling pointer
-//!   survives a call. A bad level/strategy/windowBits is a clean zlib error
-//!   return (`Err(())` -> `{error, ...}` at the BIF layer), never memory-unsafe.
-//!
-//! OTP source: `erts/emulator/nifs/common/zlib_nif.c` (`zlib_deflateParams`,
-//! `zlib_codec`), `erts/preloaded/src/zlib.erl` (`deflateParams/3` does
-//! `deflate(Z, <<>>, sync)` then the param-change NIF).
+//!   survives a call. A bad level, strategy, or windowBits is a clean zlib error
+//!   return (`Err(())` becomes `{error, ...}` at the BIF layer), never memory
+//!   unsafety.
 #![allow(unsafe_code)]
 
 use std::mem::{MaybeUninit, size_of};
@@ -54,12 +50,12 @@ use libz_sys::{
     zlibVersion,
 };
 
-/// zlib `memLevel` -- OTP's `?DEFAULT_MEMLEVEL` (`zlib.erl`). Load-bearing for
+/// zlib `memLevel`. Mirrors OTP's `?DEFAULT_MEMLEVEL`; required for
 /// byte-identity with OTP.
 const DEFAULT_MEM_LEVEL: c_int = 8;
 
 /// zlib `windowBits` for the default zlib (header + Adler-32) format, used by
-/// `deflateInit/1,2` -- OTP's `?DEFAULT_WBITS`.
+/// `deflateInit/1,2`. Mirrors OTP's `?DEFAULT_WBITS`.
 pub(crate) const DEFAULT_WINDOW_BITS: c_int = 15;
 
 /// `Z_DEFAULT_COMPRESSION` (-1). OTP's `arg_level(default)`; zlib maps it to
