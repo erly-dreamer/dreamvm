@@ -54,8 +54,20 @@ by rustls; DREAM cannot pause the client connector at its own ClientHello. It
 does not support DTLS, TLS 1.2 renegotiation, manual ticket export/replay, or
 0-RTT early data. Post-handshake key updates and exporters are available, with
 two backend edges: rustls makes `ssl:update_keys(Socket, write)` request a peer
-update too, and DREAM declines legacy non-canonical `ssl:prf/5` inputs. See the
-[`dreamvm-bif-ssl` scope](crates/dreamvm-bif-ssl.md) for the exact boundary.
+update too, and DREAM declines legacy non-canonical `ssl:prf/5` inputs.
+
+`ssl:connection_information/1,2` does not report `session_id`. OTP answers a
+32-byte value there -- its default `middlebox_comp_mode` keeps the legacy
+session id even on TLS 1.3 -- but rustls exposes no accessor for the negotiated
+id. DREAM omits the key rather than answering an empty binary that would read
+as a real value.
+
+`ssl:update_keys/2` on a TLS 1.2 socket is a deliberate deviation rather than a
+gap: OTP 29 crashes the calling process, while DREAM returns
+`{error, not_supported}` and leaves the connection usable.
+
+See the [`dreamvm-bif-ssl` scope](crates/dreamvm-bif-ssl.md) for the exact
+boundary.
 
 ### Non-Unix spawned-port options
 

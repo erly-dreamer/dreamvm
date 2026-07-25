@@ -116,6 +116,12 @@ The following differences are confirmed and remain work:
   though both return `ok`. DREAM declines the legacy non-canonical `prf/5`
   form, and returns `notsup` for TLS 1.2 multi- or empty-export requests where
   OTP crashes its caller.
+- **`connection_information/1,2` omits `session_id`.** OTP reports 32 bytes
+  (default `middlebox_comp_mode = true` keeps the legacy session id, TLS 1.3
+  included, per `ssl_session:legacy_session_id/1`). rustls keeps the negotiated
+  id in private handshake state with no public accessor, so DREAM leaves the
+  key out -- the shape `peer_cert` already uses -- rather than answering `<<>>`,
+  which would read as a real value. Closing this needs a rustls accessor.
 - **TLS 1.2 renegotiation is absent.** TLS 1.3 correctly returns `notsup`, but
   OTP can renegotiate a TLS 1.2 connection and rustls cannot.
 - **Manual ticket export and replay are absent.** DREAM does not deliver OTP's
@@ -131,6 +137,15 @@ These items must stay visible in the compatibility matrix and user-facing
 limitations until executable parity tests close them. Returning a loud error
 is preferable to silent success, but it is still a difference when OTP
 succeeds.
+
+One difference is deliberate rather than outstanding work. `update_keys/2` on a
+TLS 1.2 socket returns `{error, not_supported}` and leaves the connection
+usable, where OTP 29 exits the calling process: OTP does not version-guard the
+call despite documenting it as TLS-1.3-only, so the request reaches
+`tls_sender`, which rejects it and crashes the `gen_statem` caller. DREAM's
+resilience discipline prefers the typed error. The deviation is pinned by
+`ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`
+and reported upstream.
 
 ## Boundaries
 
