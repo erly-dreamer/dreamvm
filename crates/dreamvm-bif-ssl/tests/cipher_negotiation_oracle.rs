@@ -80,6 +80,20 @@ fn ok(table: &BifTable, func: &str, arity: u32, args: &[Term]) -> Term {
     call(table, func, arity, args).unwrap_or_else(|e| panic!("ssl:{func}/{arity} raised {e}"))
 }
 
+/// Dispatch a call that must raise, returning the reason term.
+///
+/// Separate from `call` because that helper only renders atom reasons, and the
+/// reasons here are tuples.
+fn raised_reason(table: &BifTable, func: &str, arity: u32, args: &[Term]) -> Term {
+    let bif_ref = table
+        .lookup("ssl", func, arity)
+        .unwrap_or_else(|| panic!("ssl:{func}/{arity} must be registered in BifTable"));
+    match table.dispatch(bif_ref, args) {
+        Err(e) => e.value,
+        Ok(other) => panic!("ssl:{func}/{arity} must raise, returned {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // suite_to_str/1 + suite_to_openssl_str/1 -- OTP 29.0.1 verified
 // ---------------------------------------------------------------------------
@@ -391,12 +405,18 @@ fn eccs_reports_rustls_backed_set_and_tls13_error() {
     assert_eq!(ok(&table, "eccs", 0, &[]), want.clone());
     assert_eq!(ok(&table, "eccs", 1, &[atom("tlsv1.2")]), want);
 
-    // OTP: ssl:eccs('tlsv1.3') -> {error, {badarg, not_sup_in, 'tlsv1.3'}}
-    // (TLS 1.3 negotiates curves via supported_groups, not the ECC extension).
-    let got = ok(&table, "eccs", 1, &[atom("tlsv1.3")]);
-    let want_err = Term::tuple(vec![
-        atom("error"),
-        Term::tuple(vec![atom("badarg"), atom("not_sup_in"), atom("tlsv1.3")]),
-    ]);
-    assert_eq!(got, want_err);
+    // TLS 1.3 negotiates curves through `supported_groups`, not the ECC
+    // extension, so OTP has no answer to give. It *raises* rather than
+    // returning an error tuple: the clause body is `erlang:error/1`, so a
+    // caller writing `Curves = ssl:eccs(V)` gets an exception, never a term it
+    // would have to inspect.
+    //
+    // Probed against the `mise.toml`-pinned OTP 29:
+    //   ssl:eccs('tlsv1.3') -> RAISED error:{badarg,not_sup_in,'tlsv1.3'}
+    //   ssl:eccs(bogus)     -> RAISED error:{badarg,bogus}
+    let want_reason = Term::tuple(vec![atom("badarg"), atom("not_sup_in"), atom("tlsv1.3")]);
+    assert_eq!(
+        raised_reason(&table, "eccs", 1, &[atom("tlsv1.3")]),
+        want_reason
+    );
 }
