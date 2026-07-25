@@ -521,6 +521,101 @@ fn chardata_accepts_bigint_codepoint() {
 }
 
 #[test]
+fn field_width_below_precision_is_an_error_for_s_c_and_tilde() {
+    // OTP's `io_lib_format:string/6` and `char/5` guard their last clause on
+    // `F >= P` (OTP 29.0 `io_lib_format.erl:959` and `:1046`) and have no
+    // clause for a narrower field, so the call raises `badarg`. `~~` routes
+    // through `char/5` too.
+    assert!(
+        matches!(
+            format("~3.5s", &[atom("abcde")]),
+            Err(erly_io_lib::IoLibError::FieldWidthBelowPrecision {
+                control: 's',
+                width: 3,
+                precision: 5,
+            })
+        ),
+        "~3.5s must be an error, not a rendered string"
+    );
+    assert!(
+        matches!(
+            format("~3.5c", &[i(97)]),
+            Err(erly_io_lib::IoLibError::FieldWidthBelowPrecision {
+                control: 'c',
+                width: 3,
+                precision: 5,
+            })
+        ),
+        "~3.5c must be an error, not a rendered string"
+    );
+    assert!(
+        matches!(
+            format("~3.5~", &[]),
+            Err(erly_io_lib::IoLibError::FieldWidthBelowPrecision { control: '~', .. })
+        ),
+        "~3.5~ must be an error, not a rendered string"
+    );
+    // The `-` only sets the adjustment; the width stays below the precision.
+    assert!(
+        matches!(
+            format("~-3.5s", &[atom("abcde")]),
+            Err(erly_io_lib::IoLibError::FieldWidthBelowPrecision { control: 's', .. })
+        ),
+        "~-3.5s must be an error"
+    );
+    // `*`-supplied width and precision reach the same clause.
+    assert!(
+        matches!(
+            format("~*.*s", &[i(3), i(5), atom("abcde")]),
+            Err(erly_io_lib::IoLibError::FieldWidthBelowPrecision { control: 's', .. })
+        ),
+        "~*.*s with width 3 precision 5 must be an error"
+    );
+
+    // Regression guard: the valid neighbours must keep rendering. A field
+    // wider than the precision truncates to the precision and right-pads to
+    // the field; `F == P` is the clamp clause.
+    assert_eq!(format("~5.3s", &[atom("abcde")]).unwrap(), "  abc");
+    assert_eq!(format("~5.3c", &[i(97)]).unwrap(), "  aaa");
+    assert_eq!(format("~5.3~", &[]).unwrap(), "  ~~~");
+    assert_eq!(format("~-5.3s", &[atom("abcde")]).unwrap(), "abc  ");
+    assert_eq!(format("~5.5s", &[atom("abcde")]).unwrap(), "abcde");
+    assert_eq!(format("~.5s", &[atom("abcde")]).unwrap(), "abcde");
+    assert_eq!(format("~.5c", &[i(97)]).unwrap(), "aaaaa");
+}
+
+#[test]
+fn left_adjusted_newline_field_is_an_error() {
+    // `io_lib_format:newline/4` (OTP 29.0 `io_lib_format.erl:1052`) has a
+    // `right` clause only, and `field_width/3` (`:259-262`) has already
+    // turned the leading `-` into `left` by the time it is called, so
+    // `~-5n` raises `badarg`.
+    assert!(
+        matches!(
+            format("~-5n", &[]),
+            Err(erly_io_lib::IoLibError::LeftAdjustedNewline)
+        ),
+        "~-5n must be an error, not five newlines"
+    );
+    assert!(
+        matches!(
+            format("~*n", &[i(-5)]),
+            Err(erly_io_lib::IoLibError::LeftAdjustedNewline)
+        ),
+        "~*n with a negative width must be an error"
+    );
+
+    // Regression guards. `-0` is not negative, so `field_width/3` classifies
+    // it as `right` and the zero-repeat render stands.
+    assert_eq!(format("~5n", &[]).unwrap(), "\n\n\n\n\n");
+    assert_eq!(format("~n", &[]).unwrap(), "\n");
+    assert_eq!(format("~0n", &[]).unwrap(), "");
+    assert_eq!(format("~-0n", &[]).unwrap(), "");
+    // The precision is ignored by `newline/4`, not rejected.
+    assert_eq!(format("~5.3n", &[]).unwrap(), "\n\n\n\n\n");
+}
+
+#[test]
 fn ports_render_with_two_fields() {
     // OTP prints a port as `#Port<ChannelNo.Number>` -- two fields, both
     // unsigned (`erl_printf_term.c::print_term` PORT_DEF: `port_channel_no`,

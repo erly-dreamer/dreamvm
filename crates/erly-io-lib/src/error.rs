@@ -75,6 +75,24 @@ pub enum IoLibError {
     /// iolist arguments are rejected to prevent stack overflows.
     #[error("chardata list nesting depth {depth} exceeded the hard cap of {cap}")]
     ChardataDepthExceeded { depth: usize, cap: usize },
+
+    /// A `~s`, `~c` or `~~` directive carried a field width smaller than its
+    /// precision. OTP's `io_lib_format:string/6` and `char/5` guard their
+    /// last clause on `F >= P` and offer no clause below it, so the call
+    /// raises `badarg` rather than rendering something.
+    #[error("`~{control}` field width {width} is smaller than precision {precision}")]
+    FieldWidthBelowPrecision {
+        control: char,
+        width: i32,
+        precision: i32,
+    },
+
+    /// `~n` carried a left-adjusting (negative) field width. OTP's
+    /// `io_lib_format:newline/4` has a `right` clause only, and
+    /// `field_width/3` has already turned the leading `-` into `left` by the
+    /// time it is reached, so `~-5n` raises `badarg`.
+    #[error("`~n` does not accept a left-adjusted field width")]
+    LeftAdjustedNewline,
 }
 
 impl IoLibError {

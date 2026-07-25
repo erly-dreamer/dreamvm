@@ -527,6 +527,34 @@ output_hex = "313233343536373839303132333435363738393031323334353637383930"
 args_etf_hex = "836E0D00D20A3F4EEEE073C3F60FE98E01"
 
 [[entry]]
+description = "field vs precision: ~5.3s truncates then pads"
+kind = "format"
+format = "[~5.3s]"
+output_hex = "5B20206162635D"
+args_etf_hex = "836C000000016B000561626364656A"
+
+[[entry]]
+description = "field vs precision: ~-5.3s left-adjusts"
+kind = "format"
+format = "[~-5.3s]"
+output_hex = "5B61626320205D"
+args_etf_hex = "836C000000016B000561626364656A"
+
+[[entry]]
+description = "field vs precision: ~5.3c repeats then pads"
+kind = "format"
+format = "[~5.3c]"
+output_hex = "5B20206161615D"
+args_etf_hex = "836B000161"
+
+[[entry]]
+description = "newline: ~-0n is right-adjusted, not left"
+kind = "format"
+format = "[~-0n]"
+output_hex = "5B5D"
+args_etf_hex = "836A"
+
+[[entry]]
 description = "write: local port renders two fields"
 kind = "write"
 format = "-"

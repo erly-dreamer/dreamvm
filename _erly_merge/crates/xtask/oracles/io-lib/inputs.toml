@@ -504,6 +504,40 @@ format = "-"
 args_source = "123456789012345678901234567890"
 
 # ---------------------------------------------------------------------------
+# Field width against precision
+#
+# `io_lib_format:string/6` and `char/5` only have clauses for `F >= P`; a
+# narrower field is a badarg, which an oracle cannot capture. These pin the
+# valid neighbours the error arm sits next to, so a future clause change
+# cannot quietly widen or narrow it. `~-0n` is the boundary that decides
+# whether `~n` errors at all: `field_width/3` classifies -0 as right.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "field vs precision: ~5.3s truncates then pads"
+kind = "format"
+format = "[~5.3s]"
+args_source = "[\"abcde\"]"
+
+[[input]]
+description = "field vs precision: ~-5.3s left-adjusts"
+kind = "format"
+format = "[~-5.3s]"
+args_source = "[\"abcde\"]"
+
+[[input]]
+description = "field vs precision: ~5.3c repeats then pads"
+kind = "format"
+format = "[~5.3c]"
+args_source = "[$a]"
+
+[[input]]
+description = "newline: ~-0n is right-adjusted, not left"
+kind = "format"
+format = "[~-0n]"
+args_source = "[]"
+
+# ---------------------------------------------------------------------------
 # Local ports
 #
 # There is no source literal for a port, so each case builds one from its

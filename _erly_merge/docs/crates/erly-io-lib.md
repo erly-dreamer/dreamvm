@@ -56,7 +56,14 @@ A single sans-io crate exposing:
   `io_lib:write/2`: depth-limited `~w` form. `depth < 0` means
   unlimited; `depth == 0` renders `"..."`.
 - A typed `IoLibError` for malformed format strings, argument
-  count/type mismatches, and unsupported directives.
+  count/type mismatches, unsupported directives, and field
+  specifications OTP has no clause for. The last group is where OTP
+  itself raises `badarg` from a failed function-clause match rather
+  than from an explicit check: a `~s`/`~c`/`~~` field width below its
+  precision (`FieldWidthBelowPrecision`, `io_lib_format:string/6` and
+  `char/5` guard on `F >= P`) and a left-adjusted `~n` field
+  (`LeftAdjustedNewline`, `newline/4` has a `right` clause only).
+  Rendering those rather than erroring would be coercion.
 
 `~w` and `~p` render every `Term` variant: integers, floats,
 atoms (quoted per `erl_scan` rules), tuples, lists (proper and
@@ -189,7 +196,7 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
 
 ## Test strategy
 
-**`tests/api.rs`** (24 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (26 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported
@@ -197,17 +204,27 @@ directives, `BadPrecision` variants (`~e`/`~f`/`~g`/`~b`),
 `BadModifierArgument` (`~*` with non-integer), rejected `Binary`
 prefix for `~x`/`~X`, `FieldValueOverflow` on out-of-range field
 widths, and `ChardataDepthExceeded` on deeply nested iolist args.
+The two clause-shaped errors, `FieldWidthBelowPrecision` and
+`LeftAdjustedNewline`, are each tested alongside their valid
+neighbours -- `~5.3s` and `~-0n` render, `~3.5s` and `~-5n` do not --
+because the whole risk in that pair is drawing the line one case
+wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (87 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (91 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte
 equality with the OTP-produced reference output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
 includes the `t` modifier (`~tc` unicode codepoint, `~ts` UTF-8
 binary decode), `*` precision (`~.*f`, `~.*e`, `~.*g`), literal pad
-char (`~5..0s`), bit-binary rendering via `~w`/`~p`, and local-port
-rendering via `write`/`~w`/`~p`. Regenerate with
+char (`~5..0s`), bit-binary rendering via `~w`/`~p`, local-port
+rendering via `write`/`~w`/`~p`, and the field-width-against-precision
+cases that neighbour `FieldWidthBelowPrecision`. Regenerate with
 `cargo xtask gen-io-lib-oracle`.
+
+The oracle cannot cover the error side of any of this: the probe
+captures what OTP rendered, and a `badarg` renders nothing. Those
+cases live in `tests/api.rs` against OTP source clauses instead.
 
 A port has no Erlang source literal, so the port inputs build their
 term from V4_PORT_EXT bytes via `binary_to_term/1`; the probe

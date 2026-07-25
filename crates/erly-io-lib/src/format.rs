@@ -274,10 +274,10 @@ fn render_control(
     let c = spec.control;
     match c {
         '~' => {
-            out.push_str(&char_field('~', spec));
+            out.push_str(&char_field('~', spec)?);
         }
         'n' => {
-            out.push_str(&newline_field(spec));
+            out.push_str(&newline_field(spec)?);
         }
         'i' => {
             // Ignore the next argument.
@@ -291,12 +291,12 @@ fn render_control(
             } else {
                 ((code & 0xFF) as u8) as char
             };
-            out.push_str(&char_field(ch, spec));
+            out.push_str(&char_field(ch, spec)?);
         }
         's' => {
             let arg = take_arg(args, arg_idx, 's')?;
             let s = string_arg(arg, spec.unicode)?;
-            out.push_str(&string_field(&s, spec));
+            out.push_str(&string_field(&s, spec)?);
         }
         'w' => {
             let arg = take_arg(args, arg_idx, 'w')?;
@@ -575,13 +575,13 @@ fn term_pad(chars: &[char], len: i32, f: i32, p: i32, pad: char, adjust: Adjust)
 }
 
 /// `io_lib_format:string/6`.
-fn string_field(s: &str, spec: &Spec) -> String {
+fn string_field(s: &str, spec: &Spec) -> Result<String, IoLibError> {
     if spec.width.is_none() && spec.precision.is_none() {
-        return s.to_owned();
+        return Ok(s.to_owned());
     }
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len() as i32;
-    match (spec.width, spec.precision) {
+    Ok(match (spec.width, spec.precision) {
         (None, None) => unreachable!("handled before char collection"),
         (Some(f), None) => string_field_pad(&chars, f, n, spec.pad, spec.adjust),
         (None, Some(p)) => string_field_pad(&chars, p, n, spec.pad, Adjust::Left),
@@ -601,9 +601,14 @@ fn string_field(s: &str, spec: &Spec) -> String {
                 string_field_pad(&chars, f, n, spec.pad, spec.adjust)
             }
         }
-        // f < p: OTP guard requires F >= P; treat as the f==p clamp.
-        (Some(f), Some(_)) => string_field_pad(&chars, f, n, spec.pad, spec.adjust),
-    }
+        (Some(width), Some(precision)) => {
+            return Err(IoLibError::FieldWidthBelowPrecision {
+                control: spec.control,
+                width,
+                precision,
+            });
+        }
+    })
 }
 
 fn string_field_pad(chars: &[char], f: i32, n: i32, pad: char, adjust: Adjust) -> String {
@@ -622,23 +627,31 @@ fn truncate(chars: &[char], n: i32) -> String {
 }
 
 /// `io_lib_format:char/5`.
-fn char_field(c: char, spec: &Spec) -> String {
-    match (spec.width, spec.precision) {
+fn char_field(c: char, spec: &Spec) -> Result<String, IoLibError> {
+    Ok(match (spec.width, spec.precision) {
         (None, None) => c.to_string(),
         (Some(f), None) => repeat_char(c, f),
         (None, Some(p)) => repeat_char(c, p),
         (Some(f), Some(p)) if f >= p => {
             adjust_string(repeat_char(c, p), f - p, spec.pad, spec.adjust)
         }
-        (Some(f), Some(_)) => repeat_char(c, f),
-    }
+        (Some(width), Some(precision)) => {
+            return Err(IoLibError::FieldWidthBelowPrecision {
+                control: spec.control,
+                width,
+                precision,
+            });
+        }
+    })
 }
 
-/// `io_lib_format:newline/4`.
-fn newline_field(spec: &Spec) -> String {
-    match spec.width {
-        None => "\n".to_string(),
-        Some(f) => repeat_char('\n', f),
+/// `io_lib_format:newline/4`. The precision is ignored, as OTP ignores it;
+/// a left adjustment has no clause at all.
+fn newline_field(spec: &Spec) -> Result<String, IoLibError> {
+    match (spec.width, spec.adjust) {
+        (None, _) => Ok("\n".to_string()),
+        (Some(f), Adjust::Right) => Ok(repeat_char('\n', f)),
+        (Some(_), Adjust::Left) => Err(IoLibError::LeftAdjustedNewline),
     }
 }
 
