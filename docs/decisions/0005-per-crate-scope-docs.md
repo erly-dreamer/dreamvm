@@ -46,6 +46,10 @@ The doc declares, at minimum:
 - **Status.** Not started / in progress / ready / shipped.
 - **Milestone.** v0.1, v0.2, etc. Separate line.
 
+The Status and Milestone lines, and the fixed heading list above, are
+retired by the 2026-07-25 amendment at the end of this ADR; the
+content requirements survive.
+
 The doc is not a ceremony. It is the artifact that lets a future
 contributor tell whether a crate is ready, what "ready" means, and
 whether their PR keeps it that way.
@@ -61,6 +65,9 @@ whether their PR keeps it that way.
   the alternative being "complete" as a moving goalpost.
 
 ## Template
+
+Superseded by the 2026-07-25 amendment below; kept for the record.
+Do not copy it for a new crate -- read a recent scope doc instead.
 
 ```markdown
 # dreamvm-<name>
@@ -115,20 +122,60 @@ Sans-io / sync-only / async-permitted / inherits from ADR NNNN.
 
 ## Release-readiness checklist
 
-When the implementing work for a milestone lands and the
-maintainer is about to bump `Status:` from `in progress` to
-`ready`, walk this checklist:
+Before declaring a crate ready for a milestone it ships into, walk
+this checklist:
 
-- Every Definition-of-done bullet is either shipped or moved to
-  Open questions / future work with a one-line rationale.
-- Every Out-of-scope entry is classified as out-of-domain or
+- Every deliverable the doc commits to is either shipped or moved to
+  open questions / future work with a one-line rationale.
+- Every out-of-scope entry is classified as out-of-domain or
   deferred (with engineering reason). Deferred entries have a
   specific engineering reason that is **not** "no internal consumer
   yet" and **not** "we will get to it later."
-- Every item the Scope section claims about the public API
-  actually exists (functions named, error variants reachable).
-- The Performance budget bullets describe what was measured.
+- Every item the doc claims about the public API actually exists
+  (functions named, error variants reachable).
+- Where the crate carries a measured performance bound, the doc
+  describes what was measured. A crate with no benchmark says
+  nothing rather than inventing a budget.
 - Open questions reflect the post-implementation state.
 
 The release-readiness walk applies to every milestone the crate
 ships into, not just the first.
+
+## Amendments
+
+**Required content, not required headings; readiness labels retired
+(added 2026-07-25).**
+
+The Decision above mandated a fixed section list and a literal
+template including `Status:` and `Milestone:` lines and a
+`## Performance budget` heading. A deliberate workspace-wide rewrite
+retired that shape: readiness labels and milestone narration rotted
+faster than the code they described, and
+`docs/stewardship/documentation.md` names milestone and readiness
+narration as a smell in docs a reader consults to understand current
+behaviour. Provenance lives in git history, `CHANGELOG.md`, and the
+annotated tags.
+
+What this ADR requires now:
+
+- Scope docs declare **content**, not headings. Every doc still says
+  what the crate is, what is in scope, what is out (classified as
+  out-of-domain or deferred-with-engineering-reason), its runtime
+  stance, and how it is verified. The heading names and order are the
+  author's call -- most docs land on Purpose ... Verification.
+- **No `Status:` line and no `Milestone:` line.** A scope doc
+  describes what the crate does today. `Layer: N` stays: it is a
+  structural fact `cargo xtask check-layers` mirrors.
+- **A `## Performance budget` section only where a budget exists** --
+  a workload, a bound, and the benchmark that measured it. Crates
+  with no measured bound omit the section rather than carrying an
+  empty template stanza. `docs/stewardship/performance-bar.md`
+  governs when a budget is required at all.
+
+The substance requirements are unchanged and still binding: the
+out-of-scope classification rules, the invalid-deferral-reason rules,
+and the release-readiness walk. Only the ceremony was dropped.
+
+A finding that a scope doc "is missing its `Status:` line,
+`Milestone:` line, or `## Performance budget` section" is, on its own,
+not a defect under this ADR.

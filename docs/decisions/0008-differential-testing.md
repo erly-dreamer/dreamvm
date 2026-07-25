@@ -190,3 +190,33 @@ actively sanctions the existing curated entries in the `dreamvm-jiffy`
 and `dreamvm-distribution` oracles (community-NIF semantics and
 handshake nonces respectively), which must carry the `curated` tag +
 reason once their generators adopt this shape.
+
+**Transitive discharge satisfies the Required tier for a
+re-implementation (added 2026-07-25).**
+
+A crate can be Required-tier -- its output observable from a `.beam`
+file -- and still have no oracle of its own, because it is a second
+implementation of a surface another crate already oracles against C
+BEAM. `dreamvm-jit-cranelift` is the case in hand: it re-implements
+what `dreamvm-interp` executes, and it is checked by an
+interpreter-versus-JIT equivalence suite rather than a JIT-specific
+captured oracle.
+
+That discharge is valid, under two conditions:
+
+1. The crate it composes with carries a Required-tier oracle against
+   C BEAM covering the same behaviour.
+2. The equivalence suite proves the crate under test *actually ran*.
+   Equivalence is vacuous if the candidate silently fell back to the
+   already-oracled implementation, so every equivalence case asserts
+   the intended path was entered -- for the JIT, that the candidate
+   compiled and activated natively.
+
+Where both hold, do not add a second captured oracle: it re-proves the
+composed crate's oracle at real maintenance cost and gives two files
+that must be regenerated in lockstep. The scope doc of a crate
+discharging transitively says so, and names the oracle it leans on.
+
+This does not widen the Optional tier. A crate whose behaviour is
+BEAM-observable and is *not* a re-implementation of an oracled surface
+still owes its own oracle.

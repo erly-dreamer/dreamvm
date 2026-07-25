@@ -212,7 +212,7 @@ expensive mistakes.
 
 - **Forking an identity type.** Atoms, pids, refs, ports, node names
   live in `erly-symbols`. DREAM's `dreamvm-term::AtomIndex` *wraps*
-  the canonical `erly_symbols::AtomId` with in-VM packing; it does
+  the canonical `erly_symbols::Atom` with in-VM packing; it does
   not redefine identity (ADR 0004).
 - **Treating the design braindumps (`~/projects/dreamvm-docs/`) as
   authoritative for current implementation state.** The workspace
