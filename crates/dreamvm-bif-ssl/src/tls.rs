@@ -5425,13 +5425,17 @@ fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
     // `client_random` / `server_random` (OTP's `security_info/1` set, returned
     // only by `/2` with an explicit key list -- and unavailable from rustls, so
     // DREAM resolves them to `undefined` there).
+    //
+    // Also absent, but here OTP DOES report it: `session_id`. rustls exposes no
+    // public accessor for the negotiated legacy session id, so DREAM omits the
+    // key rather than fabricating one; see `conn_info_item` for the full
+    // reasoning and `docs/known-limitations.md` for the user-facing note.
     let keys = [
         "protocol",
         "session_resumption",
         "selected_cipher_suite",
         "sni_hostname",
         "server_name_indication",
-        "session_id",
     ];
     keys.iter()
         .filter_map(|k| conn_info_item(k, info))
@@ -5534,12 +5538,33 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
             None => undef(),
         },
         "server_name_indication" => return None,
-        // TLS 1.3 dropped session IDs (RFC 8446 appendix C.4); TLS 1.2 session
-        // IDs are not captured from rustls post-handshake (rustls does not
-        // expose them via the public API). Return `<<>>` matching OTP's
-        // post-TLS-1.3 behaviour.
-        // OTP: `{session_id, SessionId}` from `ssl_gen_statem:connection_info/1`.
-        "session_id" => Term::binary(Vec::new()),
+        // `session_id` is NOT answered. OTP's default is `middlebox_comp_mode =
+        // true` (`lib/ssl/src/ssl_session.erl:legacy_session_id/1`), under which
+        // `legacy_session_id/0` is `crypto:strong_rand_bytes(32)` and
+        // `ssl_gen_statem:connection_info/1` reports that 32-byte value as
+        // `{session_id, SessionId}`. Only `middlebox_comp_mode => false` yields
+        // an empty id.
+        //
+        // There is no TLS version under which OTP's default answer is `<<>>`. A
+        // loopback probe against OTP 29.0.1 returns 32 bytes from BOTH
+        // `connection_information/1` and `/2`, on BOTH 'tlsv1.2' AND 'tlsv1.3':
+        // TLS 1.3 did retire the session id as a resumption handle (RFC 8446
+        // appendix D.4), but it keeps sending a random 32-byte legacy id for
+        // middlebox compatibility, and OTP reports exactly that. Reasoning about
+        // TLS 1.3 in isolation is what produced the earlier `<<>>` here.
+        //
+        // rustls 0.23 keeps the negotiated legacy session id in private
+        // handshake state and exposes no public accessor for it (neither on the
+        // connection types nor on `server::ClientHello`), so DREAM cannot read
+        // the real value. Answering `<<>>` would be a fabricated value dressed
+        // as a real one -- a caller comparing session ids across connections
+        // would see every DREAM connection as identical. Omitting the key is the
+        // honest shape, and the same one `peer_cert` already uses below:
+        // `connection_information(S, [session_id])` returns `{ok, []}` and the
+        // `/1` key set leaves it out.
+        //
+        // Recorded in `docs/known-limitations.md`.
+        "session_id" => return None,
         // OTP does NOT include `peer_cert` in `connection_information/1,2` --
         // the peer cert is reached only via `ssl:peercert/1`. A
         // `connection_information(S, [peer_cert])` therefore returns `{ok, []}`
@@ -6621,28 +6646,42 @@ pub fn bif_eccs_0() -> Result<Term, Exception> {
 
 /// `ssl:eccs(Version) -> [named_curve()]`
 ///
-/// OTP supports `eccs('tlsv1.2')` / `eccs('tlsv1.1')` / `eccs(tlsv1)` and
-/// rejects `'tlsv1.3'` with `{error, {badarg, not_sup_in, 'tlsv1.3'}}` (ECC
-/// curve negotiation is subsumed by the `supported_groups` extension in 1.3).
-/// DREAM mirrors that: `'tlsv1.2'` returns the curve set; `'tlsv1.3'` returns
-/// the OTP error tuple; other versions raise `function_clause`.
+/// `'tlsv1.2'` / `'tlsv1.1'` / `tlsv1` (and the DTLS spellings, which OTP maps
+/// onto their TLS equivalents) return the curve set. Everything else *raises* --
+/// `eccs/1` never returns an error tuple:
 ///
-/// OTP: `lib/ssl/src/ssl.erl:eccs/1` (lines 3179-3189).
+/// - `'tlsv1.3'` raises `error:{badarg, not_sup_in, 'tlsv1.3'}` (ECC curve
+///   negotiation is subsumed by the `supported_groups` extension in TLS 1.3).
+/// - any other term raises `error:{badarg, Other}`, carrying the caller's own
+///   argument. OTP's final clause matches ANY term, so a non-atom argument
+///   raises `{badarg, Other}` as well -- it is not a `function_clause`.
+///
+/// The distinction matters: callers write `try ssl:eccs(V) catch
+/// error:{badarg, _} -> ... end`, so returning the tuple as a value or raising
+/// `function_clause` both send them down the wrong branch.
+///
+/// OTP: `lib/ssl/src/ssl.erl:eccs/1`:
+/// ```erlang
+/// eccs('tlsv1.3') -> erlang:error({badarg, not_sup_in, 'tlsv1.3'});
+/// eccs(Other)     -> erlang:error({badarg, Other}).
+/// ```
 #[dreamvm_bif_macro::bif(module = "ssl", name = "eccs", arity = 1, cost = 3)]
 pub fn bif_eccs_1(version_term: Term) -> Result<Term, Exception> {
+    let badarg_other =
+        || Exception::error(Term::tuple(vec![atom_term("badarg"), version_term.clone()]));
     let ReprView::Atom(a) = version_term.view() else {
-        return Err(function_clause());
+        return Err(badarg_other());
     };
     match a.atom().as_str() {
         "tlsv1.2" | "tlsv1.1" | "tlsv1" | "dtlsv1.2" | "dtlsv1" => Ok(rebuild_list(
             DREAM_ECCS.iter().map(|c| atom_term(c)).collect(),
         )),
-        "tlsv1.3" => Ok(error_tuple(Term::tuple(vec![
+        "tlsv1.3" => Err(Exception::error(Term::tuple(vec![
             atom_term("badarg"),
             atom_term("not_sup_in"),
             atom_term("tlsv1.3"),
         ]))),
-        _ => Err(function_clause()),
+        _ => Err(badarg_other()),
     }
 }
 
