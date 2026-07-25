@@ -11,6 +11,12 @@ fn atom(s: &str) -> Term {
     Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
 }
 
+/// Smoke test over the shortest-round-trip float path. The authority for
+/// these values is the differential oracle -- every value here also appears
+/// in `tests/fixtures/io_lib_oracle.toml` as a `~w` entry, alongside the
+/// notation boundaries and the subnormal/finite extremes this list does not
+/// reach. Keep it as the fast signal when a float change breaks something
+/// obvious; do not treat it as the coverage.
 #[test]
 fn floats_shortest() {
     for (v, want) in [

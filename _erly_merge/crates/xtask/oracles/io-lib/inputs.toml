@@ -195,6 +195,139 @@ kind = "format"
 format = "~w"
 args_source = "[<<1, 2, 255>>]"
 
+# ---------------------------------------------------------------------------
+# Shortest round-trip floats (~w / write)
+#
+# `~w`, `~p` and `write` all funnel through `fwrite_g_shortest`, the port of
+# OTP's shortest-round-trip float printer. It is the one rendering path where
+# a wrong digit is invisible to a property test against our own model, so it
+# is pinned here rather than only in tests/api.rs. Cases cluster on the
+# decisions the algorithm makes: how many digits are needed, and whether the
+# result comes out fixed or scientific. Note that 1.0e15 goes scientific
+# while the longer 123456789012345.0 does not -- the choice follows the
+# shortest representation, not the magnitude.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "float: zero"
+kind = "format"
+format = "~w"
+args_source = "[0.0]"
+
+[[input]]
+description = "float: negative zero keeps its sign"
+kind = "format"
+format = "~w"
+args_source = "[-0.0]"
+
+[[input]]
+description = "float: one"
+kind = "format"
+format = "~w"
+args_source = "[1.0]"
+
+[[input]]
+description = "float: exactly representable fraction"
+kind = "format"
+format = "~w"
+args_source = "[2.75]"
+
+[[input]]
+description = "float: negative"
+kind = "format"
+format = "~w"
+args_source = "[-2.5]"
+
+[[input]]
+description = "float: one tenth is not exact"
+kind = "format"
+format = "~w"
+args_source = "[0.1]"
+
+[[input]]
+description = "float: large positive exponent"
+kind = "format"
+format = "~w"
+args_source = "[1.0e10]"
+
+[[input]]
+description = "float: small negative exponent"
+kind = "format"
+format = "~w"
+args_source = "[1.5e-10]"
+
+[[input]]
+description = "float: integral value goes scientific"
+kind = "format"
+format = "~w"
+args_source = "[100000.0]"
+
+[[input]]
+description = "float: nine integral digits stay fixed"
+kind = "format"
+format = "~w"
+args_source = "[123456789.0]"
+
+[[input]]
+description = "float: fifteen integral digits stay fixed"
+kind = "format"
+format = "~w"
+args_source = "[123456789012345.0]"
+
+[[input]]
+description = "float: 1.0e15 goes scientific despite being shorter"
+kind = "format"
+format = "~w"
+args_source = "[1.0e15]"
+
+[[input]]
+description = "float: seventeen integral digits go scientific"
+kind = "format"
+format = "~w"
+args_source = "[12345678901234567.0]"
+
+[[input]]
+description = "float: 1.0e-4 renders fixed"
+kind = "format"
+format = "~w"
+args_source = "[0.0001]"
+
+[[input]]
+description = "float: 1.0e-5 renders scientific"
+kind = "format"
+format = "~w"
+args_source = "[1.0e-5]"
+
+[[input]]
+description = "float: just under the 1.0e-4 fixed boundary"
+kind = "format"
+format = "~w"
+args_source = "[9.999999999999999e-5]"
+
+[[input]]
+description = "float: largest finite double"
+kind = "format"
+format = "~w"
+args_source = "[1.7976931348623157e308]"
+
+[[input]]
+description = "float: smallest normal double"
+kind = "format"
+format = "~w"
+args_source = "[2.2250738585072014e-308]"
+
+[[input]]
+description = "float: subnormal"
+kind = "format"
+format = "~w"
+args_source = "[1.0e-323]"
+
+[[input]]
+description = "float: smallest subnormal double"
+kind = "format"
+format = "~w"
+args_source = "[5.0e-324]"
+
 [[input]]
 description = "W: depth-limited tuple"
 kind = "format"

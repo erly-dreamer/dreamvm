@@ -198,6 +198,146 @@ output_hex = "3C3C312C322C3235353E3E"
 args_etf_hex = "836C000000016D000000030102FF6A"
 
 [[entry]]
+description = "float: zero"
+kind = "format"
+format = "~w"
+output_hex = "302E30"
+args_etf_hex = "836C000000014600000000000000006A"
+
+[[entry]]
+description = "float: negative zero keeps its sign"
+kind = "format"
+format = "~w"
+output_hex = "2D302E30"
+args_etf_hex = "836C000000014680000000000000006A"
+
+[[entry]]
+description = "float: one"
+kind = "format"
+format = "~w"
+output_hex = "312E30"
+args_etf_hex = "836C00000001463FF00000000000006A"
+
+[[entry]]
+description = "float: exactly representable fraction"
+kind = "format"
+format = "~w"
+output_hex = "322E3735"
+args_etf_hex = "836C000000014640060000000000006A"
+
+[[entry]]
+description = "float: negative"
+kind = "format"
+format = "~w"
+output_hex = "2D322E35"
+args_etf_hex = "836C0000000146C0040000000000006A"
+
+[[entry]]
+description = "float: one tenth is not exact"
+kind = "format"
+format = "~w"
+output_hex = "302E31"
+args_etf_hex = "836C00000001463FB999999999999A6A"
+
+[[entry]]
+description = "float: large positive exponent"
+kind = "format"
+format = "~w"
+output_hex = "312E30653130"
+args_etf_hex = "836C00000001464202A05F200000006A"
+
+[[entry]]
+description = "float: small negative exponent"
+kind = "format"
+format = "~w"
+output_hex = "312E35652D3130"
+args_etf_hex = "836C00000001463DE49DA7E361CE4C6A"
+
+[[entry]]
+description = "float: integral value goes scientific"
+kind = "format"
+format = "~w"
+output_hex = "312E306535"
+args_etf_hex = "836C000000014640F86A00000000006A"
+
+[[entry]]
+description = "float: nine integral digits stay fixed"
+kind = "format"
+format = "~w"
+output_hex = "3132333435363738392E30"
+args_etf_hex = "836C0000000146419D6F34540000006A"
+
+[[entry]]
+description = "float: fifteen integral digits stay fixed"
+kind = "format"
+format = "~w"
+output_hex = "3132333435363738393031323334352E30"
+args_etf_hex = "836C000000014642DC12218377DE406A"
+
+[[entry]]
+description = "float: 1.0e15 goes scientific despite being shorter"
+kind = "format"
+format = "~w"
+output_hex = "312E30653135"
+args_etf_hex = "836C0000000146430C6BF5263400006A"
+
+[[entry]]
+description = "float: seventeen integral digits go scientific"
+kind = "format"
+format = "~w"
+output_hex = "312E32333435363738393031323334353638653136"
+args_etf_hex = "836C00000001464345EE2A2EB5A5C46A"
+
+[[entry]]
+description = "float: 1.0e-4 renders fixed"
+kind = "format"
+format = "~w"
+output_hex = "302E30303031"
+args_etf_hex = "836C00000001463F1A36E2EB1C432D6A"
+
+[[entry]]
+description = "float: 1.0e-5 renders scientific"
+kind = "format"
+format = "~w"
+output_hex = "312E30652D35"
+args_etf_hex = "836C00000001463EE4F8B588E368F16A"
+
+[[entry]]
+description = "float: just under the 1.0e-4 fixed boundary"
+kind = "format"
+format = "~w"
+output_hex = "392E393939393939393939393939393939652D35"
+args_etf_hex = "836C00000001463F1A36E2EB1C432C6A"
+
+[[entry]]
+description = "float: largest finite double"
+kind = "format"
+format = "~w"
+output_hex = "312E3739373639333133343836323331353765333038"
+args_etf_hex = "836C00000001467FEFFFFFFFFFFFFF6A"
+
+[[entry]]
+description = "float: smallest normal double"
+kind = "format"
+format = "~w"
+output_hex = "322E32323530373338353835303732303134652D333038"
+args_etf_hex = "836C000000014600100000000000006A"
+
+[[entry]]
+description = "float: subnormal"
+kind = "format"
+format = "~w"
+output_hex = "312E30652D333233"
+args_etf_hex = "836C000000014600000000000000026A"
+
+[[entry]]
+description = "float: smallest subnormal double"
+kind = "format"
+format = "~w"
+output_hex = "352E30652D333234"
+args_etf_hex = "836C000000014600000000000000016A"
+
+[[entry]]
 description = "W: depth-limited tuple"
 kind = "format"
 format = "~W"

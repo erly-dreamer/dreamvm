@@ -211,15 +211,18 @@ because the whole risk in that pair is drawing the line one case
 wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (91 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (111 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte
 equality with the OTP-produced reference output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
 includes the `t` modifier (`~tc` unicode codepoint, `~ts` UTF-8
 binary decode), `*` precision (`~.*f`, `~.*e`, `~.*g`), literal pad
 char (`~5..0s`), bit-binary rendering via `~w`/`~p`, local-port
-rendering via `write`/`~w`/`~p`, and the field-width-against-precision
-cases that neighbour `FieldWidthBelowPrecision`. Regenerate with
+rendering via `write`/`~w`/`~p`, the field-width-against-precision
+cases that neighbour `FieldWidthBelowPrecision`, and the
+shortest-round-trip float path behind `~w`/`~p`/`write` -- the
+fixed-vs-scientific notation boundaries, negative zero, and the
+subnormal and finite extremes. Regenerate with
 `cargo xtask gen-io-lib-oracle`.
 
 The oracle cannot cover the error side of any of this: the probe
