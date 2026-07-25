@@ -959,6 +959,36 @@ fn generate_key_unknown_type_returns_notsup() {
     eprintln!("generate_key_unknown_type_returns_notsup: error:notsup as expected");
 }
 
+/// A recognised `ecdh` curve with no backend in this build still raises
+/// `error:notsup`. The brainpool curves are `c-openssl`-only per ADR 0026, so
+/// the default build has no implementation to reach.
+///
+/// This is the companion to `generate_key_x448_uses_safe_rust_backend`: X448
+/// stopped being a `notsup` case once it shipped in the safe-Rust default, and
+/// the notsup path still needs a curve that genuinely lacks a backend.
+#[test]
+#[cfg(not(feature = "c-openssl"))]
+fn generate_key_ecdh_brainpool_without_openssl_returns_notsup() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("generate_key/2 registered");
+
+    let result = unwrap_result(
+        bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("brainpoolP256r1")]),
+    );
+
+    let err = result.expect_err("brainpoolP256r1 must raise notsup without the OpenSSL backend");
+    let reason = match err.value.into_repr_owned() {
+        ReprOwned::Atom(a) => a.atom().as_str().to_string(),
+        other => panic!("expected atom reason, got {other:?}"),
+    };
+    assert_eq!(
+        reason, "notsup",
+        "an ecdh curve with no backend must raise error:notsup"
+    );
+}
+
 /// OTP only defines `generate_key(rsa, Params, PrivKeyIn)` for
 /// `PrivKeyIn = undefined`; any other third argument matches no clause and
 /// raises `function_clause`. DREAM must not silently ignore the argument and
