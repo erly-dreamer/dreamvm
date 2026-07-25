@@ -2352,13 +2352,13 @@ impl Scheduler {
                 // the GC, exactly as the normal-return and exception arms do for
                 // their escaping terms at the slot boundary.
                 Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip,
+                    execution,
                     resume_ip,
                     mut cont,
                 }) => {
                     cont.detach_off_heap();
                     Err(InterpError::ApplyFunRequested {
-                        closure_entry_ip,
+                        execution,
                         resume_ip,
                         cont,
                     })
@@ -2767,17 +2767,9 @@ impl Scheduler {
                         if let Some(continuation) = task.interp.yielding_bif.as_mut() {
                             roots.extend(continuation.term_roots_mut());
                         }
-                        // The scheduler-side mirror of the parked HO-BIF
-                        // continuation holds an independently-cloned cons spine
-                        // (installed alongside the interp-side copy at the park
-                        // site); it is equally live and equally arena-resident, so
-                        // it is rooted too. Pending pdict writes and io-server
-                        // option terms are likewise process-resident across the
-                        // slot.
-                        for paf in proc.pending_apply_fun.iter_mut() {
-                            roots.extend(paf.term_roots_mut());
-                        }
-                        // Split-borrow `proc.rare` (a distinct field from the
+                        // Pending pdict writes and io-server option terms are
+                        // process-resident across the slot. Split-borrow
+                        // `proc.rare` (a distinct field from the
                         // outstanding `proc_heap = &mut proc.heap` borrow above).
                         if let Some(r) = proc.rare.as_deref_mut() {
                             for builder in r.deferred_message_builders.values_mut() {
@@ -3004,11 +2996,6 @@ impl Scheduler {
                         if let Some(continuation) = task.interp.yielding_bif.as_mut() {
                             for (n, term) in continuation.term_roots_mut().enumerate() {
                                 report(&format!("interp.yielding_bif.root[{n}]"), term);
-                            }
-                        }
-                        for (n, paf) in proc.pending_apply_fun.iter_mut().enumerate() {
-                            for (m, t) in paf.term_roots_mut().enumerate() {
-                                report(&format!("proc.pending_apply_fun[{n}].root[{m}]"), t);
                             }
                         }
                         // Also scan the full X/Y register files (the main GC roots a
@@ -3829,30 +3816,30 @@ impl Scheduler {
                     }
                 }
                 Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip,
+                    execution,
                     resume_ip,
                     cont,
                 }) => {
-                    // #54 chunks 4-5, #135: a higher-order BIF returned `NativeOutcome::ApplyFunCall { cont }`.
+                    // #54 chunks 4-5, #135: a higher-order BIF returned
+                    // `NativeOutcome::ApplyFunCall { cont, execution }`.
                     //
-                    // `setup_closure_entry` already set up the closure entry on the interpreter
-                    // (sentinel on call_stack, ip = closure_entry_ip). Push the continuation
-                    // onto `Process.pending_apply_fun` (a LIFO stack) and keep in `ApplyFunWaiting`
-                    // so the next slot runs the closure body through the normal preemptible dispatch
-                    // loop. Nested HO BIF calls push additional entries; each sentinel pop removes
-                    // the innermost one.
+                    // `setup_closure_entry` already set up the callback on the
+                    // interpreter (sentinel on call_stack plus either a
+                    // bytecode entry IP or a pending native registry handle).
+                    // Push the continuation onto the interpreter's LIFO stack
+                    // so the next slot runs the callback through normal
+                    // dispatch. Nested HO BIF calls push additional entries;
+                    // each sentinel pop removes the innermost one.
                     //
                     // `resume_ip` is the instruction following the HO BIF call site (outer);
-                    // `closure_entry_ip` is where the closure runs. Set `task.interp.ip =
-                    // closure_entry_ip` so the next slot starts at the closure entry.
-                    // `resume_ip` is stored on `PendingApplyFun.resume_ip` so the sentinel
-                    // handler can return there after the HO BIF finishes.
+                    // A bytecode execution carries where the closure runs; a
+                    // native execution is consumed by the interpreter's
+                    // slot-entry MFA dispatch. `resume_ip` stays on
+                    // `PendingApplyFun` for the eventual outer return.
                     //
-                    // Invariant (Q5 in apply-fun design doc): `!pending_apply_fun.is_empty()`
-                    // whenever `status == ApplyFunWaiting`. When both `pending_trap` and the
-                    // top of `pending_apply_fun` are active, the trap represents the INNER
-                    // (closer-to-running) closure I/O; the top `pending_apply_fun` entry is
-                    // the outer higher-order BIF iteration. Poll the trap first.
+                    // When a callback traps, `pending_trap` represents the
+                    // inner (closer-to-running) operation and the interpreter's
+                    // stack retains the outer higher-order BIF iteration.
                     assert!(
                         self.kernel.table
                             .get(&erl_pid)
@@ -3860,32 +3847,26 @@ impl Scheduler {
                             .unwrap_or(true),
                         "ApplyFunRequested with pending_trap already set -- Q5 invariant violated"
                     );
-                    // The continuation's
-                    // held terms were already detached off-heap at the top of
-                    // `run_one` (the `ApplyFunRequested` arm of the pre-GC escape
-                    // detach), so both mirror copies installed below clone
-                    // heap-independent Box-RAII cells -- no collection can relocate or
-                    // reclaim them out from under the parked HO BIF.
+                    // The continuation's held terms were already detached
+                    // off-heap at the top of `run_one` (the
+                    // `ApplyFunRequested` arm of the pre-GC escape detach), so
+                    // no collection can relocate or reclaim them out from
+                    // under the parked HO BIF.
                     if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
                         // The closure hasn't run yet -- it will run on the next slot.
                         proc.status = ProcessStatus::Runnable;
-                        proc.pending_apply_fun.push(PendingApplyFun {
-                            continuation: (*cont).clone(),
-                            wait_signal: None,
-                            closure_entry_ip,
-                            resume_ip,
-                        });
                     }
-                    // Point the interpreter at the closure entry AND install the
-                    // continuation in the interp-side pending_apply_fun so that
+                    // Point the interpreter at the closure entry and install the
+                    // sole continuation owner in `pending_apply_fun` so that
                     // handle_sentinel_with_pending_apply_fun can find it during the
                     // next slot.
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                        task.interp.ip = closure_entry_ip;
+                        if let dreamvm_error::ApplyFunExecution::Bytecode { entry_ip } = execution {
+                            task.interp.ip = entry_ip;
+                        }
                         task.interp.pending_apply_fun.push(PendingApplyFun {
                             continuation: *cont,
-                            wait_signal: None,
-                            closure_entry_ip,
+                            execution,
                             resume_ip,
                         });
                     }

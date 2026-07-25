@@ -94,7 +94,8 @@ The track:
 - **NIF-1 -- CHECKPOINT 1 MERGED (2026-07-03)**: the wake consolidation
   (every wake path through `Process::wake_eligible()` + the reserved
   `trap_wants_mailbox` bit; per-arrival-kind conformance test;
-  ApplyFunWaiting confirmed not-needed -- never assigned today) and the
+  the previously sketched apply-fun-specific waiting state was confirmed
+  unnecessary and removed) and the
   Env facade (layer-5 `Env<'e,'a,Proc>`, privileged verbs as defaulted
   `BifProcess` methods implemented in interp; DORMANT until the
   NativeOutcome entry consumes it; `spawn` deliberately deferred to the
@@ -292,7 +293,7 @@ its own validated chunk, not bundled with an unrelated change.
   (2026-07-03, findings doc on `perf/nif1-env-prototype`) counted ~18 real
   sites across six arrival kinds -- 2x the design's ~8 guess -- including
   THREE hand-rolled monitor-DOWN delivery paths; it also flagged that
-  `ApplyFunWaiting` (a HO-BIF closure parked on receive) likely needs
+  a future HO-BIF-specific parked state (for a closure parked on receive) would need
   `wake_eligible()` coverage alongside `TrapWaiting` -- confirm during the
   build. The prototype CONFIRMED zero-cost Env (no fallback needed) with one
   refinement: Env is layer-5 generic over `BifProcess` (verbs join the

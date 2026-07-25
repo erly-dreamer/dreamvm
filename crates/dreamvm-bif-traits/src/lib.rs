@@ -776,32 +776,32 @@ pub trait BifProcess {
     /// and resume after the closure runs, instead of running the closure
     /// synchronously via [`Self::apply_fun`].
     ///
-    /// When `Ok(Some(()))` is returned, the implementation has staged the
-    /// closure's arguments and captured environment and recorded a continuation
-    /// so the closure runs through the normal preemptible dispatch loop on the
-    /// next scheduler slot; the BIF body then returns its trap outcome so the
-    /// scheduler parks the process until the closure completes.
+    /// When `Ok(Some(execution))` is returned, the implementation has staged
+    /// the closure's arguments and captured environment and described how the
+    /// callback enters the next scheduler slot. Bytecode callbacks carry their
+    /// entry IP; resolved static native callbacks carry their registry handle
+    /// and enter through ordinary MFA dispatch.
     ///
-    /// `Ok(None)` means this is not a real interpreter: the BIF body falls back
-    /// to the synchronous [`Self::apply_fun`] path. Returning `Ok(None)` is
-    /// always a safe fallback.
+    /// `Ok(None)` asks the BIF body to use synchronous [`Self::apply_fun`].
+    /// The real interpreter uses that result for unresolved targets whose
+    /// established error behavior remains in `apply_fun`; every resolved
+    /// static native entry is staged. The default implementation returns
+    /// `Ok(None)` for non-interpreter test doubles.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if `fun_term` is invalid (`badarity` or `badfun`) or the
-    /// closure is an external-fun pointing to a native BIF that cannot run
-    /// asynchronously; the BIF body falls back to [`Self::apply_fun`] for that
-    /// variant.
+    /// Returns `Err` if `fun_term` is invalid (`badarity` or `badfun`).
     ///
-    /// Only regular closures are set up here. External-fun references
-    /// (`fun M:F/A`) whose target is a native BIF dispatch synchronously via the
-    /// BIF table.
+    /// A real interpreter stages bytecode closures and every resolved static
+    /// native external fun (`fun M:F/A`). Staged native targets enter through
+    /// the ordinary scheduler dispatcher, so traps, yields, mailbox awaits,
+    /// and nested higher-order calls retain their normal process semantics.
     fn setup_closure_entry(
         &mut self,
         _fun_term: &Term,
         _args: &[Term],
         _ctx: Option<&mut Self::Ctx<'_>>,
-    ) -> Result<Option<()>, Exception> {
+    ) -> Result<Option<dreamvm_error::ApplyFunExecution>, Exception> {
         // Default: not a real interpreter; fall back to apply_fun.
         Ok(None)
     }

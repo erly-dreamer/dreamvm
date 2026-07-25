@@ -248,6 +248,17 @@ The interfaces below support the portability decision; they do not change it.
 | Multiple VMs | Registration and module-generation state are independent per VM. Retained `LocalPid` and `ResourceArc` values reject another VM. | `Vm`, `Node`, `ProcessHandle`, and `ResourceOwner` carry scope. A raw `Pid` and ordinary `Resource<T>` do not. In-process VMs still share linked code and a crash boundary. |
 | Performance | The adapter reaches shared native dispatch but retains its call arena and compatibility conversions where required. Source portability can be worth that cost. | Direct borrowed and typed codecs can avoid work when their ownership contract fits. Dirty and process handoffs have their own costs. Measure the shipped payload and concurrency. |
 
+Dirty functions also keep their scheduling behavior when BEAM code passes
+them as callbacks to `lists`, `maps`, or ETS higher-order functions. DREAM
+recognizes the dirty registration before invoking the callback, runs it
+through the ordinary scheduler handoff exactly once, and resumes the
+surrounding higher-order operation after completion. A Normal Rustler callback
+still runs on the caller's scheduler, but its process-aware registration enters
+through the loaded BEAM wrapper and the bytecode callback path. Resolved static
+DREAM-native callbacks also use a staged scheduler turn, even when they return
+synchronously; the uniform rule safely carries trapping, yielding, mailbox,
+and nested higher-order outcomes without a separate eligibility list.
+
 For detailed contracts, continue to:
 
 - [Writing native functions](../rust-interop/19-native-functions.md) for both

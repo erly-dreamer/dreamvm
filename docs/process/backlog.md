@@ -799,7 +799,7 @@ flake means the isolation is incomplete.
   non-suspending, `Fiber` resumable, and `NativeOutcome` internal.
 - **Apply trampoline.** Replace synchronous nested `apply_fun` recursion with a
   continuation trampoline. The current 256-level Rust-stack cap and legacy
-  external-fun fallback cannot carry scheduler-owned code-service traps.
+  unresolved-target fallback cannot carry scheduler-owned code-service traps.
 - **Scheduling-policy surface.** Keep the generic only if a second production
   policy justifies it; `LatencyPolicy` is currently the sole specialization and
   `GcStrategy` is a marker.

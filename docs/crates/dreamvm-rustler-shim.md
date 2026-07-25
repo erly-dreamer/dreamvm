@@ -260,7 +260,15 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `token: CancelToken`, so the `#[nif]` lowering synthesizes and ignores it.
   Ignoring the token reproduces stock-BEAM run-to-completion (a dirty NIF is not
   cancellable), so the dual run holds; native `#[bif]`s keep their own
-  cancellation lever. Repeated `name` / `schedule` options use Rustler's
+  cancellation lever. A dirty NIF passed as a `lists`, `maps`, or ETS
+  higher-order callback keeps this handoff: the interpreter stages its
+  registry handle, dispatches the body exactly once, and resumes the outer
+  operation after the trap completes. A Normal Rustler callback remains on the
+  caller's scheduler, but its process-aware registration enters through the
+  loaded BEAM wrapper and the bytecode apply-fun staging path. Resolved static
+  DREAM-native callbacks are also staged uniformly, even when synchronous, so
+  every native outcome has one safe continuation path. Repeated `name` /
+  `schedule` options use Rustler's
   last-value-wins behavior. The scheduler detaches argv, the worker rehydrates
   one branded arena for Rustler `Decoder`/body/`NifReturnable`, and the result
   or exception is detached before handoff back. This supports call-scoped

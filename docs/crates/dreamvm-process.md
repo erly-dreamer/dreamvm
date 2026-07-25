@@ -30,16 +30,24 @@ A `Process` owns:
 - its canonical pid and lifecycle status;
 - its process heap and unified inbox;
 - process flags, priority, group leader, and reduction total;
-- native mailbox-await, trap, fiber, higher-order-call, and deferred mailbox
-  construction state;
+- native mailbox-await, trap, fiber, and deferred mailbox construction state;
 - receive-timer metadata;
 - lazily allocated state for links, monitors, suspension, tracing, process
   dictionary operations, and other uncommon features.
 
-The interpreter's `ProcessImpl` owns execution registers, control flow, and
-bounded CPU BIF continuations that resume while the process stays runnable.
+The interpreter's `ProcessImpl` owns execution registers, control flow,
+higher-order-call continuations, and bounded CPU BIF continuations that resume
+while the process stays runnable.
 There must never be a second lifecycle record hidden in interpreter or
 scheduler state.
+
+A pending higher-order call stores its callback execution mode alongside the
+typed iteration continuation. Bytecode mode carries an entry IP; potentially
+suspending native mode carries a BIF-table handle and transitions to an
+in-flight marker before the body runs. The marker is durable interpreter
+execution state carried with the task, rather than a transient dispatch-local
+retry flag, so trap and migration boundaries cannot invoke the native body
+twice.
 
 Sibling tables in one VM share the state that must have node-wide meaning:
 

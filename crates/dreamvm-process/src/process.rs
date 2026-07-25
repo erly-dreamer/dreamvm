@@ -372,89 +372,26 @@ impl std::fmt::Debug for DebugFuture {
 // PendingApplyFun -- HO BIF continuation slot (#54)
 // ---------------------------------------------------------------------------
 
-/// The reason a closure body parked while running inside a higher-order BIF.
+/// A higher-order BIF continuation retained while its callback runs.
 ///
-/// Populated by the scheduler at the `Err(InterpError::*)` arm when the
-/// closure's dispatch loop exits non-normally. The HO BIF's continuation is
-/// stored in `PendingApplyFun`; on wake, the scheduler re-enters the dispatch
-/// loop and the closure resumes.
+/// The interpreter owns this state across scheduler slots. On normal callback
+/// return, the apply-fun sentinel handler pops it and invokes the higher-order
+/// BIF's resume hook. Traps and yields use their ordinary process/interpreter
+/// state; they do not need a second wait-reason mirror here.
 ///
-/// Invariant (from the #54 design doc, section 3d, audit note Q5): when both
-/// `Process.pending_trap` and the top of `Process.pending_apply_fun` are
-/// active, the trap field represents the INNER, closure-side I/O park (closer
-/// to running code), while the top `pending_apply_fun` entry is the OUTER HO
-/// BIF iteration. The scheduler MUST poll `pending_trap` before consulting the
-/// `apply_fun` continuation. This ordering is enforced by a `debug_assert!` in
-/// the wake path (see `Scheduler::resume_completed_traps`).
-#[derive(Debug)]
-pub enum WaitSignal {
-    /// The closure called `receive` with no timeout (empty mailbox).
-    /// Re-run from `resume_ip` (the `LoopRec` label) when a message arrives.
-    Receive {
-        /// IP of the `LoopRec` instruction that heads the receive loop.
-        resume_ip: usize,
-    },
-    /// The closure called `receive` with a finite timeout.
-    /// Wake on message (resume at `resume_ip`) or on timer (resume at
-    /// `timeout_ip`), whichever is first.
-    ReceiveTimeout {
-        /// IP of the `LoopRec` instruction (message-wake path).
-        resume_ip: usize,
-        /// IP of the `timeout` opcode (timer-wake path).
-        timeout_ip: usize,
-        /// Relative timeout in monotonic milliseconds.
-        timeout_ms: u64,
-    },
-    /// The closure hit its reduction budget and yielded the slot.
-    /// Re-enqueue immediately; no park.
-    Yielded {
-        /// IP to resume at on the next scheduler slot.
-        resume_ip: usize,
-    },
-    /// The closure called a trapping I/O BIF. Park until the future resolves,
-    /// then resume the closure at `resume_ip`.
-    AsyncTrap {
-        /// IP to resume at when the trap future resolves.
-        resume_ip: usize,
-        /// The in-flight async future. Polled by `Scheduler::resume_completed_traps`.
-        future: crate::process::DebugFuture,
-    },
-}
-
-/// A higher-order BIF continuation installed on a process when the closure
-/// body parks (receive / yield / async trap) mid-iteration.
-///
-/// Added by #54 chunk 2. The `continuation` carries the HO BIF's iteration
-/// state; `wait_signal` records WHY the closure parked (populated by the
-/// scheduler at the relevant `Err(InterpError::*)` arm; `None` when the
-/// continuation was just installed and the closure hasn't yet had a chance
-/// to park).
-///
-/// On wake, the scheduler re-enters the dispatch loop; the closure resumes
-/// normally. When the closure returns normally (APPLY_FUN_RETURN_SENTINEL pop),
-/// the dispatcher surfaces `InterpError::ApplyFunSentinelHit { result }`, and
-/// the scheduler calls the HO BIF's resume hook with the closure result, then
-/// either re-parks (next iteration) or resumes the process at `resume_ip`.
-///
-/// Invariant: `closure_entry_ip` is set by `ProcessImpl::setup_closure_entry`
-/// at BIF-dispatch time. `resume_ip` is the instruction following the HO BIF
-/// call site (set by the scheduler from `InterpError::ApplyFunRequested`).
+/// Invariant: `execution` is set by `ProcessImpl::setup_closure_entry` at
+/// BIF-dispatch time. `resume_ip` is the instruction following the HO BIF call
+/// site (set by the scheduler from `InterpError::ApplyFunRequested`).
 #[derive(Debug)]
 pub struct PendingApplyFun {
     /// The HO BIF's typed iteration state. Produced by the BIF via
-    /// `NativeOutcome::ApplyFunCall { cont }`; consumed at
+    /// `NativeOutcome::ApplyFunCall { cont, execution }`; consumed at
     /// `APPLY_FUN_RETURN_SENTINEL` pop.
     pub continuation: dreamvm_error::ApplyFunContinuation,
-    /// Why the closure parked. `None` until the scheduler observes the park
-    /// reason at the `Err(InterpError::*)` arm. When `None`, the continuation
-    /// was just installed and the closure is about to run for the first time
-    /// (or has already returned normally).
-    pub wait_signal: Option<WaitSignal>,
-    /// The ip of the closure's entry label. Set by `setup_closure_entry` at
-    /// BIF-dispatch time. The scheduler writes `task.interp.ip = closure_entry_ip`
-    /// after installing the continuation so the closure runs from the start on
-    /// the next scheduler slot.
-    pub closure_entry_ip: usize,
+    /// How the callback enters its scheduler slot. Bytecode carries an entry
+    /// IP; a resolved static native external fun carries its immutable registry
+    /// handle until the interpreter marks it in flight.
+    pub execution: dreamvm_error::ApplyFunExecution,
     /// The instruction pointer to resume at after the HO BIF finishes (the
     /// instruction following the HO BIF call site in the outer function).
     /// Set by the scheduler from `InterpError::ApplyFunRequested::resume_ip`.
@@ -739,14 +676,6 @@ pub enum ProcessStatus {
     /// terminates a trap-parked process (the kill path sets `Exiting`
     /// unconditionally), and exit cleanup cancels the dangling trap.
     TrapWaiting,
-    /// Reserved lifecycle state for parking inside a higher-order BIF
-    /// continuation.
-    ///
-    /// The current continuation path installs `Process::pending_apply_fun` and
-    /// re-enqueues the process as `Runnable`; it does not assign this status.
-    /// Before this variant becomes active, wake eligibility must distinguish
-    /// mailbox, reduction-yield, and asynchronous-trap waits.
-    ApplyFunWaiting,
     /// Suspended via `erlang:hibernate/3`. Heap is at minimum footprint;
     /// process wakes when a message matching the MFA arrives.
     Hibernated,
@@ -787,7 +716,6 @@ pub fn process_status_atom_name(status: &ProcessStatus) -> &'static str {
         ProcessStatus::Running => "running",
         ProcessStatus::Waiting => "waiting",
         ProcessStatus::TrapWaiting => "trap_waiting",
-        ProcessStatus::ApplyFunWaiting => "apply_fun_waiting",
         ProcessStatus::Hibernated => "hibernated",
         ProcessStatus::Suspended => "suspended",
         ProcessStatus::Exiting(_) => "exiting",
@@ -2954,26 +2882,6 @@ pub struct Process {
     /// `process_hot_record_stays_compact` guard).
     pub mailbox_await: Option<Box<MailboxAwaitState>>,
 
-    /// In-flight higher-order BIF continuation stack.
-    ///
-    /// The active (innermost) continuation is at the top of the stack (last element);
-    /// outer continuations wait below it. Each entry is pushed when a BIF
-    /// returns `NativeOutcome::ApplyFunCall { cont }` and popped when the closure
-    /// returns via `APPLY_FUN_RETURN_SENTINEL`.
-    ///
-    /// Using a stack rather than a single `Option` supports nested HO BIF
-    /// calls: e.g. `ets:foldl(F1, ets:foldl(F2, Acc0, Inner), Outer)` where
-    /// F1's body itself calls `ets:foldl` -- each call pushes a new entry and
-    /// pops it when its closure returns.
-    ///
-    /// At most one of `pending_trap` and the top of
-    /// `pending_apply_fun` drives the scheduler's park state at any time. When
-    /// both are active (a closure called an async I/O BIF, so its
-    /// `WaitSignal::AsyncTrap` field mirrors `pending_trap`), `pending_trap`
-    /// represents the inner, closer-to-running layer and is polled first. See
-    /// [`WaitSignal`].
-    pub pending_apply_fun: Vec<PendingApplyFun>,
-
     // `rand_state` (per-process PRNG state for `rand:*`) lives on
     // `ProcessRareState`; reach it via [`Process::rare_mut`].
     // `pending_pdict_writes`, `pending_introspect`, and `pending_purge_scan`
@@ -3136,14 +3044,6 @@ impl Process {
     /// `Hibernated`, `Suspended`, `Created`, `Running`, `Exiting`, `Exited` are
     /// never wake-eligible here.
     ///
-    /// `ApplyFunWaiting` is deliberately not covered. No process is currently
-    /// parked in that state: the `ApplyFunRequested` path
-    /// re-enqueues as `Runnable`/`Yielded` immediately and `wait_signal` is only
-    /// ever `None`, so no wake gate keys on it. If real `ApplyFunWaiting`
-    /// parking is added, the work must
-    /// extend this predicate to return `true` for an `ApplyFunWaiting` whose top
-    /// `pending_apply_fun.wait_signal` is `Receive`/`ReceiveTimeout` (and
-    /// `false` for `AsyncTrap`), mirroring the `TrapWaiting` split above.
     #[inline]
     pub fn wake_eligible(&self) -> bool {
         matches!(self.status, ProcessStatus::Waiting)
@@ -3306,7 +3206,6 @@ impl Process {
             pending_trap: None,
             trap_wants_mailbox: false,
             mailbox_await: None,
-            pending_apply_fun: Vec::new(),
             initial_call: None,
             reductions: 0,
             // An unconstrained process policy is the common case and keeps the

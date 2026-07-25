@@ -2410,7 +2410,7 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
         .setup_closure_entry(fun_term, &first_args, ctx.as_deref_mut())
         .map_err(|_| EtsError::BadArg)?
     {
-        Some(()) => {
+        Some(execution) => {
             // Closure is set up; return ApplyFunCall so the dispatcher parks.
             return Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::EtsFold {
@@ -2420,10 +2420,11 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
                     fun_term: fun_term.clone(),
                     kind,
                 },
+                execution,
             });
         }
         None => {
-            // Synchronous fallback (stub processes, external funs).
+            // Synchronous fallback (test doubles and unresolved targets).
         }
     }
 
@@ -2452,10 +2453,11 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
 /// final accumulator.
 ///
 /// Returns `NativeOutcome::Return(acc)` when all objects are exhausted, or
-/// `NativeOutcome::ApplyFunCall { cont }` when there are more objects to fold.
+/// `NativeOutcome::ApplyFunCall { cont, execution }` when there are more
+/// objects to fold.
 /// If the process adapter cannot enter the closure, the current accumulator is
-/// returned. The interpreter adapter handles ordinary local and external funs;
-/// lightweight test adapters can use the fallback.
+/// returned. The interpreter adapter handles ordinary local and resolved
+/// external funs; lightweight test adapters can use the fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_ets_fold<P: BifProcess + ?Sized>(
     proc: &mut P,
@@ -2480,7 +2482,7 @@ pub fn resume_ets_fold<P: BifProcess + ?Sized>(
     let next_obj = objects[next_idx].clone();
     let next_args = [next_obj, new_acc.clone()];
     match proc.setup_closure_entry(&fun_term, &next_args, ctx)? {
-        Some(()) => Ok(NativeOutcome::ApplyFunCall {
+        Some(execution) => Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::EtsFold {
                 objects,
                 next_idx: next_idx + 1,
@@ -2488,6 +2490,7 @@ pub fn resume_ets_fold<P: BifProcess + ?Sized>(
                 fun_term,
                 kind,
             },
+            execution,
         }),
         None => {
             // External fun / stub: shouldn't happen in real interp.

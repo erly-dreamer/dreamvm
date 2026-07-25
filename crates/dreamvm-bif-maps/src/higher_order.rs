@@ -123,7 +123,7 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
         std::slice::from_ref(&old_value),
         reborrow_ctx(&mut ctx),
     )? {
-        Some(()) => {
+        Some(execution) => {
             // Closure is set up; return ApplyFunCall so the dispatcher parks.
             return Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::MapsUpdateWith3 {
@@ -131,14 +131,15 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
                     key: key.clone(),
                     idx,
                 },
+                execution,
             });
         }
         None => {
-            // Stub process / external fun fallback: call synchronously.
+            // Test-double / unresolved-target fallback: call synchronously.
         }
     }
 
-    // Synchronous fallback (stub processes, external funs).
+    // Synchronous fallback (test doubles and unresolved targets).
     let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
     if callback_requested_halt(process, &ctx) {
         return Ok(NativeOutcome::Return(ok_term()));
@@ -201,13 +202,14 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
                 std::slice::from_ref(&old_value),
                 reborrow_ctx(&mut ctx),
             )? {
-                Some(()) => {
+                Some(execution) => {
                     return Ok(NativeOutcome::ApplyFunCall {
                         cont: ApplyFunContinuation::MapsUpdateWith4 {
                             pairs: pairs_owned,
                             key: key.clone(),
                             idx,
                         },
+                        execution,
                     });
                 }
                 None => {
@@ -334,9 +336,8 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
 
     let (_, k, v1, v2) = collisions[0].clone();
     process.charge_reductions(1);
-    if process
-        .setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
-        .is_some()
+    if let Some(execution) =
+        process.setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
     {
         Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsMergeWith {
@@ -345,9 +346,10 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
                 next_idx: 1,
                 fun_term: combiner.clone(),
             },
+            execution,
         })
     } else {
-        // Synchronous fallback (stub processes / external funs).
+        // Synchronous fallback (test doubles and unresolved targets).
         for (idx, k, v1, v2) in collisions {
             process.charge_reductions(1);
             let combined = process.apply_fun(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
@@ -379,9 +381,8 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
     }
     let (_, k, v1, v2) = collisions[next_idx].clone();
     process.charge_reductions(1);
-    if process
-        .setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
-        .is_some()
+    if let Some(execution) =
+        process.setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
     {
         Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsMergeWith {
@@ -390,6 +391,7 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
                 next_idx: next_idx + 1,
                 fun_term,
             },
+            execution,
         })
     } else {
         for (idx, k, v1, v2) in collisions.into_iter().skip(next_idx) {
@@ -452,9 +454,8 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
 
     let (k, v1, v2) = shared[0].clone();
     process.charge_reductions(1);
-    if process
-        .setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
-        .is_some()
+    if let Some(execution) =
+        process.setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
     {
         Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsIntersectWith {
@@ -463,6 +464,7 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
                 result: Vec::new(),
                 fun_term: combiner.clone(),
             },
+            execution,
         })
     } else {
         let mut result: Vec<(Term, Term)> = Vec::with_capacity(shared.len());
@@ -497,9 +499,8 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
     }
     let (k, v1, v2) = shared[next_idx].clone();
     process.charge_reductions(1);
-    if process
-        .setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
-        .is_some()
+    if let Some(execution) =
+        process.setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
     {
         Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsIntersectWith {
@@ -508,6 +509,7 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
                 result,
                 fun_term,
             },
+            execution,
         })
     } else {
         for (k, v1, v2) in shared.into_iter().skip(next_idx) {

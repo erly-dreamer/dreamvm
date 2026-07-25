@@ -515,28 +515,34 @@ impl BifTable {
     /// Used by the JIT (`dreamvm-jit-cranelift`) to keep any `bif`/`gc_bif`
     /// opcode whose BIF can trap INTERPRETER-ONLY (#208): a JIT shim cannot
     /// carry a `TrapFuture` across the C ABI, and only the interpreter has the
-    /// suspend/resume machinery (`InterpError::Trapped`). Rejecting at compile
-    /// time keeps such a call on the interpreter, where a trap is handled
-    /// identically to any other trapping BIF -- the same discipline the JIT
-    /// applies to the pdict BIFs (`is_pdict_bif`).
+    /// suspend/resume machinery (`InterpError::Trapped`).
     ///
-    /// CONSERVATIVE by design, and NOT a correctness dependency: trapping BIFs
-    /// (recv/send/accept/pg/io/dist) are emitted by the compiler as `call_ext`,
-    /// never as the guard-context `bif`/`gc_bif` opcodes the JIT lowers, so this
-    /// predicate is a clarity/robustness layer rather than a reachable hazard.
-    /// The JIT's `shim_bif1`/`shim_bif2` additionally DEGRADE a `Trap` return to
-    /// a deopt-to-interpreter (never a panic), so an omission here is safe -- the
-    /// shim backstops it. The set therefore lists only MFAs verified from source
-    /// to trap; add to it freely, but completeness is not required.
+    /// Dirty scheduling metadata is complete by construction. The remaining
+    /// normal-scheduler set is conservative and source-verified. The JIT's
+    /// `shim_bif1`/`shim_bif2` additionally degrades a missed `Trap` to a
+    /// deopt-to-interpreter.
     pub fn bif_may_trap(&self, bif: BifRef) -> bool {
         let Some(view) = self.entry_view(bif) else {
             return false;
         };
-        // Verified trapping BIFs registered in the inventory. `dreamvm_internal`'s
-        // `connect_node/1` enqueues a `ConnectReq` and traps until the daemon
-        // serve loop resolves the dial (`lifecycle.rs`). The `suspend_process` /
-        // `resume_process` BIFs trap on a sibling-owning scheduler's ack when the
-        // target is owned by another scheduler at N>1 (`process.rs`).
+        // Dirty registrations always return a cancellable Trap whose worker
+        // runs off the ordinary scheduler thread. This metadata check covers
+        // both DREAM-native `#[bif(schedule = "dirty_*")]` declarations and
+        // Rustler's `#[nif(schedule = "Dirty*")]` lowering without maintaining
+        // a second MFA inventory here.
+        if !matches!(
+            view.cost_metadata.schedule,
+            dreamvm_error::BifSchedule::Normal
+        ) {
+            return true;
+        }
+
+        // Verified normal-scheduler trapping BIFs registered in the inventory.
+        // `dreamvm_internal`'s `connect_node/1` enqueues a `ConnectReq` and
+        // traps until the daemon serve loop resolves the dial (`lifecycle.rs`).
+        // The `suspend_process` / `resume_process` BIFs trap on a
+        // sibling-owning scheduler's ack when the target is owned by another
+        // scheduler at N>1 (`process.rs`).
         matches!(
             (view.module, view.function, view.arity),
             ("dreamvm_internal", "connect_node", 1)
@@ -1685,6 +1691,41 @@ mod tests {
             !table.bif_may_trap(plus),
             "bif_may_trap must be false for the non-trapping erlang:+/2"
         );
+    }
+
+    #[test]
+    fn bif_may_trap_uses_dirty_scheduling_metadata_for_extensions() {
+        let mut table = BifTable::new();
+        table.extend_entries([
+            BifRegistration::manual(
+                "metadata_test",
+                "normal",
+                1,
+                0,
+                dummy_bif,
+                dreamvm_error::BifCostMetadata::legacy(),
+                env!("CARGO_PKG_NAME"),
+                module_path!(),
+            ),
+            BifRegistration::manual(
+                "metadata_test",
+                "dirty",
+                1,
+                0,
+                dummy_bif,
+                dreamvm_error::BifCostMetadata::defaulted(
+                    dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndContinuation,
+                    dreamvm_error::BifSchedule::DirtyCpu,
+                ),
+                env!("CARGO_PKG_NAME"),
+                module_path!(),
+            ),
+        ]);
+
+        let normal = table.lookup("metadata_test", "normal", 1).unwrap();
+        let dirty = table.lookup("metadata_test", "dirty", 1).unwrap();
+        assert!(!table.bif_may_trap(normal));
+        assert!(table.bif_may_trap(dirty));
     }
 
     #[test]

@@ -221,6 +221,13 @@ static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
 static JIT_BITMATCH_BEAM: &[u8] = include_bytes!("../fixtures/jit_bitmatch.beam");
 static JIT_YTUPLE_BEAM: &[u8] = include_bytes!("../fixtures/jit_ytuple.beam");
 static JIT_ERROR_TAIL_BEAM: &[u8] = include_bytes!("../fixtures/jit_error_tail.beam");
+/// Real-bytecode driver and bytecode fallback for native external funs used as
+/// higher-order map callbacks. The scheduler test overlays matching native
+/// registrations to exercise both dirty/trapping and normal dispatch.
+static NATIVE_HO_NATIVE_CALLBACK_BEAM: &[u8] =
+    include_bytes!("../fixtures/native_ho_native_callback.beam");
+static NATIVE_HO_NATIVE_TARGET_BEAM: &[u8] =
+    include_bytes!("../fixtures/native_ho_native_target.beam");
 /// Native records (OTP 29 typed records). Source: sources/native_records.erl.
 static NATIVE_RECORDS_BEAM: &[u8] = include_bytes!("../fixtures/native_records.beam");
 /// Live typed application-config facade probe. The driver changes a kernel
@@ -1863,6 +1870,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Benchmark fixtures.
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
+        "native_ho_native_callback" => NATIVE_HO_NATIVE_CALLBACK_BEAM,
+        "native_ho_native_target" => NATIVE_HO_NATIVE_TARGET_BEAM,
         "native_records" => NATIVE_RECORDS_BEAM,
         "native_app_env_facade_probe" => NATIVE_APP_ENV_FACADE_PROBE_BEAM,
         // Coverage-instrumentation opcode fixtures (executable_line / debug_line).
@@ -2569,6 +2578,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "named_boot_probe",
         "native_app_env_facade_probe",
         "native_get_state_probe",
+        "native_ho_native_callback",
+        "native_ho_native_target",
         "native_records",
         "native_spawn_contract",
         "native_wrapper_call",

@@ -2155,9 +2155,6 @@ impl ProcessKernel {
             process.inbox.message_len() + deferred_message_roots_len + pending_dist_roots.len() + 4,
         );
         roots.extend(process.inbox.roots_mut());
-        for pending in process.pending_apply_fun.iter_mut() {
-            roots.extend(pending.term_roots_mut());
-        }
         if let Some(rare) = process.rare.as_deref_mut() {
             for builder in rare.deferred_message_builders.values_mut() {
                 roots.extend(builder.term_roots_mut());

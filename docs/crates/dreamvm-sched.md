@@ -251,7 +251,6 @@ The process layer defines these internal states:
 - `Running`
 - `Waiting`
 - `TrapWaiting`
-- `ApplyFunWaiting`
 - `Hibernated`
 - `Suspended`
 - `Exiting`
@@ -298,6 +297,16 @@ higher-order callbacks, exceptions, reduction charging, and final return use
 the same path as an ordinary BEAM call. The native-target inventory is shared
 with export validation so a new dispatch table cannot silently become callable
 from one entry path but not the other.
+
+The same rule applies when a higher-order BIF invokes a potentially suspending
+native external fun. Its pending apply-fun entry records a registry handle
+rather than a bytecode IP, and slot entry sends that handle through the
+ordinary MFA dispatcher exactly once. Dirty scheduling metadata selects this
+worker handoff automatically. Every resolved static native callback is staged,
+including one that returns synchronously, so future suspension-capable outcomes
+cannot fall into an incompatible synchronous fallback. Normal Rustler callbacks
+are process-aware and enter through their loaded BEAM wrapper's bytecode
+apply-fun path.
 
 ## Multiple schedulers and migration
 

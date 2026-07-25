@@ -532,6 +532,31 @@ impl ApplyFunContinuation {
     }
 }
 
+/// How a higher-order BIF's staged callback enters the next scheduler slot.
+///
+/// Bytecode callbacks carry their module-local entry IP. A native callback is
+/// staged whenever its static registry entry resolves; the interpreter
+/// transitions it to `NativeInFlight` before invoking the ordinary MFA
+/// dispatcher so a parked or yielding body cannot be dispatched twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ApplyFunExecution {
+    /// Run a BEAM closure from its resolved instruction pointer.
+    Bytecode {
+        /// Module-local closure entry IP.
+        entry_ip: usize,
+    },
+    /// Dispatch a resolved static native external fun exactly once.
+    NativePending {
+        /// Resolved immutable BIF-table handle.
+        bif: dreamvm_term::BifRef,
+        /// Callback arity and live X-register argument count.
+        arity: u32,
+    },
+    /// The native body has been invoked; only its completion may resume.
+    NativeInFlight,
+}
+
 /// The interpreter's outcome protocol for native BIF dispatch.
 ///
 /// This is the dispatch-entry return type: the per-arity shim the `#[bif]` macro
@@ -589,10 +614,12 @@ pub enum NativeOutcome {
     #[doc(hidden)]
     ApplyFunCall {
         /// The HO BIF's saved iteration state. Installed on
-        /// `Process.pending_apply_fun` by the dispatcher; consumed at
+        /// the interpreter's `pending_apply_fun` stack by the dispatcher; consumed at
         /// `APPLY_FUN_RETURN_SENTINEL` pop to re-invoke the HO BIF's resume
         /// hook with the closure's result.
         cont: ApplyFunContinuation,
+        /// Staged bytecode or native callback entry.
+        execution: ApplyFunExecution,
     },
     /// The native selective-receive seam: a native call that parks
     /// awaiting a mailbox message whose term carries one of the watched refs at
@@ -882,9 +909,11 @@ impl std::fmt::Debug for NativeOutcome {
             NativeOutcome::Except(e) => f.debug_tuple("Except").field(e).finish(),
             NativeOutcome::Trap(_) => f.write_str("Trap(<future>)"),
             NativeOutcome::Yielding(_) => f.write_str("Yielding(<continuation>)"),
-            NativeOutcome::ApplyFunCall { cont } => {
-                f.debug_struct("ApplyFunCall").field("cont", cont).finish()
-            }
+            NativeOutcome::ApplyFunCall { cont, execution } => f
+                .debug_struct("ApplyFunCall")
+                .field("cont", cont)
+                .field("execution", execution)
+                .finish(),
             NativeOutcome::AwaitMailbox(spec) => f.debug_tuple("AwaitMailbox").field(spec).finish(),
         }
     }
@@ -901,9 +930,16 @@ impl PartialEq for NativeOutcome {
         match (self, other) {
             (NativeOutcome::Return(a), NativeOutcome::Return(b)) => a == b,
             (NativeOutcome::Except(a), NativeOutcome::Except(b)) => a == b,
-            (NativeOutcome::ApplyFunCall { cont: a }, NativeOutcome::ApplyFunCall { cont: b }) => {
-                a == b
-            }
+            (
+                NativeOutcome::ApplyFunCall {
+                    cont: a,
+                    execution: ae,
+                },
+                NativeOutcome::ApplyFunCall {
+                    cont: b,
+                    execution: be,
+                },
+            ) => a == b && ae == be,
             _ => false,
         }
     }

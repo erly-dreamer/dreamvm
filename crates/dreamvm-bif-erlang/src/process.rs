@@ -5303,7 +5303,7 @@ fn bif_process_info(
         // - `Created` / `Runnable` -> `runnable` (eligible to run, not yet running)
         // - `Running` -> `running`
         // - `Waiting` -> `waiting` (parked in receive)
-        // - `TrapWaiting` / `ApplyFunWaiting` -> `waiting` (observable: parked)
+        // - `TrapWaiting` -> `waiting` (observable: parked)
         // - `Hibernated` -> `waiting` (verified live against OTP 29.0.1: a
         //   hibernated process reports `{status, waiting}` -- it is a deep-sleep
         //   variant of waiting, NOT `suspended`. OTP reserves `suspended` for a
@@ -5323,10 +5323,9 @@ fn bif_process_info(
         let status_atom = match &proc.status {
             ProcessStatus::Created | ProcessStatus::Runnable => cached_atom!("runnable"),
             ProcessStatus::Running => cached_atom!("running"),
-            ProcessStatus::Waiting
-            | ProcessStatus::TrapWaiting
-            | ProcessStatus::ApplyFunWaiting
-            | ProcessStatus::Hibernated => cached_atom!("waiting"),
+            ProcessStatus::Waiting | ProcessStatus::TrapWaiting | ProcessStatus::Hibernated => {
+                cached_atom!("waiting")
+            }
             ProcessStatus::Suspended => cached_atom!("suspended"),
             ProcessStatus::Exiting(_) | ProcessStatus::Exited => cached_atom!("exiting"),
         };

@@ -257,12 +257,24 @@ the decoded `ModuleRepr`. Runtime reflection and source provenance continue to
 read the lowered `DreamModule`; object-code operations reread the selected
 source bytes rather than retaining a disassembly tree.
 
-The remaining exception is the legacy synchronous `apply_fun_inner` callback
-fallback. Its return type cannot carry a trap. Direct external-fun `CallFun` and
-migrated higher-order continuations reach the code service normally; an external
-fun invoked by a still-synchronous higher-order implementation does not. That
-case belongs to the existing explicit-continuation trampoline work, rather than
-adding a blocking wait or a second code loader here.
+Higher-order BIF callbacks use the same suspension machinery as direct calls.
+Bytecode callbacks carry their resolved entry IP into a pending apply-fun
+continuation. A native external fun whose registry entry may suspend carries
+its immutable BIF handle instead; at the next slot boundary the interpreter
+dispatches it once through the ordinary MFA funnel. Wrapper loading, reduction
+charging, traps, yielding CPU continuations, mailbox awaits, nested
+higher-order calls, and exceptions therefore keep their normal behavior.
+
+Every resolved static native callback uses the staged path, including a
+callback that happens to return synchronously. Higher-order native callbacks
+are uncommon, and paying one scheduler turn gives the runtime one complete
+rule for every possible native outcome without a fragile suspension
+inventory. Dirty CPU and dirty I/O declarations then perform their ordinary
+worker handoff, including declarations lowered from Rustler. Normal Rustler
+registrations are process-aware; as external-fun callbacks they enter through
+their loaded BEAM wrapper and the ordinary bytecode apply-fun staging path.
+The remaining synchronous fallback is limited to established unresolved-fun
+error paths; it is not a second code loader.
 
 Runtime-state intercepts follow the implementation they replace, not the
 apparent size of their result. OTP 29's C-backed atom-conversion bodies,
@@ -426,9 +438,13 @@ interpreter is adapting the owning subsystem to live process state.
 
 ## Current limitations
 
-- The synchronous nested `apply_fun` path uses the native Rust stack and caps
-  recursion at 256 with a catchable `system_limit`. A full continuation
-  trampoline is needed for OTP-scale recursive closure chains.
+- The residual synchronous nested `apply_fun` path uses the native Rust stack
+  and caps recursion at 256 with a catchable `system_limit`.
+  Direct `BifProcess::apply_fun` consumers, non-interpreter test doubles, and
+  unresolved fallback paths may reach it. Resolved bytecode and static native
+  callbacks from interpreter higher-order BIFs use the continuation path. A
+  full continuation trampoline is needed to remove the residual native-stack
+  bound.
 - `SchedulingPolicy` has one production specialization, while `GcStrategy` is
   still a marker. The generic surface should be simplified or justified by a
   second real scheduler policy rather than expanded speculatively.

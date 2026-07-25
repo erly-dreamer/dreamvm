@@ -28,8 +28,8 @@
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{
-    ApplyFunContinuation, DedupState, DedupSub, Exception, MergePhase, MergeSortState,
-    NativeOutcome, SortPost,
+    ApplyFunContinuation, ApplyFunExecution, DedupState, DedupSub, Exception, MergePhase,
+    MergeSortState, NativeOutcome, SortPost,
 };
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -127,19 +127,16 @@ fn scrutinize_filtermap(result: Term, elem: &Term) -> Result<Option<Term>, Excep
 }
 
 /// Set up the closure entry for `Fun(args)` on a real interpreter; returns
-/// `Ok(true)` when the trap+resume path is taken (the caller must return
-/// `ApplyFunCall`), `Ok(false)` on the synchronous-fallback path (stub
-/// processes / external funs).
+/// `Ok(Some(execution))` when the trap+resume path is taken (the caller must
+/// return `ApplyFunCall`), `Ok(None)` on the synchronous-fallback path.
 fn try_setup<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
     fun: &Term,
     args: &[Term],
-) -> Result<bool, Exception> {
+) -> Result<Option<ApplyFunExecution>, Exception> {
     process.charge_reductions(1);
-    Ok(process
-        .setup_closure_entry(fun, args, reborrow_ctx(ctx))?
-        .is_some())
+    process.setup_closure_entry(fun, args, reborrow_ctx(ctx))
 }
 
 // ---------------------------------------------------------------------------
@@ -205,13 +202,14 @@ pub fn start_resumable_sort<P: BifProcess + ?Sized>(
     match step {
         SortStep::Done(sorted) => finish_sort(process, ctx, fun, sorted, post),
         SortStep::NeedCompare(a, b) => {
-            if try_setup(process, ctx, fun, &[a.clone(), b.clone()])? {
+            if let Some(execution) = try_setup(process, ctx, fun, &[a.clone(), b.clone()])? {
                 Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsSort {
                         state,
                         fun_term: fun.clone(),
                         post,
                     },
+                    execution,
                 })
             } else {
                 // Synchronous fallback: drive the whole sort inline.
@@ -257,13 +255,14 @@ fn finish_sort<P: BifProcess + ?Sized>(
             match start_dedup(process, ctx, fun, &sorted)? {
                 DedupStep::Halted => Ok(NativeOutcome::Return(ok_term())),
                 DedupStep::Done(survivors) => Ok(NativeOutcome::Return(vec_to_list(survivors))),
-                DedupStep::Trapped(dedup) => Ok(NativeOutcome::ApplyFunCall {
+                DedupStep::Trapped(dedup, execution) => Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsSort {
                         // Park the sorted Vec in `src` so resume can read it.
                         state: dedup_carrier_state(sorted),
                         fun_term: fun.clone(),
                         post: SortPost::Usort(Some(dedup)),
                     },
+                    execution,
                 }),
             }
         }
@@ -280,7 +279,7 @@ enum DedupStep {
     Halted,
     /// More comparator calls needed; the closure entry is already set up and
     /// `DedupState` carries the resume position.
-    Trapped(DedupState),
+    Trapped(DedupState, ApplyFunExecution),
     /// Dedup complete; survivors ready.
     Done(Vec<Term>),
 }
@@ -326,8 +325,8 @@ fn start_dedup<P: BifProcess + ?Sized>(
         result,
         sub: DedupSub::AwaitLe,
     };
-    if try_setup(process, ctx, fun, &[last, elem])? {
-        Ok(DedupStep::Trapped(dedup))
+    if let Some(execution) = try_setup(process, ctx, fun, &[last, elem])? {
+        Ok(DedupStep::Trapped(dedup, execution))
     } else {
         // Synchronous fallback: run the whole dedup inline.
         match run_dedup_sync(process, ctx, fun, source, dedup)? {
@@ -402,7 +401,7 @@ fn setup_dedup_compare<P: BifProcess + ?Sized>(
     fun: &Term,
     source: &[Term],
     dedup: &DedupState,
-) -> Result<bool, Exception> {
+) -> Result<Option<ApplyFunExecution>, Exception> {
     let last = dedup
         .result
         .last()
@@ -505,9 +504,10 @@ pub(crate) fn start_resumable_merge<P: BifProcess + ?Sized>(
     }
     let pa = merge.a[merge.ai].clone();
     let pb = merge.b[merge.bi].clone();
-    if try_setup(process, ctx, fun, &[pa, pb])? {
+    if let Some(execution) = try_setup(process, ctx, fun, &[pa, pb])? {
         Ok(NativeOutcome::ApplyFunCall {
             cont: merge.into_continuation(fun, MergePhase::Merge),
+            execution,
         })
     } else {
         merge.run_sync(process, ctx, fun)
@@ -564,7 +564,7 @@ impl MergeWork {
         match start_dedup(process, ctx, fun, &self.out)? {
             DedupStep::Halted => Ok(NativeOutcome::Return(ok_term())),
             DedupStep::Done(survivors) => Ok(NativeOutcome::Return(vec_to_list(survivors))),
-            DedupStep::Trapped(dedup) => Ok(NativeOutcome::ApplyFunCall {
+            DedupStep::Trapped(dedup, execution) => Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::ListsMerge {
                     a: Vec::new(),
                     b: Vec::new(),
@@ -575,6 +575,7 @@ impl MergeWork {
                     dedup: true,
                     phase: MergePhase::Dedup(dedup),
                 },
+                execution,
             }),
         }
     }
@@ -672,7 +673,8 @@ pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
         return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     let pending_elem = input[0].clone();
-    if try_setup(process, &mut ctx, fun, std::slice::from_ref(&pending_elem))? {
+    if let Some(execution) = try_setup(process, &mut ctx, fun, std::slice::from_ref(&pending_elem))?
+    {
         Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsFiltermap {
                 input,
@@ -681,9 +683,10 @@ pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
                 pending_elem,
                 fun_term: fun.clone(),
             },
+            execution,
         })
     } else {
-        // Synchronous fallback (stub processes / external funs).
+        // Synchronous fallback (test doubles and unresolved targets).
         lists_filtermap_2_inner(process, ctx, fun, list).map(NativeOutcome::Return)
     }
 }
@@ -763,7 +766,7 @@ pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     if xs.is_empty() {
         return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
-    if try_setup(process, &mut ctx, fun, &[xs[0].clone(), ys[0].clone()])? {
+    if let Some(execution) = try_setup(process, &mut ctx, fun, &[xs[0].clone(), ys[0].clone()])? {
         Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsZipwith {
                 xs,
@@ -772,6 +775,7 @@ pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
                 out,
                 fun_term: fun.clone(),
             },
+            execution,
         })
     } else {
         lists_zipwith_3_inner(process, ctx, fun, list1, list2).map(NativeOutcome::Return)
@@ -841,7 +845,7 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     if xs.is_empty() {
         return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
-    if try_setup(
+    if let Some(execution) = try_setup(
         process,
         &mut ctx,
         fun,
@@ -856,6 +860,7 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
                 out,
                 fun_term: fun.clone(),
             },
+            execution,
         })
     } else {
         lists_zipwith3_4_inner(process, ctx, fun, list1, list2, list3).map(NativeOutcome::Return)
@@ -917,7 +922,7 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
         return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     let next_elem = input[next_idx].clone();
-    if try_setup(
+    if let Some(execution) = try_setup(
         process,
         &mut ctx,
         &fun_term,
@@ -931,9 +936,10 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
                 pending_elem: next_elem,
                 fun_term,
             },
+            execution,
         })
     } else {
-        // External-fun fallback: finish synchronously.
+        // The next callback entry could not be staged: finish synchronously.
         let mut idx = next_idx;
         let mut acc = out;
         let mut elem = next_elem;
@@ -976,7 +982,7 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
     if next_idx >= xs.len() {
         return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
-    if try_setup(
+    if let Some(execution) = try_setup(
         process,
         &mut ctx,
         &fun_term,
@@ -990,6 +996,7 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
                 out,
                 fun_term,
             },
+            execution,
         })
     } else {
         let mut idx = next_idx;
@@ -1031,7 +1038,7 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
     if next_idx >= xs.len() {
         return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
-    if try_setup(
+    if let Some(execution) = try_setup(
         process,
         &mut ctx,
         &fun_term,
@@ -1050,6 +1057,7 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
                 out,
                 fun_term,
             },
+            execution,
         })
     } else {
         let mut idx = next_idx;
@@ -1114,9 +1122,10 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
             }
             let pa = work.a[work.ai].clone();
             let pb = work.b[work.bi].clone();
-            if try_setup(process, &mut ctx, &fun_term, &[pa, pb])? {
+            if let Some(execution) = try_setup(process, &mut ctx, &fun_term, &[pa, pb])? {
                 Ok(NativeOutcome::ApplyFunCall {
                     cont: work.into_continuation(&fun_term, MergePhase::Merge),
+                    execution,
                 })
             } else {
                 work.run_sync(process, &mut ctx, &fun_term)
@@ -1128,7 +1137,9 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
             if let Some(survivors) = advance_dedup(&mut dedup_state, &out, cmp) {
                 return Ok(NativeOutcome::Return(vec_to_list(survivors)));
             }
-            if setup_dedup_compare(process, &mut ctx, &fun_term, &out, &dedup_state)? {
+            if let Some(execution) =
+                setup_dedup_compare(process, &mut ctx, &fun_term, &out, &dedup_state)?
+            {
                 Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsMerge {
                         a,
@@ -1140,6 +1151,7 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
                         dedup: true,
                         phase: MergePhase::Dedup(dedup_state),
                     },
+                    execution,
                 })
             } else {
                 match run_dedup_sync(process, &mut ctx, &fun_term, &out, dedup_state)? {
@@ -1169,13 +1181,15 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
         if let Some(survivors) = advance_dedup(&mut dedup, &source, cmp) {
             return Ok(NativeOutcome::Return(vec_to_list(survivors)));
         }
-        if setup_dedup_compare(process, &mut ctx, &fun_term, &source, &dedup)? {
+        if let Some(execution) = setup_dedup_compare(process, &mut ctx, &fun_term, &source, &dedup)?
+        {
             return Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::ListsSort {
                     state: dedup_carrier_state(source),
                     fun_term,
                     post: SortPost::Usort(Some(dedup)),
                 },
+                execution,
             });
         }
         return match run_dedup_sync(process, &mut ctx, &fun_term, &source, dedup)? {
@@ -1189,16 +1203,20 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
     match sort_step(&mut state, take_left) {
         SortStep::Done(sorted) => finish_sort(process, &mut ctx, &fun_term, sorted, post),
         SortStep::NeedCompare(a, b) => {
-            if try_setup(process, &mut ctx, &fun_term, &[a.clone(), b.clone()])? {
+            if let Some(execution) =
+                try_setup(process, &mut ctx, &fun_term, &[a.clone(), b.clone()])?
+            {
                 Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsSort {
                         state,
                         fun_term,
                         post,
                     },
+                    execution,
                 })
             } else {
-                // External-fun fallback: drive the rest synchronously.
+                // The next callback entry could not be staged: drive the rest
+                // synchronously.
                 let mut cur_a = a;
                 let mut cur_b = b;
                 loop {

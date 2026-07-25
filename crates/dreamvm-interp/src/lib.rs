@@ -93,7 +93,8 @@ use dreamvm_bif_maps::{
 };
 use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_error::{
-    AppEnvLookupError, ApplyFunContinuation, EtsFoldKind, Exception, NativeOutcome,
+    AppEnvLookupError, ApplyFunContinuation, ApplyFunExecution, EtsFoldKind, Exception,
+    NativeOutcome,
 };
 use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
@@ -2132,7 +2133,7 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
-    /// A higher-order BIF returned `NativeOutcome::ApplyFunCall { cont }` (#54).
+    /// A higher-order BIF returned `NativeOutcome::ApplyFunCall { cont, execution }` (#54).
     ///
     /// Analogous to [`Self::Trapped`] for async I/O BIFs. The dispatcher
     /// raises this when a BIF wants the scheduler to park the process with a
@@ -2140,58 +2141,35 @@ pub enum InterpError {
     /// dispatch loop on the next scheduler slot.
     ///
     /// The scheduler handles this by:
-    /// 1. Installing `cont` on `Process.pending_apply_fun`.
-    /// 2. Setting `process.status = ProcessStatus::ApplyFunWaiting`.
-    /// 3. Setting `task.interp.ip = closure_entry_ip` (not `resume_ip`; the
-    ///    closure runs first).
-    /// 4. Parking the process.
+    /// 1. Installing `cont` on the interpreter's `pending_apply_fun` stack.
+    /// 2. Keeping the process runnable and re-enqueueing it.
+    /// 3. Selecting the bytecode entry IP, or retaining the native callback
+    ///    for slot-entry MFA dispatch.
+    /// 4. Letting the callback return through the apply-fun sentinel.
     ///
     /// `resume_ip` is stored on `PendingApplyFun.resume_ip` so the scheduler
     /// can return there after the HO BIF's resume hook produces a final result.
     ///
-    /// No BIF body emits `NativeOutcome::ApplyFunCall` in chunks 1-3 (infrastructure
-    /// install). The arm compiles cleanly; it becomes reachable from chunk 4
-    /// onward when `maps:update_with` and `ets:foldl/foldr` are migrated.
     #[error(
-        "apply_fun call requested by HO BIF (closure ip: {closure_entry_ip}, resume ip: {resume_ip})"
+        "apply_fun call requested by HO BIF (execution: {execution:?}, resume ip: {resume_ip})"
     )]
     ApplyFunRequested {
-        /// The instruction pointer at the closure's entry label.
-        /// Set by `ProcessImpl::setup_closure_entry`; the scheduler writes
-        /// this into `task.interp.ip` so the closure runs from the start.
-        closure_entry_ip: usize,
+        /// Bytecode-entry or native-dispatch state staged by
+        /// `ProcessImpl::setup_closure_entry`.
+        execution: ApplyFunExecution,
         /// Instruction pointer to resume at when the HO BIF completes.
         /// Set to the post-BIF-call IP so the process continues execution
         /// after the entire HO BIF (not just the closure) finishes.
-        /// Stored on `PendingApplyFun.resume_ip`; the task ip is set to
-        /// `closure_entry_ip` instead.
+        /// Stored on `PendingApplyFun.resume_ip`; bytecode execution uses its
+        /// staged entry IP instead.
         resume_ip: usize,
         /// The HO BIF's typed iteration continuation, to be stored on
-        /// `Process.pending_apply_fun` by the scheduler.
+        /// the interpreter's `pending_apply_fun` stack by the scheduler.
         ///
         /// Boxed to keep `InterpError` within clippy's `result_large_err`
         /// budget. `ApplyFunContinuation` carries Vec fields per variant;
         /// inlining would add ~160 bytes to every `Err` arm.
         cont: Box<ApplyFunContinuation>,
-    },
-
-    /// The closure body returned via the `APPLY_FUN_RETURN_SENTINEL` barrier
-    /// while `pending_apply_fun` is `Some` (#54 chunks 4-5).
-    ///
-    /// Raised by the `Return` opcode (and the tail-call BIF sentinel arm) when
-    /// they pop the sentinel frame and observe that `pending_apply_fun` is
-    /// currently installed. Signals to the scheduler that the closure finished
-    /// normally; the scheduler takes the continuation, calls the HO BIF resume
-    /// hook with `result` (the closure's return value from `X[0]`), and either
-    /// installs the next iteration or resumes the process at `resume_ip`.
-    ///
-    /// Distinct from `DispatchStep::Halt` so the dispatch_loop trampoline can
-    /// route this to the scheduler without exiting cleanly (which would trigger
-    /// the normal-process-exit path).
-    #[error("apply_fun closure returned (result sentinel hit)")]
-    ApplyFunSentinelHit {
-        /// The closure's return value (from `X[0]` at sentinel pop time).
-        result: dreamvm_term::Term,
     },
 
     /// A native body returned `NativeOutcome::AwaitMailbox(spec)`: the process
@@ -2724,20 +2702,19 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pub dispatch_module: Option<Arc<DreamModule>>,
     /// Nested-`apply_fun` recursion depth.
     ///
-    /// `BifProcess::apply_fun` re-enters `dispatch_loop` on the Rust/C
-    /// stack to run a closure body via the synchronous fallback path.  This
-    /// path is still active for:
+    /// `BifProcess::apply_fun` can re-enter `dispatch_loop` on the Rust/C
+    /// stack to run a closure body via the residual synchronous fallback.
+    /// This path is still active for:
     ///
-    /// - **External funs** (`fun M:F/A` references): `apply_fun_inner` drives
-    ///   these via a recursive `dispatch_loop` call since `setup_closure_entry`
-    ///   returns `Ok(None)` for them (no label to set up asynchronously).
-    /// - **Any HO BIF that has not yet been migrated** to the
-    ///   `NativeOutcome::ApplyFunCall` trap+resume shape (all migrated at v0.5).
+    /// - **Unresolved external fun fallbacks** whose established `badfun` /
+    ///   `undef` semantics are still supplied by `apply_fun_inner`.
+    /// - Direct `BifProcess::apply_fun` consumers and non-interpreter test
+    ///   doubles that cannot stage a closure entry.
     ///
-    /// The migrated HO BIFs (`ets:foldl/foldr`, `maps:update_with/{3,4}`)
-    /// use `setup_closure_entry` + `ApplyFunCall` and do NOT increment this
-    /// counter -- their closure bodies run through the normal preemptible
-    /// dispatch loop without Rust-stack recursion.
+    /// Higher-order interpreter BIFs use `setup_closure_entry` +
+    /// `ApplyFunCall` and do NOT increment this counter for resolved bytecode
+    /// or static native callbacks. Their closure bodies run through the normal
+    /// preemptible dispatch loop without Rust-stack recursion.
     ///
     /// Without a bound on the synchronous path, a chain of external-fun calls
     /// that re-enter `apply_fun` (~10k deep) blows the OS stack and segfaults
@@ -2882,19 +2859,15 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Pending higher-order BIF continuation stack (#54 chunks 4-5, #135).
     ///
     /// Entries are pushed by the interp BIF dispatch site when a HO BIF emits
-    /// `NativeOutcome::ApplyFunCall { cont }` (after `setup_closure_entry` sets up
+    /// `NativeOutcome::ApplyFunCall { cont, execution }` (after `setup_closure_entry` sets up
     /// the closure entry). The TOP (last) entry is popped by
     /// `handle_sentinel_with_pending_apply_fun` when the APPLY_FUN_RETURN_SENTINEL
     /// is hit. Outer continuations wait below the top entry, supporting nested
     /// HO BIF calls (e.g. ets:foldl inside a maps:fold closure).
     ///
-    /// Mirrored on `dreamvm_process::Process.pending_apply_fun` (the scheduler
-    /// installs it there for inter-slot park/wake). The interp-side copy is what
-    /// `handle_sentinel_with_pending_apply_fun` reads; the scheduler-side copy is
-    /// what the wake paths consult.
-    ///
-    /// Invariant: both copies are consistent. The interp pushes/pops its copy;
-    /// the scheduler pushes/pops the process-table copy at park/wake time.
+    /// This is the sole owner of the continuation. Keeping one stack avoids
+    /// retaining a stale cloned continuation after normal return or exception
+    /// unwind; the scheduler roots this stack directly at slot boundaries.
     pub pending_apply_fun: Vec<dreamvm_process::PendingApplyFun>,
 
     /// Caller-module stack parallel to `pending_apply_fun`: the `cur_module`
@@ -9130,10 +9103,10 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // Recursion depth-guard (A.18 / #54 chunk 7 decision: keep).
         //
         // `apply_fun_inner` still re-enters the dispatch loop on the native
-        // stack for the synchronous fallback path: external funs (`fun M:F/A`)
-        // and any legacy HO BIF that calls `process.apply_fun(...)` directly.
-        // Migrated HO BIFs (ets:foldl, maps:update_with) use `setup_closure_entry`
-        // + `ApplyFunCall` and bypass this guard.
+        // stack for unresolved external-fun fallbacks and direct
+        // `process.apply_fun(...)` consumers. Interpreter HO BIFs use
+        // `setup_closure_entry` + `ApplyFunCall` for resolved bytecode and
+        // static native callbacks, bypassing this guard.
         //
         // A pathological chain of external-fun calls that re-enter apply_fun
         // (~10k deep) would overflow the OS stack and segfault the VM --
@@ -9640,7 +9613,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         fun_term: &Term,
         args: &[Term],
         ctx: Option<&mut ProcessBifCtx<'_>>,
-    ) -> Result<Option<()>, Exception> {
+    ) -> Result<Option<ApplyFunExecution>, Exception> {
         // Delegate to the inherent method on ProcessImpl.
         ProcessImpl::setup_closure_entry(self, fun_term, args, ctx)
     }
@@ -9652,21 +9625,24 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Set up a regular (label-bearing) closure for asynchronous trap+resume
-    /// dispatch (#54 chunks 4-5). Returns `Ok(Some(()))` on success; the
-    /// caller then returns `NativeOutcome::ApplyFunCall { cont }` and the
+    /// dispatch (#54 chunks 4-5). Returns `Ok(Some(execution))` on success; the
+    /// caller then returns `NativeOutcome::ApplyFunCall { cont, execution }` and the
     /// dispatcher issues `InterpError::ApplyFunRequested`.
     ///
     /// Handles regular closures (fun_label != `u32::MAX`) AND external
     /// `fun M:F/A` references whose target is user bytecode: both are set up
     /// for trap+resume so the fun runs as a preemptible process step.
     ///
-    /// Returns `Ok(None)` (sync `apply_fun` fallback) only when the fun cannot
-    /// be trapped: the external-fun MFA is a native BIF (non-blocking; runs
-    /// inline), the target module is not loadable, or the export is missing
-    /// (the sync path raises the OTP-faithful badfun / undef).
+    /// Registered static native external funs are staged for the next
+    /// scheduler slot and enter through the ordinary MFA dispatcher. The
+    /// uniform rule covers every native outcome, including future extensions,
+    /// without maintaining a second suspension inventory.
+    /// `Ok(None)` also covers unresolved external-fun targets, where the
+    /// established synchronous path supplies the OTP-faithful badfun / undef.
     ///
-    /// After `Ok(Some(()))` returns:
-    /// - `self.ip` is at the closure's entry label offset.
+    /// After `Ok(Some(execution))` returns:
+    /// - bytecode execution has `self.ip` at the closure's entry label offset;
+    ///   native execution carries a registry handle instead.
     /// - `self.call_stack` has `APPLY_FUN_RETURN_SENTINEL` on top.
     /// - `self.x_regs[0..arity]` hold `args`; `self.x_regs[arity..]` hold
     ///   the closure's captured environment (env slots).
@@ -9675,7 +9651,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         fun_term: &Term,
         args: &[Term],
         ctx: Option<&mut ProcessBifCtx<'_>>,
-    ) -> Result<Option<()>, Exception> {
+    ) -> Result<Option<ApplyFunExecution>, Exception> {
         let closure = match fun_term.view() {
             ReprView::Fun(f) => f,
             _ => {
@@ -9709,25 +9685,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         // External fun (`fun M:F/A`, no captured label/env).
         //
-        // Native-BIF MFAs and any MFA we cannot resolve to user bytecode fall
-        // back to the synchronous `apply_fun` path (`Ok(None)`): native BIFs
-        // run inline and are non-blocking, and the sync path already raises
-        // the OTP-faithful `undef` for a missing export. But an external fun
-        // that targets a *user-module* export is ordinary bytecode -- it must
-        // run as a real, preemptible process step, not a synchronous recursive
-        // `dispatch_loop` call that monopolises the scheduler slot. So we set
-        // up its entry the same way a regular closure does and trap+resume.
+        // A registered native BIF and a user-module export both run as ordinary
+        // preemptible process work. Native external funs have no bytecode entry
+        // IP, so every resolved static entry stages its BifRef for slot-entry
+        // MFA dispatch. This is deliberately uniform: Trap, Yielding,
+        // AwaitMailbox, and nested ApplyFunCall outcomes cannot cross
+        // apply_fun_inner's Result<Term, Exception> boundary, and an explicit
+        // suspension inventory would be easy to make incomplete.
         //
         // BEAM-faithful precedence mirrors `apply_fun_inner`: native BIF wins
         // (so `fun lists:member/2` through a HO path dispatches the C-BIF, not
         // an autoloaded `nif_error(undef)` stub).
         if closure.fun_label == u32::MAX {
-            // Native BIF MFA: keep the synchronous (non-blocking) dispatch.
+            // Every static native BIF is staged for the next scheduler slot.
+            // Arguments remain in the normal X-register roots, and the
+            // sentinel makes every eventual native outcome return to the
+            // active HO continuation exactly like a bytecode callback.
             if let Some(bt) = self.bif_table.as_ref() {
                 let mod_name = closure.module.atom().as_str().to_owned();
                 let fun_name = closure.function.atom().as_str().to_owned();
-                if bt.lookup(&mod_name, &fun_name, closure.arity).is_some() {
-                    return Ok(None);
+                if let Some(bif) = bt.lookup(&mod_name, &fun_name, closure.arity) {
+                    if !args.is_empty() {
+                        self.ensure_x(args.len() - 1);
+                    }
+                    for (i, arg) in args.iter().enumerate() {
+                        self.x_regs[i] = arg.clone();
+                    }
+                    self.call_stack.push(ReturnFrame {
+                        return_ip: APPLY_FUN_RETURN_SENTINEL,
+                        return_module: None,
+                        caller_y_top: 0,
+                        caller_stack_words: 0,
+                        return_trace: None,
+                    });
+                    return Ok(Some(ApplyFunExecution::NativePending {
+                        bif,
+                        arity: closure.arity,
+                    }));
                 }
             }
 
@@ -9814,7 +9808,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             });
             self.ip = entry_ip;
             self.dispatch_module = Some(Arc::clone(&target_module));
-            return Ok(Some(()));
+            return Ok(Some(ApplyFunExecution::Bytecode { entry_ip }));
         }
 
         // Regular closure: resolve module.
@@ -9913,7 +9907,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // dispatch-site / sentinel-handler closure-entry wiring.
         self.dispatch_module = Some(Arc::clone(&module));
 
-        Ok(Some(()))
+        Ok(Some(ApplyFunExecution::Bytecode { entry_ip }))
     }
 }
 
@@ -12762,6 +12756,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
+        // A resolved static native external fun selected by a higher-order BIF
+        // has no bytecode entry IP. Consume its staged execution through the
+        // ordinary MFA funnel before fetching an instruction. The state becomes
+        // NativeInFlight before the body runs, so a trap, yield, or await cannot
+        // dispatch it twice.
+        while matches!(
+            self.process.pending_apply_fun.last().map(|p| p.execution),
+            Some(ApplyFunExecution::NativePending { .. })
+        ) {
+            if self.preemptible
+                && P::ALLOW_PREEMPTION
+                && P::YieldStrategy::should_yield(self.process.fcalls)
+            {
+                self.save_dispatch_module();
+                return Err(InterpError::Yielded {
+                    resume_ip: self.process.ip,
+                });
+            }
+            match self.dispatch_pending_native_apply_fun() {
+                Ok(DispatchStep::Continue) => {}
+                Ok(other) => return self.finalize_step(other),
+                Err(InterpError::Exception(exc)) => {
+                    self.process.exception = Some(exc);
+                    break;
+                }
+                Err(e @ InterpError::ApplyFunRequested { execution, .. }) => {
+                    if matches!(execution, ApplyFunExecution::NativePending { .. }) {
+                        self.save_dispatch_module();
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+            }
+        }
+
         // Drain any exception that was stashed on the process before this slot
         // started (e.g. by `resume_completed_traps` when a trap future resolved
         // with Err). Route it through `raise_exception` so catch/try frames are
@@ -12870,6 +12902,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut ip: usize = self.process.ip;
         let mut fcalls: i32 = self.process.fcalls;
         loop {
+            debug_assert_eq!(
+                self.process.pending_apply_fun.len(),
+                self.process.ho_caller_modules.len(),
+                "pending higher-order continuations and caller modules diverged"
+            );
+
             // Refresh the loop-local only when an opcode actually switched the
             // active module (cross-module call/return, exception unwind into a
             // handler module). `Arc::ptr_eq` is a non-atomic pointer compare; the
@@ -13069,6 +13107,57 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Dispatch one staged native apply-fun callback exactly once.
+    ///
+    /// The callback is a logical tail `CallFun`: its return reaches the
+    /// apply-fun sentinel, while every suspending outcome uses the ordinary
+    /// native scheduler path. Wrapper autoload is the only retry because it
+    /// occurs before the body runs; that path restores `NativePending`.
+    fn dispatch_pending_native_apply_fun(&mut self) -> Result<DispatchStep, InterpError> {
+        let (bif, arity) = {
+            let pending = self
+                .process
+                .pending_apply_fun
+                .last_mut()
+                .expect("native apply-fun execution requires a continuation");
+            let ApplyFunExecution::NativePending { bif, arity } = pending.execution else {
+                unreachable!("caller checked native apply-fun execution state")
+            };
+            pending.execution = ApplyFunExecution::NativeInFlight;
+            (bif, arity)
+        };
+        let entry = self
+            .bif_table
+            .entry_view(bif)
+            .expect("staged native apply-fun BifRef must remain valid");
+        debug_assert_eq!(entry.arity, arity);
+        let module = entry.module.to_owned();
+        let function = entry.function.to_owned();
+        let step = match self.dispatch_resolved_mfa(
+            &module,
+            &function,
+            arity,
+            DispatchSite::CallFunLast,
+            Some(bif),
+            None,
+        ) {
+            MfaDispatchOutcome::Handled(step) => step,
+            MfaDispatchOutcome::FallThrough => {
+                unreachable!("a staged native apply-fun BifRef fell through MFA dispatch")
+            }
+        };
+        if matches!(&step, Err(InterpError::ModuleNotLoaded { .. })) {
+            let pending = self
+                .process
+                .pending_apply_fun
+                .last_mut()
+                .expect("autoload retry retains the apply-fun continuation");
+            debug_assert_eq!(pending.execution, ApplyFunExecution::NativeInFlight);
+            pending.execution = ApplyFunExecution::NativePending { bif, arity };
+        }
+        step
+    }
+
     /// Map a terminal `DispatchStep` to the matching `Result`.
     ///
     /// `DispatchStep::Halt` is a normal process exit: maps to `Ok(term)` so the
@@ -13130,11 +13219,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Pop the call stack for a tail exit (tail call whose result is in X[0]).
     ///
-    /// Returns `Err(InterpError::ApplyFunSentinelHit)` when the sentinel frame
-    /// is popped with `!pending_apply_fun.is_empty()` -- the closure body finished
-    /// inside an HO BIF iteration. The scheduler calls the HO BIF resume hook.
-    /// Common tail-call handling when a higher-order BIF (lists/maps) invoked
-    /// via `call_ext_only` traps for closure dispatch.
+    /// When the sentinel frame is popped with `!pending_apply_fun.is_empty()`,
+    /// the closure body finished inside an HO BIF iteration. The interpreter's
+    /// sentinel handler invokes the HO BIF resume hook directly.
     ///
     /// `setup_closure_entry` (run inside the HO BIF body) has already pushed the
     /// `APPLY_FUN_RETURN_SENTINEL` frame on top of the call stack and set
@@ -13158,8 +13245,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn ho_tail_apply_fun_call(
         &mut self,
         cont: ApplyFunContinuation,
+        execution: ApplyFunExecution,
     ) -> Result<DispatchStep, InterpError> {
-        let closure_entry_ip = self.process.ip;
         let sentinel = self
             .process
             .call_stack
@@ -13200,7 +13287,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .push(Arc::clone(&self.cur_module));
 
         Err(InterpError::ApplyFunRequested {
-            closure_entry_ip,
+            execution,
             resume_ip,
             cont: Box::new(cont),
         })
@@ -15015,7 +15102,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // caller frame and parks `AwaitingMailbox` at the return IP).
                 self.bif_await_mailbox_step(spec, true)
             }
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 // A higher-order NIF-intercepted BIF reached via a local
                 // call: this intercept is a tail-return shape (the `-nifs`
                 // function entry stands in for the BIF, so control returns to
@@ -15029,7 +15116,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // top-level-tail HO call RUNS instead of faulting. No
                 // `-nifs([...])` BIF currently emits this shape (the NIF surface
                 // is sync I/O, not HO), but threading it keeps the arm honest.
-                self.ho_tail_apply_fun_call(cont)
+                self.ho_tail_apply_fun_call(cont, execution)
             }
             NativeOutcome::Except(exc) => Err(InterpError::Exception(
                 self.inject_erlang_bif_fault(bif, &args, exc),
@@ -15538,6 +15625,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.pending_apply_fun.pop().expect(
                 "handle_sentinel_with_pending_apply_fun: pending_apply_fun stack was empty",
             );
+        let caller_module = self
+            .process
+            .ho_caller_modules
+            .pop()
+            .expect("pending higher-order continuation had no caller module");
 
         let resume_ip = pending.resume_ip;
 
@@ -15553,14 +15645,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // corrupted `cur_module` (decoding the caller `resume_ip` against the
         // callee module) for any cross-module fold callback (GAP-11).
 
-        let bif_result = match pending.continuation {
+        let bif_result: Result<NativeOutcome, Exception> = match pending.continuation {
             ApplyFunContinuation::MapsUpdateWith3 { pairs, key, idx } => {
                 resume_maps_update_with_3(pairs, key, idx, closure_result)
-                    .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::MapsUpdateWith4 { pairs, key, idx } => {
                 resume_maps_update_with_4(pairs, key, idx, closure_result)
-                    .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::EtsFold {
                 objects,
@@ -15580,7 +15670,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     kind,
                     closure_result,
                 )
-                .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::ListsFiltermap {
                 input,
@@ -15600,7 +15689,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     fun_term,
                     closure_result,
                 )
-                .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::ListsZipwith {
                 xs,
@@ -15620,7 +15708,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     fun_term,
                     closure_result,
                 )
-                .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::ListsZipwith3 {
                 xs,
@@ -15642,7 +15729,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     fun_term,
                     closure_result,
                 )
-                .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::ListsMerge {
                 a,
@@ -15668,7 +15754,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     phase,
                     closure_result,
                 )
-                .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::ListsSort {
                 state,
@@ -15677,7 +15762,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } => {
                 let ctx = self.proc_ctx.as_deref_mut();
                 resume_lists_sort(self.process, ctx, state, fun_term, post, closure_result)
-                    .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::MapsMergeWith {
                 result,
@@ -15695,7 +15779,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     fun_term,
                     closure_result,
                 )
-                .map_err(InterpError::Exception)?
             }
             ApplyFunContinuation::MapsIntersectWith {
                 shared,
@@ -15713,7 +15796,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     fun_term,
                     closure_result,
                 )
-                .map_err(InterpError::Exception)?
+            }
+        };
+
+        let bif_result = match bif_result {
+            Ok(outcome) => outcome,
+            Err(exception) => {
+                self.cur_module = Arc::clone(&caller_module);
+                self.process.dispatch_module = Some(caller_module);
+                return Err(InterpError::Exception(exception));
             }
         };
 
@@ -15722,10 +15813,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // HO BIF is done: place result in X[0] and restore the caller's
                 // module (the closure may have run in a different module).
                 self.process.x_regs[0] = result;
-                if let Some(caller_module) = self.process.ho_caller_modules.pop() {
-                    self.cur_module = Arc::clone(&caller_module);
-                    self.process.dispatch_module = Some(caller_module);
-                }
+                self.cur_module = Arc::clone(&caller_module);
+                self.process.dispatch_module = Some(caller_module);
                 if resume_ip == APPLY_FUN_TAIL_RETURN {
                     // The HO BIF was tail-called from a sentinel/halt frame:
                     // perform a tail return so the result propagates to the
@@ -15735,11 +15824,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resume_ip;
                 Ok(DispatchStep::Continue)
             }
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 // Next iteration: closure entry is already set up in self.process.ip
                 // (done by setup_closure_entry inside the resume hook). The
-                // caller-module stack is unchanged -- the same HO BIF is still
-                // active; only the closure changes.
+                // caller module was popped alongside the continuation above.
+                // Push it back because the same HO BIF remains active; only
+                // the closure changes.
                 //
                 // Dispatch continues IN THIS SLOT, so `cur_module` must be
                 // switched to the next closure's module now (setup_closure_entry
@@ -15749,11 +15839,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(closure_module) = self.process.dispatch_module.clone() {
                     self.cur_module = closure_module;
                 }
-                let closure_entry_ip = self.process.ip;
+                self.process.ho_caller_modules.push(caller_module);
                 self.process.pending_apply_fun.push(PendingApplyFun {
                     continuation: cont,
-                    wait_signal: None,
-                    closure_entry_ip,
+                    execution,
                     resume_ip,
                 });
                 // Continue dispatch: the next instruction is the closure entry.
@@ -15768,7 +15857,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             NativeOutcome::AwaitMailbox(_) => {
                 unreachable!("HO BIF resume hooks do not emit AwaitMailbox")
             }
-            NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
+            NativeOutcome::Except(exc) => {
+                self.cur_module = Arc::clone(&caller_module);
+                self.process.dispatch_module = Some(caller_module);
+                Err(InterpError::Exception(exc))
+            }
         }
     }
 
@@ -20030,7 +20123,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }))
                         }
                     }
-                    NativeOutcome::ApplyFunCall { cont } => {
+                    NativeOutcome::ApplyFunCall { cont, execution } => {
                         if is_tail {
                             Some(Err(InterpError::UnsupportedInstruction {
                                 opcode: 0,
@@ -20039,7 +20132,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         } else {
                             self.process.ip += 1;
                             Some(Err(InterpError::ApplyFunRequested {
-                                closure_entry_ip: self.process.ip,
+                                execution,
                                 resume_ip: self.process.ip,
                                 cont: Box::new(cont),
                             }))
@@ -22156,10 +22249,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         discard_pending_pdict_writes(self.process, ctx);
                         self.bif_await_mailbox_step(spec, is_tail)
                     }
-                    NativeOutcome::ApplyFunCall { cont } => {
+                    NativeOutcome::ApplyFunCall { cont, execution } => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         discard_pending_pdict_writes(self.process, ctx);
-                        self.bif_apply_fun_call_step(cont, is_tail)
+                        self.bif_apply_fun_call_step(cont, execution, is_tail)
                     }
                     NativeOutcome::Except(exc) => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
@@ -22564,7 +22657,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
             NativeOutcome::Yielding(continuation) => self.bif_yielding_step(continuation, is_tail),
             NativeOutcome::AwaitMailbox(spec) => self.bif_await_mailbox_step(spec, is_tail),
-            NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
+            NativeOutcome::ApplyFunCall { cont, execution } => {
+                self.bif_apply_fun_call_step(cont, execution, is_tail)
+            }
             NativeOutcome::Except(exc) => Err(InterpError::Exception(
                 Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
             )),
@@ -22766,16 +22861,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn bif_apply_fun_call_step(
         &mut self,
         cont: ApplyFunContinuation,
+        execution: ApplyFunExecution,
         is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
         if !is_tail {
             return Err(InterpError::ApplyFunRequested {
-                closure_entry_ip: self.process.ip,
+                execution,
                 resume_ip: self.process.ip + 1,
                 cont: Box::new(cont),
             });
         }
-        self.ho_tail_apply_fun_call(cont)
+        self.ho_tail_apply_fun_call(cont, execution)
     }
 
     /// A BIF returned `AwaitMailbox(spec)`: park the process on a native
@@ -22903,19 +22999,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(DispatchStep::Continue)
                 }
             }
-            Ok(NativeOutcome::ApplyFunCall { cont }) => {
+            Ok(NativeOutcome::ApplyFunCall { cont, execution }) => {
                 if is_tail {
-                    return self.ho_tail_apply_fun_call(cont);
+                    return self.ho_tail_apply_fun_call(cont, execution);
                 }
-                // setup_closure_entry set self.process.ip = closure_entry.
-                let closure_entry_ip = self.process.ip;
                 // Preserve the caller's module for restore on completion (the
                 // closure may run cross-module).
                 self.process
                     .ho_caller_modules
                     .push(Arc::clone(&self.cur_module));
                 Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip,
+                    execution,
                     resume_ip: outer_resume_ip,
                     cont: Box::new(cont),
                 })
@@ -23732,8 +23826,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// at the unchanged instruction with the frame still closed. The scheduler
     /// collects and grows the young heap, then retries this instruction before
     /// construction continues. This is OTP's `$GC_TEST`-before-`E -= needed`
-    /// ordering. A synchronous nested callback cannot yield; it leaves pressure
-    /// armed for its outer slot.
+    /// ordering. A non-preemptible direct invocation cannot yield; it leaves
+    /// pressure armed for its outer slot.
     fn op_allocate_heap(
         &mut self,
         stack_need: &u16,
@@ -23945,11 +24039,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 // gc_bif2 dispatches pure BIFs; no HO BIF emits ApplyFunCall
                 // here in chunks 1-3. Wire the arm so the match is exhaustive.
                 return Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip: self.process.ip,
+                    execution,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -24029,9 +24123,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 return Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip: self.process.ip,
+                    execution,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -24096,9 +24190,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 return Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip: self.process.ip,
+                    execution,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -24206,9 +24300,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("yielding native calls use call_ext, not a bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 return Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip: self.process.ip,
+                    execution,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -24278,9 +24372,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("yielding native calls use call_ext, not a bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 return Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip: self.process.ip,
+                    execution,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -24333,9 +24427,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("yielding native calls use call_ext, not a bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
-            NativeOutcome::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont, execution } => {
                 return Err(InterpError::ApplyFunRequested {
-                    closure_entry_ip: self.process.ip,
+                    execution,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -24680,9 +24774,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     unreachable!("zero-arity bif opcodes cannot target bulk yielding native calls")
                 }
                 NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
-                NativeOutcome::ApplyFunCall { cont } => {
+                NativeOutcome::ApplyFunCall { cont, execution } => {
                     return Err(InterpError::ApplyFunRequested {
-                        closure_entry_ip: self.process.ip,
+                        execution,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });
@@ -24722,10 +24816,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         discard_pending_pdict_writes(self.process, ctx);
                         return Err(self.await_mailbox_nontail(spec));
                     }
-                    NativeOutcome::ApplyFunCall { cont } => {
+                    NativeOutcome::ApplyFunCall { cont, execution } => {
                         discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::ApplyFunRequested {
-                            closure_entry_ip: self.process.ip,
+                            execution,
                             resume_ip: self.process.ip + 1,
                             cont: Box::new(cont),
                         });
