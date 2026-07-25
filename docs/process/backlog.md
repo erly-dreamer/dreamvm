@@ -701,6 +701,23 @@ flake means the isolation is incomplete.
 - Audit hard-coded subprocess timeouts and sleep-based races across CLI
   differentials. Extract a shared contention-aware helper if that removes the
   duplicated wall-cap logic.
+- Normalise atom filenames in the `file:*` delegating intercept, then stop
+  accepting bare atoms as `prim_file` paths. OTP's `prim_file` refuses an atom
+  filename outright (`erts/emulator/beam/erl_unicode.c:2641-2646`, "Prim file
+  explicitly does not allow atoms"), while `file.erl` accepts one and
+  normalises it through `file_name_1/2` (`lib/kernel/src/file.erl:2984-2995`)
+  before `prim_file` ever sees it. DREAM's interpreter aliases `file:read_file/1`
+  and its siblings straight onto the `prim_file` BIFs
+  (`dreamvm-interp/src/lib.rs`, the `delegate(bif_table, ...)` arms), so that
+  normalisation never runs. `dreamvm-bif-file`'s path decoder therefore accepts
+  a bare atom to keep `file:read_file(foo)` working, which leaves
+  `prim_file:read_file(foo)` reading a file where C BEAM returns
+  `{error, badarg}`. Removing the arm alone trades a divergence on an internal
+  ERTS module for one on the documented public API. Fix the intercept first:
+  apply `file_name_1/2`'s normalisation in the `file:*` alias path, then drop
+  the `ReprView::Atom` arm from `path_bytes`. Guard with both directions --
+  `prim_file:read_file(foo)` must become `{error, badarg}` and
+  `file:read_file(foo)` must keep reading the file named `"foo"`.
 - Make an unrecognised `oracle_tag` fail the oracle tests instead of skipping.
   The per-crate oracle runners dispatch each committed row by tag and fall
   through to `continue` when no arm matches, so a row whose tag is misspelled
