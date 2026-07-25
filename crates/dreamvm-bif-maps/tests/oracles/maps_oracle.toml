@@ -440,6 +440,42 @@ oracle_tag = "map_with_size"
 otp_expr = "maps:size(maps:with([1,2], #{1=>10,2=>20,3=>30}))"
 
 # ---------------------------------------------------------------------------
+# maps:with/2 -- duplicate keys in Ks
+#
+# `with/2` is `maps:from_list(with_1(Ks, Map1))` (stdlib maps.erl:1165).
+# `with_1` emits one pair per element of Ks, so a repeated key emits a repeated
+# pair, and `from_list/1` collapses it. A repeat is an ordinary call, not an
+# error, and it does not inflate the result size.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "with_repeated_key_collapses"
+function = "with"
+arity = 2
+args = []
+expected_value = "1"
+oracle_tag = "map_with_repeated_key_size"
+otp_expr = "maps:size(maps:with([1,1], #{1=>10,2=>20,3=>30}))"
+
+[[entries]]
+name = "with_interleaved_repeated_key_size"
+function = "with"
+arity = 2
+args = []
+expected_value = "2"
+oracle_tag = "map_with_interleaved_repeat_size"
+otp_expr = "maps:size(maps:with([2,1,2], #{1=>10,2=>20,3=>30}))"
+
+[[entries]]
+name = "with_interleaved_repeated_key_value"
+function = "with"
+arity = 2
+args = []
+expected_value = "20"
+oracle_tag = "map_with_interleaved_repeat_value"
+otp_expr = "maps:get(2, maps:with([2,1,2], #{1=>10,2=>20,3=>30}))"
+
+# ---------------------------------------------------------------------------
 # Error paths: badmap exceptions
 #
 # Verified against OTP 29.0.1:

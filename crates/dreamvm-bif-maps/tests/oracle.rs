@@ -155,6 +155,22 @@ fn list_two_keys_12() -> Term {
     Term::cons(Term::from(1i64), c2)
 }
 
+/// `[1, 1]` -- a key repeated back to back, for `with/2` de-duplication.
+fn list_keys_1_1() -> Term {
+    let nil = Term::nil();
+    let c2 = Term::cons(Term::from(1i64), nil);
+    Term::cons(Term::from(1i64), c2)
+}
+
+/// `[2, 1, 2]` -- a repeat that is interleaved and out of key order, so the
+/// pair vec `with/2` builds is both unsorted and duplicated.
+fn list_keys_2_1_2() -> Term {
+    let nil = Term::nil();
+    let c3 = Term::cons(Term::from(2i64), nil);
+    let c2 = Term::cons(Term::from(1i64), c3);
+    Term::cons(Term::from(2i64), c2)
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch helpers
 // ---------------------------------------------------------------------------
@@ -345,6 +361,18 @@ fn dispatch_by_tag(
         "map_with_size" => {
             let result = bif_table.dispatch(bif_ref, &[list_two_keys_12(), map_three()]);
             return Some(result.map(|br| map_size(&unwrap_br(br))));
+        }
+        "map_with_repeated_key_size" => {
+            let result = bif_table.dispatch(bif_ref, &[list_keys_1_1(), map_three()]);
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
+        }
+        "map_with_interleaved_repeat_size" => {
+            let result = bif_table.dispatch(bif_ref, &[list_keys_2_1_2(), map_three()]);
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
+        }
+        "map_with_interleaved_repeat_value" => {
+            let result = bif_table.dispatch(bif_ref, &[list_keys_2_1_2(), map_three()]);
+            return Some(result.map(|br| map_get_key(&unwrap_br(br), 2)));
         }
 
         // --- iterator/1 ---

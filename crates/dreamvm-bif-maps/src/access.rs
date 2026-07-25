@@ -5,8 +5,9 @@ use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 
 use crate::helpers::{
-    as_map, badarg, badkey, badmap, list_to_vec, make_map_sorted, map_get, map_put_persistent,
-    map_remove, map_remove_persistent, map_repr, map_repr_get, map_update_persistent,
+    as_map, badarg, badkey, badmap, list_to_vec, make_map_from_unsorted, make_map_sorted, map_get,
+    map_put_persistent, map_remove, map_remove_persistent, map_repr, map_repr_get,
+    map_update_persistent,
 };
 
 // ---------------------------------------------------------------------------
@@ -208,6 +209,20 @@ pub fn maps_without(keys_list: Term, map: Term) -> Result<Term, Exception> {
 /// Raises `error:{badmap, Map}` when `Map` is not a map and `error:badarg`
 /// when `Ks` is not a proper list (the map is checked first). Keys listed in
 /// `Ks` but absent from `Map` are ignored.
+///
+/// OTP: `lib/stdlib/src/maps.erl` line 1165:
+/// ```erlang
+/// with(Ks,Map1) when is_list(Ks), is_map(Map1) ->
+///     maps:from_list(with_1(Ks, Map1));
+/// ```
+/// The helper `with_1` is linear over `Ks`, looking up each key.
+///
+/// `Ks` may repeat a key, and `with_1` emits one pair per element of `Ks`, so a
+/// repeat produces a repeated pair. OTP collapses those in `maps:from_list/1`
+/// (last value wins), which is why `maps:with([a,a], #{a => 1})` is `#{a => 1}`
+/// rather than an error. The pairs are also in `Ks` order, not key order. Both
+/// are why this builds the result through `make_map_from_unsorted`
+/// (`maps:from_list/1` semantics) instead of asserting a sorted, unique vec.
 #[dreamvm_bif_macro::bif(module = "maps", name = "with", arity = 2, cost = 2)]
 pub fn maps_with(keys_list: Term, map: Term) -> Result<Term, Exception> {
     let pairs = match as_map(&map) {
@@ -221,9 +236,7 @@ pub fn maps_with(keys_list: Term, map: Term) -> Result<Term, Exception> {
             result.push((k, v.clone()));
         }
     }
-    // result may not be sorted (keys came in list order). Sort it.
-    result.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-    Ok(make_map_sorted(result))
+    Ok(make_map_from_unsorted(result))
 }
 
 // ---------------------------------------------------------------------------
@@ -490,6 +503,44 @@ mod tests {
         }
         // Absent key: content-equal to the original.
         assert_eq!(maps_remove_inner(int(999), hm.clone()).unwrap(), hm);
+    }
+
+    // --- maps:with/2 duplicate keys in Ks ------------------------------------
+    //
+    // OTP's `with/2` is `maps:from_list(with_1(Ks, Map1))`: `with_1` emits one
+    // pair per element of `Ks`, so a repeated key emits a repeated pair, and
+    // `from_list/1` collapses it. A repeated key must therefore be an ordinary
+    // call, not a strict-ascending-order violation.
+
+    /// `maps:with([a, a], #{a => 1, b => 2})` -> `#{a => 1}`.
+    ///
+    /// Verified against OTP 29: `maps:with([a,a], #{a=>1})` -> `#{a => 1}`.
+    #[test]
+    fn with_repeated_key_collapses_to_one_entry() {
+        let map = Term::map_from_pairs(vec![(atom_term("a"), int(1)), (atom_term("b"), int(2))]);
+        let keys = crate::helpers::vec_to_list(vec![atom_term("a"), atom_term("a")]);
+        let result = maps_with_inner(keys, map).expect("with/2 must not raise");
+        assert_eq!(result, Term::map_from_pairs(vec![(atom_term("a"), int(1))]));
+    }
+
+    /// `maps:with([b, a, b], #{a => 1, b => 2})` -> `#{a => 1, b => 2}`.
+    ///
+    /// The repeat is interleaved and out of key order, so the pair vec is both
+    /// unsorted and duplicated -- the shape that made the sorted-construction
+    /// path assert.
+    ///
+    /// Verified against OTP 29: `maps:with([b,a,b], #{a=>1,b=>2})` ->
+    /// `#{b => 2, a => 1}`.
+    #[test]
+    fn with_interleaved_repeated_key_keeps_both_entries() {
+        let map = Term::map_from_pairs(vec![(atom_term("a"), int(1)), (atom_term("b"), int(2))]);
+        let keys =
+            crate::helpers::vec_to_list(vec![atom_term("b"), atom_term("a"), atom_term("b")]);
+        let result = maps_with_inner(keys, map).expect("with/2 must not raise");
+        assert_eq!(
+            result,
+            Term::map_from_pairs(vec![(atom_term("a"), int(1)), (atom_term("b"), int(2))])
+        );
     }
 
     // --- perf-shaped: a fold of N puts must be ~O(N log N), not O(N^2) -------

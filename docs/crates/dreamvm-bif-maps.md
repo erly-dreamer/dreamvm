@@ -137,6 +137,8 @@ boundary.
 - `dreamvm-error` supplies exceptions and continuation outcomes;
 - `dreamvm-bif-traits` supplies `BifProcess`;
 - `dreamvm-bif-macro` generates pure BIF shims and metadata;
+- `dreamvm-bif-lists` supplies the resumable comparator sort engine that
+  fun-ordered `iterator/2` reuses;
 - `imbl` supplies the persistent HAMT;
 - `erly-symbols` supplies canonical atom identity;
 - `inventory` collects BIF registrations.
