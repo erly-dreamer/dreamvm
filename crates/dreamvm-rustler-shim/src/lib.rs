@@ -66,12 +66,13 @@
 //! `DirtyCpu` and `DirtyIo` scheduling detach arguments before scheduler
 //! handoff and rehydrate them in a worker-local arena that supports
 //! call-scoped [`Term`], [`Binary`], and [`Reference`], borrowed and
-//! application codecs, atom-independent serde, fallible success, and
-//! atom-independent raised payloads. An unchanged dirty NIF body runs to
-//! completion as on stock BEAM; cooperative cancellation is not retrofitted
-//! into it. Atom-naming paths in a dirty call (recursive [`Atom`] arguments,
-//! [`Error::Atom`], and [`Error::Term`] returns) are not supported there;
-//! schedule them as `Normal`.
+//! application codecs, serde, and fallible outcomes. When the VM dispatch
+//! table admits a dirty NIF, its worker-local environment also carries that
+//! exact VM's narrow atom, reference, and portable-ETF operations. An
+//! unchanged dirty NIF body runs to completion as on stock BEAM; cooperative
+//! cancellation is not retrofitted into it. Calling the generated shim
+//! directly remains synchronous and authority-free, so VM-dependent
+//! operations fail loudly outside admitted runtime dispatch.
 //!
 //! With the `serde` Cargo feature, `SerdeTerm` and the `serde` module provide
 //! Rustler 0.37.4's high-level conversion table; the `big_integer` feature
@@ -439,6 +440,7 @@ pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
     registration: Option<&'call dyn RegistrationCapability>,
     reference: Option<&'call dyn ReferenceCapability>,
+    vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'call>>,
     process: Option<&'call dyn ProcessCapability>,
     scope: Option<CallScope<'call, RawTerm>>,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
@@ -495,9 +497,38 @@ impl<'call> Env<'call> {
     }
 
     #[inline]
+    fn intern_atom(self, name: &str) -> Result<RawTerm, ()> {
+        if let Some(vm) = self.vm {
+            vm.intern_atom(name).map_err(|_| ())
+        } else {
+            self.process_capability().intern_atom(name)
+        }
+    }
+
+    #[inline]
+    fn intern_atom_latin1(self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+        if let Some(vm) = self.vm {
+            vm.intern_atom_latin1(bytes).map_err(|_| ())
+        } else {
+            self.process_capability().intern_atom_latin1(bytes)
+        }
+    }
+
+    #[inline]
+    fn existing_atom_latin1(self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        if let Some(vm) = self.vm {
+            vm.existing_atom_latin1(bytes)
+        } else {
+            self.process_capability().existing_atom_latin1(bytes)
+        }
+    }
+
+    #[inline]
     fn mint_reference(self) -> erly_symbols::Ref {
         if let Some(reference) = self.reference {
             reference.make_ref()
+        } else if let Some(vm) = self.vm {
+            vm.make_ref()
         } else {
             self.process
                 .expect(
@@ -550,9 +581,9 @@ impl<'call> Env<'call> {
     ///
     /// The live VM supplies the canonical local node identity and the counter
     /// shared by all of its reference sources. Ordinary calls and module-load
-    /// callbacks carry this narrow capability; no caller pid is required.
-    /// Dirty calls have a worker-local term arena but still lack this minting
-    /// capability.
+    /// callbacks carry this narrow capability; no caller pid is required. An
+    /// admitted dirty call mints through its exact VM. A direct generated shim
+    /// has no selected VM and fails loudly.
     #[inline]
     pub fn make_ref(self) -> Reference<'call> {
         let reference = self.mint_reference();
@@ -569,7 +600,7 @@ impl<'call> Env<'call> {
     /// first term but excludes arbitrary trailing bytes. Malformed input and
     /// `COMPRESSED_EXT` return `None`, matching Rustler 0.37.4's
     /// `enif_binary_to_term` wrapper. This operation is available in ordinary
-    /// NIF calls and module-load callbacks, but not dirty calls.
+    /// NIF calls, module-load callbacks, and admitted dirty calls.
     #[inline]
     pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
         let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
@@ -581,8 +612,8 @@ impl<'call> Env<'call> {
     ///
     /// Malformed input and `COMPRESSED_EXT` still return `None`; trailing bytes
     /// are accepted and excluded from the returned consumed count. This
-    /// operation is available in ordinary NIF calls and module-load callbacks,
-    /// but not dirty calls.
+    /// operation is available in ordinary NIF calls, module-load callbacks,
+    /// and admitted dirty calls.
     ///
     /// # Safety
     ///
@@ -805,13 +836,22 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     }
 }
 
-struct DirtyTimeslice;
+struct DirtyTimeslice<'vm> {
+    vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'vm>>,
+}
 
-impl TimesliceCapability for DirtyTimeslice {
+impl TimesliceCapability for DirtyTimeslice<'_> {
     #[inline]
     fn consume_timeslice(&self, _percent: i32) -> bool {
         // `enif_consume_timeslice` is a no-op on an OTP dirty scheduler.
         false
+    }
+
+    #[inline]
+    fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
+        self.vm
+            .expect("Rustler dirty ETF decoding requires an admitted exact VM")
+            .decode_external_term(data, safe)
     }
 }
 
@@ -863,6 +903,7 @@ fn with_term_call_capabilities(
                 timeslice: capabilities.0,
                 registration: None,
                 reference: None,
+                vm: None,
                 process: capabilities.1,
                 scope: Some(scope),
                 call_id: PhantomData,
@@ -897,15 +938,25 @@ fn with_nif_call_capabilities(
     process: Option<&dyn ProcessCapability>,
     body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
 ) -> Result<RawTerm, dreamvm_error::Exception> {
+    with_nif_call_vm_capabilities(timeslice, None, process, body)
+}
+
+fn with_nif_call_vm_capabilities(
+    timeslice: &dyn TimesliceCapability,
+    vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'_>>,
+    process: Option<&dyn ProcessCapability>,
+    body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
+) -> Result<RawTerm, dreamvm_error::Exception> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         call_arena::with_call_scope_and::<_, RawTerm, _>(
-            &(timeslice, process),
+            &(timeslice, vm, process),
             |capabilities, scope, completion| {
                 let env = Env {
                     timeslice: capabilities.0,
                     registration: None,
                     reference: None,
-                    process: capabilities.1,
+                    vm: capabilities.1,
+                    process: capabilities.2,
                     scope: Some(scope),
                     call_id: PhantomData,
                 };
@@ -1581,8 +1632,7 @@ impl Atom {
         if bytes.len() > 255 {
             return Err(Error::BadArg);
         }
-        env.process_capability()
-            .intern_atom_latin1(bytes)
+        env.intern_atom_latin1(bytes)
             .map(Atom)
             .map_err(|()| Error::RaiseAtom("system_limit"))
     }
@@ -1594,10 +1644,7 @@ impl Atom {
         if bytes.len() > 255 {
             return Err(Error::BadArg);
         }
-        Ok(env
-            .process_capability()
-            .existing_atom_latin1(bytes)
-            .map(Atom))
+        Ok(env.existing_atom_latin1(bytes).map(Atom))
     }
 
     /// Intern a Rust string using Rustler's Latin-1 atom contract.
@@ -1739,13 +1786,12 @@ pub enum Return<'a> {
 /// `error:{rustler_shim_return_error, Value}` rather than silently converting a
 /// return into a raise.
 ///
-/// Generated normal and dirty `#[nif]` calls apply every variant semantically
-/// inside their live call arena. `RaiseTerm` and `Term` carry Rustler's
+/// Generated normal and admitted dirty `#[nif]` calls apply every variant
+/// semantically inside their live call arena. `RaiseTerm` and `Term` carry Rustler's
 /// `Box<dyn Encoder>` payload contract. Dirty argv and completion values cross
-/// the scheduler boundary only in detached storage; arena handles do not. In a
-/// dirty call, `Atom`/`RaiseAtom`, `Term`'s fixed `error` tuple tag, or a
-/// term-payload encoder that asks the Env to admit an atom becomes
-/// `nif_panicked` (those paths require VM atom admission).
+/// the scheduler boundary only in detached storage; arena handles do not. A
+/// direct/off-slot dirty shim has no VM authority, so an atom-admitting variant
+/// there becomes `nif_panicked` rather than selecting ambient state.
 pub enum Error {
     /// The NIF was called with the wrong number or type of arguments.
     BadArg,
@@ -1812,10 +1858,32 @@ impl From<Error> for dreamvm_error::Exception {
 /// to `::rustler::__private::<alias>`. Each alias below contains only the
 /// items emitted by `#[nif]`, `init!`, `#[resource_impl]`, or the resulting
 /// Rustler-authored `#[bif]`; this is deliberately not a second public route
-/// into DREAM's implementation crates.
+/// into DREAM's implementation crates. These public-but-hidden names are a
+/// trusted generated ABI, not an authority or hostile-native-code boundary:
+/// Rust cannot authenticate proc-macro provenance, so code which deliberately
+/// depends on low-level DREAM implementation crates can reproduce inventory
+/// rows. Supported Rustler code cannot construct or install the exact-VM dirty
+/// capability, and the facade exposes only the companion ABI names generated
+/// code must reference.
 #[doc(hidden)]
 pub mod __private {
     use super::Encoder as _;
+    /// Exact admission-aware dirty ABI names emitted by generated code.
+    ///
+    /// In particular, this is not a re-export of `dreamvm-bif-erlang`: its
+    /// `BifTable`, VM binder, export registry, and unrelated APIs stay
+    /// unreachable through the Rustler facade.
+    #[doc(hidden)]
+    pub mod bif_erlang {
+        /// Call-bounded companion ABI emitted by the BIF macro.
+        #[doc(hidden)]
+        pub mod dirty_rustler_vm {
+            pub use dreamvm_bif_erlang::dirty_rustler_vm::{
+                RustlerDirtyDispatch, RustlerDirtyRegistration, RustlerDirtyVm, run_admitted,
+                run_unbound,
+            };
+        }
+    }
 
     pub use dreamvm_bif_macro::bif;
 
@@ -1985,6 +2053,7 @@ pub mod __private {
                                         timeslice: capabilities.0,
                                         registration: Some(capabilities.1),
                                         reference: Some(capabilities.2),
+                                        vm: None,
                                         process: None,
                                         scope: Some(scope),
                                         call_id: std::marker::PhantomData,
@@ -2115,11 +2184,12 @@ pub mod __private {
     /// the outer dirty-BIF worker adapter.
     #[doc(hidden)]
     pub fn with_dirty_nif_call<const N: usize>(
+        vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'_>>,
         args: [dreamvm_nif::OwnedTerm; N],
         body: impl for<'call> FnOnce(super::Env<'call>, &[super::Term<'call>]) -> NifReturned<'call>,
     ) -> Result<super::RawTerm, dreamvm_error::Exception> {
-        let capability = super::DirtyTimeslice;
-        super::with_nif_call_capabilities(&capability, None, move |env| {
+        let capability = super::DirtyTimeslice { vm };
+        super::with_nif_call_vm_capabilities(&capability, vm, None, move |env| {
             let args = args.map(|term| super::Term::from_raw(env, term.into_raw()));
             body(env, &args)
         })
@@ -3011,7 +3081,7 @@ mod tests {
             dreamvm_term::ReprView::Binary(bytes) if bytes.is_empty()
         ));
 
-        let dirty = __private::with_dirty_nif_call([], |env, _args| {
+        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
             let output = NewBinary::new(env, 0);
             __private::NifReturned::Term(Term::from(output))
         })
@@ -3225,7 +3295,7 @@ mod tests {
     #[allow(unsafe_code)]
     #[test]
     fn binary_to_term_is_loudly_gated_in_dirty_calls() {
-        let safe = __private::with_dirty_nif_call([], |env, _args| {
+        let safe = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.binary_to_term(&[131, 97, 42]);
             __private::NifReturned::BadArg
         })
@@ -3235,7 +3305,7 @@ mod tests {
             "nif_panicked"
         );
 
-        let trusted = __private::with_dirty_nif_call([], |env, _args| unsafe {
+        let trusted = __private::with_dirty_nif_call(None, [], |env, _args| unsafe {
             let _ = env.binary_to_term_trusted(&[131, 97, 42]);
             __private::NifReturned::BadArg
         })
@@ -3487,7 +3557,7 @@ mod tests {
 
     #[test]
     fn make_ref_is_loudly_gated_in_dirty_environments() {
-        let dirty = __private::with_dirty_nif_call([], |env, _args| {
+        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.make_ref();
             __private::NifReturned::BadArg
         })
@@ -3500,7 +3570,7 @@ mod tests {
 
     #[test]
     fn whereis_pid_is_loudly_gated_in_current_dirty_and_init_environments() {
-        let dirty = __private::with_dirty_nif_call([], |env, _args| {
+        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
             __private::NifReturned::BadArg
         })
@@ -3547,7 +3617,7 @@ mod tests {
             erly_symbols::Pid::new(erly_symbols::Atom::known("nonode@nohost"), 1, 0, 0),
             dreamvm_bif_traits::LocalPidDomain::new(),
         );
-        let dirty = __private::with_dirty_nif_call([], |env, _args| {
+        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.send(&pid, 1_i64);
             __private::NifReturned::BadArg
         })

@@ -315,6 +315,7 @@ fn is_colon(token: Option<&TokenTree>) -> bool {
 
 fn facade_alias(crate_name: &str) -> Option<&'static str> {
     match crate_name {
+        "dreamvm_bif_erlang" => Some("bif_erlang"),
         "dreamvm_bif_traits" => Some("bif_traits"),
         "dreamvm_error" => Some("error"),
         "dreamvm_nif" => Some("nif"),
@@ -336,7 +337,11 @@ mod facade_path_tests {
     fn rewrites_component_paths_recursively_through_a_renamed_facade() {
         let input = quote! {
             fn generated(args: &[::dreamvm_term::Term]) -> ::dreamvm_error::NativeOutcome {
-                let _ = (::tokio::runtime::Handle::current(), ::std::time::Duration::ZERO);
+                let _ = (
+                    ::tokio::runtime::Handle::current(),
+                    ::std::time::Duration::ZERO,
+                    ::dreamvm_bif_erlang::BIF_REGISTRY.len(),
+                );
                 ::inventory::submit! { ::dreamvm_bif_traits::EnvBifRegistration }
             }
         };
@@ -349,6 +354,7 @@ mod facade_path_tests {
         assert!(output.contains(":: sdk :: __private :: tokio :: runtime"));
         assert!(output.contains(":: sdk :: __private :: inventory :: submit"));
         assert!(output.contains(":: sdk :: __private :: bif_traits :: EnvBifRegistration"));
+        assert!(output.contains(":: sdk :: __private :: bif_erlang :: BIF_REGISTRY"));
         assert!(output.contains(":: std :: time :: Duration"));
     }
 }
@@ -403,10 +409,9 @@ struct BifArgs {
     /// body crosses a thread boundary and can borrow neither).
     wants_env: bool,
     /// Dirty-scheduler class. `Normal` is the default in-scheduler BIF;
-    /// `DirtyCpu` / `DirtyIo` offload the body behind a cancellable trap (see
-    /// the crate-level "dirty BIF" doc). Their codegen is identical: both use
-    /// Tokio's tracked blocking pool when present and the bounded standard
-    /// fallback otherwise.
+    /// `DirtyCpu` / `DirtyIo` offload the body behind a trap. DREAM-native
+    /// bodies retain cooperative cancellation; generated Rustler companions
+    /// run to completion after admission, matching ERTS.
     schedule: Schedule,
     /// Which component owns reduction charging beyond ordinary descriptor
     /// dispatch. This is registration metadata only; generated runtime paths
@@ -570,6 +575,9 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         // syntactically public only because proc-macro output
                         // crosses crates; handwritten DREAM-native BIFs must
                         // use plain `#[bif]` and must not claim this provenance.
+                        // Rust cannot authenticate proc-macro provenance, so
+                        // this is an unsupported internal convention rather
+                        // than a hostile-native-code security boundary.
                         if let Lit::Str(s) = lit
                             && s.value() == "rustler"
                         {
@@ -745,6 +753,8 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 
 fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let args = parse_bif_args(attr)?;
+    let rustler_dirty =
+        args.schedule.is_dirty() && args.authoring_surface == AuthoringSurface::Rustler;
 
     // A dirty BIF's body crosses a worker-thread boundary. It cannot also be
     // `wants_process`: the calling process and
@@ -801,8 +811,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     //
     // - `wants_process = true`: `arity + 2` -- `caller: &Pid` prepended and
     //   `table: &mut ProcTable` appended, sandwiching the `arity` Erlang args.
-    // - `wants_env` / dirty (`schedule = "dirty_*"`): `arity + 1` -- one leading
+    // - `wants_env` / native dirty: `arity + 1` -- one leading
     //   `env: &mut dyn EnvOps`, or one trailing `token: CancelToken`.
+    // - generated Rustler dirty: `arity + 2` -- one leading borrowed VM view
+    //   plus the trailing token, neither visible in BEAM arity.
     // - Normal BIF: `arity` exactly.
     //
     // With `arity` declared, the count is checked against `arity + adjustment`
@@ -810,7 +822,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // arithmetic runs backwards -- `arity = param_count - adjustment` -- so the
     // one number the reader would otherwise repeat is read off the signature.
     let param_count = user_fn.sig.inputs.len() as u32;
-    let form_adjustment: u32 = if args.wants_process {
+    let form_adjustment: u32 = if args.wants_process || rustler_dirty {
         2
     } else if args.wants_env || args.schedule.is_dirty() {
         1
@@ -830,6 +842,11 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     format!(
                         "#[bif(arity = {declared}, wants_env = true)] but function has {param_count} parameter(s) \
                          (expected {expected_param_count} = arity + 1: env: &mut dyn EnvOps + {declared} Erlang arg(s))",
+                    )
+                } else if rustler_dirty {
+                    format!(
+                        "#[bif] generated Rustler dirty form has {param_count} parameter(s) \
+                         (expected {expected_param_count} = arity + 2: VM admission + {declared} Erlang arg(s) + token)",
                     )
                 } else if args.schedule.is_dirty() {
                     format!(
@@ -853,6 +870,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                 "a leading caller: &Pid and a trailing table: &mut ProcTable"
             } else if args.wants_env {
                 "a leading env: &mut dyn EnvOps"
+            } else if rustler_dirty {
+                "a generated VM admission parameter and trailing token"
             } else {
                 "a trailing token: CancelToken"
             };
@@ -886,7 +905,13 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // code. The trailing `token: CancelToken` parameter is exempt (it is owned).
     if args.schedule.is_dirty() {
         let erlang_arg_count = arity as usize;
-        for input in user_fn.sig.inputs.iter().take(erlang_arg_count) {
+        let inputs = user_fn
+            .sig
+            .inputs
+            .iter()
+            .skip(usize::from(rustler_dirty))
+            .take(erlang_arg_count);
+        for input in inputs {
             if let FnArg::Typed(pat_type) = input
                 && is_borrowed_bif_arg_type(&pat_type.ty)
             {
@@ -938,6 +963,11 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         let env = all_param_names[0].clone();
         let erlang: Vec<Ident> = all_param_names[1..1 + arity_usize].to_vec();
         (Some(env), erlang, None, None)
+    } else if rustler_dirty {
+        let vm = all_param_names[0].clone();
+        let erlang: Vec<Ident> = all_param_names[1..1 + arity_usize].to_vec();
+        let token = all_param_names[1 + arity_usize].clone();
+        (Some(vm), erlang, None, Some(token))
     } else if args.schedule.is_dirty() {
         let erlang: Vec<Ident> = all_param_names[..arity_usize].to_vec();
         let token = all_param_names[arity_usize].clone();
@@ -959,7 +989,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         })
         .collect();
 
-    let erlang_param_types: Vec<&Type> = if args.wants_process || args.wants_env {
+    let erlang_param_types: Vec<&Type> = if args.wants_process || args.wants_env || rustler_dirty {
         all_param_types[1..1 + arity_usize].to_vec()
     } else if args.schedule.is_dirty() {
         all_param_types[..arity_usize].to_vec()
@@ -991,6 +1021,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let inner_name = format_ident!("{}_inner", orig_name);
     let cost_fn_name = format_ident!("{}_cost", orig_name);
     let shim_name = format_ident!("{}_shim", orig_name);
+    let dirty_companion_name = format_ident!("{}_rustler_dirty_companion", orig_name);
 
     let inner_fn = build_inner_fn(&user_fn, &inner_name);
     let cost_fn = build_cost_fn(&cost_fn_name, &erlang_param_names, &args.cost)?;
@@ -1070,7 +1101,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // Used by the BIF registries so declarations and registry entries cannot
     // drift apart. A dirty BIF gets a distinct shim that
     // decodes owned args, offloads to the blocking pool, and returns a
-    // cancellable `Trap`.
+    // trap (cancellable for DREAM-native bodies; run-to-completion for a
+    // generated Rustler companion).
     let shim_fn = if args.wants_env {
         build_env_shim_fn(
             &shim_name,
@@ -1095,6 +1127,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             token_name.as_ref().expect("dirty guarantees a token param"),
             DirtyReturnMode::new(is_result, typed_return),
             args.authoring_surface == AuthoringSurface::Rustler,
+            rustler_dirty.then(|| {
+                caller_name
+                    .as_ref()
+                    .expect("Rustler dirty form carries its VM parameter")
+            }),
+            &dirty_companion_name,
         )
     } else {
         build_shim_fn(
@@ -1296,6 +1334,23 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             }
         }
     };
+    let dirty_companion_submit = if rustler_dirty {
+        quote! {
+            ::inventory::submit! {
+                ::dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyRegistration {
+                    module: #module_str,
+                    function: #bif_name_str,
+                    arity: #arity_val,
+                    base_func: #shim_name,
+                    native_impl: ::core::env!("CARGO_PKG_NAME"),
+                    origin: ::core::module_path!(),
+                    func: #dirty_companion_name,
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     Ok(quote! {
         #inner_fn
@@ -1305,6 +1360,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         #metadata
         #declaration_submit
         #inventory_submit
+        #dirty_companion_submit
     })
 }
 
@@ -1688,8 +1744,10 @@ impl DirtyReturnMode {
 
 /// Build the registry shim for a dirty BIF.
 ///
-/// A dirty BIF offloads its body behind a cancellable trap whenever a scheduler
-/// slot invokes it. The generated shim:
+/// A dirty BIF offloads its body behind a trap whenever a scheduler slot
+/// invokes it. DREAM-native shims use the cancellable path described below.
+/// Rustler-authored shims instead emit a direct authority-free runner plus an
+/// admission companion whose body is non-cancellable after admission.
 ///
 /// 1. Decodes each Erlang argument to its declared owned type via
 ///    [`dreamvm_nif::Decode`] **on the scheduler thread**, before any thread
@@ -1719,6 +1777,7 @@ impl DirtyReturnMode {
 /// then the resulting term is detached for the scheduler handoff. The consumer
 /// crate must depend on `dreamvm-nif`, `dreamvm-resources`, `dreamvm-error`, and
 /// `tokio` (the shim references them by absolute paths generated here).
+#[allow(clippy::too_many_arguments)]
 fn build_dirty_shim_fn(
     shim_name: &Ident,
     inner_name: &Ident,
@@ -1727,7 +1786,22 @@ fn build_dirty_shim_fn(
     token_name: &Ident,
     return_mode: DirtyReturnMode,
     rustler_authored: bool,
+    rustler_vm_name: Option<&Ident>,
+    dirty_companion_name: &Ident,
 ) -> TokenStream2 {
+    if let Some(rustler_vm_name) = rustler_vm_name {
+        debug_assert!(rustler_authored);
+        return build_rustler_dirty_shims(
+            shim_name,
+            dirty_companion_name,
+            inner_name,
+            rustler_vm_name,
+            erlang_param_names,
+            erlang_param_types,
+            token_name,
+            return_mode,
+        );
+    }
     let arity = erlang_param_names.len();
     // Typed-arg decode, on the scheduler thread. The `#ty` annotation drives
     // impl selection; `ConvError` folds to `error:badarg` via
@@ -1849,8 +1923,9 @@ fn build_dirty_shim_fn(
         /// Per-registry shim (generated by `#[bif(schedule = "dirty_*")]`).
         ///
         /// Decodes owned arguments, then either offloads to a worker behind a
-        /// cancellable [`NativeOutcome::Trap`] (under a scheduler slot) or runs
-        /// synchronously (off-slot). See `build_dirty_shim_fn`.
+        /// [`NativeOutcome::Trap`] (under a scheduler slot) or runs
+        /// synchronously (off-slot). DREAM-native traps are cancellable; a
+        /// Rustler-authored companion uses its separate admitted runner.
         #[doc(hidden)]
         pub fn #shim_name(
             args: &[::dreamvm_term::Term],
@@ -1969,6 +2044,136 @@ fn build_dirty_shim_fn(
                 let #token_name = ::dreamvm_resources::cancel::CancelToken::never();
                 #sync_outcome
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rustler_dirty_shims(
+    shim_name: &Ident,
+    companion_name: &Ident,
+    inner_name: &Ident,
+    rustler_vm_name: &Ident,
+    erlang_param_names: &[Ident],
+    erlang_param_types: &[&Type],
+    token_name: &Ident,
+    return_mode: DirtyReturnMode,
+) -> TokenStream2 {
+    let arity = erlang_param_names.len();
+    let arg_decodes: Vec<TokenStream2> = erlang_param_names
+        .iter()
+        .zip(erlang_param_types.iter())
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            quote! {
+                let #name: #ty = match ::dreamvm_nif::Decode::decode(
+                    ::dreamvm_nif::TermRef::new(&args[#i]),
+                ) {
+                    ::std::result::Result::Ok(__value) => __value,
+                    ::std::result::Result::Err(__error) => {
+                        return ::dreamvm_error::NativeOutcome::Except(
+                            ::core::convert::Into::into(__error),
+                        );
+                    }
+                };
+            }
+        })
+        .collect();
+
+    let unbound_call = match return_mode {
+        DirtyReturnMode::TypedResult => quote! {
+            #inner_name(
+                ::core::option::Option::None,
+                #( #erlang_param_names, )*
+                #token_name,
+            ).map(::dreamvm_nif::encode_owned_to_term)
+        },
+        DirtyReturnMode::RawResult => quote! {
+            #inner_name(
+                ::core::option::Option::None,
+                #( #erlang_param_names, )*
+                #token_name,
+            )
+        },
+        DirtyReturnMode::Typed => quote! {
+            ::std::result::Result::<::dreamvm_term::Term, ::dreamvm_error::Exception>::Ok(
+                ::dreamvm_nif::encode_owned_to_term(#inner_name(
+                    ::core::option::Option::None,
+                    #( #erlang_param_names, )*
+                    #token_name,
+                ))
+            )
+        },
+        DirtyReturnMode::Raw => quote! {
+            ::std::result::Result::<::dreamvm_term::Term, ::dreamvm_error::Exception>::Ok(
+                #inner_name(
+                    ::core::option::Option::None,
+                    #( #erlang_param_names, )*
+                    #token_name,
+                )
+            )
+        },
+    };
+    let admitted_call = match return_mode {
+        DirtyReturnMode::TypedResult => quote! {
+            #inner_name(
+                ::core::option::Option::Some(#rustler_vm_name),
+                #( #erlang_param_names, )*
+                #token_name,
+            ).map(::dreamvm_nif::encode_owned_to_term)
+        },
+        DirtyReturnMode::RawResult => quote! {
+            #inner_name(
+                ::core::option::Option::Some(#rustler_vm_name),
+                #( #erlang_param_names, )*
+                #token_name,
+            )
+        },
+        DirtyReturnMode::Typed => quote! {
+            ::std::result::Result::<::dreamvm_term::Term, ::dreamvm_error::Exception>::Ok(
+                ::dreamvm_nif::encode_owned_to_term(#inner_name(
+                    ::core::option::Option::Some(#rustler_vm_name),
+                    #( #erlang_param_names, )*
+                    #token_name,
+                ))
+            )
+        },
+        DirtyReturnMode::Raw => quote! {
+            ::std::result::Result::<::dreamvm_term::Term, ::dreamvm_error::Exception>::Ok(
+                #inner_name(
+                    ::core::option::Option::Some(#rustler_vm_name),
+                    #( #erlang_param_names, )*
+                    #token_name,
+                )
+            )
+        },
+    };
+
+    quote! {
+        /// Direct/off-slot Rustler dirty shim (generated by `#[bif]`).
+        #[doc(hidden)]
+        pub fn #shim_name(args: &[::dreamvm_term::Term]) -> ::dreamvm_error::NativeOutcome {
+            debug_assert_eq!(args.len(), #arity);
+            #(#arg_decodes)*
+            let #token_name = ::dreamvm_resources::cancel::CancelToken::never();
+            ::dreamvm_bif_erlang::dirty_rustler_vm::run_unbound(move || #unbound_call)
+        }
+
+        /// Admission-aware Rustler dirty companion (generated by `#[bif]`).
+        #[doc(hidden)]
+        pub fn #companion_name(
+            __dispatch: ::dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyDispatch<'_>,
+            args: &[::dreamvm_term::Term],
+        ) -> ::dreamvm_error::NativeOutcome {
+            debug_assert_eq!(args.len(), #arity);
+            #(#arg_decodes)*
+            ::dreamvm_bif_erlang::dirty_rustler_vm::run_admitted(
+                __dispatch,
+                move |#rustler_vm_name| {
+                    let #token_name = ::dreamvm_resources::cancel::CancelToken::never();
+                    #admitted_call
+                },
+            )
         }
     }
 }

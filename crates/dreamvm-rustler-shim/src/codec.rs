@@ -540,7 +540,6 @@ impl Encoder for Atom {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         let admitted = env
-            .process_capability()
             .intern_atom(self.as_str())
             .expect("Rustler Atom encoding exceeded this DREAM VM's atom capacity");
         root(env, admitted)
@@ -651,6 +650,7 @@ mod tests {
                     timeslice: capability,
                     registration: None,
                     reference: None,
+                    vm: None,
                     process: None,
                     scope: Some(scope),
                     call_id: PhantomData,
@@ -737,6 +737,7 @@ mod tests {
                     timeslice: capability,
                     registration: None,
                     reference: None,
+                    vm: None,
                     process: Some(&*TEST_PROCESS),
                     scope: Some(scope),
                     call_id: PhantomData,

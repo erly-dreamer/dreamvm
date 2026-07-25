@@ -15,7 +15,8 @@
 use std::sync::LazyLock;
 
 use dreamvm_error::{
-    BifCostPole, BifRegistration, EmbeddedBifCostOverlay, Exception, ResolvedBifCostProvenance,
+    BifCostPole, BifRegistration, BifSchedule, EmbeddedBifCostOverlay, Exception,
+    NativeAuthoringSurface, ResolvedBifCostProvenance,
 };
 use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Term};
 use erly_symbols::Atom;
@@ -29,6 +30,9 @@ pub enum AppendOpDirectResult {
     Value(Term),
 }
 
+use crate::dirty_rustler_vm::{
+    DirtyRustlerVm, RustlerDirtyBifFn, RustlerDirtyDispatch, RustlerDirtyRegistration,
+};
 use crate::int_fast::IntFastOp;
 
 // No per-shim imports needed: shims are submitted to inventory by the #[bif]
@@ -221,6 +225,12 @@ pub static BIF_REGISTRY: LazyLock<Vec<BifEntry>> =
 /// diagnostic.
 pub(crate) const PROCESS_BIF_SENTINEL_BASE: u32 = u32::MAX / 2;
 
+#[derive(Clone)]
+struct RustlerDirtySideState {
+    companions: Vec<Option<RustlerDirtyBifFn>>,
+    vm: Option<std::sync::Arc<DirtyRustlerVm>>,
+}
+
 /// BIF dispatch table built from the inventory-collected BIF registrations
 /// (all `#[bif]`-annotated functions in linked crates), plus any additional
 /// entries registered at runtime via [`BifTable::extend_entries`].
@@ -300,6 +310,11 @@ pub struct BifTable {
     /// it by [`BifRef`]; it never probes the code path to infer policy from a
     /// file that happens to be present.
     wrapper_required_bifs: Vec<u8>,
+    /// Admission-aware companions parallel to `entries` + `ext`.
+    ///
+    /// `None` preserves a zero-allocation fast path in binaries that link no
+    /// Rustler dirty NIF. When present, unmarked slots remain `None`.
+    rustler_dirty: Option<Box<RustlerDirtySideState>>,
 }
 
 impl BifTable {
@@ -453,6 +468,76 @@ impl BifTable {
             .map(|e| IntFastOp::classify(e.module, e.function, e.arity))
             .collect();
 
+        let linked_companions: Vec<&'static RustlerDirtyRegistration> =
+            inventory::iter::<RustlerDirtyRegistration>().collect();
+        let rustler_dirty_companions = if linked_companions.is_empty() {
+            None
+        } else {
+            let mut companions = vec![None; entries.len()];
+            let mut indices = HashMap::default();
+            for (index, entry) in entries.iter().enumerate() {
+                indices.insert((entry.module, entry.function, entry.arity), index);
+            }
+            for companion in linked_companions {
+                let key = (companion.module, companion.function, companion.arity);
+                let index = *indices.get(&key).unwrap_or_else(|| {
+                    panic!(
+                        "Rustler dirty companion has no BIF registration for {}:{}/{}",
+                        companion.module, companion.function, companion.arity,
+                    )
+                });
+                let entry = &entries[index];
+                assert!(
+                    entry.cost_metadata.authoring_surface == NativeAuthoringSurface::Rustler
+                        && matches!(
+                            entry.cost_metadata.schedule,
+                            BifSchedule::DirtyCpu | BifSchedule::DirtyIo
+                        ),
+                    "Rustler dirty companion targets non-Rustler or normal BIF {}:{}/{}",
+                    companion.module,
+                    companion.function,
+                    companion.arity,
+                );
+                assert!(
+                    std::ptr::fn_addr_eq(entry.func, companion.base_func),
+                    "Rustler dirty companion base function mismatch for {}:{}/{}",
+                    companion.module,
+                    companion.function,
+                    companion.arity,
+                );
+                assert_eq!(
+                    entry.native_impl, companion.native_impl,
+                    "Rustler dirty companion native owner mismatch for {}:{}/{}",
+                    companion.module, companion.function, companion.arity,
+                );
+                assert_eq!(
+                    entry.origin, companion.origin,
+                    "Rustler dirty companion origin mismatch for {}:{}/{}",
+                    companion.module, companion.function, companion.arity,
+                );
+                assert!(
+                    companions[index].replace(companion.func).is_none(),
+                    "duplicate Rustler dirty companion for {}:{}/{}",
+                    companion.module,
+                    companion.function,
+                    companion.arity,
+                );
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                assert!(
+                    !is_rustler_dirty_registration(entry) || companions[index].is_some(),
+                    "Rustler dirty BIF has no admission companion for {}:{}/{}",
+                    entry.module,
+                    entry.function,
+                    entry.arity,
+                );
+            }
+            Some(Box::new(RustlerDirtySideState {
+                companions,
+                vm: None,
+            }))
+        };
+
         Self {
             by_mfa,
             entries,
@@ -466,7 +551,34 @@ impl BifTable {
             pdict_bifs,
             int_fast_ops,
             wrapper_required_bifs: Vec::new(),
+            rustler_dirty: rustler_dirty_companions,
         }
+    }
+
+    /// Bind the exact VM state used by admitted Rustler dirty companions.
+    ///
+    /// Each scheduler construction calls this before the table is shared,
+    /// replacing any binding inherited from a cloned template. This
+    /// public-but-hidden method is trusted runtime assembly, not part of the
+    /// Rustler or `dreamvm-native` authoring surfaces.
+    #[doc(hidden)]
+    pub fn bind_rustler_dirty_vm(
+        &mut self,
+        atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
+        export_registry: std::sync::Arc<crate::ExportRegistry>,
+        local_allocator_node: Atom,
+    ) {
+        let Some(state) = self.rustler_dirty.as_mut() else {
+            return;
+        };
+        // BifTable is Clone: each Scheduler construction must replace any VM
+        // Arc retained by the cloned template with that scheduler's exact
+        // state. Retaining the old binding would cross VM authority.
+        state.vm = Some(crate::dirty_rustler_vm::bind(
+            atom_table,
+            export_registry,
+            local_allocator_node,
+        ));
     }
 
     /// Mark every currently registered BIF in `module` as wrapper-required.
@@ -587,6 +699,11 @@ impl BifTable {
     /// [`Self::with_capabilities`].
     pub fn extend_entries(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
         for mut entry in entries {
+            assert!(
+                !is_rustler_dirty_registration(&entry),
+                "runtime Rustler dirty BIF extensions are unsupported: the admission companion \
+                 must be linked from the same generated declaration"
+            );
             let key = (
                 entry.module.to_string(),
                 entry.function.to_string(),
@@ -617,6 +734,9 @@ impl BifTable {
             entry.cost_model = resolved.model;
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved.provenance);
+            if let Some(state) = self.rustler_dirty.as_mut() {
+                state.companions.push(None);
+            }
         }
     }
 
@@ -628,6 +748,11 @@ impl BifTable {
     #[cfg(test)]
     pub fn extend_strict(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
         for mut entry in entries {
+            assert!(
+                !is_rustler_dirty_registration(&entry),
+                "runtime Rustler dirty BIF extensions are unsupported: the admission companion \
+                 must be linked from the same generated declaration"
+            );
             let idx = self.entries.len() + self.ext.len();
             let key = (
                 entry.module.to_string(),
@@ -662,6 +787,9 @@ impl BifTable {
             entry.cost_model = resolved.model;
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved.provenance);
+            if let Some(state) = self.rustler_dirty.as_mut() {
+                state.companions.push(None);
+            }
         }
     }
 
@@ -786,23 +914,56 @@ impl BifTable {
                 bif.index()
             );
         }
-        let func = if idx < self.entries.len() {
-            self.entries[idx].func
+        let entry = if idx < self.entries.len() {
+            &self.entries[idx]
         } else {
             let ext_idx = idx - self.entries.len();
-            self.ext
-                .get(ext_idx)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "BifRef({}) out of range (inventory len {}, ext len {})",
-                        bif.index(),
-                        self.entries.len(),
-                        self.ext.len()
-                    )
-                })
-                .func
+            self.ext.get(ext_idx).unwrap_or_else(|| {
+                panic!(
+                    "BifRef({}) out of range (inventory len {}, ext len {})",
+                    bif.index(),
+                    self.entries.len(),
+                    self.ext.len()
+                )
+            })
         };
+        let is_rustler_dirty = is_rustler_dirty_registration(entry);
+        if is_rustler_dirty {
+            let companion = self
+                .rustler_dirty
+                .as_ref()
+                .and_then(|state| state.companions.get(idx))
+                .and_then(|companion| *companion);
+            let vm = self
+                .rustler_dirty
+                .as_ref()
+                .and_then(|state| state.vm.as_ref());
+            let (Some(companion), Some(vm)) = (companion, vm) else {
+                tracing::error!(
+                    module = entry.module,
+                    function = entry.function,
+                    arity = entry.arity,
+                    "marked Rustler dirty BIF has no admitted companion or exact VM binding"
+                );
+                return dreamvm_error::NativeOutcome::Except(rust_panic_exception());
+            };
+            return Self::dispatch_rustler_dirty_isolated(companion, vm, args);
+        }
+        let func = entry.func;
         Self::dispatch_isolated(func, args)
+    }
+
+    fn dispatch_rustler_dirty_isolated(
+        func: RustlerDirtyBifFn,
+        vm: &std::sync::Arc<DirtyRustlerVm>,
+        args: &[Term],
+    ) -> dreamvm_error::NativeOutcome {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            func(RustlerDirtyDispatch::new(vm), args)
+        })) {
+            Ok(outcome) => outcome,
+            Err(_) => dreamvm_error::NativeOutcome::Except(rust_panic_exception()),
+        }
     }
 
     /// Evaluate the registered reduction cost against the live arguments.
@@ -902,6 +1063,14 @@ impl BifTable {
                 .push((module.to_string(), function.to_string(), arity));
         }
     }
+}
+
+fn is_rustler_dirty_registration(entry: &BifRegistration) -> bool {
+    entry.cost_metadata.authoring_surface == NativeAuthoringSurface::Rustler
+        && matches!(
+            entry.cost_metadata.schedule,
+            BifSchedule::DirtyCpu | BifSchedule::DirtyIo
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,6 +1895,66 @@ mod tests {
         let dirty = table.lookup("metadata_test", "dirty", 1).unwrap();
         assert!(!table.bif_may_trap(normal));
         assert!(table.bif_may_trap(dirty));
+    }
+
+    #[test]
+    fn every_declared_dirty_schedule_is_conservatively_jit_rejected() {
+        let mut table = BifTable::new();
+        table.extend_entries([BifRegistration {
+            module: "jit_dirty_probe",
+            function: "run",
+            arity: 0,
+            cost_model: dreamvm_error::BifCostModel::Constant(1),
+            func: dummy_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::declared(
+                dreamvm_error::DeclaredBifCostProvenance::Explicit,
+                dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+                dreamvm_error::BifSchedule::DirtyCpu,
+                dreamvm_error::NativeAuthoringSurface::DreamBif,
+                dreamvm_error::DeclaredBifCostKind::Literal,
+                Some("1"),
+            ),
+            capability: None,
+            native_impl: "jit-dirty-probe",
+            origin: "dispatch::tests",
+        }]);
+        let dirty = table
+            .lookup("jit_dirty_probe", "run", 0)
+            .expect("dirty probe is registered");
+        assert!(
+            table.bif_may_trap(dirty),
+            "schedule metadata must keep every dirty BIF out of JIT BIF shims"
+        );
+    }
+
+    #[test]
+    fn runtime_rustler_dirty_extension_without_companion_is_rejected() {
+        let registration = BifRegistration {
+            module: "invalid_rustler_extension",
+            function: "run",
+            arity: 0,
+            cost_model: dreamvm_error::BifCostModel::Constant(1),
+            func: dummy_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::declared(
+                dreamvm_error::DeclaredBifCostProvenance::Explicit,
+                dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+                dreamvm_error::BifSchedule::DirtyIo,
+                dreamvm_error::NativeAuthoringSurface::Rustler,
+                dreamvm_error::DeclaredBifCostKind::Literal,
+                Some("1"),
+            ),
+            capability: None,
+            native_impl: "invalid-rustler-extension",
+            origin: "dispatch::tests",
+        };
+        let mut table = BifTable::new();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                table.extend_entries([registration]);
+            }))
+            .is_err(),
+            "a Rustler dirty body cannot be appended without its linked companion"
+        );
     }
 
     #[test]

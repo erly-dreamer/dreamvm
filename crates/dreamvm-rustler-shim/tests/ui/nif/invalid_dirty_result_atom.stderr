@@ -1,5 +1,0 @@
-error: dirty Rustler Atom/Error returns require DREAM's owned dirty VM atom-admission capability; return an infallible scalar/owned value or use `schedule = "Normal"` for now
- --> tests/ui/nif/invalid_dirty_result_atom.rs:4:24
-  |
-4 | fn dirty_result_atom() -> Result<i64, rustler::Atom> {
-  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

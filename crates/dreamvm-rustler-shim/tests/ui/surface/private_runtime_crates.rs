@@ -1,4 +1,6 @@
 use rustler::__private::bif_traits::LocalPidDomain;
+use rustler::__private::bif_erlang::{BifTable, ExportRegistry};
+use rustler::__private::bif_erlang::dirty_rustler_vm::bind;
 use rustler::__private::code_server::CodeServer;
 use rustler::__private::nif::{DecodeRef, TermBuilder};
 use rustler::__private::resources::{

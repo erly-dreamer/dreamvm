@@ -92,6 +92,8 @@ mod cmp;
 mod counters;
 pub mod debugger;
 mod decode_packet;
+#[doc(hidden)]
+pub mod dirty_rustler_vm;
 mod dispatch;
 mod dist_ctrl;
 mod dreamvm_mod;

@@ -98,6 +98,67 @@ fn dirty_semantic_term_error() -> rustler::NifResult<i64> {
     Err(rustler::Error::Term(Box::new(23_i64)))
 }
 
+#[allow(unsafe_code)]
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_vm_ops<'a>(
+    env: rustler::Env<'a>,
+    existing: rustler::Atom,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    let admitted = rustler::Atom::from_str(env, "d2_worker_atom")?;
+    let reference = env.make_ref();
+    let (safe, safe_used) = env
+        .binary_to_term(&[131, 97, 42, 0])
+        .ok_or(rustler::Error::BadArg)?;
+    let mut trusted_bytes = vec![131, 119, 15];
+    trusted_bytes.extend_from_slice(b"d2_trusted_atom");
+    let (trusted, trusted_used) = unsafe {
+        env.binary_to_term_trusted(&trusted_bytes)
+            .ok_or(rustler::Error::BadArg)?
+    };
+    Ok(rustler::Encoder::encode(
+        &(
+            existing,
+            admitted,
+            reference,
+            safe,
+            safe_used as u64,
+            trusted,
+            trusted_used as u64,
+        ),
+        env,
+    ))
+}
+
+static DIRTY_RUN_TO_COMPLETION_RAN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRTY_SATURATION_RAN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRTY_ADMISSION_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRTY_ADMISSION_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRTY_ADMISSION_FINISHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_run_to_completion() {
+    DIRTY_RUN_TO_COMPLETION_RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_saturation_probe() {
+    DIRTY_SATURATION_RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_hold_admission() {
+    DIRTY_ADMISSION_STARTED.store(true, std::sync::atomic::Ordering::Release);
+    while !DIRTY_ADMISSION_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    DIRTY_ADMISSION_FINISHED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 // Rustler stores one final value for each repeated option. A final `Normal`
 // must remove the earlier dirty class (and therefore must not synthesize a
 // token), while semantic return conversion still applies.
@@ -468,25 +529,31 @@ async fn dirty_scheduler_query_is_false_off_slot_and_true_on_both_workers() {
     ));
 
     let node = erly_symbols::Atom::known("nonode@nohost");
-    let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
-    for dispatch in [
-        scheduler_thread_dirty_cpu_shim as fn(&[dreamvm_term::Term]) -> NativeOutcome,
-        scheduler_thread_dirty_io_shim,
-    ] {
-        dreamvm_resources::async_bif::set_current_pid(pid.clone());
-        let outcome = dispatch(&[]);
-        dreamvm_resources::async_bif::clear_current_pid();
+    let atom_table = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+    let exports = std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new());
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+    table.bind_rustler_dirty_vm(
+        std::sync::Arc::clone(&atom_table),
+        std::sync::Arc::clone(&exports),
+        node,
+    );
+    for function in ["scheduler_thread_dirty_cpu", "scheduler_thread_dirty_io"] {
+        let bif = table
+            .lookup("Elixir.Shim.Smoke", function, 0)
+            .expect("generated dirty NIF is registered");
+        let outcome = table.dispatch(bif, &[]);
         let NativeOutcome::Trap(completion) = outcome else {
-            panic!("attributed dirty query must offload behind a trap");
+            panic!("admitted dirty query must offload behind a trap");
         };
         let value = completion.await.expect("dirty query worker succeeds");
         assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
         assert!(!rustler::thread::is_scheduler_thread());
     }
 
-    dreamvm_resources::async_bif::set_current_pid(pid);
-    let child_outcome = scheduler_thread_dirty_child_shim(&[]);
-    dreamvm_resources::async_bif::clear_current_pid();
+    let child = table
+        .lookup("Elixir.Shim.Smoke", "scheduler_thread_dirty_child", 0)
+        .expect("generated child-query NIF is registered");
+    let child_outcome = table.dispatch(child, &[]);
     let NativeOutcome::Trap(completion) = child_outcome else {
         panic!("attributed dirty child query must offload behind a trap");
     };
@@ -494,4 +561,260 @@ async fn dirty_scheduler_query_is_false_off_slot_and_true_on_both_workers() {
     let values = value.as_tuple().expect("worker and child query tuple");
     assert!(matches!(values[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
     assert!(matches!(values[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_vm_admission_is_bound_exactly_and_direct_calls_stay_unbound() {
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_term::ReprView;
+
+    let input = dreamvm_term::Term::atom(erly_symbols::Atom::known("ok"));
+    let NativeOutcome::Except(unbound) = dirty_vm_ops_shim(std::slice::from_ref(&input)) else {
+        panic!("a direct shim must not acquire exact-VM authority");
+    };
+    assert_eq!(
+        unbound.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("nif_panicked")
+    );
+
+    let template = dreamvm_bif_erlang::BifTable::new();
+    let bif = template
+        .lookup("Elixir.Shim.Smoke", "dirty_vm_ops", 1)
+        .expect("generated D2 probe is registered");
+    let NativeOutcome::Except(missing) = template.dispatch(bif, std::slice::from_ref(&input))
+    else {
+        panic!("marked table dispatch without a VM binding must fail closed");
+    };
+    assert_eq!(
+        missing.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("rust_panic")
+    );
+
+    let closed_atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::new(0));
+    let first_exports = std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new());
+    let mut first = template.clone();
+    first.bind_rustler_dirty_vm(
+        std::sync::Arc::clone(&closed_atoms),
+        first_exports,
+        erly_symbols::Atom::known("first@localhost"),
+    );
+    let NativeOutcome::Trap(first_completion) = first.dispatch(bif, std::slice::from_ref(&input))
+    else {
+        panic!("a bound VM admits the dirty worker even when its atom quota is closed");
+    };
+    assert!(first_completion.await.is_err());
+    assert!(closed_atoms.existing("d2_worker_atom").is_none());
+
+    // Clone an already-bound table, then rebind it for another VM. The second
+    // dispatch must use the replacement authority, never the first VM's Arc.
+    let second_atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+    let second_exports = std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new());
+    let mut second = first.clone();
+    second.bind_rustler_dirty_vm(
+        std::sync::Arc::clone(&second_atoms),
+        second_exports,
+        erly_symbols::Atom::known("second@localhost"),
+    );
+
+    let mut references = Vec::new();
+    for _ in 0..2 {
+        let NativeOutcome::Trap(completion) = second.dispatch(bif, std::slice::from_ref(&input))
+        else {
+            panic!("rebound VM dispatch must trap");
+        };
+        let returned = completion.await.expect("rebound VM worker succeeds");
+        let fields = returned.as_tuple().expect("D2 result tuple");
+        assert!(matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
+        assert!(
+            matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "d2_worker_atom")
+        );
+        references.push(fields[2].as_reference().expect("fresh reference").clone());
+        assert_eq!(fields[3].as_int(), Some(42));
+        assert_eq!(fields[4].as_int(), Some(3));
+        assert!(
+            matches!(fields[5].view(), ReprView::Atom(atom) if atom.atom().as_str() == "d2_trusted_atom")
+        );
+        assert_eq!(fields[6].as_int(), Some(18));
+    }
+    assert_ne!(references[0], references[1]);
+    assert!(closed_atoms.existing("d2_worker_atom").is_none());
+    assert!(second_atoms.existing("d2_worker_atom").is_some());
+    assert!(second_atoms.existing("d2_trusted_atom").is_some());
+}
+
+#[test]
+fn admitted_dirty_body_runs_after_its_unpolled_completion_is_dropped() {
+    use dreamvm_error::NativeOutcome;
+
+    DIRTY_RUN_TO_COMPLETION_RAN.store(false, std::sync::atomic::Ordering::Release);
+    let accounting =
+        std::sync::Arc::new(dreamvm_resources::blocking_pool::BlockingPoolAccounting::default());
+    let started = std::sync::Arc::new(std::sync::Barrier::new(5));
+    let release = std::sync::Arc::new(std::sync::Barrier::new(5));
+    for _ in 0..4 {
+        let started = std::sync::Arc::clone(&started);
+        let release = std::sync::Arc::clone(&release);
+        accounting
+            .spawn_fallback(dreamvm_resources::cancel::CancelToken::never(), move || {
+                started.wait();
+                release.wait();
+            })
+            .expect("fallback worker blocker is admitted");
+    }
+    started.wait();
+
+    let atom_table = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+    let exports = std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new());
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+    let bif = table
+        .lookup("Elixir.Shim.Smoke", "dirty_run_to_completion", 0)
+        .expect("run-to-completion probe is registered");
+    let NativeOutcome::Except(missing) = table.dispatch(bif, &[]) else {
+        panic!("a marked dirty body without VM binding must fail closed");
+    };
+    assert_eq!(
+        missing.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("rust_panic")
+    );
+    assert!(
+        !DIRTY_RUN_TO_COMPLETION_RAN.load(std::sync::atomic::Ordering::Acquire),
+        "missing-binding rejection must happen before the marked body has effects"
+    );
+
+    table.bind_rustler_dirty_vm(
+        atom_table,
+        exports,
+        erly_symbols::Atom::known("nonode@nohost"),
+    );
+    dreamvm_resources::blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+    let NativeOutcome::Trap(completion) = table.dispatch(bif, &[]) else {
+        panic!("admitted dirty body must return a trap");
+    };
+    dreamvm_resources::blocking_pool::clear_current();
+    drop(completion);
+
+    release.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !DIRTY_RUN_TO_COMPLETION_RAN.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dropping an unpolled Rustler completion must not cancel queued work"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturated_tokio_admission_rejects_rustler_dirty_work_before_effects() {
+    use dreamvm_error::NativeOutcome;
+
+    DIRTY_SATURATION_RAN.store(false, std::sync::atomic::Ordering::Release);
+    let accounting =
+        std::sync::Arc::new(dreamvm_resources::blocking_pool::BlockingPoolAccounting::default());
+    let mut reservations = Vec::new();
+    while let Ok(reservation) = accounting.try_admit_tokio() {
+        reservations.push(reservation);
+    }
+
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+    table.bind_rustler_dirty_vm(
+        std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
+        std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
+        erly_symbols::Atom::known("nonode@nohost"),
+    );
+    let bif = table
+        .lookup("Elixir.Shim.Smoke", "dirty_saturation_probe", 0)
+        .expect("saturation probe is registered");
+
+    dreamvm_resources::blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+    let outcome = table.dispatch(bif, &[]);
+    dreamvm_resources::blocking_pool::clear_current();
+    let NativeOutcome::Except(error) = outcome else {
+        panic!("saturated Rustler dirty admission must fail synchronously");
+    };
+    assert_eq!(
+        error.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("system_limit")
+    );
+    assert!(
+        !DIRTY_SATURATION_RAN.load(std::sync::atomic::Ordering::Acquire),
+        "rejected Rustler dirty work must never run"
+    );
+    drop(reservations);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_completion_holds_tokio_admission_until_dirty_body_finishes() {
+    use dreamvm_error::NativeOutcome;
+
+    struct ReleaseOnDrop;
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            DIRTY_ADMISSION_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    DIRTY_ADMISSION_STARTED.store(false, std::sync::atomic::Ordering::Release);
+    DIRTY_ADMISSION_RELEASE.store(false, std::sync::atomic::Ordering::Release);
+    DIRTY_ADMISSION_FINISHED.store(false, std::sync::atomic::Ordering::Release);
+    let _release_on_drop = ReleaseOnDrop;
+
+    let accounting =
+        std::sync::Arc::new(dreamvm_resources::blocking_pool::BlockingPoolAccounting::default());
+    let mut reservations = Vec::new();
+    while let Ok(reservation) = accounting.try_admit_tokio() {
+        reservations.push(reservation);
+    }
+    reservations
+        .pop()
+        .expect("the bounded Tokio owner has at least one admission");
+
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+    table.bind_rustler_dirty_vm(
+        std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
+        std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
+        erly_symbols::Atom::known("nonode@nohost"),
+    );
+    let bif = table
+        .lookup("Elixir.Shim.Smoke", "dirty_hold_admission", 0)
+        .expect("admission-lifetime probe is registered");
+    dreamvm_resources::blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+    let NativeOutcome::Trap(completion) = table.dispatch(bif, &[]) else {
+        panic!("the final available admission must accept the dirty body");
+    };
+    dreamvm_resources::blocking_pool::clear_current();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !DIRTY_ADMISSION_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "admitted Rustler dirty body did not start"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(completion);
+    assert!(
+        accounting.try_admit_tokio().is_err(),
+        "caller death must not release a running dirty body's admission"
+    );
+
+    DIRTY_ADMISSION_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+    while !DIRTY_ADMISSION_FINISHED.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "released Rustler dirty body did not finish"
+        );
+        tokio::task::yield_now().await;
+    }
+    loop {
+        if accounting.try_admit_tokio().is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dirty body completion did not release its admission"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(reservations);
 }

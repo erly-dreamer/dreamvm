@@ -987,6 +987,11 @@ impl Scheduler {
         // in the receiver's mailbox. The process table owns that visibility
         // point; trace term construction and routing remain in bif-erlang.
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
+        bif_table.bind_rustler_dirty_vm(
+            Arc::clone(&atom_table),
+            Arc::clone(&export_registry),
+            table.local_node().clone(),
+        );
 
         // Spawn a task-less local pid for runtime-owned ETS operations.
         let runtime_helper_pid = table.spawn(SpawnOpts::default());

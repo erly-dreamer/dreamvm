@@ -1,0 +1,10 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/surface/dirty_authority_constructors.rs:4:35
+  |
+4 |     let _ = RustlerDirtyDispatch::new;
+  |                                   ^^^ private associated function
+  |
+ ::: $WORKSPACE/crates/dreamvm-bif-erlang/src/dirty_rustler_vm.rs
+  |
+  |     pub(crate) fn new(vm: &'dispatch Arc<DirtyRustlerVm>) -> Self {
+  |     ------------------------------------------------------------- private associated function defined here

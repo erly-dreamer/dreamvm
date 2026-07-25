@@ -4871,6 +4871,7 @@ dependencies = [
 name = "rustler"
 version = "0.37.4"
 dependencies = [
+ "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",

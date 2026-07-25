@@ -1,0 +1,11 @@
+error[E0433]: failed to resolve: could not find `bif_erlang` in `__private`
+ --> tests/ui/facade_boundary/rustler_dirty_authority.rs:1:32
+  |
+1 | use dreamvm_native::__private::bif_erlang::dirty_rustler_vm::{
+  |                                ^^^^^^^^^^ could not find `bif_erlang` in `__private`
+
+error[E0432]: unresolved import `dreamvm_native::__private::bif_erlang`
+ --> tests/ui/facade_boundary/rustler_dirty_authority.rs:4:32
+  |
+4 | use dreamvm_native::__private::bif_erlang::{BifTable, ExportRegistry};
+  |                                ^^^^^^^^^^ could not find `bif_erlang` in `__private`

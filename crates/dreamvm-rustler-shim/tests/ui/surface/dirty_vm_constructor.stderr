@@ -1,0 +1,5 @@
+error[E0599]: no function or associated item named `new` found for struct `RustlerDirtyVm<'call>` in the current scope
+ --> tests/ui/surface/dirty_vm_constructor.rs:4:29
+  |
+4 |     let _ = RustlerDirtyVm::new;
+  |                             ^^^ function or associated item not found in `RustlerDirtyVm<'_>`

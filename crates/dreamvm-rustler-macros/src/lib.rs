@@ -355,7 +355,6 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
 
     let env_param = rustler_env_param(&user_fn)?;
     if schedule.is_dirty() {
-        validate_dirty_atom_shape(&user_fn)?;
         validate_dirty_local_pid_shape(&user_fn)?;
         validate_dirty_resource_shape(&user_fn)?;
         lower_dirty_semantic_call(&mut user_fn, env_param.as_ref())?;
@@ -474,36 +473,6 @@ fn type_contains_named_path(ty: &Type, names: &[&str]) -> bool {
             .any(|ty| type_contains_named_path(ty, names)),
         _ => false,
     }
-}
-
-/// Reject `Atom` values on dirty call signatures. A dirty worker has no live
-/// VM atom-admission capability, so canonical host identity alone cannot charge
-/// a particular VM's atom quota.
-fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
-    for input in &user_fn.sig.inputs {
-        let FnArg::Typed(param) = input else {
-            continue;
-        };
-        if is_rustler_env_type(&param.ty) {
-            continue;
-        }
-        if type_contains_named_path(&param.ty, &["Atom"]) {
-            return Err(syn::Error::new_spanned(
-                &param.ty,
-                "dirty Rustler Atom arguments require DREAM's owned dirty VM atom-admission capability; use `schedule = \"Normal\"` for now",
-            ));
-        }
-    }
-
-    if let ReturnType::Type(_, ty) = &user_fn.sig.output
-        && (type_contains_named_path(ty, &["Atom"]) || is_rustler_error_type(ty))
-    {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig.output,
-            "dirty Rustler Atom/Error returns require DREAM's owned dirty VM atom-admission capability; return an infallible scalar/owned value or use `schedule = \"Normal\"` for now",
-        ));
-    }
-    Ok(())
 }
 
 /// Reject `LocalPid` values on dirty call signatures. A dirty worker has no
@@ -711,9 +680,18 @@ fn lower_dirty_semantic_call(
     let env_binding = env_param.map(|(pattern, _)| {
         quote! { let #pattern = __rustler_call_env; }
     });
+    transport_inputs.insert(
+        0,
+        parse_quote! {
+            __rustler_dirty_vm: ::core::option::Option<
+                ::rustler::__private::bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'_>
+            >
+        },
+    );
     user_fn.sig.inputs = transport_inputs;
     *user_fn.block = parse_quote!({
         ::rustler::__private::with_dirty_nif_call(
+            __rustler_dirty_vm,
             [#(#transport_names),*],
             move |__rustler_call_env, __rustler_args| {
                 #env_binding
@@ -842,27 +820,6 @@ fn append_ignored_cancel_token(user_fn: &mut ItemFn) {
     user_fn.sig.inputs.push(parse_quote! {
         _rustler_cancel_token: ::rustler::__private::resources::cancel::CancelToken
     });
-}
-
-fn is_rustler_error_type(ty: &Type) -> bool {
-    let Type::Path(path) = ty else {
-        return false;
-    };
-    if path.qself.is_some() {
-        return false;
-    }
-    let Some(last) = path.path.segments.last() else {
-        return false;
-    };
-    if last.ident != "Error" {
-        return false;
-    }
-    path.path.segments.len() == 1
-        || path
-            .path
-            .segments
-            .first()
-            .is_some_and(|segment| segment.ident == "rustler")
 }
 
 /// The module string carried by `init!`.
