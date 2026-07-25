@@ -20,7 +20,38 @@ static NO_RUNTIME_ENTERED: AtomicBool = AtomicBool::new(false);
 static NO_RUNTIME_RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
 static CANCEL_ENTERED: AtomicBool = AtomicBool::new(false);
 static CANCEL_OBSERVED: AtomicBool = AtomicBool::new(false);
+static FALLBACK_TEST_LOCK: Mutex<()> = Mutex::new(());
+static QUEUED_NATIVE_RAN: AtomicBool = AtomicBool::new(false);
+static QUEUED_NATIVE_HARNESS: Mutex<Option<Arc<QueuedNativeHarness>>> = Mutex::new(None);
 static PANIC_CONTAINMENT_OBSERVED: AtomicBool = AtomicBool::new(false);
+
+const FALLBACK_WORKERS: usize = 4;
+
+struct QueuedNativeHarness {
+    blocker_entered: mpsc::Sender<()>,
+    blocker_release: Mutex<mpsc::Receiver<()>>,
+    fence_entered: mpsc::Sender<()>,
+    fence_release: Mutex<mpsc::Receiver<()>>,
+}
+
+struct QueuedNativeCleanup {
+    blocker_release: mpsc::Sender<()>,
+    fence_release: mpsc::Sender<()>,
+}
+
+impl Drop for QueuedNativeCleanup {
+    fn drop(&mut self) {
+        for _ in 0..FALLBACK_WORKERS {
+            let _ = self.blocker_release.send(());
+            let _ = self.fence_release.send(());
+        }
+        dreamvm_resources::blocking_pool::clear_current();
+        dreamvm_resources::async_bif::clear_current_pid();
+        *QUEUED_NATIVE_HARNESS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
 
 #[bif(
     module = "dirty_runtime_test",
@@ -115,6 +146,74 @@ fn saturating_dirty(cancel: CancelToken) -> i64 {
     while !cancel.is_cancelled() {
         std::thread::yield_now();
     }
+    0
+}
+
+#[bif(
+    module = "dirty_runtime_test",
+    name = "queue_blocker",
+    arity = 0,
+    cost = 1,
+    schedule = "dirty_cpu"
+)]
+fn queue_blocker_dirty(_cancel: CancelToken) -> i64 {
+    let harness = Arc::clone(
+        QUEUED_NATIVE_HARNESS
+            .lock()
+            .expect("queued-native harness lock")
+            .as_ref()
+            .expect("queued-native harness installed"),
+    );
+    harness
+        .blocker_entered
+        .send(())
+        .expect("report queue blocker entry");
+    harness
+        .blocker_release
+        .lock()
+        .expect("queue blocker release lock")
+        .recv()
+        .expect("release queue blocker");
+    0
+}
+
+#[bif(
+    module = "dirty_runtime_test",
+    name = "queued_cancel",
+    arity = 0,
+    cost = 1,
+    schedule = "dirty_cpu"
+)]
+fn queued_cancel_dirty(_cancel: CancelToken) -> i64 {
+    QUEUED_NATIVE_RAN.store(true, Ordering::Release);
+    0
+}
+
+#[bif(
+    module = "dirty_runtime_test",
+    name = "queue_fence",
+    arity = 0,
+    cost = 1,
+    schedule = "dirty_cpu"
+)]
+fn queue_fence_dirty(_cancel: CancelToken) -> i64 {
+    let harness = Arc::clone(
+        QUEUED_NATIVE_HARNESS
+            .lock()
+            .expect("queued-native harness lock")
+            .as_ref()
+            .expect("queued-native harness installed"),
+    );
+    harness
+        .fence_entered
+        .send(())
+        .expect("report queue fence entry");
+    harness
+        .fence_release
+        .lock()
+        .expect("queue fence release lock")
+        .recv()
+        .expect("release queue fence");
     0
 }
 
@@ -241,6 +340,9 @@ fn attributed_current_thread_runtime_uses_spawn_blocking_trap() {
 
 #[test]
 fn attributed_no_runtime_uses_bounded_worker_trap() {
+    let _fallback_test_lock = FALLBACK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     prove_attributed_shim_traps(
         no_runtime_dirty_shim,
         &NO_RUNTIME_ENTERED,
@@ -259,6 +361,9 @@ fn off_slot_direct_call_remains_synchronous() {
 
 #[test]
 fn dropping_no_runtime_trap_cancels_its_worker() {
+    let _fallback_test_lock = FALLBACK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     CANCEL_ENTERED.store(false, Ordering::SeqCst);
     CANCEL_OBSERVED.store(false, Ordering::SeqCst);
     dreamvm_resources::async_bif::set_current_pid(test_pid());
@@ -287,7 +392,95 @@ fn dropping_no_runtime_trap_cancels_its_worker() {
 }
 
 #[test]
+fn dropping_queued_native_trap_skips_its_body_before_fallback_start() {
+    let _fallback_test_lock = FALLBACK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    QUEUED_NATIVE_RAN.store(false, Ordering::Release);
+    let (blocker_entered_tx, blocker_entered_rx) = mpsc::channel();
+    let (blocker_release_tx, blocker_release_rx) = mpsc::channel();
+    let (fence_entered_tx, fence_entered_rx) = mpsc::channel();
+    let (fence_release_tx, fence_release_rx) = mpsc::channel();
+    *QUEUED_NATIVE_HARNESS
+        .lock()
+        .expect("queued-native harness lock") = Some(Arc::new(QueuedNativeHarness {
+        blocker_entered: blocker_entered_tx,
+        blocker_release: Mutex::new(blocker_release_rx),
+        fence_entered: fence_entered_tx,
+        fence_release: Mutex::new(fence_release_rx),
+    }));
+
+    let accounting = Arc::new(BlockingPoolAccounting::with_unknown_pool_size());
+    dreamvm_resources::async_bif::set_current_pid(test_pid());
+    dreamvm_resources::blocking_pool::set_current(Arc::clone(&accounting));
+    let _cleanup = QueuedNativeCleanup {
+        blocker_release: blocker_release_tx.clone(),
+        fence_release: fence_release_tx.clone(),
+    };
+
+    let mut blockers = Vec::with_capacity(FALLBACK_WORKERS);
+    for _ in 0..FALLBACK_WORKERS {
+        match queue_blocker_dirty_shim(&[]) {
+            NativeOutcome::Trap(trap) => blockers.push(trap),
+            other => panic!("queue blocker must trap, got {other:?}"),
+        }
+    }
+    for _ in 0..FALLBACK_WORKERS {
+        blocker_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("all fallback workers enter blockers");
+    }
+    assert_eq!(accounting.in_flight(), FALLBACK_WORKERS);
+
+    let queued = match queued_cancel_dirty_shim(&[]) {
+        NativeOutcome::Trap(trap) => trap,
+        other => panic!("queued native body must trap, got {other:?}"),
+    };
+    drop(queued);
+
+    // Keep the next complete worker wave parked. Seeing all four fence bodies
+    // enter proves the earlier cancelled job has been dequeued and handled,
+    // even if a worker was preempted between receiving that job and running it.
+    let mut fences = Vec::with_capacity(FALLBACK_WORKERS);
+    for _ in 0..FALLBACK_WORKERS {
+        match queue_fence_dirty_shim(&[]) {
+            NativeOutcome::Trap(trap) => fences.push(trap),
+            other => panic!("queue fence must trap, got {other:?}"),
+        }
+    }
+
+    for _ in 0..FALLBACK_WORKERS {
+        blocker_release_tx
+            .send(())
+            .expect("release fallback blocker");
+    }
+    for _ in 0..FALLBACK_WORKERS {
+        fence_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("complete fence wave enters after cancelled job");
+    }
+    assert!(
+        !QUEUED_NATIVE_RAN.load(Ordering::Acquire),
+        "a native dirty body cancelled while queued must never start"
+    );
+
+    for _ in 0..FALLBACK_WORKERS {
+        fence_release_tx.send(()).expect("release queue fence");
+    }
+    for trap in blockers.into_iter().chain(fences) {
+        let term = block_on_without_runtime(trap).expect("control dirty body succeeds");
+        assert_eq!(term.as_int(), Some(0));
+    }
+
+    assert_eq!(accounting.in_flight(), 0);
+}
+
+#[test]
 fn no_runtime_fallback_saturation_becomes_system_limit() {
+    let _fallback_test_lock = FALLBACK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     const EXPECTED_WORKERS: usize = 4;
     const EXPECTED_QUEUE_CAPACITY: usize = 64;
 
@@ -335,6 +528,9 @@ fn no_runtime_fallback_saturation_becomes_system_limit() {
 
 #[test]
 fn no_runtime_worker_panic_becomes_rust_panic() {
+    let _fallback_test_lock = FALLBACK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     PANIC_CONTAINMENT_OBSERVED.store(false, Ordering::SeqCst);
     dreamvm_resources::async_bif::set_current_pid(test_pid());
     let outcome = panicking_dirty_shim(&[]);
