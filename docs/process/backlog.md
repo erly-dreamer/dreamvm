@@ -701,6 +701,17 @@ flake means the isolation is incomplete.
 - Audit hard-coded subprocess timeouts and sleep-based races across CLI
   differentials. Extract a shared contention-aware helper if that removes the
   duplicated wall-cap logic.
+- Make an unrecognised `oracle_tag` fail the oracle tests instead of skipping.
+  The per-crate oracle runners dispatch each committed row by tag and fall
+  through to `continue` when no arm matches, so a row whose tag is misspelled
+  or whose arm was renamed never runs while the file still reads as covered.
+  Confirmed in the `dreamvm-bif-maps`, `dreamvm-code-server`, and
+  `dreamvm-persistent-term` runners; sweep the rest. The row is still
+  regenerated from OTP, so the generator's drift check stays green -- what
+  silently disappears is the assertion against DREAM, which is the half ADR
+  0008 exists for. Fix: assert the dispatched count equals the committed row
+  count minus each runner's documented skip carve-out, and fail on an unknown
+  tag rather than ignoring it.
 
 ## v0.9 and pre-1.0 work
 
