@@ -118,10 +118,21 @@ The following differences are confirmed and remain work:
   OTP crashes its caller.
 - **`connection_information/1,2` omits `session_id`.** OTP reports 32 bytes
   (default `middlebox_comp_mode = true` keeps the legacy session id, TLS 1.3
-  included, per `ssl_session:legacy_session_id/1`). rustls keeps the negotiated
-  id in private handshake state with no public accessor, so DREAM leaves the
-  key out -- the shape `peer_cert` already uses -- rather than answering `<<>>`,
-  which would read as a real value. Closing this needs a rustls accessor.
+  included, per `ssl_session:legacy_session_id/1`).
+
+  Reporting the real value is what DREAM should do, and it is blocked upstream,
+  not declined here. rustls 0.23 keeps the negotiated legacy session id in
+  private handshake state and exposes it through no public API: not on the
+  connection types, and not on `server::ClientHello`, whose accessors stop at
+  `server_name`, `signature_schemes`, `alpn`, `cipher_suites`, the two
+  cert-type lists, `certificate_authorities`, and `named_groups`. With no way
+  to read the value, the only remaining choice is between omitting the key and
+  inventing one, and `<<>>` would read as a real answer. So DREAM omits it, the
+  same shape `peer_cert` already uses.
+
+  **Condition for closing: an upstream rustls accessor for the negotiated
+  legacy session id.** Until that exists, this cannot be fixed in DREAM, and a
+  local workaround would mean fabricating a value. Re-check on rustls upgrades.
 - **TLS 1.2 renegotiation is absent.** TLS 1.3 correctly returns `notsup`, but
   OTP can renegotiate a TLS 1.2 connection and rustls cannot.
 - **Manual ticket export and replay are absent.** DREAM does not deliver OTP's

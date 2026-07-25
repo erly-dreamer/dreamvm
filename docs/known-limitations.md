@@ -58,9 +58,11 @@ update too, and DREAM declines legacy non-canonical `ssl:prf/5` inputs.
 
 `ssl:connection_information/1,2` does not report `session_id`. OTP answers a
 32-byte value there -- its default `middlebox_comp_mode` keeps the legacy
-session id even on TLS 1.3 -- but rustls exposes no accessor for the negotiated
-id. DREAM omits the key rather than answering an empty binary that would read
-as a real value.
+session id even on TLS 1.3. DREAM would report the same value if it could, but
+rustls exposes no public accessor for the negotiated id, so it is unreachable
+rather than withheld. Given the choice between omitting the key and inventing
+one, DREAM omits it: an empty binary would read as a real answer. This closes
+when rustls exposes the value upstream.
 
 `ssl:update_keys/2` on a TLS 1.2 socket is a deliberate deviation rather than a
 gap: OTP 29 crashes the calling process, while DREAM returns
