@@ -115,9 +115,9 @@ runtimes", keep one suite and run it against both, then compare observable
 results rather than trusting either in isolation.
 
 The [ported-NIF example](../../examples/ported-nif/) does this for a native
-function: one unchanged Elixir wrapper and one corpus run three ways — on stock
+function: one unchanged Elixir wrapper and one corpus run three ways (on stock
 BEAM with a Rustler `.so`, as a hand-written DREAM `#[bif]` port, and as the
-same Rustler crate through DREAM's compatibility shim — asserting that all
+same Rustler crate through DREAM's compatibility shim), asserting that all
 three produce byte-identical ETF. The stock BEAM leg is the reference; DREAM
 must match it.
 
@@ -151,12 +151,12 @@ Two limits matter before you plan around this:
 **The module is capability-gated and absent by default.** On a production VM
 `erlang:function_exported(dreamvm_test, freeze, 0)` is `false`,
 `code:ensure_loaded/1` reports `{error, nofile}`, and calling a verb raises
-`undef`. That absence is the point — a shipped VM has no test surface.
+`undef`. That absence is the point: a shipped VM has no test surface.
 
 **The capability is granted when the VM is constructed, from Rust.** There is
 no CLI flag or config file that turns it on, so a `mix test` run against an
 assembled executable cannot enable it. These verbs are for BEAM code executing
-inside a VM that a Rust test harness built with the capability — for example
+inside a VM that a Rust test harness built with the capability, for example
 Erlang or Elixir source you load with `LiveVm::start_with_virtual_clock` and
 drive with `eval_erl` / `eval_ex`.
 
@@ -166,10 +166,10 @@ have no BEAM-facing counterpart yet; they are Rust-side APIs today.
 
 ## Where to go next
 
-- [Supervised counter example](../../examples/supervised-counter/) — the
+- [Supervised counter example](../../examples/supervised-counter/): the
   ExUnit crash-and-restart suite.
-- [Ported NIF example](../../examples/ported-nif/) — one suite, three runtimes,
+- [Ported NIF example](../../examples/ported-nif/): one suite, three runtimes,
   byte-identical results.
-- [Test across the boundary from Rust](testing-from-rust.md) — clusters, fault
+- [Test across the boundary from Rust](testing-from-rust.md): clusters, fault
   injection, and virtual time.
-- [Known limitations](../known-limitations.md) — what DREAM does not yet do.
+- [Known limitations](../known-limitations.md): what DREAM does not yet do.

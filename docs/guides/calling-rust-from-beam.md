@@ -3,7 +3,7 @@
 Erlang, Elixir, and Gleam code running on DREAM can call Rust without a bridge
 layer, a port, or a NIF `.so`. The Rust appears as an ordinary module function
 or an ordinary process, and callers use the syntax they already use. This guide
-covers that direction. For the opposite one — Rust calling into BEAM code —
+covers that direction. For the opposite one (Rust calling into BEAM code),
 read [Call BEAM code from Rust](calling-beam-from-rust.md).
 
 ## First decide: a function, or a process?
@@ -27,7 +27,7 @@ want to keep something between calls.
 ## Write a native function
 
 Name the BEAM module once, then mark each callable function. DREAM calls a
-function implemented by the runtime a **BIF**, or built-in function — the same
+function implemented by the runtime a **BIF**, or built-in function, the same
 word OTP uses for `length/1` and friends:
 
 ```rust
@@ -59,7 +59,7 @@ here too, so `bif_module!("Elixir.MyApp.Native")` is callable as
 `MyApp.Native.scale/2` from Elixir.
 
 Because the function runs inside its caller, keep it short. It must not block,
-sleep, wait for a message, or perform long I/O — doing so stalls the BEAM
+sleep, wait for a message, or perform long I/O; doing so stalls the BEAM
 process that called it and the scheduler running it. Work that needs to wait
 belongs in a process.
 
@@ -110,7 +110,7 @@ function. The derived Rust enums describe the same tagged tuples the Erlang
 side writes by hand, and `gen_server:call/2` is the real OTP protocol.
 
 Because it is a real process, everything you expect from one works. It can be
-registered under a name, linked, monitored, and supervised — an ordinary Elixir
+registered under a name, linked, monitored, and supervised. An ordinary Elixir
 supervisor can start it and restart it after a crash, which is what the
 [supervised counter example](../../examples/supervised-counter/) demonstrates.
 The [Erlang](../../examples/erlang-interop/) and
@@ -173,7 +173,7 @@ fn checksum(binary: &[u8]) -> u64 { … }
 In-process Rust is not a sandbox. Native code shares the VM's address space, so
 a panic or a memory error in Rust is a problem for the whole VM in a way that a
 crashing Erlang process is not. DREAM's typed boundary removes whole categories
-of mistake — you are not hand-decoding terms or managing term lifetimes — but
+of mistake (you are not hand-decoding terms or managing term lifetimes), but
 it cannot contain arbitrary unsafe behavior. Work that must not be able to take
 down the VM belongs in a separate OS process.
 
@@ -190,10 +190,10 @@ against both.
 
 ## Where to go next
 
-- [Native extension example](../../examples/native-extension/) — functions,
+- [Native extension example](../../examples/native-extension/): functions,
   Rust state, and live configuration.
-- [Writing native functions](../rust-interop/19-native-functions.md) — the
+- [Writing native functions](../rust-interop/19-native-functions.md): the
   complete reference for both authoring doors, scheduling, and limits.
-- [Choose where native Rust runs](../rust-interop/01-tiers.md) — picking a
+- [Choose where native Rust runs](../rust-interop/01-tiers.md): picking a
   process home once you have a process.
-- [Call BEAM code from Rust](calling-beam-from-rust.md) — the other direction.
+- [Call BEAM code from Rust](calling-beam-from-rust.md): the other direction.

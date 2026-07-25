@@ -2,8 +2,8 @@
 
 Rust code running on DREAM can call any Erlang, Elixir, or Gleam function that
 the VM has loaded, get a typed Rust value back, and handle failure without
-crashing. This guide covers that direction. For the opposite one — exposing
-Rust so BEAM code can call it — read
+crashing. This guide covers that direction. For the opposite one (exposing
+Rust so BEAM code can call it), read
 [Call Rust from BEAM code](calling-rust-from-beam.md). Real applications
 usually do both, and the two directions use the same terms, pids, and
 processes.
@@ -60,7 +60,7 @@ VmConfig::new()
 
 Drop the Elixir entries if you only need Erlang. For something you ship, swap
 the filesystem directories for a `RuntimeBundle`, or assemble the application
-with `dreamvm build` — your call sites do not change. See
+with `dreamvm build`. Your call sites do not change. See
 [Embedding DREAM](../rust-interop/14-embedding.md) for the packaged forms.
 
 ## Declare the calls you make often
@@ -78,7 +78,7 @@ mod orders {
 ```
 
 The Rust function name becomes the BEAM function name, and the number of
-parameters becomes the arity — so this declares `total/2`. Call it like any
+parameters becomes the arity, so this declares `total/2`. Call it like any
 other Rust function:
 
 ```rust
@@ -160,8 +160,8 @@ behavior you will observe:
 - **Dropping the future cancels the work.** An async call you stop awaiting
   takes its helper process with it.
 - **State does not persist between calls.** The helper has its own mailbox and
-  dies at the end. If you need something that remembers — a registered name, a
-  gen_server, a supervised worker — you want a *process*, not a call. That is
+  dies at the end. If you need something that remembers (a registered name, a
+  gen_server, a supervised worker), you want a *process*, not a call. That is
   the [other direction's](calling-rust-from-beam.md) territory.
 
 ## Handle the ways a call fails

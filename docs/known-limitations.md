@@ -102,8 +102,8 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   names applications with `VmConfig::start_application`; OTP and Elixir
   runtime profiles start their base applications automatically;
 - `Node::eval`, `Fiber::eval`, and typed imports resolve loaded BEAM modules
-  only. A function implemented by the VM itself rather than in bytecode --
-  most of the `erlang` module, such as `erlang:atom_to_list/1` -- cannot be the
+  only. A function implemented by the VM itself rather than in bytecode (most
+  of the `erlang` module, such as `erlang:atom_to_list/1`) cannot be the
   direct target of a call from Rust: it raises `undef`, or runs OTP's
   `erlang:nif_error/1` stub body when `erlang.beam` is on the code path. C BEAM
   returns the built-in's result for the equivalent `apply/3`. Calls to the same

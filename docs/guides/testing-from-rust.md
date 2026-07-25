@@ -2,7 +2,7 @@
 
 You can write ordinary Rust `#[test]` functions that run real BEAM code and
 real Rust services in one VM, assert on the messages that cross between them,
-control time, and stand up a multi-node cluster — all in-process, with no
+control time, and stand up a multi-node cluster, all in-process, with no
 external `erl`, no `epmd` you manage, and no mocks.
 
 Everything here comes from `dreamvm-test`, which belongs in
@@ -73,7 +73,7 @@ The Erlang module makes an ordinary `gen_server:call/2`; the process answering
 it happens to be Rust. Nothing in the test knows about a bridge, because there
 isn't one.
 
-`load_erl` compiles Erlang source *inside* DREAM — it calls `erl_scan`,
+`load_erl` compiles Erlang source *inside* DREAM: it calls `erl_scan`,
 `erl_parse`, and `compile:forms/2` in the VM rather than shelling out to
 `erlc`. `eval_erl` and `eval_ex` evaluate short expressions the same way. The
 [interop testing example](../../examples/interop-testing/) is this test, runnable.
@@ -125,8 +125,8 @@ clock.freeze();
 clock.advance(Duration::from_secs(30));
 ```
 
-`freeze` holds the current monotonic time, so every time read on this VM —
-`receive … after`, `erlang:monotonic_time`, `os:system_time` — sees a constant
+`freeze` holds the current monotonic time, so every time read on this VM
+(`receive … after`, `erlang:monotonic_time`, `os:system_time`) sees a constant
 until you `advance` it. A parked scheduler holding a timer whose virtual
 deadline you cross wakes and fires it on its next slot. `unfreeze` restores the
 real clock.
@@ -153,7 +153,7 @@ async fn survivors_keep_serving_when_a_node_dies() -> Result<(), Box<dyn std::er
 ```
 
 That boots three independent DREAM VMs in this process as a **startup-verified
-full mesh** — every member has observed every other member before `start`
+full mesh**: every member has observed every other member before `start`
 returns, so there is no convergence sleep. A bare name resolves to
 `a@127.0.0.1`. Each cluster owns its own VMs and a private EPMD lease on an
 OS-assigned loopback port, so parallel tests never collide on a port and never
@@ -168,8 +168,8 @@ Run work on a specific member through its `Node` handle:
 let name = cluster.on("a", |node| async move { node.name() }).await?;
 ```
 
-Then break things on purpose. The verbs are deterministic — they are not timing
-races — so the tests do not flake:
+Then break things on purpose. The verbs are deterministic (they are not timing
+races), so the tests do not flake:
 
 | Verb | What it models |
 | --- | --- |
@@ -198,11 +198,11 @@ wrapper.
 
 ## Where to go next
 
-- [Interop testing example](../../examples/interop-testing/) — the live
+- [Interop testing example](../../examples/interop-testing/): the live
   protocol test, the committed-fixture path, and typed setup failures.
-- [`dreamvm-test` scope document](../crates/dreamvm-test.md) — the complete
+- [`dreamvm-test` scope document](../crates/dreamvm-test.md): the complete
   helper inventory and current limits.
-- [Acceptance and compatibility testing](../rust-interop/09-acceptance.md) —
+- [Acceptance and compatibility testing](../rust-interop/09-acceptance.md):
   how DREAM tests itself against C BEAM, and the oracle workflow.
-- [Test across the boundary from Erlang, Elixir, or Gleam](testing-from-beam.md)
-  — the same boundary from a BEAM-side suite.
+- [Test across the boundary from Erlang, Elixir, or Gleam](testing-from-beam.md):
+  the same boundary from a BEAM-side suite.

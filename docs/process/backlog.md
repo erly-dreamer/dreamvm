@@ -591,10 +591,11 @@ first, and then rebuild DREAM against the result.
   `connect_3`, `close`, the active reader (all udp.rs), PLUS `bif_sockname_1`/
   `bif_port_1`/`try_udp_local_addr` in tcp.rs. Regression net: 354 inet lib tests +
   4 UDP differentials (ancillary/connect_recv/getstat/ipv6_multicast). A committed
-  `#[ignore]` RED spec is on main (`crates/dreamvm-cli/tests/dream_uds_datagram_diff.rs`,
-  `295f1885e`) -- the dedicated lane removes `#[ignore]` and makes it green. Real use:
+  `#[ignore]` RED spec is on main (`crates/dreamvm-cli/tests/dream_uds_datagram_diff.rs`)
+  -- the dedicated lane removes `#[ignore]` and makes it green. Real use:
   syslog `/dev/log`, systemd sd_notify.
-- **Socket-option residue** (after the kernel-write gap closed in `cc69dc910`):
+- **Socket-option residue** (after the kernel-write gap that closed the classic
+  setopts path):
   (a) `{deliver, port}` active-mode delivery shape -- OTP delivers `{S,{data,Data}}`,
   DREAM only models `{tcp,S,Data}`; the fix is in `dreamvm-resources`
   `socket_delivery.rs` (cross-crate), a real observable divergence worth closing.

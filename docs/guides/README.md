@@ -11,9 +11,9 @@ needed to adapt it.
 New to DREAM? Start here. These two pages explain how the boundary works in
 each direction, at the level you need before choosing an API.
 
-- [Call BEAM code from Rust](calling-beam-from-rust.md) — run Erlang, Elixir,
+- [Call BEAM code from Rust](calling-beam-from-rust.md): run Erlang, Elixir,
   or Gleam functions from Rust and get typed values back.
-- [Call Rust from BEAM code](calling-rust-from-beam.md) — expose Rust as an
+- [Call Rust from BEAM code](calling-rust-from-beam.md): expose Rust as an
   ordinary module function or an ordinary process.
 
 Most applications do both, and the two directions share the same terms, pids,
@@ -21,10 +21,10 @@ and processes.
 
 ## Test across the boundary
 
-- [Test from Rust](testing-from-rust.md) — Rust `#[test]` functions that run
+- [Test from Rust](testing-from-rust.md): Rust `#[test]` functions that run
   real BEAM code, control time, and stand up a hermetic in-process cluster with
   deterministic node failure and network faults.
-- [Test from Erlang, Elixir, or Gleam](testing-from-beam.md) — ExUnit, EUnit,
+- [Test from Erlang, Elixir, or Gleam](testing-from-beam.md): ExUnit, EUnit,
   and Common Test suites against Rust services, plus comparing DREAM with
   standard Erlang/OTP.
 

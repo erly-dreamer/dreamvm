@@ -9,7 +9,7 @@ It walks through four things in order:
 3. making that same call from each of the three Rust process homes;
 4. seeing what each kind of failure looks like as a typed Rust value.
 
-The other direction — BEAM code calling Rust — is the
+The other direction (BEAM code calling Rust) is the
 [native extension example](../native-extension/). Most real applications do
 both; [embedded rules](../embedded-rules/) and
 [embedded Elixir](../embedded-elixir/) show the round trip.
@@ -52,7 +52,7 @@ shutdown: Drained
 
 The bare `42` is Elixir writing to this program's stdout. `IO.inspect/1` writes
 through its group leader, which is the host process's stdout, and returns its
-argument — so a BEAM function's side effects are as real as its return value.
+argument, so a BEAM function's side effects are as real as its return value.
 
 The same walkthrough is an automated test that checks the output above exactly:
 
@@ -85,8 +85,8 @@ already-compiled `.beam` files and skips that step.
 
 ## Current limitation
 
-A function implemented by the VM itself rather than in BEAM bytecode — most of
-the `erlang` module, such as `erlang:atom_to_list/1` — cannot currently be the
+A function implemented by the VM itself rather than in BEAM bytecode (most of
+the `erlang` module, such as `erlang:atom_to_list/1`) cannot currently be the
 direct target of `Node::eval`, `Fiber::eval`, or a typed import. The eval entry
 point resolves loaded BEAM modules only and does not consult DREAM's built-in
 function table, so such a target raises `undef` (or runs OTP's `nif_error`
