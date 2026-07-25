@@ -1643,6 +1643,135 @@ fn prim_file_make_link_creates_hard_link() {
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:open/2 -- `directory`, `skip_type_check`, and `sync` modes.
+//
+// `efile_translate_modelist` recognises all three
+// (`erts/emulator/nifs/common/prim_file_nif.c:505-523`), and on Unix they
+// reach the `open(2)` flags and the post-open type check
+// (`erts/emulator/nifs/unix/unix_prim_file.c:163-213`):
+//
+// - `directory` adds `O_DIRECTORY`, so opening a regular file fails;
+// - the `EISDIR` type check runs only when neither `skip_type_check` nor
+//   `directory` is set;
+// - `sync` adds `O_SYNC`.
+//
+// Probed on OTP 29.0.1 (Linux):
+//   prim_file:open(File, [read, directory])         -> {error,enotdir}
+//   prim_file:open(Dir,  [read, directory])         -> {ok, Fd}
+//   prim_file:open(Dir,  [read, skip_type_check])   -> {ok, Fd}
+//   prim_file:open(Dir,  [read])                    -> {error,eisdir}
+//   prim_file:open(File, [read, write, directory])  -> {error,einval}
+//   prim_file:open(File, [write, sync])             -> {ok, Fd}, writes land
+// ---------------------------------------------------------------------------
+
+/// Open `path` with `modes` and report the reply as either `Ok` (closing the
+/// descriptor) or the posix error atom.
+fn open_outcome(path: &std::path::Path, modes: &[&str]) -> Result<(), String> {
+    let open_bif = lookup("prim_file", "open", 2);
+    let reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        list(modes.iter().map(|m| atom_term(m))),
+    ]));
+    let ReprView::Tuple(outer) = reply.view() else {
+        panic!("expected a 2-tuple reply, got {reply:?}");
+    };
+    match outer[0].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "ok" => {
+            let close_bif = lookup("prim_file", "close", 1);
+            expect_term((close_bif.func)(&[outer[1].clone()]));
+            Ok(())
+        }
+        _ => match outer[1].view() {
+            ReprView::Atom(a) => Err(a.atom().as_str().to_string()),
+            other => panic!("expected a posix error atom, got {other:?}"),
+        },
+    }
+}
+
+#[test]
+fn prim_file_open_directory_mode_rejects_a_regular_file() {
+    // RED before the fix: `directory` fell into `parse_modes`' ignore arm, so
+    // `O_DIRECTORY` was never set and DREAM opened the regular file.
+    let dir = TempDir::new().unwrap();
+    let file = write_fixture(&dir, "not_a_dir.txt", b"x");
+
+    assert_eq!(
+        open_outcome(&file, &["read", "directory"]),
+        Err("enotdir".to_string()),
+        "`directory` must set O_DIRECTORY, which rejects a regular file"
+    );
+}
+
+#[test]
+fn prim_file_open_directory_mode_accepts_a_directory() {
+    // RED before the fix: with `directory` dropped, the post-open type check
+    // saw a plain read-open of a directory and returned `{error, eisdir}`.
+    let dir = TempDir::new().unwrap();
+
+    assert_eq!(
+        open_outcome(dir.path(), &["read", "directory"]),
+        Ok(()),
+        "`directory` requests a dirfd, so the EISDIR type check must not run"
+    );
+}
+
+#[test]
+fn prim_file_open_skip_type_check_accepts_a_directory() {
+    // RED before the fix: `skip_type_check` was dropped, so the EISDIR check
+    // fired anyway.
+    let dir = TempDir::new().unwrap();
+
+    assert_eq!(
+        open_outcome(dir.path(), &["read", "skip_type_check"]),
+        Ok(()),
+        "`skip_type_check` suppresses the EISDIR type check"
+    );
+}
+
+#[test]
+fn prim_file_open_plain_read_of_a_directory_is_still_eisdir() {
+    // The guard for the two tests above: with neither flag set, the type check
+    // must keep firing.
+    let dir = TempDir::new().unwrap();
+
+    assert_eq!(
+        open_outcome(dir.path(), &["read"]),
+        Err("eisdir".to_string()),
+        "a plain read-open of a directory keeps its EISDIR type check"
+    );
+}
+
+#[test]
+fn prim_file_open_sync_mode_still_writes() {
+    // `sync` adds O_SYNC, which changes durability rather than the reply
+    // shape. What is observable here is that requesting it neither fails the
+    // open nor loses the bytes.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("synced.txt");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        list([atom_term("write"), atom_term("sync")]),
+    ]));
+    let ReprView::Tuple(outer) = open_reply.view() else {
+        panic!("expected open to succeed, got {open_reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+    let fd = outer[1].clone();
+
+    let write_bif = lookup("prim_file", "write", 2);
+    assert_eq!(
+        expect_term((write_bif.func)(&[fd.clone(), binary_term(b"synced")])),
+        atom_term("ok")
+    );
+    let close_bif = lookup("prim_file", "close", 1);
+    expect_term((close_bif.func)(&[fd]));
+
+    assert_eq!(fs::read(&path).unwrap(), b"synced");
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:open/2 + write/2 + close/1 (streaming write)
 // ---------------------------------------------------------------------------
 

@@ -33,6 +33,11 @@
 //! - `exclusive`: `O_EXCL`; opening an existing file fails with
 //!   `{error, eexist}`. Implies write intent (OTP treats `exclusive` as
 //!   "open for writing").
+//! - `sync`: `O_SYNC`, so writes reach storage before returning.
+//! - `directory`: `O_DIRECTORY`, so the path must be a directory and a regular
+//!   file fails with `{error, enotdir}`.
+//! - `skip_type_check`: suppresses the post-open `{error, eisdir}` check, so a
+//!   directory can be opened for reading.
 //! - `binary`: accepted but inert (DREAM always returns binaries on read).
 //! - `raw`: accepted but inert (DREAM's BIF layer is always raw).
 //! - All other atoms: ignored (consistent with OTP's `build_fd_data` loop).
@@ -130,6 +135,9 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
         append,
         read,
         exclusive,
+        sync,
+        skip_type_check,
+        directory,
     } = parse_modes(modes)?;
 
     // OTP prim_file_nif.c:528-531: 'append' and 'exclusive' are documented as
@@ -156,6 +164,24 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
         opts.create(write || append)
             .truncate(write && !append && !read);
     }
+
+    // `sync` and `directory` have no `OpenOptions` equivalent, so they go
+    // through as raw `open(2)` flags. OTP sets them in `get_flags` and
+    // `efile_open` respectively (`unix_prim_file.c:163-186`). `O_DIRECTORY`
+    // makes the kernel reject a non-directory with `ENOTDIR`, and combined
+    // with write intent it reports `EINVAL` -- both are OTP's answers too.
+    let mut extra_flags = rustix::fs::OFlags::empty();
+    if sync {
+        extra_flags |= rustix::fs::OFlags::SYNC;
+    }
+    if directory {
+        extra_flags |= rustix::fs::OFlags::DIRECTORY;
+    }
+    if !extra_flags.is_empty() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(extra_flags.bits() as i32);
+    }
+
     let file_result = opts.open(path);
 
     match file_result {
@@ -167,9 +193,19 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
             // behaviour of OTP's `prim_file_nif.c` / `unix_prim_file.c`
             // which checks `S_ISDIR` on the opened fd and returns EISDIR.
             //
+            // The check is conditional on the caller not having asked for a
+            // directory: OTP runs it only when neither `skip_type_check` nor
+            // `directory` is set (`unix_prim_file.c:205-211`). Either flag
+            // means a dirfd is what the caller wanted.
+            //
             // Detect the directory case via `metadata` on the std::fs::File
             // (which calls `fstat` -- no TOCTOU race).
-            if !write && !append && file.metadata().is_ok_and(|m| m.is_dir()) {
+            if !skip_type_check
+                && !directory
+                && !write
+                && !append
+                && file.metadata().is_ok_and(|m| m.is_dir())
+            {
                 return Ok(error_posix_term(PosixError::Eisdir));
             }
             let handle = PrimFileHandle::new(file);
@@ -278,19 +314,30 @@ struct Modes {
     append: bool,
     read: bool,
     exclusive: bool,
+    sync: bool,
+    skip_type_check: bool,
+    directory: bool,
 }
 
 /// Parse the mode list into the [`Modes`] DREAM acts on.
 ///
-/// OTP reference: `efile_translate_modelist`. `exclusive` maps to `O_EXCL` in
-/// `get_flags`. Unrecognised atoms are ignored (the NIF's "handled further up
-/// the chain" arm covers `raw` / `binary` / `delayed_write` / etc).
+/// OTP reference: `efile_translate_modelist`
+/// (`erts/emulator/nifs/common/prim_file_nif.c:505-523`). `exclusive` maps to
+/// `O_EXCL`, `sync` to `O_SYNC`, and `directory` to `O_DIRECTORY` in
+/// `get_flags` / `efile_open`
+/// (`erts/emulator/nifs/unix/unix_prim_file.c:159-186`); `skip_type_check`
+/// suppresses the post-open `EISDIR` check there. Unrecognised atoms are
+/// ignored (the NIF's "handled further up the chain" arm covers `raw` /
+/// `binary` / `delayed_write` / etc).
 fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
     let mut m = Modes {
         write: false,
         append: false,
         read: false,
         exclusive: false,
+        sync: false,
+        skip_type_check: false,
+        directory: false,
     };
     let mut cur = modes;
     loop {
@@ -303,7 +350,10 @@ fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
                         "append" => m.append = true,
                         "read" => m.read = true,
                         "exclusive" => m.exclusive = true,
-                        // binary, raw, delayed_write, read_ahead, sync -- inert
+                        "sync" => m.sync = true,
+                        "skip_type_check" => m.skip_type_check = true,
+                        "directory" => m.directory = true,
+                        // binary, raw, delayed_write, read_ahead -- inert
                         // at this layer. `compressed` / `compressed_one` are also
                         // inert HERE by design: transparent gzip is a layer ABOVE
                         // the prim_file handle, served by OTP's auto-loaded

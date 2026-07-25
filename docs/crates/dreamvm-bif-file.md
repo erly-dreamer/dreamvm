@@ -60,6 +60,14 @@ The exact Erlang arities matter. In particular, the supported allocation hints
 are `prim_file:advise/4` and `prim_file:allocate/3`, matching the pinned OTP
 surface.
 
+`prim_file:open/2` honors the mode atoms that reach the operating system:
+`read`, `write`, `append`, and `exclusive` shape the access and creation flags,
+`sync` opens with `O_SYNC`, and `directory` opens with `O_DIRECTORY` so a
+regular file is refused with `{error, enotdir}`. Opening a directory for
+reading is `{error, eisdir}` unless the caller asked for it with either
+`directory` or `skip_type_check`. Modes handled above this layer, such as
+`raw`, `binary`, and `delayed_write`, are accepted and inert.
+
 ## BEAM compatibility contracts
 
 The adapter preserves the distinction between an Erlang exception and a
