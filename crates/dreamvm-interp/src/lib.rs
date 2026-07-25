@@ -33488,6 +33488,10 @@ mod tests {
             })
             .expect("Rustler Env registration metadata");
         assert_eq!(registration.cost_model.constant(), Some(1));
+        // `#[rustler::nif]` is a declaration macro, so it records the full
+        // provenance: the authoring surface it came through and the literal
+        // cost as spelled. The conservative `LegacyManual` / `LegacyIncomplete`
+        // shape belongs to hand-written registrations only.
         assert_eq!(
             registration.cost_metadata,
             BifCostMetadata::declared(
