@@ -128,6 +128,8 @@ version = "0.8.0-dev"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
+repository = "https://github.com/dreamvm/dreamvm"
+homepage = "https://github.com/dreamvm/dreamvm"
 rust-version = "1.85"
 
 [workspace.dependencies]

@@ -158,13 +158,13 @@
 //!
 //! ## Guides
 //!
-//! - [Coming from Rust](../../../docs/rust-interop/11-coming-from-rust.md)
+//! - [Coming from Rust](https://github.com/dreamvm/dreamvm/blob/main/docs/rust-interop/11-coming-from-rust.md)
 //!   introduces services, process homes, ownership, and testing.
-//! - [Embedding DREAM](../../../docs/rust-interop/14-embedding.md) covers runtime
+//! - [Embedding DREAM](https://github.com/dreamvm/dreamvm/blob/main/docs/rust-interop/14-embedding.md) covers runtime
 //!   bundles, host-owned Tokio runtimes, multiple VMs, and shutdown.
-//! - [Failures and cancellation](../../../docs/rust-interop/05-lifecycle.md)
+//! - [Failures and cancellation](https://github.com/dreamvm/dreamvm/blob/main/docs/rust-interop/05-lifecycle.md)
 //!   lists timeout and cancellation behavior for each operation family.
-//! - [SDK surface inventory](../../../docs/rust-interop/16-surface-inventory.md)
+//! - [SDK surface inventory](https://github.com/dreamvm/dreamvm/blob/main/docs/rust-interop/16-surface-inventory.md)
 //!   lists the prelude and every named-module export.
 //!
 //! ## Testing
