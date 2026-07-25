@@ -226,11 +226,22 @@ args = ["2", "[1, 2, 3]"]
 expected_value = "[3]"
 
 # ---------------------------------------------------------------------------
-# lists:prefix/2 -- OTP lib/stdlib/src/lists.erl:383
+# lists:prefix/2 -- OTP lib/stdlib/src/lists.erl:383-386
+#   prefix([X|PreTail], [X|Tail]) -> prefix(PreTail, Tail);
+#   prefix([], List) when is_list(List) -> true;
+#   prefix([_|_], List) when is_list(List) -> false.
+# No badarg clause, so a non-list argument -- or an improper tail reached while
+# the heads still match -- raises function_clause. `is_list/1` is shallow, so an
+# improper second argument under an empty first argument is legitimately true.
 # Verified against OTP 29.0.1:
-#   1> lists:prefix([1,2], [1,2,3]). -> true
-#   2> lists:prefix([2], [1,2,3]).   -> false
-#   3> lists:prefix([], [1,2,3]).    -> true
+#   1> lists:prefix([1,2], [1,2,3]).   -> true
+#   2> lists:prefix([2], [1,2,3]).     -> false
+#   3> lists:prefix([], [1,2,3]).      -> true
+#   4> lists:prefix([], [1|2]).        -> true
+#   5> lists:prefix(foo, [1,2]).       -> error:function_clause
+#   6> lists:prefix([], foo).          -> error:function_clause
+#   7> lists:prefix([1], foo).         -> error:function_clause
+#   8> lists:prefix([1|2], [1,2,3]).   -> error:function_clause
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -250,6 +261,40 @@ name = "prefix_2_empty"
 function = "prefix"
 args = ["[]", "[1, 2, 3]"]
 expected_value = "true"
+
+[[entries]]
+name = "prefix_2_empty_against_improper_is_true"
+function = "prefix"
+args = ["[]", "[1 | 2]"]
+expected_value = "true"
+
+[[entries]]
+name = "prefix_2_non_list_first_arg_is_function_clause"
+function = "prefix"
+args = ["foo", "[1, 2]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "prefix_2_non_list_second_arg_is_function_clause"
+function = "prefix"
+args = ["[]", "foo"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "prefix_2_cons_against_non_list_is_function_clause"
+function = "prefix"
+args = ["[1]", "foo"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "prefix_2_improper_first_arg_is_function_clause"
+function = "prefix"
+args = ["[1 | 2]", "[1, 2, 3]"]
+expected_exception = "error"
+expected_reason = "function_clause"
 
 # ---------------------------------------------------------------------------
 # lists:suffix/2 -- OTP lib/stdlib/src/lists.erl:412

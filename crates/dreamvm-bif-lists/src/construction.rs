@@ -742,11 +742,16 @@ pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
 
 /// `lists:prefix/2`: return `true` if `List1` is a prefix of `List2`.
 ///
-/// Returns `true` or `false`.
+/// Returns `true` or `false`. An improper second argument under an empty first
+/// argument is `true`, because the guard OTP applies there is the shallow
+/// `is_list/1`.
 ///
 /// # Errors
 ///
-/// Raises `badarg` if either argument is not a list.
+/// Raises `function_clause` when either argument is not a list, and when an
+/// improper tail is reached while the heads still match. `lists:prefix/2` is
+/// defined by three clauses with no `badarg` path, so an unmatched shape leaves
+/// the call with no clause to select.
 #[dreamvm_bif_macro::bif(module = "lists", name = "prefix", arity = 2, cost = 3)]
 pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
     let mut p = prefix;
@@ -764,10 +769,10 @@ pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
                 l = lc_t;
             }
             (ReprOwned::Cons(_, _), ReprOwned::Nil) => return Ok(false_term()),
-            // Non-list prefix: badarg. Non-list list with empty prefix: false
-            // (OTP: `prefix([_|_], List) when is_list(List) -> false` only
-            // fires when List is a list -- so non-list List is function_clause).
-            _ => return Err(Exception::badarg_no_interner()),
+            // Every remaining shape -- a non-list on either side, or an
+            // improper tail reached while the heads matched -- fails all three
+            // OTP clauses.
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
 }

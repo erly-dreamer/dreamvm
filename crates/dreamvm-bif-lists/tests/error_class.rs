@@ -356,3 +356,49 @@ fn delete_2_non_list_or_unmatched_improper_tail_is_function_clause() {
     assert_function_clause("delete", &[atom("a"), atom("not_a_list")]);
     assert_function_clause("delete", &[atom("a"), cons(atom("x"), atom("tail"))]);
 }
+
+// ---------------------------------------------------------------------------
+// prefix/2 -- OTP lib/stdlib/src/lists.erl:383
+//   prefix([X|PreTail], [X|Tail]) -> prefix(PreTail, Tail);
+//   prefix([], List) when is_list(List) -> true;
+//   prefix([_|_], List) when is_list(List) -> false.
+// No badarg clause. A non-list argument -- or an improper tail reached while
+// the heads still match -- matches no clause and raises function_clause.
+// `is_list/1` is shallow, so an improper *second* argument under an empty
+// first argument is legitimately `true`.
+//   prefix(foo, [1,2])     -> function_clause
+//   prefix([], foo)        -> function_clause
+//   prefix([1], foo)       -> function_clause
+//   prefix([1|2], [1,2,3]) -> function_clause
+//   prefix([], [1|2])      -> true
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prefix_2_non_list_first_arg_is_function_clause() {
+    assert_function_clause("prefix", &[atom("foo"), list(vec![int(1), int(2)])]);
+}
+
+#[test]
+fn prefix_2_non_list_second_arg_is_function_clause() {
+    assert_function_clause("prefix", &[nil(), atom("foo")]);
+    assert_function_clause("prefix", &[list(vec![int(1)]), atom("foo")]);
+}
+
+#[test]
+fn prefix_2_improper_first_arg_is_function_clause() {
+    // Heads match through the first element, then the improper tail 2 matches
+    // no clause of the recursive call.
+    assert_function_clause(
+        "prefix",
+        &[cons(int(1), int(2)), list(vec![int(1), int(2), int(3)])],
+    );
+}
+
+#[test]
+fn prefix_2_empty_against_improper_is_true() {
+    // Regression guard: is_list/1 is shallow, so prefix([], [1|2]) -> true.
+    assert_eq!(
+        call("prefix", &[nil(), cons(int(1), int(2))]).unwrap(),
+        atom("true")
+    );
+}
