@@ -163,6 +163,22 @@ Remove these common smells from public prose:
 State limitations plainly and offer the next useful action. Let tests,
 differential evidence, and measurements carry important claims.
 
+## Writing style
+
+Prefer the purity of ASCII. Avoid em-dashes (U+2014), emoji, and exotic
+UTF-8 unless a specific reason calls for them.
+
+Do not use `--` as a separator or em-dash substitute in prose, docs,
+comments, or bullet lists. Use a single `-` for list item separators, and
+reword sentences to avoid inline dashes (use commas, periods, colons, or
+parentheses instead). `--` appears only as part of CLI flag names (for
+example `--watch`, `--release`).
+
+Do not name commit SHAs in durable docs (scope docs, ADRs, design,
+stewardship, and process, plan, or backlog material). Reference work by
+what it did rather than by its commit. SHAs rot when history is rebased;
+commit message bodies are exempt.
+
 ## Documentation is part of the change
 
 Every task brief and implementation review must classify its documentation
