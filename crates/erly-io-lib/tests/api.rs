@@ -521,6 +521,41 @@ fn chardata_accepts_bigint_codepoint() {
 }
 
 #[test]
+fn ports_render_with_two_fields() {
+    // OTP prints a port as `#Port<ChannelNo.Number>` -- two fields, both
+    // unsigned (`erl_printf_term.c::print_term` PORT_DEF: `port_channel_no`,
+    // `.`, `port_number` via PRINT_UWORD64). A local port has channel 0.
+    let port = |id: u64, creation: u32| {
+        Term::Port(erly_symbols::Port::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            id,
+            creation,
+        ))
+    };
+
+    // Local (undistributed) port: creation 0 on the wire, channel 0 in the
+    // render. Verified against OTP: `binary_to_term` of a V4_PORT_EXT with
+    // node `nonode@nohost`, id 3, creation 0 prints as `#Port<0.3>`.
+    assert_eq!(write(&port(3, 0)), "#Port<0.3>");
+    assert_eq!(format("~w", &[port(3, 0)]).unwrap(), "#Port<0.3>");
+    assert_eq!(format("~p", &[port(3, 0)]).unwrap(), "#Port<0.3>");
+
+    // A port from another node incarnation keeps the creation as the
+    // channel-position marker (the true dist index is not sans-io
+    // recoverable) -- but the shape stays two-field.
+    assert_eq!(write(&port(7, 4)), "#Port<4.7>");
+
+    // The number field is unsigned 64-bit. OTP's own decoder caps a port id
+    // at 2^60-1, but `erly_symbols::Port` accepts the full u64 range, and a
+    // renderer must never fabricate a negative number out of one.
+    assert_eq!(
+        write(&port(1_152_921_504_606_846_975, 0)),
+        "#Port<0.1152921504606846975>"
+    );
+    assert_eq!(write(&port(u64::MAX, 0)), "#Port<0.18446744073709551615>");
+}
+
+#[test]
 fn k_modifier_sorts_map_entries_by_key() {
     // The `k` modifier (`maps_order => ordered`) renders a map's entries
     // sorted by key in Erlang standard term order (via

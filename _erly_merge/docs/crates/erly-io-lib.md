@@ -65,6 +65,15 @@ improper), maps, binaries, bit-strings (`NativeRecord`, `BitBinary`,
 render structurally). See `write.rs::write_term` for the full
 dispatch.
 
+Pids and ports render in OTP's field shape -- `<0.42.0>` and
+`#Port<0.3>`, three fields and two. The leading field is the
+rendering runtime's dist-table index for the originating node
+(`pid_channel_no` / `port_channel_no`), which the term does not
+carry; the renderer substitutes the creation. A term from an
+undistributed node carries creation `0`, so it renders exactly as
+OTP renders it; a term from a distributed node diverges in that one
+field. Only the reproducible case is oracle-covered.
+
 ### Control sequences (full set from io_lib_format.erl)
 
 `~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i ~~`, plus
@@ -180,7 +189,7 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
 
 ## Test strategy
 
-**`tests/api.rs`** (23 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (24 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported
@@ -190,11 +199,20 @@ prefix for `~x`/`~X`, `FieldValueOverflow` on out-of-range field
 widths, and `ChardataDepthExceeded` on deeply nested iolist args.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (74 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (87 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte
 equality with the OTP-produced reference output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
 includes the `t` modifier (`~tc` unicode codepoint, `~ts` UTF-8
 binary decode), `*` precision (`~.*f`, `~.*e`, `~.*g`), literal pad
-char (`~5..0s`), and bit-binary rendering via `~w`/`~p`. Regenerate
-with `cargo xtask gen-io-lib-oracle`.
+char (`~5..0s`), bit-binary rendering via `~w`/`~p`, and local-port
+rendering via `write`/`~w`/`~p`. Regenerate with
+`cargo xtask gen-io-lib-oracle`.
+
+A port has no Erlang source literal, so the port inputs build their
+term from V4_PORT_EXT bytes via `binary_to_term/1`; the probe
+evaluates each `args_source` as an expression for that reason. Note
+that regenerating can churn the map-valued entries even when their
+inputs are untouched -- OTP orders a flatmap's keys by atom index, so
+the rendered order tracks the probe process's atom-interning order.
+See `docs/upstream-footguns.md`.

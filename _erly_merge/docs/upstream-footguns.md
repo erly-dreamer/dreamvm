@@ -722,6 +722,34 @@ maintainer action, never an agent one.
   Erlang programmer never sees the difference; only differential
   oracles (or a tool builder reading the dist wire bytes) hits it.
 
+### A flatmap's key order is the atom-interning order of the VM that built it, so oracle map entries churn when an unrelated probe change loads different modules
+
+- **Audit:** does an oracle input build a map with atom keys, or does
+  a decoder assume a map arrives key-sorted? Neither the rendered
+  order nor `maps:to_list/1` is sorted by key text.
+- **What bit us:** OTP stores a small map (flatmap) with its keys in
+  standard term order, and atoms compare by *atom-table index* --
+  first-interning order in that VM -- not alphabetically. Switching
+  the erly-io-lib probe from `erl_parse:parse_term/1` to
+  `erl_parse:parse_exprs/1` + `erl_eval:exprs/2` (needed because no
+  Erlang literal denotes a port) loaded more modules into the probe
+  escript, which changed when `a` / `b` / `c` were interned. Four
+  committed oracle entries whose inputs were untouched regenerated
+  with a different key order -- `#{b => 2,a => 1}` became
+  `#{a => 1,b => 2}` -- output and args ETF shifting together. The
+  fixture stays self-consistent and the differential still holds, but
+  the diff looks like a rendering regression and is not one.
+  Reproduce with `erl_parse:parse_term/1` on `#{zzz => 1, aaa => 2}`:
+  it renders `zzz` first.
+- **Mitigation:** N/A: documented only. Read such a diff as churn,
+  not a divergence, once output_hex and args_etf_hex moved together;
+  an entry that must pin a *specific* order should use integer keys,
+  which do order by value.
+- **Real upstream bug?** No -- map iteration order is explicitly
+  unspecified in the `maps` documentation. The surprise is only that
+  it is stable enough to commit to a fixture, and then quietly is
+  not.
+
 ---
 
 ## `ei_format` term scanner (`erl_call -a`)

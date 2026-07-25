@@ -8,15 +8,20 @@
 #   description  -- unique human-readable label (echoed by the probe).
 #   kind         -- "format" or "write".
 #   format       -- the format string (for "write", conventionally "-").
-#   args_source  -- Erlang term source. For "format" it must be a *list* of
-#                   arguments; for "write" it is a single term.
+#   args_source  -- Erlang expression source, evaluated by the probe. For
+#                   "format" it must yield a *list* of arguments; for "write"
+#                   it yields a single term. A term literal is the usual form
+#                   (it evaluates to itself); a call is how a case reaches a
+#                   value with no source literal, such as a port.
 #
 # Adding an input here, then running `cargo xtask gen-io-lib-oracle`, is the
 # only sanctioned way to grow the committed oracle. See ADR 0008.
 #
-# Pids / ports / references / funs are intentionally absent: their textual
-# form carries runtime-assigned identifiers that a sans-io renderer cannot
-# reproduce (see the crate scope doc).
+# References and pids are absent, and only local ports appear: the leading
+# field of each of those textual forms is the rendering runtime's dist-table
+# index for the originating node, which is not carried in the term (see the
+# crate scope doc). A port from an undistributed node pins at index 0 and is
+# fully reproducible; a distributed-node one is not.
 
 # ---------------------------------------------------------------------------
 # Literal text and ~~ / ~n
@@ -497,6 +502,41 @@ description = "write: big integer"
 kind = "write"
 format = "-"
 args_source = "123456789012345678901234567890"
+
+# ---------------------------------------------------------------------------
+# Local ports
+#
+# There is no source literal for a port, so each case builds one from its
+# V4_PORT_EXT bytes: tag 120, SMALL_ATOM_UTF8_EXT 'nonode@nohost', a 64-bit
+# id, a 32-bit creation. Creation 0 is what an undistributed node emits, and
+# OTP renders such a port at channel 0 -- the field erly substitutes the
+# creation for. Building the term (rather than calling open_port/2) keeps the
+# id fixed across regenerations.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "write: local port renders two fields"
+kind = "write"
+format = "-"
+args_source = "binary_to_term(<<131, 120, 119, 13, \"nonode@nohost\", 3:64, 0:32>>)"
+
+[[input]]
+description = "w: local port"
+kind = "format"
+format = "~w"
+args_source = "[binary_to_term(<<131, 120, 119, 13, \"nonode@nohost\", 3:64, 0:32>>)]"
+
+[[input]]
+description = "p: local port renders as write does"
+kind = "format"
+format = "~p"
+args_source = "[binary_to_term(<<131, 120, 119, 13, \"nonode@nohost\", 3:64, 0:32>>)]"
+
+[[input]]
+description = "write: local port at the largest id OTP accepts"
+kind = "write"
+format = "-"
+args_source = "binary_to_term(<<131, 120, 119, 13, \"nonode@nohost\", 1152921504606846975:64, 0:32>>)"
 
 # ---------------------------------------------------------------------------
 # t (unicode) modifier

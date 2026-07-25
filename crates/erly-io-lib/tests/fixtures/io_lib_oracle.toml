@@ -166,8 +166,8 @@ args_etf_hex = "836C000000016C00000001610161026A"
 description = "w: map"
 kind = "format"
 format = "~w"
-output_hex = "237B62203D3E20322C61203D3E20317D"
-args_etf_hex = "836C000000017400000002770162610277016161016A"
+output_hex = "237B61203D3E20312C62203D3E20327D"
+args_etf_hex = "836C000000017400000002770161610177016261026A"
 
 [[entry]]
 description = "w: empty containers"
@@ -216,28 +216,28 @@ description = "W: depth-limited map depth 1 shows empty"
 kind = "format"
 format = "~W"
 output_hex = "237B7D"
-args_etf_hex = "836C00000002740000000377016361037701626102770161610161016A"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261016A"
 
 [[entry]]
 description = "W: depth-limited map depth 2 shows first pair"
 kind = "format"
 format = "~W"
 output_hex = "237B63203D3E20332C2E2E2E7D"
-args_etf_hex = "836C00000002740000000377016361037701626102770161610161026A"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261026A"
 
 [[entry]]
 description = "W: depth-limited map depth 3 shows two pairs"
 kind = "format"
 format = "~W"
-output_hex = "237B63203D3E20332C62203D3E20322C2E2E2E7D"
-args_etf_hex = "836C00000002740000000377016361037701626102770161610161036A"
+output_hex = "237B63203D3E20332C61203D3E20312C2E2E2E7D"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261036A"
 
 [[entry]]
 description = "W: depth-limited map depth 4 shows all pairs"
 kind = "format"
 format = "~W"
-output_hex = "237B63203D3E20332C62203D3E20322C61203D3E20312C2E2E2E7D"
-args_etf_hex = "836C00000002740000000377016361037701626102770161610161046A"
+output_hex = "237B63203D3E20332C61203D3E20312C62203D3E20322C2E2E2E7D"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261046A"
 
 [[entry]]
 description = "p: char list as string"
@@ -525,6 +525,34 @@ kind = "write"
 format = "-"
 output_hex = "313233343536373839303132333435363738393031323334353637383930"
 args_etf_hex = "836E0D00D20A3F4EEEE073C3F60FE98E01"
+
+[[entry]]
+description = "write: local port renders two fields"
+kind = "write"
+format = "-"
+output_hex = "23506F72743C302E333E"
+args_etf_hex = "8378770D6E6F6E6F6465406E6F686F7374000000000000000300000000"
+
+[[entry]]
+description = "w: local port"
+kind = "format"
+format = "~w"
+output_hex = "23506F72743C302E333E"
+args_etf_hex = "836C0000000178770D6E6F6E6F6465406E6F686F73740000000000000003000000006A"
+
+[[entry]]
+description = "p: local port renders as write does"
+kind = "format"
+format = "~p"
+output_hex = "23506F72743C302E333E"
+args_etf_hex = "836C0000000178770D6E6F6E6F6465406E6F686F73740000000000000003000000006A"
+
+[[entry]]
+description = "write: local port at the largest id OTP accepts"
+kind = "write"
+format = "-"
+output_hex = "23506F72743C302E313135323932313530343630363834363937353E"
+args_etf_hex = "8378770D6E6F6E6F6465406E6F686F73740FFFFFFFFFFFFFFF00000000"
 
 [[entry]]
 description = "tc: unicode codepoint not masked"

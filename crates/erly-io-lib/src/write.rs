@@ -155,43 +155,46 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
         Term::BitBinary(bb) => write_bit_binary(out, bb, depth),
         Term::Map(pairs) => write_map(out, pairs, depth, mode),
         Term::NativeRecord(rec) => write_native_record(out, rec, depth, mode),
-        // Pids / ports / refs have node- and runtime-specific textual forms
-        // (`<0.10.0>`, `#Ref<...>`) that a sans-io renderer cannot reproduce
-        // faithfully (the values are not in the Term). Render the OTP-shaped
-        // wrapper so the output is recognisable; these are excluded from the
-        // differential oracle for that reason. Funs (`Export`, `NewFun`) carry
-        // their full identity in the Term and render byte-faithfully -- see
-        // their arms below.
+        // Pids, ports and refs carry node- and runtime-specific textual forms
+        // that a sans-io renderer cannot reproduce in full. Funs (`Export`,
+        // `NewFun`) carry their whole identity in the Term and render
+        // byte-faithfully -- see their arms below.
+        //
+        // Pids and ports share one unreproducible field and one shape rule.
+        //
+        // The leading field is the *dist-table index* the rendering runtime
+        // holds for the originating node (`pid_channel_no` / `port_channel_no`,
+        // `erl_node_container_utils.h`): `0` for the local node, a non-zero
+        // insertion-ordered value for a remote one. That index is runtime
+        // state, not wire state -- a sans-io renderer holding only the Term
+        // cannot compute it. We substitute the creation: `0` (the
+        // local-encoding fast path an undistributed node emits, ADR 0012)
+        // renders as `0` and is byte-faithful; any other creation renders as
+        // itself, a stable non-zero marker that is *not* OTP's index. A term
+        // from a distributed node therefore diverges in this field -- those
+        // stay excluded from the differential oracle.
+        //
+        // The *shape* is not optional and is what these arms pin: OTP always
+        // prints three fields for a pid (`<0.42.0>`, never `<42.0>`) and two
+        // for a port (`#Port<0.3>`, never `#Port<3>`).
         Term::Pid(p) => {
-            // OTP renders a pid as `<NodeIdx.Id.Serial>`, where `NodeIdx` is
-            // the runtime's index for the originating node in the local node's
-            // dist table -- always `0` for a pid that belongs to the local
-            // node, and a non-zero, insertion-ordered value for a remote node.
-            //
-            // The dist index is not in the wire Term, but the local case (the
-            // overwhelming majority of shell output: `io:format(standard_error,
-            // "~p", [Pid])`, `c:i/0`, error reports) is fully reproducible: a
-            // local pid carries `creation == 0` (the local-encoding fast path,
-            // ADR 0012), and OTP prints `0` for every such pid. Emitting only
-            // `<Id.Serial>` here was a real divergence -- OTP always prints
-            // three fields (e.g. `<0.42.0>`, never `<42.0>`).
-            //
-            // For a remote pid (`creation != 0`) the true dist index cannot be
-            // recovered sans-io; we fall back to the creation value as a stable,
-            // non-zero marker. Remote pids stay excluded from the differential
-            // oracle for that reason; the local case is now byte-faithful.
-            let node_idx = if p.creation() == 0 { 0 } else { p.creation() };
+            // `erl_printf_term.c` PID_DEF: channel, `.`, number, `.`, serial.
             out.push('<');
-            push_i64(out, i64::from(node_idx));
+            push_u64(out, u64::from(p.creation()));
             out.push('.');
-            push_i64(out, i64::from(p.id()));
+            push_u64(out, u64::from(p.id()));
             out.push('.');
-            push_i64(out, i64::from(p.serial()));
+            push_u64(out, u64::from(p.serial()));
             out.push('>');
         }
         Term::Port(p) => {
+            // `erl_printf_term.c` PORT_DEF: channel, `.`, number. The number
+            // goes through `PRINT_UWORD64`, so it is unsigned 64-bit -- an id
+            // past `i64::MAX` must not render as a negative number.
             out.push_str("#Port<");
-            push_i64(out, p.id() as i64);
+            push_u64(out, u64::from(p.creation()));
+            out.push('.');
+            push_u64(out, p.id());
             out.push('>');
         }
         Term::Reference(r) => {
@@ -615,6 +618,10 @@ fn write_quoted_string(out: &mut String, cps: &[u32]) {
 }
 
 fn push_i64(out: &mut String, v: i64) {
+    let _ = write!(out, "{v}");
+}
+
+fn push_u64(out: &mut String, v: u64) {
     let _ = write!(out, "{v}");
 }
 

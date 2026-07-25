@@ -4,9 +4,10 @@
 %% Reads `<description>\t<kind>\t<format>\t<args_source>` from stdin, one
 %% tuple per line (tab-separated). For each line:
 %%
-%%   - kind = "format": parse <args_source> (an Erlang term-source list of
-%%     args), run io_lib:format(<format>, Args), capture the rendered text.
-%%   - kind = "write":  parse <args_source> as a single term, run
+%%   - kind = "format": evaluate <args_source> (an Erlang expression yielding
+%%     the list of args), run io_lib:format(<format>, Args), capture the
+%%     rendered text.
+%%   - kind = "write":  evaluate <args_source> to a single term, run
 %%     io_lib:write(Term) (<format> is ignored, conventionally "-").
 %%
 %% Emits one output line:
@@ -86,11 +87,24 @@ run_case("write", _Format, ArgsSource) ->
 run_case(Kind, _, _) ->
     lists:flatten(io_lib:format("error:unknown_kind:~p", [Kind])).
 
+%% Evaluate <args_source> as an Erlang *expression*, not merely a term
+%% literal. Every term literal is also an expression that evaluates to
+%% itself, so the curated term-source cases are unaffected; evaluation is
+%% what lets a case name a value with no source literal at all. Ports are
+%% the motivating instance: `#Port<0.3>` is not parseable Erlang, so a port
+%% case reaches its term through `binary_to_term(<<...V4_PORT_EXT...>>)`,
+%% which keeps the id deterministic across regenerations (an
+%% `open_port/2` would renumber).
 parse_term(Source) ->
     case erl_scan:string(Source ++ ".") of
         {ok, Tokens, _} ->
-            case erl_parse:parse_term(Tokens) of
-                {ok, Term} -> {ok, Term};
+            case erl_parse:parse_exprs(Tokens) of
+                {ok, Exprs} ->
+                    try erl_eval:exprs(Exprs, erl_eval:new_bindings()) of
+                        {value, Term, _} -> {ok, Term}
+                    catch
+                        Class:Reason -> {error, {Class, Reason}}
+                    end;
                 {error, {_, _, Reason}} -> {error, Reason}
             end;
         {error, {_, _, Reason}, _} ->
