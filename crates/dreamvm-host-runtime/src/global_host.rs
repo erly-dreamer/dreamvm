@@ -342,12 +342,13 @@ fn serve(host: &mut GlobalHost, tx: &mut DreamSubstrateTx, envelope: &GenCallEnv
             None => atom("undefined"),
         },
         GlobalRequest::Send { name, msg } => match host.send(tx, &name, msg) {
-            // OTP `global:send/2` returns the registered pid on success. The
-            // message itself was routed by the core via `substrate.send`.
-            Ok(()) => match host.whereis_name(tx, &name) {
-                Some(pid) => EtfTerm::Pid(pid),
-                None => atom("undefined"),
-            },
+            // OTP `global:send/2` returns the pid it delivered to. The core
+            // hands that pid back, so there is no second `whereis_name` here:
+            // re-resolving after the send opened a window in which the name
+            // could be unregistered, or its holder die, leaving us answering
+            // `undefined` for a message that was in fact delivered. OTP's
+            // `send/2` never does that -- it returns a pid or exits.
+            Ok(pid) => EtfTerm::Pid(pid),
             // Name has no live registered pid: OTP `send/2` exits
             // `{badarg, {Name, Msg}}`; the gen_call form returns `undefined` so
             // the caller can decide (matching `whereis_name` returning
