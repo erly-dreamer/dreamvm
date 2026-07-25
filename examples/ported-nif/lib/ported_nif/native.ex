@@ -37,6 +37,12 @@ defmodule PortedNif.Native do
     do: :erlang.nif_error(:nif_not_loaded)
 
   def dirty_serde_text(_value), do: :erlang.nif_error(:nif_not_loaded)
+
+  def dirty_vm_values(_nested_atoms, _safe_etf, _trusted_etf, _serde_mode),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def dirty_vm_error(_mode), do: :erlang.nif_error(:nif_not_loaded)
+  def dirty_vm_panic(), do: :erlang.nif_error(:nif_not_loaded)
   def scheduler_flags(), do: :erlang.nif_error(:nif_not_loaded)
   def init_report(), do: :erlang.nif_error(:nif_not_loaded)
   def scheduler_thread_normal(), do: :erlang.nif_error(:nif_not_loaded)

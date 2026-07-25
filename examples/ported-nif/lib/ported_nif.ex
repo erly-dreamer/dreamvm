@@ -555,6 +555,76 @@ defmodule PortedNif do
   end
 
   @doc false
+  def rustler_dirty_vm_probe do
+    external_fun = &Native.dirty_vm_values/4
+
+    calls = [
+      dirty_vm_call(:direct, fn nested, safe, trusted, serde ->
+        Native.dirty_vm_values(nested, safe, trusted, serde)
+      end),
+      dirty_vm_call(:external_fun, fn nested, safe, trusted, serde ->
+        external_fun.(nested, safe, trusted, serde)
+      end),
+      dirty_vm_call(:apply2, fn nested, safe, trusted, serde ->
+        apply(external_fun, [nested, safe, trusted, serde])
+      end),
+      dirty_vm_call(:apply3, fn nested, safe, trusted, serde ->
+        apply(Native, :dirty_vm_values, [nested, safe, trusted, serde])
+      end)
+    ]
+
+    {normalized_calls, references} = Enum.unzip(calls)
+
+    errors =
+      Enum.map(0..4, fn mode ->
+        capture_error(fn -> Native.dirty_vm_error(mode) end)
+      end)
+
+    [
+      {:error, :badarg},
+      :dirty_vm_atom_error,
+      {:error, :dirty_vm_raise_atom},
+      {:error, 91},
+      {:error, 92}
+    ] = errors
+
+    panic = capture_error(fn -> Native.dirty_vm_panic() end)
+    {:error, :nif_panicked} = panic
+
+    # A panic must unwind the call arena and its borrowed VM capability. The
+    # next marked dispatch must reconstruct a fresh call-bounded view.
+    {recovery, _reference} =
+      dirty_vm_call(:after_panic, &Native.dirty_vm_values/4)
+
+    references_are_unique = length(Enum.uniq(references)) == length(references)
+    true = references_are_unique
+
+    {normalized_calls, references_are_unique, errors, panic, recovery}
+  end
+
+  defp dirty_vm_call(label, invoke) do
+    name = "ported_nif_dirty_#{label}_7f43b691"
+    nested_atoms = [{:outer, [:inner, label]}, nil]
+    safe_etf = <<131, 119, 2, "ok">>
+    trusted_etf = <<131, 119, byte_size(name), name::binary>>
+    serde_mode = {:Named, Atom.to_string(label)}
+
+    {{nested, safe, safe_used, trusted, trusted_used, trusted_is_safe_after, returned_mode},
+     reference} = invoke.(nested_atoms, safe_etf, trusted_etf, serde_mode)
+
+    normalized =
+      {nested, safe, safe_used, Atom.to_string(trusted), trusted_used, trusted_is_safe_after,
+       returned_mode, is_reference(reference)}
+
+    expected =
+      {nested_atoms, :ok, byte_size(safe_etf), name, byte_size(trusted_etf), true, serde_mode,
+       true}
+
+    ^expected = normalized
+    {normalized, reference}
+  end
+
+  @doc false
   def rustler_serde_probe do
     # Ensure Rustler's existing-atom policy sees every enum tag. Unknown names
     # deliberately serialize as binaries instead of creating permanent atoms.

@@ -638,11 +638,11 @@ unsafe fn decode_trusted<'a>(
 ```
 
 Trusted atom admission is permanent, including when it occurs in a module
-load callback that later vetoes or panics. Both methods work in ordinary NIFs
-and Rustler's optional load callback. Dirty NIFs have a term arena but no VM
-ETF decoder or atom-admission capability, so they reject these operations. The
-NIF API rejects compressed ETF even when the compressed tag is nested. DREAM
-currently supports portable ETF here, not OTP's same-VM
+load callback that later vetoes or panics. Both methods work in ordinary NIFs,
+dirty NIFs, and Rustler's optional load callback. A dirty call borrows the
+exact VM decoder and atom admission only inside its worker arena. The NIF API
+rejects compressed ETF even when the compressed tag is nested. DREAM currently
+supports portable ETF here, not OTP's same-VM
 `LOCAL_EXT` encoding or local resource magic-reference recovery.
 
 Choose the hash by purpose. `term.hash_phash2()` is the portable
@@ -792,14 +792,13 @@ timers. The shim does not keep a separate counter or guess a node name.
 the underlying term, converted to and from `Term<'a>`, and returned normally.
 The lifetime says that the Rust handle belongs to this environment; the BEAM value
 returned to the caller remains an ordinary reference after the Rust handle is
-gone. Rustler's operation requires an `Env`, not a caller pid. DREAM currently
-wires reference minting for ordinary calls and module load callbacks. Dirty
-calls can decode and return an existing reference in their worker-local arena,
-but cannot mint a fresh one. The load callback receives a narrow VM reference mint rather
-than a fabricated process or atom capability. The reference and its Rust term
-handle remain inside the callback's private arena; the callback returns only a
-boolean, and the lifetime prevents the handle from escaping. Dirty NIFs still
-reject `make_ref` loudly because they lack that narrow VM capability.
+gone. Rustler's operation requires an `Env`, not a caller pid. DREAM wires
+reference minting for ordinary calls, dirty calls, and module load callbacks.
+A dirty call borrows the exact VM's narrow mint only inside its worker arena.
+The load callback receives the same kind of narrow VM service rather than a
+fabricated process or atom capability. The reference and its Rust term handle
+remain inside either private arena; the lifetime prevents the handle from
+escaping.
 
 ### Know the current Rustler limits
 
@@ -817,7 +816,8 @@ This is a bounded call-scoped arena, scheduling, atom, ETF, process, and
 normal-resource capability, not general `Env` support. `NewBinary` and
 `MapIterator` work through normal and dirty call arenas; `whereis_pid` and
 `ResourceArc` remain normal-call capabilities. `make_ref` and portable
-`binary_to_term` also work in the private initialization arena. Resource
+`binary_to_term` work in dirty calls and the private initialization arena.
+Resource
 callbacks, monitors, resource-backed binaries, dirty resource values, and the
 remaining `Env` verbs are unfinished compatibility work; a
 crate that uses those paths currently needs a DREAM-native port. Load-callback
@@ -826,7 +826,8 @@ it, so DREAM deliberately vetoes its load callback instead of treating
 allocation there as a future compatibility feature.
 Hand-written `Encoder` and `Decoder` implementations and all eight derives
 above are supported in normal NIFs. Dirty calls support the same semantic codec
-path when the chosen codec does not require atom admission or resources.
+path, including atom-bearing values through their exact-VM handoff; resources
+remain a separate capability.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. For a dirty
 call DREAM detaches argv on the scheduler, sends only owned storage to the
@@ -845,16 +846,13 @@ and `Return::Term` selects an already-rooted term. Invalid Rustler atom names
 and panics during decode, the body, or encode all become `error:nif_panicked`
 at the same boundary as stock Rustler.
 
-There is one important dirty-call limit inside that otherwise shared return
-fold. `BadArg` and atom-independent `Error::RaiseTerm` payloads work in the
-worker arena. `Error::Atom`, `Error::RaiseAtom`, `Error::Term` (whose returned
-tuple needs the fixed `error` atom), or a dynamic term payload encoder that asks
-`Env` to create or look up an atom still needs the dirty VM atom-admission
-capability. Today that attempt fails loudly as `error:nif_panicked`; use a
-normal NIF when that path is possible. A direct
-`Error` return and an explicit `Atom` in a dirty signature are compile-gated,
-but `NifResult<T>` and trait-object payloads can hide the runtime choice from
-the attribute macro.
+Dirty calls use the same return fold for `BadArg`, atom-naming errors,
+`RaiseTerm`, and `Error::Term`. The exact VM is captured before scheduler
+handoff and exposed inside the worker only as a borrowed, call-bounded
+atom/reference/portable-ETF capability. This lets recursive `Atom`, all five
+`Error` variants, atom-bearing serde, and `Env::make_ref` match Rustler without
+creating an ambient VM accessor. Dirty process effects and resources remain
+separate capability work.
 
 Cross-environment `in_env`, raw C-handle operations, and `Env` constructors
 that need unavailable VM capabilities remain unavailable. Incoming normal-call

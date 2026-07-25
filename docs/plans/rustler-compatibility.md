@@ -21,40 +21,38 @@ larger work package or a partially supported upstream type is complete. The
 roadmap ledger remains authoritative for the exact support classification and
 evidence attached to every Rustler row.
 
-Active implementation is paused after D1's worker-local dirty arena and
-realistic atom-independent same-source corpus. The bounded restart point is
-D2-VM below. D2-process and D2-resource do not reopen implicitly, and AOT plus
-generated NIF-cost work remain independently paused.
+Active implementation is paused after D2-VM's exact-VM dirty capability and
+same-source corpus. The bounded restart point is D2-process query operations
+below. D2-process effects and D2-resource do not reopen implicitly, and AOT
+plus generated NIF-cost work remain independently paused.
 
 ### Safe pause and restart checkpoint
 
-- [x] D1 is integrated and is the last certified restart boundary. Its dirty
-  arena remains the supported atom-independent Rustler path.
-- [ ] D2-VM is not integrated. Treat any local implementation as disposable
-  research until all of the following review blockers are closed together:
-  - [ ] Authority crosses the scheduler/worker boundary as an opaque,
+- [x] D2-VM is integrated and is the last certified restart boundary. D1's
+  worker-local arena now borrows the exact admitted VM capability.
+  - [x] Authority crosses the scheduler/worker boundary as an opaque,
     single-use handoff captured by the exact VM's marked Rustler dispatch.
     Rustler source, DREAM-native source, and external consumers cannot
     construct, clone, inspect, retain, or install the real authority. The
     worker exposes only the typed atom/reference/portable-ETF operations
     needed by the active D1 arena, never an ambient current-VM accessor.
-  - [ ] Once an unchanged Rustler dirty body is admitted, caller death can
+  - [x] Once an unchanged Rustler dirty body is admitted, caller death can
     discard only its completion. It cannot cancel a queued fallback body
     before start or a running body. DREAM-native dirty cancellation retains
     its existing behavior, and a side-effecting before-start regression test
     distinguishes the two paths.
-  - [ ] The capability scope is installed at a dispatch boundary shared by
+  - [x] The capability scope is installed at a dispatch boundary shared by
     direct MFA calls, external-fun calls, and static or dynamic `apply`, so no
     valid marked Rustler invocation bypasses it or treats a dirty trap as
     unreachable. Same-source coverage exercises those call shapes.
-  - [ ] Two-VM, caller-death-before-start, caller-death-during-work, nested
+  - [x] Two-VM, caller-death-before-start, caller-death-during-work, nested
     dispatch, panic/unwind, and missing-capability tests prove isolation and
     cleanup. Current local-node/reference behavior may be used only where it
     matches today's VM model; it must be recorded as migration debt to ADR
     0040 rather than claimed as final per-VM provenance.
 - [ ] Resume the remaining Rustler program in this order, with a review and
   green integration boundary between capability families:
-  1. [ ] D2-VM.
+  1. [x] D2-VM.
   2. [ ] D2-process query operations.
   3. [ ] D2-process send/effect operations.
   4. [ ] D2-resource generation handoff.
@@ -117,18 +115,18 @@ generated NIF-cost work remain independently paused.
   `Reference`, a borrowed application codec, atom-independent serde,
   fallible success/`BadArg`, raised atom-independent term payloads, and panic
   containment.
-- [ ] Resume with D2-VM: capture an owned exact-VM capability before scheduler
+- [x] Ship D2-VM: capture an owned exact-VM capability before scheduler
   handoff and borrow it only inside D1's worker-local arena. It supplies typed
   atom admission/existing lookup and encoding, reference minting, and
   safe/trusted portable ETF decode without exposing a raw atom table, ambient
   current-VM singleton, arbitrary closure, or general host-operation handle.
   Use it to restore recursive dirty `Atom`, all semantic Rustler `Error`
   variants, atom-dependent serde/custom codecs, and `Env::make_ref`.
-  - [ ] Preserve Rustler run-to-completion after work is admitted. Caller death
+  - [x] Preserve Rustler run-to-completion after work is admitted. Caller death
     may discard completion but must not cancel a body still queued in the
     fallback pool. Keep this non-cancellable admission specific to unchanged
     Rustler dirty bodies; DREAM-native dirty BIF cancellation is unchanged.
-  - [ ] Add same-source direct/nested Atom, five-variant Error, reference,
+  - [x] Add same-source direct/nested Atom, five-variant Error, reference,
     safe/trusted ETF, and atom-dependent serde coverage; add focused two-VM
     atom quota/isolation and caller-death-before-start/during-work proofs.
 - [ ] After D2-VM review, add D2-process as a separate per-invocation
@@ -258,7 +256,7 @@ generated NIF-cost work remain independently paused.
   source-exact methods, same-source oracle, and focused tests now cover exact
   prefix use, trailing bytes, safe/trusted atom admission, active
   `EXPORT_EXT`, malformed and nested-compressed input, load veto/panic effects,
-  and dirty rejection. The VM-local active/staged export-entry lifecycle is
+  and dirty decoding. The VM-local active/staged export-entry lifecycle is
   complete: declared imports survive lowering/artifacts, trusted decodes stage
   in wire order, successful flips (including `on_load` and delete) promote,
   purge never does, entries are per VM and monotonic, and visibility remains
@@ -294,7 +292,7 @@ generated NIF-cost work remain independently paused.
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,
   a checked initialization binary round trip with an explicit atom-capability
-  boundary, and a loud dirty D2 gate are shipped.
+  boundary, and atom-dependent dirty conversion through D2-VM are shipped.
 - [x] Ship exact `SchedulerFlags` values, safe root/type aliases and module
   paths for the implemented surface, the empty `derive` feature spelling,
   external-facade compile coverage, and a same-source scheduler-flags oracle.

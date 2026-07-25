@@ -330,6 +330,62 @@ fn dirty_serde_text(
     rustler::SerdeTerm(value.to_uppercase())
 }
 
+// D2's exact-VM handoff is installed at the common native-dispatch boundary,
+// not at one bytecode call opcode. The Elixir probe invokes this unchanged
+// body through direct MFA, an external fun, apply/2, and apply/3.
+#[allow(unsafe_code)]
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_vm_values<'a>(
+    env: rustler::Env<'a>,
+    nested_atoms: Vec<Option<(Atom, Vec<Atom>)>>,
+    safe_etf: Binary<'a>,
+    trusted_etf: Binary<'a>,
+    rustler::SerdeTerm(mode): rustler::SerdeTerm<SerdeMode>,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    let (safe, safe_used) = env
+        .binary_to_term(safe_etf.as_slice())
+        .ok_or(rustler::Error::BadArg)?;
+    let (trusted, trusted_used) = unsafe {
+        env.binary_to_term_trusted(trusted_etf.as_slice())
+            .ok_or(rustler::Error::BadArg)?
+    };
+    let trusted_is_safe_after = env.binary_to_term(trusted_etf.as_slice()).is_some();
+    let reference = env.make_ref();
+
+    Ok((
+        (
+            nested_atoms,
+            safe,
+            safe_used as u64,
+            trusted,
+            trusted_used as u64,
+            trusted_is_safe_after,
+            rustler::SerdeTerm(mode),
+        ),
+        reference,
+    )
+        .encode(env))
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_vm_error(mode: u8) -> rustler::Error {
+    match mode {
+        0 => rustler::Error::BadArg,
+        1 => rustler::Error::Atom("dirty_vm_atom_error"),
+        2 => rustler::Error::RaiseAtom("dirty_vm_raise_atom"),
+        3 => rustler::Error::RaiseTerm(Box::new(91_i64)),
+        _ => rustler::Error::Term(Box::new(92_i64)),
+    }
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_vm_panic(env: rustler::Env<'_>) {
+    let _admitted = Atom::from_str(env, "dirty_vm_panic_admitted")
+        .expect("dirty VM capability admits a valid atom");
+    let _reference = env.make_ref();
+    panic!("dirty VM capability panic")
+}
+
 // Rustler exposes scheduler flags both at the crate root and through
 // `schedule`; their integer values are part of the upstream compatibility
 // surface even though `#[nif]` declarations spell the class as a string.

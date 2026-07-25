@@ -532,7 +532,7 @@ impl<'call> Env<'call> {
         } else {
             self.process
                 .expect(
-                    "DREAM supports Rustler Env::make_ref only in ordinary and initialization calls",
+                    "DREAM supports Rustler Env::make_ref only in ordinary, admitted dirty, and initialization calls",
                 )
                 .make_ref()
         }
@@ -1795,13 +1795,13 @@ pub enum Return<'a> {
 pub enum Error {
     /// The NIF was called with the wrong number or type of arguments.
     BadArg,
-    /// Return the atom `name` from a normal NIF.
+    /// Return the atom `name` from a NIF.
     Atom(&'static str),
     /// Raise the atom `name` as an exception.
     RaiseAtom(&'static str),
     /// Raise the encoded term as an exception.
     RaiseTerm(Box<dyn Encoder>),
-    /// Return `{error, term}` from a normal NIF.
+    /// Return `{error, term}` from a NIF.
     Term(Box<dyn Encoder>),
 }
 
@@ -3294,7 +3294,7 @@ mod tests {
 
     #[allow(unsafe_code)]
     #[test]
-    fn binary_to_term_is_loudly_gated_in_dirty_calls() {
+    fn binary_to_term_is_loudly_gated_in_unadmitted_direct_dirty_calls() {
         let safe = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.binary_to_term(&[131, 97, 42]);
             __private::NifReturned::BadArg
@@ -3556,7 +3556,7 @@ mod tests {
     }
 
     #[test]
-    fn make_ref_is_loudly_gated_in_dirty_environments() {
+    fn make_ref_is_loudly_gated_in_unadmitted_direct_dirty_environments() {
         let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.make_ref();
             __private::NifReturned::BadArg

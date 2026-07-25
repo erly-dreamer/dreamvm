@@ -81,8 +81,11 @@ helpers, double-ended map iteration, term inspection, a call-scoped mutable
 error variants, aliases, bad arguments, decode/body/encode panics, a nested
 direct-Term round trip, and normal/dirty timeslice observations. The dirty
 path additionally covers call-scoped terms, binaries, references, a borrowed
-application decoder, atom-independent serde, fallible success/`BadArg` and
-raised term payloads, and panic containment. It also checks normal-process Env
+application decoder, recursive atoms, atom-independent and atom-bearing serde,
+all five Rustler error outcomes, fresh reference creation, safe/trusted
+portable ETF, and panic containment/recovery. The VM-capability probe invokes
+the same dirty NIF through direct MFA, a captured external fun, `apply/2`, and
+`apply/3`. It also checks normal-process Env
 caller/liveness, remote-pid rejection, Latin-1 atom creation and existing-only
 lookup, atom text conversion, `error_tuple`, process lookup by direct pid or
 registered name, fresh call-scoped references, and OTP's serial-before-number
@@ -157,9 +160,9 @@ registered-process lookup, Latin-1 atom helpers, atom text conversion, and
 `error_tuple`; those process operations are not available in dirty or load
 environments. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
 supplies it through ordinary-call VM capability or a narrow load-callback mint.
-Dirty use remains loudly unavailable until that environment gains the same
-narrow reference allocator. Dirty calls already have a suitable worker-local
-arena. DREAM's `Atom` and `LocalPid`
+Dirty calls borrow that reference allocator, atom admission, and portable ETF
+decoder from the exact VM only while their worker arena is live. DREAM's
+`Atom` and `LocalPid`
 are `Clone`, not upstream `Copy`, because they own canonical identities.
 Retained `LocalPid` values also carry a lightweight originating-VM identity, so
 cross-VM encoding, liveness, and send are rejected rather than colliding.
@@ -176,12 +179,10 @@ small-binary placement. Rustler resource declaration, module-load registration,
 and normal-call `ResourceArc` values/codecs work. Allocation during the load
 callback is a source-verified invalid ERTS boundary and DREAM rejects it;
 callbacks after load, monitoring, and resource-backed binaries remain
-unfinished. Dirty environments also cannot construct
-`NewBinary` because DREAM has no call-scoped term arena there; the shim fails
-loudly instead, and dirty `ResourceArc` signatures receive a focused compile
-error. Crates that need those surfaces currently require a hand-written port.
-Dirty `SerdeTerm` is likewise compile-gated until the worker owns VM atom
-admission. The load-callback probe checks a direct binary round trip. Other
+unfinished. Dirty `ResourceArc` signatures receive a focused compile error.
+Crates that need dirty resources currently require a hand-written port. Dirty
+`SerdeTerm` supports atom-bearing shapes through the same exact-VM handoff.
+The load-callback probe checks a direct binary round trip. Other
 initialization conversions work only when they avoid `Env` atom creation or
 lookup; encoding unit/`None` and named struct/enum conversion belongs in a
 normal NIF with the process capability.
@@ -250,18 +251,13 @@ token and runs to completion. A hand-written DREAM `dirty_cpu` or `dirty_io`
 BIF may instead receive a `CancelToken` and check it at bounded intervals.
 Retrofitting cancellation into an unchanged Rustler body is not supported.
 The unchanged dirty corpus also exercises a worker-local semantic codec arena:
-`Term`, `Binary`, `Reference`, a borrowed application decoder,
-atom-independent serde, fallible success/`BadArg`, raised atom-independent term
-payloads, and panic containment. DREAM detaches argv before worker handoff and
-detaches the selected completion before returning to the scheduler; no arena
-handle crosses a thread. Recursive `Atom` arguments/results and direct Rustler
-`Error` returns remain gated until the dirty worker owns a live VM
-atom-admission capability.
-An atom-naming error hidden inside `NifResult` currently fails loudly as
-`nif_panicked` rather than bypassing that gate. `Error::Term` has the same
-temporary boundary even for an atom-independent payload because its returned
-tuple itself needs the fixed `error` atom.
-Scheduling such a NIF as `Normal` is the current migration. This is staged
-work, not a permanent compatibility decline.
+`Term`, `Binary`, `Reference`, a borrowed application decoder, recursive atoms,
+atom-bearing serde, all Rustler `Error` variants, fresh references, safe/trusted
+portable ETF, and panic containment. DREAM detaches argv before worker handoff
+and detaches the selected completion before returning to the scheduler; no
+arena handle crosses a thread. The exact VM is captured at marked dispatch and
+exposed only as a call-bounded atom/reference/ETF view; process effects and
+dirty resources remain separate capability work. The same-source probe covers
+direct MFA, captured external-fun, `apply/2`, and `apply/3` calls.
 Return an explicit `Exception` from a hand-written port for failures callers
 should handle; do not rely on panic text matching between runtimes.

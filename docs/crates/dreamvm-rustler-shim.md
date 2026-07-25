@@ -240,12 +240,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `2_15`; `big_integer` and `serde` enable their optional dependencies; and
   the empty historical `derive` spelling is accepted. The feature-gated
   `rustler::serde` module and root `SerdeTerm` implement Rustler 0.37.4's
-  complete high-level conversion table for normal calls, including borrowed
-  strings/bytes, detailed errors, and exact wrapper panic behavior. Dirty
-  `SerdeTerm` supports atom-independent shapes in the worker arena; shapes that
-  require atom creation/lookup remain loudly gated. Direct initialization
-  conversion likewise supports only shapes that do not require process atom
-  authority.
+  complete high-level conversion table for normal and dirty calls, including
+  borrowed strings/bytes, detailed errors, and exact wrapper panic behavior.
+  Dirty `SerdeTerm` uses the worker arena and its borrowed exact-VM atom
+  capability for atom-bearing shapes. Direct initialization conversion
+  likewise supports only shapes that do not require process atom authority.
   The version spellings are compatibility/minimum markers, not selectors for
   an ERTS C ABI. `Term::get_erl_type` remains
   deliberately absent because it returns `sys::ErlNifTermType` from the
@@ -271,15 +270,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `schedule` options use Rustler's
   last-value-wins behavior. The scheduler detaches argv, the worker rehydrates
   one branded arena for Rustler `Decoder`/body/`NifReturnable`, and the result
-  or exception is detached before handoff back. This supports call-scoped
-  `Term`, `Binary`, `Reference`, borrowed/application codecs,
-  atom-independent serde, fallible success/`BadArg`, and atom-independent
-  raised term payloads. `NifResult` paths that name/encode atoms currently fail
-  loudly as `nif_panicked`; this includes `Error::Term`, whose return tuple
-  needs the fixed `error` atom. Dirty `Atom` arguments/results and direct
-  Rustler `Error` returns are a separate gate on an owned dirty VM
-  atom-admission capability. This avoids bypassing the selected VM's atom quota
-  with an environment-free canonical identity. After resolving overrides, the actual
+  or exception is detached before handoff back. Marked Rustler dirty dispatch
+  captures the selected VM, and the worker borrows a call-bounded view with
+  only atom admission/existing lookup, reference minting, and portable ETF
+  decoding. This supports call-scoped `Term`, `Binary`, `Reference`,
+  borrowed/application codecs, recursive `Atom`, atom-bearing serde, all
+  semantic `Error` variants, and `Env::make_ref` without bypassing the selected
+  VM's atom quota. Process and resource capabilities remain separate. After
+  resolving overrides, the actual
   exported NIF name (or the Rust function identifier by default) must contain
   only non-control ASCII, matching Rustler 0.37.4. Retrofitting cancellation into
   an unmodified body stays a non-goal (below).
@@ -301,12 +299,12 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `Env::pid`, `Env::is_process_alive`, `LocalPid::is_alive`, local-only pid decoding,
   `Env::error_tuple`, and the atom operations above use that process
   capability. Ordinary `Env::make_ref` rides the `EnvOps` route for a narrower
-  VM-level service; initialization uses a separate object-safe reference mint.
-  Both take the canonical node from the live process table and draw from
+  VM-level service; initialization uses a separate object-safe reference mint,
+  and a dirty call borrows the same narrow service from its admitted VM.
+  All take the canonical node from the live process table and draw from
   DREAM's node-wide counter shared with monitors and timers; the shim
   synthesizes neither. Rustler requires an `Env` for reference creation, not a
-  caller pid. Dirty calls already have a worker-local arena but still need that
-  narrow minting capability. Ordinary `Env::whereis_pid` also reuses the
+  caller pid. Ordinary `Env::whereis_pid` also reuses the
   existing node-global process registry, canonical-local-pid check, and live
   process observation. Direct local pids are returned without a liveness
   check; atoms resolve only live processes; missing/dead names, direct port
@@ -338,18 +336,18 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   timeslice capability inside its worker arena and returns `false`, matching
   `erl_nif.c::enif_consume_timeslice`. Nothing is stored in TLS or retained
   after the body returns. The documented term
-  helpers consume this same arena. Process/atom operations invoked in a dirty
-  or initialization environment fail loudly. Initialization nevertheless has
-  a narrow canonical reference mint and private arena, so `make_ref` works
-  there without process identity. Dirty `make_ref`, `whereis_pid`, and `send`
-  remain loudly gated; the latter two are ordinary-only in the current shim.
+  helpers consume this same arena. Initialization has a narrow canonical
+  reference mint and private arena, so `make_ref` works there without process
+  identity. Dirty `make_ref` and atom operations use D2-VM; dirty
+  `whereis_pid` and `send` remain loudly gated and ordinary-only.
   Option-free ETF encoding is available
   directly on `Term`. Source-exact Rustler `Env::binary_to_term` and unsafe
-  `Env::binary_to_term_trusted` are available in ordinary calls and the
-  optional module-load callback. Both decode one portable ETF prefix, return
-  its exact consumed byte count, ignore trailing bytes, reject compressed tags
-  at any nesting depth, and keep DREAM's bounded size/depth checks. Safe-mode
-  active-export validation is iterative within those bounds. The safe form
+  `Env::binary_to_term_trusted` are available in ordinary calls, dirty calls,
+  and the optional module-load callback. Both decode one portable ETF prefix,
+  return its exact consumed byte count, ignore trailing bytes, reject
+  compressed tags at any nesting depth, and keep DREAM's bounded size/depth
+  checks. Safe-mode active-export validation is iterative within those bounds.
+  The safe form
   admits no new atoms. For `EXPORT_EXT`, safe decoding reads the VM's monotonic
   active export-entry table, not callable-export liveness.
   Ordinary/trusted decoding stages valid MFAs in wire order; the next
@@ -361,10 +359,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   trusted form may permanently admit atoms in decode order after the complete
   structural prefix validates. Admission stops at a semantic or atom-cap
   failure and otherwise survives a load veto or panic, while resource
-  registration remains transactional. Dirty calls fail loudly because their
-  worker arena has no VM ETF decoder or atom-admission capability. VM-local
-  `LOCAL_EXT` remains a named core ETF gap for its block hash and compressed
-  local-node encoding.
+  registration remains transactional. Dirty calls borrow the exact VM decoder
+  only for the worker invocation. VM-local `LOCAL_EXT` remains a named core ETF
+  gap for its block hash and compressed local-node encoding.
   Resource payload recovery is separate: OTP's ordinary `NEWER_REFERENCE_EXT`
   path saves and looks up a weak magic-reference association. DREAM does not
   yet recover that payload after ETF decoding.
@@ -384,10 +381,10 @@ proof, not a forced mapping):
 - The remaining `Env<'a>` verbs and term-producing arena consumers. The
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
-  fresh reference creation in ordinary and initialization environments,
+  fresh reference creation in ordinary, dirty, and initialization environments,
   process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
-  ETF decoding in ordinary and initialization environments. Dirty
-  term-producing operations and VM-local ETF identities remain itemized
+  ETF decoding in ordinary, dirty, and initialization environments. Dirty
+  process/resource operations and VM-local ETF identities remain itemized
   separately.
 - Resource callbacks and extended ownership. Registration, ordinary-call
   `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed

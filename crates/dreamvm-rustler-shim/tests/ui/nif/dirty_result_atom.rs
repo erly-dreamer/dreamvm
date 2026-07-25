@@ -1,4 +1,4 @@
-rustler::init!("Elixir.Nif.InvalidDirtyResultAtom");
+rustler::init!("Elixir.Nif.DirtyResultAtom");
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn dirty_result_atom() -> Result<i64, rustler::Atom> {

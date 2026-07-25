@@ -1,4 +1,4 @@
-rustler::init!("Elixir.Nif.InvalidDirtyNestedAtom");
+rustler::init!("Elixir.Nif.DirtyNestedAtom");
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn dirty_nested_argument(values: Vec<rustler::Atom>) -> usize {

@@ -71,7 +71,8 @@ containers. That environment has a private term arena and reference mint, but
 deliberately no fabricated process or atom authority. Encoding `None`, unit,
 or named struct/enum shapes therefore remains unavailable there; use an
 ordinary NIF call when conversion needs to admit atom names. Dirty NIFs use the
-same atom-independent conversion subset inside their worker-local arena.
+full call conversion surface inside their worker-local arena, borrowing the
+exact VM only when atom admission or existing lookup is required.
 
 ## Name structs the way Elixir names them
 
@@ -145,13 +146,9 @@ discarded non-finite encode does not by itself veto a callback that returns
 
 Serde conversion is supported in ordinary and dirty Rustler-compatible NIFs.
 Dirty calls detach argv and run conversion in a worker-local term arena, so
-atom-independent shapes such as strings, numbers, binaries, and containers of
-those values work normally. Shapes that create or look up atoms still require
-a normal call: the dirty environment has no atom-admission capability and the
-attempt fails loudly at the NIF boundary rather than bypassing the VM's atom
-quota. This is a semantic property of the selected serde shape, so a procedural
-macro cannot classify every custom `Serialize` or `Deserialize`
-implementation from its type spelling.
+strings, numbers, binaries, atom-bearing structs/enums, and containers work
+normally. Atom creation and existing lookup borrow a call-bounded capability
+for the selected VM; no ambient or process capability enters the worker.
 
 The direct `from_term` and `to_term` functions can also use the initialization
 `Env` passed to a Rustler load callback when the selected conversion does not

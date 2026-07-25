@@ -1,4 +1,4 @@
-rustler::init!("Elixir.Nif.InvalidDirtyQualifiedError");
+rustler::init!("Elixir.Nif.DirtyQualifiedError");
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn dirty_error() -> rustler::Error {

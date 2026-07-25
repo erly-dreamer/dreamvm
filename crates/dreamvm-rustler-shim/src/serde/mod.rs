@@ -76,15 +76,15 @@ integers.
 
 ## DREAM execution contexts
 
-The table above is supported in ordinary Rustler-compatible NIF calls.
-`SerdeTerm` in a dirty NIF is rejected at compile time until the dirty worker
-owns VM atom-admission authority. The direct conversion functions may be used
+The table above is supported in ordinary and dirty Rustler-compatible NIF
+calls. A dirty worker borrows the exact VM's atom admission/existing lookup
+only inside its call arena. The direct conversion functions may be used
 with a module-load callback's initialization `Env` when that conversion does
 not call `Env` atom creation or existing-atom lookup; a binary round trip is
 checked. Existing boolean, `nil`, and unit-variant terms can be decoded without
 that operation, but encoding `None`/unit or converting named struct and enum
 forms needs the ordinary process capability. Borrowed strings and bytes remain
-tied to the incoming normal call's `Term` lifetime.
+tied to the current normal or dirty call's `Term` lifetime.
 */
 
 pub mod atoms;
