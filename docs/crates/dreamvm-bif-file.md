@@ -65,9 +65,25 @@ surface.
 The adapter preserves the distinction between an Erlang exception and a
 returned error value. For example, malformed paths generally produce
 `{error, badarg}`, while a non-list metadata options argument raises
-`function_clause`. An unknown `{time, Value}` option is checked after the stat:
-an existing path produces `{error, badarg}`, while a missing path remains
-`{error, enoent}`.
+`function_clause`.
+
+Time options follow OTP's evaluation order, which differs between the read and
+write sides. On the read side the stat runs first, so an existing path produces
+`{error, badarg}` while a missing path stays `{error, enoent}`. On the write
+side the timestamps are converted before the path is touched, so a bad time
+option produces `{error, badarg}` even for a missing path. A bare `time` atom in
+the options list resolves to the flag value `true`, which is not a time type;
+it therefore reaches the same `{error, badarg}` as an unknown `{time, Value}`.
+
+One known divergence remains. OTP's `prim_file` rejects a bare atom filename
+outright, so `prim_file:read_file(foo)` is `{error, badarg}`; DREAM instead
+reads the file named `foo`. Atom filenames belong to the `file` module, whose
+`file_name_1/2` normalises them before `prim_file` sees them. DREAM's
+interpreter delegates `file:read_file/1` and its siblings directly to these
+BIFs, so that normalisation never runs and the atom arm cannot be removed here
+in isolation: doing so would move the divergence from an internal ERTS module
+onto the documented public API. Closing it requires the delegating intercept to
+normalise the filename first.
 
 `erl_prim_loader:read_file/1` deliberately collapses filesystem failures to the
 loader's bare `error` atom. Other operations return their documented

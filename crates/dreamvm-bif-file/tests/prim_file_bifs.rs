@@ -763,6 +763,86 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
 }
 
 // ---------------------------------------------------------------------------
+// Filename shapes around the atom question.
+//
+// OTP's `prim_file` refuses an atom filename outright, in the NIF entry point
+// rather than in `encode_path/1`'s Erlang wrapper:
+//
+//   /* Prim file explicitly does not allow atoms, although we could
+//      very well cope with it. ... */
+//   if (is_atom(BIF_ARG_1)) {
+//       BIF_ERROR(BIF_P,BADARG);
+//   }
+//
+// (`erts/emulator/beam/erl_unicode.c:2641-2646`, OTP-29.0.) Probed on OTP
+// 29.0.1: `prim_file:read_file(foo)` and `prim_file:read_file_info(foo)` are
+// both `{error, badarg}`, where DREAM reads (or stats) the file named "foo".
+//
+// DREAM knowingly diverges here, because the interpreter delegates
+// `file:read_file/1` and its siblings straight to these BIFs without running
+// `file.erl`'s `file_name_1/2` atom normalisation
+// (`lib/kernel/src/file.erl:2984-2995`). Rejecting atoms in this crate alone
+// would fix `prim_file:read_file(foo)` and break `file:read_file(foo)` in the
+// same stroke. See the `path` module docs.
+//
+// The neighbouring shapes below are settled and pinned so that a later fix to
+// the atom case cannot drift them.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_treats_empty_list_as_an_empty_path_not_an_atom() {
+    // `[]` is nil, not an atom, and OTP encodes it as the empty path -- the
+    // stat then fails with `enoent`. Whichever way the atom case is resolved,
+    // `ReprView::Nil` must stay accepted.
+    //
+    // Verified against OTP 29.0.1:
+    //   prim_file:read_file([])      -> {error,enoent}
+    //   prim_file:read_file_info([]) -> {error,enoent}
+    for (function, arity) in [("read_file", 1), ("read_file_info", 1)] {
+        let bif = lookup("prim_file", function, arity);
+        let reply = expect_term((bif.func)(&[Term::nil()]));
+        assert_eq!(
+            reply,
+            tuple([atom_term("error"), atom_term("enoent")]),
+            "prim_file:{function}/{arity} on [] must stat the empty path"
+        );
+    }
+}
+
+#[test]
+fn prim_file_charlist_filenames_keep_working() {
+    // A code-point list is `encode_path/1`'s primary accepted shape, and the
+    // one a fix to the atom case must leave untouched.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "charlist.txt", b"chars");
+    let charlist = list(
+        path.to_str()
+            .unwrap()
+            .chars()
+            .map(|ch| Term::from(ch as i64)),
+    );
+
+    let bif = lookup("prim_file", "read_file", 1);
+    let reply = expect_term((bif.func)(&[charlist]));
+
+    assert_eq!(reply, tuple([atom_term("ok"), binary_term(b"chars")]));
+}
+
+#[test]
+fn prim_file_rejects_an_atom_inside_a_filename_list() {
+    // A list-embedded atom is a separate OTP code path: `erts_native_filename_need`
+    // walks the list and falls into its final `else` for a non-integer element,
+    // yielding badarg. DREAM already agrees here, and must keep agreeing: the
+    // bare-atom divergence above must not be "generalised" into accepting `[foo]`.
+    //
+    // Verified against OTP 29.0.1: prim_file:read_file([foo]) -> {error,badarg}
+    let bif = lookup("prim_file", "read_file", 1);
+    let reply = expect_term((bif.func)(&[list([atom_term("foo")])]));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+// ---------------------------------------------------------------------------
 // erl_prim_loader:read_file/1
 // ---------------------------------------------------------------------------
 
@@ -793,6 +873,34 @@ fn erl_prim_loader_read_file_returns_bare_error_on_missing() {
     // Crucially the gen_server downgrade: bare `error`, not `{error, enoent}`.
     // Matches `erl_prim_loader.erl`'s `check_file_result` collapse.
     assert_eq!(reply, atom_term("error"));
+}
+
+#[test]
+fn erl_prim_loader_read_file_collapses_a_malformed_path_to_bare_error() {
+    // RED before the fix: this entry point propagated `extract_path`'s badarg
+    // with `?`, so a malformed filename raised where OTP returns a value.
+    //
+    // OTP path: `erl_prim_loader:read_file/1` (`erl_prim_loader.erl:298-299`)
+    // hands the name to `prim_file:read_file/1`, whose
+    // `try ... catch error:badarg -> {error, badarg}` wrapper
+    // (`prim_file.erl:564-570`) turns the malformed name into a value; then
+    // `check_file_result(_, _, {error, _}) -> error`
+    // (`erl_prim_loader.erl:470-471`) collapses it to the bare atom.
+    //
+    // Verified against OTP 29.0.1:
+    //   erl_prim_loader:read_file([a,b]) -> error
+    //
+    // `[a,b]` is deliberate: it is a proper list, which is the argument shape
+    // `erl_prim_loader` accepts, and its atom elements make it an invalid path.
+    let bif = lookup("erl_prim_loader", "read_file", 1);
+    let arg = list([atom_term("a"), atom_term("b")]);
+    let reply = expect_term((bif.func)(&[arg]));
+
+    assert_eq!(
+        reply,
+        atom_term("error"),
+        "a malformed filename must reach the loader's bare `error`, not raise"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -912,6 +1020,146 @@ fn prim_file_read_link_info_2_bogus_time_on_missing_file_is_enoent() {
         reply,
         tuple([atom_term("error"), atom_term("enoent")]),
         "missing path + bogus time: OTP returns {{error, enoent}} (stat-first ordering)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A bare `time` atom in the options list.
+//
+// `proplist_get_value/3` treats a bare key as the flag value `true`:
+//
+//   proplist_get_value(Key, [Key | _Rest], _Default) -> true;
+//
+// (`erts/preloaded/src/prim_file.erl:889-890`). So `[time]` resolves the time
+// type to `true`, which reaches `adjust_times/2` -> `from_posix_seconds/2`.
+// That function has clauses only for `universal` and `local`
+// (`prim_file.erl:909-912`), so `true` raises `function_clause`, caught as
+// `{error, badarg}`.
+//
+// This is the same destination as `{time, bogus}` but a different route in:
+// DREAM's options walk only matched the `{time, Value}` tuple, so a bare
+// `time` fell through to the "any other head" arm and silently defaulted to
+// `local` -- returning `{ok, #file_info{}}` where OTP returns an error.
+//
+// Verified against OTP 29.0.1:
+//   prim_file:read_file_info("/etc/hostname", [time]) -> {error,badarg}
+//   prim_file:read_file_info("/no/such/path", [time]) -> {error,enoent}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_read_file_info_2_bare_time_atom_on_existing_file_is_badarg() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "bare_time.txt", b"x");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        list([atom_term("time")]),
+    ]));
+
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("badarg")]),
+        "a bare `time` key resolves to `true`, which has no from_posix_seconds/2 clause"
+    );
+}
+
+#[test]
+fn prim_file_read_file_info_2_bare_time_atom_on_missing_file_is_enoent() {
+    // Load-bearing companion: it pins the stat-first ordering for the bare-atom
+    // route, matching the `{time, bogus}` pair above. The stat fires and fails
+    // before `adjust_times` ever sees the bogus time type.
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("no_such_bare_time.txt");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let reply = expect_term((bif.func)(&[
+        binary_term(missing.to_str().unwrap().as_bytes()),
+        list([atom_term("time")]),
+    ]));
+
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("enoent")]),
+        "missing path + bare `time`: stat runs first, so `enoent` wins"
+    );
+}
+
+#[test]
+fn prim_file_read_link_info_2_bare_time_atom_is_badarg() {
+    // `read_link_info/2` reads the option through the same
+    // `proplist_get_value(time, Opts, local)` call (`prim_file.erl:655`).
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "bare_time_link.txt", b"x");
+
+    let bif = lookup("prim_file", "read_link_info", 2);
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        list([atom_term("time")]),
+    ]));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+#[test]
+fn prim_file_read_handle_info_2_bare_time_atom_is_badarg() {
+    // `read_handle_info/2` -> `read_handle_info_1(Fd, proplist_get_value(time,
+    // Opts, local))` (`prim_file.erl:669-670`), then the same `adjust_times`.
+    //
+    // Verified against OTP 29.0.1 on an open read handle:
+    //   prim_file:read_handle_info(Fd, [time]) -> {error,badarg}
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "bare_time_handle.txt", b"x");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        list([atom_term("read"), atom_term("binary")]),
+    ]));
+    let ReprView::Tuple(outer) = open_reply.view() else {
+        panic!("expected open to succeed, got {open_reply:?}");
+    };
+    let fd = outer[1].clone();
+
+    let bif = lookup("prim_file", "read_handle_info", 2);
+    let reply = expect_term((bif.func)(&[fd, list([atom_term("time")])]));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+#[test]
+fn prim_file_write_file_info_3_bare_time_atom_is_badarg_before_the_path() {
+    // The write side converts the times BEFORE `encode_path/1` and before any
+    // filesystem call (`prim_file.erl:698-712`), so a bogus time type wins over
+    // a missing path -- the opposite ordering from the read side.
+    //
+    // Verified against OTP 29.0.1:
+    //   prim_file:write_file_info("/no/such/path", FI, [time]) -> {error,badarg}
+    //   prim_file:write_file_info("/no/such/path", FI, [])      -> {error,enoent}
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("no_such_write_info.txt");
+    // Times left `undefined` so they convert cleanly under any time type; the
+    // only thing that may fail is the time type itself.
+    let info = file_info_record(
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        Term::from(0o644i64),
+        Term::from(0i64),
+        Term::from(0i64),
+    );
+
+    let bif = lookup("prim_file", "write_file_info", 3);
+    let reply = expect_term((bif.func)(&[
+        binary_term(missing.to_str().unwrap().as_bytes()),
+        info,
+        list([atom_term("time")]),
+    ]));
+
+    assert_eq!(
+        reply,
+        tuple([atom_term("error"), atom_term("badarg")]),
+        "time conversion precedes the path on the write side"
     );
 }
 

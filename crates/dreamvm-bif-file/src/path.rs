@@ -5,8 +5,34 @@
 //! - A binary (`<<"foo">>`).
 //! - A charlist (proper list of integer code points; the OTP `+fnu` UTF-8
 //!   default applies on Linux).
-//! - An atom (rare in modern code but historically valid; OTP's
-//!   `prim_file:encode_path/1` accepts it).
+//! - The empty list `[]`, which encodes as the empty path.
+//!
+//! DREAM additionally accepts a bare atom, which is a **known divergence**
+//! from C BEAM. OTP's `prim_file` refuses an atom filename outright, in the
+//! NIF entry point rather than in `encode_path/1`'s Erlang wrapper:
+//!
+//! ```c
+//! /* Prim file explicitly does not allow atoms, although we could
+//!    very well cope with it. ... */
+//! if (is_atom(BIF_ARG_1)) {
+//!     BIF_ERROR(BIF_P,BADARG);
+//! }
+//! ```
+//!
+//! (`erts/emulator/beam/erl_unicode.c:2641-2646`; probed on OTP 29.0.1,
+//! `prim_file:read_file(foo)` -> `{error, badarg}`.) Atom filenames belong to
+//! the `file` module instead: `file.erl`'s `file_name_1/2` normalises an atom
+//! through `atom_to_list/1` before the name reaches `prim_file`
+//! (`lib/kernel/src/file.erl:2984-2995`), so `file:read_file(foo)` reads the
+//! file named `"foo"`.
+//!
+//! The atom arm cannot be removed here alone. DREAM's interpreter intercepts
+//! `file:read_file/1` and its siblings and delegates them straight to these
+//! `prim_file` BIFs, so `file.erl`'s normalisation never runs; dropping the arm
+//! would fix `prim_file:read_file(foo)` and simultaneously break
+//! `file:read_file(foo)`, trading a divergence on an internal ERTS module for
+//! one on the documented public API. Rejecting atoms here requires the
+//! delegating intercept to apply `file_name_1/2`'s normalisation first.
 //!
 //! For anything else, [`extract_path`] returns `Err(badarg)`. The caller (the
 //! `prim_file:*` BIF body) must translate that into the OTP-visible
@@ -59,11 +85,16 @@ pub(crate) fn extract_path(arg: &Term) -> Result<PathBuf, Exception> {
 /// - A binary: bytes as-is.
 /// - A charlist: each integer is a code point; encoded as UTF-8 into the
 ///   output buffer.
-/// - An atom: atom name bytes (OTP encodes atoms as their text).
-/// - The empty list `[]`: empty path.
+/// - An atom -- atom name bytes. See the module docs: this is a *known
+///   divergence* from `prim_file`, retained because DREAM's `file:*` intercept
+///   delegates straight to these BIFs without `file.erl`'s normalisation.
+/// - The empty list `[]` -- empty path. Nil is a list, not an atom, so it
+///   stays accepted independently of how the atom case is resolved.
 ///
 /// Returns `None` for an improper list, a non-integer / negative element, or
-/// any other Term shape.
+/// any other Term shape. An atom nested *inside* the list is rejected by the
+/// element match below, matching the final `else` in OTP's
+/// `erts_native_filename_need`.
 fn path_bytes(arg: &Term) -> Option<Vec<u8>> {
     match arg.view() {
         ReprView::Binary(bytes) => Some(bytes.to_vec()),

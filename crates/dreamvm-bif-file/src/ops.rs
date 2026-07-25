@@ -240,8 +240,12 @@ pub(crate) enum TimeOpt {
 /// missing path therefore returns `{error, enoent}` even when the time option
 /// is bogus (stat-first ordering).
 ///
+/// A *bare* `time` atom in the list takes the same route: the third clause
+/// resolves it to the flag value `true`, which is not a time type either, so
+/// `[time]` and `[{time, bogus}]` land on the same `{error, badarg}`.
+///
 /// We mirror that exactly: `Err(function_clause)` for the no-clause cases,
-/// `Ok(TimeOpt::Badarg)` for an unrecognised time atom,
+/// `Ok(TimeOpt::Badarg)` for a bare `time` key or an unrecognised time value,
 /// `Ok(TimeOpt::Known(fmt))` otherwise.
 pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
     let mut cur = opts;
@@ -250,6 +254,17 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
             // proplist_get_value(_, [], Default) -> Default.
             ReprView::Nil => return Ok(TimeOpt::Known(FileTimeFormat::Local)),
             ReprView::Cons(pair_h, pair_t) => {
+                // Match a bare `time` key (the `[Key | _Rest] -> true` clause).
+                // `true` is not a time type: `adjust_times/2` passes it to
+                // `from_posix_seconds/2`, which has clauses only for `universal`
+                // and `local` (`prim_file.erl:909-912`), so it raises
+                // `function_clause` on the same path an unknown `{time, Atom}`
+                // takes -- after the stat, per the ordering documented above.
+                if let ReprView::Atom(key) = pair_h.view()
+                    && key.atom().as_str() == "time"
+                {
+                    return Ok(TimeOpt::Badarg);
+                }
                 // Match `{time, Value}` (the `[{Key, Value} | _]` clause).
                 if let ReprView::Tuple(elems) = pair_h.view()
                     && elems.len() == 2
@@ -438,9 +453,18 @@ pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<Term, Exception> {
 /// downgrades any `{error, Posix}` to the bare `error` atom that
 /// `erl_prim_loader` returns to its callers (the `check_file_result`
 /// wrapper collapses every failure into `error`).
+///
+/// A malformed filename takes the same route to `error` rather than raising:
+/// `prim_file:read_file/1`'s `try ... catch error:badarg -> {error, badarg}`
+/// (`prim_file.erl:564-570`) turns it into a value, which
+/// `check_file_result(_, _, {error, _}) -> error`
+/// (`erl_prim_loader.erl:470-471`) then collapses. Probed on OTP 29.0.1:
+/// `erl_prim_loader:read_file([a,b])` -> `error`.
 #[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "read_file", arity = 1, cost = 10)]
 pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception> {
-    let path = extract_path(&filename)?;
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(error_atom());
+    };
     match fs_ops::read_file(&path) {
         Ok(bytes) => Ok(ok_binary(bytes)),
         Err(_) => Ok(error_atom()),
