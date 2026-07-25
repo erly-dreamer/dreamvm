@@ -1447,7 +1447,7 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 53 regular `ets:*/N` BIFs covering the OTP `ets:*`
+/// Static ETS BIF registry: 57 regular `ets:*/N` BIFs covering the OTP `ets:*`
 /// surface needed for OTP-behaviour and Phoenix acceptance (the 2 higher-order
 /// BIFs `foldl/3` / `foldr/3` live in `ETS_HO_BIF_REGISTRY`). Includes the
 /// `select/1,3` + `select_delete/2` + `match_delete/2` family that
