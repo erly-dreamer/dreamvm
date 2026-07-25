@@ -701,6 +701,25 @@ flake means the isolation is incomplete.
 - Audit hard-coded subprocess timeouts and sleep-based races across CLI
   differentials. Extract a shared contention-aware helper if that removes the
   duplicated wall-cap logic.
+- Re-audit the `socket:is_supported/1` capability table against what is
+  actually implemented. `prim_socket:sendfile/5` ships
+  (`dreamvm-bif-inet/src/socket_nif.rs`, `bif_ps_sendfile_5`), but the
+  capability table reports `sendfile => false` in both the map and the
+  single-key path, and the module comment still reads "socket sendfile are not
+  hosted yet". OTP on Linux answers `true` (`prim_socket_nif.c`, `HAVE_SENDFILE`),
+  so library code that branches on the capability takes its fallback path on
+  DREAM while the BIF it is probing for exists -- a silent divergence on a valid
+  input. Check every other flag in the same table for the same staleness,
+  `local` in particular, rather than fixing `sendfile` alone.
+- Correct two scope-doc claims that describe superseded behaviour. Both were
+  found while triaging an audit round and neither was filed by the auditors.
+  `dreamvm-persistent-term.md` still describes the table as
+  `RwLock<HashMap<Term, Term>>` with clone-on-read; the code uses `OffHeapTerm`
+  with detach-on-put and copy-on-get specifically so a putting process's GC
+  cannot reclaim a stored cell, and the doc as written invites the exact
+  regression the type exists to prevent. `dreamvm-port.md` says port monitor
+  sets are unrepresented, but `monitored_by` is built from the real monitor set
+  and only `monitors` is still empty.
 - Normalise atom filenames in the `file:*` delegating intercept, then stop
   accepting bare atoms as `prim_file` paths. OTP's `prim_file` refuses an atom
   filename outright (`erts/emulator/beam/erl_unicode.c:2641-2646`, "Prim file
