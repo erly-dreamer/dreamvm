@@ -13,6 +13,8 @@ use erly_etf::{Export, NativeRecord, NewFun, Term as EtfTerm};
 use erly_symbols::{Atom, Pid, Port, Ref};
 
 const DEEP_NESTING: usize = 50_000;
+const FLAT_WIDTH: usize = 1_000_000;
+const LARGE_LIST_WIDTH: usize = 100_000;
 const SMALL_STACK: usize = 128 * 1024;
 
 fn atom(name: &str) -> Atom {
@@ -131,6 +133,114 @@ fn assert_display_conversion(name: &str, build: impl FnOnce() -> Term + Send + '
         .expect("display conversion and cleanup must fit on the small native stack");
 }
 
+fn assert_numeric_map_order(term: &EtfTerm, expected_len: usize) {
+    let EtfTerm::Map(pairs) = term else {
+        panic!("expected ETF map, got {term:?}");
+    };
+    assert_eq!(pairs.len(), expected_len);
+    for (expected, (key, value)) in pairs.iter().enumerate() {
+        assert_eq!(
+            key,
+            &EtfTerm::Integer(
+                i32::try_from(expected + 1_000).expect("test key fits in ETF integer")
+            )
+        );
+        assert_eq!(
+            value,
+            &EtfTerm::Integer(
+                i32::try_from(expected + 2_000).expect("test value fits in ETF integer")
+            )
+        );
+    }
+}
+
+#[test]
+fn strict_and_display_conversion_handle_a_million_flat_tuple_elements() {
+    let dream = Term::tuple(
+        (0..FLAT_WIDTH)
+            .map(|index| Term::int((index % 251) as i64))
+            .collect(),
+    );
+
+    for converted in [
+        dream_to_etf(&dream).expect("strict flat tuple conversion"),
+        dream_to_etf_for_format(&dream),
+    ] {
+        let EtfTerm::Tuple(elements) = &converted else {
+            panic!("flat tuple must retain its shape");
+        };
+        assert_eq!(elements.len(), FLAT_WIDTH);
+        assert_eq!(elements[0], EtfTerm::SmallInteger(0));
+        assert_eq!(
+            elements[FLAT_WIDTH - 1],
+            EtfTerm::SmallInteger(((FLAT_WIDTH - 1) % 251) as u8)
+        );
+    }
+}
+
+#[test]
+fn strict_and_display_conversion_handle_large_proper_and_improper_lists() {
+    let mut proper = Term::nil();
+    let mut improper = Term::tuple1(Term::int(-1));
+    for index in (0..LARGE_LIST_WIDTH).rev() {
+        let head = Term::int((index % 251) as i64);
+        proper = Term::cons(head.clone(), proper);
+        improper = Term::cons(head, improper);
+    }
+
+    for converted in [
+        dream_to_etf(&proper).expect("strict proper-list conversion"),
+        dream_to_etf_for_format(&proper),
+    ] {
+        let EtfTerm::List { elements, tail } = &converted else {
+            panic!("proper list must retain its shape");
+        };
+        assert_eq!(elements.len(), LARGE_LIST_WIDTH);
+        assert_eq!(elements[0], EtfTerm::SmallInteger(0));
+        assert_eq!(
+            elements[LARGE_LIST_WIDTH - 1],
+            EtfTerm::SmallInteger(((LARGE_LIST_WIDTH - 1) % 251) as u8)
+        );
+        assert_eq!(tail.as_ref(), &EtfTerm::Nil);
+    }
+
+    for converted in [
+        dream_to_etf(&improper).expect("strict improper-list conversion"),
+        dream_to_etf_for_format(&improper),
+    ] {
+        let EtfTerm::List { elements, tail } = &converted else {
+            panic!("improper list must retain its shape");
+        };
+        assert_eq!(elements.len(), LARGE_LIST_WIDTH);
+        assert_eq!(
+            tail.as_ref(),
+            &EtfTerm::Tuple(vec![EtfTerm::Integer(-1)]),
+            "the final compound tail must be converted after every head"
+        );
+    }
+}
+
+#[test]
+fn strict_and_display_conversion_preserve_wide_small_and_hamt_map_order() {
+    for width in [32, 4_096] {
+        let dream = Term::map_from_pairs(
+            (0..width)
+                .rev()
+                .map(|index| {
+                    (
+                        Term::int((index + 1_000) as i64),
+                        Term::int((index + 2_000) as i64),
+                    )
+                })
+                .collect(),
+        );
+        let strict = dream_to_etf(&dream).expect("strict wide-map conversion");
+        let display = dream_to_etf_for_format(&dream);
+        assert_numeric_map_order(&strict, width);
+        assert_numeric_map_order(&display, width);
+    }
+}
+
 #[test]
 fn display_conversion_is_stack_safe_across_every_compound_position() {
     assert_display_conversion("display-conversion-deep-tuple", || {
@@ -175,6 +285,99 @@ fn display_conversion_is_stack_safe_across_every_compound_position() {
         }
         value
     });
+}
+
+#[test]
+fn strict_and_display_conversion_are_stack_safe_for_alternating_mixed_depth() {
+    run_on_small_stack(|| {
+        let build = || {
+            let mut value = Term::int(7);
+            for depth in 0..DEEP_NESTING {
+                value = match depth % 5 {
+                    0 => Term::tuple1(value),
+                    1 => Term::cons(value, Term::nil()),
+                    2 => Term::map_from_pairs(vec![(Term::int(0), value)]),
+                    3 => local_fun(vec![value]),
+                    _ => native_record(value),
+                };
+            }
+            value
+        };
+
+        let strict_dream = build();
+        let strict = dream_to_etf(&strict_dream).expect("strict mixed conversion");
+        assert!(count_etf_nodes(&strict) > DEEP_NESTING);
+        drop(strict);
+        drop(strict_dream);
+
+        let display_dream = build();
+        let display = dream_to_etf_for_format(&display_dream);
+        assert!(count_etf_nodes(&display) > DEEP_NESTING);
+        drop(display);
+        drop(display_dream);
+    });
+}
+
+#[test]
+fn strict_errors_after_a_completed_deep_sibling_preserve_reason_and_cleanup() {
+    run_on_small_stack(|| {
+        for (invalid, expected_reason) in [
+            (
+                resource(),
+                "Resource terms are not ETF-serialisable (OTP: not distributable)",
+            ),
+            (
+                Term::NON_VALUE,
+                "NonValue sentinel must never be serialised",
+            ),
+        ] {
+            let mut completed = Term::int(7);
+            for _ in 0..DEEP_NESTING {
+                completed = Term::tuple1(completed);
+            }
+            let dream = Term::tuple(vec![completed, invalid]);
+            let error = dream_to_etf(&dream)
+                .expect_err("the later invalid sibling must stop strict conversion");
+            assert!(matches!(
+                error,
+                EtfError::UnsupportedTermShape { reason } if reason == expected_reason
+            ));
+            drop(dream);
+        }
+    });
+}
+
+#[test]
+fn malformed_fun_header_wins_before_its_invalid_environment() {
+    let invalid_env = resource();
+    let malformed = Term::fun(FunClosure {
+        module: atom_index("conversion_test"),
+        function: atom_index("malformed"),
+        arity: 256,
+        fun_label: 0,
+        env: vec![invalid_env],
+        index: 3,
+        old_uniq: 4,
+        new_uniq: Some(Box::new([0x5a; 16])),
+        kind: FunKind::Local,
+        creator: Some(creator()),
+    });
+
+    assert!(matches!(
+        dream_to_etf(&malformed),
+        Err(EtfError::UnsupportedTermShape {
+            reason: "fun arity exceeds the 255 ETF wire limit"
+        })
+    ));
+    let display = dream_to_etf_for_format(&malformed);
+    let EtfTerm::Port(port) = &display else {
+        panic!("malformed fun header must become a leaf placeholder");
+    };
+    assert_eq!(
+        port.id(),
+        0,
+        "the invalid environment resource must not be visited"
+    );
 }
 
 #[test]

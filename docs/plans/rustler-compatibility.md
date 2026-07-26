@@ -366,6 +366,9 @@ independent programs whose status is owned by their own plans.
     - [x] Make the display-only DREAM-to-erly converter iterative across tuple,
       list head/tail, map, fun environment, and native-record positions while
       keeping resource and malformed-value substitution local to the leaf.
+      Strict and display modes share a leaf-first engine with one active child,
+      inline-small O(depth) parent continuations, direct flat-width output
+      accumulation, and only the canonical HAMT source-order allocation.
     - [ ] Make public DREAM `Term` Display/Debug traversal stack-safe as the
       remaining independent deep-formatting path.
     - [ ] Remove DREAM's default BIF/NIF depth policy and private direct-decoder

@@ -98,10 +98,13 @@ worklist; a finish frame patches each `NEW_FUN_EXT` size after its environment.
 Structural deep-term clone/copy and conversion between DREAM and the generic
 `erly_etf::Term` tree are iterative as well. This includes the display-only
 conversion used before `io:format` and logger rendering; its resource and
-diagnostic substitutions use the same explicit worklist rather than a
-recursive side path. Removing the retained public depth mismatch still waits
-for the remaining distribution work; VM-local identity validation remains the
-separate `LOCAL_EXT` design below.
+diagnostic substitutions use the same leaf-first continuation engine rather
+than a recursive side path. It holds one active child plus O(depth) parent
+state: flat tuple, list, map, fun-environment, and record runs enter their final
+output vectors directly instead of also queueing O(width) work entries. Removing
+the retained public depth mismatch still waits for the remaining distribution
+work; VM-local identity validation remains the separate `LOCAL_EXT` design
+below.
 
 `COMPRESSED_EXT` is handled only by the outer post-version decode wrapper,
 matching OTP's root-only grammar. The inflated body runs through the same
@@ -198,6 +201,10 @@ walk immediately, so no later atom is observed or admitted.
   adds tuple, list-head, improper-tail, map-value, fun-environment, and
   native-record-field coverage at the same depth and stack size, plus
   leaf-local resource and diagnostic substitution across small and HAMT maps.
+  Strict and display width regressions cover a million-element flat tuple,
+  large proper and improper lists, and canonical small/HAMT map order. Mixed
+  50,000-level terms and late strict errors verify bounded continuations and
+  cleanup on the same small stack.
   Callback logs cover containers, exports, local funs, identity-node atoms, and
   native-record metadata, including exact stop-after-first-failure behavior.
 - Golden tests compare tag selection and deterministic bytes with the OTP

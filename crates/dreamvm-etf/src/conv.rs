@@ -323,8 +323,9 @@ pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
 /// Other internal or malformed leaves retain the historical diagnostic port
 /// placeholder. Both substitutions are local to the leaf, so an otherwise
 /// valid containing tuple, list, map, fun, or native record remains visible.
-/// Compound traversal uses the same explicit worklist as strict conversion and
-/// therefore does not consume native stack in proportion to term depth.
+/// Compound traversal uses the same explicit parent continuations as strict
+/// conversion and therefore does not consume native stack in proportion to
+/// term depth or queue duplicate work in proportion to flat width.
 ///
 /// ## OTP fidelity
 ///
@@ -351,45 +352,592 @@ fn display_port(id: u64) -> EtfTerm {
     EtfTerm::Port(ErlPort::new(ErlAtom::known("nonode@nohost"), id, 0))
 }
 
-fn unsupported_leaf(
-    policy: DreamToEtfPolicy,
-    values: &mut SmallVec<[EtfTerm; 8]>,
-    reason: &'static str,
-) -> Result<(), EtfError> {
+fn unsupported_leaf(policy: DreamToEtfPolicy, reason: &'static str) -> Result<EtfTerm, EtfError> {
     match policy {
         DreamToEtfPolicy::Strict => Err(EtfError::UnsupportedTermShape { reason }),
-        DreamToEtfPolicy::Display => {
-            // Internal sentinels and malformed closures should not reach a
-            // user-visible formatter. Retain the historical diagnostic
-            // placeholder at the unsupported leaf without discarding its
-            // otherwise valid containing tuple, list, map, fun, or record.
-            values.push(display_port(0));
-            Ok(())
+        // Internal sentinels and malformed closures should not reach a
+        // user-visible formatter. Retain the historical diagnostic
+        // placeholder at the unsupported leaf without discarding its
+        // otherwise valid containing tuple, list, map, fun, or record.
+        DreamToEtfPolicy::Display => Ok(display_port(0)),
+    }
+}
+
+struct DreamNewFunHeader {
+    arity: u8,
+    uniq: [u8; 16],
+    index: u32,
+    module: ErlAtom,
+    old_index: i32,
+    old_uniq: i32,
+    pid: erly_symbols::Pid,
+}
+
+impl DreamNewFunHeader {
+    fn finish(self, free_vars: Vec<EtfTerm>) -> EtfTerm {
+        EtfTerm::NewFun(EtfNewFun {
+            size: 0,
+            arity: self.arity,
+            uniq: self.uniq,
+            index: self.index,
+            module: self.module,
+            old_index: self.old_index,
+            old_uniq: self.old_uniq,
+            pid: self.pid,
+            free_vars,
+        })
+    }
+}
+
+fn new_fun_header(fun: &FunClosure) -> Result<DreamNewFunHeader, &'static str> {
+    let arity = u8::try_from(fun.arity).map_err(|_| "fun arity exceeds the 255 ETF wire limit")?;
+    let uniq = fun
+        .new_uniq
+        .as_deref()
+        .copied()
+        .ok_or("local fun cannot be ETF-encoded without its 16-byte MD5 uniq")?;
+    let creator = fun
+        .creator
+        .as_ref()
+        .ok_or("local fun cannot be ETF-encoded without its creator pid")?;
+    Ok(DreamNewFunHeader {
+        arity,
+        uniq,
+        index: fun.index,
+        module: fun.module.atom().clone(),
+        old_index: i32::try_from(fun.index).unwrap_or(0),
+        old_uniq: fun.old_uniq as i32,
+        pid: creator.inner().clone(),
+    })
+}
+
+/// Convert a leaf immediately, returning `None` only for a non-empty compound.
+///
+/// Keeping this check ahead of frame construction makes the ordinary shallow
+/// path allocation-free apart from the final ETF value. It also lets each
+/// active container consume a run of leaf children directly into its final
+/// output vector instead of queueing O(width) work entries.
+fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<EtfTerm>, EtfError> {
+    let value = match term.view() {
+        ReprView::Nil => EtfTerm::Nil,
+        ReprView::Int(value) if (0..=255).contains(&value) => EtfTerm::SmallInteger(value as u8),
+        ReprView::Int(value) if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) => {
+            EtfTerm::Integer(value as i32)
+        }
+        ReprView::Int(value) => bigint_to_etf(&NumBigInt::from(value)),
+        ReprView::Float(value) => match EtfFloat::try_from(value) {
+            Ok(float) => EtfTerm::Float(float),
+            Err(_) => unsupported_leaf(policy, "non-finite float cannot be encoded in ETF")?,
+        },
+        ReprView::Atom(index) => EtfTerm::Atom(index.atom().clone()),
+        ReprView::Pid(pid) => EtfTerm::Pid(pid.inner().clone()),
+        ReprView::Ref(reference) => EtfTerm::Reference(reference.inner().clone()),
+        ReprView::Tuple([]) => EtfTerm::Tuple(Vec::new()),
+        ReprView::Tuple(_) | ReprView::Cons(_, _) => return Ok(None),
+        ReprView::Binary(bytes) => EtfTerm::Binary(bytes.to_vec()),
+        ReprView::BitBinary(bit_binary) => {
+            let (bytes, tail_bits) = bit_binary.to_canonical_bytes();
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(bytes, tail_bits)
+                    .expect("canonical BitBinary has 1..=7 tail bits over a non-empty buffer"),
+            )
+        }
+        ReprView::Map(map) if map.is_empty() => EtfTerm::Map(Vec::new()),
+        ReprView::Map(_) => return Ok(None),
+        ReprView::HamtMap(map) if map.is_empty() => EtfTerm::Map(Vec::new()),
+        ReprView::HamtMap(_) => return Ok(None),
+        ReprView::BigInt(value) => bigint_to_etf(value),
+        ReprView::Port(port) => EtfTerm::Port(port.inner().clone()),
+        ReprView::Fun(fun) => {
+            let arity = match u8::try_from(fun.arity) {
+                Ok(arity) => arity,
+                Err(_) => {
+                    return unsupported_leaf(policy, "fun arity exceeds the 255 ETF wire limit")
+                        .map(Some);
+                }
+            };
+            match fun.kind {
+                FunKind::External => EtfTerm::Export(EtfExport {
+                    module: fun.module.atom().clone(),
+                    function: fun.function.atom().clone(),
+                    arity,
+                }),
+                FunKind::Local => {
+                    let Some(uniq) = fun.new_uniq.as_deref().copied() else {
+                        return unsupported_leaf(
+                            policy,
+                            "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
+                        )
+                        .map(Some);
+                    };
+                    let Some(creator) = fun.creator.as_ref() else {
+                        return unsupported_leaf(
+                            policy,
+                            "local fun cannot be ETF-encoded without its creator pid",
+                        )
+                        .map(Some);
+                    };
+                    if fun.env.is_empty() {
+                        DreamNewFunHeader {
+                            arity,
+                            uniq,
+                            index: fun.index,
+                            module: fun.module.atom().clone(),
+                            old_index: i32::try_from(fun.index).unwrap_or(0),
+                            old_uniq: fun.old_uniq as i32,
+                            pid: creator.inner().clone(),
+                        }
+                        .finish(Vec::new())
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        ReprView::Resource(resource) => match policy {
+            DreamToEtfPolicy::Strict => {
+                return Err(EtfError::UnsupportedTermShape {
+                    reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+                });
+            }
+            DreamToEtfPolicy::Display => display_port(resource.as_ptr() as usize as u64),
+        },
+        ReprView::NonValue => {
+            unsupported_leaf(policy, "NonValue sentinel must never be serialised")?
+        }
+        ReprView::MatchContext(_) => {
+            unsupported_leaf(policy, "binary match context must never be serialised")?
+        }
+        ReprView::NativeRecord(record) if record.fields.is_empty() => {
+            EtfTerm::NativeRecord(EtfNativeRecord {
+                module: record.module.atom().clone(),
+                name: record.name.atom().clone(),
+                is_exported: record.is_exported,
+                fields: Vec::new(),
+            })
+        }
+        ReprView::NativeRecord(_) => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+enum DreamMapPairs<'a> {
+    Small(&'a [(Term, Term)]),
+    Hamt(Vec<(&'a Term, &'a Term)>),
+}
+
+impl<'a> DreamMapPairs<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(pairs) => pairs.len(),
+            Self::Hamt(pairs) => pairs.len(),
+        }
+    }
+
+    fn pair(&self, index: usize) -> (&'a Term, &'a Term) {
+        match self {
+            Self::Small(pairs) => (&pairs[index].0, &pairs[index].1),
+            Self::Hamt(pairs) => pairs[index],
         }
     }
 }
 
-enum DreamToEtfWork<'a> {
-    Visit(&'a Term),
-    FinishTuple(usize),
-    FinishList(usize),
-    FinishMap(usize),
-    FinishNativeRecord {
+enum DreamToEtfFrame<'a> {
+    Tuple {
+        elements: &'a [Term],
+        next: usize,
+        converted: Vec<EtfTerm>,
+    },
+    ListHead {
+        cursor: &'a Term,
+        converted: Vec<EtfTerm>,
+    },
+    ListTail {
+        converted: Vec<EtfTerm>,
+    },
+    MapKey {
+        pairs: DreamMapPairs<'a>,
+        index: usize,
+        converted: Vec<(EtfTerm, EtfTerm)>,
+    },
+    MapValue {
+        pairs: DreamMapPairs<'a>,
+        index: usize,
+        key: EtfTerm,
+        converted: Vec<(EtfTerm, EtfTerm)>,
+    },
+    NewFun {
+        header: DreamNewFunHeader,
+        env: &'a [Term],
+        next: usize,
+        converted: Vec<EtfTerm>,
+    },
+    NativeRecord {
         module: ErlAtom,
         name: ErlAtom,
         is_exported: bool,
-        field_names: Vec<ErlAtom>,
+        fields: &'a [(AtomIndex, Term)],
+        field_names: std::vec::IntoIter<ErlAtom>,
+        next: usize,
+        pending_name: ErlAtom,
+        converted: Vec<(ErlAtom, EtfTerm)>,
     },
-    FinishNewFun {
-        arity: u8,
-        uniq: [u8; 16],
-        index: u32,
-        module: ErlAtom,
-        old_index: i32,
-        old_uniq: i32,
-        pid: erly_symbols::Pid,
-        free_count: usize,
+}
+
+enum DreamToEtfStep<'a> {
+    Complete(EtfTerm),
+    Descend {
+        child: &'a Term,
+        frame: DreamToEtfFrame<'a>,
     },
+}
+
+fn scan_tuple<'a>(
+    elements: &'a [Term],
+    mut next: usize,
+    mut converted: Vec<EtfTerm>,
+    policy: DreamToEtfPolicy,
+) -> Result<DreamToEtfStep<'a>, EtfError> {
+    while next < elements.len() {
+        let child = &elements[next];
+        next += 1;
+        match dream_to_etf_leaf(child, policy)? {
+            Some(value) => converted.push(value),
+            None => {
+                return Ok(DreamToEtfStep::Descend {
+                    child,
+                    frame: DreamToEtfFrame::Tuple {
+                        elements,
+                        next,
+                        converted,
+                    },
+                });
+            }
+        }
+    }
+    Ok(DreamToEtfStep::Complete(EtfTerm::Tuple(converted)))
+}
+
+fn scan_list<'a>(
+    mut cursor: &'a Term,
+    mut converted: Vec<EtfTerm>,
+    policy: DreamToEtfPolicy,
+) -> Result<DreamToEtfStep<'a>, EtfError> {
+    loop {
+        match cursor.view() {
+            ReprView::Cons(head, tail) => match dream_to_etf_leaf(head, policy)? {
+                Some(value) => {
+                    converted.push(value);
+                    cursor = tail;
+                }
+                None => {
+                    return Ok(DreamToEtfStep::Descend {
+                        child: head,
+                        frame: DreamToEtfFrame::ListHead {
+                            cursor: tail,
+                            converted,
+                        },
+                    });
+                }
+            },
+            _ => match dream_to_etf_leaf(cursor, policy)? {
+                Some(tail) => {
+                    return Ok(DreamToEtfStep::Complete(EtfTerm::List {
+                        elements: converted,
+                        tail: Box::new(tail),
+                    }));
+                }
+                None => {
+                    return Ok(DreamToEtfStep::Descend {
+                        child: cursor,
+                        frame: DreamToEtfFrame::ListTail { converted },
+                    });
+                }
+            },
+        }
+    }
+}
+
+fn scan_map_key<'a>(
+    pairs: DreamMapPairs<'a>,
+    mut index: usize,
+    mut converted: Vec<(EtfTerm, EtfTerm)>,
+    policy: DreamToEtfPolicy,
+) -> Result<DreamToEtfStep<'a>, EtfError> {
+    while index < pairs.len() {
+        let (key, value) = pairs.pair(index);
+        match dream_to_etf_leaf(key, policy)? {
+            Some(key) => match dream_to_etf_leaf(value, policy)? {
+                Some(value) => {
+                    converted.push((key, value));
+                    index += 1;
+                }
+                None => {
+                    return Ok(DreamToEtfStep::Descend {
+                        child: value,
+                        frame: DreamToEtfFrame::MapValue {
+                            pairs,
+                            index,
+                            key,
+                            converted,
+                        },
+                    });
+                }
+            },
+            None => {
+                return Ok(DreamToEtfStep::Descend {
+                    child: key,
+                    frame: DreamToEtfFrame::MapKey {
+                        pairs,
+                        index,
+                        converted,
+                    },
+                });
+            }
+        }
+    }
+    Ok(DreamToEtfStep::Complete(EtfTerm::Map(converted)))
+}
+
+fn scan_map_value<'a>(
+    pairs: DreamMapPairs<'a>,
+    index: usize,
+    key: EtfTerm,
+    converted: Vec<(EtfTerm, EtfTerm)>,
+    policy: DreamToEtfPolicy,
+) -> Result<DreamToEtfStep<'a>, EtfError> {
+    let (_, value) = pairs.pair(index);
+    match dream_to_etf_leaf(value, policy)? {
+        Some(value) => {
+            let mut converted = converted;
+            converted.push((key, value));
+            scan_map_key(pairs, index + 1, converted, policy)
+        }
+        None => Ok(DreamToEtfStep::Descend {
+            child: value,
+            frame: DreamToEtfFrame::MapValue {
+                pairs,
+                index,
+                key,
+                converted,
+            },
+        }),
+    }
+}
+
+fn scan_new_fun<'a>(
+    header: DreamNewFunHeader,
+    env: &'a [Term],
+    mut next: usize,
+    mut converted: Vec<EtfTerm>,
+    policy: DreamToEtfPolicy,
+) -> Result<DreamToEtfStep<'a>, EtfError> {
+    while next < env.len() {
+        let child = &env[next];
+        next += 1;
+        match dream_to_etf_leaf(child, policy)? {
+            Some(value) => converted.push(value),
+            None => {
+                return Ok(DreamToEtfStep::Descend {
+                    child,
+                    frame: DreamToEtfFrame::NewFun {
+                        header,
+                        env,
+                        next,
+                        converted,
+                    },
+                });
+            }
+        }
+    }
+    Ok(DreamToEtfStep::Complete(header.finish(converted)))
+}
+
+struct DreamRecordScan<'a> {
+    module: ErlAtom,
+    name: ErlAtom,
+    is_exported: bool,
+    fields: &'a [(AtomIndex, Term)],
+    field_names: std::vec::IntoIter<ErlAtom>,
+    next: usize,
+    converted: Vec<(ErlAtom, EtfTerm)>,
+}
+
+fn scan_native_record(
+    mut scan: DreamRecordScan<'_>,
+    policy: DreamToEtfPolicy,
+) -> Result<DreamToEtfStep<'_>, EtfError> {
+    while scan.next < scan.fields.len() {
+        let child = &scan.fields[scan.next].1;
+        let field_name = scan
+            .field_names
+            .next()
+            .expect("record metadata has one name per value");
+        scan.next += 1;
+        match dream_to_etf_leaf(child, policy)? {
+            Some(value) => scan.converted.push((field_name, value)),
+            None => {
+                return Ok(DreamToEtfStep::Descend {
+                    child,
+                    frame: DreamToEtfFrame::NativeRecord {
+                        module: scan.module,
+                        name: scan.name,
+                        is_exported: scan.is_exported,
+                        fields: scan.fields,
+                        field_names: scan.field_names,
+                        next: scan.next,
+                        pending_name: field_name,
+                        converted: scan.converted,
+                    },
+                });
+            }
+        }
+    }
+    Ok(DreamToEtfStep::Complete(EtfTerm::NativeRecord(
+        EtfNativeRecord {
+            module: scan.module,
+            name: scan.name,
+            is_exported: scan.is_exported,
+            fields: scan.converted,
+        },
+    )))
+}
+
+fn start_compound(term: &Term, policy: DreamToEtfPolicy) -> Result<DreamToEtfStep<'_>, EtfError> {
+    match term.view() {
+        ReprView::Tuple(elements) => {
+            scan_tuple(elements, 0, Vec::with_capacity(elements.len()), policy)
+        }
+        ReprView::Cons(_, _) => scan_list(term, Vec::new(), policy),
+        ReprView::Map(map) => {
+            let pairs = DreamMapPairs::Small(map.as_slice());
+            let capacity = pairs.len();
+            scan_map_key(pairs, 0, Vec::with_capacity(capacity), policy)
+        }
+        ReprView::HamtMap(map) => {
+            // The HAMT has no canonical iterator order, so this is the one
+            // source-side width allocation retained by the converter.
+            let mut pairs: Vec<(&Term, &Term)> = map.iter().collect();
+            pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let capacity = pairs.len();
+            scan_map_key(
+                DreamMapPairs::Hamt(pairs),
+                0,
+                Vec::with_capacity(capacity),
+                policy,
+            )
+        }
+        ReprView::Fun(fun) if matches!(fun.kind, FunKind::Local) => {
+            // The leaf classifier validates every header field before exposing
+            // a non-empty environment as a compound.
+            let header =
+                new_fun_header(fun).expect("local fun header was validated before descent");
+            scan_new_fun(
+                header,
+                &fun.env,
+                0,
+                Vec::with_capacity(fun.env.len()),
+                policy,
+            )
+        }
+        ReprView::NativeRecord(record) => {
+            // Clone all record metadata before observing the first field value.
+            let field_names = record
+                .fields
+                .iter()
+                .map(|(field, _)| field.atom().clone())
+                .collect::<Vec<_>>()
+                .into_iter();
+            scan_native_record(
+                DreamRecordScan {
+                    module: record.module.atom().clone(),
+                    name: record.name.atom().clone(),
+                    is_exported: record.is_exported,
+                    fields: &record.fields,
+                    field_names,
+                    next: 0,
+                    converted: Vec::with_capacity(record.fields.len()),
+                },
+                policy,
+            )
+        }
+        _ => unreachable!("leaf classifier returns None only for non-empty compounds"),
+    }
+}
+
+fn resume_frame<'a>(
+    frame: DreamToEtfFrame<'a>,
+    value: EtfTerm,
+    policy: DreamToEtfPolicy,
+) -> Result<DreamToEtfStep<'a>, EtfError> {
+    match frame {
+        DreamToEtfFrame::Tuple {
+            elements,
+            next,
+            mut converted,
+        } => {
+            converted.push(value);
+            scan_tuple(elements, next, converted, policy)
+        }
+        DreamToEtfFrame::ListHead {
+            cursor,
+            mut converted,
+        } => {
+            converted.push(value);
+            scan_list(cursor, converted, policy)
+        }
+        DreamToEtfFrame::ListTail { converted } => Ok(DreamToEtfStep::Complete(EtfTerm::List {
+            elements: converted,
+            tail: Box::new(value),
+        })),
+        DreamToEtfFrame::MapKey {
+            pairs,
+            index,
+            converted,
+        } => scan_map_value(pairs, index, value, converted, policy),
+        DreamToEtfFrame::MapValue {
+            pairs,
+            index,
+            key,
+            mut converted,
+        } => {
+            converted.push((key, value));
+            scan_map_key(pairs, index + 1, converted, policy)
+        }
+        DreamToEtfFrame::NewFun {
+            header,
+            env,
+            next,
+            mut converted,
+        } => {
+            converted.push(value);
+            scan_new_fun(header, env, next, converted, policy)
+        }
+        DreamToEtfFrame::NativeRecord {
+            module,
+            name,
+            is_exported,
+            fields,
+            field_names,
+            next,
+            pending_name,
+            mut converted,
+        } => {
+            converted.push((pending_name, value));
+            scan_native_record(
+                DreamRecordScan {
+                    module,
+                    name,
+                    is_exported,
+                    fields,
+                    field_names,
+                    next,
+                    converted,
+                },
+                policy,
+            )
+        }
+    }
 }
 
 fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
@@ -400,239 +948,28 @@ fn dream_to_etf_inner_with_policy(
     term: &Term,
     policy: DreamToEtfPolicy,
 ) -> Result<EtfTerm, EtfError> {
-    let mut work: SmallVec<[DreamToEtfWork<'_>; 8]> = smallvec![DreamToEtfWork::Visit(term)];
-    let mut values: SmallVec<[EtfTerm; 8]> = SmallVec::new();
+    let mut parents: SmallVec<[DreamToEtfFrame<'_>; 8]> = SmallVec::new();
+    let mut current = term;
 
-    while let Some(step) = work.pop() {
-        match step {
-            DreamToEtfWork::Visit(term) => match term.view() {
-                ReprView::Nil => values.push(EtfTerm::Nil),
-                ReprView::Int(value) if (0..=255).contains(&value) => {
-                    values.push(EtfTerm::SmallInteger(value as u8));
-                }
-                ReprView::Int(value)
-                    if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) =>
-                {
-                    values.push(EtfTerm::Integer(value as i32));
-                }
-                ReprView::Int(value) => {
-                    values.push(bigint_to_etf(&NumBigInt::from(value)));
-                }
-                ReprView::Float(value) => match EtfFloat::try_from(value) {
-                    Ok(float) => values.push(EtfTerm::Float(float)),
-                    Err(_) => unsupported_leaf(
-                        policy,
-                        &mut values,
-                        "non-finite float cannot be encoded in ETF",
-                    )?,
+    loop {
+        let mut step = match dream_to_etf_leaf(current, policy)? {
+            Some(value) => DreamToEtfStep::Complete(value),
+            None => start_compound(current, policy)?,
+        };
+        loop {
+            match step {
+                DreamToEtfStep::Complete(value) => match parents.pop() {
+                    Some(frame) => step = resume_frame(frame, value, policy)?,
+                    None => return Ok(value),
                 },
-                ReprView::Atom(index) => {
-                    values.push(EtfTerm::Atom(index.atom().clone()));
+                DreamToEtfStep::Descend { child, frame } => {
+                    parents.push(frame);
+                    current = child;
+                    break;
                 }
-                ReprView::Pid(pid) => values.push(EtfTerm::Pid(pid.inner().clone())),
-                ReprView::Ref(reference) => {
-                    values.push(EtfTerm::Reference(reference.inner().clone()));
-                }
-                ReprView::Tuple(elements) => {
-                    work.push(DreamToEtfWork::FinishTuple(elements.len()));
-                    work.extend(elements.iter().rev().map(DreamToEtfWork::Visit));
-                }
-                ReprView::Cons(head, tail) => {
-                    let mut elements = vec![head];
-                    let mut final_tail = tail;
-                    while let ReprView::Cons(next_head, next_tail) = final_tail.view() {
-                        elements.push(next_head);
-                        final_tail = next_tail;
-                    }
-                    work.push(DreamToEtfWork::FinishList(elements.len()));
-                    work.push(DreamToEtfWork::Visit(final_tail));
-                    work.extend(elements.into_iter().rev().map(DreamToEtfWork::Visit));
-                }
-                ReprView::Binary(bytes) => values.push(EtfTerm::Binary(bytes.to_vec())),
-                ReprView::BitBinary(bit_binary) => {
-                    let (bytes, tail_bits) = bit_binary.to_canonical_bytes();
-                    let bit_binary = EtfBitBinary::new(bytes, tail_bits)
-                        .expect("canonical BitBinary has 1..=7 tail bits over a non-empty buffer");
-                    values.push(EtfTerm::BitBinary(bit_binary));
-                }
-                ReprView::Map(map) => {
-                    work.push(DreamToEtfWork::FinishMap(map.len()));
-                    for (key, value) in map.iter().rev() {
-                        work.push(DreamToEtfWork::Visit(value));
-                        work.push(DreamToEtfWork::Visit(key));
-                    }
-                }
-                ReprView::HamtMap(map) => {
-                    let mut pairs: Vec<(&Term, &Term)> = map.iter().collect();
-                    pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
-                    work.push(DreamToEtfWork::FinishMap(pairs.len()));
-                    for (key, value) in pairs.into_iter().rev() {
-                        work.push(DreamToEtfWork::Visit(value));
-                        work.push(DreamToEtfWork::Visit(key));
-                    }
-                }
-                ReprView::BigInt(value) => values.push(bigint_to_etf(value)),
-                ReprView::Port(port) => values.push(EtfTerm::Port(port.inner().clone())),
-                ReprView::Fun(fun) => {
-                    let Ok(arity) = u8::try_from(fun.arity) else {
-                        unsupported_leaf(
-                            policy,
-                            &mut values,
-                            "fun arity exceeds the 255 ETF wire limit",
-                        )?;
-                        continue;
-                    };
-                    match fun.kind {
-                        FunKind::External => values.push(EtfTerm::Export(EtfExport {
-                            module: fun.module.atom().clone(),
-                            function: fun.function.atom().clone(),
-                            arity,
-                        })),
-                        FunKind::Local => {
-                            let Some(uniq) = fun.new_uniq.as_deref().copied() else {
-                                unsupported_leaf(
-                                    policy,
-                                    &mut values,
-                                    "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
-                                )?;
-                                continue;
-                            };
-                            let Some(creator) = fun.creator.as_ref() else {
-                                unsupported_leaf(
-                                    policy,
-                                    &mut values,
-                                    "local fun cannot be ETF-encoded without its creator pid",
-                                )?;
-                                continue;
-                            };
-                            work.push(DreamToEtfWork::FinishNewFun {
-                                arity,
-                                uniq,
-                                index: fun.index,
-                                module: fun.module.atom().clone(),
-                                old_index: i32::try_from(fun.index).unwrap_or(0),
-                                old_uniq: fun.old_uniq as i32,
-                                pid: creator.inner().clone(),
-                                free_count: fun.env.len(),
-                            });
-                            work.extend(fun.env.iter().rev().map(DreamToEtfWork::Visit));
-                        }
-                    }
-                }
-                ReprView::Resource(resource) => match policy {
-                    DreamToEtfPolicy::Strict => {
-                        return Err(EtfError::UnsupportedTermShape {
-                            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
-                        });
-                    }
-                    DreamToEtfPolicy::Display => {
-                        // The pointer address is the stable display-only port id
-                        // used by the existing io:format resource contract.
-                        values.push(display_port(resource.as_ptr() as usize as u64));
-                    }
-                },
-                ReprView::NonValue => {
-                    unsupported_leaf(
-                        policy,
-                        &mut values,
-                        "NonValue sentinel must never be serialised",
-                    )?;
-                }
-                ReprView::MatchContext(_) => {
-                    unsupported_leaf(
-                        policy,
-                        &mut values,
-                        "binary match context must never be serialised",
-                    )?;
-                }
-                ReprView::NativeRecord(record) => {
-                    let field_names = record
-                        .fields
-                        .iter()
-                        .map(|(name, _)| name.atom().clone())
-                        .collect();
-                    work.push(DreamToEtfWork::FinishNativeRecord {
-                        module: record.module.atom().clone(),
-                        name: record.name.atom().clone(),
-                        is_exported: record.is_exported,
-                        field_names,
-                    });
-                    work.extend(
-                        record
-                            .fields
-                            .iter()
-                            .rev()
-                            .map(|(_, value)| DreamToEtfWork::Visit(value)),
-                    );
-                }
-            },
-            DreamToEtfWork::FinishTuple(count) => {
-                let elements = take_last(&mut values, count);
-                values.push(EtfTerm::Tuple(elements));
-            }
-            DreamToEtfWork::FinishList(element_count) => {
-                let mut children = take_last(&mut values, element_count + 1);
-                let tail = children.pop().expect("list finish frame has tail");
-                values.push(EtfTerm::List {
-                    elements: children,
-                    tail: Box::new(tail),
-                });
-            }
-            DreamToEtfWork::FinishMap(pair_count) => {
-                let children = take_last(&mut values, pair_count * 2);
-                let mut iter = children.into_iter();
-                let pairs = (0..pair_count)
-                    .map(|_| {
-                        (
-                            iter.next().expect("map finish frame has key"),
-                            iter.next().expect("map finish frame has value"),
-                        )
-                    })
-                    .collect();
-                values.push(EtfTerm::Map(pairs));
-            }
-            DreamToEtfWork::FinishNativeRecord {
-                module,
-                name,
-                is_exported,
-                field_names,
-            } => {
-                let field_values = take_last(&mut values, field_names.len());
-                values.push(EtfTerm::NativeRecord(EtfNativeRecord {
-                    module,
-                    name,
-                    is_exported,
-                    fields: field_names.into_iter().zip(field_values).collect(),
-                }));
-            }
-            DreamToEtfWork::FinishNewFun {
-                arity,
-                uniq,
-                index,
-                module,
-                old_index,
-                old_uniq,
-                pid,
-                free_count,
-            } => {
-                let free_vars = take_last(&mut values, free_count);
-                values.push(EtfTerm::NewFun(EtfNewFun {
-                    size: 0,
-                    arity,
-                    uniq,
-                    index,
-                    module,
-                    old_index,
-                    old_uniq,
-                    pid,
-                    free_vars,
-                }));
             }
         }
     }
-
-    debug_assert_eq!(values.len(), 1);
-    Ok(values.pop().expect("root conversion produces one term"))
 }
 
 /// Convert a `num_bigint::BigInt` to an `erly_etf::Term::BigInt`.
