@@ -91,6 +91,14 @@ make resource values a sandbox or hostile-tenant boundary. This path is
 additive to the curated basename-keyed interceptions, whose verified version
 ranges are unchanged.
 
+Linked presence also does not authorize dispatch before that transaction
+commits. The interpreter gates local wrapper interception, ordinary MFA calls,
+and synchronous external-fun re-entry by exact native owner, VM, and current or
+retained-old generation before decoding or entering the Rust body. A vetoed
+load, unactivated replacement, foreign module object, or same-named module in
+another VM cannot borrow an outer thread-local resource generation. Rejection
+has the wrapper's ordinary `nif_not_loaded` shape.
+
 ## Sandboxing and multiple VMs
 
 VM ownership is useful for lifecycle, namespaces, testing, and application

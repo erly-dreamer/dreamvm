@@ -168,12 +168,13 @@ for their callable generation. Before constructing the mutable call `Env`, the
 interpreter verifies that the process-BIF entry's native owner matches the
 target module's module-keyed interception and that its authoring surface is
 Rustler, clones the set while holding the code-server lock, clones the process
-table's local-node identity, and releases the lock. The shared MFA funnel uses
-the exact executing module for a
-same-module call and the target's current generation for a cross-module call;
-the local `nif_start` intercept uses its exact module object. Synchronous
-external-fun re-entry reuses only a top-frame same-target capability so an old
-native frame remains old, while a different target resolves current code. An
+table's local-node identity, and releases the lock. The resulting owned route
+is both the activation decision and the capability used by the body, avoiding
+generation skew from separate validation and resource lookups. The shared MFA
+funnel uses the target's current generation for every fully-qualified call,
+including one from old same-module code; the local `nif_start` intercept uses
+its exact module object. A named external fun likewise resolves current code
+and never uses a top-frame capability as code-selection authority. An
 intervening process BIF or synchronous static external-fun dispatch installs a
 mask only when an outer capability is active. The single frame stack is nested
 and unwind-safe and never appears on public `EnvOps`.
@@ -183,12 +184,11 @@ state carries that same `Arc` rather than reconstructing a module by name.
 
 Marked dirty Rustler companions use the same generation selection without
 widening ordinary `BifTable` dispatch. The local `nif_start` intercept resolves
-its exact module generation; the shared static-MFA funnel selects the exact
-executing generation for same-module calls and current target generation for
-cross-module calls. It hands the owned capability through a dirty-only table
-entry, and the worker installs it around decode, body, return conversion, and
-detachment. No `ProcessTable`, mutable process Env, or resource registry query
-crosses to the worker.
+its exact module generation; the shared static-MFA funnel and named external
+funs select current target code. It hands the owned capability through a
+dirty-only table entry, and the worker installs it around decode, body, return
+conversion, and detachment. No `ProcessTable`, mutable process Env, or resource
+registry query crosses to the worker.
 
 The fast dirty-companion and authoring-surface rejection happens before
 interception inventory or the code-server mutex. Ordinary BIFs therefore avoid
@@ -196,6 +196,8 @@ the resource-resolution lock, owned `Arc`/local-node clones, and TLS frame; a
 matching Rustler call pays those costs. Benchmark that complete cost with the
 public `ResourceArc` value/codec slice; a cache before that consumer exists
 would add lifecycle invalidation complexity without representative evidence.
+The same authoring-surface check keeps a DREAM-native BIF independent even when
+it shares both BEAM module and Rust crate with a Rustler declaration.
 
 ### Code loading and invalidation
 

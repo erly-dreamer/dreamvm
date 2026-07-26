@@ -334,6 +334,16 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
             table.require_wrapper_module(module);
         }
     }
+    // Rustler `init!` declarations are module-keyed rather than
+    // library-basename-keyed. Gate only the exact declaring crate's
+    // Rustler-authored BIFs: another native crate or a DREAM-native BIF in the
+    // same crate may intentionally share the BEAM module, but neither inherits
+    // this Rustler generation's load authority.
+    for interception in
+        inventory::iter::<dreamvm_code_server::nif_interception::ModuleNifInterception>()
+    {
+        table.require_wrapper_module_owner(interception.module, interception.native_impl);
+    }
 
     table
 }
@@ -909,6 +919,74 @@ impl Default for Vm {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+fn rustler_module_activation_builder_probe(
+    _args: &[dreamvm_term::Term],
+) -> dreamvm_error::NativeOutcome {
+    dreamvm_error::NativeOutcome::Return(dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
+    ))
+}
+
+#[cfg(test)]
+inventory::submit! {
+    dreamvm_error::BifRegistration::manual(
+        "dreamvm_rustler_builder_activation_test",
+        "run",
+        0,
+        1,
+        rustler_module_activation_builder_probe,
+        dreamvm_error::BifCostMetadata::declared(
+            dreamvm_error::DeclaredBifCostProvenance::Default,
+            dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndBody,
+            dreamvm_error::BifSchedule::Normal,
+            dreamvm_error::NativeAuthoringSurface::Rustler,
+            dreamvm_error::DeclaredBifCostKind::Default,
+            None,
+        ),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
+    )
+}
+
+#[cfg(test)]
+inventory::submit! {
+    dreamvm_error::BifDeclaration {
+        module: "dreamvm_rustler_builder_activation_test",
+        function: "run",
+        arity: 0,
+        native_impl: env!("CARGO_PKG_NAME"),
+    }
+}
+
+#[cfg(test)]
+inventory::submit! {
+    dreamvm_error::BifRegistration::manual(
+        "dreamvm_rustler_builder_activation_test",
+        "dream_native",
+        0,
+        1,
+        rustler_module_activation_builder_probe,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
+    )
+}
+
+#[cfg(test)]
+inventory::submit! {
+    dreamvm_code_server::nif_interception::ModuleNifInterception {
+        module: "dreamvm_rustler_builder_activation_test",
+        native_impl: env!("CARGO_PKG_NAME"),
+        load: None,
+        verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
+            provenance: "dreamvm builder activation test",
+            min: "0.0.0",
+            max: "0.0.0",
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1704,6 +1782,25 @@ mod tests {
         assert!(
             table.lookup("erlang", "+", 2).is_some(),
             "erlang:+/2 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_requires_exact_module_keyed_activation() {
+        let table = build_bif_table();
+        let bif = table
+            .lookup("dreamvm_rustler_builder_activation_test", "run", 0)
+            .expect("test module-keyed native registration");
+        assert!(
+            table.requires_wrapper(bif),
+            "canonical assembly must gate module-keyed registrations before dispatch"
+        );
+        let dream_native = table
+            .lookup("dreamvm_rustler_builder_activation_test", "dream_native", 0)
+            .expect("same-crate DREAM-native registration");
+        assert!(
+            !table.requires_wrapper(dream_native),
+            "Rustler activation must not gate same-crate DREAM-native BIFs"
         );
     }
 

@@ -116,25 +116,6 @@ pub fn current_loaded_resource_call() -> Option<LoadedResourceCallCapability> {
     CALL_FRAMES.with(|stack| stack.borrow().last().and_then(Clone::clone))
 }
 
-/// Clone the innermost exact set when its frame belongs to `module`.
-///
-/// This is the old/current-generation hint for synchronous external-fun
-/// re-entry, not a general module resolver. It checks only the top frame, so an
-/// intervening call to another module cannot recover an older same-module set.
-/// Rustler compatibility seam; native code should use explicit resource
-/// handles rather than resolve a module generation from thread-local state.
-#[doc(hidden)]
-pub fn current_loaded_resource_generation(module: &str) -> Option<Arc<NativeResourceSet>> {
-    CALL_FRAMES.with(|stack| {
-        stack.borrow().last().and_then(|frame| {
-            frame
-                .as_ref()
-                .filter(|capability| capability.module == module)
-                .map(|capability| Arc::clone(&capability.resources))
-        })
-    })
-}
-
 /// Run `body` with one explicit resource-authority frame installed.
 ///
 /// `None` masks an active outer capability. When the top frame already has no
@@ -232,30 +213,26 @@ mod tests {
         let current_b = committed_set("b", "b-current-resource");
 
         with_loaded_resource_call(Some(capability("a", &old_a)), || {
-            assert!(Arc::ptr_eq(
-                &current_loaded_resource_generation("a").expect("outer old A"),
-                &old_a,
-            ));
+            let outer = current_loaded_resource_call().expect("outer old A");
+            assert_eq!(outer.module(), "a");
+            assert!(Arc::ptr_eq(outer.resources(), &old_a,));
 
             with_loaded_resource_call(Some(capability("b", &current_b)), || {
-                assert!(current_loaded_resource_generation("a").is_none());
-                assert!(Arc::ptr_eq(
-                    &current_loaded_resource_generation("b").expect("inner B"),
-                    &current_b,
-                ));
+                let inner = current_loaded_resource_call().expect("inner B");
+                assert_eq!(inner.module(), "b");
+                assert!(Arc::ptr_eq(inner.resources(), &current_b,));
 
-                // A-old -> B -> A must resolve A-current rather than reaching
-                // through B to the older A frame.
+                // The interpreter resolves A-current before installing this
+                // frame. TLS preserves only that exact call authority; it does
+                // not search by module or choose code generations.
                 with_loaded_resource_call(Some(capability("a", &current_a)), || {
-                    assert!(Arc::ptr_eq(
-                        &current_loaded_resource_generation("a").expect("nested current A"),
-                        &current_a,
-                    ));
+                    let nested = current_loaded_resource_call().expect("nested current A");
+                    assert_eq!(nested.module(), "a");
+                    assert!(Arc::ptr_eq(nested.resources(), &current_a,));
                 });
 
                 with_loaded_resource_call(None, || {
                     assert!(current_loaded_resource_call().is_none());
-                    assert!(current_loaded_resource_generation("b").is_none());
                 });
                 assert_eq!(
                     current_loaded_resource_call().expect("B restored").module(),

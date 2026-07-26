@@ -221,6 +221,13 @@ fn next_user(value: UserId) -> UserId {
 rustler::init!("Elixir.PortedNif.Native");
 ```
 
+The Rustler crate and its Cargo dependencies are trusted in-process host code,
+just like DREAM-native Rust. The shim supplies checked call-scoped values,
+generation-scoped resources, and panic-to-BEAM-error boundaries; it is not a
+sandbox for hostile native code, unsafe code, FFI faults, `abort`, or memory
+corruption. Use a separate OS process when those failures must be isolated from
+the VM.
+
 ### Let the wrapper load once per module version
 
 An ordinary Rustler wrapper marks a small BEAM function as `on_load`. That
@@ -245,6 +252,15 @@ one VM it follows BEAM code versions:
 `Text` is a BEAM string intended for people; match on the reason atom. Failed
 `on_load` candidates do not change the previous version, and delete, rollback,
 and purge carry or remove the registration with the same code generation.
+
+Linking the registration does not activate it early. DREAM requires the exact
+declaring Rust crate, BEAM module, and VM generation to have completed its load
+transaction before a call can enter the Rust body. A local call uses its exact
+current or retained-old generation. A fully-qualified call or named external
+fun always uses committed current code, even when old code initiated it. An
+uncommitted, vetoed, foreign-VM, or same-named replacement generation cannot
+borrow another generation's activation; an intercepted NIF stub raises
+`error:nif_not_loaded` without running its decoder or body.
 
 The crate may instead own only resource declarations or a load callback. A bare
 empty `init!` remains unsupported because it gives DREAM no compiled native
@@ -315,16 +331,14 @@ idempotent; a different Rust type claiming that name is an error. As described
 below, a manual registration error is catchable, so callback code may still
 choose to commit other successfully staged types.
 
-A declaration whose `IMPLEMENTS_DESTRUCTOR` or `IMPLEMENTS_DOWN` constant is
-true is also rejected at registration today. An automatic declaration aborts
-before the optional load callback. Manual `Env::register` instead returns
-`ResourceInitError`; callback code may handle that error, continue with
-callback-free registrations, and decide its eventual return value. The
-rejected type is never staged. This is deliberate fail-closed behavior: DREAM
-cannot yet supply the scheduler-owned finalizer environment or resource-monitor
-lifecycle those callbacks require. Plain Rust `Drop` remains supported, and
-explicit `false` constants override callback methods exactly as they do in
-Rustler's generated implementation.
+The callback-presence constants are authoritative. A true
+`IMPLEMENTS_DESTRUCTOR` installs the custom destructor, and a true
+`IMPLEMENTS_DOWN` enables independent resource monitors and process-down
+callbacks. An explicit false constant overrides the corresponding method, as
+it does in Rustler's generated implementation. Custom callbacks and ordinary
+Rust `Drop` run as bounded scheduler-owned auxiliary work with a fresh
+no-caller environment; they never borrow the dying process or a process table.
+Callback panics are contained at the native boundary.
 
 Normal and dirty NIFs may construct and return `ResourceArc<T>`, accept owned
 `ResourceArc<T>` or borrowed `&T` arguments, and inspect a checked borrow with
@@ -343,8 +357,9 @@ creation and lookup, `Env::whereis_pid`, `Env::send`, `Env::make_ref`,
 callback code outside the registration transaction cannot be rolled back.
 Destructor/down execution and independent resource monitors use the
 scheduler-owned auxiliary lane described in
-[Using Rustler resources](20-rustler-resources.md). Resource-backed binary
-aliasing remains unavailable.
+[Using Rustler resources](20-rustler-resources.md). Safe resource-backed
+binaries created with `ResourceArc::make_binary` retain the resource allocation
+and can later decode back to that exact resource while an owner remains.
 
 Ordinary Rust values keep Rustler's BEAM shapes. `Option<T>` uses `nil`, while
 an ordinary `Result<T, E>` uses `{:ok, value}` or `{:error, reason}`. This is

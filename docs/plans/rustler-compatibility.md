@@ -79,8 +79,11 @@ whose status is owned by their own plans.
   7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
      distribution stack-safety work.
   8. [x] Finish realistic ports and unchanged-dependency certification.
-  9. [ ] Close the terminal compatibility ledger plus public-surface,
-     performance-isolation, and security-surface audits.
+  9. [ ] Close the terminal compatibility ledger after its named identity/ETF
+     prerequisites. The independent certification audits are complete:
+     - [x] public-surface confinement;
+     - [x] performance isolation; and
+     - [x] security/trust boundaries.
 - [x] Keep partial-bitstring parity as a separate checkpoint rather than an
   implicit part of a D2 restart.
   - [x] Reconstruct the checked term substrate: extracted partial bitstrings
@@ -656,11 +659,36 @@ behavior is supported.
   - [x] Publish the user-facing cost model and retain exact focused checks,
     component instruments, quiet-host application method, and measured
     optimization triggers in the maintainer performance audit.
-- [ ] A final security-surface audit keeps activation fail-closed on exact
-  owner, VM, and generation; makes capability constructors and private hooks
-  unforgeable; documents callback authority; and confirms raw/C, dynamic, and
-  handleless-thread escape hatches remain absent. Non-Rustler consumers cannot
-  reach adapter internals, and public docs state native code is trusted
-  in-process host code rather than a sandbox.
+- [x] A final security-surface audit keeps activation fail-closed on exact
+  owner, VM, and generation; keeps capability constructors and private hooks
+  outside supported application facades and narrow within the generated/runtime
+  ABI; documents callback authority; and confirms raw/C, dynamic, and
+  handleless-thread escape hatches remain absent. Public docs state native code
+  is trusted in-process host code rather than a sandbox.
+  - [x] Gate local wrapper interception, shared MFA dispatch, and synchronous
+    external-fun re-entry before decode or body execution. Static normal,
+    dirty, and process-aware registrations all require the declaring native
+    crate's exact module load to have committed; an unactivated, vetoed, or
+    replacement generation raises OTP-shaped `nif_not_loaded`.
+  - [x] Keep activation and loaded-resource authority scoped to the exact code
+    server and generation. True local interception retains exact current-or-old
+    authority; fully-qualified MFAs and named external funs follow OTP by
+    selecting committed current code. One short registry transaction returns
+    the owned snapshot used for both admission and body authority, so a reload
+    cannot skew those stages. A same-named module in another VM cannot borrow
+    the outer VM's thread-local capability during synchronous nested re-entry,
+    while an activated inner VM selects its own current resource set.
+  - [x] Audit ordinary, dirty, initialization, destructor, and down-callback
+    capability projections; atom/export admission; resource ownership; and
+    panic/unwind containment. Compile-fail surface checks keep raw C modules,
+    dynamic resource calls, handleless environments, worker spawners, and
+    private runtime crates outside supported Rustler source.
+  - [x] Reconcile rustdoc, public Rustler guidance, crate scopes, the trust
+    model, and this ledger without claiming native Rust is a hostile-tenant or
+    process-isolation boundary.
 - [ ] The workspace gate and the dedicated ported-NIF check pass for the final
   integrated program.
+  - [x] The security/trust cut passes its full `just gate`, unchanged-source
+    ported-NIF oracle, compatibility-report tests, and external-consumer check.
+  - [ ] Repeat the final integrated-program gate after the remaining
+    identity/ETF prerequisites and terminal ledger rows close.

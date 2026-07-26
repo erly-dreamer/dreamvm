@@ -79,6 +79,15 @@
 //! ETF, registered-process lookup, and local-pid send. Destructors use a
 //! different process-independent environment. Resource process-down callbacks
 //! use the same bounded callback profile and operational monitor tokens.
+//! Linking these functions is not activation authority. Before a local call,
+//! ordinary MFA dispatch, or synchronous external-fun re-entry can decode
+//! arguments or enter a shimmed body, the declaring native crate's BEAM module
+//! generation must have committed `load_nif/2` in that VM. Local interception
+//! uses the exact current or retained-old generation; fully-qualified MFAs and
+//! named external funs always use committed current code. Vetoed, unactivated
+//! replacement, and same-named foreign-VM generations cannot borrow another
+//! generation's activation or resource capability; the call raises
+//! `nif_not_loaded`.
 //!
 //! With the `serde` Cargo feature, `SerdeTerm` and the `serde` module provide
 //! Rustler 0.37.4's high-level conversion table; the `big_integer` feature

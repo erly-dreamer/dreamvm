@@ -67,6 +67,14 @@ only its existing exact-VM atom/reference/ETF capability, narrow process
 queries/effects, and the resource scope consumed by Rustler codecs. It never
 receives `ProcessTable`, `EnvOps`, or a general resource-registry service.
 
+The canonical table builder also marks module-keyed Rustler registrations as
+wrapper-required by exact BEAM module and native crate owner. This includes
+static normal and dirty companions; process-aware registrations apply the same
+owner predicate at dispatch. A different DREAM-native crate may deliberately
+share the BEAM module without inheriting the Rustler wrapper gate. The
+interpreter combines this immutable ownership mark with the code server's
+exact VM/generation readiness before entering a body.
+
 Every path returns `NativeOutcome`: a value, an exception, a trap, or a
 mailbox wait. User-supplied bad arguments become BEAM exceptions. Panics are
 contained at the dispatch boundary and become a process-level `rust_panic`

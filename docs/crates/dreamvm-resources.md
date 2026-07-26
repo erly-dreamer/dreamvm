@@ -209,6 +209,14 @@ masking `None` frame: ERTS defines no supported `enif_alloc_resource` behavior
 in its load/upgrade contexts, so even re-entrant initialization cannot inherit
 an outer normal call's generation capability.
 
+Synchronous native re-entry through a fully qualified MFA or named external
+fun never uses the innermost frame as dispatch authority. Those forms resolve
+the target code server's committed current generation even when an old
+same-module frame initiated the call. This also makes nested entry into a
+second DREAM VM unambiguous: the inner VM selects its own current generation
+or rejects before the body. The thread-local stack remains call-scoped resource
+authority, not a process-global, cross-VM, or code-selection cache.
+
 Each VM domain owns a searchable resource-type table keyed by BEAM module and
 registered name. Successful CREATE publishes a complete generation set
 atomically; an existing searchable key rejects the whole set without a partial

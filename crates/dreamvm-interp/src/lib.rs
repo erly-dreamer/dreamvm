@@ -10122,13 +10122,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
             if let Some(bif_ref) = bif_table.lookup(&mod_name, &fun_name, closure.arity) {
+                let requires_committed_activation =
+                    static_bif_target_requires_wrapper(&bif_table, bif_ref, &mod_name);
+                let loaded_resource_call = if requires_committed_activation {
+                    ctx.as_deref().and_then(|c| {
+                        current_static_loaded_resource_call_route(&bif_table, bif_ref, &mod_name, c)
+                    })
+                } else {
+                    None
+                };
+                if requires_committed_activation && loaded_resource_call.is_none() {
+                    return Err(nif_not_loaded_exception());
+                }
                 // P6: the synchronous external-fun apply path dispatches directly
                 // (it can be reached outside the `dispatch_resolved_mfa` funnel via
-                // a native fun-apply callback), so guard the dispatch call. A
-                // static BIF has no Rustler resource authority: mask an active
-                // outer frame while it runs, without adding TLS writes when no
-                // such frame exists.
-                let outcome = dreamvm_resources::with_loaded_resource_call(None, || {
+                // a native fun-apply callback), so guard the dispatch call.
+                // Rustler entries consume the exact committed-current snapshot
+                // used for admission; ordinary static BIFs mask any outer
+                // Rustler frame.
+                let outcome = with_loaded_resource_call_route(loaded_resource_call, || {
                     self.dispatch_bif(bif_table.as_ref(), bif_ref, args)
                 });
                 return match outcome {
@@ -10194,8 +10206,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .process_bif_table
                     .lookup(&mod_name, &fun_name, closure.arity)
             {
-                let loaded_resource_call =
-                    external_fun_loaded_resource_call_route(c.process_bif_table, idx, &mod_name, c);
+                let requires_committed_activation =
+                    process_bif_target_requires_wrapper(c.process_bif_table, idx, &mod_name);
+                let loaded_resource_call = if requires_committed_activation {
+                    current_loaded_resource_call_route(c.process_bif_table, idx, &mod_name, c)
+                } else {
+                    None
+                };
+                if requires_committed_activation && loaded_resource_call.is_none() {
+                    return Err(nif_not_loaded_exception());
+                }
                 // P6: guard the synchronous external-fun process-BIF dispatch too.
                 return match with_caught_dispatch(|| {
                     with_loaded_resource_call_route(loaded_resource_call, || {
@@ -11528,16 +11548,13 @@ fn linked_resource_call_owner(
     (entry.native_impl == interception.native_impl).then_some(interception)
 }
 
-/// Require a marked Rustler dirty companion and the linked native owner of its
-/// stateless table slot before lending exact loaded-resource authority.
-fn linked_dirty_resource_call_owner(
+/// Require a Rustler-authored stateless slot and the linked native owner before
+/// lending exact loaded-resource authority.
+fn linked_static_resource_call_owner(
     bif_table: &dreamvm_bif_erlang::BifTable,
     bif: BifRef,
     module: &str,
 ) -> Option<&'static dreamvm_code_server::nif_interception::ModuleNifInterception> {
-    if !bif_table.is_rustler_dirty(bif) {
-        return None;
-    }
     let entry = bif_table.entry_view(bif)?;
     if entry.module != module
         || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
@@ -11558,11 +11575,50 @@ fn process_bif_target_requires_wrapper(
     let Some(entry) = process_bif_table.entry_view(idx) else {
         return false;
     };
-    if entry.module != module {
+    if entry.module != module
+        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+    {
         return false;
     }
     dreamvm_code_server::nif_interception::module_interception(module)
         .is_some_and(|interception| entry.native_impl == interception.native_impl)
+}
+
+/// Whether one exact stateless BIF slot belongs to a module-keyed Rustler
+/// declaration whose load transaction must commit before dispatch.
+fn static_bif_target_requires_wrapper(
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    bif: BifRef,
+    module: &str,
+) -> bool {
+    let Some(entry) = bif_table.entry_view(bif) else {
+        return false;
+    };
+    if entry.module != module
+        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+    {
+        return false;
+    }
+    dreamvm_code_server::nif_interception::module_interception(module)
+        .is_some_and(|interception| entry.native_impl == interception.native_impl)
+}
+
+/// OTP's observable when a NIF stub is entered before `load_nif/2` commits.
+fn nif_not_loaded_exception() -> Exception {
+    let atom = |name: &str| {
+        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+    };
+    let reason = atom("nif_not_loaded");
+    Exception::error(reason.clone())
+        .with_synthetic_top_frame(
+            atom("erlang"),
+            atom("nif_error"),
+            args_list_from_slice(std::slice::from_ref(&reason)),
+        )
+        .with_top_frame_error_info(Term::map_from_pairs(vec![(
+            atom("module"),
+            atom("erl_erts_errors"),
+        )]))
 }
 
 /// Whether dispatch-table presence is sufficient for a native wrapper call.
@@ -11601,14 +11657,14 @@ fn exact_loaded_resource_call_route(
 
 /// Resolve exact-generation resource authority for a marked dirty Rustler
 /// companion invoked from one known loaded module generation.
-fn exact_dirty_loaded_resource_call_route(
+fn exact_static_loaded_resource_call_route(
     bif_table: &dreamvm_bif_erlang::BifTable,
     bif: BifRef,
     target: &DreamModule,
     ctx: &ProcessBifCtx<'_>,
 ) -> Option<LoadedResourceCallRoute> {
     let interception =
-        linked_dirty_resource_call_owner(bif_table, bif, target.name.atom().as_str())?;
+        linked_static_resource_call_owner(bif_table, bif, target.name.atom().as_str())?;
     let local_node = ctx.table.local_node().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
@@ -11655,13 +11711,13 @@ fn current_loaded_resource_call_route(
 
 /// Resolve a cross-module dirty Rustler call against the code server's current
 /// generation.
-fn current_dirty_loaded_resource_call_route(
+fn current_static_loaded_resource_call_route(
     bif_table: &dreamvm_bif_erlang::BifTable,
     bif: BifRef,
     module: &str,
     ctx: &ProcessBifCtx<'_>,
 ) -> Option<LoadedResourceCallRoute> {
-    let interception = linked_dirty_resource_call_owner(bif_table, bif, module)?;
+    let interception = linked_static_resource_call_owner(bif_table, bif, module)?;
     let module_atom = ctx.atom_table.by_name(interception.module)?;
     let local_node = ctx.table.local_node().clone();
     let resources = {
@@ -11677,59 +11733,6 @@ fn current_dirty_loaded_resource_call_route(
         resources,
         local_node,
     ))
-}
-
-/// Select the exact executing generation for a same-module call and the target
-/// current generation for a cross-module call.
-fn mfa_loaded_resource_call_route(
-    process_bif_table: &ProcessBifTable,
-    idx: usize,
-    module: &str,
-    executing: &DreamModule,
-    ctx: &ProcessBifCtx<'_>,
-) -> Option<LoadedResourceCallRoute> {
-    if executing.name.atom().as_str() == module {
-        exact_loaded_resource_call_route(process_bif_table, idx, executing, ctx)
-    } else {
-        current_loaded_resource_call_route(process_bif_table, idx, module, ctx)
-    }
-}
-
-/// Select exact executing-generation authority for a same-module dirty call
-/// and current target-generation authority for a cross-module call.
-fn mfa_dirty_loaded_resource_call_route(
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    bif: BifRef,
-    module: &str,
-    executing: &DreamModule,
-    ctx: &ProcessBifCtx<'_>,
-) -> Option<LoadedResourceCallRoute> {
-    if executing.name.atom().as_str() == module {
-        exact_dirty_loaded_resource_call_route(bif_table, bif, executing, ctx)
-    } else {
-        current_dirty_loaded_resource_call_route(bif_table, bif, module, ctx)
-    }
-}
-
-/// External-fun re-entry is the one path that has no direct `DreamModule`
-/// argument for its caller. Reuse the innermost capability's exact generation
-/// only for the same linked target; a different module resolves current code.
-fn external_fun_loaded_resource_call_route(
-    process_bif_table: &ProcessBifTable,
-    idx: usize,
-    module: &str,
-    ctx: &ProcessBifCtx<'_>,
-) -> Option<LoadedResourceCallRoute> {
-    let interception = linked_resource_call_owner(process_bif_table, idx, module)?;
-    let local_node = ctx.table.local_node().clone();
-    if let Some(resources) = dreamvm_resources::current_loaded_resource_generation(module) {
-        return Some(LoadedResourceCallRoute::new(
-            interception,
-            resources,
-            local_node,
-        ));
-    }
-    current_loaded_resource_call_route(process_bif_table, idx, module, ctx)
 }
 
 fn with_loaded_resource_call_route<R>(
@@ -15127,11 +15130,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
+        let process_bif_index = self.bif_table.process_bif_index(bif);
+        let module_name = module.name.atom().as_str();
+        let requires_committed_activation = if let Some(idx) = process_bif_index {
+            let Some(ctx) = self.proc_ctx.as_deref() else {
+                return Err(InterpError::UnsupportedInstruction {
+                    opcode: 0,
+                    name: "nif_start_process_bif_without_context",
+                });
+            };
+            process_bif_target_requires_wrapper(ctx.process_bif_table, idx, module_name)
+        } else {
+            static_bif_target_requires_wrapper(self.bif_table, bif, module_name)
+        };
+        let loaded_resource_call = if requires_committed_activation {
+            self.proc_ctx.as_deref().and_then(|ctx| {
+                if let Some(idx) = process_bif_index {
+                    exact_loaded_resource_call_route(ctx.process_bif_table, idx, module, ctx)
+                } else {
+                    exact_static_loaded_resource_call_route(self.bif_table, bif, module, ctx)
+                }
+            })
+        } else {
+            None
+        };
+        if requires_committed_activation && loaded_resource_call.is_none() {
+            return Err(InterpError::Exception(nif_not_loaded_exception()));
+        }
+
         let arg_count = arity as usize;
         let args: Vec<Term> = (0..arg_count)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
-        let dispatch_result = if let Some(idx) = self.bif_table.process_bif_index(bif) {
+        let dispatch_result = if let Some(idx) = process_bif_index {
             let Some(ctx) = self.proc_ctx.as_mut() else {
                 return Err(InterpError::UnsupportedInstruction {
                     opcode: 0,
@@ -15139,8 +15170,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             };
             discard_pending_pdict_writes(self.process, ctx);
-            let loaded_resource_call =
-                exact_loaded_resource_call_route(ctx.process_bif_table, idx, module, ctx);
             let outcome = with_caught_dispatch(|| {
                 with_loaded_resource_call_route(loaded_resource_call, || {
                     dispatch_process_bif_with_args(idx, self.process, ctx, &args)
@@ -15156,9 +15185,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             outcome
         } else {
-            let loaded_resource_call = self.proc_ctx.as_deref().and_then(|ctx| {
-                exact_dirty_loaded_resource_call_route(self.bif_table, bif, module, ctx)
-            });
             match loaded_resource_call {
                 Some(route) => self.dispatch_bif_with_loaded_resource(bif, &args, route),
                 None => self.dispatch_bif(bif, &args),
@@ -22288,6 +22314,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .map(|idx| idx as usize)
                 .or_else(|| ctx.process_bif_table.lookup(module_name, func_name, arity));
             if let Some(idx) = process_bif_idx {
+                let requires_committed_activation =
+                    process_bif_target_requires_wrapper(ctx.process_bif_table, idx, module_name);
+                let loaded_resource_call = if requires_committed_activation {
+                    current_loaded_resource_call_route(ctx.process_bif_table, idx, module_name, ctx)
+                } else {
+                    None
+                };
+                if requires_committed_activation && loaded_resource_call.is_none() {
+                    return Handled(Err(InterpError::Exception(nif_not_loaded_exception())));
+                }
                 trace_dispatch(
                     trace_label,
                     module_name,
@@ -22303,13 +22339,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &self.process.x_regs[..arg_count],
                 );
                 discard_pending_pdict_writes(self.process, ctx);
-                let loaded_resource_call = mfa_loaded_resource_call_route(
-                    ctx.process_bif_table,
-                    idx,
-                    module_name,
-                    self.cur_module.as_ref(),
-                    ctx,
-                );
                 let result = with_loaded_resource_call_route(loaded_resource_call, || {
                     dispatch_process_bif_slot(idx, self.process, ctx, arg_count)
                 });
@@ -22738,6 +22767,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         debug_assert!(!self.is_maps_iterator_fun_order(module_name, func_name, arity));
         debug_assert!(!self.unicode_bif_defers_to_bytecode(module_name, func_name, arity));
+        let requires_committed_activation =
+            static_bif_target_requires_wrapper(self.bif_table, bif_ref, module_name);
+        let loaded_resource_call = if requires_committed_activation {
+            self.proc_ctx.as_deref().and_then(|ctx| {
+                current_static_loaded_resource_call_route(self.bif_table, bif_ref, module_name, ctx)
+            })
+        } else {
+            None
+        };
+        if requires_committed_activation && loaded_resource_call.is_none() {
+            return Err(InterpError::Exception(nif_not_loaded_exception()));
+        }
         if module_name == "erlang" && func_name == "++" && dest_arity == 2 && arity == 2 {
             return self.dispatch_static_append_call(
                 module_name,
@@ -22793,15 +22834,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_ctx,
             );
         }
-        let loaded_resource_call = self.proc_ctx.as_deref().and_then(|ctx| {
-            mfa_dirty_loaded_resource_call_route(
-                self.bif_table,
-                bif_ref,
-                module_name,
-                &self.cur_module,
-                ctx,
-            )
-        });
         let dispatch_result = match loaded_resource_call {
             Some(route) => self.dispatch_bif_with_loaded_resource(bif_ref, &args, route),
             None => self.dispatch_bif(bif_ref, &args),
@@ -33559,6 +33591,17 @@ mod tests {
     }
 
     #[rustler::nif]
+    fn rustler_activation_normal_probe() -> bool {
+        observe_loaded_resource_route();
+        true
+    }
+
+    #[rustler::nif(schedule = "DirtyCpu")]
+    fn rustler_activation_dirty_probe() -> bool {
+        true
+    }
+
+    #[rustler::nif]
     fn rustler_route_resource_new(value: i64) -> rustler::ResourceArc<RustlerRouteResource> {
         let resource = rustler::ResourceArc::new(RustlerRouteResource { value });
         RETAINED_RUSTLER_ROUTE_RESOURCES.with(|retained| {
@@ -33636,6 +33679,17 @@ mod tests {
         Ok(Term::atom(erly_symbols::Atom::known("true")))
     }
 
+    fn rustler_static_test_cost_metadata() -> dreamvm_error::BifCostMetadata {
+        dreamvm_error::BifCostMetadata::declared(
+            dreamvm_error::DeclaredBifCostProvenance::Default,
+            dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndBody,
+            dreamvm_error::BifSchedule::Normal,
+            dreamvm_error::NativeAuthoringSurface::Rustler,
+            dreamvm_error::DeclaredBifCostKind::Default,
+            None,
+        )
+    }
+
     fn attach_test_native_resources(
         code_server: &mut dreamvm_code_server::CodeServer,
         module: &DreamModule,
@@ -33704,7 +33758,7 @@ mod tests {
         })
     }
 
-    fn dispatch_test_loaded_resource_process_bif(
+    fn dispatch_test_exact_loaded_resource_process_bif(
         process_bif_table: &ProcessBifTable,
         idx: usize,
         module: &str,
@@ -33713,7 +33767,8 @@ mod tests {
         ctx: &mut ProcessBifCtx<'_>,
         args: &[Term],
     ) -> NativeOutcome {
-        let route = mfa_loaded_resource_call_route(process_bif_table, idx, module, executing, ctx);
+        assert_eq!(executing.name.atom().as_str(), module);
+        let route = exact_loaded_resource_call_route(process_bif_table, idx, executing, ctx);
         with_loaded_resource_call_route(route, || {
             dispatch_process_bif_with_args(idx, process, ctx, args)
         })
@@ -33913,15 +33968,80 @@ mod tests {
             Some(ProcessBifKind::Env)
         );
 
+        let local_consume = atom_table.intern("local_consume").expect("function atom");
+        let function = module
+            .functions
+            .iter()
+            .find(|function: &&FunctionIr| function.name == local_consume && function.arity == 1)
+            .expect("local_consume/1 export");
         let mut code_server = dreamvm_code_server::CodeServer::new();
         assert_eq!(
             code_server.load_module(Arc::clone(&module), module_info.clone()),
             dreamvm_code_server::LoadResult::Loaded,
         );
-        let expected_resources = attach_test_native_resources(&mut code_server, &module);
         let code_server = Arc::new(Mutex::new(code_server));
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let pre_activation_caller = process_table.spawn(SpawnOpts::default());
+        let mut pre_activation = Process::new(Pid::new(pre_activation_caller));
+        pre_activation.dispatch_module = Some(Arc::clone(&module));
+        pre_activation.x_regs[0] = Term::int(1);
+        pre_activation.ip = module
+            .label_offsets
+            .get(&function.entry)
+            .copied()
+            .expect("local_consume/1 entry label");
+        take_loaded_resource_route_observation();
+        take_loaded_resource_route_invocations();
+        let mut pre_activation_ctx =
+            ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        pre_activation_ctx.code_server = Some(Arc::clone(&code_server));
+        let pre_activation_error = dispatch_loop::<LatencyPolicy>(
+            &mut pre_activation,
+            &module,
+            &bif_table,
+            Some(&mut pre_activation_ctx),
+            false,
+        )
+        .expect_err("a local Rustler NIF must not run before load_nif commits");
+        let InterpError::Exception(pre_activation_exception) = pre_activation_error else {
+            panic!(
+                "pre-activation local Rustler NIF must raise nif_not_loaded, got \
+                 {pre_activation_error:?}"
+            );
+        };
+        assert!(matches!(
+            pre_activation_exception.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "nif_not_loaded"
+        ));
+        let (frame_module, frame_function, frame_args) = pre_activation_exception
+            .synthetic_top_frame
+            .as_deref()
+            .expect("nif_not_loaded must retain the erlang:nif_error/1 frame");
+        assert!(matches!(
+            frame_module.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "erlang"
+        ));
+        assert!(matches!(
+            frame_function.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "nif_error"
+        ));
+        assert_eq!(
+            frame_args,
+            &args_list_from_slice(std::slice::from_ref(&pre_activation_exception.value))
+        );
+        assert_eq!(
+            take_loaded_resource_route_invocations(),
+            0,
+            "the rejected call must not enter the Rustler body"
+        );
+        assert!(take_loaded_resource_route_observation().is_none());
+        drop(pre_activation_ctx);
+
+        let expected_resources = {
+            let mut server = code_server.lock().unwrap();
+            attach_test_native_resources(&mut server, &module)
+        };
         let caller = process_table.spawn(SpawnOpts::default());
         let mut process = Process::new(Pid::new(caller));
         // Mirror Scheduler::run_one's first-slot ownership handoff. The
@@ -33929,12 +34049,6 @@ mod tests {
         // attachments remain distinguishable after an upgrade.
         process.dispatch_module = Some(Arc::clone(&module));
         process.x_regs[0] = Term::int(1);
-        let local_consume = atom_table.intern("local_consume").expect("function atom");
-        let function = module
-            .functions
-            .iter()
-            .find(|function: &&FunctionIr| function.name == local_consume && function.arity == 1)
-            .expect("local_consume/1 export");
         process.ip = module
             .label_offsets
             .get(&function.entry)
@@ -34178,10 +34292,10 @@ mod tests {
         assert_eq!(observed.local_node(), &expected_local_node);
     }
 
-    /// Process-BIF wrapper policy follows the interception's exact native
-    /// owner, including non-Rustler slots that share the intercepted module.
+    /// Process-BIF wrapper policy marks only the exact Rustler-authored owner;
+    /// a DREAM-native slot stays independent even in the intercepted module.
     #[test]
-    fn process_bif_wrapper_policy_uses_exact_native_owner() {
+    fn process_bif_wrapper_policy_keeps_dream_native_slot_independent() {
         let table = ProcessBifTable::new();
         let rustler = table
             .lookup(__DREAM_RUSTLER_MODULE, "rustler_consume_timeslice", 1)
@@ -34202,7 +34316,7 @@ mod tests {
             rustler,
             __DREAM_RUSTLER_MODULE,
         ));
-        assert!(process_bif_target_requires_wrapper(
+        assert!(!process_bif_target_requires_wrapper(
             &table,
             same_module_dream_env,
             __DREAM_RUSTLER_MODULE,
@@ -34222,6 +34336,486 @@ mod tests {
         assert!(native_wrapper_dispatch_ready(true, Some(true)));
         assert!(!native_wrapper_dispatch_ready(true, Some(false)));
         assert!(!native_wrapper_dispatch_ready(false, Some(true)));
+    }
+
+    #[test]
+    fn module_keyed_wrapper_policy_marks_exact_static_dirty_and_env_owner() {
+        let mut table = BifTable::new();
+        let dirty = table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_activation_dirty_probe", 0)
+            .expect("dirty Rustler probe");
+        table.extend_entries([
+            dreamvm_error::BifRegistration::manual(
+                __DREAM_RUSTLER_MODULE,
+                "owned_static_normal_probe",
+                0,
+                1,
+                bif_test_static_resource_scope_probe_shim,
+                rustler_static_test_cost_metadata(),
+                env!("CARGO_PKG_NAME"),
+                "interp::tests",
+            ),
+            dreamvm_error::BifRegistration::manual(
+                __DREAM_RUSTLER_MODULE,
+                "foreign_native_probe",
+                0,
+                1,
+                bif_test_static_resource_scope_probe_shim,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "foreign-native-owner",
+                "interp::tests",
+            ),
+            dreamvm_error::BifRegistration::manual(
+                __DREAM_RUSTLER_MODULE,
+                "same_owner_dream_probe",
+                0,
+                1,
+                bif_test_static_resource_scope_probe_shim,
+                dreamvm_error::BifCostMetadata::legacy(),
+                env!("CARGO_PKG_NAME"),
+                "interp::tests",
+            ),
+        ]);
+        let normal = table
+            .lookup(__DREAM_RUSTLER_MODULE, "owned_static_normal_probe", 0)
+            .expect("owned static normal probe");
+        let foreign = table
+            .lookup(__DREAM_RUSTLER_MODULE, "foreign_native_probe", 0)
+            .expect("foreign same-module probe");
+        let same_owner_dream = table
+            .lookup(__DREAM_RUSTLER_MODULE, "same_owner_dream_probe", 0)
+            .expect("same-owner DREAM-native probe");
+        let process_table = ProcessBifTable::new();
+        let env = process_table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_activation_normal_probe", 0)
+            .expect("normal Rustler Env probe");
+
+        assert!(table.is_rustler_dirty(dirty));
+        assert!(static_bif_target_requires_wrapper(
+            &table,
+            normal,
+            __DREAM_RUSTLER_MODULE,
+        ));
+        assert!(static_bif_target_requires_wrapper(
+            &table,
+            dirty,
+            __DREAM_RUSTLER_MODULE,
+        ));
+        assert!(!static_bif_target_requires_wrapper(
+            &table,
+            foreign,
+            __DREAM_RUSTLER_MODULE,
+        ));
+        assert!(!static_bif_target_requires_wrapper(
+            &table,
+            same_owner_dream,
+            __DREAM_RUSTLER_MODULE,
+        ));
+        assert!(process_bif_target_requires_wrapper(
+            &process_table,
+            env,
+            __DREAM_RUSTLER_MODULE,
+        ));
+
+        table.require_wrapper_module_owner(__DREAM_RUSTLER_MODULE, env!("CARGO_PKG_NAME"));
+        assert!(table.requires_wrapper(normal));
+        assert!(table.requires_wrapper(dirty));
+        assert!(
+            !table.requires_wrapper(foreign),
+            "a different native owner sharing the module must remain independent"
+        );
+        assert!(
+            !table.requires_wrapper(same_owner_dream),
+            "a DREAM-native BIF from the declaring crate must remain independent"
+        );
+    }
+
+    #[test]
+    fn exact_module_activation_rejects_veto_foreign_vm_and_unready_replacement() {
+        use dreamvm_code_server::ModuleNifLoadResult;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut bif_table = BifTable::new();
+        bif_table.extend_process_bif_resolver();
+        bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
+            __DREAM_RUSTLER_MODULE,
+            "owned_static_normal_probe",
+            0,
+            1,
+            bif_test_static_resource_scope_probe_shim,
+            rustler_static_test_cost_metadata(),
+            env!("CARGO_PKG_NAME"),
+            "interp::tests",
+        )]);
+        bif_table.require_wrapper_module_owner(__DREAM_RUSTLER_MODULE, env!("CARGO_PKG_NAME"));
+        let normal = bif_table
+            .lookup(__DREAM_RUSTLER_MODULE, "owned_static_normal_probe", 0)
+            .expect("owned static normal probe");
+        let dirty = bif_table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_activation_dirty_probe", 0)
+            .expect("dirty Rustler probe");
+        let process_bif_table = ProcessBifTable::new();
+        let process_idx = process_bif_table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_activation_normal_probe", 0)
+            .expect("Rustler Env probe");
+
+        let (target, target_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [31; 16]);
+        let (replacement, replacement_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [32; 16]);
+        let (foreign_target, foreign_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [41; 16]);
+        let mut server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            server.load_module(Arc::clone(&target), target_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let server = Arc::new(Mutex::new(server));
+
+        let driver_name = atom_table
+            .intern("rustler_activation_driver")
+            .expect("driver module atom");
+        let driver = DreamModule::with_defaults(
+            driver_name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let pid = process_table.spawn(SpawnOpts::default());
+        let mut process = Process::new(Pid::new(pid));
+        process.bif_table = Some(Arc::new(bif_table.clone()));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&server));
+        ctx.module_table = Some(Arc::new(std::collections::HashMap::from([(
+            target.name.clone(),
+            Arc::clone(&target),
+        )])));
+
+        assert!(
+            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
+                .is_none()
+        );
+        let mut same_module_dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &target, &bif_table, Some(&mut ctx));
+        for (function, static_bif, process_bif) in [
+            ("owned_static_normal_probe", Some(normal), None),
+            ("rustler_activation_dirty_probe", Some(dirty), None),
+            (
+                "rustler_activation_normal_probe",
+                None,
+                Some(process_idx as u32),
+            ),
+        ] {
+            take_loaded_resource_route_observation();
+            take_loaded_resource_route_invocations();
+            let MfaDispatchOutcome::Handled(Err(InterpError::Exception(error))) =
+                same_module_dispatcher.dispatch_resolved_mfa(
+                    __DREAM_RUSTLER_MODULE,
+                    function,
+                    0,
+                    DispatchSite::CallExt,
+                    static_bif,
+                    process_bif,
+                )
+            else {
+                panic!("unactivated same-module {function} must raise");
+            };
+            assert!(matches!(
+                error.value.view(),
+                ReprView::Atom(atom) if atom.atom().as_str() == "nif_not_loaded"
+            ));
+            assert_eq!(
+                take_loaded_resource_route_invocations(),
+                0,
+                "unactivated same-module {function} must not enter its body"
+            );
+            assert!(take_loaded_resource_route_observation().is_none());
+        }
+        drop(same_module_dispatcher);
+
+        for (function, context) in [
+            (
+                "owned_static_normal_probe",
+                "unactivated static normal external fun",
+            ),
+            (
+                "rustler_activation_dirty_probe",
+                "unactivated dirty external fun",
+            ),
+            (
+                "rustler_activation_normal_probe",
+                "unactivated Env external fun",
+            ),
+        ] {
+            let fun = resource_route_external_fun(&atom_table, __DREAM_RUSTLER_MODULE, function, 0);
+            take_loaded_resource_route_observation();
+            take_loaded_resource_route_invocations();
+            let error = process
+                .apply_fun_inner(&fun, &[], Some(&mut ctx))
+                .expect_err(context);
+            assert!(
+                matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "nif_not_loaded"),
+                "{context} must raise nif_not_loaded, got {:?}",
+                error.value
+            );
+            assert_eq!(
+                take_loaded_resource_route_invocations(),
+                0,
+                "{context} must not enter its native body"
+            );
+            assert!(take_loaded_resource_route_observation().is_none());
+        }
+        let dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &driver, &bif_table, Some(&mut ctx));
+        for (bif, function) in [
+            (normal, "owned_static_normal_probe"),
+            (dirty, "rustler_activation_dirty_probe"),
+        ] {
+            assert!(
+                dispatcher
+                    .native_target_needs_autoload(
+                        __DREAM_RUSTLER_MODULE,
+                        function,
+                        0,
+                        Some(bif),
+                        None,
+                    )
+                    .is_some(),
+                "unactivated {function} must route through its BEAM wrapper"
+            );
+        }
+        assert!(
+            dispatcher
+                .native_target_needs_autoload(
+                    __DREAM_RUSTLER_MODULE,
+                    "rustler_activation_normal_probe",
+                    0,
+                    None,
+                    Some(process_idx as u32),
+                )
+                .is_some(),
+            "unactivated Env NIF must route through its BEAM wrapper"
+        );
+        drop(dispatcher);
+
+        let veto = {
+            let mut server = server.lock().unwrap();
+            let ModuleNifLoadResult::Started(veto) = server.begin_module_nif_load(&target) else {
+                panic!("first activation attempt must start");
+            };
+            veto
+        };
+        server
+            .lock()
+            .unwrap()
+            .finalize_module_nif_load(veto, None)
+            .expect("a callback veto must roll back cleanly");
+        assert!(
+            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
+                .is_none()
+        );
+
+        let target_resources = {
+            let mut server = server.lock().unwrap();
+            attach_test_native_resources(&mut server, &target)
+        };
+        assert!(
+            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
+                .is_some()
+        );
+        let normal_fun = resource_route_external_fun(
+            &atom_table,
+            __DREAM_RUSTLER_MODULE,
+            "rustler_activation_normal_probe",
+            0,
+        );
+        take_loaded_resource_route_observation();
+        take_loaded_resource_route_invocations();
+        let normal_result = process
+            .apply_fun_inner(&normal_fun, &[], Some(&mut ctx))
+            .expect("committed Env external fun");
+        assert!(matches!(
+            normal_result.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "true"
+        ));
+        let observed = take_loaded_resource_route_observation()
+            .expect("committed Env external fun capability");
+        assert!(Arc::ptr_eq(observed.resources(), &target_resources));
+        assert_eq!(take_loaded_resource_route_invocations(), 1);
+
+        let dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &driver, &bif_table, Some(&mut ctx));
+        for (bif, function) in [
+            (normal, "owned_static_normal_probe"),
+            (dirty, "rustler_activation_dirty_probe"),
+        ] {
+            assert!(
+                dispatcher
+                    .native_target_needs_autoload(
+                        __DREAM_RUSTLER_MODULE,
+                        function,
+                        0,
+                        Some(bif),
+                        None,
+                    )
+                    .is_none(),
+                "committed {function} must dispatch natively"
+            );
+        }
+        drop(dispatcher);
+
+        let mut foreign_server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            foreign_server.load_module(Arc::clone(&foreign_target), foreign_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let foreign_server = Arc::new(Mutex::new(foreign_server));
+        ctx.code_server = Some(Arc::clone(&foreign_server));
+        assert!(
+            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
+                .is_none(),
+            "another VM's committed same-name generation is not authority for this Arc"
+        );
+
+        // The loaded-resource call stack is thread-local, and trusted native
+        // code may synchronously enter another DREAM VM on the same thread.
+        // VM 1's exact capability must neither activate VM 2 nor become VM 2's
+        // resource route merely because the BEAM module name matches.
+        let local_node = ctx.table.local_node().clone();
+        let foreign_unready = dreamvm_resources::with_loaded_resource_call(
+            Some(dreamvm_resources::LoadedResourceCallCapability::new(
+                __DREAM_RUSTLER_MODULE,
+                Arc::clone(&target_resources),
+                local_node.clone(),
+            )),
+            || process.apply_fun_inner(&normal_fun, &[], Some(&mut ctx)),
+        )
+        .expect_err("an outer VM capability must not activate an inner VM");
+        assert!(matches!(
+            foreign_unready.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "nif_not_loaded"
+        ));
+        assert_eq!(
+            take_loaded_resource_route_invocations(),
+            0,
+            "the cross-VM rejection must happen before the native body"
+        );
+
+        let foreign_resources = {
+            let mut server = foreign_server.lock().unwrap();
+            attach_test_native_resources(&mut server, &foreign_target)
+        };
+        assert!(
+            exact_loaded_resource_call_route(
+                &process_bif_table,
+                process_idx,
+                &foreign_target,
+                &ctx,
+            )
+            .is_some()
+        );
+        take_loaded_resource_route_observation();
+        take_loaded_resource_route_invocations();
+        let foreign_ready = dreamvm_resources::with_loaded_resource_call(
+            Some(dreamvm_resources::LoadedResourceCallCapability::new(
+                __DREAM_RUSTLER_MODULE,
+                Arc::clone(&target_resources),
+                local_node,
+            )),
+            || process.apply_fun_inner(&normal_fun, &[], Some(&mut ctx)),
+        )
+        .expect("the activated inner VM must select its own generation");
+        assert!(matches!(
+            foreign_ready.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "true"
+        ));
+        assert!(Arc::ptr_eq(
+            take_loaded_resource_route_observation()
+                .expect("inner VM resource route")
+                .resources(),
+            &foreign_resources
+        ));
+        assert_eq!(take_loaded_resource_route_invocations(), 1);
+
+        ctx.code_server = Some(Arc::clone(&server));
+        assert_eq!(
+            server
+                .lock()
+                .unwrap()
+                .load_module(Arc::clone(&replacement), replacement_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        assert!(
+            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
+                .is_some(),
+            "the retained old generation keeps its committed authority"
+        );
+        assert!(
+            exact_loaded_resource_call_route(&process_bif_table, process_idx, &replacement, &ctx)
+                .is_none(),
+            "the replacement cannot borrow the old generation's activation"
+        );
+        let retained_resources = server
+            .lock()
+            .unwrap()
+            .module_nif_resources(&target)
+            .expect("retained-old resources");
+        assert!(Arc::ptr_eq(&retained_resources, &target_resources));
+
+        // `dispatch_resolved_mfa` handles fully-qualified call/apply forms.
+        // Even when the caller still executes old same-module code, OTP sends
+        // that call to current code rather than the retained old generation.
+        take_loaded_resource_route_observation();
+        take_loaded_resource_route_invocations();
+        let mut old_caller =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &target, &bif_table, Some(&mut ctx));
+        let MfaDispatchOutcome::Handled(Err(InterpError::Exception(unready_current))) = old_caller
+            .dispatch_resolved_mfa(
+                __DREAM_RUSTLER_MODULE,
+                "rustler_activation_normal_probe",
+                0,
+                DispatchSite::CallExt,
+                None,
+                Some(process_idx as u32),
+            )
+        else {
+            panic!("an old caller's qualified MFA must reject unready current code");
+        };
+        assert!(matches!(
+            unready_current.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "nif_not_loaded"
+        ));
+        assert_eq!(take_loaded_resource_route_invocations(), 0);
+        assert!(take_loaded_resource_route_observation().is_none());
+        drop(old_caller);
+
+        server.lock().unwrap().remove_old(target.name.atom());
+        let replacement_resources = {
+            let mut server = server.lock().unwrap();
+            attach_test_native_resources(&mut server, &replacement)
+        };
+        let mut old_caller =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &target, &bif_table, Some(&mut ctx));
+        take_loaded_resource_route_observation();
+        assert!(matches!(
+            old_caller.dispatch_resolved_mfa(
+                __DREAM_RUSTLER_MODULE,
+                "rustler_activation_normal_probe",
+                0,
+                DispatchSite::CallExt,
+                None,
+                Some(process_idx as u32),
+            ),
+            MfaDispatchOutcome::Handled(Ok(_))
+        ));
+        assert!(Arc::ptr_eq(
+            take_loaded_resource_route_observation()
+                .expect("old caller must receive current resources")
+                .resources(),
+            &replacement_resources
+        ));
     }
 
     #[test]
@@ -34267,13 +34861,11 @@ mod tests {
         );
     }
 
-    /// Exact current and retained-old calls use their own committed set, while
-    /// a cross-module call selects the target's current generation. The same
-    /// rules hold when a native body synchronously re-enters through an
-    /// external `fun M:F/A`: the same target consumes the old-generation top
-    /// frame and a different target resolves current code.
+    /// Local interception keeps exact-generation authority, while every
+    /// fully-qualified MFA and named external fun resolves current code even
+    /// when old same-module code or a retained-old native frame initiated it.
     #[test]
-    fn loaded_resource_routes_current_old_and_cross_module_generations() {
+    fn loaded_resource_routes_local_exact_and_external_current_generations() {
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
         let atom_table = Arc::new(make_atom_table());
@@ -34332,8 +34924,6 @@ mod tests {
             resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [2; 16]);
         let (cross, cross_info) =
             resource_route_module(&atom_table, DREAM_RUSTLER_CROSS_RESOURCE_MODULE, [3; 16]);
-        let (mismatched_owner, _) =
-            resource_route_module(&atom_table, DREAM_RUSTLER_MISMATCHED_OWNER_MODULE, [4; 16]);
         let mut code_server = dreamvm_code_server::CodeServer::new();
         assert_eq!(
             code_server.load_module(Arc::clone(&current), current_info),
@@ -34357,31 +34947,18 @@ mod tests {
 
         take_loaded_resource_route_observation();
         set_loaded_resource_lock_probe(Some(Arc::clone(&code_server)));
-        let current_route = mfa_loaded_resource_call_route(
+        let current_route = current_loaded_resource_call_route(
             &process_bif_table,
             primary_idx,
             __DREAM_RUSTLER_MODULE,
-            &current,
             &ctx,
-        );
-        assert!(matches!(
-            with_loaded_resource_call_route(current_route, || {
-                dispatch_process_bif_with_args(primary_idx, &mut process, &mut ctx, &[Term::int(1)])
-            }),
-            NativeOutcome::Return(_)
-        ));
-        let observed_current =
-            take_loaded_resource_route_observation().expect("current generation call capability");
-        assert!(Arc::ptr_eq(
-            observed_current.resources(),
-            &current_resources,
-        ));
-        assert_eq!(observed_current.local_node(), &expected_local_node);
-        set_loaded_resource_lock_probe(None);
+        )
+        .expect("committed-current admission snapshot");
 
-        // Replacing code moves the resource-bearing generation to old. The
-        // replacement intentionally has no NIF binding: an exact old frame
-        // must still select the retained old set rather than target current.
+        // Deterministically transition the registry after dispatch selected
+        // current code but before the native body enters. The owned route is
+        // both admission and resource authority, so it must retain generation
+        // A rather than re-resolving unactivated generation B.
         assert_eq!(
             code_server
                 .lock()
@@ -34389,14 +34966,25 @@ mod tests {
                 .load_module(Arc::clone(&replacement), replacement_info),
             dreamvm_code_server::LoadResult::Upgraded,
         );
+        let current_outcome = with_loaded_resource_call_route(Some(current_route), || {
+            dispatch_process_bif_with_args(primary_idx, &mut process, &mut ctx, &[Term::int(1)])
+        });
+        set_loaded_resource_lock_probe(None);
+        assert!(matches!(current_outcome, NativeOutcome::Return(_)));
+        let observed_current =
+            take_loaded_resource_route_observation().expect("current generation call capability");
+        assert!(Arc::ptr_eq(
+            observed_current.resources(),
+            &current_resources,
+        ));
+        assert_eq!(observed_current.local_node(), &expected_local_node);
+
+        // The transition moved the resource-bearing generation to old. A true
+        // local NIF interception keeps exact old authority, but a fresh
+        // fully-qualified resolution sees the unactivated current code.
         take_loaded_resource_route_observation();
-        let old_route = mfa_loaded_resource_call_route(
-            &process_bif_table,
-            primary_idx,
-            __DREAM_RUSTLER_MODULE,
-            &current,
-            &ctx,
-        );
+        let old_route =
+            exact_loaded_resource_call_route(&process_bif_table, primary_idx, &current, &ctx);
         assert!(matches!(
             with_loaded_resource_call_route(old_route, || {
                 dispatch_process_bif_with_args(primary_idx, &mut process, &mut ctx, &[Term::int(1)])
@@ -34409,13 +34997,22 @@ mod tests {
                 .resources(),
             &current_resources,
         ));
+        assert!(
+            current_loaded_resource_call_route(
+                &process_bif_table,
+                primary_idx,
+                __DREAM_RUSTLER_MODULE,
+                &ctx,
+            )
+            .is_none(),
+            "a fully-qualified call must not borrow retained-old resources"
+        );
 
         take_loaded_resource_route_observation();
-        let cross_route = mfa_loaded_resource_call_route(
+        let cross_route = current_loaded_resource_call_route(
             &process_bif_table,
             cross_idx,
             DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
-            &current,
             &ctx,
         );
         assert!(matches!(
@@ -34440,23 +35037,14 @@ mod tests {
             expected_local_node.clone(),
         );
         dreamvm_resources::with_loaded_resource_call(Some(outer_capability), || {
-            for (idx, module, executing) in [
-                (dream_env_idx, __DREAM_RUSTLER_MODULE, current.as_ref()),
-                (
-                    mismatched_owner_idx,
-                    DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
-                    mismatched_owner.as_ref(),
-                ),
+            for (idx, module) in [
+                (dream_env_idx, __DREAM_RUSTLER_MODULE),
+                (mismatched_owner_idx, DREAM_RUSTLER_MISMATCHED_OWNER_MODULE),
             ] {
                 take_loaded_resource_route_observation();
                 take_loaded_resource_route_invocations();
-                let route = mfa_loaded_resource_call_route(
-                    &process_bif_table,
-                    idx,
-                    module,
-                    executing,
-                    &ctx,
-                );
+                let route =
+                    current_loaded_resource_call_route(&process_bif_table, idx, module, &ctx);
                 assert!(route.is_none());
                 assert!(matches!(
                     with_loaded_resource_call_route(route, || {
@@ -34490,9 +35078,9 @@ mod tests {
             ));
         });
 
-        // The synchronous external-fun path has no DreamModule argument. Its
-        // same-target call therefore consumes the exact old top frame even
-        // though the code server now has a different current generation.
+        // A named external fun is a fully-qualified call. An old same-module
+        // native frame therefore cannot lend it activation while current code
+        // is unready.
         let same_target_fun = resource_route_external_fun(
             &atom_table,
             __DREAM_RUSTLER_MODULE,
@@ -34500,6 +35088,7 @@ mod tests {
             1,
         );
         take_loaded_resource_route_observation();
+        take_loaded_resource_route_invocations();
         let same_target_result = dreamvm_resources::with_loaded_resource_call(
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
@@ -34508,12 +35097,53 @@ mod tests {
             )),
             || process.apply_fun_inner(&same_target_fun, &[Term::int(1)], Some(&mut ctx)),
         );
-        assert!(same_target_result.is_ok());
+        let same_target_error =
+            same_target_result.expect_err("named external fun must target unready current code");
+        assert!(matches!(
+            same_target_error.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "nif_not_loaded"
+        ));
+        assert_eq!(
+            take_loaded_resource_route_invocations(),
+            0,
+            "current-code rejection must happen before the old native body"
+        );
+        assert!(take_loaded_resource_route_observation().is_none());
+
+        // Once the replacement itself commits, both the old caller's
+        // fully-qualified dispatch and the named external fun select its
+        // resource generation, never the retained thread-local one.
+        code_server.lock().unwrap().remove_old(current.name.atom());
+        let replacement_resources = {
+            let mut server = code_server.lock().unwrap();
+            attach_test_native_resources(&mut server, &replacement)
+        };
+        take_loaded_resource_route_observation();
+        let current_from_old_caller = current_loaded_resource_call_route(
+            &process_bif_table,
+            primary_idx,
+            __DREAM_RUSTLER_MODULE,
+            &ctx,
+        )
+        .expect("activated replacement route");
+        assert!(Arc::ptr_eq(
+            current_from_old_caller.capability.resources(),
+            &replacement_resources
+        ));
+        let current_external_result = dreamvm_resources::with_loaded_resource_call(
+            Some(dreamvm_resources::LoadedResourceCallCapability::new(
+                __DREAM_RUSTLER_MODULE,
+                Arc::clone(&current_resources),
+                ctx.table.local_node().clone(),
+            )),
+            || process.apply_fun_inner(&same_target_fun, &[Term::int(1)], Some(&mut ctx)),
+        );
+        assert!(current_external_result.is_ok());
         assert!(Arc::ptr_eq(
             take_loaded_resource_route_observation()
-                .expect("same-target external-fun capability")
+                .expect("named external fun current capability")
                 .resources(),
-            &current_resources,
+            &replacement_resources,
         ));
 
         let cross_target_fun = resource_route_external_fun(
@@ -34592,7 +35222,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         macro_rules! dispatch_resource {
             ($idx:expr, $executing:expr, $process:expr, $ctx:expr, $args:expr) => {
-                dispatch_test_loaded_resource_process_bif(
+                dispatch_test_exact_loaded_resource_process_bif(
                     &process_bif_table,
                     $idx,
                     __DREAM_RUSTLER_MODULE,
@@ -34730,11 +35360,11 @@ mod tests {
             )),
             || process.apply_fun_inner(&read_fun, std::slice::from_ref(&old_term), Some(&mut ctx)),
         )
-        .expect("same-target old external-fun decode");
-        assert_int(
-            &external_old_read,
-            41,
-            "same-target old external-fun decode",
+        .expect_err("named external fun must resolve the unactivated replacement");
+        assert!(
+            matches!(external_old_read.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "nif_not_loaded"),
+            "named external fun must raise nif_not_loaded, got {:?}",
+            external_old_read.value
         );
 
         // Purging makes the old type unsearchable, but the BEAM term and the

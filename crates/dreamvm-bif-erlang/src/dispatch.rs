@@ -640,6 +640,34 @@ impl BifTable {
         }
     }
 
+    /// Mark Rustler-authored BIFs owned by one native crate and module as
+    /// wrapper-required.
+    ///
+    /// Rustler's `init!` compatibility declaration is module-keyed, but a
+    /// different linked crate may register a DREAM-native BIF under the same
+    /// BEAM module. Runtime assembly uses this exact-owner form so the Rustler
+    /// load transaction gates only the declaring crate's Rustler functions.
+    /// DREAM-native BIFs emitted by that same crate remain independent.
+    #[doc(hidden)]
+    pub fn require_wrapper_module_owner(&mut self, module: &str, native_impl: &str) {
+        self.wrapper_required_bifs
+            .resize(self.entries.len() + self.ext.len(), 0);
+        for ((registered_module, _, _), bif) in &self.by_mfa {
+            if registered_module != module {
+                continue;
+            }
+            let Some(entry) = self.entry_view(*bif) else {
+                continue;
+            };
+            if entry.native_impl == native_impl
+                && entry.cost_metadata.authoring_surface
+                    == dreamvm_error::NativeAuthoringSurface::Rustler
+            {
+                self.wrapper_required_bifs[bif.index() as usize] = 1;
+            }
+        }
+    }
+
     /// Whether `bif` requires its unchanged BEAM wrapper to load first.
     #[inline]
     pub fn requires_wrapper(&self, bif: BifRef) -> bool {

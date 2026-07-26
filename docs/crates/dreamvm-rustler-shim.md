@@ -101,6 +101,19 @@ and `apply/3` reports `bad_lib`. Resource-only and callback-only declarations
 are valid; a bare empty `init!` still fails the load. The basename-keyed
 path and its verified version ranges are untouched.
 
+Link-time registration is not dispatch authority. The canonical VM builder
+marks only Rustler-authored functions owned by the `init!` declaration's exact
+native crate and module; DREAM-native functions in that crate remain
+independent. Local NIF interception, ordinary MFA dispatch, and synchronous
+external-fun re-entry verify activation before they decode arguments or enter
+the body. A true local interception uses its exact current or retained-old
+generation. Fully-qualified MFAs and named external funs always use committed
+current code, even when old same-module code initiated the call. One owned
+registry snapshot supplies both admission and body authority. Vetoed loads,
+unactivated replacements, same-named foreign module objects, and same-named
+modules in another in-process VM raise OTP-shaped `nif_not_loaded` rather than
+borrowing an active generation.
+
 ## Type surface
 
 Shipped (the common performance-NIF profile the ported NIFs use):

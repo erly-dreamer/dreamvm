@@ -159,8 +159,7 @@ pub use error::ResourceError;
 /// [`ResourceOwner`] explicitly instead of consulting ambient call state.
 #[doc(hidden)]
 pub use loaded_resource_call::{
-    LoadedResourceCallCapability, current_loaded_resource_call, current_loaded_resource_generation,
-    with_loaded_resource_call,
+    LoadedResourceCallCapability, current_loaded_resource_call, with_loaded_resource_call,
 };
 pub use native_message_inbox::{NativeMessageInbox, PidMessage};
 pub use native_panic::{

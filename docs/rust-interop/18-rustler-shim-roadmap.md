@@ -67,6 +67,22 @@ callback under the compatibility runtime locks audited there. Its comparison
 is a path-and-ownership result backed by existing component instruments, not a
 universal Rustler/native latency ratio.
 
+The completed security-surface audit uses the same exact-owner boundary for
+static normal, dirty, and process-aware registrations. Local wrapper
+interception, shared MFA dispatch, and synchronous external-fun re-entry all
+reject before decoding or entering an unactivated body. Activation and
+resource authority belong to the declaring crate's module generation in one
+code server. Local interception retains exact current-or-old authority, while
+fully-qualified MFAs and named external funs select committed current code. A
+single owned registry snapshot decides admission and supplies the resource
+capability, so reload cannot mix generations between those stages. A vetoed or
+replacement generation and a same-named module in another in-process VM cannot
+borrow an active thread-local generation. The facade audit and compile-fail
+corpus keep raw C modules, dynamic resource calls, handleless environments,
+worker spawners, and private runtime crates outside supported application
+source. These are correctness and accidental-authority boundaries for trusted
+in-process Rust, not a sandbox claim.
+
 Every row uses one of three current states:
 
 - **supported** -- the upstream source shape compiles unchanged and the

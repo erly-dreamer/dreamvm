@@ -333,12 +333,17 @@ callback execution outside the registry lock.
 
 Normal linked-native calls consume that exact lookup as a short code-server
 read transaction. The interpreter validates the process-BIF native owner,
-selects the exact executing generation for same-module calls or the target's
-current generation for cross-module calls, and clones the immutable set under
-the registry lock. The lock is released before the call environment is built
-or user native code runs. A synchronous external-fun call back into the same
-linked module may reuse the top loaded-call frame's already-resolved exact set;
-it does not consult a process-global or last-VM cache.
+selects the exact executing generation only for a true module-local
+interception, and clones the immutable set under the registry lock. Fully
+qualified MFA calls and named external funs always select the target's current
+generation, including calls originating in old same-module code. The lock is
+released before the call environment is built or user native code runs. That
+one owned snapshot is both activation admission and the resource capability
+installed around the body; dispatch never validates one generation and then
+reopens the registry to obtain authority from another. A thread-local resource
+frame is never dispatch authority for qualified forms, so synchronous entry
+into another VM selects that VM's committed current generation or rejects
+before the body. There is no process-global or last-VM cache.
 
 Two callable generations of one Rustler module cannot both acquire committed
 resource sets today. When a predecessor already has a NIF binding, the
@@ -375,9 +380,10 @@ distinct lease and cannot decode old values. This matches pinned OTP
 with membership in `resource_type_list`. Rustler 0.37.4 always requests CREATE.
 TAKEOVER remains loudly unsupported because DREAM does not implement callback
 and existing-instance inheritance. Normal and admitted dirty `ResourceArc`
-construction and codecs now consume these exact leases. Allocation during a
-load callback remains rejected; callbacks, monitoring, and resource-backed
-binaries remain open in the Rustler compatibility plan.
+construction and codecs consume these exact leases. Allocation during a load
+callback remains rejected. Custom destructors, monitoring/down callbacks, and
+safe resource-backed binaries run through scheduler-owned exact-generation
+callback work.
 
 Repeating the call in one generation reports `reload`; a candidate whose
 predecessor is loaded reports unsupported `upgrade`; old code reports
