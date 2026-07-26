@@ -195,6 +195,18 @@ kind = "format"
 format = "~w"
 args_source = "[<<1, 2, 255>>]"
 
+[[input]]
+description = "w: generated 128-level unary tuple"
+kind = "format"
+format = "~w"
+args_source = "[lists:foldl(fun(_, Acc) -> {Acc} end, leaf, lists:seq(1, 128))]"
+
+[[input]]
+description = "p: generated 24-level unary tuple fits one line"
+kind = "format"
+format = "~p"
+args_source = "[lists:foldl(fun(_, Acc) -> {Acc} end, leaf, lists:seq(1, 24))]"
+
 # ---------------------------------------------------------------------------
 # Shortest round-trip floats (~w / write)
 #
@@ -605,6 +617,12 @@ description = "write: nested structure"
 kind = "write"
 format = "-"
 args_source = "{1, [2], [3], [4, 5], 6, 7, 8, 9}"
+
+[[input]]
+description = "write: generated 128-level unary tuple"
+kind = "write"
+format = "-"
+args_source = "lists:foldl(fun(_, Acc) -> {Acc} end, leaf, lists:seq(1, 128))"
 
 [[input]]
 description = "write: map"

@@ -52,9 +52,13 @@ A single sans-io crate exposing:
   only reachable when the host VM was started with `+pc unicode`.
 - `write(term: &Term) -> String` -- `io_lib:write/1`: the
   canonical non-pretty term rendering (`~w` form), no depth limit.
+  Compound traversal is stack-safe even for adversarially deep valid
+  terms.
 - `write_limited(term: &Term, depth: i32) -> String` --
   `io_lib:write/2`: depth-limited `~w` form. `depth < 0` means
-  unlimited; `depth == 0` renders `"..."`.
+  unlimited and takes the same stack-safe path as `write`; `depth == 0`
+  renders `"..."`. Non-negative depths retain OTP's caller-selected
+  truncation semantics.
 - A typed `IoLibError` for malformed format strings, argument
   count/type mismatches, unsupported directives, and field
   specifications OTP has no clause for. The last group is where OTP
@@ -119,15 +123,35 @@ via `format_with_printable_range`.
 The single-line form is faithful: printable lists render as
 `"..."` strings, printable binaries as `<<"...">>`, atoms are
 quoted per `erl_scan` rules, depth limits truncate to `...`.
+Unlimited `~p` and negative-depth `~P` share the stack-safe
+compound traversal used by `write`/`~w`. Explicit non-negative
+`~P`/`~W` depths remain bounded countdowns, so changing traversal
+does not change where OTP inserts `...`.
 
 ## Performance budget
 
 Cold-path renderer for protocol I/O text. Workload: rendering a
 single `io:format` request's worth of output (kilobytes, not
-megabytes). Budget: "don't be embarrassing" -- single linear
-pass over the format string and a recursive walk of the term;
-no quadratic blowups. Benchmark deferred with trigger per ADR
-0015: revisit if a caller renders large terms on a hot path.
+megabytes). Budget: "don't be embarrassing" -- one linear pass
+over the format string and term. Unlimited compound rendering uses
+an O(depth) continuation stack; flat tuples, lists, maps, and native
+records whose children are leaves render directly without an
+O(width) frame allocation. Printable-list and printable-binary
+detection scan in place. The explicit `k` map-order modifier is the
+one intentional O(width) side allocation because sorting requires an
+entry index. No quadratic traversal blowups. Benchmark deferred with
+trigger per ADR 0015: revisit if a caller renders large terms on a
+hot path.
+
+The public surface returns an owned `String`; it does not expose a
+caller-supplied writer. There is therefore no fallible-writer state
+or partially committed external output to unwind. A malformed
+control or invalid depth argument is rejected before that control's
+term traversal; if a later control fails, the private partial
+`String` is dropped with the error. This is separate from the hard
+nesting cap on `~s` chardata flattening: that cap validates iolist
+input, while valid unlimited term rendering is stack-safe and
+uncapped.
 
 ## Out of scope
 
@@ -211,7 +235,7 @@ because the whole risk in that pair is drawing the line one case
 wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (111 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (114 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte
 equality with the OTP-produced reference output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
@@ -222,8 +246,18 @@ rendering via `write`/`~w`/`~p`, the field-width-against-precision
 cases that neighbour `FieldWidthBelowPrecision`, and the
 shortest-round-trip float path behind `~w`/`~p`/`write` -- the
 fixed-vs-scientific notation boundaries, negative zero, and the
-subnormal and finite extremes. Regenerate with
+subnormal and finite extremes. Generated nested-tuples pin unlimited
+`write`, `~w`, and single-line `~p` traversal to OTP output. Regenerate with
 `cargo xtask gen-io-lib-oracle`.
+
+**`tests/stack_safety.rs`** (4 tests). An exact nested-container
+fixture pins continuation order across records, maps, tuples, proper
+lists, and improper tails. A 20,000-level mixed
+tuple/list/map/native-record term exercises `write`, `~w`, `~p`, and
+negative-depth `~W`/`~P` on a 128 KiB native stack. A separate deep
+term pins non-negative truncation and malformed-control/depth
+precedence without traversing all of it. A one-million-element flat
+tuple guards the width-constant fast path.
 
 The oracle cannot cover the error side of any of this: the probe
 captures what OTP rendered, and a `badarg` renders nothing. Those

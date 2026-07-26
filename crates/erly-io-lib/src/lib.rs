@@ -47,9 +47,11 @@
 //!   `t`-modified `~tp`/`~tP` controls consult.
 //! - [`write`](fn@write): `io_lib:write/1`. Canonical non-pretty term
 //!   rendering (lists always render as `[..]`, with no printable-string
-//!   detection).
+//!   detection). Unlimited compound traversal is stack-safe.
 //! - [`write_limited`](fn@write_limited): `io_lib:write/2`. Depth-limited
-//!   `write`.
+//!   `write`. A negative depth selects the same stack-safe unlimited path;
+//!   non-negative depths retain OTP's explicit countdown and `...`
+//!   truncation.
 //!
 //! ## Related crates
 //!
@@ -61,6 +63,10 @@
 //! Sans-io. Pure functions over [`erly_etf::Term`]; no I/O, no threads,
 //! no logging. Errors from a malformed format string or an argument
 //! mismatch come back as [`IoLibError`] values rather than panics.
+//! Unlimited `~w` and single-line `~p` term traversal uses heap-backed
+//! continuation frames, so valid deeply nested compounds do not consume the
+//! native call stack. The API returns an owned `String`; it does not write
+//! partial output through a fallible caller-provided writer.
 //!
 //! Two `io_lib` features are out of scope: the `~p`/`~P` multi-line
 //! column-breaking layout (only the single-line form is rendered), and

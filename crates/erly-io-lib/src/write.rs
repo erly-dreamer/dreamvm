@@ -1,7 +1,7 @@
 //! Term rendering: the `io_lib:write/1,2` form (`~w`/`~W`) and the
 //! single-line `io_lib_pretty` form (`~p`/`~P`).
 //!
-//! Two rendering modes share one recursive walk:
+//! Two rendering modes share one term walk:
 //!
 //! - **write mode** (`~w`/`~W`, the `write`/`write_limited` API): matches
 //!   `io_lib.erl::write1/4` with `latin1` encoding. Lists always render
@@ -11,8 +11,9 @@
 //!   printable binaries as `<<"...">>`, atoms quoted identically. The
 //!   multi-line column-breaking layout is not rendered.
 //!
-//! `depth` mirrors OTP's `D`: `< 0` is unlimited; the recursive walk
-//! decrements it and prints `...` when it reaches `1`.
+//! `depth` mirrors OTP's `D`: `< 0` is unlimited and uses explicit
+//! continuation frames; a non-negative caller-selected depth retains OTP's
+//! bounded recursive countdown and prints `...` when it reaches `1`.
 //!
 //! References: `io_lib.erl::write1/4`, `write_tail/4`, `write_tuple/5`,
 //! `write_map/4`, `write_binary/3`, `printable_latin1_list/1`,
@@ -140,8 +141,30 @@ pub(crate) fn print_single_line(
     out
 }
 
-/// The shared recursive renderer. `depth` follows OTP's `D` convention.
+/// Dispatch between unlimited iterative rendering and caller-bounded depth.
 fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
+    if depth < 0 {
+        write_term_unlimited(out, term, mode);
+    } else {
+        write_term_bounded(out, term, depth, mode);
+    }
+}
+
+fn write_term_bounded(out: &mut String, term: &Term, depth: i32, mode: Mode) {
+    if write_leaf(out, term, depth, mode) {
+        return;
+    }
+
+    match term {
+        Term::List { elements, tail } => write_list(out, elements, tail, depth, mode),
+        Term::Tuple(elems) => write_tuple(out, elems, depth, mode),
+        Term::Map(pairs) => write_map(out, pairs, depth, mode),
+        Term::NativeRecord(rec) => write_native_record(out, rec, depth, mode),
+        _ => unreachable!("leaf terms are rendered before compound dispatch"),
+    }
+}
+
+fn write_leaf(out: &mut String, term: &Term, depth: i32, mode: Mode) -> bool {
     match term {
         Term::SmallInteger(v) => push_i64(out, i64::from(*v)),
         Term::Integer(v) => push_i64(out, i64::from(*v)),
@@ -149,12 +172,8 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
         Term::Float(f) => out.push_str(&fwrite_g_shortest(f.value())),
         Term::Atom(a) => erly_symbols::push_atom_name(out, a.as_str()),
         Term::Nil => out.push_str("[]"),
-        Term::List { elements, tail } => write_list(out, elements, tail, depth, mode),
-        Term::Tuple(elems) => write_tuple(out, elems, depth, mode),
         Term::Binary(bytes) => write_binary(out, bytes, depth, mode),
         Term::BitBinary(bb) => write_bit_binary(out, bb, depth),
-        Term::Map(pairs) => write_map(out, pairs, depth, mode),
-        Term::NativeRecord(rec) => write_native_record(out, rec, depth, mode),
         // Pids, ports and refs carry node- and runtime-specific textual forms
         // that a sans-io renderer cannot reproduce in full. Funs (`Export`,
         // `NewFun`) carry their whole identity in the Term and render
@@ -232,6 +251,245 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
             push_i64(out, i64::from(nf.old_uniq));
             out.push('>');
         }
+        Term::List { .. } | Term::Tuple(_) | Term::Map(_) | Term::NativeRecord(_) => return false,
+    }
+    true
+}
+
+enum RenderFrame<'a> {
+    Tuple {
+        elements: &'a [Term],
+        next: usize,
+    },
+    List {
+        elements: &'a [Term],
+        tail: &'a Term,
+        next: usize,
+        tail_written: bool,
+    },
+    Map {
+        entries: MapEntries<'a>,
+        next: usize,
+        phase: MapPhase,
+    },
+    NativeRecord {
+        fields: &'a [(erly_symbols::Atom, Term)],
+        next: usize,
+    },
+}
+
+enum MapEntries<'a> {
+    Borrowed(&'a [(Term, Term)]),
+    Sorted(Vec<&'a (Term, Term)>),
+}
+
+impl<'a> MapEntries<'a> {
+    fn new(pairs: &'a [(Term, Term)], sort: bool) -> Self {
+        if sort {
+            let mut entries: Vec<&(Term, Term)> = pairs.iter().collect();
+            entries.sort_by(|a, b| erly_etf::compare_terms(&a.0, &b.0));
+            Self::Sorted(entries)
+        } else {
+            Self::Borrowed(pairs)
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&'a (Term, Term)> {
+        match self {
+            Self::Borrowed(pairs) => pairs.get(index),
+            Self::Sorted(entries) => entries.get(index).copied(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Borrowed(pairs) => pairs.is_empty(),
+            Self::Sorted(entries) => entries.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MapPhase {
+    Key,
+    Value,
+    Next,
+}
+
+impl<'a> RenderFrame<'a> {
+    fn next_child(&mut self, out: &mut String) -> Option<&'a Term> {
+        match self {
+            Self::Tuple { elements, next } => {
+                if let Some(child) = elements.get(*next) {
+                    if *next != 0 {
+                        out.push(',');
+                    }
+                    *next += 1;
+                    Some(child)
+                } else {
+                    out.push('}');
+                    None
+                }
+            }
+            Self::List {
+                elements,
+                tail,
+                next,
+                tail_written,
+            } => {
+                if let Some(child) = elements.get(*next) {
+                    if *next != 0 {
+                        out.push(',');
+                    }
+                    *next += 1;
+                    return Some(child);
+                }
+                if !*tail_written && !matches!(tail, Term::Nil) {
+                    *tail_written = true;
+                    out.push('|');
+                    return Some(*tail);
+                }
+                out.push(']');
+                None
+            }
+            Self::Map {
+                entries,
+                next,
+                phase,
+            } => loop {
+                match phase {
+                    MapPhase::Key => {
+                        let Some((key, _)) = entries.get(*next) else {
+                            out.push('}');
+                            return None;
+                        };
+                        if *next != 0 {
+                            out.push(',');
+                        }
+                        *phase = MapPhase::Value;
+                        return Some(key);
+                    }
+                    MapPhase::Value => {
+                        *phase = MapPhase::Next;
+                        out.push_str(" => ");
+                        return Some(&entries.get(*next).expect("key established pair").1);
+                    }
+                    MapPhase::Next => {
+                        *next += 1;
+                        *phase = MapPhase::Key;
+                    }
+                }
+            },
+            Self::NativeRecord { fields, next } => {
+                if let Some((field, value)) = fields.get(*next) {
+                    if *next != 0 {
+                        out.push(',');
+                    }
+                    erly_symbols::push_atom_name(out, field.as_str());
+                    out.push_str(" = ");
+                    *next += 1;
+                    Some(value)
+                } else {
+                    out.push('}');
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn write_term_unlimited(out: &mut String, root: &Term, mode: Mode) {
+    if write_leaf(out, root, -1, mode) {
+        return;
+    }
+
+    let Some(mut active) = begin_unlimited_compound(out, root, mode) else {
+        return;
+    };
+    let mut parents = Vec::new();
+
+    loop {
+        if let Some(child) = active.next_child(out) {
+            if !write_leaf(out, child, -1, mode)
+                && let Some(child_frame) = begin_unlimited_compound(out, child, mode)
+            {
+                parents.push(active);
+                active = child_frame;
+            }
+        } else if let Some(parent) = parents.pop() {
+            active = parent;
+        } else {
+            return;
+        }
+    }
+}
+
+fn begin_unlimited_compound<'a>(
+    out: &mut String,
+    term: &'a Term,
+    mode: Mode,
+) -> Option<RenderFrame<'a>> {
+    match term {
+        Term::Tuple(elements) => {
+            out.push('{');
+            if elements.is_empty() {
+                out.push('}');
+                None
+            } else {
+                Some(RenderFrame::Tuple { elements, next: 0 })
+            }
+        }
+        Term::List { elements, tail } => {
+            if let Mode::Print {
+                strings: true,
+                list_range,
+                ..
+            } = mode
+                && matches!(tail.as_ref(), Term::Nil)
+                && elements_are_printable(elements, list_range)
+            {
+                write_quoted_terms(out, elements);
+                return None;
+            }
+
+            out.push('[');
+            Some(RenderFrame::List {
+                elements,
+                tail,
+                next: 0,
+                tail_written: false,
+            })
+        }
+        Term::Map(pairs) => {
+            out.push_str("#{");
+            let entries = MapEntries::new(pairs, mode.sort_map_keys());
+            if entries.is_empty() {
+                out.push('}');
+                return None;
+            }
+            Some(RenderFrame::Map {
+                entries,
+                next: 0,
+                phase: MapPhase::Key,
+            })
+        }
+        Term::NativeRecord(record) => {
+            out.push('#');
+            erly_symbols::push_atom_name(out, record.module.as_str());
+            out.push(':');
+            erly_symbols::push_atom_name(out, record.name.as_str());
+            out.push('{');
+            if record.fields.is_empty() {
+                out.push('}');
+                None
+            } else {
+                Some(RenderFrame::NativeRecord {
+                    fields: &record.fields,
+                    next: 0,
+                })
+            }
+        }
+        _ => unreachable!("leaf terms are rendered before compound traversal"),
     }
 }
 
@@ -244,9 +502,9 @@ fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode
         ..
     } = mode
         && matches!(tail, Term::Nil)
-        && let Some(codepoints) = as_printable_codepoints(elements, list_range)
+        && elements_are_printable(elements, list_range)
     {
-        write_quoted_string(out, &codepoints);
+        write_quoted_terms(out, elements);
         return;
     }
 
@@ -395,9 +653,9 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
         // renders as <<"...">>. Under the default `printable_range` (latin1)
         // each byte is a latin1 codepoint
         // (`io_lib_pretty::printable_bin/5` -> `printable_latin1_bin`).
-        if let Some(cps) = printable_binary_codepoints(bytes) {
+        if binary_is_printable(bytes) {
             out.push_str("<<");
-            write_quoted_string(out, &cps);
+            write_quoted_codepoints(out, bytes.iter().map(|byte| u32::from(*byte)));
             out.push_str(">>");
             return;
         }
@@ -502,8 +760,8 @@ fn bigint_decimal(digits: &[u8]) -> String {
 // Printable-string detection (io_lib_pretty single-line path)
 // ---------------------------------------------------------------------------
 
-/// Returns the codepoints if `elements` is a printable proper-list string for
-/// the given `range`: `io_lib:printable_latin1_list/1` for [`Latin1`] and
+/// Whether `elements` is a printable proper-list string for the given
+/// `range`: `io_lib:printable_latin1_list/1` for [`Latin1`] and
 /// `io_lib:printable_unicode_list/1` for [`Unicode`].
 ///
 /// OTP routing (`lib/stdlib/src/io_lib_pretty.erl::printable_list/4`,
@@ -520,40 +778,29 @@ fn bigint_decimal(digits: &[u8]) -> String {
 ///
 /// [`Latin1`]: PrintableRange::Latin1
 /// [`Unicode`]: PrintableRange::Unicode
-fn as_printable_codepoints(elements: &[Term], range: PrintableRange) -> Option<Vec<u32>> {
+fn elements_are_printable(elements: &[Term], range: PrintableRange) -> bool {
     if elements.is_empty() {
         // The empty list is `[]`, never `""` -- handled by Term::Nil; an
         // empty `elements` slice cannot occur for a List variant.
-        return None;
+        return false;
     }
     let printable = match range {
         PrintableRange::Latin1 => is_printable_latin1,
         PrintableRange::Unicode => is_printable_unicode,
     };
-    let mut cps = Vec::with_capacity(elements.len());
-    for el in elements {
-        let c = small_int_value(el)?;
-        if !printable(c) {
-            return None;
-        }
-        cps.push(c);
-    }
-    Some(cps)
+    elements
+        .iter()
+        .all(|element| small_int_value(element).is_some_and(printable))
 }
 
 /// `io_lib:printable_latin1_bin/2`: a binary renders as `<<"...">>` under
 /// `~p` only when every byte is a printable latin1 char (each byte is one
 /// latin1 codepoint; no UTF-8 decode under the default latin1 range).
-fn printable_binary_codepoints(bytes: &[u8]) -> Option<Vec<u32>> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let cps: Vec<u32> = bytes.iter().map(|&b| u32::from(b)).collect();
-    if cps.iter().all(|&c| is_printable_latin1(c)) {
-        Some(cps)
-    } else {
-        None
-    }
+fn binary_is_printable(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|byte| is_printable_latin1(u32::from(*byte)))
 }
 
 fn small_int_value(t: &Term) -> Option<u32> {
@@ -593,9 +840,18 @@ fn is_named_escape(c: u32) -> bool {
 
 /// `io_lib:write_string/2` with `$"` quote: emit the codepoints with the
 /// standard Erlang string escapes.
-fn write_quoted_string(out: &mut String, cps: &[u32]) {
+fn write_quoted_terms(out: &mut String, elements: &[Term]) {
+    write_quoted_codepoints(
+        out,
+        elements
+            .iter()
+            .map(|element| small_int_value(element).expect("printability checked before writing")),
+    );
+}
+
+fn write_quoted_codepoints(out: &mut String, cps: impl IntoIterator<Item = u32>) {
     out.push('"');
-    for &c in cps {
+    for c in cps {
         match c {
             0x22 => out.push_str("\\\""), // "
             0x5C => out.push_str("\\\\"), // backslash

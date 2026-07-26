@@ -44,22 +44,23 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**DREAM R5 distribution-output stack safety.** Replace the remaining
-recursive outbound distribution walkers with explicit worklists:
-native-record capability scanning, first-seen atom-cache collection,
-and cache-aware term encoding. Preserve OTP-visible traversal order
-across tuple members, list elements and tails, map keys and values,
-native-record metadata and values, identity nodes, exports, and
-new-fun creator metadata and free variables. The ordinary no-cache
-fallback uses the now-iterative `erly-etf` encoder.
+**DREAM R5 unlimited IO formatting stack safety.** Audit and replace
+recursive whole-term traversal behind unlimited `io_lib:write/1`,
+`~w`, and single-line `~p` with explicit continuation frames. Preserve
+OTP output, sibling order, printable list/binary heuristics, optional
+map-key sorting, improper-list tails, native records, and leaf identity
+forms. Explicit caller depth remains authoritative: non-negative
+`write_limited`, `~W`, and `~P` keep their existing bounded semantics;
+a negative explicit depth takes the same unlimited iterative path.
 
-Definition of done: exact order and byte tests cover every compound
-shape; cache-on and cache-off deep sends complete on a small native
-stack; an installed traffic observer does not reintroduce recursive
-cloning; native-record feature rejection remains stack-safe; the
-crate scope, resilience contract, and public rustdoc name the
-outbound guarantee; focused tests, `just gate`, full `just preflight`,
-and fresh-eyes review are green.
+Definition of done: unlimited write/print completes on a small native
+stack for deep mixed valid terms; flat compounds use direct loops and
+live traversal state is O(depth), not O(width), except the explicitly
+requested map-sort index; exact shallow and pinned-OTP differential
+output stays unchanged; bounded-depth fixtures keep their exact
+truncation; the audit records that the current `String` API has no
+fallible writer cleanup path and that chardata bounds are separate;
+focused/full crate tests, `just gate`, and fresh-eyes review are green.
 
 ## Up next
 
@@ -103,14 +104,13 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**DREAM R5 erly ETF substrate through Debug formatting.** Compound
-ETF decoding now materializes terms with explicit frames while
-retaining the configured 1024-level policy, exact malformed-input
-behavior, nested-compressed ownership, and atom callback order.
-`Term` destruction, cloning, equality, hashing, and compact Debug
-formatting are iterative as well. Deep mixed terms exercise the
-whole lifecycle on small native stacks; the completed slices passed
-their focused coverage and full preflight.
+**DREAM R5 distribution-output stack safety.** Native-record
+capability scanning, first-seen atom collection, and cache-aware
+encoding use O(depth) continuation frames with flat fast paths.
+Canonical list selection, nested cached-fun size patching, every
+atom-bearing first-seen position, million-element flat width, and
+cache-on/cache-off/observer/native-feature small-stack sends are
+covered. Fresh review and full preflight passed.
 
 ## Recent discoveries
 
