@@ -29,8 +29,11 @@
 
 use std::sync::OnceLock;
 
-use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_error::{
+    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
+    extra_reductions::charge_extra_reductions,
+};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -478,11 +481,15 @@ pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_1`.
 /// Backend: `crc32fast` crate (identical algorithm to zlib's CRC32).
-#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32", arity = 1, cost = 10)]
-pub fn bif_crc32_1(data: Term) -> Result<Term, Exception> {
-    let bytes = flatten_iodata(&data)?;
-    let crc = crc32fast::hash(&bytes);
-    Ok(Term::int(crc as i64))
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "crc32",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_crc32_1(data: Term) -> Result<NativeOutcome, Exception> {
+    Ok(start_crc32(crc32fast::Hasher::new(), data))
 }
 
 /// `erlang:crc32(PrevCRC, IoData) -> integer()`
@@ -491,14 +498,157 @@ pub fn bif_crc32_1(data: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_2`.
 /// Raises `error:badarg` if PrevCRC is not a non-negative integer fitting u32.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32", arity = 2, cost = 10)]
-pub fn bif_crc32_2(prev_crc: Term, data: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "crc32",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_crc32_2(prev_crc: Term, data: Term) -> Result<NativeOutcome, Exception> {
     let prev = term_to_u32(&prev_crc)?;
-    let bytes = flatten_iodata(&data)?;
-    let mut hasher = crc32fast::Hasher::new_with_initial(prev);
-    hasher.update(&bytes);
-    let crc = hasher.finalize();
-    Ok(Term::int(crc as i64))
+    Ok(start_crc32(crc32fast::Hasher::new_with_initial(prev), data))
+}
+
+const CRC32_BYTES_PER_REDUCTION: usize = 10;
+const CRC32_REDUCTIONS_PER_SLICE: usize = 4_000;
+const CRC32_BYTES_PER_SLICE: usize = CRC32_BYTES_PER_REDUCTION * CRC32_REDUCTIONS_PER_SLICE;
+const CRC32_LIST_STAGING_BYTES: usize = 1_024;
+
+fn start_crc32(hasher: crc32fast::Hasher, data: Term) -> NativeOutcome {
+    let mut continuation = Box::new(Crc32Continuation {
+        hasher,
+        work: vec![data],
+        binary: None,
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
+        }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+struct Crc32BinaryCursor {
+    term: Term,
+    offset: usize,
+}
+
+struct Crc32Continuation {
+    hasher: crc32fast::Hasher,
+    work: Vec<Term>,
+    binary: Option<Crc32BinaryCursor>,
+}
+
+impl Crc32Continuation {
+    fn reductions_for(bytes: usize) -> u32 {
+        (bytes / CRC32_BYTES_PER_REDUCTION)
+            .try_into()
+            .expect("one CRC32 slice is bounded to 4,000 reductions")
+    }
+
+    fn complete(&self, processed: usize) -> YieldingBifStep {
+        YieldingBifStep::Complete {
+            result: Ok(Term::int(self.hasher.clone().finalize() as i64)),
+            reductions: Self::reductions_for(processed),
+        }
+    }
+
+    fn badarg(processed: usize) -> YieldingBifStep {
+        YieldingBifStep::Complete {
+            result: Err(Exception::badarg_no_interner()),
+            reductions: Self::reductions_for(processed),
+        }
+    }
+
+    fn flush_staged(&mut self, staged: &[u8; CRC32_LIST_STAGING_BYTES], staged_len: &mut usize) {
+        if *staged_len != 0 {
+            self.hasher.update(&staged[..*staged_len]);
+            *staged_len = 0;
+        }
+    }
+}
+
+impl YieldingBifContinuation for Crc32Continuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let mut processed = 0usize;
+        let mut staged = [0u8; CRC32_LIST_STAGING_BYTES];
+        let mut staged_len = 0usize;
+        loop {
+            if self.binary.is_none() && self.work.is_empty() {
+                self.flush_staged(&staged, &mut staged_len);
+                return self.complete(processed);
+            }
+            if processed == CRC32_BYTES_PER_SLICE {
+                self.flush_staged(&staged, &mut staged_len);
+                return YieldingBifStep::Yielded {
+                    reductions: Self::reductions_for(processed),
+                };
+            }
+
+            if let Some(mut cursor) = self.binary.take() {
+                // A list byte run must reach the hasher before the following
+                // binary segment. Keeping the staging buffer local means every
+                // yield also leaves a fully committed CRC state.
+                self.flush_staged(&staged, &mut staged_len);
+                let ReprView::Binary(bytes) = cursor.term.view() else {
+                    return Self::badarg(processed);
+                };
+                let available = bytes.len().saturating_sub(cursor.offset);
+                let take = available.min(CRC32_BYTES_PER_SLICE - processed);
+                self.hasher
+                    .update(&bytes[cursor.offset..cursor.offset + take]);
+                cursor.offset += take;
+                processed += take;
+                if cursor.offset < bytes.len() {
+                    self.binary = Some(cursor);
+                }
+                continue;
+            }
+
+            let term = self.work.pop().expect("nonempty checked above");
+            if matches!(term.view(), ReprView::Binary(_)) {
+                self.binary = Some(Crc32BinaryCursor { term, offset: 0 });
+                continue;
+            }
+            match term.into_repr_owned() {
+                ReprOwned::Nil => {}
+                ReprOwned::Cons(head, tail) => {
+                    self.work.push(tail);
+                    self.work.push(head);
+                }
+                ReprOwned::Int(byte) if (0..=255).contains(&byte) => {
+                    staged[staged_len] = byte as u8;
+                    staged_len += 1;
+                    processed += 1;
+                    if staged_len == staged.len() {
+                        self.flush_staged(&staged, &mut staged_len);
+                    }
+                }
+                _ => return Self::badarg(processed),
+            }
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new(
+            self.binary
+                .iter_mut()
+                .map(|cursor| &mut cursor.term)
+                .chain(self.work.iter_mut()),
+        )
+    }
+
+    fn term_root_count(&self) -> usize {
+        usize::from(self.binary.is_some()) + self.work.len()
+    }
 }
 
 /// `erlang:crc32_combine(CRC1, CRC2, Len2) -> integer()`
@@ -757,6 +907,15 @@ mod tests {
     use dreamvm_term::ReprOwned;
     use dreamvm_term::Term;
 
+    fn returned(outcome: NativeOutcome) -> Term {
+        match outcome {
+            NativeOutcome::Return(term) => term,
+            NativeOutcome::Except(exception) => panic!("unexpected exception: {exception:?}"),
+            NativeOutcome::Yielding(_) => panic!("small checksum unexpectedly yielded"),
+            _ => panic!("unexpected non-CPU checksum outcome"),
+        }
+    }
+
     #[test]
     fn md5_abc_matches_rfc1321_testvector() {
         // RFC 1321 test vector: MD5("abc") = 900150983cd24fb0d6963f7d28e17f72
@@ -796,7 +955,8 @@ mod tests {
     fn crc32_abc_known_value() {
         // OTP: erlang:crc32(<<"abc">>) = 891568578
         let data = Term::binary(b"abc".to_vec());
-        let result = bif_crc32_1_inner(data).unwrap();
+        let result = returned(bif_crc32_1_inner(data).unwrap());
+        let _ = dreamvm_error::extra_reductions::take_extra_reductions();
         match result.into_repr_owned() {
             ReprOwned::Int(n) => assert_eq!(n, 891568578),
             other => panic!("expected Int, got {other:?}"),
@@ -850,9 +1010,11 @@ mod tests {
         // OTP golden: A="The quick brown fox", B=" jumps over the lazy dog".
         // crc32(A)=3074782430, crc32_combine(crc32(A),crc32(B),len B)=1095738169.
         let crc_a = 3074782430u32;
-        let crc_b = bif_crc32_1_inner(Term::binary(b" jumps over the lazy dog".to_vec()))
-            .unwrap()
-            .into_repr_owned();
+        let crc_b = returned(
+            bif_crc32_1_inner(Term::binary(b" jumps over the lazy dog".to_vec())).unwrap(),
+        )
+        .into_repr_owned();
+        let _ = dreamvm_error::extra_reductions::take_extra_reductions();
         let ReprOwned::Int(crc_b) = crc_b else {
             panic!("expected Int")
         };
@@ -887,5 +1049,185 @@ mod tests {
         // OTP golden: len2=70000 (> ADLER32_BASE 65521, exercises the rem mod).
         // adler32(A)=1160644372, adler32(70000 'x')=740832257, combine=1040661268.
         assert_eq!(adler32_combine(1160644372, 740832257, 70000), 1040661268);
+    }
+
+    fn crc_continuation(bytes: usize) -> Crc32Continuation {
+        Crc32Continuation {
+            hasher: crc32fast::Hasher::new(),
+            work: vec![Term::binary(vec![b'x'; bytes])],
+            binary: None,
+        }
+    }
+
+    #[test]
+    fn crc32_slice_boundary_matches_otp_bytes_per_turn() {
+        for (bytes, expected_reductions) in [(39_999, 3_999), (40_000, 4_000)] {
+            let mut continuation = crc_continuation(bytes);
+            let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
+                panic!("{bytes} bytes must complete in one OTP-sized slice");
+            };
+            assert_eq!(reductions, expected_reductions);
+            assert_eq!(
+                result.unwrap(),
+                Term::int(crc32fast::hash(&vec![b'x'; bytes]) as i64)
+            );
+        }
+
+        let mut continuation = crc_continuation(40_001);
+        assert!(matches!(
+            continuation.resume(),
+            YieldingBifStep::Yielded { reductions: 4_000 }
+        ));
+        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
+            panic!("the final byte must complete on the second slice");
+        };
+        assert_eq!(reductions, 0, "OTP floors bytes/10 within each slice");
+        assert_eq!(
+            result.unwrap(),
+            Term::int(crc32fast::hash(&vec![b'x'; 40_001]) as i64)
+        );
+    }
+
+    #[test]
+    fn crc32_retains_every_term_root_across_a_slice() {
+        let tail = Term::cons(Term::int(7), Term::nil());
+        let data = Term::cons(Term::binary(vec![b'x'; 40_001]), tail);
+        let mut continuation = Crc32Continuation {
+            hasher: crc32fast::Hasher::new(),
+            work: vec![data],
+            binary: None,
+        };
+
+        assert!(matches!(
+            continuation.resume(),
+            YieldingBifStep::Yielded { reductions: 4_000 }
+        ));
+        assert_eq!(continuation.term_root_count(), 2);
+        assert_eq!(
+            continuation.term_roots_mut().count(),
+            continuation.term_root_count()
+        );
+    }
+
+    #[test]
+    fn crc32_binary_cursor_retains_the_original_binary_allocation() {
+        let binary = Term::binary(vec![b'x'; 40_001]);
+        let original = binary.as_binary().expect("test input is binary").as_ptr();
+        let mut continuation = Crc32Continuation {
+            hasher: crc32fast::Hasher::new(),
+            work: vec![binary],
+            binary: None,
+        };
+
+        assert!(matches!(
+            continuation.resume(),
+            YieldingBifStep::Yielded { reductions: 4_000 }
+        ));
+        let retained = continuation
+            .binary
+            .as_ref()
+            .expect("partial binary remains in the cursor")
+            .term
+            .as_binary()
+            .expect("cursor retains a binary")
+            .as_ptr();
+        assert_eq!(
+            retained, original,
+            "a bounded slice must retain the input binary rather than copy it"
+        );
+    }
+
+    #[test]
+    fn crc32_resume_consumes_rewritten_cursor_and_pending_work_roots() {
+        let pending = Term::cons(Term::int(7), Term::nil());
+        let data = Term::cons(Term::binary(vec![b'x'; 40_001]), pending);
+        let mut continuation = Crc32Continuation {
+            hasher: crc32fast::Hasher::new(),
+            work: vec![data],
+            binary: None,
+        };
+
+        assert!(matches!(
+            continuation.resume(),
+            YieldingBifStep::Yielded { reductions: 4_000 }
+        ));
+        assert_eq!(continuation.term_root_count(), 2);
+
+        // Model the generic copying-GC contract: it rewrites every exposed
+        // slot in place. Change both dynamic root classes so the resumed
+        // checksum proves it reads the rewritten cursor and pending work,
+        // rather than stale copies retained elsewhere.
+        let mut rewritten_cursor = vec![b'x'; 40_000];
+        rewritten_cursor.push(b'a');
+        let replacements = [
+            Term::binary(rewritten_cursor),
+            Term::binary(vec![b'b', b'c']),
+        ];
+        for (root, replacement) in continuation.term_roots_mut().zip(replacements) {
+            *root = replacement;
+        }
+
+        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
+            panic!("rewritten final cursor and pending binary must complete");
+        };
+        assert_eq!(reductions, 0);
+        let mut expected = vec![b'x'; 40_000];
+        expected.extend_from_slice(b"abc");
+        assert_eq!(
+            result.unwrap(),
+            Term::int(crc32fast::hash(&expected) as i64)
+        );
+    }
+
+    #[test]
+    fn crc32_reports_malformed_remainder_only_when_its_slice_reaches_it() {
+        let invalid_tail = Term::cons(
+            Term::atom(Atom::from_utf8(b"bad").expect("test atom")),
+            Term::nil(),
+        );
+        let data = Term::cons(Term::binary(vec![b'x'; 40_000]), invalid_tail);
+        let mut continuation = Crc32Continuation {
+            hasher: crc32fast::Hasher::new(),
+            work: vec![data],
+            binary: None,
+        };
+
+        assert!(matches!(
+            continuation.resume(),
+            YieldingBifStep::Yielded { reductions: 4_000 }
+        ));
+        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
+            panic!("malformed tail must fail in the next slice");
+        };
+        assert_eq!(reductions, 0);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn crc32_preserves_mixed_list_and_binary_order_while_staging_bytes() {
+        let elements = [
+            Term::int(1),
+            Term::int(2),
+            Term::binary(vec![3, 4]),
+            Term::int(5),
+        ];
+        let data = elements
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, head| Term::cons(head, tail));
+        let mut continuation = Crc32Continuation {
+            hasher: crc32fast::Hasher::new(),
+            work: vec![data],
+            binary: None,
+        };
+
+        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
+            panic!("small mixed iodata must complete without yielding");
+        };
+        assert_eq!(reductions, 0);
+        assert_eq!(
+            result.unwrap(),
+            Term::int(crc32fast::hash(&[1, 2, 3, 4, 5]) as i64)
+        );
     }
 }

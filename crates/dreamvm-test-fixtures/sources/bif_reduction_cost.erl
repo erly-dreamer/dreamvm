@@ -46,6 +46,7 @@
          member_interleave/1, member_tail/2, member_catch/2,
          binary_to_list_interleave/1, binary_to_list_tail/1,
          binary_to_list_catch/1,
+         crc32_interleave/1, crc32_tail/1, crc32_catch/1, crc32_oracle/0,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
          jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
          jiffy_decode_interleave/1, jiffy_decode_tail/1,
@@ -176,6 +177,43 @@ binary_to_list_catch(Arg) ->
     catch
         error:badarg -> caught
     end.
+
+%% CRC32 follows OTP's 10-bytes-per-reduction, 40,000-byte scheduler slice.
+%% These probes prove the checksum continuation resumes through ordinary call
+%% and tail positions, permits a sibling to run, and raises a late malformed
+%% iodata tail only after its preceding full binary slice.
+crc32_interleave(Data) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = erlang:crc32(Data),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {Result, drain_markers(0)}.
+
+crc32_tail(Data) ->
+    erlang:crc32(Data).
+
+crc32_catch(Data) ->
+    try erlang:crc32(Data) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
+    end.
+
+%% A deterministic contract projection run unchanged on pinned C BEAM and
+%% DREAM. The single-scheduler invocation also makes sibling progress evidence
+%% that crc32/1 yielded before it returned.
+crc32_oracle() ->
+    Large = binary:copy(<<"x">>, 40017),
+    {LargeCrc, Markers} = crc32_interleave(Large),
+    {erlang:crc32(<<"abc">>),
+     erlang:crc32([<<"a">>, [98], <<99>>]),
+     erlang:crc32(16#12345678, [1, <<2, 3>>, 4]),
+     crc32_catch([binary:copy(<<"x">>, 40000) | bad]),
+     LargeCrc,
+     Markers > 0}.
 
 %% Exercise a multi-stage lists:subtract/2 miss while a sibling remains
 %% runnable. The direct Rust test pins the first length-stage boundary and root

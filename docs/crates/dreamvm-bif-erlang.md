@@ -265,6 +265,21 @@ interleaving, tail-position completion, and the up-front `badarg` shape.
 Binary contents have no content-dependent late-error path: OTP rejects a
 non-bitstring or non-byte-aligned bitstring before continuation state exists.
 
+`erlang:crc32/1,2` likewise follows OTP's checksum budget: ten bytes consume
+one reduction and an activation processes at most 40,000 bytes. Its
+checksum-specific continuation retains the unvisited iodata terms and any
+partially consumed binary as GC roots without copying the binary. Runs of byte
+list elements are staged in a small fixed buffer and flushed before binary
+segments or scheduler boundaries, preserving iodata order without a hasher
+call per byte. A malformed tail is reported only when traversal reaches it,
+including after an earlier slice has yielded. The source keeps the existing
+explicit descriptor baseline of 10 while the continuation owns byte-work
+charges; whether that baseline should change is a separate policy review.
+Direct tests pin the 39,999/40,000/40,001-byte boundary, root rewriting,
+binary retention, staging order, and late `badarg`. The real fixture compares
+flat, nested, seeded, late-error, and one-scheduler sibling-progress
+observations against pinned C BEAM.
+
 Other linear BIFs charge work in proportion to the input they inspect, but
 `erlang:length/1` still completes one Rust activation atomically. OTP's
 `erts_trapping_length_1` retains the unvisited tail, count, and original
@@ -303,6 +318,9 @@ The most useful focused suites are:
 - `binary_to_list_continuation` for the exact OTP chunk, retained-root, charge,
   and result-order contract; `dreamvm/tests/bif_reduction_cost.rs` exercises
   the same continuation through real bytecode and scheduler resumption;
+- `checksum::tests` for CRC32 slice, root-rewrite, retained-binary,
+  mixed-iodata, and late-error invariants; `dreamvm/tests/bif_reduction_cost.rs`
+  runs the CRC32 observable projection unchanged on pinned C BEAM and DREAM;
 - `arith_bifs`, `cmp_bifs`, `type_test_bifs`, `data_bifs`, and the integer,
   binary, iolist, math, and string differential sweeps for term behavior;
 - `zlib_oracle`, `zlib_edge_gaps`, and `zlib_deflate_params_oracle` for stream

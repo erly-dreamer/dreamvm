@@ -33,6 +33,7 @@
 
 use dreamvm::Vm;
 use dreamvm_term::ReprView;
+use std::process::Command;
 
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
@@ -217,6 +218,100 @@ fn yielding_binary_to_list_preserves_tail_return_and_upfront_badarg() {
         ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
+}
+
+/// OTP processes at most 40,000 CRC32 bytes per scheduler turn. This fixture
+/// proves DREAM resumes the checksum through the ordinary call-form
+/// continuation and lets a continuously runnable sibling make progress.
+#[test]
+fn yielding_crc32_interleaves_and_completes() {
+    const SIZE: usize = 40_000 + 17;
+    let vm = build_vm();
+    let binary = dreamvm_term::Term::binary(vec![b'x'; SIZE]);
+    let expected = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "crc32_tail",
+            std::slice::from_ref(&binary),
+        )
+        .expect("multi-slice CRC32 completes through tail position");
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "crc32_interleave", &[binary])
+        .expect("multi-slice CRC32 completes");
+    let values = tuple(&result);
+    assert_eq!(values[0], expected);
+    assert!(
+        int(&values[1]) > 0,
+        "the installed CRC32 continuation must permit sibling progress"
+    );
+}
+
+#[test]
+fn yielding_crc32_preserves_late_badarg() {
+    let vm = build_vm();
+    let invalid = dreamvm_term::Term::cons(
+        dreamvm_term::Term::binary(vec![b'x'; 40_000]),
+        dreamvm_term::Term::atom("bad".parse().expect("test atom")),
+    );
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "crc32_catch", &[invalid])
+        .expect("late CRC32 badarg re-enters catch");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
+}
+
+/// Run the same real `.beam` fixture under pinned C BEAM and DREAM. The
+/// projection covers flat, nested, and seeded CRC results, a malformed tail
+/// reached after the first 40,000-byte slice, and sibling progress before a
+/// checksum larger than 40,000 bytes returns. C BEAM is forced to one scheduler
+/// so the progress observation exercises its checksum trap rather than
+/// parallelism.
+#[test]
+fn crc32_observable_contract_matches_pinned_otp() {
+    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) => {
+            eprintln!("skipping CRC32 live differential: {error}");
+            return;
+        }
+    };
+    let erl = otp.executable("erl").expect("pinned OTP supplies erl");
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+    let eval = "Bin = term_to_binary(bif_reduction_cost:crc32_oracle()), \
+                io:format(\"~s~n\", [binary:encode_hex(Bin)]), halt().";
+    let output = Command::new(erl)
+        // Append rather than prepend: the shared fixture directory contains
+        // probes named after OTP modules and must not shadow kernel boot code.
+        .args(["+S", "1:1", "-noshell", "-pz"])
+        .arg(&fixture_dir)
+        .args(["-eval", eval])
+        .output()
+        .expect("spawn pinned C BEAM CRC32 oracle");
+    assert!(
+        output.status.success(),
+        "pinned C BEAM CRC32 oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("OTP oracle stdout is UTF-8");
+    let hex = stdout
+        .lines()
+        .last()
+        .expect("OTP CRC32 oracle emitted ETF hex")
+        .trim();
+    assert!(hex.len().is_multiple_of(2), "OTP emitted even-length hex");
+    let etf = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("OTP emitted valid hex"))
+        .collect::<Vec<_>>();
+    let expected =
+        dreamvm_etf::binary_to_term(&etf).expect("decode pinned C BEAM CRC32 oracle ETF");
+
+    let mut vm = build_vm();
+    let actual = run(&mut vm, "crc32_oracle");
+    assert_eq!(actual, expected);
 }
 
 /// Direct tests establish the stage boundary and exact root enumeration; this

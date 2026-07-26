@@ -135,7 +135,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
   scripts/test_native_cost_calibration.py
 ```
 
-## First policy review: CRC32 is not an affine-only migration
+## First policy review: CRC32 required bounded execution first
 
 The first concrete family reviewed for a growing cost model was
 `erlang:crc32/1,2`. It is a useful example of why measured work and scheduler
@@ -149,41 +149,40 @@ inventing a size measure for nested lists. The public argument is still a raw
 `Term`, rather than a bounded typed codec argument, so the family does not meet
 that preferred admission shape.
 
-The pinned OTP source makes an affine descriptor insufficient:
+The pinned OTP source makes an affine descriptor insufficient. DREAM now
+implements the missing bounded behavior:
 
-| Boundary | OTP 29 | DREAM today |
+| Boundary | OTP 29 | DREAM |
 | --- | --- | --- |
-| Work per reduction | 10 bytes (`BYTES_PER_REDUCTION`) | No byte-based charge |
-| Work per scheduler turn | At most `10 * CONTEXT_REDS` bytes | Flattens and hashes the complete iodata |
-| Remaining input | Traps to `crc32/2` after exhausting the turn | No continuation |
-| Current declared owner | Body and continuation cooperate | Descriptor is recorded as the whole owner |
+| Work per reduction | 10 bytes (`BYTES_PER_REDUCTION`) | 10 bytes |
+| Work per scheduler turn | At most `10 * CONTEXT_REDS` bytes | At most 40,000 bytes for a 4,000-reduction slice |
+| Remaining input | Traps to `crc32/2` after exhausting the turn | Resumes a checksum-specific continuation |
+| Current declared owner | Body and continuation cooperate | Continuation owns byte work; explicit descriptor baseline remains 10 |
 
 The exact OTP anchors are
 `erts/emulator/beam/erl_bif_chksum.c::{BYTES_PER_REDUCTION,
 CHUNK_PER_SCHEDULE,do_chksum,crc32_1,crc32_2}`: `do_chksum` returns the
 unprocessed tail, both entry points call `BUMP_REDS(res /
 BYTES_PER_REDUCTION)`, and remaining input causes `BUMP_ALL_REDS` followed by
-a trap to `crc32/2`. DREAM's exact anchors are
-`dreamvm-bif-erlang/src/checksum.rs::{flatten_iodata,bif_crc32_1,bif_crc32_2}`:
-the functions flatten the complete iodata into a `Vec<u8>` and then hash it
-synchronously.
+a trap to `crc32/2`. DREAM's anchors are
+`dreamvm-bif-erlang/src/checksum.rs::{bif_crc32_1,bif_crc32_2,
+Crc32Continuation}`. The continuation walks nested iodata without flattening
+the whole value, retains unfinished terms and a partial binary as roots, and
+charges each completed slice. It stages list bytes in a fixed buffer so byte
+lists do not pay one hasher call per element.
 
-The source annotations omit `charge_owner`, so the macro records
-`DispatchDescriptor`; their explicit `cost = 10` remains authoritative.
-`dreamvm-interp::dispatch_bif` charges that descriptor before calling the body
-and collects any body-reported extra reductions afterward. These CRC32 bodies
-report no extra reductions and return no trap, confirming that the current
-descriptor is the only DREAM charge.
+Before this continuation existed, charging an affine cost around the
+synchronous body would have improved the eventual reduction count but not
+restored fairness. That is why the family was rejected as the first affine row
+and the bounded continuation was implemented instead.
 
-Charging an affine cost before that synchronous DREAM body would improve the
-eventual reduction count but not fairness: one large checksum would still
-occupy the scheduler until flattening and hashing finish. It would also claim
-that the descriptor owns work which OTP assigns to bounded body slices and a
-continuation. The family is therefore rejected as the first affine row.
+The acceptance fixture now runs unchanged on pinned OTP and DREAM. With one
+scheduler it compares flat, nested, and seeded results, a `badarg` reached
+after a full first slice, and nonzero sibling progress during a checksum larger
+than 40,000 bytes. Direct tests separately pin the exact slice boundary, root
+rewriting, retained binary allocation, and mixed list/binary order.
 
-Reconsider CRC32 only after DREAM has a bounded, resumable iodata traversal and
-checksum continuation. The acceptance oracle should run with one scheduler and
-prove that a continuously runnable heartbeat process makes progress during a
-large checksum, then compare the scheduling/interleaving behavior with the
-pinned OTP release. Result equality and an instruction-count slope are
-necessary supporting evidence, but neither demonstrates preemption.
+This does not authorize an affine overlay row. The source still declares its
+explicit baseline cost of 10 and marks continuation ownership; reviewing that
+baseline is separate from the byte-work policy and from instruction-count
+measurement.
