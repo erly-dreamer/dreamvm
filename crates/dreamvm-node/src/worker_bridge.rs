@@ -941,6 +941,103 @@ mod tests {
         DistributionWorkerGeneration(NonZeroU64::new(value).unwrap())
     }
 
+    #[test]
+    fn full_fifo_delays_activation_ack_until_retained_batch_is_admitted() {
+        let (primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+        let local = Pid::new("dynamic@host".parse().unwrap(), 18, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 6, 0, 1);
+        let expected = (0..65)
+            .map(|value| Ref::new("peer@host".parse().unwrap(), 1, &[value]).unwrap())
+            .collect::<Vec<_>>();
+
+        for ref_ in &expected[..64] {
+            assert!(
+                runtime
+                    .try_enqueue_worker_op_for_test(WorkerDistOp::RelationshipNoprocs(vec![
+                        PendingDistRelationshipNoproc::Monitor {
+                            local: local.clone(),
+                            watcher: watcher.clone(),
+                            ref_: ref_.clone(),
+                        },
+                    ]))
+                    .is_ok(),
+                "the first 64 batches fill the bounded FIFO exactly"
+            );
+        }
+        worker
+            .process_table_mut()
+            .pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local,
+                watcher,
+                ref_: expected[64].clone(),
+            });
+
+        let transition = bridge.activate(&runtime, &primary).unwrap();
+        let mut backpressured = false;
+        for _ in 0..10_000 {
+            if endpoint.drive(&mut worker).unwrap()
+                == DistributionWorkerEndpointDrive::Backpressured
+            {
+                backpressured = true;
+                break;
+            }
+            assert!(
+                transition.try_wait().is_none(),
+                "a full FIFO must not acknowledge activation"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            backpressured,
+            "the activation command must retain its first worker batch"
+        );
+        assert!(endpoint.is_active());
+        assert!(
+            transition.try_wait().is_none(),
+            "activation cannot acknowledge while its first batch is retained"
+        );
+
+        let mut observed = Vec::new();
+        while let Some(op) = runtime.try_take_worker_op_for_test() {
+            let WorkerDistOp::RelationshipNoprocs(entries) = op else {
+                panic!("expected one relationship-noproc batch");
+            };
+            let [PendingDistRelationshipNoproc::Monitor { ref_, .. }] = entries.as_slice() else {
+                panic!("expected one monitor-noproc entry");
+            };
+            observed.push(ref_.clone());
+        }
+        assert_eq!(
+            endpoint.drive(&mut worker).unwrap(),
+            DistributionWorkerEndpointDrive::Ready,
+            "capacity must admit the retained activation batch"
+        );
+        let op = runtime
+            .try_take_worker_op_for_test()
+            .expect("retry publishes the retained batch");
+        let WorkerDistOp::RelationshipNoprocs(entries) = op else {
+            panic!("expected one relationship-noproc batch");
+        };
+        let [PendingDistRelationshipNoproc::Monitor { ref_, .. }] = entries.as_slice() else {
+            panic!("expected one monitor-noproc entry");
+        };
+        observed.push(ref_.clone());
+
+        assert_eq!(
+            observed, expected,
+            "activation publication stays FIFO exact"
+        );
+        assert!(matches!(
+            transition.wait(),
+            Ok(DistributionWorkerTransitionOutcome::Activated(_))
+        ));
+        assert_eq!(
+            worker.process_table().wire_node_alias(),
+            Some(&Atom::known("dynamic@host"))
+        );
+    }
+
     #[tokio::test]
     async fn s2_activation_bounds_fifo_and_retains_one_unsent_batch() {
         let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();

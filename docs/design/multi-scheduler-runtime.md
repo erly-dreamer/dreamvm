@@ -196,15 +196,19 @@ Bridge construction and dynamic-runtime binding validate their shared VM
 through a purpose-specific scope accessor which does not latch host ingress.
 The primary bounded sender used for the applied quiescence fence is acquired
 only when activation starts and is retained as part of that active capability.
+Activation polling drains worker FIFO capacity without running a primary BEAM
+slot before every endpoint acknowledges.
 
 The primary checks the worker FIFO every 64 scheduler slots, drains at most 64
 batches, and always attempts a primary slot before another drain. Listener
-polling is separate from this cadence. Shutdown stops admission, crosses the
-VM-wide quiescence fence, drains capacity while a final endpoint batch is
-retained, and performs one final unbounded primary drain after every endpoint
-acknowledges. A single-scheduler VM uses the same lifecycle without a bridge. A
-failure after identity publication is terminal because the current start-only
-contract cannot retract that identity.
+and peer-pool service run once per outer drive pass, separately from this
+cadence; an idle primary reaches the next outer service pass after ending its
+slot batch. Shutdown stops admission, crosses the VM-wide quiescence fence,
+drains capacity while a final endpoint batch is retained, and performs one
+final unbounded primary drain after every endpoint acknowledges. A
+single-scheduler VM uses the same lifecycle without a bridge. A failure after
+identity publication is terminal because the current start-only contract
+cannot retract that identity.
 
 ## Reductions and fairness
 

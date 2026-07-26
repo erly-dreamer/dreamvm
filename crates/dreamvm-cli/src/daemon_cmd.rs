@@ -6677,16 +6677,34 @@ impl DynamicDistWorkers {
         self.set_phase(DynamicDistWorkerPhase::Dormant);
     }
 
-    fn activate(&self, runtime: &DistributionRuntime, primary: &Scheduler) -> Result<(), String> {
+    async fn activate(
+        &self,
+        runtime: &mut DistributionRuntime,
+        primary: &mut Scheduler,
+    ) -> Result<(), String> {
         debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Activating);
         let transition = self
             .bridge
             .activate(runtime, primary)
             .map_err(|error| format!("distribution worker activation failed: {error}"))?;
-        match transition
-            .wait()
-            .map_err(|error| format!("distribution worker activation failed: {error}"))?
-        {
+        let outcome = loop {
+            if let Some(outcome) = transition.try_wait() {
+                break outcome
+                    .map_err(|error| format!("distribution worker activation failed: {error}"))?;
+            }
+            // Activation endpoints install identity before publishing their
+            // first scheduler-owned operation batch. A full bounded FIFO
+            // retains that batch and deliberately delays the endpoint ack.
+            // Make capacity while polling the transition, but do not run a
+            // BEAM slot until every sibling has acknowledged the live
+            // identity and capability.
+            runtime
+                .drive_dynamic_worker_ops(primary)
+                .await
+                .map_err(|error| format!("distribution worker activation drain failed: {error}"))?;
+            tokio::task::yield_now().await;
+        };
+        match outcome {
             DistributionWorkerTransitionOutcome::Activated(_) => {
                 self.set_phase(DynamicDistWorkerPhase::Running);
                 Ok(())
@@ -10278,6 +10296,15 @@ async fn drive_scheduler_until_signal(
                     }
                 }
             }
+            if let Some(dist) = on_demand.as_mut() {
+                // Listener and peer-pool service follow the ordinary outer
+                // drive-loop cadence. In particular, an idle primary breaks
+                // the slot batch below and services network ownership again
+                // on the next outer pass instead of waiting for 64 slots.
+                handle.block_on(service_inbound_listener(&mut dist.runtime));
+                handle.block_on(drive_on_demand_dist_owner_step(dist, &mut scheduler));
+                handle.block_on(service_inbound_listener(&mut dist.runtime));
+            }
             for _ in 0..1024 {
                 if stop_drive.load(Ordering::Relaxed) {
                     finish(None, &mut on_demand, &mut scheduler);
@@ -10286,13 +10313,10 @@ async fn drive_scheduler_until_signal(
                 if dynamic_dist_cadence.check_due()
                     && let Some(dist) = on_demand.as_mut()
                 {
-                    // Listener polling is a separate network-owner concern.
                     // The worker FIFO drains at most 64 batches here, and the
                     // run_one below always gives the primary a scheduler slot
                     // before another worker drain.
-                    handle.block_on(service_inbound_listener(&mut dist.runtime));
-                    handle.block_on(drive_on_demand_dist_step(dist, &mut scheduler));
-                    handle.block_on(service_inbound_listener(&mut dist.runtime));
+                    handle.block_on(drain_on_demand_dist_workers(dist, &mut scheduler));
                 }
                 let result = scheduler.run_one();
                 dynamic_dist_cadence.complete_primary_slot();
@@ -11409,7 +11433,7 @@ async fn bring_up_on_demand_dist(
     // The start reply is held until every worker installs the live capability
     // and wire alias. Any failure after publication is terminal.
     if let Some(workers) = dynamic_dist
-        && let Err(error) = workers.activate(&runtime, scheduler)
+        && let Err(error) = workers.activate(&mut runtime, scheduler).await
     {
         workers.fail_terminal();
         runtime.begin_shutdown().await;
@@ -11490,7 +11514,8 @@ fn pump_on_demand_dist_boot(
     if let Some(dist) = on_demand.as_mut() {
         tokio::task::block_in_place(|| {
             handle.block_on(service_inbound_listener(&mut dist.runtime));
-            handle.block_on(drive_on_demand_dist_step(dist, scheduler));
+            handle.block_on(drain_on_demand_dist_workers(dist, scheduler));
+            handle.block_on(drive_on_demand_dist_owner_step(dist, scheduler));
             handle.block_on(service_inbound_listener(&mut dist.runtime));
         });
         progressed = true;
@@ -11498,11 +11523,8 @@ fn pump_on_demand_dist_boot(
     progressed
 }
 
-/// Drive one distribution serving step for a node started by `net_kernel`.
-///
-/// The reusable node step owns scheduler routing and peer polling. The listener
-/// driver owns the off-scheduler handshake task for this node.
-async fn drive_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
+/// Drain one bounded batch of sibling scheduler operations.
+async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
     if dist.workers.is_some() {
         match dist.runtime.drive_dynamic_worker_ops(scheduler).await {
             Ok(drained) if drained > 0 => {
@@ -11523,7 +11545,13 @@ async fn drive_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
             }
         }
     }
+}
 
+/// Drive one network-owner step for a node started by `net_kernel`.
+///
+/// The reusable node step owns scheduler routing and peer polling. The listener
+/// driver owns the off-scheduler handshake task for this node.
+async fn drive_on_demand_dist_owner_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
     if let Err(error) = dist
         .runtime
         .node_mut()

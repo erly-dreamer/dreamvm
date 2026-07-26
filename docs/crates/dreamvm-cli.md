@@ -277,11 +277,13 @@ scheduler slot until that batch is admitted.
 Bridge construction and dynamic-runtime binding likewise inspect only the
 scheduler set's non-latching VM scope. The primary bounded ingress used for the
 quiescence fence is acquired only after `net_kernel:start/1,2` begins worker
-activation.
+activation. While polling activation, the primary drains worker FIFO capacity
+as needed but runs no BEAM slot before every sibling acknowledges.
 
 The primary checks active worker work every 64 scheduler slots and drains at
 most 64 batches per check. It always attempts one primary slot before another
-worker drain, and listener polling remains a separate network-owner step.
+worker drain. Listener and peer-pool service run once per outer drive pass; an
+idle primary ends its slot batch so the next outer pass services them again.
 Shutdown first stops listener admission, then quiesces the workers through the
 VM-wide fence. While waiting, the primary drains capacity for any retained
 final batch, runs a primary slot between drains, and performs the final

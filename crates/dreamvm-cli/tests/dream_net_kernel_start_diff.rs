@@ -923,7 +923,7 @@ fn net_kernel_registration_never_precedes_identity_publication() {
                  Observer=fun O() -> \
                    case {whereis(net_kernel),is_alive()} of \
                      {Pid,false} when is_pid(Pid) -> Parent ! registration_before_identity; \
-                     _ -> receive after 0 -> O() end \
+                     _ -> erlang:yield(), O() \
                    end \
                  end, \
                  lists:foreach(fun(_) -> spawn(Observer) end, lists:seq(1,8)), \

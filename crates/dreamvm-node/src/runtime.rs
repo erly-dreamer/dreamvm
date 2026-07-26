@@ -452,6 +452,18 @@ impl DistributionRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) fn try_enqueue_worker_op_for_test(
+        &self,
+        op: WorkerDistOp,
+    ) -> Result<(), WorkerDistOp> {
+        let binding = self
+            .dynamic_workers
+            .as_ref()
+            .expect("test runtime must bind dynamic workers first");
+        binding.coordinator.0.try_send(op)
+    }
+
+    #[cfg(test)]
     pub(crate) fn dynamic_worker_queue_high_water_for_test(&self) -> usize {
         self.dynamic_workers
             .as_ref()
