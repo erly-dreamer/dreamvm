@@ -58,6 +58,15 @@ exact registry sources. They are the source anchors for upstream contracts.
 The workspace `Cargo.lock` instead selects DREAM's local package named
 `rustler`, so it is not evidence about upstream topology.
 
+The completed
+[performance-isolation audit](../perf/experiments/rustler-performance-isolation.md)
+uses these same source locks for normal/dirty dispatch, conversion ordering,
+and timeslice accounting. It found no adapter work on pure-BEAM or ordinary
+DREAM-native paths, no scheduler wait on a dirty body, and no application
+callback under the compatibility runtime locks audited there. Its comparison
+is a path-and-ownership result backed by existing component instruments, not a
+universal Rustler/native latency ratio.
+
 Every row uses one of three current states:
 
 - **supported** -- the upstream source shape compiles unchanged and the

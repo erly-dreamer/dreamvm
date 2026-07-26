@@ -272,6 +272,45 @@ The interfaces below support the portability decision; they do not change it.
 | Multiple VMs | Registration and module-generation state are independent per VM. Retained `LocalPid` and `ResourceArc` values reject another VM. | `Vm`, `Node`, `ProcessHandle`, and `ResourceOwner` carry scope. A raw `Pid` and ordinary `Resource<T>` do not. In-process VMs still share linked code and a crash boundary. |
 | Performance | The adapter reaches shared native dispatch but retains its call arena and compatibility conversions where required. Source portability can be worth that cost. | Direct borrowed and typed codecs can avoid work when their ownership contract fits. Dirty and process handoffs have their own costs. Measure the shipped payload and concurrency. |
 
+### Understand what the adapter costs
+
+Rustler compatibility costs are confined to Rustler-authored calls. Pure BEAM
+code does not create a Rustler environment or call arena, and a DREAM-native
+function does not route through Rustler's codecs or module-generation guard.
+
+An empty normal Rustler call still does more boundary work than an empty
+DREAM-native call: it creates a call-scoped environment, roots its arguments,
+runs Rustler's decode/body/return conversions, promotes the selected result,
+and establishes the exact loaded module generation needed by custom codecs and
+resources. Rooting is not automatically a deep copy. A decoded binary borrows
+its rooted backing, compound terms share immutable children, and returning an
+existing term moves the selected arena root rather than round-tripping it
+through ETF.
+
+A dirty Rustler call additionally detaches arguments on the scheduler,
+rehydrates them in a worker arena, and detaches the completion for the trip
+back. That ownership handoff keeps long work off the normal scheduler, but it
+can matter for large compound values. Once admitted, unchanged Rustler work
+runs to completion even if its caller exits. DREAM-native dirty work can
+cooperate with cancellation instead.
+
+Resource access validates the VM and exact module generation, then uses a
+typed shared lease; it does not perform a global registry lookup on every field
+access. Module load and reload use short locked state transitions while
+registration and the user callback run outside the code-server lock. Those are
+cold lifecycle costs, although the callback itself runs on its caller's
+scheduler and must remain bounded.
+
+No fixed Rustler-versus-native multiplier is meaningful for every function.
+For a small scalar body, boundary work may dominate. For a large codec or
+algorithm, conversion, allocation, and body work can matter more. For dirty
+calls, concurrency and ownership handoff matter too. Compare the same compiled
+BEAM caller and payload corpus in the two assembled executables, keep
+module-load timing separate from steady-state calls, and include a pure-BEAM
+control loop. Maintainers can follow the repository's
+[Rustler performance-isolation audit](../perf/experiments/rustler-performance-isolation.md)
+for the component benchmarks and quiet-host method.
+
 Dirty functions also keep their scheduling behavior when BEAM code passes
 them as callbacks to `lists`, `maps`, or ETS higher-order functions. DREAM
 recognizes the dirty registration before invoking the callback, runs it

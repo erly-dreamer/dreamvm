@@ -270,6 +270,17 @@ charge explicit costs. Native host work is not reported as BEAM reductions
 because arbitrary Rust work has no reduction safepoints and claiming a precise
 equivalence would be false.
 
+Rustler-compatible calls preserve that same rule. Their descriptor owns a
+fixed one-reduction baseline, and a normal `consume_timeslice` call owns the
+additional live-process charge; custom decode, body, and encode work is not
+assigned a guessed cost. Normal Rustler work stays on the caller's scheduler.
+Dirty Rustler work owns bounded worker admission through upstream-compatible
+run-to-completion, even after caller exit, while its narrow process queries and
+effects wait on scheduler-owned channels from the worker side. Pure BEAM and
+ordinary DREAM-native dispatch do not enter these adapter paths. The full
+ownership audit lives in
+[`rustler-performance-isolation.md`](../perf/experiments/rustler-performance-isolation.md).
+
 ## Process states and wake invariants
 
 The process layer defines these internal states:

@@ -137,8 +137,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   owning term. `get_env`, same-call
   `in_env`, `TermType` inspection, predicates, and safe list, tuple, map,
   binary, and iodata helpers are supported. Every generated NIF routes values
-  through one live Env pole even when source omits `Env`; normal wrappers root
-  raw arguments, while dirty wrappers move detached argv into the worker arena.
+  through one process-aware `Env` dispatch path even when source omits `Env`;
+  normal wrappers root raw arguments, while dirty wrappers move detached argv
+  into the worker arena.
   Both decode through Rustler's traits, apply semantic return conversion, and
   move the selected root out after the brand ends. Direct,
   `NifResult<Term>`, alias, and `Return::Term` paths are checked.
@@ -418,6 +419,26 @@ DREAM-native calibration overlay from silently changing stock-Rustler
 scheduling. The descriptor owns the ordinary call baseline; a supported
 `consume_timeslice` call owns its additional live body charge. Rustler entries
 may appear in calibration reports, but remain report-only.
+
+The final performance-isolation audit found no compatibility work on the
+pure-BEAM or ordinary DREAM-native path, no scheduler wait on a dirty body, and
+no supported Rustler callback under the compatibility runtime locks audited
+there. A normal shim call deliberately pays for one process-aware `Env`
+dispatch path, argument rooting in one arena, Rustler decode/body/return
+conversion, selected root promotion, and a short exact-generation code-server
+snapshot. The scheduler may briefly contend on that lock; no user body runs
+under it. A dirty call additionally detaches scheduler-owned argv, rehydrates
+the worker arena, and detaches completion. It owns its bounded admission
+through stock-compatible run-to-completion even after the caller exits.
+Resource registration and the optional load callback execute outside the
+code-server lock; resource values use typed leases after generation
+validation.
+
+This boundary does not preempt or infer the physical work of custom Rustler
+codecs, ETF decode, user bodies, load callbacks, or resource callbacks. Normal
+user code can still block its scheduler. The complete path map, component
+instruments, and application comparison method are recorded in
+[`rustler-performance-isolation.md`](../perf/experiments/rustler-performance-isolation.md).
 
 Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):

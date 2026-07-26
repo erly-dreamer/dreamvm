@@ -58,6 +58,11 @@ configuration without repeating the completed A/B.
 The [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
 records a bounded future use of deterministic AOT artifacts for offline
 inspection; AOT itself remains paused and unavailable.
+The
+[Rustler performance-isolation audit](experiments/rustler-performance-isolation.md)
+maps compatibility-only work to its normal, dirty, resource, load, and ETF
+paths and names the existing component measurements without claiming a
+universal Rustler/native speed ratio.
 
 ## Record an experiment
 
@@ -108,3 +113,5 @@ The durable implementation queue belongs in
 - [experiments/aot-jit-codegen-comparison.md](experiments/aot-jit-codegen-comparison.md):
   provenance and stop conditions for a future offline AOT/live-JIT codegen
   comparison.
+- [experiments/rustler-performance-isolation.md](experiments/rustler-performance-isolation.md):
+  source-locked cost and scheduler-ownership audit for the Rustler adapter.

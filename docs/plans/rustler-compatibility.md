@@ -642,11 +642,20 @@ behavior is supported.
     generated ABI, and compile-reject the declined C-entry and NIF-2.16 dynamic
     resource-call families. Distinct-Env tuple construction remains named with
     the ADR 0040 provenance work rather than flattened into the supported row.
-- [ ] A final performance-isolation audit compares a pure-BEAM control, empty
+- [x] A final performance-isolation audit compares a pure-BEAM control, empty
   DREAM-native and Rustler-compatible calls, representative argument/result
   promotion, resource access, module load/reload, and NIF ETF decode.
   Compatibility costs remain confined to compatibility paths, and every
   intentional delta is documented.
+  - [x] Trace the pinned OTP 29.0.1 and Rustler/Codegen 0.37.4 normal and dirty
+    dispatch, conversion, and `consume_timeslice` contracts against DREAM's
+    live process accounting and bounded worker ownership.
+  - [x] Record the pure-BEAM, empty native, empty compatible, promotion,
+    resource-generation, load/reload, and iterative ETF paths without
+    combining unrelated component benchmarks into a fabricated speed ratio.
+  - [x] Publish the user-facing cost model and retain exact focused checks,
+    component instruments, quiet-host application method, and measured
+    optimization triggers in the maintainer performance audit.
 - [ ] A final security-surface audit keeps activation fail-closed on exact
   owner, VM, and generation; makes capability constructors and private hooks
   unforgeable; documents callback authority; and confirms raw/C, dynamic, and
