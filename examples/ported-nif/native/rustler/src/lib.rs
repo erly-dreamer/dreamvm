@@ -18,6 +18,7 @@ use rustler_logger::{info, log_to_elixir};
 rustler::atoms! {
     ready,
     custom_status = "custom.status",
+    resource_destructor,
     untagged_signed,
     untagged_unsigned,
     untagged_text,
@@ -73,6 +74,42 @@ struct WrongResource;
 
 #[rustler::resource_impl(name = "ported-nif-wrong")]
 impl rustler::Resource for WrongResource {}
+
+struct DestructorResource {
+    receiver: LocalPid,
+}
+
+#[rustler::resource_impl(name = "ported-nif-destructor")]
+impl rustler::Resource for DestructorResource {
+    fn destructor(self, env: rustler::Env<'_>) {
+        let scheduler_thread = rustler::thread::is_scheduler_thread();
+        let reference_ok = env.make_ref().is_ref();
+        let receiver_alive = self.receiver.is_alive(env);
+        let direct_lookup = env
+            .whereis_pid(self.receiver.clone())
+            .is_some_and(|pid| pid == self.receiver);
+        let name_lookup = Atom::from_str(env, "ported_nif_resource_destructor_receiver")
+            .ok()
+            .and_then(|name| env.whereis_pid(name))
+            .is_some_and(|pid| pid == self.receiver);
+        let etf_ok = env
+            .binary_to_term(b"\x83d\0\x02ok")
+            .and_then(|(term, consumed)| Atom::decode(term).ok().map(|atom| (atom, consumed)))
+            .is_some_and(|(atom, consumed)| atom == rustler::types::atom::ok() && consumed == 6);
+        let _ = env.send(
+            &self.receiver,
+            (
+                resource_destructor(),
+                scheduler_thread,
+                reference_ok,
+                receiver_alive,
+                direct_lookup,
+                name_lookup,
+                etf_ok,
+            ),
+        );
+    }
+}
 
 struct UnregisteredResource;
 
@@ -226,6 +263,11 @@ fn rustler_logger_emit(value: i64) -> bool {
         component = "ported_nif"
     );
     true
+}
+
+#[rustler::nif]
+fn resource_destructor_new(receiver: LocalPid) -> rustler::ResourceArc<DestructorResource> {
+    rustler::ResourceArc::new(DestructorResource { receiver })
 }
 
 #[rustler::nif]

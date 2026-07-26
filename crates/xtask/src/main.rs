@@ -2276,6 +2276,43 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         ));
     }
 
+    // Keep the scheduler-owned destructor proof separate from the value
+    // corpus: it is asynchronous lifecycle output, not a return-value codec.
+    // This second invocation reuses the already-built stock shared library.
+    let destructor_oracle_expr = "Application.ensure_all_started(:ported_nif); result = PortedNif.rustler_resource_destructor_probe(); IO.puts(\"PORTED_NIF_RESOURCE_DESTRUCTOR=\" <> Base.encode64(:erlang.term_to_binary(result)))";
+    let destructor_oracle = Command::new("mise")
+        .current_dir(&example)
+        .env("MIX_ENV", "dev")
+        .args([
+            "exec",
+            "--",
+            "mix",
+            "run",
+            "--no-start",
+            "-e",
+            destructor_oracle_expr,
+        ])
+        .output()
+        .map_err(|error| format!("failed to run the Rustler destructor oracle: {error}"))?;
+    if !destructor_oracle.status.success() {
+        return Err(format!(
+            "Rustler destructor oracle failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            destructor_oracle.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&destructor_oracle.stdout),
+            String::from_utf8_lossy(&destructor_oracle.stderr)
+        ));
+    }
+    let stock_resource_destructor = String::from_utf8(destructor_oracle.stdout)
+        .map_err(|error| format!("Rustler destructor oracle output was not UTF-8: {error}"))?;
+    let stock_resource_destructor = stock_resource_destructor.trim_end();
+    if !stock_resource_destructor.starts_with("PORTED_NIF_RESOURCE_DESTRUCTOR=")
+        || stock_resource_destructor.lines().count() != 1
+    {
+        return Err(format!(
+            "unexpected Rustler destructor oracle output: {stock_resource_destructor:?}"
+        ));
+    }
+
     // Do not let the stock-BEAM shared library enter the assembled artifact.
     // The DREAM half must succeed only through its linked native registration.
     std::fs::remove_dir_all(&mix_build)
@@ -2382,6 +2419,16 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         rustler_eval,
         &rustler_expected,
         "ported NIF (Rustler through DREAM)",
+    )?;
+
+    let rustler_destructor_eval = "{ok,_}=application:ensure_all_started(ported_nif), Result='Elixir.PortedNif':rustler_resource_destructor_probe(), Encoded=base64:encode(term_to_binary(Result)), io:format(\"PORTED_NIF_RESOURCE_DESTRUCTOR=~s~n\", [Encoded]), halt(0).";
+    check_source_free_erl_eval(
+        &example,
+        &rustler_output,
+        "ported-nif-rustler-destructor",
+        rustler_destructor_eval,
+        stock_resource_destructor,
+        "ported NIF Rustler resource destructor",
     )?;
 
     eprintln!("check-ported-nif: ok");

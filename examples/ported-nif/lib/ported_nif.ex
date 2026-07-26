@@ -636,6 +636,63 @@ defmodule PortedNif do
   end
 
   @doc false
+  def rustler_resource_destructor_probe do
+    caller = self()
+
+    receiver =
+      spawn(fn ->
+        receive do
+          message -> send(caller, {:resource_destructor_message, message})
+        end
+      end)
+
+    true = Process.register(receiver, :ported_nif_resource_destructor_receiver)
+
+    {holder, monitor} =
+      spawn_monitor(fn ->
+        Native.resource_destructor_new(receiver)
+      end)
+
+    try do
+      outcome =
+        await_resource_destructor(
+          holder,
+          monitor,
+          System.monotonic_time(:millisecond) + 5_000,
+          false,
+          nil
+        )
+
+      expected =
+        {true, {:resource_destructor, true, true, true, true, true, true}}
+
+      ^expected = outcome
+      outcome
+    after
+      if Process.alive?(receiver), do: Process.exit(receiver, :kill)
+    end
+  end
+
+  defp await_resource_destructor(_holder, _monitor, _deadline, true, message)
+       when not is_nil(message),
+       do: {true, message}
+
+  defp await_resource_destructor(holder, monitor, deadline, down, message) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^holder, :normal} ->
+        await_resource_destructor(holder, monitor, deadline, true, message)
+
+      {:resource_destructor_message,
+       {:resource_destructor, _, _, _, _, _, _} = destructor_message} ->
+        await_resource_destructor(holder, monitor, deadline, down, destructor_message)
+    after
+      remaining -> raise "Rustler resource destructor did not complete"
+    end
+  end
+
+  @doc false
   def rustler_dirty_vm_probe do
     external_fun = &Native.dirty_vm_values/4
 

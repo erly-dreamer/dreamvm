@@ -118,6 +118,11 @@ runtimes. The lifecycle comparison also retains a resource term across module
 deletion, purge, and a fresh load: the term remains an opaque reference, the
 new exact resource type rejects it with `badarg`, and a newly allocated
 resource works.
+One separate lifecycle result releases the final BEAM owner from a short-lived
+process and compares the resulting custom destructor on stock BEAM and DREAM.
+The unchanged callback must run on a scheduler, create a fresh reference,
+decode portable ETF, confirm direct and registered-name liveness for a local
+receiver, and send that receiver a message from its no-caller environment.
 It also checks one real unchanged dependency graph through `rustler_logger`
 0.4.3 and its proc-macro crate. This is evidence for the exercised logging
 path, not a blanket promise that arbitrary Rustler ecosystem crates work.

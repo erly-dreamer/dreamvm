@@ -1896,6 +1896,7 @@ dependencies = [
 name = "dreamvm-resources"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
@@ -1932,6 +1933,7 @@ dependencies = [
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
  "dreamvm-bif-ssl",
+ "dreamvm-bif-traits",
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-error",

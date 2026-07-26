@@ -151,9 +151,11 @@ result has been handed back or discarded.
 `#[resource_impl]` registers automatic resource declarations before the
 optional `init!(..., load = callback)` callback. A type declared with
 `register = false` must instead be registered through `Env::register::<T>()`
-inside that callback. Allocation in an ordinary or dirty NIF succeeds only when its
-current module generation registered `T`; an unregistered allocation panics,
-matching Rustler's high-level behavior.
+inside that callback. Allocation in an ordinary or dirty NIF succeeds only
+when its current module generation registered `T`; an unregistered allocation
+panics, matching Rustler's high-level behavior. A destructor may also allocate
+while its retained exact generation remains searchable and the VM remains
+running.
 
 Rustler's environment-taking `destructor` callback is supported. It runs once
 on a scheduler after the final Rust/BEAM owner releases the resource, immediately
@@ -167,7 +169,7 @@ struct Session {
 #[rustler::resource_impl(name = "my-session")]
 impl rustler::Resource for Session {
     fn destructor(self, env: rustler::Env<'_>) {
-        // This is a fresh no-process environment. Atom/ref/ETF helpers,
+        // This is a fresh no-caller environment. Atom/ref/ETF helpers,
         // local liveness/name lookup, and local Env::send are available.
         let closed = rustler::Atom::from_str(env, "closed").unwrap();
         let _ = env.make_ref();
@@ -179,7 +181,7 @@ impl rustler::Resource for Session {
 The callback environment has no caller pid or timeslice. `Env::pid()` and
 timeslice consumption are therefore invalid there. A callback send has no
 sender process or sender trace event; it preserves the receiver's sequence
-token, matching OTP's no-process destructor environment.
+token, matching OTP's destructor environment, which has no current process.
 
 Process-monitor `down` callbacks remain unsupported. An automatic declaration
 requesting `down` aborts the load attempt before its optional callback runs.
