@@ -71,6 +71,12 @@ doc for the mechanism.
   gone wrong. Hitting them in normal use is itself a signal
   that something is off. They are not security limits and not
   performance targets.
+- **Owned output depth uses heap worklists.** Encoding or otherwise
+  traversing an already-owned recursive value must not consume the
+  native call stack in proportion to its nesting depth. Use explicit
+  worklists and preserve the format's observable visit order. This is
+  separate from decoder depth caps: input parsers still enforce their
+  documented correctness bounds before constructing values.
 - **Foundation crates do not log.** They return data and
   errors. Logging is an application-layer concern. A
   foundation crate that does its own logging makes downstream

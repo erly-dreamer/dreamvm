@@ -3435,6 +3435,93 @@ fn native_record_payload_rejected_without_dflag_native_records() {
     }
 }
 
+#[test]
+fn deep_outbound_walkers_and_observer_fit_on_a_small_native_stack() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erly_erldist::TrafficObserver;
+
+    struct CountingObserver(AtomicUsize);
+
+    impl TrafficObserver for CountingObserver {
+        fn on_inbound(&self, _bytes: &[u8], _event: &DistEvent) {}
+
+        fn on_outbound(&self, _bytes: &[u8], _message: &DistMessage) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn wrap_in_tuples(mut term: Term, depth: usize) -> Term {
+        for _ in 0..depth {
+            term = Term::Tuple(vec![term]);
+        }
+        term
+    }
+
+    fn send_message(term: Term) -> DistMessage {
+        DistMessage::Send {
+            to: make_pid("target@host", 1, 2, 3),
+            message: term,
+            trace_token: None,
+        }
+    }
+
+    std::thread::Builder::new()
+        .name("deep-erldist-output".into())
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let depth = 20_000;
+
+            let mut cached = Connection::establish(DFlags::default(), 1, 2);
+            let cached_frame = cached
+                .send(send_message(wrap_in_tuples(
+                    Term::Atom(Atom::known("cached_leaf")),
+                    depth,
+                )))
+                .expect("cache-aware deep send");
+            assert_eq!(&cached_frame[4..6], &[131, b'D']);
+
+            let no_cache_flags = DFlags::default()
+                .clear(DFlag::DistHdrAtomCache)
+                .clear(DFlag::Fragments);
+            let mut no_cache = Connection::establish(no_cache_flags, 1, 2);
+            let no_cache_frame = no_cache
+                .send(send_message(wrap_in_tuples(
+                    Term::Atom(Atom::known("uncached_leaf")),
+                    depth,
+                )))
+                .expect("pass-through deep send");
+            assert_eq!(no_cache_frame[4], b'p');
+
+            let observer = Arc::new(CountingObserver(AtomicUsize::new(0)));
+            let mut observed = Connection::establish(DFlags::default(), 1, 2);
+            observed.set_traffic_observer(observer.clone());
+            observed
+                .send(send_message(wrap_in_tuples(Term::Nil, depth)))
+                .expect("observed deep send");
+            assert_eq!(observer.0.load(Ordering::Relaxed), 1);
+
+            let record = Term::NativeRecord(NativeRecord {
+                module: Atom::known("deep_module"),
+                name: Atom::known("deep_record"),
+                is_exported: false,
+                fields: vec![(Atom::known("value"), Term::Nil)],
+            });
+            let mut no_records =
+                Connection::establish(DFlags::default().clear(DFlag::NativeRecords), 1, 2);
+            assert!(matches!(
+                no_records.send(send_message(wrap_in_tuples(record, depth))),
+                Err(DistError::FeatureNotNegotiated {
+                    flag: DFlag::NativeRecords
+                })
+            ));
+        })
+        .expect("spawn deep erldist output test")
+        .join()
+        .expect("outbound distribution traversal must not overflow the stack");
+}
+
 /// PayloadExit encode is rejected when DFLAG_EXIT_PAYLOAD is not negotiated.
 ///
 /// Sending op 24-28 without DFLAG_EXIT_PAYLOAD negotiated causes the peer

@@ -771,6 +771,24 @@ substitution include bare atoms, container members, native
 record metadata, and structured atom fields in Pids, Ports,
 References, Exports, and NewFuns.
 
+Outbound traversal is stack-safe for arbitrary owned-term nesting:
+the native-record capability scan, first-seen atom collection, and
+cache-aware body encoder use explicit continuation frames, while the
+pass-through path delegates to `erly-etf`'s iterative encoder.
+Auxiliary traversal state is proportional to nesting depth, not the
+width of flat tuples, lists, or maps; leaf-only compounds use direct
+loops. The traversals preserve protocol-visible first-seen order:
+tuple members; list members then tail; map key then value in pair
+order; native-record module, name, field names, then field values;
+identity node atoms; export module then function; and new-fun module,
+creator node, then free variables. Cache-aware lists use the same
+canonical selection as ordinary ETF (`NIL_EXT` for the empty proper
+list, `STRING_EXT` for proper byte lists through 65,535 elements, and
+`LIST_EXT` otherwise). An installed `TrafficObserver` does not change
+the stack guarantee because the observer-only `DistMessage` copy uses
+`Term`'s iterative clone. The observer callback's own implementation
+remains the caller's responsibility.
+
 **Header flag-byte layout** (verified at
 `external.c:201-208` and the decoder at `external.c:1003-1018`).
 The header carries one half-byte (nibble) per atom cache

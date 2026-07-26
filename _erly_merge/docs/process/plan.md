@@ -44,19 +44,22 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**DREAM R5 encoder handoff.** The ordinary `erly-etf` encoder is
-implementation-complete: tuples, lists and improper tails, maps,
-native records, and new-fun environments use explicit continuation
-frames while leaf and flat-compound paths remain direct. Exact bytes,
-list selection, append behavior, record metadata order, and nested-fun
-size patching are covered alongside deep small-stack execution.
+**DREAM R5 distribution-output stack safety.** Replace the remaining
+recursive outbound distribution walkers with explicit worklists:
+native-record capability scanning, first-seen atom-cache collection,
+and cache-aware term encoding. Preserve OTP-visible traversal order
+across tuple members, list elements and tails, map keys and values,
+native-record metadata and values, identity nodes, exports, and
+new-fun creator metadata and free variables. The ordinary no-cache
+fallback uses the now-iterative `erly-etf` encoder.
 
-Independent review and the focused oracle, minor-version, round-trip,
-and deep-stack suites are green. A serialized quiet-host Criterion
-comparison found no regression: every iterative median improved,
-from 5.8% on the 1 KB record to 32.1% on the 1 MB compound list. The
-exact amended tree is ready for linear integration once the required
-`just gate` and `just preflight` integration validation passes.
+Definition of done: exact order and byte tests cover every compound
+shape; cache-on and cache-off deep sends complete on a small native
+stack; an installed traffic observer does not reintroduce recursive
+cloning; native-record feature rejection remains stack-safe; the
+crate scope, resilience contract, and public rustdoc name the
+outbound guarantee; focused tests, `just gate`, full `just preflight`,
+and fresh-eyes review are green.
 
 ## Up next
 
@@ -66,11 +69,9 @@ drift, write-BIF fixture orchestration, reap-timing rework,
 foreign-substrate emergence, etc.). Pick up items as their
 triggers fire.
 
-- **DREAM R5 handoff.** After the ordinary encoder integrates, DREAM owns
-  iterative DREAM-to-erly / erly-to-DREAM conversion plus fallible
-  atom-callback coverage. The separate erly distribution-output
-  walkers remain a later erly slice because atom-cache collection and
-  substitution are connection-state concerns.
+- **DREAM R5 handoff.** After distribution-output stack safety integrates,
+  DREAM owns iterative DREAM-to-erly / erly-to-DREAM conversion plus
+  fallible atom-callback coverage.
 
 - **Periodic-audit continuation.** Axes 1-4 saturated. Axes 5-9
   swept fresh in the 2026-06 sweep: axis-2 closed 2 findings

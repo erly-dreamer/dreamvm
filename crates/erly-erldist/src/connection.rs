@@ -2230,17 +2230,143 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
 }
 
 fn term_contains_native_record(term: &Term) -> bool {
-    match term {
-        Term::NativeRecord(_) => true,
-        Term::Tuple(elements) => elements.iter().any(term_contains_native_record),
-        Term::List { elements, tail } => {
-            elements.iter().any(term_contains_native_record) || term_contains_native_record(tail)
+    if matches!(term, Term::NativeRecord(_)) {
+        return true;
+    }
+    if native_record_scan_leaf(term) {
+        return false;
+    }
+
+    let Some(mut active) = begin_native_record_scan(term) else {
+        return false;
+    };
+    let mut parents = Vec::new();
+
+    loop {
+        if let Some(child) = active.next_child() {
+            if matches!(child, Term::NativeRecord(_)) {
+                return true;
+            }
+            if !native_record_scan_leaf(child)
+                && let Some(child_frame) = begin_native_record_scan(child)
+            {
+                parents.push(active);
+                active = child_frame;
+            }
+        } else if let Some(parent) = parents.pop() {
+            active = parent;
+        } else {
+            return false;
         }
-        Term::Map(pairs) => pairs.iter().any(|(key, value)| {
-            term_contains_native_record(key) || term_contains_native_record(value)
+    }
+}
+
+enum NativeRecordScanFrame<'a> {
+    Tuple {
+        elements: &'a [Term],
+        next: usize,
+    },
+    List {
+        elements: &'a [Term],
+        tail: &'a Term,
+        next: usize,
+        tail_visited: bool,
+    },
+    Map {
+        pairs: &'a [(Term, Term)],
+        next: usize,
+        visit_value: bool,
+    },
+    NewFun {
+        free_vars: &'a [Term],
+        next: usize,
+    },
+}
+
+impl<'a> NativeRecordScanFrame<'a> {
+    fn next_child(&mut self) -> Option<&'a Term> {
+        match self {
+            Self::Tuple { elements, next } => {
+                let child = elements.get(*next)?;
+                *next += 1;
+                Some(child)
+            }
+            Self::List {
+                elements,
+                tail,
+                next,
+                tail_visited,
+            } => {
+                if let Some(child) = elements.get(*next) {
+                    *next += 1;
+                    return Some(child);
+                }
+                if !*tail_visited {
+                    *tail_visited = true;
+                    return Some(*tail);
+                }
+                None
+            }
+            Self::Map {
+                pairs,
+                next,
+                visit_value,
+            } => {
+                let pair = pairs.get(*next)?;
+                if *visit_value {
+                    *visit_value = false;
+                    *next += 1;
+                    Some(&pair.1)
+                } else {
+                    *visit_value = true;
+                    Some(&pair.0)
+                }
+            }
+            Self::NewFun { free_vars, next } => {
+                let child = free_vars.get(*next)?;
+                *next += 1;
+                Some(child)
+            }
+        }
+    }
+}
+
+#[inline]
+fn native_record_scan_leaf(term: &Term) -> bool {
+    !matches!(
+        term,
+        Term::Tuple(_) | Term::List { .. } | Term::Map(_) | Term::NativeRecord(_) | Term::NewFun(_)
+    )
+}
+
+fn begin_native_record_scan(term: &Term) -> Option<NativeRecordScanFrame<'_>> {
+    match term {
+        Term::Tuple(elements) => (!elements.iter().all(native_record_scan_leaf))
+            .then_some(NativeRecordScanFrame::Tuple { elements, next: 0 }),
+        Term::List { elements, tail } => (!(elements.iter().all(native_record_scan_leaf)
+            && native_record_scan_leaf(tail)))
+        .then_some(NativeRecordScanFrame::List {
+            elements,
+            tail,
+            next: 0,
+            tail_visited: false,
         }),
-        Term::NewFun(fun) => fun.free_vars.iter().any(term_contains_native_record),
-        _ => false,
+        Term::Map(pairs) => (!pairs
+            .iter()
+            .all(|(key, value)| native_record_scan_leaf(key) && native_record_scan_leaf(value)))
+        .then_some(NativeRecordScanFrame::Map {
+            pairs,
+            next: 0,
+            visit_value: false,
+        }),
+        Term::NewFun(fun) => (!fun.free_vars.iter().all(native_record_scan_leaf)).then_some(
+            NativeRecordScanFrame::NewFun {
+                free_vars: &fun.free_vars,
+                next: 0,
+            },
+        ),
+        Term::NativeRecord(_) => unreachable!("native records are detected before traversal"),
+        _ => unreachable!("leaf terms are handled before compound traversal"),
     }
 }
 

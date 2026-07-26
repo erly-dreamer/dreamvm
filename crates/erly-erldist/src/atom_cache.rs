@@ -687,29 +687,202 @@ pub fn decode_dist_header(
 /// encoder substitutes, including structured terms such as Pids, Ports,
 /// References, Exports, and NewFuns.
 pub fn collect_atoms(term: &erly_etf::Term, out: &mut Vec<Atom>) {
-    collect_atoms_inner(term, out);
+    if collect_atom_leaf(term, out) {
+        return;
+    }
+
+    let Some(mut active) = begin_atom_compound(term, out) else {
+        return;
+    };
+    let mut parents = Vec::new();
+
+    loop {
+        if let Some(child) = active.next_child() {
+            if !collect_atom_leaf(child, out)
+                && let Some(child_frame) = begin_atom_compound(child, out)
+            {
+                parents.push(active);
+                active = child_frame;
+            }
+        } else if let Some(parent) = parents.pop() {
+            active = parent;
+        } else {
+            return;
+        }
+    }
 }
 
-fn collect_atoms_inner(term: &erly_etf::Term, out: &mut Vec<Atom>) {
-    match term {
-        erly_etf::Term::Atom(a) => {
-            push_unique_atom(out, a);
+enum AtomCollectFrame<'a> {
+    Tuple {
+        elements: &'a [erly_etf::Term],
+        next: usize,
+    },
+    List {
+        elements: &'a [erly_etf::Term],
+        tail: &'a erly_etf::Term,
+        next: usize,
+        tail_visited: bool,
+    },
+    Map {
+        pairs: &'a [(erly_etf::Term, erly_etf::Term)],
+        next: usize,
+        phase: PairPhase,
+    },
+    NativeRecord {
+        fields: &'a [(Atom, erly_etf::Term)],
+        next: usize,
+    },
+    NewFun {
+        free_vars: &'a [erly_etf::Term],
+        next: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PairPhase {
+    Key,
+    Value,
+    Next,
+}
+
+impl<'a> AtomCollectFrame<'a> {
+    fn next_child(&mut self) -> Option<&'a erly_etf::Term> {
+        match self {
+            Self::Tuple { elements, next } => {
+                let child = elements.get(*next)?;
+                *next += 1;
+                Some(child)
+            }
+            Self::List {
+                elements,
+                tail,
+                next,
+                tail_visited,
+            } => {
+                if let Some(child) = elements.get(*next) {
+                    *next += 1;
+                    return Some(child);
+                }
+                if !*tail_visited {
+                    *tail_visited = true;
+                    return Some(*tail);
+                }
+                None
+            }
+            Self::Map { pairs, next, phase } => loop {
+                match phase {
+                    PairPhase::Key => {
+                        let (key, _) = pairs.get(*next)?;
+                        *phase = PairPhase::Value;
+                        return Some(key);
+                    }
+                    PairPhase::Value => {
+                        *phase = PairPhase::Next;
+                        return Some(&pairs[*next].1);
+                    }
+                    PairPhase::Next => {
+                        *next += 1;
+                        *phase = PairPhase::Key;
+                    }
+                }
+            },
+            Self::NativeRecord { fields, next } => {
+                let (_, value) = fields.get(*next)?;
+                *next += 1;
+                Some(value)
+            }
+            Self::NewFun { free_vars, next } => {
+                let child = free_vars.get(*next)?;
+                *next += 1;
+                Some(child)
+            }
         }
-        erly_etf::Term::Tuple(elems) => {
-            for e in elems {
-                collect_atoms_inner(e, out);
+    }
+}
+
+#[inline]
+fn is_leaf(term: &erly_etf::Term) -> bool {
+    !matches!(
+        term,
+        erly_etf::Term::Tuple(_)
+            | erly_etf::Term::List { .. }
+            | erly_etf::Term::Map(_)
+            | erly_etf::Term::NativeRecord(_)
+            | erly_etf::Term::NewFun(_)
+    )
+}
+
+fn collect_atom_leaf(term: &erly_etf::Term, out: &mut Vec<Atom>) -> bool {
+    match term {
+        erly_etf::Term::Atom(atom) => push_unique_atom(out, atom),
+        erly_etf::Term::Pid(pid) => push_unique_atom(out, pid.node()),
+        erly_etf::Term::Port(port) => push_unique_atom(out, port.node()),
+        erly_etf::Term::Reference(reference) => push_unique_atom(out, reference.node()),
+        erly_etf::Term::Export(export) => {
+            push_unique_atom(out, &export.module);
+            push_unique_atom(out, &export.function);
+        }
+        erly_etf::Term::Tuple(_)
+        | erly_etf::Term::List { .. }
+        | erly_etf::Term::Map(_)
+        | erly_etf::Term::NativeRecord(_)
+        | erly_etf::Term::NewFun(_) => return false,
+        _ => {}
+    }
+    true
+}
+
+fn begin_atom_compound<'a>(
+    term: &'a erly_etf::Term,
+    out: &mut Vec<Atom>,
+) -> Option<AtomCollectFrame<'a>> {
+    match term {
+        erly_etf::Term::Tuple(elements) => {
+            if elements.iter().all(is_leaf) {
+                for element in elements {
+                    let was_leaf = collect_atom_leaf(element, out);
+                    debug_assert!(was_leaf);
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::Tuple { elements, next: 0 })
             }
         }
         erly_etf::Term::List { elements, tail } => {
-            for e in elements {
-                collect_atoms_inner(e, out);
+            if elements.iter().all(is_leaf) && is_leaf(tail) {
+                for element in elements {
+                    let was_leaf = collect_atom_leaf(element, out);
+                    debug_assert!(was_leaf);
+                }
+                let was_leaf = collect_atom_leaf(tail, out);
+                debug_assert!(was_leaf);
+                None
+            } else {
+                Some(AtomCollectFrame::List {
+                    elements,
+                    tail,
+                    next: 0,
+                    tail_visited: false,
+                })
             }
-            collect_atoms_inner(tail, out);
         }
         erly_etf::Term::Map(pairs) => {
-            for (k, v) in pairs {
-                collect_atoms_inner(k, out);
-                collect_atoms_inner(v, out);
+            if pairs
+                .iter()
+                .all(|(key, value)| is_leaf(key) && is_leaf(value))
+            {
+                for (key, value) in pairs {
+                    let key_was_leaf = collect_atom_leaf(key, out);
+                    let value_was_leaf = collect_atom_leaf(value, out);
+                    debug_assert!(key_was_leaf && value_was_leaf);
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::Map {
+                    pairs,
+                    next: 0,
+                    phase: PairPhase::Key,
+                })
             }
         }
         erly_etf::Term::NativeRecord(record) => {
@@ -719,33 +892,36 @@ fn collect_atoms_inner(term: &erly_etf::Term, out: &mut Vec<Atom>) {
             {
                 push_unique_atom(out, atom);
             }
-            for (_, value) in &record.fields {
-                collect_atoms_inner(value, out);
+            if record.fields.iter().all(|(_, value)| is_leaf(value)) {
+                for (_, value) in &record.fields {
+                    let was_leaf = collect_atom_leaf(value, out);
+                    debug_assert!(was_leaf);
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::NativeRecord {
+                    fields: &record.fields,
+                    next: 0,
+                })
             }
-        }
-        erly_etf::Term::Pid(pid) => {
-            push_unique_atom(out, pid.node());
-        }
-        erly_etf::Term::Port(port) => {
-            push_unique_atom(out, port.node());
-        }
-        erly_etf::Term::Reference(reference) => {
-            push_unique_atom(out, reference.node());
-        }
-        erly_etf::Term::Export(export) => {
-            push_unique_atom(out, &export.module);
-            push_unique_atom(out, &export.function);
         }
         erly_etf::Term::NewFun(fun) => {
             push_unique_atom(out, &fun.module);
             push_unique_atom(out, fun.pid.node());
-            for free_var in &fun.free_vars {
-                collect_atoms_inner(free_var, out);
+            if fun.free_vars.iter().all(is_leaf) {
+                for free_var in &fun.free_vars {
+                    let was_leaf = collect_atom_leaf(free_var, out);
+                    debug_assert!(was_leaf);
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::NewFun {
+                    free_vars: &fun.free_vars,
+                    next: 0,
+                })
             }
         }
-        // SmallInteger, Integer, BigInt, Float, Nil, Binary, and BitBinary
-        // carry no atoms.
-        _ => {}
+        _ => unreachable!("leaf terms are handled before compound traversal"),
     }
 }
 
@@ -768,127 +944,340 @@ fn push_unique_atom(out: &mut Vec<Atom>, atom: &Atom) {
 /// `erly_etf::encode_term`.
 pub fn encode_term_with_refs(term: &erly_etf::Term, attab: &[Atom]) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_term_with_refs_inner(term, attab, &mut out);
+    CacheRefEncoder {
+        out: &mut out,
+        attab,
+    }
+    .write_term(term);
     out
 }
 
-fn encode_term_with_refs_inner(term: &erly_etf::Term, attab: &[Atom], out: &mut Vec<u8>) {
-    match term {
-        erly_etf::Term::Atom(a) => {
-            if let Some(tix) = attab.iter().position(|x| x == a) {
-                // Replace with ATOM_CACHE_REF (tag 82).
-                out.push(82u8);
-                out.push(tix as u8);
-            } else {
-                erly_etf::encode_term(term, out);
+struct CacheRefEncoder<'a> {
+    out: &'a mut Vec<u8>,
+    attab: &'a [Atom],
+}
+
+enum CacheEncodeFrame<'a> {
+    Tuple {
+        elements: &'a [erly_etf::Term],
+        next: usize,
+    },
+    List {
+        elements: &'a [erly_etf::Term],
+        tail: &'a erly_etf::Term,
+        next: usize,
+        tail_written: bool,
+    },
+    Map {
+        pairs: &'a [(erly_etf::Term, erly_etf::Term)],
+        next: usize,
+        phase: PairPhase,
+    },
+    NativeRecord {
+        fields: &'a [(Atom, erly_etf::Term)],
+        next: usize,
+    },
+    NewFun {
+        free_vars: &'a [erly_etf::Term],
+        next: usize,
+        body_start: usize,
+    },
+}
+
+impl<'a> CacheEncodeFrame<'a> {
+    fn next_child(&mut self, encoder: &mut CacheRefEncoder<'_>) -> Option<&'a erly_etf::Term> {
+        match self {
+            Self::Tuple { elements, next } => {
+                let child = elements.get(*next)?;
+                *next += 1;
+                Some(child)
             }
-        }
-        erly_etf::Term::Tuple(elems) => {
-            // Emit SMALL_TUPLE_EXT (104) or LARGE_TUPLE_EXT (105) header,
-            // then each element recursively.
-            let arity = elems.len();
-            if arity <= 255 {
-                out.push(104u8); // SMALL_TUPLE_EXT
-                out.push(arity as u8);
-            } else {
-                out.push(105u8); // LARGE_TUPLE_EXT
-                out.extend_from_slice(&(arity as u32).to_be_bytes());
+            Self::List {
+                elements,
+                tail,
+                next,
+                tail_written,
+            } => {
+                if let Some(child) = elements.get(*next) {
+                    *next += 1;
+                    return Some(child);
+                }
+                if !*tail_written {
+                    *tail_written = true;
+                    return Some(*tail);
+                }
+                None
             }
-            for e in elems {
-                encode_term_with_refs_inner(e, attab, out);
+            Self::Map { pairs, next, phase } => loop {
+                match phase {
+                    PairPhase::Key => {
+                        let (key, _) = pairs.get(*next)?;
+                        *phase = PairPhase::Value;
+                        return Some(key);
+                    }
+                    PairPhase::Value => {
+                        *phase = PairPhase::Next;
+                        return Some(&pairs[*next].1);
+                    }
+                    PairPhase::Next => {
+                        *next += 1;
+                        *phase = PairPhase::Key;
+                    }
+                }
+            },
+            Self::NativeRecord { fields, next } => {
+                let (_, value) = fields.get(*next)?;
+                *next += 1;
+                Some(value)
             }
-        }
-        erly_etf::Term::List { elements, tail } => {
-            // LIST_EXT (108): u32 length, elements, tail.
-            out.push(108u8); // LIST_EXT
-            out.extend_from_slice(&(elements.len() as u32).to_be_bytes());
-            for e in elements {
-                encode_term_with_refs_inner(e, attab, out);
+            Self::NewFun {
+                free_vars,
+                next,
+                body_start,
+            } => {
+                if let Some(child) = free_vars.get(*next) {
+                    *next += 1;
+                    return Some(child);
+                }
+                patch_new_fun_size(*body_start, encoder.out);
+                None
             }
-            encode_term_with_refs_inner(tail, attab, out);
-        }
-        erly_etf::Term::Map(pairs) => {
-            out.push(116u8); // MAP_EXT
-            out.extend_from_slice(&(pairs.len() as u32).to_be_bytes());
-            for (k, v) in pairs {
-                encode_term_with_refs_inner(k, attab, out);
-                encode_term_with_refs_inner(v, attab, out);
-            }
-        }
-        erly_etf::Term::NativeRecord(record) => {
-            out.push(67u8); // RECORD_EXT
-            out.extend_from_slice(&(record.fields.len() as u32).to_be_bytes());
-            out.push(u8::from(record.is_exported));
-            encode_atom_with_refs(&record.module, attab, out);
-            encode_atom_with_refs(&record.name, attab, out);
-            for (field_name, _) in &record.fields {
-                encode_atom_with_refs(field_name, attab, out);
-            }
-            for (_, value) in &record.fields {
-                encode_term_with_refs_inner(value, attab, out);
-            }
-        }
-        erly_etf::Term::Pid(pid) => {
-            out.push(88u8); // NEW_PID_EXT
-            encode_atom_with_refs(pid.node(), attab, out);
-            out.extend_from_slice(&pid.id().to_be_bytes());
-            out.extend_from_slice(&pid.serial().to_be_bytes());
-            out.extend_from_slice(&pid.creation().to_be_bytes());
-        }
-        erly_etf::Term::Port(port) => {
-            out.push(120u8); // V4_PORT_EXT
-            encode_atom_with_refs(port.node(), attab, out);
-            out.extend_from_slice(&port.id().to_be_bytes());
-            out.extend_from_slice(&port.creation().to_be_bytes());
-        }
-        erly_etf::Term::Reference(reference) => {
-            let ids = reference.ids();
-            out.push(90u8); // NEWER_REFERENCE_EXT
-            out.extend_from_slice(&(ids.len() as u16).to_be_bytes());
-            encode_atom_with_refs(reference.node(), attab, out);
-            out.extend_from_slice(&reference.creation().to_be_bytes());
-            for id in ids {
-                out.extend_from_slice(&id.to_be_bytes());
-            }
-        }
-        erly_etf::Term::Export(export) => {
-            out.push(113u8); // EXPORT_EXT
-            encode_atom_with_refs(&export.module, attab, out);
-            encode_atom_with_refs(&export.function, attab, out);
-            out.push(97u8); // SMALL_INTEGER_EXT
-            out.push(export.arity);
-        }
-        erly_etf::Term::NewFun(fun) => {
-            encode_new_fun_with_refs(fun, attab, out);
-        }
-        // All other term types: fall back to the standard encoder.
-        other => {
-            erly_etf::encode_term(other, out);
         }
     }
 }
 
-fn encode_new_fun_with_refs(fun: &erly_etf::NewFun, attab: &[Atom], out: &mut Vec<u8>) {
-    out.push(112u8); // NEW_FUN_EXT
-    let body_start = out.len();
-    out.extend_from_slice(&0u32.to_be_bytes());
+impl CacheRefEncoder<'_> {
+    fn write_term(&mut self, root: &erly_etf::Term) {
+        if self.write_leaf(root) {
+            return;
+        }
 
-    out.push(fun.arity);
-    out.extend_from_slice(&fun.uniq);
-    out.extend_from_slice(&fun.index.to_be_bytes());
-    out.extend_from_slice(&fun.num_free().to_be_bytes());
-    encode_atom_with_refs(&fun.module, attab, out);
-    encode_integer_field(fun.old_index, out);
-    encode_integer_field(fun.old_uniq, out);
-    out.push(88u8); // NEW_PID_EXT
-    encode_atom_with_refs(fun.pid.node(), attab, out);
-    out.extend_from_slice(&fun.pid.id().to_be_bytes());
-    out.extend_from_slice(&fun.pid.serial().to_be_bytes());
-    out.extend_from_slice(&fun.pid.creation().to_be_bytes());
-    for var in &fun.free_vars {
-        encode_term_with_refs_inner(var, attab, out);
+        let Some(mut active) = self.begin_compound(root) else {
+            return;
+        };
+        let mut parents = Vec::new();
+
+        loop {
+            if let Some(child) = active.next_child(self) {
+                if !self.write_leaf(child)
+                    && let Some(child_frame) = self.begin_compound(child)
+                {
+                    parents.push(active);
+                    active = child_frame;
+                }
+            } else if let Some(parent) = parents.pop() {
+                active = parent;
+            } else {
+                return;
+            }
+        }
     }
 
+    fn write_leaf(&mut self, term: &erly_etf::Term) -> bool {
+        match term {
+            erly_etf::Term::Atom(atom) => {
+                encode_atom_with_refs(atom, self.attab, self.out);
+            }
+            erly_etf::Term::Pid(pid) => {
+                self.out.push(88u8); // NEW_PID_EXT
+                encode_atom_with_refs(pid.node(), self.attab, self.out);
+                self.out.extend_from_slice(&pid.id().to_be_bytes());
+                self.out.extend_from_slice(&pid.serial().to_be_bytes());
+                self.out.extend_from_slice(&pid.creation().to_be_bytes());
+            }
+            erly_etf::Term::Port(port) => {
+                self.out.push(120u8); // V4_PORT_EXT
+                encode_atom_with_refs(port.node(), self.attab, self.out);
+                self.out.extend_from_slice(&port.id().to_be_bytes());
+                self.out.extend_from_slice(&port.creation().to_be_bytes());
+            }
+            erly_etf::Term::Reference(reference) => {
+                let ids = reference.ids();
+                self.out.push(90u8); // NEWER_REFERENCE_EXT
+                self.out
+                    .extend_from_slice(&(ids.len() as u16).to_be_bytes());
+                encode_atom_with_refs(reference.node(), self.attab, self.out);
+                self.out
+                    .extend_from_slice(&reference.creation().to_be_bytes());
+                for id in ids {
+                    self.out.extend_from_slice(&id.to_be_bytes());
+                }
+            }
+            erly_etf::Term::Export(export) => {
+                self.out.push(113u8); // EXPORT_EXT
+                encode_atom_with_refs(&export.module, self.attab, self.out);
+                encode_atom_with_refs(&export.function, self.attab, self.out);
+                self.out.push(97u8); // SMALL_INTEGER_EXT
+                self.out.push(export.arity);
+            }
+            erly_etf::Term::Tuple(_)
+            | erly_etf::Term::List { .. }
+            | erly_etf::Term::Map(_)
+            | erly_etf::Term::NativeRecord(_)
+            | erly_etf::Term::NewFun(_) => return false,
+            other => erly_etf::encode_term(other, self.out),
+        }
+        true
+    }
+
+    fn write_known_leaf(&mut self, term: &erly_etf::Term) {
+        let was_leaf = self.write_leaf(term);
+        debug_assert!(was_leaf);
+    }
+
+    fn begin_compound<'a>(&mut self, term: &'a erly_etf::Term) -> Option<CacheEncodeFrame<'a>> {
+        match term {
+            erly_etf::Term::Tuple(elements) => {
+                if elements.len() <= 255 {
+                    self.out.push(104u8); // SMALL_TUPLE_EXT
+                    self.out.push(elements.len() as u8);
+                } else {
+                    self.out.push(105u8); // LARGE_TUPLE_EXT
+                    self.out
+                        .extend_from_slice(&(elements.len() as u32).to_be_bytes());
+                }
+                if elements.iter().all(is_leaf) {
+                    for element in elements {
+                        self.write_known_leaf(element);
+                    }
+                    None
+                } else {
+                    Some(CacheEncodeFrame::Tuple { elements, next: 0 })
+                }
+            }
+            erly_etf::Term::List { elements, tail } => self.begin_list(elements, tail),
+            erly_etf::Term::Map(pairs) => {
+                self.out.push(116u8); // MAP_EXT
+                self.out
+                    .extend_from_slice(&(pairs.len() as u32).to_be_bytes());
+                if pairs
+                    .iter()
+                    .all(|(key, value)| is_leaf(key) && is_leaf(value))
+                {
+                    for (key, value) in pairs {
+                        self.write_known_leaf(key);
+                        self.write_known_leaf(value);
+                    }
+                    None
+                } else {
+                    Some(CacheEncodeFrame::Map {
+                        pairs,
+                        next: 0,
+                        phase: PairPhase::Key,
+                    })
+                }
+            }
+            erly_etf::Term::NativeRecord(record) => {
+                self.out.push(67u8); // RECORD_EXT
+                self.out
+                    .extend_from_slice(&(record.fields.len() as u32).to_be_bytes());
+                self.out.push(u8::from(record.is_exported));
+                encode_atom_with_refs(&record.module, self.attab, self.out);
+                encode_atom_with_refs(&record.name, self.attab, self.out);
+                for (field_name, _) in &record.fields {
+                    encode_atom_with_refs(field_name, self.attab, self.out);
+                }
+                if record.fields.iter().all(|(_, value)| is_leaf(value)) {
+                    for (_, value) in &record.fields {
+                        self.write_known_leaf(value);
+                    }
+                    None
+                } else {
+                    Some(CacheEncodeFrame::NativeRecord {
+                        fields: &record.fields,
+                        next: 0,
+                    })
+                }
+            }
+            erly_etf::Term::NewFun(fun) => {
+                let body_start = self.write_new_fun_header(fun);
+                if fun.free_vars.iter().all(is_leaf) {
+                    for free_var in &fun.free_vars {
+                        self.write_known_leaf(free_var);
+                    }
+                    patch_new_fun_size(body_start, self.out);
+                    None
+                } else {
+                    Some(CacheEncodeFrame::NewFun {
+                        free_vars: &fun.free_vars,
+                        next: 0,
+                        body_start,
+                    })
+                }
+            }
+            _ => unreachable!("leaf terms are handled before compound traversal"),
+        }
+    }
+
+    fn begin_list<'a>(
+        &mut self,
+        elements: &'a [erly_etf::Term],
+        tail: &'a erly_etf::Term,
+    ) -> Option<CacheEncodeFrame<'a>> {
+        let is_proper = matches!(tail, erly_etf::Term::Nil);
+        let all_bytes = elements
+            .iter()
+            .all(|element| matches!(element, erly_etf::Term::SmallInteger(_)));
+
+        if elements.is_empty() && is_proper {
+            self.out.push(106u8); // NIL_EXT
+            return None;
+        }
+        if is_proper && all_bytes && elements.len() <= u16::MAX as usize {
+            self.out.push(107u8); // STRING_EXT
+            self.out
+                .extend_from_slice(&(elements.len() as u16).to_be_bytes());
+            for element in elements {
+                let erly_etf::Term::SmallInteger(byte) = element else {
+                    unreachable!("all list elements were checked as bytes");
+                };
+                self.out.push(*byte);
+            }
+            return None;
+        }
+
+        self.out.push(108u8); // LIST_EXT
+        self.out
+            .extend_from_slice(&(elements.len() as u32).to_be_bytes());
+        if elements.iter().all(is_leaf) && is_leaf(tail) {
+            for element in elements {
+                self.write_known_leaf(element);
+            }
+            self.write_known_leaf(tail);
+            None
+        } else {
+            Some(CacheEncodeFrame::List {
+                elements,
+                tail,
+                next: 0,
+                tail_written: false,
+            })
+        }
+    }
+
+    fn write_new_fun_header(&mut self, fun: &erly_etf::NewFun) -> usize {
+        self.out.push(112u8); // NEW_FUN_EXT
+        let body_start = self.out.len();
+        self.out.extend_from_slice(&0u32.to_be_bytes());
+
+        self.out.push(fun.arity);
+        self.out.extend_from_slice(&fun.uniq);
+        self.out.extend_from_slice(&fun.index.to_be_bytes());
+        self.out.extend_from_slice(&fun.num_free().to_be_bytes());
+        encode_atom_with_refs(&fun.module, self.attab, self.out);
+        encode_integer_field(fun.old_index, self.out);
+        encode_integer_field(fun.old_uniq, self.out);
+        self.out.push(88u8); // NEW_PID_EXT
+        encode_atom_with_refs(fun.pid.node(), self.attab, self.out);
+        self.out.extend_from_slice(&fun.pid.id().to_be_bytes());
+        self.out.extend_from_slice(&fun.pid.serial().to_be_bytes());
+        self.out
+            .extend_from_slice(&fun.pid.creation().to_be_bytes());
+        body_start
+    }
+}
+
+fn patch_new_fun_size(body_start: usize, out: &mut [u8]) {
     let total = u32::try_from(out.len() - body_start)
         .expect("NEW_FUN_EXT body exceeds the 4 GiB u32 wire limit");
     out[body_start..body_start + 4].copy_from_slice(&total.to_be_bytes());
@@ -1080,6 +1469,297 @@ mod tests {
             slots.insert(slot, name);
         }
         None
+    }
+
+    #[test]
+    fn atom_collection_preserves_wire_first_seen_order_across_every_shape() {
+        let atom = |name: &str| Atom::from_utf8(name.as_bytes()).unwrap();
+        let names = [
+            "tuple",
+            "list",
+            "tail",
+            "map_key",
+            "map_value",
+            "record_module",
+            "record_name",
+            "record_field",
+            "record_value",
+            "pid_node",
+            "port_node",
+            "ref_node",
+            "export_module",
+            "export_function",
+            "fun_module",
+            "fun_creator_node",
+            "free_var",
+        ];
+        let atoms: Vec<Atom> = names.iter().map(|name| atom(name)).collect();
+
+        let term = Term::Tuple(vec![
+            Term::Atom(atoms[0].clone()),
+            Term::List {
+                elements: vec![Term::Atom(atoms[1].clone())],
+                tail: Box::new(Term::Atom(atoms[2].clone())),
+            },
+            Term::Map(vec![(
+                Term::Atom(atoms[3].clone()),
+                Term::Atom(atoms[4].clone()),
+            )]),
+            Term::NativeRecord(erly_etf::NativeRecord {
+                module: atoms[5].clone(),
+                name: atoms[6].clone(),
+                is_exported: true,
+                fields: vec![(atoms[7].clone(), Term::Atom(atoms[8].clone()))],
+            }),
+            Term::Pid(Pid::new(atoms[9].clone(), 1, 2, 3)),
+            Term::Port(Port::new(atoms[10].clone(), 4, 5)),
+            Term::Reference(Ref::new(atoms[11].clone(), 6, &[7]).unwrap()),
+            Term::Export(Export {
+                module: atoms[12].clone(),
+                function: atoms[13].clone(),
+                arity: 0,
+            }),
+            Term::NewFun(NewFun {
+                size: 0,
+                arity: 0,
+                uniq: [0; 16],
+                index: 0,
+                module: atoms[14].clone(),
+                old_index: 0,
+                old_uniq: 0,
+                pid: Pid::new(atoms[15].clone(), 0, 0, 0),
+                free_vars: vec![Term::Atom(atoms[16].clone())],
+            }),
+        ]);
+
+        let mut collected = Vec::new();
+        collect_atoms(&term, &mut collected);
+        assert_eq!(collected, atoms);
+
+        let encoded = encode_term_with_refs(&term, &collected);
+        let reference_indices: Vec<u8> = encoded
+            .windows(2)
+            .filter_map(|pair| (pair[0] == 82).then_some(pair[1]))
+            .collect();
+        assert_eq!(reference_indices, (0..17).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cache_aware_encoding_without_references_matches_standard_etf_bytes() {
+        let atom = |name: &str| Atom::from_utf8(name.as_bytes()).unwrap();
+        let creator_node = atom("creator@host");
+        let term = Term::Map(vec![(
+            Term::Tuple(vec![Term::Atom(atom("key")), Term::SmallInteger(1)]),
+            Term::NativeRecord(erly_etf::NativeRecord {
+                module: atom("record_module"),
+                name: atom("record_name"),
+                is_exported: false,
+                fields: vec![(
+                    atom("field"),
+                    Term::NewFun(NewFun {
+                        size: 0,
+                        arity: 1,
+                        uniq: [3; 16],
+                        index: 4,
+                        module: atom("fun_module"),
+                        old_index: -5,
+                        old_uniq: 6,
+                        pid: Pid::new(creator_node, 7, 8, 9),
+                        free_vars: vec![Term::List {
+                            elements: vec![Term::Atom(atom("free"))],
+                            tail: Box::new(Term::Atom(atom("tail"))),
+                        }],
+                    }),
+                )],
+            }),
+        )]);
+
+        let encoded = encode_term_with_refs(&term, &[]);
+        let mut standard = Vec::new();
+        erly_etf::encode_term(&term, &mut standard);
+        assert_eq!(encoded, standard);
+    }
+
+    #[test]
+    fn cache_aware_list_selection_matches_standard_etf_boundaries() {
+        let proper_bytes = |len: usize, byte: u8| Term::List {
+            elements: vec![Term::SmallInteger(byte); len],
+            tail: Box::new(Term::Nil),
+        };
+
+        assert_eq!(
+            encode_term_with_refs(&proper_bytes(0, 0), &[]),
+            vec![106],
+            "an empty proper list is NIL_EXT"
+        );
+        assert_eq!(
+            encode_term_with_refs(
+                &Term::List {
+                    elements: vec![Term::SmallInteger(0), Term::SmallInteger(255)],
+                    tail: Box::new(Term::Nil),
+                },
+                &[],
+            ),
+            vec![107, 0, 2, 0, 255],
+            "a proper byte list is STRING_EXT"
+        );
+
+        let max_string = encode_term_with_refs(&proper_bytes(u16::MAX as usize, 7), &[]);
+        let mut expected_max_string = vec![107, 255, 255];
+        expected_max_string.extend(std::iter::repeat_n(7, u16::MAX as usize));
+        assert_eq!(max_string, expected_max_string);
+
+        let oversized = encode_term_with_refs(&proper_bytes(u16::MAX as usize + 1, 7), &[]);
+        let mut expected_oversized = vec![108, 0, 1, 0, 0];
+        for _ in 0..=u16::MAX {
+            expected_oversized.extend_from_slice(&[97, 7]);
+        }
+        expected_oversized.push(106);
+        assert_eq!(
+            oversized, expected_oversized,
+            "a byte list beyond the u16 STRING_EXT limit is LIST_EXT"
+        );
+
+        assert_eq!(
+            encode_term_with_refs(
+                &Term::List {
+                    elements: vec![Term::Integer(256)],
+                    tail: Box::new(Term::Nil),
+                },
+                &[],
+            ),
+            vec![108, 0, 0, 0, 1, 98, 0, 0, 1, 0, 106],
+            "a proper non-byte list is LIST_EXT"
+        );
+        assert_eq!(
+            encode_term_with_refs(
+                &Term::List {
+                    elements: vec![Term::SmallInteger(1)],
+                    tail: Box::new(Term::SmallInteger(2)),
+                },
+                &[],
+            ),
+            vec![108, 0, 0, 0, 1, 97, 1, 97, 2],
+            "an improper byte list is LIST_EXT"
+        );
+        assert_eq!(
+            encode_term_with_refs(
+                &Term::List {
+                    elements: vec![],
+                    tail: Box::new(Term::SmallInteger(2)),
+                },
+                &[],
+            ),
+            vec![108, 0, 0, 0, 0, 97, 2],
+            "an empty improper list retains its explicit tail"
+        );
+    }
+
+    #[test]
+    fn nested_cached_new_funs_patch_each_size_after_its_own_environment() {
+        let atom = |name: &str| Atom::from_utf8(name.as_bytes()).unwrap();
+        let attab = vec![
+            atom("outer_module"),
+            atom("outer@host"),
+            atom("inner_module"),
+            atom("inner@host"),
+            atom("inner_free"),
+            atom("outer_trailing"),
+        ];
+        let inner = Term::NewFun(NewFun {
+            size: 0,
+            arity: 2,
+            uniq: [0x22; 16],
+            index: 3,
+            module: attab[2].clone(),
+            old_index: 4,
+            old_uniq: -5,
+            pid: Pid::new(attab[3].clone(), 6, 7, 8),
+            free_vars: vec![Term::Atom(attab[4].clone())],
+        });
+        let outer = Term::NewFun(NewFun {
+            size: 0,
+            arity: 1,
+            uniq: [0x11; 16],
+            index: 1,
+            module: attab[0].clone(),
+            old_index: 9,
+            old_uniq: 10,
+            pid: Pid::new(attab[1].clone(), 1, 2, 3),
+            free_vars: vec![inner, Term::Atom(attab[5].clone())],
+        });
+
+        let encoded = encode_term_with_refs(&outer, &attab);
+        let mut expected = vec![112, 0, 0, 0, 108, 1];
+        expected.extend_from_slice(&[0x11; 16]);
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&2u32.to_be_bytes());
+        expected.extend_from_slice(&[82, 0, 97, 9, 97, 10, 88, 82, 1]);
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&2u32.to_be_bytes());
+        expected.extend_from_slice(&3u32.to_be_bytes());
+        expected.extend_from_slice(&[112, 0, 0, 0, 55, 2]);
+        expected.extend_from_slice(&[0x22; 16]);
+        expected.extend_from_slice(&3u32.to_be_bytes());
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&[82, 2, 97, 4, 98]);
+        expected.extend_from_slice(&(-5i32).to_be_bytes());
+        expected.extend_from_slice(&[88, 82, 3]);
+        expected.extend_from_slice(&6u32.to_be_bytes());
+        expected.extend_from_slice(&7u32.to_be_bytes());
+        expected.extend_from_slice(&8u32.to_be_bytes());
+        expected.extend_from_slice(&[82, 4, 82, 5]);
+        assert_eq!(encoded, expected);
+
+        let outer_size = u32::from_be_bytes(encoded[1..5].try_into().unwrap());
+        let inner_tag = encoded[1..]
+            .iter()
+            .position(|byte| *byte == 112)
+            .map(|offset| offset + 1)
+            .expect("nested NEW_FUN_EXT");
+        let inner_size =
+            u32::from_be_bytes(encoded[inner_tag + 1..inner_tag + 5].try_into().unwrap());
+        assert_eq!(outer_size, 108);
+        assert_eq!(inner_size, 55);
+        assert_eq!(outer_size as usize, encoded.len() - 1);
+        assert_eq!(
+            inner_size as usize,
+            encoded.len() - inner_tag - 1 - 2,
+            "inner fun excludes the trailing outer cache ref"
+        );
+
+        let (decoded, rest) = erly_etf::decode_term_resolving_cache_refs(&encoded, &attab).unwrap();
+        assert!(rest.is_empty());
+        let Term::NewFun(decoded_outer) = &decoded else {
+            panic!("expected outer NewFun");
+        };
+        assert_eq!(decoded_outer.size, 108);
+        assert_eq!(decoded_outer.free_vars.len(), 2);
+        let Term::NewFun(decoded_inner) = &decoded_outer.free_vars[0] else {
+            panic!("expected nested NewFun");
+        };
+        assert_eq!(decoded_inner.size, 55);
+        assert_eq!(decoded_outer.free_vars[1], Term::Atom(attab[5].clone()));
+        assert_eq!(encode_term_with_refs(&decoded, &attab), encoded);
+    }
+
+    #[test]
+    fn million_element_flat_tuple_uses_the_width_constant_fast_path() {
+        let element_count = 1_000_000usize;
+        let term = Term::Tuple(vec![Term::SmallInteger(7); element_count]);
+
+        let mut atoms = Vec::new();
+        collect_atoms(&term, &mut atoms);
+        assert!(atoms.is_empty());
+
+        let encoded = encode_term_with_refs(&term, &[]);
+        assert_eq!(encoded.len(), 5 + element_count * 2);
+        assert_eq!(&encoded[..5], &[105, 0, 15, 66, 64]);
+        assert!(
+            encoded[5..]
+                .chunks_exact(2)
+                .all(|element| element == [97, 7])
+        );
     }
 
     #[test]

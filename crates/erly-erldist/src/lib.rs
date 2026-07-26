@@ -55,6 +55,15 @@
 //! messages encoded as Erlang external term format with a distribution
 //! header (atom-cache references, fragmentation markers).
 //!
+//! Outbound encoding does not consume Rust call stack in proportion to
+//! [`Term`](erly_etf::Term) nesting depth. [`Connection::send`] uses explicit
+//! continuation frames for capability checks, atom-cache collection and
+//! substitution, and the pass-through ETF encoder. Auxiliary traversal state
+//! grows with nesting depth rather than sibling count, and flat compounds use
+//! direct loops. The optional traffic-observer copy is stack-safe as well.
+//! Output bytes still grow with the message, and observer implementations
+//! remain responsible for their own behavior.
+//!
 //! **Sans-io** means this crate does not own a socket or a runtime.
 //! You call [`Handshake::feed_bytes`] / [`Connection::feed_bytes`] when
 //! bytes arrive from your transport, and you write the bytes returned
