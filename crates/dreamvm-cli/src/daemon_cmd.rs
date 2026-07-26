@@ -67,6 +67,7 @@ use dreamvm_node::{
     InboundListenerEvent,
 };
 use dreamvm_sched::Scheduler;
+use dreamvm_term::VmWireIdentity;
 use erly_symbols::NodeName;
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
@@ -3741,6 +3742,15 @@ fn seed_epmd_port_init_arg(scheduler: &mut Scheduler, epmd_addr: SocketAddr) {
     scheduler.set_init_args(updated);
 }
 
+/// Publish one complete CLI-owned distribution activation snapshot.
+///
+/// Static configured nodes, on-demand `net_kernel:start`, and dynamic remote
+/// clients reach the same boundary after their respective transport has
+/// selected its exact node name and creation.
+fn publish_distribution_identity(scheduler: &Scheduler, node: NodeName, creation: u32) {
+    scheduler.assign_live_identity(VmWireIdentity::new(node, creation));
+}
+
 /// Start the configured native transport for a statically named node.
 ///
 /// Ordinary named launches call this after the OTP boot, preserving their
@@ -3810,7 +3820,9 @@ async fn start_static_configured_distribution(
     };
     let bound =
         listen_result.map_err(|error| DaemonError::load(format!("dist listen failed: {error}")))?;
-    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+    let creation = node.node_creation();
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+    publish_distribution_identity(scheduler, node.local_name().clone(), creation);
 
     if config.dist.erl_dist_port.is_some() {
         daemon_note!(
@@ -4702,16 +4714,22 @@ async fn run_node(
                 "remote-shell connection to {target} failed: {error}"
             ))
         })?;
-        node_name = node.local_name().as_str().to_owned();
+        let canonical_name = node.local_name().clone();
+        let creation = node.node_creation();
+        node_name = canonical_name.as_str().to_owned();
         let wire_node = erly_symbols::Atom::from_utf8(node_name.as_bytes())
             .map_err(|_| DaemonError::load("assigned dynamic node name is not a valid atom"))?;
-        scheduler.process_table_mut().set_wire_node_alias(wire_node);
         let vm_regs = scheduler.vm_registries();
         dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
-        dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+        dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+        // Connection, assigned-name validation, and registry seeding are
+        // complete. The remaining alias write and optional host install are
+        // infallible, so this is the single dynamic-client domain commit point.
+        publish_distribution_identity(&scheduler, canonical_name, creation);
+        scheduler.process_table_mut().set_wire_node_alias(wire_node);
         install_native_net_kernel_host(&mut scheduler, &node_name, false);
         daemon_note!(
             "dreamvm daemon: remote shell connected to {target} as hidden dynamic node {node_name}"
@@ -11426,7 +11444,7 @@ async fn bring_up_on_demand_dist(
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-    scheduler.assign_live_node(canonical_name);
+    publish_distribution_identity(scheduler, canonical_name, creation);
     scheduler.process_table_mut().set_wire_node_alias(name_atom);
     let _ = scheduler.run_one();
 
@@ -14559,6 +14577,139 @@ mod tests {
             erl_flags: Vec::new(),
             erlexec_prepared: false,
         }
+    }
+
+    #[tokio::test]
+    async fn static_distribution_publishes_the_registered_creation() {
+        let node_name = "static_identity@127.0.0.1";
+        let args = bare_daemon_args();
+        let mut config = VmConfig {
+            node: Some(node_name.to_owned()),
+            cookie: Some("static_identity_cookie".to_owned()),
+            ..VmConfig::default()
+        };
+        config.dist.epmd = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        config.dist.epmd_mode = EpmdMode::Embedded;
+        let mut scheduler = Scheduler::with_node(
+            AtomTable::default(),
+            crate::build_bif_table(),
+            Some(node_name),
+        );
+        let before_activation = scheduler.eval_handle();
+
+        assert_eq!(
+            before_activation
+                .vm_identity_domain()
+                .wire_identity()
+                .creation(),
+            0
+        );
+        let distribution =
+            start_static_configured_distribution(&mut scheduler, &args, &config, node_name)
+                .await
+                .expect("static distribution starts against a private EPMD");
+        let registered_creation = distribution.node().node_creation();
+
+        assert_ne!(
+            registered_creation, 0,
+            "the private EPMD assigns a live creation"
+        );
+        assert_eq!(
+            before_activation
+                .vm_identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            node_name
+        );
+        assert_eq!(
+            before_activation
+                .vm_identity_domain()
+                .wire_identity()
+                .creation(),
+            registered_creation,
+            "the statically configured activation must replace boot creation 0"
+        );
+
+        distribution.finish_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn static_distribution_bind_failure_keeps_the_prior_snapshot() {
+        let node_name = "static_failure@127.0.0.1";
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve a distribution port");
+        let occupied_port = listener.local_addr().expect("reserved address").port();
+        let args = bare_daemon_args();
+        let mut config = VmConfig {
+            node: Some(node_name.to_owned()),
+            cookie: Some("static_failure_cookie".to_owned()),
+            ..VmConfig::default()
+        };
+        config.dist.erl_dist_port = Some(occupied_port);
+        let mut scheduler = Scheduler::with_node(
+            AtomTable::default(),
+            crate::build_bif_table(),
+            Some(node_name),
+        );
+        let before_activation = scheduler.eval_handle().vm_identity_domain().wire_identity();
+
+        let error =
+            match start_static_configured_distribution(&mut scheduler, &args, &config, node_name)
+                .await
+            {
+                Ok(distribution) => {
+                    distribution.finish_shutdown().await;
+                    panic!("an occupied fixed distribution port must reject activation");
+                }
+                Err(error) => error,
+            };
+
+        assert!(error.message.contains("dist listen failed"));
+        assert_eq!(
+            scheduler.eval_handle().vm_identity_domain().wire_identity(),
+            before_activation,
+            "a failed static activation must not publish a new snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_on_demand_start_keeps_preexisting_handles_dormant() {
+        let mut scheduler = test_scheduler();
+        scheduler.set_init_args(dreamvm_interp::InitArgs::from_pairs([(
+            "no_epmd",
+            Vec::<String>::new(),
+        )]));
+        let before_activation = scheduler.eval_handle();
+        let prior = before_activation.vm_identity_domain().wire_identity();
+        let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+        let request = dreamvm_bif_erlang::NetKernelStartReq {
+            name: "rejected".to_owned(),
+            longnames: false,
+            reply,
+        };
+
+        let error = match bring_up_on_demand_dist(
+            &mut scheduler,
+            &request,
+            None,
+            &tokio::runtime::Handle::current(),
+        )
+        .await
+        {
+            Ok((distribution, _)) => {
+                distribution.runtime.finish_shutdown().await;
+                panic!("-no_epmd rejects the EPMD-backed on-demand carrier");
+            }
+            Err(error) => error,
+        };
+
+        assert_eq!(error, "nodistribution");
+        assert_eq!(
+            before_activation.vm_identity_domain().wire_identity(),
+            prior,
+            "a rejected on-demand activation must not mutate retained handles"
+        );
     }
 
     #[test]

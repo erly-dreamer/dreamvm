@@ -872,7 +872,10 @@ fn publish_worker_ops(
 ) -> WorkerPublication {
     if !*identity_installed {
         if let Some(node) = node_name {
-            scheduler.assign_live_node(node.clone());
+            // Every scheduler in the set already shares the primary's
+            // VmIdentityDomain, so the activation owner published the complete
+            // node/creation snapshot once. Workers install only their
+            // table-local routing alias here.
             let node_atom = erly_symbols::Atom::from_utf8(node.as_str().as_bytes())
                 .expect("a validated node name always fits in a BEAM atom");
             scheduler.process_table_mut().set_wire_node_alias(node_atom);

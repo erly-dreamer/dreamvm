@@ -64,7 +64,9 @@ park; background schedulers must use the wake-aware constructor.
 `VmIdentityDomain` supplied by runtime construction. The live-node view reads
 the domain's atomic node/creation snapshot, while the reply view uses its
 opaque same-VM identity. These are two views of one capability rather than
-parallel registries or allocation tokens.
+parallel registries or allocation tokens. Distribution owners can publish only
+a complete `VmWireIdentity`; the substrate exposes no name-only domain
+mutation that could retain a creation from another incarnation.
 
 The `HostOp` surface covers:
 

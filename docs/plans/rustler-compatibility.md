@@ -287,6 +287,13 @@ whose status is owned by their own plans.
       wire name/creation follows OTP's non-distributed -> distributed ->
       stopped -> restarted -> terminal lifecycle; listener-only shutdown must
       not rebind identities while peers remain.
+      - [x] Publish the complete registered node/creation snapshot atomically
+        at every current static-embed, static-CLI, on-demand
+        `net_kernel:start`, and dynamically named remote-client activation
+        owner. Pre-existing primary and sibling handles observe that shared
+        snapshot, and production exposes no name-only domain mutation. This
+        closes start-time publication only; stop/restart, collision leases,
+        terminal state, and wrapper provenance remain open.
     - [ ] Avoid every live external node/creation collision during activation
       and retain a terminal collision lease while outliving values remain
       encodable.

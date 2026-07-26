@@ -98,17 +98,6 @@ impl VmIdentityDomain {
         self.0.wire.store(Arc::new(wire));
     }
 
-    /// Publish a node name while retaining the snapshot's current creation.
-    #[doc(hidden)]
-    pub fn assign_node(&self, node: NodeName) {
-        self.0.wire.rcu(move |wire| {
-            Arc::new(VmWireIdentity {
-                node: node.clone(),
-                creation: wire.creation,
-            })
-        });
-    }
-
     fn identity(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
@@ -184,11 +173,6 @@ mod tests {
 
         domain.assign_wire_identity(distributed.clone());
         assert_eq!(domain.wire_identity(), distributed);
-
-        domain.assign_node(NodeName::parse("renamed@host").expect("test node name is valid"));
-        let renamed = domain.wire_identity();
-        assert_eq!(renamed.node().as_str(), "renamed@host");
-        assert_eq!(renamed.creation(), 17);
     }
 
     #[test]

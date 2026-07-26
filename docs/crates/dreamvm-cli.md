@@ -260,10 +260,14 @@ served for the rest of the VM lifetime.
 The drive loop acquires EPMD and the listener before publishing a distributed
 identity. Its last recoverable step installs the native host; only then does it
 publish the cookie, live node name, alive state, creation, and registered
-`net_kernel` process. If publication has begun, worker activation failure is
-fatal rather than allowing the VM to continue with a partially visible
-identity. The caller receives `{ok, Pid}` only after every configured scheduler
-has acknowledged activation.
+`net_kernel` process. The node name and creation enter the shared VM identity
+domain as one atomic snapshot, so primary and sibling handles constructed
+before activation cannot observe a mixed incarnation. Statically configured
+and dynamically named CLI nodes use the same complete publication rule after
+their transport adopts its live creation. If publication has begun, worker
+activation failure is fatal rather than allowing the VM to continue with a
+partially visible identity. The caller receives `{ok, Pid}` only after every
+configured scheduler has acknowledged activation.
 
 An unnamed multi-scheduler VM creates dormant distribution endpoints during
 assembly. They own no peer, listener, or EPMD resources until

@@ -81,7 +81,10 @@ and host-facing VM scope. This lets a retained Rustler `LocalPid` address any
 scheduler shard in the same VM while independent VMs remain distinct even when
 their visible pid bits collide. Siblings receive the domain before spawning
 their helper process; no table allocates a private token and replaces it after
-construction. The handle retains identity state, not a scheduler or registry.
+construction. Distribution activation publishes one complete node/creation
+snapshot through that shared domain, so handles retained from every scheduler
+observe the same incarnation without per-scheduler mutation. The handle
+retains identity state, not a scheduler or registry.
 
 Environment construction takes the immutable cost overlay retained by the
 stateless BIF table and uses that same value to build the process and

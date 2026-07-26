@@ -82,9 +82,9 @@ impl LiveNodeIdentity {
         self.0.wire_identity().node().clone()
     }
 
-    /// Publish the node name selected by the VM's distribution service.
-    pub fn assign(&self, name: NodeName) {
-        self.0.assign_node(name);
+    /// Publish the complete identity selected by the VM's distribution service.
+    pub fn assign(&self, wire: VmWireIdentity) {
+        self.0.assign_wire_identity(wire);
     }
 
     /// Borrow the canonical VM identity behind this live-node view.
@@ -166,15 +166,13 @@ impl EvalHandle {
         ingress: tokio::sync::mpsc::Sender<HostOp>,
         cleanup: std::sync::mpsc::Sender<HostOp>,
         pending: EvalPending,
-        node: Atom,
+        wire: VmWireIdentity,
         caller: Pid,
         notify: Arc<tokio::sync::Notify>,
         reply_scope: ReplyScope,
     ) -> Self {
-        let node = NodeName::parse(node.as_str())
-            .expect("a VM's local node atom is always a validated node name");
         let live_node = LiveNodeIdentity::from_domain(reply_scope.domain().clone());
-        live_node.assign(node);
+        live_node.assign(wire);
         Self::with_live_node(
             ingress,
             cleanup,
@@ -656,12 +654,16 @@ mod cancellation_guard_tests {
         let (cleanup, cleanup_rx) = std::sync::mpsc::channel();
         let node = Atom::from_utf8(b"guard@localhost").expect("valid node atom");
         let caller = Pid::new(node.clone(), 1, 0, 0);
+        let wire = VmWireIdentity::new(
+            NodeName::parse(node.as_str()).expect("valid node name"),
+            caller.creation(),
+        );
         (
             EvalHandle::new(
                 ingress,
                 cleanup,
                 EvalPending::default(),
-                node,
+                wire,
                 caller,
                 Arc::new(tokio::sync::Notify::new()),
                 ReplyScope::new(),

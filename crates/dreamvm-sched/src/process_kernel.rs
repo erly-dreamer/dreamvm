@@ -29,6 +29,8 @@ use dreamvm_process::{
     ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
+#[cfg(any(feature = "beam", test))]
+use dreamvm_term::VmWireIdentity;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use futures_util::task::noop_waker_ref;
@@ -230,11 +232,11 @@ impl ProcessKernel {
         }
     }
 
-    /// Publish the public node name selected by this VM's distribution layer.
+    /// Publish the complete wire identity selected by this VM's distribution layer.
     #[doc(hidden)]
     #[cfg(any(feature = "beam", test))]
-    pub(crate) fn assign_live_node(&self, name: erly_symbols::NodeName) {
-        self.live_node.assign(name);
+    pub(crate) fn assign_live_identity(&self, wire: VmWireIdentity) {
+        self.live_node.assign(wire);
     }
 
     /// Install the collection accounting shared by every scheduler in this VM.
@@ -2938,17 +2940,18 @@ mod tests {
     }
 
     #[test]
-    fn existing_eval_handles_observe_live_node_assignment() {
+    fn existing_eval_handles_observe_complete_live_identity_assignment() {
         let kernel = ProcessKernel::new();
         let before = kernel.eval_handle();
         let assigned = erly_symbols::NodeName::parse("embedded@host").unwrap();
+        let creation = 17;
 
         assert!(
             before
                 .vm_identity_domain()
                 .same_vm(kernel.reply_scope().domain())
         );
-        kernel.assign_live_node(assigned.clone());
+        kernel.assign_live_identity(VmWireIdentity::new(assigned.clone(), creation));
         let after = kernel.eval_handle();
 
         assert!(
@@ -2960,7 +2963,12 @@ mod tests {
         assert_eq!(after.live_node(), assigned);
         assert_eq!(
             after.vm_identity_domain().wire_identity().creation(),
-            kernel.table.arc_pid_gen().creation()
+            creation
+        );
+        assert_eq!(
+            before.vm_identity_domain().wire_identity(),
+            after.vm_identity_domain().wire_identity(),
+            "a handle created before activation observes the same complete snapshot"
         );
         assert_eq!(before.node().as_str(), "nonode@nohost");
         assert_eq!(before.mint_alias().node().as_str(), "nonode@nohost");

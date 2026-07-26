@@ -96,7 +96,7 @@ use dreamvm_port::PortTable;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable, RegName};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term, VmWireIdentity};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
@@ -2339,10 +2339,10 @@ impl Scheduler {
         &self.kernel.table
     }
 
-    /// Publish the public node name selected by this VM's distribution layer.
+    /// Publish the complete wire identity selected by this VM's distribution layer.
     #[doc(hidden)]
-    pub fn assign_live_node(&self, name: erly_symbols::NodeName) {
-        self.kernel.assign_live_node(name);
+    pub fn assign_live_identity(&self, wire: VmWireIdentity) {
+        self.kernel.assign_live_identity(wire);
     }
 
     /// Capture a VM-scoped resource owner for a live process homed on this
@@ -6956,6 +6956,66 @@ mod tests {
         assert!(
             !domain.same_vm(independent.process_table().identity_domain()),
             "independently constructed VMs must not alias at nonode@nohost/0"
+        );
+    }
+
+    #[test]
+    fn preexisting_sibling_handles_observe_one_complete_activation_snapshot() {
+        let primary = make_scheduler_with_atom_table(AtomTable::default());
+        let sibling = primary.new_sibling(SchedulerId(2));
+        let primary_handle = primary.eval_handle();
+        let sibling_handle = sibling.eval_handle();
+        let primary_domain = primary.process_table().identity_domain();
+        let sibling_domain = sibling.process_table().identity_domain();
+        let primary_port_domain = primary.io.port_table.identity_domain();
+        let sibling_port_domain = sibling.io.port_table.identity_domain();
+        let primary_reply_scope = primary.kernel.reply_scope();
+        let sibling_reply_scope = sibling.kernel.reply_scope();
+        let primary_reply_domain = primary_reply_scope.domain();
+        let sibling_reply_domain = sibling_reply_scope.domain();
+        let pid_node = primary.process_table().arc_pid_gen().node().clone();
+        let pid_creation = primary.process_table().arc_pid_gen().creation();
+        let existing_pid = primary.runtime_helper_pid.clone();
+        let wire = VmWireIdentity::new(
+            erly_symbols::NodeName::parse("activated@host").expect("valid node name"),
+            41,
+        );
+
+        primary.assign_live_identity(wire.clone());
+
+        for (label, domain) in [
+            ("primary retained handle", primary_handle.vm_identity_domain()),
+            ("sibling retained handle", sibling_handle.vm_identity_domain()),
+            ("primary process table", primary_domain),
+            ("sibling process table", sibling_domain),
+            ("primary port table", primary_port_domain),
+            ("sibling port table", sibling_port_domain),
+            ("primary reply scope", primary_reply_domain),
+            ("sibling reply scope", sibling_reply_domain),
+        ] {
+            assert!(
+                primary_domain.same_vm(domain),
+                "{label} remains in the primary VM domain"
+            );
+            assert_eq!(
+                domain.wire_identity(),
+                wire,
+                "{label} observes the exact complete activation snapshot"
+            );
+        }
+
+        assert_eq!(primary.process_table().arc_pid_gen().node(), &pid_node);
+        assert_eq!(
+            primary.process_table().arc_pid_gen().creation(),
+            pid_creation
+        );
+        assert_eq!(primary.process_table().local_node(), &pid_node);
+        assert_eq!(sibling.process_table().local_node(), &pid_node);
+        assert!(primary.process_table().is_alive(&existing_pid));
+        assert!(
+            primary.process_table().wire_node_alias().is_none()
+                && sibling.process_table().wire_node_alias().is_none(),
+            "domain publication does not mutate per-table routing aliases"
         );
     }
 

@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::SyncSender;
 
 use dreamvm_host_runtime::{VmConfig, install_net_kernel_host, runtime_assembly};
-use dreamvm_term::AtomIndex;
+use dreamvm_term::{AtomIndex, VmWireIdentity};
 use erly_symbols::{Atom, NodeName};
 
 use crate::runtime::DistributionControl;
@@ -259,8 +259,8 @@ fn build_named_node(
         dreamvm_bif_erlang::lifecycle::seed_default_cookie(&registries, &config.cookie);
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&registries, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, config.name.as_str());
-        dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, node.node_creation());
-        scheduler.assign_live_node(canonical_name.clone());
+        let creation = node.node_creation();
+        dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, creation);
         // The VM booted before distribution selected its public node name, so
         // local pids remain keyed under the internal nonode identity. Refs
         // minted after static naming already carry the public name, while refs
@@ -278,6 +278,10 @@ fn build_named_node(
             config.longnames,
             runtime,
         )?;
+        // Host installation is the last recoverable activation step. Publish
+        // the complete domain snapshot only after it succeeds, before run_one
+        // makes the queued registration observable.
+        scheduler.assign_live_identity(VmWireIdentity::new(canonical_name.clone(), creation));
         // Settle the host's registration before an application callback can
         // resolve `whereis(net_kernel)`.
         let _ = scheduler.run_one();
@@ -332,6 +336,33 @@ mod multi_scheduler_tests {
     const NODE: &str = "multi_send_embed@127.0.0.1";
     const PEER: &str = "multi_send_peer@127.0.0.1";
     const COOKIE: &str = "multi_scheduler_send_cookie";
+
+    #[tokio::test]
+    async fn rejected_named_service_keeps_the_prior_identity_snapshot() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let before_activation = scheduler.eval_handle();
+        let prior = before_activation.vm_identity_domain().wire_identity();
+        let config = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), "");
+
+        let error =
+            match build_named_node(config, &mut scheduler, &tokio::runtime::Handle::current()) {
+                Ok(distribution) => {
+                    distribution.finish_shutdown().await;
+                    panic!("an empty cookie rejects the embedded named service");
+                }
+                Err(error) => error,
+            };
+
+        assert!(matches!(error, super::NamedNodeBootError::EmptyCookie));
+        assert_eq!(
+            before_activation.vm_identity_domain().wire_identity(),
+            prior,
+            "a rejected embedded activation must not mutate retained handles"
+        );
+    }
 
     struct SendProducer {
         trigger: Arc<AtomicBool>,

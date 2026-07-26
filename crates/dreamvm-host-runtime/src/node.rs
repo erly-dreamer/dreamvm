@@ -4300,6 +4300,7 @@ mod detached_reply_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_messaging::{Delivery, KernelMask, ReplyScope, classify_scoped};
     use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, QueryHandle};
+    use dreamvm_term::VmWireIdentity;
 
     fn fixture() -> (
         Node,
@@ -4312,13 +4313,17 @@ mod detached_reply_tests {
         let caller = Pid::new(node_name.clone(), 1, 0, 0);
         let target = Pid::new(node_name.clone(), 2, 0, 0);
         let scope = ReplyScope::new();
+        let wire = VmWireIdentity::new(
+            erly_symbols::NodeName::parse(node_name.as_str()).expect("valid node name"),
+            caller.creation(),
+        );
         let (ingress, ingress_rx) = tokio::sync::mpsc::channel(1);
         let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();
         let eval = EvalHandle::new(
             ingress.clone(),
             cleanup,
             EvalPending::default(),
-            node_name,
+            wire,
             caller,
             Arc::new(tokio::sync::Notify::new()),
             scope.clone(),

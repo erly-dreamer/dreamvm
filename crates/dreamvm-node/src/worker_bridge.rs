@@ -879,6 +879,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::PendingDistRelationshipNoproc;
     use dreamvm_sched::{Scheduler, SchedulerSet};
+    use dreamvm_term::VmWireIdentity;
     use erly_symbols::{Atom, NodeName, Pid, Ref};
 
     use super::*;
@@ -890,7 +891,7 @@ mod tests {
     }
 
     fn runtime(primary: &Scheduler) -> DistributionRuntime {
-        DistributionRuntime::new(
+        let runtime = DistributionRuntime::new(
             DreamNode::start(
                 NodeName::parse("dynamic@host").unwrap(),
                 "cookie",
@@ -898,7 +899,12 @@ mod tests {
             )
             .unwrap(),
             None,
-        )
+        );
+        primary.assign_live_identity(VmWireIdentity::new(
+            runtime.node().local_name().clone(),
+            runtime.node().node_creation(),
+        ));
+        runtime
     }
 
     fn two_scheduler_bridge() -> (

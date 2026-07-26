@@ -111,12 +111,14 @@ a listener or installs `net_kernel`. Invalid text cannot enter the config until
 the caller successfully constructs a `NodeName`.
 
 The service factory validates configuration, acquires EPMD, listens, seeds the
-VM-local name/cookie/creation registries, and installs `net_kernel` before OTP
-applications start. This matches static OTP distribution startup: application
-callbacks and the host-facing `Node::name` accessor observe the final node
-identity. If application boot subsequently fails, host-runtime invokes the
-service abort path and waits for listener and owned-EPMD release before
-returning the boot error.
+VM-local name/cookie/creation registries, installs `net_kernel`, and then
+atomically publishes the registered node/creation through the VM identity
+domain before the queued registration can run. This matches static OTP
+distribution startup: application callbacks and host handles retained before
+service activation observe the same complete final node identity. If
+application boot subsequently fails, host-runtime invokes the service abort
+path and waits for listener and owned-EPMD release before returning the boot
+error.
 
 One VM may own only one named-distribution service. Attaching
 `VmConfig::named_node` twice is accepted by the infallible builder, then fails
@@ -161,10 +163,11 @@ quiescence.
 Activation is generation-tagged. A transition reserves both its operation and
 rollback generations before sending either, so exhaustion cannot leave a
 partially applied generation. Before an endpoint acknowledges activation, it
-assigns the scheduler set's shared live-node identity, installs that
-scheduler's process-table wire alias, and publishes any already-pending worker
-operations. An older activation or quiescence command is an acknowledged no-op
-rather than a state reversal.
+observes the complete node/creation snapshot already published through the
+scheduler set's shared identity domain, installs that scheduler's process-table
+wire alias, and publishes any already-pending worker operations. An older
+activation or quiescence command is an acknowledged no-op rather than a state
+reversal.
 
 Before activation, the owning composition opts the runtime into dynamic
 workers with `DistributionRuntime::bind_dynamic_workers` and the scheduler-set
@@ -475,10 +478,13 @@ still notify `monitor_nodes` and the `net_kernel` host.
 ## Identity and wire compatibility
 
 Before listening, locally minted pids, ports, and references use
-`nonode@nohost` with creation `0`. After registration, send paths resolve those
-terms against the cached local node name and assigned creation before encoding
-them. This matches the observable role of OTP's `erts_this_node` without
-forking canonical identity types.
+`nonode@nohost` with creation `0`. After registration, every current static,
+on-demand, and dynamically named activation path publishes the registered node
+and assigned creation as one atomic VM-domain snapshot. Send paths still
+resolve the current transparent-wrapper terms against the cached local node
+name and assigned creation before encoding them. This matches the observable
+role of OTP's `erts_this_node` without forking canonical identity types; the
+explicit term-wrapper provenance migration remains a later ADR 0040 slice.
 
 Visible peers are those that negotiated `DFLAG_PUBLISHED`. `nodes()` returns
 visible peers, `nodes_hidden()` returns hidden peers, and `nodes_connected()`
