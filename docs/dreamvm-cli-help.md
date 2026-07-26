@@ -202,6 +202,13 @@ distribution. DREAM's native distribution still relies on EPMD, so a later
 `net_kernel:start` returns `{error, nodistribution}` and a statically named node
 fails with a clear alternative-carrier diagnostic.
 
+Without `-no_epmd`, an unnamed `dreamvm erl` VM may start distribution later
+with `net_kernel:start/1,2`. This works with the scheduler count selected by
+`+S`; no listener, peer, or EPMD resource is acquired before the request. The
+call returns only after the listener and every scheduler's distribution worker
+are ready. This is currently a start-only workflow: dynamic stop, reset, and
+same-name restart are not yet supported.
+
 `dreamvm erl -sname CHILD -master MASTER` starts an OTP-compatible master
 child. During boot its local `file_server_2` and `user` processes relay file
 operations and I/O through `MASTER`, so the master must be reachable with the

@@ -181,6 +181,16 @@ graceful stop can still drain before peers, the listener, and EPMD are released.
 Real two-worker named-node tests cover connection, relationship, migration,
 lifecycle, and shutdown behavior.
 
+An unnamed CLI VM uses the same ownership rule for on-demand distribution.
+Assembly gives each sibling a dormant command endpoint but creates no
+distribution resources. `net_kernel:start/1,2` acquires the listener on the
+primary, publishes identity only after the last recoverable host step, and
+waits for every sibling to install its wire alias and worker capability before
+replying. Active siblings publish bounded operation batches between slots.
+Shutdown stops admission, crosses the VM-wide quiescence fence, and performs
+one final unbounded primary drain. A failure after identity publication is
+terminal because the current start-only contract cannot retract that identity.
+
 ## Reductions and fairness
 
 BEAM preemption remains reduction-counted. An interpreter slot starts with the
@@ -267,11 +277,11 @@ suite deliberately uses a small scheduler default.
 
 ## Current limits and follow-ups
 
-- The CLI and embedded distribution serve loops do not yet route inbound and
-  outbound distribution work across the complete scheduler set. Per-worker
-  runtime-service lifecycle is available, but the node service still needs the
-  migration-stable inbound path and serialized peer-pool drive described above,
-  followed by two-worker live-node conformance coverage.
+- The generic embedded runtime still needs an explicit composition to install
+  dormant dynamic-distribution endpoints. The unnamed CLI composition supplies
+  that owner and has two-worker start, connection, alias-reply, boot-handoff,
+  dormancy, and publication-order coverage. Dynamic stop, reset, and same-name
+  restart remain outside that start-only slice.
 - Port-owning processes stay pinned until ports have an ownership-transfer
   protocol. This is a performance limitation, not a message-correctness gap.
 - Fibers and active trap continuations stay pinned by design.

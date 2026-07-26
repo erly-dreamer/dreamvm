@@ -66,8 +66,12 @@ independent programs whose status is owned by their own plans.
      - [x] scheduler-owned custom destructors and ordinary `Drop`;
      - [x] `down` callbacks and monitoring/demonitoring; and
      - [ ] resource-backed binaries.
-  6. [ ] Validate and integrate dynamic distribution, then implement ADR
-     0040's identity-provenance program.
+  6. [ ] Complete ADR 0040's identity-provenance program after the validated
+     dynamic-distribution start owner prerequisite:
+     - [x] integrate the start-only multi-scheduler owner, worker activation,
+       serving, boot handoff, and quiesced final drain; and
+     - [ ] add mutable identity lifecycle, stop/reset/restart, and collection
+       parity through ADR 0040.
   7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
      distribution stack-safety work.
   8. [ ] Finish realistic ports and unchanged-dependency certification.
@@ -240,14 +244,12 @@ independent programs whose status is owned by their own plans.
     same-name restart.
     - [x] Keep the pinned-OTP 29.0.1 characterization active and deterministic:
       project runtime pids to semantic labels and raw creations to predicates.
-    - [ ] Unblock and then complete the direct DREAM replay. It currently stops
-      before any identity-ordering observation because dynamic
-      `net_kernel:start/1` returns `{error,not_found}`; that startup support is
-      a prerequisite, not identity-order evidence. After the replay reaches
-      the collections, remove its temporary `#[ignore]` only when ADR 0040's
-      mutable domain lifecycle and collection behavior run the same fixture to
-      completion. A permanent skip or a DREAM-only expected value is not an
-      acceptable completion.
+    - [ ] Complete the direct DREAM replay. The start-only multi-scheduler
+      distribution owner now reaches a live node and removes the earlier
+      `{error,not_found}` prerequisite. Keep the temporary `#[ignore]` until
+      ADR 0040's mutable domain lifecycle and collection behavior run the same
+      fixture through activation, stop, and same-name restart. A permanent skip
+      or a DREAM-only expected value is not an acceptable completion.
     - [x] Extend the pinned-OTP evidence to the actual arbitrary-term registry
       and Mnesia rather than inferring either from flat maps or ETS. `global`
       is the relevant registry: it retains lookup and mutation behavior in its

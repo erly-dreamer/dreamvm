@@ -76,7 +76,7 @@ impl Drop for EpmdGuard {
 
 /// A real OTP peer node (`erl -sname <node>`) on the private epmd, kept alive
 /// for the test and reaped on drop. Used to exercise the on-demand bring-up's
-/// cross-node serving (connect + handshake + ping/pong).
+/// cross-node serving (connect + handshake + registered echo).
 struct PeerGuard {
     peer: Child,
 }
@@ -91,10 +91,18 @@ impl PeerGuard {
                 node,
                 "-setcookie",
                 cookie,
-                // Stay alive well past the test, then halt so a missed kill
-                // does not leak a daemon.
+                // A tiny registered echo keeps the cross-node assertion
+                // independent of net_adm/global's wider synchronization
+                // protocol. Stay alive well past the test, then halt so a
+                // missed kill does not leak a daemon.
                 "-eval",
-                "timer:sleep(60000), halt().",
+                "Echo = fun Loop() -> \
+                     receive {From,Msg} -> \
+                         From ! {dream_dynamic_echo,Msg}, Loop() \
+                     end \
+                 end, \
+                 register(dream_dynamic_echo, spawn(Echo)), \
+                 timer:sleep(60000), halt().",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -183,6 +191,8 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
             .args([
                 "erl",
                 "-noshell",
+                "+S",
+                "2:2",
                 "-eval",
                 // Watchdog: guarantee the node exits within the budget even if a
                 // regression makes the start hang, so the test fails fast on a
@@ -236,6 +246,8 @@ fn net_kernel_second_start_reports_already_started() {
             .args([
                 "erl",
                 "-noshell",
+                "+S",
+                "2:2",
                 "-eval",
                 "spawn(fun() -> timer:sleep(20000), halt(2) end), \
                  spawn(fun() -> \
@@ -322,6 +334,8 @@ fn net_kernel_start_retags_pre_start_local_pids() {
             .args([
                 "erl",
                 "-noshell",
+                "+S",
+                "2:2",
                 "-eval",
                 "spawn(fun() -> timer:sleep(20000), halt(2) end), \
                  spawn(fun() -> \
@@ -411,6 +425,8 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
             .args([
                 "erl",
                 "-noshell",
+                "+S",
+                "2:2",
                 "-eval",
                 "spawn(fun() -> timer:sleep(20000), halt(2) end), \
                  {ok,P}=net_kernel:start([d1,shortnames]), \
@@ -523,6 +539,8 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
             .args([
                 "erl",
                 "-noshell",
+                "+S",
+                "2:2",
                 "-setcookie",
                 cookie,
                 "-eval",
@@ -542,5 +560,370 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
         dream, otp,
         "a direct boot-eval net_kernel:start + net_adm:ping must reach the OTP \
          peer matching OTP.\n  OTP:   {otp}\n  DREAM: {dream}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 6: the caller itself reaches scheduler 2 before starting distribution,
+// then resumes there after a real peer round trip.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scheduler_two_caller_starts_and_uses_distribution() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+    let host_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "{ok,_}=net_kernel:start([workerhostref,shortnames]), \
+                 io:format(\"HOST=~s~n\",[lists:nth(2, string:split(atom_to_list(node()),\"@\"))]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let host = tagged_line(&host_out, "HOST=")
+        .unwrap_or_else(|| panic!("OTP reference produced no HOST= line; got {host_out:?}"))
+        .to_string();
+
+    let cookie = "workerondemandcookie";
+    let peer_node = format!("workerondemandpeer@{host}");
+    let _peer = match PeerGuard::start(&otp_root, epmd_port, &peer_node, cookie) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start an OTP peer node ({e})");
+            return;
+        }
+    };
+
+    let dream_output = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "+S",
+            "2:2",
+            "-setcookie",
+            cookie,
+            "-eval",
+            &format!(
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 Worker = fun W(0) -> receive after 60000 -> ok end; \
+                              W(N) -> \
+                                case erlang:system_info(scheduler_id) of \
+                                  2 -> \
+                                    case catch register(dynamic_dist_starter,self()) of \
+                                      true -> \
+                                        io:format(\"ON2=true~n\",[]), \
+                                        {{ok,_}}=net_kernel:start([workerstart,shortnames]), \
+                                        true=net_kernel:connect_node('{peer_node}'), \
+                                        {{dream_dynamic_echo,'{peer_node}'}} ! {{self(),ping}}, \
+                                        R=receive \
+                                            {{dream_dynamic_echo,ping}} -> pong \
+                                          after 10000 -> timeout \
+                                          end, \
+                                        io:format(\"WORKER=~p~n\", \
+                                                  [{{erlang:system_info(scheduler_id),R,nodes()}}]), \
+                                        halt(0); \
+                                      _ -> receive after 60000 -> ok end \
+                                    end; \
+                                  _ -> receive after 1 -> W(N-1) end \
+                                end \
+                          end, \
+                 lists:foreach(fun(_) -> spawn(fun() -> Worker(1000000) end) end, \
+                               lists:seq(1,8)), ok."
+            ),
+        ])
+        .output()
+        .expect("spawn scheduler-2 DREAM node");
+    let dream_out = String::from_utf8_lossy(&dream_output.stdout);
+    let dream_err = String::from_utf8_lossy(&dream_output.stderr);
+    assert_eq!(
+        tagged_line(&dream_out, "ON2="),
+        Some("true"),
+        "the chosen caller must reach scheduler 2 before net_kernel:start"
+    );
+    let worker = tagged_line(&dream_out, "WORKER=").unwrap_or_else(|| {
+        panic!(
+            "scheduler-2 caller did not complete dynamic distribution; \
+             status={:?}, stdout={dream_out:?}, stderr={dream_err:?}",
+            dream_output.status.code()
+        )
+    });
+    assert!(
+        worker.starts_with("{2,pong,[") && worker.contains(&peer_node) && worker.ends_with("]}"),
+        "the scheduler-2 caller must resume on worker 2, round-trip through the real OTP peer, and observe it; \
+         got {worker:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 7: net_adm's process-alias reply routes back to a scheduler-2 caller.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scheduler_two_net_adm_ping_routes_alias_reply() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+    let host_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "{ok,_}=net_kernel:start([workerpinghostref,shortnames]), \
+                 io:format(\"HOST=~s~n\",[lists:nth(2, string:split(atom_to_list(node()),\"@\"))]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let host = tagged_line(&host_out, "HOST=")
+        .unwrap_or_else(|| panic!("OTP reference produced no HOST= line; got {host_out:?}"))
+        .to_string();
+
+    let cookie = "workerondemandpingcookie";
+    let peer_node = format!("workerondemandpingpeer@{host}");
+    let _peer = match PeerGuard::start(&otp_root, epmd_port, &peer_node, cookie) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start an OTP peer node ({e})");
+            return;
+        }
+    };
+
+    let ping_output = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "+S",
+            "2:2",
+            "-setcookie",
+            cookie,
+            "-eval",
+            &format!(
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 Worker = fun W(0) -> receive after 60000 -> ok end; \
+                              W(N) -> \
+                                case erlang:system_info(scheduler_id) of \
+                                  2 -> \
+                                    case catch register(dynamic_dist_starter,self()) of \
+                                      true -> \
+                                        io:format(\"ON2PING=true~n\",[]), \
+                                        {{ok,_}}=net_kernel:start([workerping,shortnames]), \
+                                        R=net_adm:ping('{peer_node}'), \
+                                        io:format(\"PINGWORKER=~p~n\", \
+                                                  [{{erlang:system_info(scheduler_id),R,nodes()}}]), \
+                                        halt(0); \
+                                      _ -> receive after 60000 -> ok end \
+                                    end; \
+                                  _ -> receive after 1 -> W(N-1) end \
+                                end \
+                          end, \
+                 lists:foreach(fun(_) -> spawn(fun() -> Worker(1000000) end) end, \
+                               lists:seq(1,8)), ok."
+            ),
+        ])
+        .output()
+        .expect("spawn scheduler-2 net_adm DREAM node");
+    let ping_out = String::from_utf8_lossy(&ping_output.stdout);
+    let ping_err = String::from_utf8_lossy(&ping_output.stderr);
+    assert_eq!(
+        tagged_line(&ping_out, "ON2PING="),
+        Some("true"),
+        "the net_adm caller must reach scheduler 2 before net_kernel:start"
+    );
+    let ping = tagged_line(&ping_out, "PINGWORKER=").unwrap_or_else(|| {
+        panic!(
+            "scheduler-2 net_adm caller did not complete; status={:?}, \
+             stdout={ping_out:?}, stderr={ping_err:?}",
+            ping_output.status.code()
+        )
+    });
+    assert!(
+        ping.starts_with("{2,pong,[") && ping.contains(&peer_node) && ping.ends_with("]}"),
+        "the scheduler-2 net_adm caller must receive its remote process-alias reply; got {ping:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 8: a direct boot start which does not halt is handed to the serving
+// loop; the delayed process observes the same live node after boot returns.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn direct_boot_start_hands_live_distribution_to_serving_loop() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "+S",
+                "2:2",
+                "-eval",
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 {ok,_}=net_kernel:start([handoff,shortnames]), \
+                 spawn(fun() -> timer:sleep(250), \
+                                io:format(\"HANDOFF=~p~n\", \
+                                          [{is_alive(),node(),erlang:system_info(schedulers)}]), \
+                                halt(0) \
+                       end), ok.",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let handoff = tagged_line(&dream_out, "HANDOFF=").unwrap_or_else(|| {
+        panic!("boot-to-serving distribution handoff did not complete; got {dream_out:?}")
+    });
+    assert!(
+        handoff.starts_with("{true,handoff@") && handoff.ends_with(",2}"),
+        "the serving loop must retain the boot-started +S 2:2 node; got {handoff:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 9: the bridge remains dormant when BEAM never requests distribution.
+// While the two-scheduler VM is live, its configured EPMD port remains free.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let child = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "+S",
+            "2:2",
+            "-eval",
+            "io:format(\"DORMANT=~p~n\", \
+                       [{is_alive(),node(),nodes(),erlang:system_info(schedulers)}]), \
+             timer:sleep(1500), halt(0).",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dormant DREAM VM");
+
+    std::thread::sleep(Duration::from_millis(500));
+    let port_probe = TcpListener::bind(("127.0.0.1", epmd_port));
+    let output = child.wait_with_output().expect("wait for dormant DREAM VM");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        tagged_line(&stdout, "DORMANT="),
+        Some("{false,nonode@nohost,[],2}"),
+        "the dormant scheduler set must retain non-distributed BEAM state"
+    );
+    assert!(
+        port_probe.is_ok(),
+        "a VM which never calls net_kernel:start must not acquire or start EPMD"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 10: net_kernel registration and the distributed identity become
+// observable together. Runnable observers must never see a registered host
+// while is_alive() still reports the dormant incarnation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn net_kernel_registration_never_precedes_identity_publication() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "+S",
+                "2:2",
+                "-eval",
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 Parent=self(), \
+                 Observer=fun O() -> \
+                   case {whereis(net_kernel),is_alive()} of \
+                     {Pid,false} when is_pid(Pid) -> Parent ! registration_before_identity; \
+                     _ -> receive after 0 -> O() end \
+                   end \
+                 end, \
+                 lists:foreach(fun(_) -> spawn(Observer) end, lists:seq(1,8)), \
+                 {ok,_}=net_kernel:start([atomicstart,shortnames]), \
+                 Result=receive registration_before_identity -> bad after 100 -> ok end, \
+                 io:format(\"ATOMIC=~p~n\",[{Result,is_alive(),node(),is_pid(whereis(net_kernel))}]), \
+                 halt(0).",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let atomic = tagged_line(&dream_out, "ATOMIC=").unwrap_or_else(|| {
+        panic!("dynamic-start atomic-publication probe did not complete; got {dream_out:?}")
+    });
+    assert!(
+        atomic.starts_with("{ok,true,atomicstart@") && atomic.ends_with(",true}"),
+        "net_kernel registration must never be observable with the dormant identity; got {atomic:?}"
     );
 }

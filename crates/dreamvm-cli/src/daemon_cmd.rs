@@ -62,7 +62,8 @@ use dreamvm_config::{
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::{
-    DistributionRuntime, DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy, InboundListenerEvent,
+    DistributionRuntime, DistributionWorkerBridge, DistributionWorkerTransitionOutcome, DreamNode,
+    EpmdLease, EpmdOwnership, EpmdStrategy, InboundListenerEvent,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::NodeName;
@@ -4448,9 +4449,9 @@ async fn run_node(
         config.scheduler.scheduler_count,
         config.scheduler.scheduler_online_count,
     )?;
-    let (shim_exit, shim_siblings) = if !native_dist_owns {
+    let (scheduler, shim_exit, shim_siblings) = if !native_dist_owns {
         run_erl_shim_flags_scaled(
-            &mut scheduler,
+            scheduler,
             &args,
             effective_vm_args,
             scheduler_counts,
@@ -4461,8 +4462,9 @@ async fn run_node(
         // on this path -- served by `run_until_signal` at N=1), and no synchronous
         // halt to surface (a halt/init:stop in a deferred MFA exits via the serve
         // loop's HaltRequested branch).
-        (None, ShimSiblings::none())
+        (scheduler, None, ShimSiblings::none())
     };
+    let mut scheduler = scheduler;
     if let Some(exit_code) = shim_exit {
         // erlang:halt / init:stop was called during -eval/-s/-run dispatch.
         // Exit immediately without entering the idle/serve loop. This is the
@@ -4473,6 +4475,14 @@ async fn run_node(
         // Cancel the boot-watchdog task (it would otherwise keep the tokio
         // runtime alive until its timeout fires). The abort is best-effort;
         // if the task already exited we get a JoinError on poll which is fine.
+        if let Some(distribution) = on_demand_dist.take() {
+            finish_on_demand_dist(
+                distribution,
+                &mut scheduler,
+                &tokio::runtime::Handle::current(),
+            );
+        }
+        shim_siblings.shutdown();
         boot_sigterm_watch.abort();
         return Ok(exit_code);
     }
@@ -6561,6 +6571,142 @@ fn configure_init_args(
 /// uses. `-s`, `-run`, and `-eval` always execute through the embedded BEAM
 /// interpreter; a boot-executor failure fails the launch rather than skipping
 /// a requested action.
+///
+/// Bound for dynamic-distribution worker activation and applied quiescence.
+///
+/// The bridge applies the same bound independently to endpoint acknowledgements
+/// and the VM-wide scheduler fence. The CLI owner never waits indefinitely for
+/// a worker which has stopped driving control work.
+const DYNAMIC_DIST_TRANSITION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Owner-visible state for the dormant dynamic-distribution worker lane.
+///
+/// Worker loops distinguish a normal non-distributed VM, activation commands,
+/// active serving, quiescence, and terminal teardown.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DynamicDistWorkerPhase {
+    Dormant = 0,
+    Activating = 1,
+    Running = 2,
+    Quiescing = 3,
+    Terminal = 4,
+}
+
+impl DynamicDistWorkerPhase {
+    fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::Dormant,
+            1 => Self::Activating,
+            2 => Self::Running,
+            3 => Self::Quiescing,
+            4 => Self::Terminal,
+            _ => unreachable!("dynamic distribution worker phase is private and validated"),
+        }
+    }
+}
+
+/// CLI-owned control for the dynamic worker bridge.
+///
+/// The sibling-thread owner retains one clone for its lifetime. An activated
+/// [`OnDemandDist`] retains another so network teardown cannot outrun worker
+/// quiescence and the final primary drain.
+#[derive(Clone)]
+struct DynamicDistWorkers {
+    bridge: DistributionWorkerBridge,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    endpoint_notifies: Arc<Vec<Arc<tokio::sync::Notify>>>,
+}
+
+impl DynamicDistWorkers {
+    fn phase(&self) -> DynamicDistWorkerPhase {
+        DynamicDistWorkerPhase::from_raw(self.phase.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn set_phase(&self, phase: DynamicDistWorkerPhase) {
+        self.phase
+            .store(phase as u8, std::sync::atomic::Ordering::Release);
+        self.wake_endpoints();
+    }
+
+    fn begin_activation(&self) -> Result<(), String> {
+        self.phase
+            .compare_exchange(
+                DynamicDistWorkerPhase::Dormant as u8,
+                DynamicDistWorkerPhase::Activating as u8,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map(|_| self.wake_endpoints())
+            .map_err(|raw| {
+                format!(
+                    "dynamic distribution worker lane is {:?}, not dormant",
+                    DynamicDistWorkerPhase::from_raw(raw)
+                )
+            })
+    }
+
+    fn restore_dormant(&self) {
+        debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Activating);
+        self.set_phase(DynamicDistWorkerPhase::Dormant);
+    }
+
+    fn activate(&self, runtime: &DistributionRuntime) -> Result<(), String> {
+        debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Activating);
+        let transition = self
+            .bridge
+            .activate(runtime)
+            .map_err(|error| format!("distribution worker activation failed: {error}"))?;
+        match transition
+            .wait()
+            .map_err(|error| format!("distribution worker activation failed: {error}"))?
+        {
+            DistributionWorkerTransitionOutcome::Activated(_) => {
+                self.set_phase(DynamicDistWorkerPhase::Running);
+                Ok(())
+            }
+            DistributionWorkerTransitionOutcome::Quiesced(_) => {
+                Err("distribution worker activation returned quiescence".to_owned())
+            }
+        }
+    }
+
+    fn begin_quiescence(&self) -> Result<dreamvm_node::DistributionWorkerTransition, String> {
+        self.phase
+            .compare_exchange(
+                DynamicDistWorkerPhase::Running as u8,
+                DynamicDistWorkerPhase::Quiescing as u8,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map_err(|raw| {
+                format!(
+                    "dynamic distribution worker lane is {:?}, not running",
+                    DynamicDistWorkerPhase::from_raw(raw)
+                )
+            })?;
+        self.wake_endpoints();
+        self.bridge
+            .quiesce()
+            .map_err(|error| format!("distribution worker quiescence failed: {error}"))
+    }
+
+    fn finish_quiescence(&self) {
+        debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Quiescing);
+        self.set_phase(DynamicDistWorkerPhase::Terminal);
+    }
+
+    fn fail_terminal(&self) {
+        self.set_phase(DynamicDistWorkerPhase::Terminal);
+    }
+
+    fn wake_endpoints(&self) {
+        for notify in self.endpoint_notifies.iter() {
+            notify.notify_one();
+        }
+    }
+}
+
 /// The N-1 sibling scheduler threads spawned to make the synchronous `-eval`/
 /// `-run`/`-s` shim scale at `+S N` (K-A). The threads are spawned BEFORE the
 /// shim runs (so the shim's spawned compute children are stolen onto them) and
@@ -6583,6 +6729,9 @@ struct ShimSiblings {
     /// the serving loop can apply the `DREAM_SERVING_STEAL` override when it
     /// reuses the shim's sibling threads.
     steal_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Dynamic-distribution bridge for the exact scheduler set these threads
+    /// own. Absent at `N == 1`.
+    dynamic_dist: Option<DynamicDistWorkers>,
 }
 
 impl ShimSiblings {
@@ -6594,6 +6743,7 @@ impl ShimSiblings {
             handles: Vec::new(),
             // Inert: no shared set, so this standalone gate is never read.
             steal_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            dynamic_dist: None,
         }
     }
 
@@ -6609,12 +6759,23 @@ impl ShimSiblings {
         !self.handles.is_empty()
     }
 
+    fn dynamic_dist(&self) -> Option<&DynamicDistWorkers> {
+        self.dynamic_dist.as_ref()
+    }
+
     /// Wind the sibling threads down: set `stop`, poke every inbox notify so a
     /// parked sibling wakes and returns, then join (bounded -- a genuinely wedged
     /// sibling must not hang shutdown, so on the deadline we detach and let process
     /// exit reap it).
     fn shutdown(self) {
         use std::sync::atomic::Ordering;
+        if let Some(dynamic_dist) = &self.dynamic_dist {
+            debug_assert!(matches!(
+                dynamic_dist.phase(),
+                DynamicDistWorkerPhase::Dormant | DynamicDistWorkerPhase::Terminal
+            ));
+            dynamic_dist.set_phase(DynamicDistWorkerPhase::Terminal);
+        }
         self.stop.store(true, Ordering::Relaxed);
         for n in &self.inbox_notifies {
             n.notify_one();
@@ -6659,12 +6820,12 @@ impl ShimSiblings {
 /// Steal-on-idle moves only processes that pass the scheduler's migration pin
 /// checks. Fresh-child placement remains separate and disabled by default.
 fn run_erl_shim_flags_scaled(
-    scheduler: &mut Scheduler,
+    mut scheduler: Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     scheduler_counts: SchedulerCounts,
     on_demand_dist: &mut Option<OnDemandDist>,
-) -> Result<(Option<u8>, ShimSiblings), DaemonError> {
+) -> Result<(Scheduler, Option<u8>, ShimSiblings), DaemonError> {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -6673,20 +6834,24 @@ fn run_erl_shim_flags_scaled(
     if n <= 1 {
         // Single-scheduler: no siblings to spawn -- byte-identical to the
         // pre-K-A synchronous shim path.
-        let exit = run_erl_shim_flags(scheduler, args, effective_vm_args, on_demand_dist)?;
-        return Ok((exit, ShimSiblings::none()));
+        let exit = run_erl_shim_flags(
+            &mut scheduler,
+            args,
+            effective_vm_args,
+            on_demand_dist,
+            None,
+        )?;
+        return Ok((scheduler, exit, ShimSiblings::none()));
     }
 
-    // Build N-1 siblings with stealing enabled so scripted workloads can spread
-    // runnable children beyond the primary. The siblings remain alive when the
-    // shim hands off to the serving loop; that loop applies the optional
-    // `DREAM_SERVING_STEAL` override to their shared gate.
-    let siblings = SchedulerSet::build_siblings_for_with_online(
-        scheduler,
-        n,
-        scheduler_counts.online,
-        /* enable_steal */ true,
-    );
+    // Build one owned set so the worker bridge, scheduler routes, endpoint
+    // assignments, and primary ReplyScope all come from the same assembly
+    // object.
+    let set = SchedulerSet::build_with_online(scheduler, n, scheduler_counts.online);
+    let (bridge, endpoints) = DistributionWorkerBridge::new(&set, DYNAMIC_DIST_TRANSITION_TIMEOUT);
+    let mut schedulers = set.into_schedulers();
+    let mut scheduler = schedulers.remove(0);
+    let siblings = schedulers;
 
     // Drive each sibling on its own OS thread (entered into the live tokio runtime
     // so `park_for_io_public`'s `block_on(sleep)` has a reactor). The thread loops
@@ -6699,12 +6864,22 @@ fn run_erl_shim_flags_scaled(
         .iter()
         .map(|s| s.scheduler_inbox_notify())
         .collect();
+    let endpoint_notifies = Arc::new(inbox_notifies.clone());
+    let dynamic_dist = DynamicDistWorkers {
+        bridge,
+        phase: Arc::new(std::sync::atomic::AtomicU8::new(
+            DynamicDistWorkerPhase::Dormant as u8,
+        )),
+        endpoint_notifies,
+    };
     let handles: Vec<std::thread::JoinHandle<()>> = siblings
         .into_iter()
+        .zip(endpoints)
         .enumerate()
-        .map(|(i, mut sib)| {
+        .map(|(i, (mut sib, mut endpoint))| {
             let stop_sib = Arc::clone(&stop);
             let handle = handle.clone();
+            let dynamic_dist = dynamic_dist.clone();
             std::thread::Builder::new()
                 .name(format!("dreamvm-scheduler-{}", i + 2))
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
@@ -6718,21 +6893,51 @@ fn run_erl_shim_flags_scaled(
                         if stop_sib.load(Ordering::Relaxed) {
                             return;
                         }
+                        if let Err(error) = endpoint.drive(&mut sib) {
+                            dynamic_dist.fail_terminal();
+                            fail_closed_dynamic_distribution(format!(
+                                "scheduler {} could not drive its distribution endpoint: {error}",
+                                i + 2
+                            ));
+                        }
+                        let run_ordinary_slot = match dynamic_dist.phase() {
+                            DynamicDistWorkerPhase::Dormant | DynamicDistWorkerPhase::Running => {
+                                true
+                            }
+                            DynamicDistWorkerPhase::Quiescing => endpoint.is_active(),
+                            DynamicDistWorkerPhase::Activating
+                            | DynamicDistWorkerPhase::Terminal => false,
+                        };
+                        if !run_ordinary_slot {
+                            sib.park_for_io_public(10);
+                            continue;
+                        }
                         // `run_one_gated` honours `schedulers_online`: when this
                         // scheduler is offline (id > online count) it evacuates
                         // its runnable work to the online schedulers and reports
                         // Drained, so the bounded park below idles it -- it pulls
                         // no work until the online count is raised again.
-                        match sib.run_one_gated() {
+                        let result = sib.run_one_gated();
+                        if let Err(error) = endpoint.drive(&mut sib) {
+                            dynamic_dist.fail_terminal();
+                            fail_closed_dynamic_distribution(format!(
+                                "scheduler {} could not publish distribution work: {error}",
+                                i + 2
+                            ));
+                        }
+                        match result {
                             RunResult::Drained => {
                                 if stop_sib.load(Ordering::Relaxed) {
                                     return;
                                 }
                                 sib.park_for_io_public(10);
                             }
-                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_)
+                                if dynamic_dist.phase() == DynamicDistWorkerPhase::Dormant =>
+                            {
                                 return;
                             }
+                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {}
                             _ => {}
                         }
                     }
@@ -6749,22 +6954,22 @@ fn run_erl_shim_flags_scaled(
         // it), so the primary's handle IS the whole set's gate. Held so the serve
         // loop can flip steal OFF at the shim->serve handoff.
         steal_enabled: scheduler.steal_enabled_handle(),
+        dynamic_dist: Some(dynamic_dist),
     };
 
     // Run the shim synchronously on the primary. The siblings steal its spawned
     // compute children concurrently.
-    let exit = run_erl_shim_flags(scheduler, args, effective_vm_args, on_demand_dist)?;
+    let exit = run_erl_shim_flags(
+        &mut scheduler,
+        args,
+        effective_vm_args,
+        on_demand_dist,
+        shim_siblings.dynamic_dist(),
+    )?;
 
-    if exit.is_some() {
-        // Halt requested: the node is exiting. Tear the siblings down now and hand
-        // back an inert handle (any stolen child is being discarded with the VM).
-        shim_siblings.shutdown();
-        return Ok((exit, ShimSiblings::none()));
-    }
-
-    // No halt: keep the siblings ALIVE and hand them to the drive loop, so a
-    // process stolen onto a sibling keeps running into the serve/idle loop.
-    Ok((exit, shim_siblings))
+    // Keep siblings alive after a halt result. An active dynamic node still
+    // owes worker quiescence and its final primary drain before teardown.
+    Ok((scheduler, exit, shim_siblings))
 }
 
 /// Run the OTP erl-shim flags (`-s`, `-run`, `-S`, `-eval`) that were collected.
@@ -6777,12 +6982,13 @@ fn run_erl_shim_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     on_demand_dist: &mut Option<OnDemandDist>,
+    dynamic_dist: Option<&DynamicDistWorkers>,
 ) -> Result<Option<u8>, DaemonError> {
     let s_entries = collect_shim_entries(args, effective_vm_args)?;
     if s_entries.is_empty() {
         return Ok(None);
     }
-    run_erl_shim_inner(scheduler, &s_entries, on_demand_dist)
+    run_erl_shim_inner(scheduler, &s_entries, on_demand_dist, dynamic_dist)
 }
 
 /// Collect the ordered stream of `-s` / `-run` / `-S` / `-eval` / `-noshell` flags from
@@ -6851,6 +7057,7 @@ fn run_erl_shim_inner(
     scheduler: &mut Scheduler,
     entries: &[(String, Vec<String>)],
     on_demand_dist: &mut Option<OnDemandDist>,
+    dynamic_dist: Option<&DynamicDistWorkers>,
 ) -> Result<Option<u8>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::{BootExecError, BootExecutor};
@@ -6892,7 +7099,13 @@ fn run_erl_shim_inner(
     let handle = tokio::runtime::Handle::current();
     let net_kernel_start_queue = scheduler.net_kernel_start_queue();
     let mut idle_hook = move |sched: &mut Scheduler| {
-        pump_on_demand_dist_boot(sched, on_demand_dist, &handle, &net_kernel_start_queue)
+        pump_on_demand_dist_boot(
+            sched,
+            on_demand_dist,
+            dynamic_dist,
+            &handle,
+            &net_kernel_start_queue,
+        )
     };
 
     match BootExecutor::new(scheduler)
@@ -9812,6 +10025,7 @@ async fn drive_scheduler_until_signal(
     // sibling-spawn block below.
     let n = scheduler_counts.total;
     let reused_siblings = shim_siblings.is_active();
+    let dynamic_dist_workers = shim_siblings.dynamic_dist().cloned();
 
     // Multi-scheduler R6: build the N-scheduler set over the booted primary's
     // shared Arc<Environment>. At N=1 (the default) the set holds just the
@@ -9931,19 +10145,20 @@ async fn drive_scheduler_until_signal(
         // `-noshell` node distributed (matching OTP).
         let mut on_demand: Option<OnDemandDist> = boot_on_demand_dist;
 
-        let finish = |code: Option<i32>, on_demand: &mut Option<OnDemandDist>| {
-            if let Some(distribution) = on_demand.take() {
-                handle.block_on(distribution.finish_shutdown());
-            }
-            if let Some(c) = code {
-                halt_code_drive.store(c, Ordering::Relaxed);
-            }
-            drive_done_signal.store(true, Ordering::Release);
-        };
+        let finish =
+            |code: Option<i32>, on_demand: &mut Option<OnDemandDist>, scheduler: &mut Scheduler| {
+                if let Some(distribution) = on_demand.take() {
+                    finish_on_demand_dist(distribution, scheduler, &handle);
+                }
+                if let Some(c) = code {
+                    halt_code_drive.store(c, Ordering::Relaxed);
+                }
+                drive_done_signal.store(true, Ordering::Release);
+            };
 
         loop {
             if stop_drive.load(Ordering::Relaxed) {
-                finish(None, &mut on_demand);
+                finish(None, &mut on_demand, &mut scheduler);
                 return;
             }
             // Teardown phase: apply kernel env hooks once, then deliver
@@ -9996,7 +10211,12 @@ async fn drive_scheduler_until_signal(
                     let _ = req.reply.send(Err("already_started".to_owned()));
                     continue;
                 }
-                match handle.block_on(bring_up_on_demand_dist(&mut scheduler, &req, &handle)) {
+                match handle.block_on(bring_up_on_demand_dist(
+                    &mut scheduler,
+                    &req,
+                    dynamic_dist_workers.as_ref(),
+                    &handle,
+                )) {
                     Ok((dist, pid)) => {
                         on_demand = Some(dist);
                         let _ = req.reply.send(Ok(pid));
@@ -10011,7 +10231,7 @@ async fn drive_scheduler_until_signal(
             }
             for _ in 0..1024 {
                 if stop_drive.load(Ordering::Relaxed) {
-                    finish(None, &mut on_demand);
+                    finish(None, &mut on_demand, &mut scheduler);
                     return;
                 }
                 match scheduler.run_one() {
@@ -10020,7 +10240,7 @@ async fn drive_scheduler_until_signal(
                         // all application processes have exited or parked.
                         // Teardown is complete.
                         if teardown_started {
-                            finish(None, &mut on_demand);
+                            finish(None, &mut on_demand, &mut scheduler);
                             return;
                         }
                         // Idle with live work parked (e.g. a process blocked
@@ -10060,7 +10280,7 @@ async fn drive_scheduler_until_signal(
                         // stderr as before.  OTP's erl prints nothing for
                         // this event on the interactive tty.
                         daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
-                        finish(Some(1), &mut on_demand);
+                        finish(Some(1), &mut on_demand, &mut scheduler);
                         return;
                     }
                     RunResult::HaltRequested(code) => {
@@ -10070,7 +10290,7 @@ async fn drive_scheduler_until_signal(
                         daemon_enote!(
                             "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
                         );
-                        finish(Some(os_code as i32), &mut on_demand);
+                        finish(Some(os_code as i32), &mut on_demand, &mut scheduler);
                         return;
                     }
                     _ => {}
@@ -10861,10 +11081,104 @@ async fn service_inbound_listener(distribution: &mut DistributionRuntime) {
 /// On-demand distribution state brought up by a BEAM `net_kernel:start` call.
 ///
 /// Held by `drive_scheduler_until_signal` for the rest of the process lifetime
-/// once a `net_kernel:start` activates it. Bundles the live `DreamNode` with the
-/// embedded EPMD daemon (kept alive so the node stays registered) and the
-/// inbound listener-task owner.
-type OnDemandDist = DistributionRuntime;
+/// once a `net_kernel:start` activates it. The network runtime remains the sole
+/// owner of the node, listener, peers, and EPMD lease. At `+S N` the optional
+/// worker control belongs to the exact scheduler set which booted the VM.
+struct OnDemandDist {
+    runtime: DistributionRuntime,
+    workers: Option<DynamicDistWorkers>,
+    listener_stopped: bool,
+}
+
+impl OnDemandDist {
+    async fn begin_shutdown(&mut self) {
+        if !self.listener_stopped {
+            self.runtime.begin_shutdown().await;
+            self.listener_stopped = true;
+        }
+    }
+}
+
+/// Terminate the VM if dynamic distribution fails after identity publication.
+///
+/// Returning an ordinary error would leave BEAM code running with a registered
+/// `net_kernel`, a public live identity, or a worker alias which no longer
+/// describes the network owner.
+fn fail_closed_dynamic_distribution(message: String) -> ! {
+    daemon_enote!("dreamvm daemon: fatal dynamic distribution state: {message}");
+    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+    dreamvm_resources::process_exit::exit(1)
+}
+
+fn fail_closed_on_demand_dist(
+    mut distribution: OnDemandDist,
+    handle: &tokio::runtime::Handle,
+    message: String,
+) -> ! {
+    if let Some(workers) = &distribution.workers {
+        workers.fail_terminal();
+    }
+    handle.block_on(distribution.begin_shutdown());
+    handle.block_on(distribution.runtime.finish_shutdown());
+    fail_closed_dynamic_distribution(message)
+}
+
+/// Quiesce sibling endpoints, drain their final operations, then release the
+/// network runtime.
+fn finish_on_demand_dist(
+    mut distribution: OnDemandDist,
+    scheduler: &mut Scheduler,
+    handle: &tokio::runtime::Handle,
+) {
+    use dreamvm_sched::RunResult;
+
+    handle.block_on(distribution.begin_shutdown());
+    let Some(workers) = distribution.workers.clone() else {
+        handle.block_on(distribution.runtime.finish_shutdown());
+        return;
+    };
+
+    let transition = match workers.begin_quiescence() {
+        Ok(transition) => transition,
+        Err(error) => fail_closed_on_demand_dist(distribution, handle, error),
+    };
+    loop {
+        match transition.try_wait() {
+            Some(Ok(DistributionWorkerTransitionOutcome::Quiesced(_))) => break,
+            Some(Ok(DistributionWorkerTransitionOutcome::Activated(_))) => {
+                fail_closed_on_demand_dist(
+                    distribution,
+                    handle,
+                    "distribution worker quiescence returned activation".to_owned(),
+                );
+            }
+            Some(Err(error)) => {
+                fail_closed_on_demand_dist(
+                    distribution,
+                    handle,
+                    format!("distribution worker quiescence failed: {error}"),
+                );
+            }
+            None => {
+                // The primary must apply its fence while sibling endpoints
+                // publish their own final batches.
+                if matches!(scheduler.run_one_gated(), RunResult::Drained) {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    match handle.block_on(distribution.runtime.drain_quiesced_worker_ops(scheduler)) {
+        Ok(_) => workers.finish_quiescence(),
+        Err(error) => fail_closed_on_demand_dist(
+            distribution,
+            handle,
+            format!("final distribution worker drain failed: {error}"),
+        ),
+    }
+    handle.block_on(distribution.runtime.finish_shutdown());
+}
 
 /// Resolve the cookie for an on-demand `net_kernel:start` (no daemon config to
 /// consult). Mirrors OTP `net_kernel`/`auth`: read `~/.erlang.cookie` if
@@ -10895,6 +11209,7 @@ fn resolve_on_demand_cookie() -> String {
 async fn bring_up_on_demand_dist(
     scheduler: &mut Scheduler,
     req: &dreamvm_bif_erlang::NetKernelStartReq,
+    dynamic_dist: Option<&DynamicDistWorkers>,
     handle: &tokio::runtime::Handle,
 ) -> Result<(OnDemandDist, erly_symbols::Pid), String> {
     use dreamvm_host_runtime::install_net_kernel_host;
@@ -10962,27 +11277,71 @@ async fn bring_up_on_demand_dist(
     // bring-up path too (task #105).
     .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
 
-    // Re-stamp the BIF-observable identity in the daemon's order: cookie +
-    // alive + live-node BEFORE listen; creation AFTER (node_creation() is 0
-    // until listen() binds + registers).
-    let vm_regs = scheduler.vm_registries();
-    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
-    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
-    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
-
+    // Listener and EPMD acquisition happen before any scheduler-visible
+    // identity or `net_kernel` registration. A bind failure therefore leaves
+    // the VM dormant.
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], 0));
     node.listen(listen_addr)
         .await
         .map_err(|e| format!("dist listen failed: {e}"))?;
-    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
 
-    // Install the net_kernel query host (registers `net_kernel`; the supervisor
-    // pid is the {ok, Pid}). Drain HostOp::Register so whereis resolves now.
+    let canonical_name = node.local_name().clone();
+    let creation = node.node_creation();
+    let mut runtime = DistributionRuntime::new(node, Some(epmd));
+    if dynamic_dist.is_some()
+        && let Err(error) = runtime.bind_dynamic_workers(scheduler)
+    {
+        runtime.finish_shutdown().await;
+        fail_closed_dynamic_distribution(format!(
+            "dynamic distribution runtime did not bind to its scheduler set: {error}"
+        ));
+    }
+
     let name_atom = Atom::from_utf8(node_name.as_bytes())
         .map_err(|_| format!("node name '{node_name}' is not a valid atom"))?;
-    let supervisor_pid = install_net_kernel_host(scheduler, name_atom, 60, req.longnames, handle)
-        .map_err(|error| format!("net_kernel host install failed: {error}"))?;
+
+    // During activation sibling schedulers drive bridge commands but no
+    // ordinary BEAM slots. Host installation is the final recoverable step.
+    if let Some(workers) = dynamic_dist
+        && let Err(error) = workers.begin_activation()
+    {
+        runtime.finish_shutdown().await;
+        fail_closed_dynamic_distribution(error);
+    }
+    let supervisor_pid =
+        match install_net_kernel_host(scheduler, name_atom.clone(), 60, req.longnames, handle) {
+            Ok(pid) => pid,
+            Err(error) => {
+                if let Some(workers) = dynamic_dist {
+                    workers.restore_dormant();
+                }
+                runtime.finish_shutdown().await;
+                return Err(format!("net_kernel host install failed: {error}"));
+            }
+        };
+
+    // Host installation succeeded. Publish all primary identity surfaces before
+    // applying its queued registration, so no runnable observer can see a
+    // registered host paired with `nonode@nohost`.
+    let vm_regs = scheduler.vm_registries();
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
+    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
+    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+    scheduler.assign_live_node(canonical_name);
+    scheduler.process_table_mut().set_wire_node_alias(name_atom);
     let _ = scheduler.run_one();
+
+    // The start reply is held until every worker installs the live capability
+    // and wire alias. Any failure after publication is terminal.
+    if let Some(workers) = dynamic_dist
+        && let Err(error) = workers.activate(&runtime)
+    {
+        workers.fail_terminal();
+        runtime.begin_shutdown().await;
+        runtime.finish_shutdown().await;
+        fail_closed_dynamic_distribution(error);
+    }
 
     daemon_note!(
         "dreamvm daemon: net_kernel:start brought up distribution \
@@ -10990,7 +11349,14 @@ async fn bring_up_on_demand_dist(
         req.longnames
     );
 
-    Ok((DistributionRuntime::new(node, Some(epmd)), supervisor_pid))
+    Ok((
+        OnDemandDist {
+            runtime,
+            workers: dynamic_dist.cloned(),
+            listener_stopped: false,
+        },
+        supervisor_pid,
+    ))
 }
 
 /// Pump on-demand `net_kernel:start` work from the SYNCHRONOUS boot pump
@@ -11014,6 +11380,7 @@ async fn bring_up_on_demand_dist(
 fn pump_on_demand_dist_boot(
     scheduler: &mut Scheduler,
     on_demand: &mut Option<OnDemandDist>,
+    dynamic_dist: Option<&DynamicDistWorkers>,
     handle: &tokio::runtime::Handle,
     net_kernel_start_queue: &dreamvm_bif_erlang::NetKernelStartQueue,
 ) -> bool {
@@ -11028,7 +11395,12 @@ fn pump_on_demand_dist_boot(
             continue;
         }
         let result = tokio::task::block_in_place(|| {
-            handle.block_on(bring_up_on_demand_dist(scheduler, &req, handle))
+            handle.block_on(bring_up_on_demand_dist(
+                scheduler,
+                &req,
+                dynamic_dist,
+                handle,
+            ))
         });
         match result {
             Ok((dist, pid)) => {
@@ -11053,13 +11425,39 @@ fn pump_on_demand_dist_boot(
 /// The reusable node step owns scheduler routing and peer polling. The listener
 /// driver owns the off-scheduler handshake task for this node.
 async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
-    service_inbound_listener(dist).await;
+    service_inbound_listener(&mut dist.runtime).await;
 
-    if let Err(error) = dist.node_mut().drive_scheduler_once(scheduler).await {
+    if dist.workers.is_some() {
+        match dist.runtime.drive_dynamic_worker_ops(scheduler).await {
+            Ok(drained) if drained > 0 => {
+                tracing::debug!(
+                    drained,
+                    "drove active dynamic distribution worker operations"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if let Some(workers) = &dist.workers {
+                    workers.fail_terminal();
+                }
+                dist.runtime.abort_listener();
+                fail_closed_dynamic_distribution(format!(
+                    "active distribution worker drain failed: {error}"
+                ));
+            }
+        }
+    }
+
+    if let Err(error) = dist
+        .runtime
+        .node_mut()
+        .drive_scheduler_once(scheduler)
+        .await
+    {
         tracing::debug!(%error, "on-demand distribution poll failed");
     }
 
-    service_inbound_listener(dist).await;
+    service_inbound_listener(&mut dist.runtime).await;
 }
 
 /// Drive one nonblocking distribution step for an `erl -master` child boot.

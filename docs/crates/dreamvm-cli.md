@@ -248,7 +248,8 @@ calls `net_kernel:start/1,2`. The interpreter traps the caller and queues a
 request in that VM's registries. The CLI drive loop owns the asynchronous part:
 it qualifies the node name, resolves the configured or default cookie, starts
 or reuses EPMD, binds the distribution listener, installs the native
-`net_kernel` host, and resumes the caller with `{ok, Pid}`.
+`net_kernel` host, publishes the identity, activates the scheduler workers, and
+resumes the caller with `{ok, Pid}`.
 
 The boot executor drains the same queue through an idle hook. This lets a
 `net_kernel:start/1,2` call made directly by `-eval`, `-s`, `-run`, or an
@@ -256,12 +257,26 @@ escript finish before the long-running drive loop begins. If the node remains
 alive afterward, the resulting distribution state is handed to that loop and
 served for the rest of the VM lifetime.
 
-The drive loop seeds the cookie, live node name, and alive state immediately
-before binding the listener, then records the assigned creation and resumes the
-caller only after the listener is ready. Locally minted identities retain their
-internal `nonode@nohost` stamp for process routing; `node/1`, ETF serialization,
-and the distribution encoder resolve that stamp to the live node name at
-observable boundaries. See the
+The drive loop acquires EPMD and the listener before publishing a distributed
+identity. Its last recoverable step installs the native host; only then does it
+publish the cookie, live node name, alive state, creation, and registered
+`net_kernel` process. If publication has begun, worker activation failure is
+fatal rather than allowing the VM to continue with a partially visible
+identity. The caller receives `{ok, Pid}` only after every configured scheduler
+has acknowledged activation.
+
+An unnamed multi-scheduler VM creates dormant distribution endpoints during
+assembly. They own no peer, listener, or EPMD resources until
+`net_kernel:start/1,2`. Once active, workers publish a bounded batch of
+distribution operations between scheduler slots. Shutdown first stops listener
+admission, then quiesces the workers through the VM-wide fence and drains their
+final operations before releasing peers and EPMD. This is a start-only
+lifecycle: DREAM does not yet claim dynamic `net_kernel` stop, reset, or
+same-name restart compatibility.
+
+Locally minted identities retain their internal `nonode@nohost` stamp for
+process routing; `node/1`, ETF serialization, and the distribution encoder
+resolve that stamp to the live node name at observable boundaries. See the
 [on-demand distribution differential](../../crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs).
 
 The daemon and cluster probes create their Tokio runtimes at the application
