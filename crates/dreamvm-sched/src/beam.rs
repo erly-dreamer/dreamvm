@@ -6098,6 +6098,39 @@ mod tests {
     }
 
     #[test]
+    fn inbound_alias_send_routes_to_sibling_owner() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::Ref as DreamRef;
+
+        let set = SchedulerSet::build(
+            make_scheduler_with_atom_table(AtomTable::default()),
+            2,
+        );
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let owner = spawn_waiting_pid(&mut sibling);
+        let alias_ref = make_erl_ref_sched(85);
+        sibling
+            .process_table_mut()
+            .insert_alias(alias_ref.clone(), owner.clone());
+
+        primary.apply_dist_events(vec![DistEvent::AliasSend {
+            alias: DreamRef::new(alias_ref),
+            msg: off(Term::int(42)),
+            priority: false,
+        }]);
+        sibling.process_table_mut().ingest(&owner);
+        let signal = sibling
+            .process_table_mut()
+            .get_mut(&owner)
+            .expect("sibling alias owner")
+            .next_signal()
+            .expect("alias reply routed through the owner producer");
+        assert!(matches!(signal, Signal::AliasMsg { .. }));
+    }
+
+    #[test]
     fn alias_send_completes_established_remote_call_once_and_queues_cleanup() {
         use std::sync::{Arc, Mutex};
 

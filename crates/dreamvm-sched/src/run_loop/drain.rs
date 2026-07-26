@@ -5015,19 +5015,11 @@ impl Scheduler {
                     priority,
                 } => {
                     let alias_inner = alias.into_inner();
-                    // EEP-76: priority only when the wire flag was set AND the
-                    // resolved alias is an active priority alias (OTP's
-                    // `prio & ERTS_ML_FLG_PRIO_ALIAS` receiver-side gate).
-                    let is_prio = priority && self.kernel.table.is_priority_alias(&alias_inner);
-                    let msg = msg.into_term();
-                    if let Some(owner) = self.kernel.table.resolve_alias(&alias_inner) {
-                        self.kernel.table
-                            .deliver_external_prio(&owner, msg, is_prio);
-                    } else if let Some(sender) = self.kernel.table.take_channel_alias(&alias_inner) {
-                        sender.send(msg);
-                    }
-                    // Alias absent or owner dead: silent drop. A channel alias
-                    // is one-shot, so a late second reply follows that path.
+                    self.kernel.table.deliver_external_alias(
+                        &alias_inner,
+                        msg.into_term(),
+                        priority,
+                    );
                 }
 
                 // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to

@@ -7050,6 +7050,37 @@ impl ProcessTable {
         self.deliver_external_with_token(target, msg, None)
     }
 
+    /// Deliver an inbound distribution message through a local process or
+    /// off-VM channel alias.
+    ///
+    /// This is the semantic door for `DOP_ALIAS_SEND` and the message arm of
+    /// `DOP_ALTACT_SIG_SEND`: it resolves the node-global alias, gates EEP-76
+    /// priority on the alias kind, preserves tokenless user-send reset
+    /// semantics, and routes a process alias to its current scheduler owner.
+    /// Channel aliases retain their one-shot completion behavior. An absent
+    /// alias is a silent drop.
+    #[doc(hidden)]
+    pub fn deliver_external_alias(&mut self, alias: &ErlRef, msg: Term, priority: bool) -> bool {
+        if let Some(owner) = self.resolve_alias(alias) {
+            let is_prio = priority && self.is_priority_alias(alias);
+            return self
+                .deliver_alias_msg_routed(
+                    owner,
+                    alias.clone(),
+                    msg,
+                    MsgToken::from_user_send(None),
+                    true,
+                    is_prio,
+                )
+                .is_some();
+        }
+        if let Some(sender) = self.take_channel_alias(alias) {
+            sender.send(msg);
+            return true;
+        }
+        false
+    }
+
     /// Priority-aware form of [`Self::deliver_external`] (EEP-76). Delivers a
     /// tokenless (`am_undefined` / PRESERVE) inbound-distribution message to a
     /// local `target`, inserting it into the mailbox's priority prefix when
@@ -11147,6 +11178,40 @@ mod tests {
                 assert_eq!(*msg, Term::from(123i64));
             }
             other => panic!("expected an AliasMsg signal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn external_alias_to_nonresident_owner_uses_routed_producer() {
+        use crate::inbox::Inbox;
+        use crate::inbox_directory::InboxDirectory;
+
+        let mut sender_table = table();
+        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        let owner = ErlPid::new(local_node.clone(), 4243, 0, 0);
+        let alias = ErlRef::new(local_node, 0, &[10, 0, 0]).expect("valid ref");
+
+        let mut owner_inbox = Inbox::new();
+        let directory = Arc::new(InboxDirectory::new());
+        directory.set(owner.clone(), 1, owner_inbox.producer());
+        sender_table.install_inbox_directory(directory);
+        sender_table.insert_alias(alias.clone(), owner);
+
+        assert!(sender_table.deliver_external_alias(&alias, Term::from(124i64), false));
+        owner_inbox.ingest();
+        assert_eq!(owner_inbox.message_len(), 0);
+        match owner_inbox.signal_iter().next() {
+            Some(crate::signal_queue::Signal::AliasMsg {
+                alias: delivered,
+                msg,
+                priority,
+                ..
+            }) => {
+                assert_eq!(delivered, &alias);
+                assert_eq!(*msg, Term::from(124i64));
+                assert!(!priority);
+            }
+            other => panic!("expected a routed AliasMsg, got {other:?}"),
         }
     }
 
