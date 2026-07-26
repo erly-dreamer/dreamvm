@@ -6403,14 +6403,19 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
 /// A negative `Length` extracts bytes ending AT `Start` (i.e. from
 /// `Start + Length` to `Start`). On out-of-range, raises `error:badarg`.
 ///
+/// Results through 64 bytes receive independent storage. Larger results retain
+/// the source binary's backing allocation, matching OTP's
+/// `erts_build_sub_bitstring` ownership boundary. The distinction is observable
+/// through `binary:referenced_byte_size/1`.
+///
 /// OTP source: `erts/preloaded/src/erlang.erl` `binary_part/3` (NIF stub);
 /// `erts/emulator/beam/erl_bif_binary.c::binary_part_3`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 3, cost = 1)]
 pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Term, Exception> {
-    let bytes = match subject.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    let byte_len = subject
+        .as_binary()
+        .map(|bytes| bytes.len())
+        .ok_or_else(Exception::badarg_no_interner)?;
     let start_i = match start.view() {
         ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
@@ -6419,7 +6424,7 @@ pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Ter
         ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let len = bytes.len() as i64;
+    let len = i64::try_from(byte_len).map_err(|_| Exception::badarg_no_interner())?;
     if start_i < 0 || start_i > len {
         return Err(Exception::badarg_no_interner());
     }
@@ -6440,7 +6445,9 @@ pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Ter
         }
         (begin, start_i)
     };
-    Ok(Term::binary(bytes[begin as usize..end as usize].to_vec()))
+    subject
+        .binary_subrange(begin as usize, (end - begin) as usize)
+        .ok_or_else(Exception::badarg_no_interner)
 }
 
 /// `erlang:binary_part(Subject, {Start, Length})` -- the `{Start, Length}`
@@ -7249,6 +7256,27 @@ mod phase4_iter_tests {
         let pos_len = Term::tuple(vec![Term::int(0), Term::int(3)]);
         let r = bif_binary_part_2_inner(bin("abcdef"), pos_len).unwrap();
         assert_eq!(r, bin("abc"));
+    }
+
+    #[test]
+    fn binary_part_applies_otp_small_copy_threshold() {
+        let parent = Term::binary(vec![0xA5; 1024]);
+        let small = bif_binary_part_3_inner(parent.clone(), Term::int(100), Term::int(64)).unwrap();
+        let large = bif_binary_part_3_inner(parent, Term::int(100), Term::int(65)).unwrap();
+
+        assert_eq!(small.as_binary(), Some(&[0xA5; 64][..]));
+        assert_eq!(large.as_binary(), Some(&[0xA5; 65][..]));
+        assert_eq!(small.binary_referenced_byte_size(), Some(64));
+        assert_eq!(large.binary_referenced_byte_size(), Some(1024));
+    }
+
+    #[test]
+    fn binary_part_keeps_rejecting_partial_bitstrings() {
+        let partial = Term::bitstring(std::sync::Arc::from([0xA0].as_slice()), 0, 3);
+        assert!(
+            bif_binary_part_3_inner(partial, Term::int(0), Term::int(0)).is_err(),
+            "binary_part accepts only whole-byte binaries"
+        );
     }
 
     // ---- atom_to_binary ----

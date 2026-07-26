@@ -26,6 +26,7 @@
     binary_to_list_badarg/1,
     binary_to_atom_badarg/1,
     binary_part_badarg/1,
+    binary_part_ownership_thresholds/0,
     split_empty_prefix_tail_bits/1,
     split_byte_prefix_first/1,
     split_byte_prefix_tail_bits/1,
@@ -56,6 +57,19 @@ binary_to_atom_badarg(Bin) ->
 binary_part_badarg(Bin) ->
     try _ = binary_part(make_tail3(Bin), 0, 1), ok
     catch error:badarg -> badarg end.
+
+%% binary_part uses OTP's extracted-bitstring storage boundary independently
+%% for each whole-byte result. Through 64 bytes the result owns only its value;
+%% at 65 bytes it retains the original refcounted allocation.
+%% OTP 29.0.1: binary_part_ownership_thresholds() = {64,1024}
+binary_part_ownership_thresholds() ->
+    Parent = binary:copy(<<16#A5>>, 1024),
+    Part64 = binary_part(Parent, 100, 64),
+    Part65 = binary_part(Parent, 100, 65),
+    {
+        binary:referenced_byte_size(Part64),
+        binary:referenced_byte_size(Part65)
+    }.
 
 %% --- split_binary/2 ACCEPTS a sub-byte bitstring (does not badarg) ---
 

@@ -1,7 +1,8 @@
 # Offset-sharing byte-aligned sub-binaries
 
-Status: shared-window substrate and Rustler checked sub-binaries implemented;
-BEAM BIF adoption and performance measurement remain.
+Status: shared-window substrate, Rustler checked sub-binaries, and
+`binary:part/2,3` adoption implemented; `split_binary/2`, partial-byte
+ownership, and performance measurement remain.
 
 ## Current representation
 
@@ -48,9 +49,9 @@ binary throughout `ReprView`, comparison, hashing, ETF, BIFs, NIF codecs, ETS,
 messages, and binary matching. Callers that only need bytes should continue to
 receive a slice rather than learning about backing offsets.
 
-Rustler's checked `Binary::make_subbinary` and byte-aligned match tails use the
-window. `binary:part/2,3` and `split_binary/2` have not yet been routed through
-it. A partial-byte result still uses `BitBinary`.
+Rustler's checked `Binary::make_subbinary`, byte-aligned match tails, and
+`binary:part/2,3` use the window. `split_binary/2` has not yet been routed
+through it. A partial-byte result still uses `BitBinary`.
 
 ## Observable behavior
 
@@ -81,7 +82,8 @@ Measure the remaining call-site adoption on workloads where the copy is
 visible:
 
 - repeated parsing of a large binary into byte-aligned fields;
-- `binary:part` and `split_binary` over a large source;
+- `binary:part` and `split_binary` over a large source, attributing the landed
+  `binary:part` path separately from the remaining split adoption;
 - fan-out of extracted slices to several processes; and
 - a retention case where a small slice keeps a large parent allocation alive.
 

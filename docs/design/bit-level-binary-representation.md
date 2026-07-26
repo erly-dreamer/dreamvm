@@ -125,9 +125,10 @@ retains the root refcounted allocation. `binary:referenced_byte_size/1` reports
 that allocation, making the retention rule observable. Nested subranges stay
 relative to the current value and keep the original root above the threshold.
 
-Remaining work is call-site adoption and measurement, not another term
-representation. `binary:part` and `split_binary` still materialize owned
-results and should move to the checked subrange API with differential coverage.
-The performance follow-up must measure both avoided copies and the cost of a
-small long-lived view retaining a large parent. The value-level rule remains:
-every bitstring with a whole-byte length is a binary.
+`binary:part` now uses the checked subrange API, with pinned-OTP differential
+coverage for the 64/65-byte ownership boundary. Remaining work is
+`split_binary` adoption, partial-byte retained-root parity, and measurement,
+not another whole-byte term representation. The performance follow-up must
+measure both avoided copies and the cost of a long-lived view retaining a large
+parent. The value-level rule remains: every bitstring with a whole-byte length
+is a binary.

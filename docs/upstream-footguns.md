@@ -137,14 +137,17 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   views retain the original root. A whole-byte value at an unaligned bit offset
   is still a binary: DREAM exposes repacked canonical bytes but retains its
   original root above 64, matching ERTS's otherwise easy-to-miss behavior.
+  Rustler's checked subbinary helper and `erlang:binary_part/{2,3}` both use
+  this path.
   `binary:referenced_byte_size/1` exposes the choice; `binary:copy/1` releases a
   retained parent deliberately. The unsafe unchecked Rustler method remains
   declined.
 - **Mitigation and proof:** keep same-source stock/shim coverage at
   `0/1/64/65/128`, including nested and unaligned whole-byte views plus the copy
-  escape. Test patterned content, overflow/bounds errors, source drop,
-  destination copy, matching, and ETF separately so representation parity does
-  not hide a value or lifetime bug.
+  escape. Keep the BEAM differential projection `{64,1024}` for 64- and
+  65-byte `binary_part` results from a 1024-byte parent. Test patterned content,
+  overflow/bounds errors, source drop, destination copy, matching, and ETF
+  separately so representation parity does not hide a value or lifetime bug.
 - **Authority:** Rustler 0.37.4
   `src/types/binary.rs::Binary::make_subbinary`; pinned OTP
   `erl_nif.c::enif_make_sub_binary`, `erl_bits.c::erts_build_sub_bitstring`,

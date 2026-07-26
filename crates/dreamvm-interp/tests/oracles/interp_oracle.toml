@@ -2578,6 +2578,7 @@ expected_value = "true"
 #   bitstring_badarg:binary_to_list_badarg(<<160>>)        = badarg
 #   bitstring_badarg:binary_to_atom_badarg(<<160>>)        = badarg
 #   bitstring_badarg:binary_part_badarg(<<160>>)           = badarg
+#   bitstring_badarg:binary_part_ownership_thresholds()    = {64,1024}
 #   bitstring_badarg:split_empty_prefix_tail_bits(<<160>>) = 3
 #   bitstring_badarg:split_byte_prefix_first(<<255,224>>)  = true
 #   bitstring_badarg:split_byte_prefix_tail_bits(<<255,224>>) = 3
@@ -2618,6 +2619,14 @@ fixture = "bitstring_badarg"
 function = "binary_part_badarg"
 args = ["<<160>>"]
 expected_value = "badarg"
+
+[[entries]]
+name = "bitstring_badarg_binary_part_ownership_thresholds"
+fixture = "bitstring_badarg"
+function = "binary_part_ownership_thresholds"
+args = []
+expected_value = "{64,1024}"
+scheduled = true
 
 [[entries]]
 name = "bitstring_badarg_split_empty_prefix_tail_bits"

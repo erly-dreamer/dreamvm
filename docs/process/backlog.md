@@ -312,10 +312,10 @@ alone.
   liveness source exists. A prior resume-instruction approximation omitted
   roots and caused a use-after-free. The contract is in the
   [`dreamvm-gc` scope](../crates/dreamvm-gc.md).
-- Route `binary:part` and `split_binary` through the term layer's checked
-  shared-window subrange now used by Rustler `Binary::make_subbinary`, then
-  benchmark repeated parsing and the retained-parent memory tradeoff. Keep
-  OTP's through-64-byte copy threshold and `binary:copy/1` escape exact.
+- Route `split_binary` through the term layer's checked shared-window subrange
+  now used by Rustler `Binary::make_subbinary` and `binary:part`, then benchmark
+  repeated parsing and the retained-parent memory tradeoff. Keep OTP's
+  through-64-byte copy threshold and `binary:copy/1` escape exact.
 - Complete `binary:referenced_byte_size/1` for partial-byte bitstrings. OTP
   accepts every bitstring and reports either its heap-bit size or retained
   `BinRef` allocation; DREAM's BIF still accepts only whole-byte binaries, and
