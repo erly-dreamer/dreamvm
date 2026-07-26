@@ -267,12 +267,23 @@ has acknowledged activation.
 
 An unnamed multi-scheduler VM creates dormant distribution endpoints during
 assembly. They own no peer, listener, or EPMD resources until
-`net_kernel:start/1,2`. Once active, workers publish a bounded batch of
-distribution operations between scheduler slots. Shutdown first stops listener
-admission, then quiesces the workers through the VM-wide fence and drains their
-final operations before releasing peers and EPMD. This is a start-only
-lifecycle: DREAM does not yet claim dynamic `net_kernel` stop, reset, or
-same-name restart compatibility.
+`net_kernel:start/1,2`. A dormant sibling reads only the shared owner phase; it
+does not touch the endpoint channel, host-operation sender, or external ingress
+as part of that distribution-owner gate. Ordinary scheduler work continues.
+Once active, each endpoint publishes through a nonblocking 64-entry FIFO and
+retains at most one unsent batch under backpressure. It runs no ordinary
+scheduler slot until that batch is admitted.
+
+The primary checks active worker work every 64 scheduler slots and drains at
+most 64 batches per check. It always attempts one primary slot before another
+worker drain, and listener polling remains a separate network-owner step.
+Shutdown first stops listener admission, then quiesces the workers through the
+VM-wide fence. While waiting, the primary drains capacity for any retained
+final batch, runs a primary slot between drains, and performs the final
+unbounded drain before releasing peers and EPMD. At `+S 1:1` no worker bridge
+exists; the primary performs the same start, serve, and shutdown lifecycle
+directly. This is a start-only lifecycle: DREAM does not yet claim dynamic
+`net_kernel` stop, reset, or same-name restart compatibility.
 
 Locally minted identities retain their internal `nonode@nohost` stamp for
 process routing; `node/1`, ETF serialization, and the distribution encoder

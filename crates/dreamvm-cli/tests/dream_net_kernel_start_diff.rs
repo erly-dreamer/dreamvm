@@ -564,8 +564,8 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
 }
 
 // ---------------------------------------------------------------------------
-// Case 6: the caller itself reaches scheduler 2 before starting distribution,
-// then resumes there after a real peer round trip.
+// Case 6: a scheduler-2 caller fills and crosses the bounded worker FIFO while
+// preserving exact peer-reply order.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -631,13 +631,28 @@ fn scheduler_two_caller_starts_and_uses_distribution() {
                                         io:format(\"ON2=true~n\",[]), \
                                         {{ok,_}}=net_kernel:start([workerstart,shortnames]), \
                                         true=net_kernel:connect_node('{peer_node}'), \
-                                        {{dream_dynamic_echo,'{peer_node}'}} ! {{self(),ping}}, \
-                                        R=receive \
-                                            {{dream_dynamic_echo,ping}} -> pong \
-                                          after 10000 -> timeout \
-                                          end, \
+                                        Send = fun S(129) -> ok; \
+                                                   S(I) -> \
+                                                     case erlang:system_info(scheduler_id) of \
+                                                       2 -> \
+                                                         {{dream_dynamic_echo,'{peer_node}'}} ! \
+                                                           {{self(),{{seq,I}}}}, \
+                                                         erlang:yield(), S(I+1); \
+                                                       _ -> erlang:yield(), S(I) \
+                                                     end \
+                                               end, \
+                                        ok=Send(0), \
+                                        Collect = fun C(129) -> fifo_ok; \
+                                                      C(I) -> \
+                                                        receive \
+                                                          {{dream_dynamic_echo,{{seq,I}}}} -> C(I+1); \
+                                                          Other -> {{bad,I,Other}} \
+                                                        after 10000 -> {{timeout,I}} \
+                                                        end \
+                                                  end, \
+                                        R=Collect(0), \
                                         io:format(\"WORKER=~p~n\", \
-                                                  [{{erlang:system_info(scheduler_id),R,nodes()}}]), \
+                                                  [{{R,nodes()}}]), \
                                         halt(0); \
                                       _ -> receive after 60000 -> ok end \
                                     end; \
@@ -665,8 +680,8 @@ fn scheduler_two_caller_starts_and_uses_distribution() {
         )
     });
     assert!(
-        worker.starts_with("{2,pong,[") && worker.contains(&peer_node) && worker.ends_with("]}"),
-        "the scheduler-2 caller must resume on worker 2, round-trip through the real OTP peer, and observe it; \
+        worker.starts_with("{fifo_ok,[") && worker.contains(&peer_node) && worker.ends_with("]}"),
+        "the worker FIFO must preserve 129 ordered replies without loss or duplication; \
          got {worker:?}"
     );
 }
@@ -925,5 +940,57 @@ fn net_kernel_registration_never_precedes_identity_publication() {
     assert!(
         atomic.starts_with("{ok,true,atomicstart@") && atomic.ends_with(",true}"),
         "net_kernel registration must never be observable with the dormant identity; got {atomic:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 11: the same start, boot handoff, serving, and halt lifecycle remains
+// valid at +S 1:1, where there is no worker bridge to activate or quiesce.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "+S",
+                "1:1",
+                "-eval",
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 {ok,_}=net_kernel:start([singleowner,shortnames]), \
+                 spawn(fun() -> timer:sleep(100), \
+                                io:format(\"SINGLE=~p~n\", \
+                                          [{is_alive(),node(), \
+                                            erlang:system_info(schedulers)}]), \
+                                halt(0) \
+                       end), ok.",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let single = tagged_line(&dream_out, "SINGLE=").unwrap_or_else(|| {
+        panic!("single-scheduler dynamic lifecycle did not complete; got {dream_out:?}")
+    });
+    assert!(
+        single.starts_with("{true,singleowner@") && single.ends_with(",1}"),
+        "+S 1:1 must start, hand off, serve, and halt without a worker bridge; got {single:?}"
     );
 }

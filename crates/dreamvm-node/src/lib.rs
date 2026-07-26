@@ -93,7 +93,7 @@ pub use runtime::{
 };
 #[doc(hidden)]
 pub use worker_bridge::{
-    DistributionWorkerBridge, DistributionWorkerEndpoint, DistributionWorkerEndpointError,
-    DistributionWorkerGeneration, DistributionWorkerTransition, DistributionWorkerTransitionError,
-    DistributionWorkerTransitionOutcome,
+    DistributionWorkerBridge, DistributionWorkerEndpoint, DistributionWorkerEndpointDrive,
+    DistributionWorkerEndpointError, DistributionWorkerGeneration, DistributionWorkerTransition,
+    DistributionWorkerTransitionError, DistributionWorkerTransitionOutcome,
 };

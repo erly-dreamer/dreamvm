@@ -11,6 +11,7 @@ use crate::DistributionRuntime;
 use crate::runtime::{
     DistributionWorkerCoordinatorLease, DistributionWorkerCoordinatorStopped,
     DistributionWorkerSender, DynamicDistributionWorkerRuntime, DynamicWorkerAccessError,
+    DynamicWorkerPublishOutcome,
 };
 
 /// A checked, monotonically increasing distribution-worker transition generation.
@@ -40,6 +41,7 @@ impl WorkerCapability {
             coordinator_notify: Arc::clone(&self.coordinator_notify),
             node_name: self.node_name.clone(),
             identity_installed: false,
+            retained: None,
         }
     }
 }
@@ -167,6 +169,7 @@ impl DistributionWorkerBridge {
                 commands: receiver,
                 last_generation: 0,
                 active: None,
+                delayed_ack: None,
             });
         }
         (
@@ -507,6 +510,13 @@ pub struct DistributionWorkerEndpoint {
     commands: mpsc::Receiver<WorkerCommand>,
     last_generation: u64,
     active: Option<DynamicDistributionWorkerRuntime>,
+    delayed_ack: Option<DelayedEndpointAck>,
+}
+
+struct DelayedEndpointAck {
+    generation: DistributionWorkerGeneration,
+    ack: mpsc::SyncSender<EndpointAck>,
+    remove_capability: bool,
 }
 
 impl DistributionWorkerEndpoint {
@@ -533,7 +543,7 @@ impl DistributionWorkerEndpoint {
     pub fn drive(
         &mut self,
         scheduler: &mut Scheduler,
-    ) -> Result<(), DistributionWorkerEndpointError> {
+    ) -> Result<DistributionWorkerEndpointDrive, DistributionWorkerEndpointError> {
         let sender = scheduler.host_op_sender();
         if scheduler.scheduler_id() != self.scheduler_id
             || !self.vm_scope.same_vm(sender.reply_scope())
@@ -543,46 +553,90 @@ impl DistributionWorkerEndpoint {
                 actual: scheduler.scheduler_id(),
             });
         }
-        while let Ok(command) = self.commands.try_recv() {
-            self.apply(command, scheduler)?;
-        }
-        if let Some(active) = self.active.as_mut() {
-            active
+        if self.delayed_ack.is_some() {
+            let publication = self
+                .active
+                .as_mut()
+                .expect("a delayed transition retains its capability")
                 .publish_ops(scheduler)
                 .map_err(|DistributionWorkerCoordinatorStopped| {
                     DistributionWorkerEndpointError::CoordinatorStopped
                 })?;
+            if publication == DynamicWorkerPublishOutcome::Backpressured {
+                return Ok(DistributionWorkerEndpointDrive::Backpressured);
+            }
+            let delayed = self.delayed_ack.take().expect("checked above");
+            if delayed.remove_capability {
+                self.active = None;
+            }
+            let _ = delayed.ack.send(EndpointAck {
+                index: self.index,
+                generation: delayed.generation,
+                disposition: EndpointDisposition::Applied,
+            });
         }
-        Ok(())
+        while let Ok(command) = self.commands.try_recv() {
+            if self.apply(command, scheduler)? == DistributionWorkerEndpointDrive::Backpressured {
+                return Ok(DistributionWorkerEndpointDrive::Backpressured);
+            }
+        }
+        if let Some(active) = self.active.as_mut() {
+            return active
+                .publish_ops(scheduler)
+                .map_err(|DistributionWorkerCoordinatorStopped| {
+                    DistributionWorkerEndpointError::CoordinatorStopped
+                })
+                .map(|outcome| match outcome {
+                    DynamicWorkerPublishOutcome::Ready => DistributionWorkerEndpointDrive::Ready,
+                    DynamicWorkerPublishOutcome::Backpressured => {
+                        DistributionWorkerEndpointDrive::Backpressured
+                    }
+                });
+        }
+        Ok(DistributionWorkerEndpointDrive::Ready)
     }
 
     fn apply(
         &mut self,
         command: WorkerCommand,
         scheduler: &mut Scheduler,
-    ) -> Result<(), DistributionWorkerEndpointError> {
+    ) -> Result<DistributionWorkerEndpointDrive, DistributionWorkerEndpointError> {
         let generation = command.generation();
         if generation.get() <= self.last_generation {
             command.acknowledge(self.index, EndpointDisposition::Stale);
-            return Ok(());
+            return Ok(DistributionWorkerEndpointDrive::Ready);
         }
 
-        let result = match &command {
-            WorkerCommand::Activate { capability, .. } => {
+        let (result, delayed) = match &command {
+            WorkerCommand::Activate {
+                capability, ack, ..
+            } => {
                 let mut runtime = capability.runtime();
                 // `publish_ops` installs the VM-shared public identity and this
                 // scheduler's wire alias before it considers any operation.
                 match runtime.publish_ops(scheduler) {
-                    Ok(()) => {
+                    Ok(DynamicWorkerPublishOutcome::Ready) => {
                         self.active = Some(runtime);
-                        Ok(())
+                        (Ok(()), None)
                     }
-                    Err(DistributionWorkerCoordinatorStopped) => {
-                        Err(DistributionWorkerEndpointError::CoordinatorStopped)
+                    Ok(DynamicWorkerPublishOutcome::Backpressured) => {
+                        self.active = Some(runtime);
+                        (
+                            Ok(()),
+                            Some(DelayedEndpointAck {
+                                generation,
+                                ack: ack.clone(),
+                                remove_capability: false,
+                            }),
+                        )
                     }
+                    Err(DistributionWorkerCoordinatorStopped) => (
+                        Err(DistributionWorkerEndpointError::CoordinatorStopped),
+                        None,
+                    ),
                 }
             }
-            WorkerCommand::Quiesce { .. } => {
+            WorkerCommand::Quiesce { ack, .. } => {
                 let publication = if let Some(active) = self.active.as_mut() {
                     // The coordinator sends Quiesce only after an applied
                     // VM-wide HostOp fence. Publish the final scheduler-owned
@@ -593,15 +647,30 @@ impl DistributionWorkerEndpoint {
                             DistributionWorkerEndpointError::CoordinatorStopped
                         })
                 } else {
-                    Ok(())
+                    Ok(DynamicWorkerPublishOutcome::Ready)
                 };
-                if publication.is_ok() {
-                    self.active = None;
+                match publication {
+                    Ok(DynamicWorkerPublishOutcome::Ready) => {
+                        self.active = None;
+                        (Ok(()), None)
+                    }
+                    Ok(DynamicWorkerPublishOutcome::Backpressured) => (
+                        Ok(()),
+                        Some(DelayedEndpointAck {
+                            generation,
+                            ack: ack.clone(),
+                            remove_capability: true,
+                        }),
+                    ),
+                    Err(error) => (Err(error), None),
                 }
-                publication
             }
         };
         self.last_generation = generation.get();
+        if let Some(delayed) = delayed {
+            self.delayed_ack = Some(delayed);
+            return Ok(DistributionWorkerEndpointDrive::Backpressured);
+        }
         command.acknowledge(
             self.index,
             if result.is_ok() {
@@ -610,8 +679,19 @@ impl DistributionWorkerEndpoint {
                 EndpointDisposition::CoordinatorStopped
             },
         );
-        result
+        result.map(|()| DistributionWorkerEndpointDrive::Ready)
     }
+}
+
+/// Whether an active endpoint published all work or retained one unsent batch.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DistributionWorkerEndpointDrive {
+    /// The endpoint has no retained coordinator work.
+    Ready,
+    /// The bounded primary queue is full; the endpoint retained exactly one
+    /// batch and its owner must not run ordinary work before retrying.
+    Backpressured,
 }
 
 /// Why a worker endpoint rejected a scheduler-boundary drive.
@@ -776,12 +856,12 @@ mod tests {
     use std::time::Duration;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_process::{DistSendTarget, PendingDistRelationshipNoproc, PendingDistSend};
+    use dreamvm_process::PendingDistRelationshipNoproc;
     use dreamvm_sched::{Scheduler, SchedulerSet};
-    use dreamvm_term::{OffHeapTerm, Term};
     use erly_symbols::{Atom, NodeName, Pid, Ref};
 
     use super::*;
+    use crate::driver::WorkerDistOp;
     use crate::{DistributionRuntime, DreamNode};
 
     fn scheduler() -> Scheduler {
@@ -841,7 +921,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s2_activation_drives_bounded_active_fifo_without_losing_remainder() {
+    async fn s2_activation_bounds_fifo_and_retains_one_unsent_batch() {
         let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
         let transition = bridge.activate(&runtime).unwrap();
         assert!(matches!(
@@ -856,24 +936,70 @@ mod tests {
         assert_eq!(primary.eval_handle().live_node(), expected_node);
         assert_eq!(worker.eval_handle().live_node(), expected_node);
 
-        let from = Pid::new("dynamic@host".parse().unwrap(), 19, 0, 0);
-        let target = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
-        for value in 0..65 {
+        let local = Pid::new("dynamic@host".parse().unwrap(), 19, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
+        let expected = (0..129)
+            .map(|value| Ref::new("peer@host".parse().unwrap(), 1, &[value]).unwrap())
+            .collect::<Vec<_>>();
+        for ref_ in &expected[..65] {
             worker
                 .process_table_mut()
-                .pending_dist_sends
-                .push(PendingDistSend {
-                    target: DistSendTarget::Pid(target.clone()),
-                    from: from.clone(),
-                    msg: OffHeapTerm::detach(&Term::int(value)),
-                    trace_token: None,
+                .pending_dist_relationship_noprocs
+                .push(PendingDistRelationshipNoproc::Monitor {
+                    local: local.clone(),
+                    watcher: watcher.clone(),
+                    ref_: ref_.clone(),
                 });
-            // Publish each send as its own FIFO operation so the active owner's
-            // 64-op bound, rather than batch size, is what the test exercises.
-            endpoint.drive(&mut worker).unwrap();
+            let outcome = endpoint.drive(&mut worker).unwrap();
+            assert_eq!(
+                outcome,
+                if ref_ == &expected[64] {
+                    DistributionWorkerEndpointDrive::Backpressured
+                } else {
+                    DistributionWorkerEndpointDrive::Ready
+                }
+            );
         }
-        assert_eq!(runtime.drive_dynamic_worker_ops(&mut primary).await, Ok(64));
-        assert_eq!(runtime.drive_dynamic_worker_ops(&mut primary).await, Ok(1));
+        assert_eq!(runtime.dynamic_worker_queue_high_water_for_test(), 64);
+
+        let mut observed = Vec::new();
+        let mut drain_for_test = |runtime: &DistributionRuntime| {
+            while let Some(op) = runtime.try_take_worker_op_for_test() {
+                let WorkerDistOp::RelationshipNoprocs(entries) = op else {
+                    panic!("expected one relationship batch");
+                };
+                let [PendingDistRelationshipNoproc::Monitor { ref_, .. }] = entries.as_slice()
+                else {
+                    panic!("expected one monitor-noproc entry");
+                };
+                observed.push(ref_.clone());
+            }
+        };
+        drain_for_test(&runtime);
+        assert_eq!(
+            endpoint.drive(&mut worker).unwrap(),
+            DistributionWorkerEndpointDrive::Ready,
+            "draining capacity must admit the one retained batch"
+        );
+        for ref_ in &expected[65..] {
+            worker
+                .process_table_mut()
+                .pending_dist_relationship_noprocs
+                .push(PendingDistRelationshipNoproc::Monitor {
+                    local: local.clone(),
+                    watcher: watcher.clone(),
+                    ref_: ref_.clone(),
+                });
+            let _ = endpoint.drive(&mut worker).unwrap();
+        }
+        drain_for_test(&runtime);
+        if endpoint.drive(&mut worker).unwrap() == DistributionWorkerEndpointDrive::Backpressured {
+            panic!("the second capacity drain must admit its retained batch");
+        }
+        drain_for_test(&runtime);
+
+        assert_eq!(observed, expected, "bounded publication must be FIFO exact");
+        assert_eq!(runtime.dynamic_worker_queue_high_water_for_test(), 64);
         assert_eq!(runtime.drive_dynamic_worker_ops(&mut primary).await, Ok(0));
     }
 
@@ -921,6 +1047,80 @@ mod tests {
             endpoint.active.is_none(),
             "worker capability is removed before the primary drain"
         );
+        assert_eq!(runtime.drain_quiesced_worker_ops(&mut primary).await, Ok(1));
+        assert!(runtime.try_take_worker_op_for_test().is_none());
+    }
+
+    #[tokio::test]
+    async fn s2_quiesce_waits_for_capacity_before_final_ack() {
+        let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
+        let activate = bridge.activate(&runtime).unwrap();
+        drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
+
+        let local = Pid::new("dynamic@host".parse().unwrap(), 20, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 8, 0, 1);
+        for value in 0..64 {
+            worker
+                .process_table_mut()
+                .pending_dist_relationship_noprocs
+                .push(PendingDistRelationshipNoproc::Monitor {
+                    local: local.clone(),
+                    watcher: watcher.clone(),
+                    ref_: Ref::new("peer@host".parse().unwrap(), 1, &[value]).unwrap(),
+                });
+            assert_eq!(
+                endpoint.drive(&mut worker).unwrap(),
+                DistributionWorkerEndpointDrive::Ready
+            );
+        }
+        assert_eq!(runtime.dynamic_worker_queue_high_water_for_test(), 64);
+
+        worker
+            .process_table_mut()
+            .pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local,
+                watcher,
+                ref_: Ref::new("peer@host".parse().unwrap(), 1, &[64]).unwrap(),
+            });
+
+        let quiesce = bridge.quiesce().unwrap();
+        let mut applied = false;
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            match endpoint.commands.try_recv() {
+                Ok(command) => {
+                    assert_eq!(
+                        endpoint.apply(command, &mut worker).unwrap(),
+                        DistributionWorkerEndpointDrive::Backpressured
+                    );
+                    applied = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("quiescence command channel closed")
+                }
+            }
+        }
+        assert!(applied, "quiescence command did not arrive");
+        assert!(
+            quiesce.try_wait().is_none(),
+            "quiescence must not acknowledge while its final batch is retained"
+        );
+        assert!(endpoint.is_active());
+
+        assert_eq!(runtime.drive_dynamic_worker_ops(&mut primary).await, Ok(64));
+        assert_eq!(
+            endpoint.drive(&mut worker).unwrap(),
+            DistributionWorkerEndpointDrive::Ready
+        );
+        assert!(matches!(
+            quiesce.wait(),
+            Ok(DistributionWorkerTransitionOutcome::Quiesced(_))
+        ));
+        assert!(!endpoint.is_active());
         assert_eq!(runtime.drain_quiesced_worker_ops(&mut primary).await, Ok(1));
         assert!(runtime.try_take_worker_op_for_test().is_none());
     }

@@ -1,6 +1,8 @@
 //! Runtime ownership for one distributed node's network lifecycle.
 
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError, Weak, mpsc};
 use std::time::Duration;
 
 use dreamvm_host_runtime::SchedulerRuntimeService;
@@ -11,6 +13,7 @@ use crate::driver::WorkerDistOp;
 use crate::{DreamNode, EpmdLease, EpmdOwnership, InboundListenerEvent, InboundListenerTask};
 
 const WORKER_DIST_OPS_PER_DRIVE: usize = 64;
+const DYNAMIC_WORKER_QUEUE_CAPACITY: usize = 64;
 
 /// Owns the network-side lifecycle of one distributed DREAM node.
 ///
@@ -51,6 +54,7 @@ pub(crate) struct DynamicDistributionWorkerRuntime {
     pub(crate) coordinator_notify: Arc<tokio::sync::Notify>,
     pub(crate) node_name: erly_symbols::NodeName,
     pub(crate) identity_installed: bool,
+    pub(crate) retained: Option<WorkerDistOp>,
 }
 
 struct DynamicWorkerBinding {
@@ -60,8 +64,9 @@ struct DynamicWorkerBinding {
 }
 
 struct DistributionWorkerCoordinator {
-    ops: mpsc::Sender<WorkerDistOp>,
-    queued: Mutex<mpsc::Receiver<WorkerDistOp>>,
+    queued: Mutex<VecDeque<WorkerDistOp>>,
+    queued_count: AtomicUsize,
+    high_water: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -105,10 +110,10 @@ pub enum DistributionWorkerDrainError {
 
 impl DistributionWorkerCoordinatorLease {
     pub(crate) fn new() -> Self {
-        let (ops, queued) = mpsc::channel();
         Self(Arc::new(DistributionWorkerCoordinator {
-            ops,
-            queued: Mutex::new(queued),
+            queued: Mutex::new(VecDeque::with_capacity(DYNAMIC_WORKER_QUEUE_CAPACITY)),
+            queued_count: AtomicUsize::new(0),
+            high_water: AtomicUsize::new(0),
         }))
     }
 
@@ -117,11 +122,27 @@ impl DistributionWorkerCoordinatorLease {
     }
 
     fn try_recv(&self) -> Result<WorkerDistOp, mpsc::TryRecvError> {
-        self.0
-            .queued
-            .lock()
-            .expect("distribution worker queue poisoned")
-            .try_recv()
+        let mut queued = match self.0.queued.try_lock() {
+            Ok(queued) => queued,
+            Err(TryLockError::WouldBlock) => return Err(mpsc::TryRecvError::Empty),
+            Err(TryLockError::Poisoned(_)) => {
+                panic!("distribution worker queue poisoned")
+            }
+        };
+        let Some(op) = queued.pop_front() else {
+            return Err(mpsc::TryRecvError::Empty);
+        };
+        self.0.queued_count.fetch_sub(1, Ordering::Release);
+        Ok(op)
+    }
+
+    fn queued_count(&self) -> usize {
+        self.0.queued_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn high_water(&self) -> usize {
+        self.0.high_water.load(Ordering::Acquire)
     }
 }
 
@@ -130,6 +151,25 @@ impl DistributionWorkerSender {
         &self,
     ) -> Result<Arc<DistributionWorkerCoordinator>, DistributionWorkerCoordinatorStopped> {
         self.0.upgrade().ok_or(DistributionWorkerCoordinatorStopped)
+    }
+}
+
+impl DistributionWorkerCoordinator {
+    fn try_send(&self, op: WorkerDistOp) -> Result<(), WorkerDistOp> {
+        let mut queued = match self.queued.try_lock() {
+            Ok(queued) => queued,
+            Err(TryLockError::WouldBlock) => return Err(op),
+            Err(TryLockError::Poisoned(_)) => {
+                panic!("distribution worker queue poisoned")
+            }
+        };
+        if queued.len() == DYNAMIC_WORKER_QUEUE_CAPACITY {
+            return Err(op);
+        }
+        queued.push_back(op);
+        let count = self.queued_count.fetch_add(1, Ordering::Release) + 1;
+        self.high_water.fetch_max(count, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -340,6 +380,7 @@ impl DistributionRuntime {
                 coordinator_notify,
                 node_name: self.node.local_name().clone(),
                 identity_installed: false,
+                retained: None,
             },
         ))
     }
@@ -368,6 +409,9 @@ impl DistributionRuntime {
         }
         let coordinator = binding.coordinator.clone();
         crate::driver::drain_beam_connect_requests(&mut self.node, primary).await;
+        if coordinator.queued_count() == 0 {
+            return Ok(0);
+        }
         Ok(self
             .flush_dynamic_worker_ops(primary, &coordinator, WORKER_DIST_OPS_PER_DRIVE)
             .await)
@@ -405,6 +449,13 @@ impl DistributionRuntime {
         self.dynamic_workers
             .as_ref()
             .and_then(|binding| binding.coordinator.try_recv().ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dynamic_worker_queue_high_water_for_test(&self) -> usize {
+        self.dynamic_workers
+            .as_ref()
+            .map_or(0, |binding| binding.coordinator.high_water())
     }
 
     pub(crate) fn enable_control(&mut self) -> DistributionControl {
@@ -733,43 +784,72 @@ impl DistributionRuntime {
 
 impl DistributionWorkerRuntime {
     fn publish_ops(&mut self, scheduler: &mut Scheduler) {
-        let published = publish_worker_ops(
+        let publication = publish_worker_ops(
             scheduler,
             self.node_name.as_ref(),
             &mut self.identity_installed,
             |op| self.ops.send(op).is_ok(),
         );
-        if published && let Some(notify) = &self.coordinator_notify {
+        if publication.published
+            && let Some(notify) = &self.coordinator_notify
+        {
             notify.notify_one();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DynamicWorkerPublishOutcome {
+    Ready,
+    Backpressured,
 }
 
 impl DynamicDistributionWorkerRuntime {
     pub(crate) fn publish_ops(
         &mut self,
         scheduler: &mut Scheduler,
-    ) -> Result<(), DistributionWorkerCoordinatorStopped> {
+    ) -> Result<DynamicWorkerPublishOutcome, DistributionWorkerCoordinatorStopped> {
         // Upgrade before touching scheduler-owned queues. The retained strong
         // reference keeps the receiver alive across every destructive take.
         let coordinator = self.coordinator.coordinator()?;
-        let published = publish_worker_ops(
+        let mut published = false;
+        if let Some(retained) = self.retained.take() {
+            match coordinator.try_send(retained) {
+                Ok(()) => published = true,
+                Err(retained) => {
+                    self.retained = Some(retained);
+                    return Ok(DynamicWorkerPublishOutcome::Backpressured);
+                }
+            }
+        }
+        let publication = publish_worker_ops(
             scheduler,
             Some(&self.node_name),
             &mut self.identity_installed,
-            |op| {
-                assert!(
-                    coordinator.ops.send(op).is_ok(),
-                    "a live distribution coordinator lease owns its receiver"
-                );
-                true
+            |op| match coordinator.try_send(op) {
+                Ok(()) => true,
+                Err(op) => {
+                    debug_assert!(self.retained.is_none());
+                    self.retained = Some(op);
+                    false
+                }
             },
         );
+        published |= publication.published;
         if published {
             self.coordinator_notify.notify_one();
         }
-        Ok(())
+        Ok(if publication.backpressured {
+            DynamicWorkerPublishOutcome::Backpressured
+        } else {
+            DynamicWorkerPublishOutcome::Ready
+        })
     }
+}
+
+struct WorkerPublication {
+    published: bool,
+    backpressured: bool,
 }
 
 fn publish_worker_ops(
@@ -777,7 +857,7 @@ fn publish_worker_ops(
     node_name: Option<&erly_symbols::NodeName>,
     identity_installed: &mut bool,
     mut send: impl FnMut(WorkerDistOp) -> bool,
-) -> bool {
+) -> WorkerPublication {
     if !*identity_installed {
         if let Some(node) = node_name {
             scheduler.assign_live_node(node.clone());
@@ -788,7 +868,17 @@ fn publish_worker_ops(
         *identity_installed = true;
     }
     let mut published = false;
-    let mut publish = |op| published |= send(op);
+    macro_rules! publish {
+        ($op:expr) => {
+            if !send($op) {
+                return WorkerPublication {
+                    published,
+                    backpressured: true,
+                };
+            }
+            published = true;
+        };
+    }
     let links = scheduler
         .process_table_mut()
         .take_pending_dist_links()
@@ -796,7 +886,7 @@ fn publish_worker_ops(
         .filter(|entry| scheduler.process_table().is_alive(&entry.local))
         .collect::<Vec<_>>();
     if !links.is_empty() {
-        publish(WorkerDistOp::Links(links));
+        publish!(WorkerDistOp::Links(links));
     }
 
     let monitors = scheduler
@@ -806,43 +896,43 @@ fn publish_worker_ops(
         .filter(|entry| scheduler.process_table().is_alive(&entry.watcher))
         .collect::<Vec<_>>();
     if !monitors.is_empty() {
-        publish(WorkerDistOp::Monitors(monitors));
+        publish!(WorkerDistOp::Monitors(monitors));
     }
 
     let sends = scheduler.process_table_mut().take_pending_dist_sends();
     if !sends.is_empty() {
-        publish(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)));
+        publish!(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)));
     }
 
     let demonitors = scheduler.process_table_mut().take_pending_dist_demonitors();
     if !demonitors.is_empty() {
-        publish(WorkerDistOp::Demonitors(demonitors));
+        publish!(WorkerDistOp::Demonitors(demonitors));
     }
 
     let exits = scheduler.process_table_mut().take_pending_dist_exits();
     if !exits.is_empty() {
-        publish(WorkerDistOp::Exits(exits));
+        publish!(WorkerDistOp::Exits(exits));
     }
 
     let spawn_requests = scheduler
         .process_table_mut()
         .take_pending_dist_spawn_requests();
     if !spawn_requests.is_empty() {
-        publish(WorkerDistOp::SpawnRequests(spawn_requests));
+        publish!(WorkerDistOp::SpawnRequests(spawn_requests));
     }
 
     let spawn_replies = scheduler
         .process_table_mut()
         .take_pending_dist_spawn_req_replies();
     if !spawn_replies.is_empty() {
-        publish(WorkerDistOp::SpawnReplies(spawn_replies));
+        publish!(WorkerDistOp::SpawnReplies(spawn_replies));
     }
 
     let spawn_links = scheduler
         .process_table_mut()
         .take_pending_dist_spawn_links();
     if !spawn_links.is_empty() {
-        publish(WorkerDistOp::SpawnLinks(
+        publish!(WorkerDistOp::SpawnLinks(
             crate::driver::detach_dist_spawn_links(spawn_links),
         ));
     }
@@ -851,25 +941,28 @@ fn publish_worker_ops(
         .process_table_mut()
         .take_pending_dist_relationship_noprocs();
     if !relationship_noprocs.is_empty() {
-        publish(WorkerDistOp::RelationshipNoprocs(relationship_noprocs));
+        publish!(WorkerDistOp::RelationshipNoprocs(relationship_noprocs));
     }
 
     let link_exits = scheduler.process_table_mut().take_pending_dist_link_exits();
     if !link_exits.is_empty() {
-        publish(WorkerDistOp::LinkExits(link_exits));
+        publish!(WorkerDistOp::LinkExits(link_exits));
     }
 
     let unlinks = scheduler.process_table_mut().take_pending_dist_unlinks();
     if !unlinks.is_empty() {
-        publish(WorkerDistOp::Unlinks(unlinks));
+        publish!(WorkerDistOp::Unlinks(unlinks));
     }
 
     let noproc_replies = scheduler.take_pending_dist_replies();
     if !noproc_replies.is_empty() {
-        publish(WorkerDistOp::NoprocReplies(noproc_replies));
+        publish!(WorkerDistOp::NoprocReplies(noproc_replies));
     }
 
-    published
+    WorkerPublication {
+        published,
+        backpressured: false,
+    }
 }
 
 impl SchedulerRuntimeService for DistributionWorkerRuntime {

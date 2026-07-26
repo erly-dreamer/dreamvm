@@ -62,8 +62,9 @@ use dreamvm_config::{
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::{
-    DistributionRuntime, DistributionWorkerBridge, DistributionWorkerTransitionOutcome, DreamNode,
-    EpmdLease, EpmdOwnership, EpmdStrategy, InboundListenerEvent,
+    DistributionRuntime, DistributionWorkerBridge, DistributionWorkerEndpointDrive,
+    DistributionWorkerTransitionOutcome, DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy,
+    InboundListenerEvent,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::NodeName;
@@ -6578,6 +6579,31 @@ fn configure_init_args(
 /// and the VM-wide scheduler fence. The CLI owner never waits indefinitely for
 /// a worker which has stopped driving control work.
 const DYNAMIC_DIST_TRANSITION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DYNAMIC_DIST_PRIMARY_SLOT_QUANTUM: usize = 64;
+
+struct DynamicDistPrimaryCadence {
+    slots_until_check: usize,
+}
+
+impl DynamicDistPrimaryCadence {
+    fn new() -> Self {
+        Self {
+            slots_until_check: 0,
+        }
+    }
+
+    fn check_due(&self) -> bool {
+        self.slots_until_check == 0
+    }
+
+    fn complete_primary_slot(&mut self) {
+        self.slots_until_check = if self.slots_until_check == 0 {
+            DYNAMIC_DIST_PRIMARY_SLOT_QUANTUM - 1
+        } else {
+            self.slots_until_check - 1
+        };
+    }
+}
 
 /// Owner-visible state for the dormant dynamic-distribution worker lane.
 ///
@@ -6893,20 +6919,33 @@ fn run_erl_shim_flags_scaled(
                         if stop_sib.load(Ordering::Relaxed) {
                             return;
                         }
-                        if let Err(error) = endpoint.drive(&mut sib) {
-                            dynamic_dist.fail_terminal();
-                            fail_closed_dynamic_distribution(format!(
-                                "scheduler {} could not drive its distribution endpoint: {error}",
-                                i + 2
-                            ));
-                        }
-                        let run_ordinary_slot = match dynamic_dist.phase() {
-                            DynamicDistWorkerPhase::Dormant | DynamicDistWorkerPhase::Running => {
-                                true
-                            }
-                            DynamicDistWorkerPhase::Quiescing => endpoint.is_active(),
+                        // The dormant distribution-owner gate is deliberately
+                        // one phase atomic read. It does not touch the endpoint
+                        // channel, HostOpSender, or external ingress; ordinary
+                        // scheduler work continues independently below.
+                        let phase = dynamic_dist.phase();
+                        let mut run_ordinary_slot = match phase {
+                            DynamicDistWorkerPhase::Dormant => true,
+                            DynamicDistWorkerPhase::Terminal => false,
                             DynamicDistWorkerPhase::Activating
-                            | DynamicDistWorkerPhase::Terminal => false,
+                            | DynamicDistWorkerPhase::Running
+                            | DynamicDistWorkerPhase::Quiescing => {
+                                match endpoint.drive(&mut sib) {
+                                    Ok(DistributionWorkerEndpointDrive::Ready) => {
+                                        phase == DynamicDistWorkerPhase::Running
+                                            || (phase == DynamicDistWorkerPhase::Quiescing
+                                                && endpoint.is_active())
+                                    }
+                                    Ok(DistributionWorkerEndpointDrive::Backpressured) => false,
+                                    Err(error) => {
+                                        dynamic_dist.fail_terminal();
+                                        fail_closed_dynamic_distribution(format!(
+                                            "scheduler {} could not drive its distribution endpoint: {error}",
+                                            i + 2
+                                        ));
+                                    }
+                                }
+                            }
                         };
                         if !run_ordinary_slot {
                             sib.park_for_io_public(10);
@@ -6918,12 +6957,24 @@ fn run_erl_shim_flags_scaled(
                         // Drained, so the bounded park below idles it -- it pulls
                         // no work until the online count is raised again.
                         let result = sib.run_one_gated();
-                        if let Err(error) = endpoint.drive(&mut sib) {
-                            dynamic_dist.fail_terminal();
-                            fail_closed_dynamic_distribution(format!(
-                                "scheduler {} could not publish distribution work: {error}",
-                                i + 2
-                            ));
+                        if phase != DynamicDistWorkerPhase::Dormant {
+                            match endpoint.drive(&mut sib) {
+                                Ok(DistributionWorkerEndpointDrive::Ready) => {}
+                                Ok(DistributionWorkerEndpointDrive::Backpressured) => {
+                                    run_ordinary_slot = false;
+                                }
+                                Err(error) => {
+                                    dynamic_dist.fail_terminal();
+                                    fail_closed_dynamic_distribution(format!(
+                                        "scheduler {} could not publish distribution work: {error}",
+                                        i + 2
+                                    ));
+                                }
+                            }
+                        }
+                        if !run_ordinary_slot {
+                            sib.park_for_io_public(10);
+                            continue;
                         }
                         match result {
                             RunResult::Drained => {
@@ -10134,6 +10185,7 @@ async fn drive_scheduler_until_signal(
         // Track whether we have already delivered teardown signals so we
         // call `begin_shutdown_drain` exactly once.
         let mut teardown_started = false;
+        let mut dynamic_dist_cadence = DynamicDistPrimaryCadence::new();
 
         // On-demand distribution. `None` until a BEAM `net_kernel:start`
         // brings it up; `Some` thereafter for the process lifetime. While
@@ -10226,15 +10278,25 @@ async fn drive_scheduler_until_signal(
                     }
                 }
             }
-            if let Some(dist) = on_demand.as_mut() {
-                handle.block_on(serve_on_demand_dist_step(dist, &mut scheduler));
-            }
             for _ in 0..1024 {
                 if stop_drive.load(Ordering::Relaxed) {
                     finish(None, &mut on_demand, &mut scheduler);
                     return;
                 }
-                match scheduler.run_one() {
+                if dynamic_dist_cadence.check_due()
+                    && let Some(dist) = on_demand.as_mut()
+                {
+                    // Listener polling is a separate network-owner concern.
+                    // The worker FIFO drains at most 64 batches here, and the
+                    // run_one below always gives the primary a scheduler slot
+                    // before another worker drain.
+                    handle.block_on(service_inbound_listener(&mut dist.runtime));
+                    handle.block_on(drive_on_demand_dist_step(dist, &mut scheduler));
+                    handle.block_on(service_inbound_listener(&mut dist.runtime));
+                }
+                let result = scheduler.run_one();
+                dynamic_dist_cadence.complete_primary_slot();
+                match result {
                     RunResult::Drained => {
                         // Pool empty: if we are in the teardown phase,
                         // all application processes have exited or parked.
@@ -11161,7 +11223,19 @@ fn finish_on_demand_dist(
             }
             None => {
                 // The primary must apply its fence while sibling endpoints
-                // publish their own final batches.
+                // publish their own final batches. A worker may be retaining
+                // one final batch behind a full bounded FIFO, so make room
+                // before the unconditional primary slot. Repeating the loop
+                // therefore always places a primary boundary between drains.
+                if let Err(error) =
+                    handle.block_on(distribution.runtime.drive_dynamic_worker_ops(scheduler))
+                {
+                    fail_closed_on_demand_dist(
+                        distribution,
+                        handle,
+                        format!("distribution worker quiescence drain failed: {error}"),
+                    );
+                }
                 if matches!(scheduler.run_one_gated(), RunResult::Drained) {
                     std::thread::yield_now();
                 }
@@ -11365,7 +11439,7 @@ async fn bring_up_on_demand_dist(
 /// expression (`-eval`/`-s`/`-run`/escript) does not hang.
 ///
 /// Mirrors the daemon serve loop's inline drain (`drive_scheduler_until_signal`,
-/// the `drain_net_kernel_start_requests` + `serve_on_demand_dist_step` block) but
+/// the request drain plus distribution/listener steps) but
 /// wraps the async bring-up/serve in [`tokio::task::block_in_place`]: this runs on
 /// the `runtime.block_on(run_node(..))` thread (the boot pump is synchronous,
 /// inside the outer `block_on`), where a bare `handle.block_on` would panic
@@ -11414,7 +11488,11 @@ fn pump_on_demand_dist_boot(
         progressed = true;
     }
     if let Some(dist) = on_demand.as_mut() {
-        tokio::task::block_in_place(|| handle.block_on(serve_on_demand_dist_step(dist, scheduler)));
+        tokio::task::block_in_place(|| {
+            handle.block_on(service_inbound_listener(&mut dist.runtime));
+            handle.block_on(drive_on_demand_dist_step(dist, scheduler));
+            handle.block_on(service_inbound_listener(&mut dist.runtime));
+        });
         progressed = true;
     }
     progressed
@@ -11424,9 +11502,7 @@ fn pump_on_demand_dist_boot(
 ///
 /// The reusable node step owns scheduler routing and peer polling. The listener
 /// driver owns the off-scheduler handshake task for this node.
-async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
-    service_inbound_listener(&mut dist.runtime).await;
-
+async fn drive_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
     if dist.workers.is_some() {
         match dist.runtime.drive_dynamic_worker_ops(scheduler).await {
             Ok(drained) if drained > 0 => {
@@ -11456,8 +11532,6 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     {
         tracing::debug!(%error, "on-demand distribution poll failed");
     }
-
-    service_inbound_listener(&mut dist.runtime).await;
 }
 
 /// Drive one nonblocking distribution step for an `erl -master` child boot.
@@ -12773,6 +12847,33 @@ pub fn sd_notify_stopping() {
 mod tests {
     use super::*;
     use dreamvm_distribution::PeerVerifyMode;
+
+    #[test]
+    fn saturated_dynamic_owner_guarantees_primary_progress_between_drains() {
+        let mut cadence = DynamicDistPrimaryCadence::new();
+        let mut backlog = 129usize;
+        let mut primary_slots = 0usize;
+        let mut drain_slots = Vec::new();
+
+        for _ in 0..2048 {
+            if cadence.check_due() {
+                backlog = backlog.saturating_sub(64);
+                drain_slots.push(primary_slots);
+            }
+            // This is the same unconditional boundary which follows the
+            // production drain before the cadence can become due again.
+            primary_slots += 1;
+            cadence.complete_primary_slot();
+        }
+
+        assert_eq!(&drain_slots[..3], &[0, 64, 128]);
+        assert!(
+            drain_slots.windows(2).all(|pair| pair[1] - pair[0] == 64),
+            "a saturated worker FIFO must not cause consecutive drain batches"
+        );
+        assert_eq!(backlog, 0);
+        assert!(primary_slots > 1024);
+    }
 
     /// Test-only native child used to prove that synchronous boot actions drive
     /// fiber bodies, rather than merely receiving the daemon's old pre-move

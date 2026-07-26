@@ -186,10 +186,20 @@ Assembly gives each sibling a dormant command endpoint but creates no
 distribution resources. `net_kernel:start/1,2` acquires the listener on the
 primary, publishes identity only after the last recoverable host step, and
 waits for every sibling to install its wire alias and worker capability before
-replying. Active siblings publish bounded operation batches between slots.
-Shutdown stops admission, crosses the VM-wide quiescence fence, and performs
-one final unbounded primary drain. A failure after identity publication is
-terminal because the current start-only contract cannot retract that identity.
+replying. The dormant distribution-owner gate reads one shared phase atomic
+without touching the endpoint, host-operation sender, or external ingress;
+ordinary scheduler work continues independently. Active siblings publish
+through a nonblocking 64-entry FIFO and retain at most one unsent batch while
+backpressured; ordinary sibling slots stop until that batch is admitted.
+
+The primary checks the worker FIFO every 64 scheduler slots, drains at most 64
+batches, and always attempts a primary slot before another drain. Listener
+polling is separate from this cadence. Shutdown stops admission, crosses the
+VM-wide quiescence fence, drains capacity while a final endpoint batch is
+retained, and performs one final unbounded primary drain after every endpoint
+acknowledges. A single-scheduler VM uses the same lifecycle without a bridge. A
+failure after identity publication is terminal because the current start-only
+contract cannot retract that identity.
 
 ## Reductions and fairness
 

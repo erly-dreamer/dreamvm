@@ -145,8 +145,10 @@ assembling a multi-scheduler VM so a later `net_kernel:start/1,2` can activate
 the already-running workers. Its constructor accepts the actual assembly-time
 `SchedulerSet`, not a caller-built scheduler slice. Each endpoint records that
 set's shared VM scope and assigned scheduler ID and rejects a drive from a
-foreign VM or the wrong worker before consuming a command. The CLI drives each
-dormant or active endpoint at scheduler boundaries.
+foreign VM or the wrong worker before consuming a command. The CLI does not
+touch a dormant endpoint: the distribution-owner gate reads only its shared
+phase before ordinary scheduler work continues. After activation begins, the
+CLI drives the endpoint at scheduler boundaries.
 
 Activation is generation-tagged. A transition reserves both its operation and
 rollback generations before sending either, so exhaustion cannot leave a
@@ -162,7 +164,11 @@ primary. That bind checks the node and scheduler share one atom table, records
 the set's reply scope and primary scheduler ID, and creates a separate dynamic
 worker FIFO. Activation rejects an unbound runtime or a runtime bound to another
 set before reserving a generation, creating a capability, or publishing a
-command. While active,
+command. The dynamic FIFO holds at most 64 operation batches. Publication uses
+a nonblocking lock attempt and an atomic queued count; a full or momentarily
+contended FIFO leaves exactly one unsent batch with that endpoint. The endpoint
+does not run ordinary scheduler work until the retained batch is admitted, so
+later scheduler-owned operation families cannot overtake it or be discarded.
 `DistributionRuntime::drive_dynamic_worker_ops` drains at most 64 operations
 per primary drive so workers cannot monopolize a scheduler boundary. The final
 unbounded `drain_quiesced_worker_ops` repeats the scope and primary-ID check and
@@ -184,9 +190,11 @@ scheduler's bounded external-ingress FIFO, the same lane used by
 host-runtime's public `Node` boundary. The scheduler set fans that fence out
 and acknowledges it only after causally admitted scheduler work has reached
 applied quiescence. After the fence, each endpoint publishes its final
-operations before removing its capability and acknowledging. The primary
-owner must then call `DistributionRuntime::drain_quiesced_worker_ops` before it
-releases peers or the registered identity.
+operations before removing its capability and acknowledging. If that final
+publication meets a full FIFO, the endpoint retains the batch and withholds its
+acknowledgement until the primary drains capacity. The primary owner must then
+call `DistributionRuntime::drain_quiesced_worker_ops` before it releases peers
+or the registered identity.
 
 Fence admission never waits indefinitely for a full bounded ingress: a full
 lane fails the transition while leaving the bridge active. Once admitted, the
@@ -524,14 +532,14 @@ Integration tests cover:
 - `pg` cross-node convergence; and
 - listener drain behavior.
 
-Internal scheduler-set worker-bridge tests additionally cover activation and
-operation publication, the real primary drain API after final-operation
-quiescence ordering, stale-generation no-ops, an actual never-active drive, a
-dropped endpoint, live-endpoint rollback after partial activation, receiver
-lease lifetime and dead-receiver preservation, foreign-scheduler rejection,
-pre-application generation exhaustion, and caller-handle cancellation safety.
-The bridge remains an unintegrated assembly prerequisite, so these tests drive
-its endpoints explicitly.
+Internal scheduler-set worker-bridge tests additionally cover activation,
+bounded FIFO publication with exact order, no loss or duplication, one retained
+batch, capacity-delayed quiescence acknowledgement, the real primary drain API
+after final-operation quiescence ordering, stale-generation no-ops, an actual
+never-active drive, a dropped endpoint, live-endpoint rollback after partial
+activation, receiver lease lifetime and dead-receiver preservation,
+foreign-scheduler rejection, pre-application generation exhaustion, and
+caller-handle cancellation safety.
 
 Run the focused checks with:
 
