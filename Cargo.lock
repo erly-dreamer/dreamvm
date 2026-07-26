@@ -2395,6 +2395,7 @@ name = "dreamvm-term"
 version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
+ "bytes",
  "criterion",
  "erly-symbols",
  "imbl",

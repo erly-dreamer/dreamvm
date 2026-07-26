@@ -392,11 +392,7 @@ impl BinaryBuilder {
         // bit offset and a partial final byte. Anything else is a type error.
         let (bytes, src_offset, avail_bits) = match value.view() {
             ReprView::Binary(b) => (b, 0usize, b.len() * 8),
-            ReprView::BitBinary(bb) => (
-                bb.data().as_ref(),
-                bb.bit_offset() as usize,
-                bb.bit_len() as usize,
-            ),
+            ReprView::BitBinary(bb) => (bb.data(), bb.bit_offset() as usize, bb.bit_len() as usize),
             _ => return Err(BuildError::Badarg(ValueFail::Type)),
         };
         let take_bits = match size_bits {

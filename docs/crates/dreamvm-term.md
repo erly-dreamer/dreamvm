@@ -51,17 +51,31 @@ typed accessors.
 
 Whole-byte binaries keep their backing window private. `as_binary()` and the
 `ReprView` projections expose only value bytes; even `ReprViewMut::Binary` is a
-read-only slice because binaries and their offsets are immutable. Use
-`Term::binary_subrange` for a checked byte view or
+read-only slice because binaries and their offsets are immutable. Ordinary
+binaries retain the direct `Arc<[u8]>` path with no metadata allocation. A
+private cold backing path carries canonical `Bytes` plus either an ordinary
+retained root or an opaque compatibility owner. The same storage abstraction
+is threaded through `BinaryData`, `BitBinary`, and `BinaryMatchContext`, so a
+large derived view cannot accidentally lose its root during matching or an
+unaligned repack.
+
+Use `Term::binary_subrange` for a checked byte view or
 `Term::bitstring_subrange` for a checked bit view. Both copy extracted values
 through OTP's 512-bit/64-byte on-heap threshold and share larger backing
 allocations. `binary_referenced_byte_size` reports the retained allocation
 for whole-byte values; `bitstring_referenced_byte_size` supplies the same
 term-level projection when a caller already accepts partial bitstrings. Neither
-exposes the owner or offset. A large value beginning at an unaligned bit offset
-keeps canonical value storage plus the original retained root; small values
-release that root. Clone, destination copy, detach, matching, ETF, comparison,
-and hashing preserve the value and applicable root ownership.
+exposes the owner or offset through ordinary value APIs. A large value
+beginning at an unaligned bit offset keeps canonical value storage plus the
+original retained root; small values release that root. Clone, destination
+copy, detach, matching, comparison, and hashing preserve the value and
+applicable root ownership.
+
+The doc-hidden `compat_binary_from_owner` and typed
+`compat_binary_owner` methods are a narrow workspace seam for compatibility
+crates whose immutable allocation is not an `Arc<[u8]>`. They are not a second
+DREAM-native binary authoring API. Their caller supplies retained-size
+accounting; this crate only preserves it with the root.
 
 Small integers in `[-2^60, 2^60 - 1]`, atoms, nil, and the non-value sentinel
 are immediate words. Integers outside the immediate range become bignums.

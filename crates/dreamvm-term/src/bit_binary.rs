@@ -13,9 +13,10 @@
 //! This keeps predicates, equality, ordering, and hashing independent of the
 //! hidden backing layout.
 
-use std::sync::Arc;
+use std::any::Any;
 
 use crate::binary_data::ON_HEAP_BINARY_LIMIT;
+use crate::binary_storage::BinaryStorage;
 
 /// OTP's largest on-heap bitstring (`ERL_ONHEAP_BITS_LIMIT`), in bits.
 pub(crate) const ON_HEAP_BITS_LIMIT: u64 = (ON_HEAP_BINARY_LIMIT as u64) * 8;
@@ -48,9 +49,10 @@ impl std::error::Error for BitstringBoundsError {}
 ///
 /// Bits are numbered MSB-first within each byte (BEAM bit order;
 /// `erl_bits.c` always reads from the most significant bit down). The
-/// backing bytes use [`Arc`]. Small extracted values own right-sized storage;
-/// large extracted values and message sends can share their root without
-/// copying. `Arc`'s atomic refcount is the refc-binary semantic.
+/// Ordinary backing bytes use [`std::sync::Arc`]. Small extracted values own
+/// right-sized storage; large extracted values and message sends can share
+/// either that ordinary root or a cold compatibility-owned root without
+/// copying. Atomic root ownership is the refc-binary semantic.
 ///
 /// Mirrors OTP's `ErlSubBits`: `bit_offset` is `start`, `bit_len` is
 /// `end - start`. `u64` (not `usize`) matches OTP's `Uint` fields and the
@@ -67,14 +69,7 @@ impl std::error::Error for BitstringBoundsError {}
 #[derive(Clone)]
 pub struct BitBinary {
     /// Shared backing bytes. Bits are MSB-first within each byte.
-    data: Arc<[u8]>,
-    /// Original refcounted allocation retained after an unaligned whole-byte
-    /// value was repacked into `data`.
-    ///
-    /// Most large bitstrings use `data` itself as their root. This second
-    /// owner is needed when a large partial-byte slice is taken from a
-    /// repacked binary whose value bytes and retained allocation differ.
-    retained_root: Option<Arc<[u8]>>,
+    data: BinaryStorage,
     /// First significant bit, measured from the MSB of `data[0]`.
     /// OTP's `ErlSubBits.start`.
     bit_offset: u64,
@@ -89,30 +84,23 @@ impl BitBinary {
     /// through [`crate::Term::bitstring`], which converts whole-byte-length
     /// values to ordinary binaries.
     #[inline]
-    pub(crate) fn new(data: Arc<[u8]>, bit_offset: u64, bit_len: u64) -> Self {
+    pub(crate) fn new(data: BinaryStorage, bit_offset: u64, bit_len: u64) -> Self {
         BitBinary {
             data,
-            retained_root: None,
             bit_offset,
             bit_len,
         }
     }
 
-    /// Construct a large view while preserving an earlier retained root.
+    /// Construct a large view while preserving its storage root.
     ///
     /// Callers apply OTP's 512-bit small-copy threshold before entering this
     /// constructor. A small value must never retain this owner.
     #[inline]
-    pub(crate) fn new_with_retained_root(
-        data: Arc<[u8]>,
-        bit_offset: u64,
-        bit_len: u64,
-        retained_root: Option<Arc<[u8]>>,
-    ) -> Self {
+    pub(crate) fn new_retained(data: BinaryStorage, bit_offset: u64, bit_len: u64) -> Self {
         debug_assert!(bit_len > ON_HEAP_BITS_LIMIT);
         BitBinary {
             data,
-            retained_root,
             bit_offset,
             bit_len,
         }
@@ -120,14 +108,25 @@ impl BitBinary {
 
     /// The shared backing bytes.
     #[inline]
-    pub fn data(&self) -> &Arc<[u8]> {
-        &self.data
+    pub fn data(&self) -> &[u8] {
+        self.data.as_slice()
     }
 
-    /// The earlier root retained by a repacked large binary, if any.
+    /// Clone the immutable backing and retained root.
     #[inline]
-    pub(crate) fn retained_root(&self) -> Option<Arc<[u8]>> {
-        self.retained_root.clone()
+    pub(crate) fn storage(&self) -> BinaryStorage {
+        self.data.clone()
+    }
+
+    #[inline]
+    pub(crate) fn external_owner<T: Any>(&self) -> Option<&T> {
+        self.data.external_owner()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn ordinary_data(&self) -> Option<&std::sync::Arc<[u8]>> {
+        self.data.ordinary_arc()
     }
 
     /// First significant bit, measured from the MSB of `data[0]`.
@@ -153,7 +152,7 @@ impl BitBinary {
         if self.bit_len <= ON_HEAP_BITS_LIMIT {
             (self.bit_len / 8) as usize
         } else {
-            self.retained_root.as_ref().unwrap_or(&self.data).len()
+            self.data.retained_byte_size()
         }
     }
 
@@ -163,7 +162,7 @@ impl BitBinary {
     #[inline]
     fn bit_at(&self, idx: u64) -> u8 {
         let abs = self.bit_offset + idx;
-        let byte = self.data[(abs / 8) as usize];
+        let byte = self.data.as_slice()[(abs / 8) as usize];
         let shift = 7 - (abs % 8);
         (byte >> shift) & 1
     }
@@ -271,7 +270,9 @@ impl std::fmt::Debug for BitBinary {
         write!(
             f,
             "BitBinary(offset={}, len={}, data={:?})",
-            self.bit_offset, self.bit_len, self.data
+            self.bit_offset,
+            self.bit_len,
+            self.data.as_slice()
         )
     }
 }

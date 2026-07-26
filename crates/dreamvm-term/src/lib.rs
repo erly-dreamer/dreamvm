@@ -71,6 +71,7 @@ pub mod atom_registry;
 mod bif_ref;
 pub mod binary_builder;
 mod binary_data;
+mod binary_storage;
 pub mod bit_binary;
 mod cached_atom;
 // Default slab-backed cons allocator. `safe-cons-box` selects the per-cell

@@ -15,18 +15,21 @@
 //! base. A whole-byte-length result becomes a `Repr::Binary`, even when its
 //! source view begins at an unaligned offset.
 //!
-//! The base bytes are shared via `Arc<[u8]>` so a match context and aligned
-//! sub-binaries alias storage without per-field copies. A large whole-byte
-//! value repacked from an unaligned offset keeps a second `Arc` to its original
-//! root; later large extractions propagate that owner while reading canonical
-//! bytes. A context can also be seeded *from* a sub-byte bitstring (re-matching
-//! a `BitBinary` tail) via [`BinaryMatchContext::from_bitstring`].
+//! Ordinary base bytes are shared via `Arc<[u8]>` so a match context and
+//! aligned sub-binaries alias storage without per-field copies. A large
+//! whole-byte value repacked from an unaligned offset keeps its original root
+//! behind the private storage abstraction; later large extractions propagate
+//! that owner while reading canonical bytes. The same cold path can retain an
+//! opaque compatibility owner without changing value operations. A context
+//! can also be seeded *from* a sub-byte bitstring (re-matching a `BitBinary`
+//! tail) via [`BinaryMatchContext::from_bitstring`].
 
 use std::sync::Arc;
 
 use num_bigint::BigInt as NumBigInt;
 
 use crate::Term;
+use crate::binary_storage::BinaryStorage;
 use crate::bit_binary::BitBinary;
 
 /// Field flags for a binary-match segment.
@@ -83,12 +86,8 @@ impl FieldFlags {
 /// `start`/`end` bit offsets over a shared base.
 #[derive(Debug, Clone)]
 pub struct BinaryMatchContext {
-    /// The base bytes, shared with the source binary and any sub-binaries.
-    base: Arc<[u8]>,
-    /// Original root retained by a large whole-byte value repacked from an
-    /// unaligned bit offset. Value reads use `base`; larger extracted binaries
-    /// propagate this owner for `binary:referenced_byte_size/1` parity.
-    retained_root: Option<Arc<[u8]>>,
+    /// The base bytes and retained root shared with derived values.
+    base: BinaryStorage,
     /// Current bit offset into `base` (BEAM's `sb->start`).
     bit_pos: usize,
     /// Absolute end position (BEAM's `sb->end`). For a whole binary this is
@@ -157,8 +156,7 @@ impl BinaryMatchContext {
     pub fn from_bytes(bytes: Arc<[u8]>) -> Self {
         let bit_end = bytes.len() * 8;
         BinaryMatchContext {
-            base: bytes,
-            retained_root: None,
+            base: BinaryStorage::ordinary(bytes),
             bit_pos: 0,
             bit_end,
         }
@@ -170,10 +168,9 @@ impl BinaryMatchContext {
     /// large sub-binary's backing rooted while starting the cursor at the
     /// sub-binary's offset rather than copying or exposing that offset.
     pub(crate) fn from_byte_window(
-        bytes: Arc<[u8]>,
+        bytes: BinaryStorage,
         byte_offset: usize,
         byte_len: usize,
-        retained_root: Option<Arc<[u8]>>,
     ) -> Self {
         let bit_pos = byte_offset
             .checked_mul(8)
@@ -183,7 +180,6 @@ impl BinaryMatchContext {
             .expect("validated binary byte length must fit a bit length");
         BinaryMatchContext {
             base: bytes,
-            retained_root,
             bit_pos,
             bit_end: bit_pos
                 .checked_add(bit_len)
@@ -196,10 +192,10 @@ impl BinaryMatchContext {
     /// Re-matching a bitstring tail (`<<_:3, T/bitstring>>` then matching `T`)
     /// starts a fresh context whose cursor is seeded at the view's first
     /// significant bit and whose end is the view's last significant bit, both
-    /// measured absolutely against the shared backing bytes. The `Arc` base
-    /// and any earlier retained root are cloned, so later large extraction
-    /// preserves OTP-visible ownership. Small extracted results still copy
-    /// and release both owners at the constructor boundary.
+    /// measured absolutely against the shared backing bytes. The private
+    /// storage root is cloned, so later large extraction preserves
+    /// OTP-visible ownership. Small extracted results still copy and release
+    /// that root at the constructor boundary.
     ///
     /// OTP analogue: `erts_bs_start_match_3` over an existing `ErlSubBits`:
     /// `start = src->start`, `end = src->end`.
@@ -207,8 +203,7 @@ impl BinaryMatchContext {
         let bit_pos = source.bit_offset() as usize;
         let bit_end = bit_pos + source.bit_len() as usize;
         BinaryMatchContext {
-            base: Arc::clone(source.data()),
-            retained_root: source.retained_root(),
+            base: source.storage(),
             bit_pos,
             bit_end,
         }
@@ -254,7 +249,7 @@ impl BinaryMatchContext {
     /// order (`erl_bits.c` always reads from the most significant bit down).
     #[inline]
     fn bit_at(&self, idx: usize) -> u64 {
-        let byte = self.base[idx / 8];
+        let byte = self.base.as_slice()[idx / 8];
         let shift = 7 - (idx % 8);
         ((byte >> shift) & 1) as u64
     }
@@ -495,7 +490,7 @@ impl BinaryMatchContext {
         let last = (end - 1) / 8;
         let mut acc: u128 = 0;
         for b in first..=last {
-            acc = (acc << 8) | self.base[b] as u128;
+            acc = (acc << 8) | self.base.as_slice()[b] as u128;
         }
         let total_bits = (last - first + 1) * 8;
         let lead = start - first * 8;
@@ -543,7 +538,7 @@ impl BinaryMatchContext {
     #[inline]
     fn read_byte_msb(&self, bit_off: usize) -> u8 {
         if bit_off.is_multiple_of(8) {
-            self.base[bit_off / 8]
+            self.base.as_slice()[bit_off / 8]
         } else {
             let mut b = 0u8;
             for i in 0..8 {
@@ -848,7 +843,7 @@ impl BinaryMatchContext {
         let start = self.bit_pos;
         if start.is_multiple_of(8) && trailing_bits == 0 && n_full_bytes <= string.len() {
             let off = start / 8;
-            if self.base[off..off + n_full_bytes] == string[..n_full_bytes] {
+            if self.base.as_slice()[off..off + n_full_bytes] == string[..n_full_bytes] {
                 self.bit_pos += num_bits;
                 return Ok(true);
             }
@@ -948,7 +943,7 @@ impl BinaryMatchContext {
     /// Build a bitstring term viewing `[start_bit, start_bit + num_bits)` of
     /// the shared base.
     ///
-    /// The `Arc` base is cloned so [`Term::bitstring`] can apply OTP's
+    /// The base storage is cloned so [`Term::bitstring`] can apply OTP's
     /// extraction rule: results through 512 bits copy into right-sized
     /// storage, while larger results retain the original root. Whole-byte
     /// results still canonicalize to binaries.
@@ -957,11 +952,10 @@ impl BinaryMatchContext {
     /// current `BinRef` window to `erts_build_sub_bitstring`, which chooses
     /// heap bits or retained sub-bits at the 512-bit boundary.
     fn slice_bits(&self, start_bit: usize, num_bits: usize) -> Term {
-        Term::try_extracted_bitstring_with_retained_root(
-            Arc::clone(&self.base),
+        Term::try_extracted_bitstring_with_storage(
+            self.base.clone(),
             start_bit as u64,
             num_bits as u64,
-            self.retained_root.clone(),
         )
         .expect("binary match slice must remain within its validated backing")
     }

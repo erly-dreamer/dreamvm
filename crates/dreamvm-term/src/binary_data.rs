@@ -6,26 +6,22 @@
 //! its original root: OTP exposes that ownership through
 //! `binary:referenced_byte_size/1` even though consumers need aligned bytes.
 
+use std::any::Any;
 use std::sync::Arc;
+
+use crate::binary_storage::BinaryStorage;
 
 /// OTP's largest on-heap binary, in bytes (`ERL_ONHEAP_BINARY_LIMIT`).
 pub(crate) const ON_HEAP_BINARY_LIMIT: usize = 64;
 
-type BinaryMatchParts = (Arc<[u8]>, usize, usize, Option<Arc<[u8]>>);
+type BinaryMatchParts = (BinaryStorage, usize, usize);
 
 /// One whole-byte binary value over immutable shared storage.
 #[derive(Clone)]
 pub(crate) struct BinaryData {
-    backing: Arc<[u8]>,
+    backing: BinaryStorage,
     byte_offset: usize,
     byte_len: usize,
-    /// Original refcounted storage retained by an unaligned repack.
-    ///
-    /// `backing` remains the canonical aligned value bytes. This additional
-    /// owner exists only above OTP's small-binary threshold, where ERTS keeps
-    /// the original `BinRef` even though `enif_inspect_binary` must present an
-    /// aligned temporary byte view.
-    retained_root: Option<Arc<[u8]>>,
 }
 
 impl BinaryData {
@@ -34,21 +30,27 @@ impl BinaryData {
         let backing: Arc<[u8]> = bytes.into();
         let byte_len = backing.len();
         Self {
-            backing,
+            backing: BinaryStorage::ordinary(backing),
             byte_offset: 0,
             byte_len,
-            retained_root: None,
         }
     }
 
+    /// Build a whole binary over compatibility-owned immutable bytes.
+    ///
+    /// Unlike a derived small subrange, the initial value always retains its
+    /// owner, including at zero length.
     #[inline]
-    pub(crate) fn from_arc(backing: Arc<[u8]>) -> Self {
+    pub(crate) fn from_external<T>(owner: Arc<T>, retained_byte_size: usize) -> Self
+    where
+        T: AsRef<[u8]> + Any + Send + Sync + 'static,
+    {
+        let backing = BinaryStorage::external(owner, retained_byte_size);
         let byte_len = backing.len();
         Self {
             backing,
             byte_offset: 0,
             byte_len,
-            retained_root: None,
         }
     }
 
@@ -58,15 +60,13 @@ impl BinaryData {
     /// extracted values must use [`Self::from_vec`] so the original root can be
     /// released, matching `erts_build_sub_bitstring`.
     #[inline]
-    pub(crate) fn from_repacked(bytes: Vec<u8>, retained_root: Arc<[u8]>) -> Self {
+    pub(crate) fn from_repacked(bytes: Vec<u8>, retained_root: BinaryStorage) -> Self {
         debug_assert!(bytes.len() > ON_HEAP_BINARY_LIMIT);
-        let backing: Arc<[u8]> = bytes.into();
-        let byte_len = backing.len();
+        let byte_len = bytes.len();
         Self {
-            backing,
+            backing: retained_root.repacked(bytes),
             byte_offset: 0,
             byte_len,
-            retained_root: Some(retained_root),
         }
     }
 
@@ -89,27 +89,25 @@ impl BinaryData {
         }
 
         Some(Self {
-            backing: Arc::clone(&self.backing),
+            backing: self.backing.clone(),
             byte_offset: self
                 .byte_offset
                 .checked_add(offset)
                 .expect("validated binary subrange offset must not overflow"),
             byte_len: len,
-            retained_root: self.retained_root.clone(),
         })
     }
 
     /// Build an aligned byte range while preserving an earlier unaligned root.
     ///
-    /// A small result always copies and releases `retained_root`. A larger
+    /// A small result always copies and releases the retained root. A larger
     /// result keeps it, so nested subranges continue to report and retain the
     /// same original allocation.
     #[inline]
-    pub(crate) fn from_arc_range_with_retained(
-        backing: Arc<[u8]>,
+    pub(crate) fn from_storage_range(
+        backing: BinaryStorage,
         byte_offset: usize,
         byte_len: usize,
-        retained_root: Option<Arc<[u8]>>,
     ) -> Self {
         let range_end = byte_offset
             .checked_add(byte_len)
@@ -118,17 +116,20 @@ impl BinaryData {
             range_end <= backing.len(),
             "validated binary byte range must fit its backing"
         );
-        if byte_offset == 0 && byte_len == backing.len() && retained_root.is_none() {
-            return Self::from_arc(backing);
+        if byte_offset == 0 && byte_len == backing.len() {
+            return Self {
+                backing,
+                byte_offset: 0,
+                byte_len,
+            };
         }
         if byte_len <= ON_HEAP_BINARY_LIMIT {
-            return Self::from_vec(backing[byte_offset..range_end].to_vec());
+            return Self::from_vec(backing.as_slice()[byte_offset..range_end].to_vec());
         }
         Self {
             backing,
             byte_offset,
             byte_len,
-            retained_root,
         }
     }
 
@@ -138,22 +139,22 @@ impl BinaryData {
             .byte_offset
             .checked_add(self.byte_len)
             .expect("binary window invariant must not overflow");
-        &self.backing[self.byte_offset..range_end]
+        &self.backing.as_slice()[self.byte_offset..range_end]
     }
 
     #[inline]
     pub(crate) fn referenced_byte_size(&self) -> usize {
-        self.retained_root.as_ref().unwrap_or(&self.backing).len()
+        self.backing.retained_byte_size()
     }
 
     #[inline]
     pub(crate) fn match_parts(&self) -> BinaryMatchParts {
-        (
-            Arc::clone(&self.backing),
-            self.byte_offset,
-            self.byte_len,
-            self.retained_root.clone(),
-        )
+        (self.backing.clone(), self.byte_offset, self.byte_len)
+    }
+
+    #[inline]
+    pub(crate) fn external_owner<T: Any>(&self) -> Option<&T> {
+        self.backing.external_owner()
     }
 }
 

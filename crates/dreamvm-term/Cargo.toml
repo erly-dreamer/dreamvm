@@ -25,6 +25,7 @@ num-traits = { workspace = true }
 imbl = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
 arc-swap = { workspace = true }
+bytes = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

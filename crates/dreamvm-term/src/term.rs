@@ -32,6 +32,7 @@
 //! IR-internal operand handle, not a BEAM term; the IR layer wraps it in its
 //! own operand enum.
 
+use std::any::Any;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -44,6 +45,7 @@ use num_traits::ToPrimitive;
 use smallvec::SmallVec;
 
 use crate::binary_data::{BinaryData, ON_HEAP_BINARY_LIMIT};
+use crate::binary_storage::BinaryStorage;
 use crate::bit_binary::{self, BitBinary, ON_HEAP_BITS_LIMIT};
 use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
@@ -1199,6 +1201,25 @@ impl Term {
         Term::from_boxed(Boxed::Binary(BinaryData::from_vec(bytes)))
     }
 
+    /// Construct a binary whose immutable bytes are retained by an opaque
+    /// compatibility owner.
+    ///
+    /// This is an internal cross-crate seam for native compatibility layers.
+    /// Ordinary DREAM code should use [`Term::binary`]. The initial binary
+    /// retains `owner` at every size, including zero bytes; checked derived
+    /// values still apply OTP's ordinary small-copy threshold.
+    #[doc(hidden)]
+    #[inline]
+    pub fn compat_binary_from_owner<T>(owner: Arc<T>, retained_byte_size: usize) -> Term
+    where
+        T: AsRef<[u8]> + Any + Send + Sync + 'static,
+    {
+        Term::from_boxed(Boxed::Binary(BinaryData::from_external(
+            owner,
+            retained_byte_size,
+        )))
+    }
+
     /// Construct a bitstring `Term` from a bit-granular view.
     ///
     /// `data` is the shared backing bytes; `bit_offset` is the first
@@ -1238,7 +1259,7 @@ impl Term {
         bit_offset: u64,
         bit_len: u64,
     ) -> Result<Term, crate::BitstringBoundsError> {
-        Self::try_bitstring_impl(data, bit_offset, bit_len, None, false)
+        Self::try_bitstring_impl(BinaryStorage::ordinary(data), bit_offset, bit_len, false)
     }
 
     /// Construct an extracted bitstring while carrying the original root of an
@@ -1249,20 +1270,18 @@ impl Term {
     /// the same original allocation. Whole-byte results use `BinaryData`;
     /// partial-byte results use `BitBinary`, and both preserve the earlier root
     /// above 512 bits while releasing it at or below that threshold.
-    pub(crate) fn try_extracted_bitstring_with_retained_root(
-        data: Arc<[u8]>,
+    pub(crate) fn try_extracted_bitstring_with_storage(
+        data: BinaryStorage,
         bit_offset: u64,
         bit_len: u64,
-        retained_root: Option<Arc<[u8]>>,
     ) -> Result<Term, crate::BitstringBoundsError> {
-        Self::try_bitstring_impl(data, bit_offset, bit_len, retained_root, true)
+        Self::try_bitstring_impl(data, bit_offset, bit_len, true)
     }
 
     fn try_bitstring_impl(
-        data: Arc<[u8]>,
+        data: BinaryStorage,
         bit_offset: u64,
         bit_len: u64,
-        retained_root: Option<Arc<[u8]>>,
         copy_small_extraction: bool,
     ) -> Result<Term, crate::BitstringBoundsError> {
         // u128 avoids overflow in both the requested end and backing bit size.
@@ -1284,19 +1303,18 @@ impl Term {
                     .expect("validated byte-aligned bitstring range must not overflow");
                 let byte_len = end - start;
                 if copy_small_extraction && byte_len <= ON_HEAP_BINARY_LIMIT {
-                    BinaryData::from_vec(data[start..end].to_vec())
+                    BinaryData::from_vec(data.as_slice()[start..end].to_vec())
                 } else {
-                    BinaryData::from_arc_range_with_retained(data, start, byte_len, retained_root)
+                    BinaryData::from_storage_range(data, start, byte_len)
                 }
             } else {
                 let byte_len = (bit_len / 8) as usize;
-                let retained_root = (byte_len > ON_HEAP_BINARY_LIMIT)
-                    .then(|| retained_root.unwrap_or_else(|| Arc::clone(&data)));
-                let view = BitBinary::new(data, bit_offset, bit_len);
+                let view = BitBinary::new(data.clone(), bit_offset, bit_len);
                 let canonical = view.to_canonical_bytes().0;
-                match retained_root {
-                    Some(root) => BinaryData::from_repacked(canonical, root),
-                    None => BinaryData::from_vec(canonical),
+                if byte_len > ON_HEAP_BINARY_LIMIT {
+                    BinaryData::from_repacked(canonical, data)
+                } else {
+                    BinaryData::from_vec(canonical)
                 }
             };
             Ok(Term::from_boxed(Boxed::Binary(bytes)))
@@ -1307,25 +1325,22 @@ impl Term {
             // right-sized allocation; extraction always produces an
             // independent allocation, including for a whole-value subrange.
             let value_bytes = bit_len.div_ceil(8) as usize;
-            let (data, bit_offset) = if !copy_small_extraction
-                && bit_offset == 0
-                && data.len() == value_bytes
-                && retained_root.is_none()
-            {
-                (data, 0)
-            } else {
-                let canonical = BitBinary::new(data, bit_offset, bit_len)
-                    .to_canonical_bytes()
-                    .0;
-                (Arc::from(canonical), 0)
-            };
+            let (data, bit_offset) =
+                if !copy_small_extraction && bit_offset == 0 && data.len() == value_bytes {
+                    (data, 0)
+                } else {
+                    let canonical = BitBinary::new(data, bit_offset, bit_len)
+                        .to_canonical_bytes()
+                        .0;
+                    (BinaryStorage::ordinary(Arc::from(canonical)), 0)
+                };
             Ok(Term::from_boxed(Boxed::BitBinary(BitBinary::new(
                 data, bit_offset, bit_len,
             ))))
         } else {
-            Ok(Term::from_boxed(Boxed::BitBinary(
-                BitBinary::new_with_retained_root(data, bit_offset, bit_len, retained_root),
-            )))
+            Ok(Term::from_boxed(Boxed::BitBinary(BitBinary::new_retained(
+                data, bit_offset, bit_len,
+            ))))
         }
     }
 
@@ -1408,12 +1423,11 @@ impl Term {
     #[inline]
     pub fn binary_match_context(&self) -> Option<BinaryMatchContext> {
         let binary = tagged::binary_data(self)?;
-        let (backing, byte_offset, byte_len, retained_root) = binary.match_parts();
+        let (backing, byte_offset, byte_len) = binary.match_parts();
         Some(BinaryMatchContext::from_byte_window(
             backing,
             byte_offset,
             byte_len,
-            retained_root,
         ))
     }
 
@@ -1435,17 +1449,16 @@ impl Term {
         match self.view() {
             ReprView::Binary(_) => {
                 let binary = tagged::binary_data(self)?;
-                let (backing, byte_offset, byte_len, retained_root) = binary.match_parts();
+                let (backing, byte_offset, byte_len) = binary.match_parts();
                 let source_bits = byte_len.checked_mul(8)?;
                 if range_end > source_bits {
                     return None;
                 }
                 let absolute_start = byte_offset.checked_mul(8)?.checked_add(bit_offset)?;
-                Self::try_extracted_bitstring_with_retained_root(
+                Self::try_extracted_bitstring_with_storage(
                     backing,
                     u64::try_from(absolute_start).ok()?,
                     u64::try_from(bit_length).ok()?,
-                    retained_root,
                 )
                 .ok()
             }
@@ -1457,11 +1470,10 @@ impl Term {
                 let absolute_start = bitstring
                     .bit_offset()
                     .checked_add(u64::try_from(bit_offset).ok()?)?;
-                Self::try_extracted_bitstring_with_retained_root(
-                    Arc::clone(bitstring.data()),
+                Self::try_extracted_bitstring_with_storage(
+                    bitstring.storage(),
                     absolute_start,
                     u64::try_from(bit_length).ok()?,
-                    bitstring.retained_root(),
                 )
                 .ok()
             }
@@ -1510,6 +1522,20 @@ impl Term {
             ReprView::BitBinary(bitstring) => Some(bitstring.referenced_byte_size()),
             _ => None,
         }
+    }
+
+    /// Borrow a compatibility owner retained by this binary root.
+    ///
+    /// This internal typed query never affects binary equality, ordering,
+    /// hashing, ETF encoding, or byte projections. Small copied subranges and
+    /// materialized binaries have no owner and therefore return `None`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn compat_binary_owner<T: Any>(&self) -> Option<&T> {
+        if let Some(binary) = tagged::binary_data(self) {
+            return binary.external_owner();
+        }
+        self.as_bit_binary()?.external_owner()
     }
 
     /// Borrow the inner [`BitBinary`] if this term has a partial final byte.
@@ -5732,8 +5758,36 @@ impl TryFrom<Term> for Port {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
     use super::*;
     use crate::atom_index::AtomIndex;
+
+    struct CountedBinaryOwner {
+        bytes: Box<[u8]>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl CountedBinaryOwner {
+        fn new(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> Self {
+            Self {
+                bytes: bytes.into_boxed_slice(),
+                drops,
+            }
+        }
+    }
+
+    impl AsRef<[u8]> for CountedBinaryOwner {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for CountedBinaryOwner {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
 
     // Helper: make an AtomIndex from a string atom, zeroed packed bits.
     fn atom_idx(s: &str) -> AtomIndex {
@@ -7455,6 +7509,165 @@ mod tests {
     }
 
     #[test]
+    fn binary_storage_keeps_the_ordinary_arc_path_compact_and_direct() {
+        assert!(
+            std::mem::size_of::<BinaryStorage>() <= 24,
+            "the storage discriminant must not turn the ordinary Arc into cold metadata"
+        );
+        assert!(std::mem::size_of::<BinaryData>() <= 40);
+        assert!(std::mem::size_of::<BitBinary>() <= 40);
+        assert!(std::mem::size_of::<BinaryMatchContext>() <= 40);
+
+        let backing: Arc<[u8]> = Arc::from(vec![0xA5; 128]);
+        let binary = Term::bitstring(Arc::clone(&backing), 0, 128 * 8);
+        let (storage, offset, len) = tagged::binary_data(&binary)
+            .expect("whole binary")
+            .match_parts();
+        assert_eq!((offset, len), (0, 128));
+        assert!(Arc::ptr_eq(
+            storage.ordinary_arc().expect("ordinary direct Arc"),
+            &backing
+        ));
+        assert!(binary.compat_binary_owner::<CountedBinaryOwner>().is_none());
+    }
+
+    #[test]
+    fn initial_external_binary_retains_zero_and_small_owners() {
+        for bytes in [Vec::new(), vec![1, 2, 3]] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let owner = Arc::new(CountedBinaryOwner::new(bytes.clone(), Arc::clone(&drops)));
+            let owner_ptr = Arc::as_ptr(&owner);
+            let binary =
+                Term::compat_binary_from_owner(Arc::clone(&owner), bytes.len().saturating_add(17));
+            drop(owner);
+
+            assert_eq!(binary.as_binary(), Some(bytes.as_slice()));
+            assert!(std::ptr::eq(
+                binary
+                    .compat_binary_owner::<CountedBinaryOwner>()
+                    .expect("initial external owner"),
+                owner_ptr
+            ));
+            assert_eq!(drops.load(AtomicOrdering::SeqCst), 0);
+            drop(binary);
+            assert_eq!(drops.load(AtomicOrdering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn external_binary_subranges_copy_through_512_bits_and_retain_above() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let owner = Arc::new(CountedBinaryOwner::new(
+            vec![0xA5; 1024],
+            Arc::clone(&drops),
+        ));
+        let owner_ptr = Arc::as_ptr(&owner);
+        let source = Term::compat_binary_from_owner(Arc::clone(&owner), 4_096);
+
+        let bytes64 = source.binary_subrange(9, 64).expect("64-byte range");
+        let bytes65 = source.binary_subrange(9, 65).expect("65-byte range");
+        let bits511 = source.bitstring_subrange(5, 511).expect("511-bit range");
+        let bits512 = source.bitstring_subrange(5, 512).expect("512-bit range");
+        let bits513 = source.bitstring_subrange(5, 513).expect("513-bit range");
+
+        for copied in [&bytes64, &bits511, &bits512] {
+            assert!(
+                copied.compat_binary_owner::<CountedBinaryOwner>().is_none(),
+                "a value through the small-copy boundary must release its external root"
+            );
+        }
+        for retained in [&bytes65, &bits513] {
+            assert!(std::ptr::eq(
+                retained
+                    .compat_binary_owner::<CountedBinaryOwner>()
+                    .expect("large view retains external owner"),
+                owner_ptr
+            ));
+            assert_eq!(retained.bitstring_referenced_byte_size(), Some(4_096));
+        }
+
+        let nested_large = bytes65.binary_subrange(0, 65).expect("nested large range");
+        let nested_small = bytes65.binary_subrange(0, 64).expect("nested small range");
+        assert!(
+            nested_large
+                .compat_binary_owner::<CountedBinaryOwner>()
+                .is_some()
+        );
+        assert!(
+            nested_small
+                .compat_binary_owner::<CountedBinaryOwner>()
+                .is_none()
+        );
+
+        drop(owner);
+        drop(source);
+        drop(bytes65);
+        drop(bits513);
+        drop(nested_large);
+        assert_eq!(drops.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn external_owner_survives_unaligned_matching_clone_and_destination_copy() {
+        let value: Vec<u8> = (0..=255).collect();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let owner = Arc::new(CountedBinaryOwner::new(
+            one_bit_prefixed(&value).to_vec(),
+            Arc::clone(&drops),
+        ));
+        let owner_ptr = Arc::as_ptr(&owner);
+        let source = Term::compat_binary_from_owner(Arc::clone(&owner), 1_024);
+        let repacked = source
+            .bitstring_subrange(1, 200 * 8)
+            .expect("large unaligned whole-byte range");
+        assert_eq!(repacked.as_binary(), Some(&value[..200]));
+        assert!(std::ptr::eq(
+            repacked
+                .compat_binary_owner::<CountedBinaryOwner>()
+                .expect("unaligned repack retains owner"),
+            owner_ptr
+        ));
+
+        let ordinary = Term::binary(value[..200].to_vec());
+        assert_eq!(repacked, ordinary);
+        assert_eq!(repacked.cmp(&ordinary), Ordering::Equal);
+        let hash = |term: &Term| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            term.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&repacked), hash(&ordinary));
+
+        let cloned = repacked.clone();
+        let copied = repacked.copy_into(&mut crate::Arena::off_heap());
+        let detached = crate::OffHeapTerm::detach(&repacked);
+        let mut context = repacked.binary_match_context().expect("match context");
+        let small = context.get_binary(64 * 8).expect("small matched prefix");
+        let large = context.get_binary(65 * 8).expect("large matched range");
+        assert!(small.compat_binary_owner::<CountedBinaryOwner>().is_none());
+        assert!(large.compat_binary_owner::<CountedBinaryOwner>().is_some());
+
+        for retained in [&cloned, &copied, detached.as_term(), &large] {
+            assert!(std::ptr::eq(
+                retained
+                    .compat_binary_owner::<CountedBinaryOwner>()
+                    .expect("copy retains exact owner"),
+                owner_ptr
+            ));
+        }
+
+        drop(owner);
+        drop(source);
+        drop(repacked);
+        drop(cloned);
+        drop(copied);
+        drop(detached);
+        drop(context);
+        drop(large);
+        assert_eq!(drops.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
     fn binary_subrange_matches_otp_small_copy_threshold() {
         let parent = Term::binary((0..=255).collect());
 
@@ -7523,8 +7736,16 @@ mod tests {
             .expect("whole-value small extraction");
         assert!(
             !Arc::ptr_eq(
-                exact_source.as_bit_binary().unwrap().data(),
-                exact_copy.as_bit_binary().unwrap().data()
+                exact_source
+                    .as_bit_binary()
+                    .unwrap()
+                    .ordinary_data()
+                    .expect("ordinary Arc backing"),
+                exact_copy
+                    .as_bit_binary()
+                    .unwrap()
+                    .ordinary_data()
+                    .expect("ordinary Arc backing")
             ),
             "even a whole-value small extraction must own independent heap-bit storage"
         );
@@ -7915,7 +8136,7 @@ mod tests {
         assert_eq!(t, cloned);
         let bb = cloned.as_bit_binary().expect("BitBinary");
         assert!(
-            Arc::ptr_eq(bb.data(), &data),
+            Arc::ptr_eq(bb.ordinary_data().expect("ordinary Arc backing"), &data),
             "clone must share the backing Arc, not copy the bytes"
         );
     }
