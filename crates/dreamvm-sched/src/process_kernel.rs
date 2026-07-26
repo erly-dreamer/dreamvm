@@ -1679,6 +1679,26 @@ impl ProcessKernel {
         let progressed = !queries.is_empty();
         for query in queries {
             match query {
+                SubstrateQuery::RustlerNifSend {
+                    caller,
+                    target,
+                    msg,
+                    reply,
+                } => {
+                    #[cfg(feature = "beam")]
+                    let delivered = dreamvm_bif_erlang::trace::execute_nif_send(
+                        &mut self.table,
+                        &caller,
+                        &target,
+                        msg.into_term(),
+                    );
+                    #[cfg(not(feature = "beam"))]
+                    let delivered = {
+                        let _ = (caller, target, msg);
+                        false
+                    };
+                    let _ = reply.send(delivered);
+                }
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
                     let _ = reply
                         .send(!self.table.is_local_node(pid.node()) || self.table.is_alive(&pid));

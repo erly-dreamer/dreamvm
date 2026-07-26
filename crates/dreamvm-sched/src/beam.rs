@@ -83,7 +83,9 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
-use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError;
+use dreamvm_bif_erlang::dirty_rustler_vm::{
+    RustlerDirtyProcessEffectError, RustlerDirtyProcessQueryError,
+};
 use dreamvm_bif_erlang::{BifTable, ExportRegistry};
 use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
@@ -150,6 +152,39 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries
                 name: name.clone(),
                 reply,
             })
+    }
+}
+
+struct SchedulerRustlerDirtyProcessEffects {
+    tx: std::sync::mpsc::Sender<SubstrateQuery>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects
+    for SchedulerRustlerDirtyProcessEffects
+{
+    fn nif_send(
+        &self,
+        caller: &ErlPid,
+        target: &ErlPid,
+        msg: Term,
+    ) -> Result<bool, RustlerDirtyProcessEffectError> {
+        let (reply, reply_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SubstrateQuery::RustlerNifSend {
+                caller: caller.clone(),
+                target: target.clone(),
+                msg: dreamvm_term::OffHeapTerm::detach(&msg),
+                reply,
+            })
+            .map_err(|_| RustlerDirtyProcessEffectError::route_closed())?;
+        // The worker waits for the scheduler-owned prepare/trace/commit. Wake
+        // after every successful enqueue, and let a dropped queued request
+        // close its reply so shutdown cannot strand the worker.
+        self.wake.notify_one();
+        reply_rx
+            .recv()
+            .map_err(|_| RustlerDirtyProcessEffectError::route_closed())
     }
 }
 
@@ -1115,6 +1150,12 @@ impl Scheduler {
             }),
             kernel.table.local_pid_domain(),
         );
+        bif_table.bind_rustler_dirty_process_effects(Arc::new(
+            SchedulerRustlerDirtyProcessEffects {
+                tx: kernel.substrate_query_sender(),
+                wake: Arc::clone(&io.sched_inbox_notify),
+            },
+        ));
         let env = Arc::new(Environment::new(
             Arc::clone(&atom_table),
             bif_table,
@@ -3923,6 +3964,78 @@ mod tests {
                 ))
                 .is_err(),
             "a stopped scheduler must reject new synchronous queries"
+        );
+    }
+
+    #[tokio::test]
+    async fn dirty_process_effect_wakes_and_preserves_typed_send() {
+        use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects;
+
+        let node = erly_symbols::Atom::known("nonode@nohost");
+        let caller = ErlPid::new(node.clone(), 17, 0, 0);
+        let target = ErlPid::new(node, 18, 0, 0);
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let effects = Arc::new(SchedulerRustlerDirtyProcessEffects {
+            tx,
+            wake: Arc::clone(&wake),
+        });
+        let worker = {
+            let effects = Arc::clone(&effects);
+            let caller = caller.clone();
+            let target = target.clone();
+            std::thread::spawn(move || effects.nif_send(&caller, &target, Term::int(91)))
+        };
+
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("dirty NIF-send effect wakes the scheduler");
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            SubstrateQuery::RustlerNifSend {
+                caller: submitted_caller,
+                target: submitted_target,
+                msg: submitted_msg,
+                reply,
+            } => {
+                assert_eq!(submitted_caller, caller);
+                assert_eq!(submitted_target, target);
+                assert_eq!(submitted_msg.into_term(), Term::int(91));
+                reply.send(true).unwrap();
+            }
+            _ => panic!("dirty effect adapter sent the wrong operation"),
+        }
+        assert!(worker.join().unwrap().unwrap());
+    }
+
+    #[test]
+    fn dirty_process_effect_shutdown_releases_waiting_worker() {
+        use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects;
+
+        let (tx, rx) = mpsc::channel();
+        let effects = Arc::new(SchedulerRustlerDirtyProcessEffects {
+            tx,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        });
+        let node = erly_symbols::Atom::known("nonode@nohost");
+        let caller = ErlPid::new(node.clone(), 17, 0, 0);
+        let target = ErlPid::new(node, 18, 0, 0);
+        let worker = {
+            let effects = Arc::clone(&effects);
+            let caller = caller.clone();
+            let target = target.clone();
+            std::thread::spawn(move || effects.nif_send(&caller, &target, Term::int(1)))
+        };
+
+        let pending = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(pending);
+        assert!(
+            worker.join().unwrap().is_err(),
+            "dropping a queued effect must close its reply and release the worker"
+        );
+        drop(rx);
+        assert!(
+            effects.nif_send(&caller, &target, Term::int(2)).is_err(),
+            "a stopped scheduler must reject new synchronous effects"
         );
     }
 

@@ -213,9 +213,11 @@ alias as the routing boundary.
 - The scheduler's dirty-Rustler adapter wraps that same query sender with its
   primary wake handle because a dirty worker waits synchronously for the
   one-shot answer. Canonical-pid, liveness, and registered-name submissions all
-  use the common wake-and-wait path. A stopped route rejects the enqueue, and a
-  queued query dropped during shutdown closes its reply, so neither case
-  strands the worker.
+  use the common wake-and-wait path. A separate effect capability uses that
+  typed request/reply lane only for dirty Rustler NIF send, routed by caller
+  home and carrying an `OffHeapTerm`; it does not expose the ordinary host
+  effect sender. A stopped route rejects the enqueue, and a queued operation
+  dropped during shutdown closes its reply, so neither case strands the worker.
 - No callback or query may block a scheduler thread. Genuine asynchronous work
   returns to a native task or a scheduled BEAM process.
 - Pids, references, atoms, and node names use the canonical `erly-symbols`

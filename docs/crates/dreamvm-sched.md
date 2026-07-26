@@ -125,15 +125,22 @@ queries to its owner. The scheduler applies those effects under its own
 `&mut`, which keeps lifecycle state single-owned and makes cross-thread ordering
 explicit.
 
-Admitted dirty Rustler workers follow that rule for process reads. Their
+Admitted dirty Rustler workers follow that rule for process reads and the
+single supported process effect. Their
 call-scoped capability carries the caller pid and opaque VM domain directly,
 then submits canonical-pid, liveness, and registered-name queries through the
 primary scheduler's authoritative query lane. Pid-scoped liveness follows the
 residency router to a sibling owner; name and canonical-local reads remain
 node-scoped. Every successful submission wakes the primary, forwarding wakes a
 resident sibling, and closing either the scheduler route or one-shot reply
-releases the waiting worker during shutdown. This is query-only authority:
-dirty NIF delivery remains a separate, unimplemented effect capability.
+releases the waiting worker during shutdown. A structurally separate effect
+capability detaches one encoded message and submits a typed NIF-send request
+routed by caller home. The owning scheduler applies the same
+prepare/trace/commit executor as a normal Rustler call, including caller and
+target exit admission, sibling reservation, trace-before-payload ordering,
+undefined message token, and target wakeup. A closed enqueue or reply releases
+the waiting worker loudly; no general process effect or table access crosses
+to the worker.
 
 Process removal follows the same boundary. Runtime adapters call the hidden
 `Scheduler::terminate_process` seam; they do not remove entries through

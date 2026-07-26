@@ -317,8 +317,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Rustler's direct remote-pid path
   unwraps failed `LocalPid` decoding and therefore raises `nif_panicked`; the
   shim preserves and differentially checks that surprising edge.
-  Normal-call `Env::send(&LocalPid, message)` encodes in the call Env and
-  returns the opaque `env::SendError` on a dead target, exiting sender, or
+  Normal and admitted dirty `Env::send(&LocalPid, message)` encode in their
+  respective call arenas and return the opaque `env::SendError` on a dead target, exiting sender, or
   foreign-VM retained pid. Its local-pid-only runtime seam wakes resident and
   sibling targets, reports producer admission across the target-exit race,
   carries ERTS's `am_undefined` message token, emits ordinary process send
@@ -345,8 +345,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   reference mint and private arena, so `make_ref` works there without process
   identity. Dirty `make_ref` and atom operations use D2-VM. Dirty
   `whereis_pid`, caller identity, and pid liveness use the query-only
-  D2-process capability. Dirty `send` remains loudly gated and ordinary-only;
-  its separate capability check occurs before the message encoder, so query
+  D2-process capability. Dirty `send` uses a distinct synchronous effect
+  capability routed to the caller's scheduler. The worker detaches its encoded
+  term before submission; the scheduler applies the same exact
+  prepare/trace/commit executor as an ordinary call. Missing effect authority
+  and initialization contexts reject before the message encoder, so query
   authority cannot trigger encoder side effects or acquire send authority.
   Option-free ETF encoding is available
   directly on `Term`. Source-exact Rustler `Env::binary_to_term` and unsafe

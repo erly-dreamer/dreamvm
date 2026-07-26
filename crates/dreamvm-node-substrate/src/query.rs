@@ -1,11 +1,13 @@
-//! Authoritative reads of scheduler-owned VM state.
+//! Synchronous operations over scheduler-owned VM state.
 //!
 //! [`HostOp`](crate::HostOp) is a one-way effect lane. Reads such as process
 //! liveness, registered-name lookup, and process summaries instead use
-//! [`SubstrateQuery`]. Each request carries a fresh one-shot reply; the
-//! scheduler runtime reads the owning process table and sends the answer from a
-//! later drain pass. Runtime code which needs effect-then-read ordering first
-//! uses the applied-quiescence fence on the effect lane.
+//! [`SubstrateQuery`]. The same request/reply lane carries narrowly scoped
+//! compatibility effects whose result must be known synchronously, such as a
+//! dirty Rustler NIF send. Each request carries a fresh one-shot reply; the
+//! scheduler runtime owns the process table operation and sends the answer from
+//! a later drain pass. Runtime code which needs effect-then-read ordering first
+//! uses the applied-quiescence fence on the ordinary effect lane.
 //!
 //! Application-facing queries have async and blocking forms. Blocking queries
 //! must run on a host or application thread, never on the scheduler thread that
@@ -15,6 +17,7 @@
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
+use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::{HostOp, HostOpSender, SendDest};
@@ -756,7 +759,7 @@ pub struct ProcessKillEntry {
     pub info: String,
 }
 
-/// An authoritative read request the host sends to the scheduler drain.
+/// A synchronous scheduler-owned operation requested from off-slot.
 ///
 /// Each variant carries a one-shot reply sender the scheduler fills while it
 /// owns the requested state. The caller mints a fresh reply channel per query
@@ -765,6 +768,25 @@ pub struct ProcessKillEntry {
 /// implementation.
 #[derive(Debug)]
 pub enum SubstrateQuery {
+    /// Apply Rustler's `enif_send(env, pid, NULL, message)` on the caller's
+    /// authoritative scheduler.
+    ///
+    /// This is a narrow compatibility effect rather than general off-VM send
+    /// authority. The caller home validates caller and target liveness, emits
+    /// process tracing before payload visibility, and commits through the same
+    /// NIF-send executor used by ordinary Rustler calls.
+    #[doc(hidden)]
+    RustlerNifSend {
+        /// The process whose admitted dirty invocation issued the send.
+        caller: Pid,
+        /// The local destination process.
+        target: Pid,
+        /// Detached message crossing from the dirty worker.
+        msg: OffHeapTerm,
+        /// `true` when delivery was admitted and committed.
+        reply: Sender<bool>,
+    },
+
     /// Is `pid` alive in the authoritative `ProcessTable`?
     ///
     /// The scheduler answers `ProcessTable::is_alive(pid)` for a local pid, or
@@ -946,6 +968,7 @@ impl SubstrateQuery {
     #[must_use]
     pub fn process_target(&self) -> Option<&Pid> {
         match self {
+            Self::RustlerNifSend { caller, .. } => Some(caller),
             Self::IsProcessAlive { pid, .. }
             | Self::ProcessSummary { pid, .. }
             | Self::KillProcess { pid, .. }

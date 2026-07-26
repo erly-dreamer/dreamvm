@@ -17,7 +17,7 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
-### Rustler compatibility — D2-VM certified
+### Rustler compatibility — D2-process certified
 
 Finish the high-level Rustler 0.37.4 source shim so unchanged native code can be
 tested on stock Rustler and DREAM. Work proceeds through the remaining safe
@@ -26,11 +26,10 @@ realistic ports, explicit internal/external VM identity provenance for ETF and
 multi-VM boundaries, and a complete same-source differential ledger. ADR 0040
 fixes that cross-crate identity contract before `LOCAL_EXT` or heuristic
 normalization removal. D1's worker-local dirty arena and D2-VM's exact-VM
-atom/reference/portable-ETF capability are complete and certified by focused
-isolation tests plus the same-source stock-Rustler/DREAM corpus. Active
-implementation is paused at that reviewed boundary. The next bounded restart
-is D2-process query operations, followed separately by process effects and
-resource generation handoff. The general C
+atom/reference/portable-ETF capability and D2-process read/send capabilities
+are complete and certified by focused isolation tests plus the same-source
+stock-Rustler/DREAM corpus. Active implementation is paused at that reviewed
+boundary. The next bounded restart is resource generation handoff. The general C
 NIF ABI, handleless environments,
 arbitrary-thread send, and retrofitted cancellation into unmodified dirty
 bodies remain

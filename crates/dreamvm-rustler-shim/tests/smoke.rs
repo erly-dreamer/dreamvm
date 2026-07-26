@@ -131,6 +131,10 @@ fn dirty_vm_ops<'a>(
 
 static DIRTY_SEND_ENCODER_RAN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static DIRTY_EXITING_SEND_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRTY_EXITING_SEND_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 struct DirtySendObservedEncoder;
 
@@ -157,6 +161,20 @@ fn dirty_cross_home_queries(
         target.clone().is_alive(env),
         env.whereis_pid(registered),
     )
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_cross_home_send(env: rustler::Env<'_>, target: rustler::LocalPid, message: i64) -> bool {
+    env.send(&target, message).is_ok()
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_send_after_release(env: rustler::Env<'_>, target: rustler::LocalPid) -> bool {
+    DIRTY_EXITING_SEND_STARTED.store(true, std::sync::atomic::Ordering::Release);
+    while !DIRTY_EXITING_SEND_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    env.send(&target, 99_i64).is_ok()
 }
 
 static DIRTY_RUN_TO_COMPLETION_RAN: std::sync::atomic::AtomicBool =
@@ -815,6 +833,149 @@ async fn admitted_dirty_queries_route_across_scheduler_homes() {
     assert!(matches!(fields[0].view(), ReprView::Pid(pid) if pid.inner() == &caller));
     assert!(matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
     assert!(matches!(fields[2].view(), ReprView::Pid(pid) if pid.inner() == &target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_sched::{Scheduler, SchedulerSet, SpawnOpts};
+    use dreamvm_term::ReprView;
+
+    let primary = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    );
+    let mut schedulers = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        std::sync::Arc::new(|pid| (pid.id() as usize) % 2),
+    )
+    .into_schedulers();
+
+    let caller = schedulers[0]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let target = schedulers[1]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let residency = schedulers[0].migration_override();
+    residency.set(caller.clone(), 0);
+    residency.set(target.clone(), 1);
+
+    let bifs = schedulers[0].arc_environment().bifs.bif_table.clone();
+    let bif = bifs
+        .lookup("Elixir.Shim.Smoke", "dirty_cross_home_send", 2)
+        .expect("generated dirty cross-home send probe is registered");
+    let args = [
+        dreamvm_term::Term::pid(dreamvm_term::Pid::new(target.clone())),
+        dreamvm_term::Term::int(73),
+    ];
+    let NativeOutcome::Trap(completion) = bifs.dispatch_for_process(bif, &args, &caller) else {
+        panic!("an admitted dirty send must trap");
+    };
+    tokio::pin!(completion);
+    let returned = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let _ = schedulers[0].run_one();
+            let _ = schedulers[1].run_one();
+            tokio::select! {
+                result = &mut completion => break result,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .expect("cross-home dirty send completes")
+    .expect("dirty send succeeds");
+    assert!(matches!(returned.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
+
+    // The effect was routed to the caller's home, where the shared NIF-send
+    // executor reserved the sibling target and posted its ordinary wake.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let _ = schedulers[1].run_one();
+        let received = schedulers[1]
+            .process_table()
+            .get(&target)
+            .expect("target remains live")
+            .inbox
+            .peek_all();
+        if received == vec![dreamvm_term::Term::int(73)] {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sibling target did not ingest the dirty NIF payload"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_dirty_body_finishes_but_send_rejects_after_caller_starts_exiting() {
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_process::ExitStatusReason;
+    use dreamvm_sched::{Scheduler, SpawnOpts};
+    use dreamvm_term::ReprView;
+
+    DIRTY_EXITING_SEND_STARTED.store(false, std::sync::atomic::Ordering::Release);
+    DIRTY_EXITING_SEND_RELEASE.store(false, std::sync::atomic::Ordering::Release);
+    let mut scheduler = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    );
+    let caller = scheduler.process_table_mut().spawn(SpawnOpts::default());
+    let target = scheduler.process_table_mut().spawn(SpawnOpts::default());
+    let bifs = scheduler.arc_environment().bifs.bif_table.clone();
+    let bif = bifs
+        .lookup("Elixir.Shim.Smoke", "dirty_send_after_release", 1)
+        .expect("generated exiting-caller send probe is registered");
+    let input = dreamvm_term::Term::pid(dreamvm_term::Pid::new(target.clone()));
+    let NativeOutcome::Trap(completion) =
+        bifs.dispatch_for_process(bif, std::slice::from_ref(&input), &caller)
+    else {
+        panic!("an admitted dirty send must trap");
+    };
+    tokio::pin!(completion);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !DIRTY_EXITING_SEND_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = scheduler.run_one();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dirty send body did not start"
+        );
+        tokio::task::yield_now().await;
+    }
+    scheduler
+        .process_table_mut()
+        .get_mut(&caller)
+        .expect("caller remains represented while exiting")
+        .transition_to_exiting(ExitStatusReason { is_normal: false });
+    DIRTY_EXITING_SEND_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+
+    let returned = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let _ = scheduler.run_one();
+            tokio::select! {
+                result = &mut completion => break result,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .expect("exiting-caller dirty body completes")
+    .expect("send failure is an ordinary Rustler bool");
+    assert!(matches!(returned.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+    assert!(
+        scheduler
+            .process_table()
+            .get(&target)
+            .expect("target remains live")
+            .inbox
+            .message_is_empty(),
+        "an exiting dirty caller must not publish its payload"
+    );
 }
 
 #[test]

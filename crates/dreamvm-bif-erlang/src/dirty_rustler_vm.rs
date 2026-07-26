@@ -4,9 +4,9 @@
 //! dispatch table mints a borrowed admission token only after the selected
 //! registration is known to be a Rustler dirty NIF. The admitted runner then
 //! owns the sole VM-state clone and worker launch. Generated code receives
-//! only a call-bounded view with the narrow atom, reference, ETF, caller, and
-//! read-only process-query verbs Rustler exposes from a dirty environment.
-//! Process effects remain a separate capability.
+//! only a call-bounded view with the narrow atom, reference, ETF, caller,
+//! process-query, and process-effect verbs Rustler exposes from a dirty
+//! environment. Read and effect authority remain structurally separate.
 //!
 //! This public-but-hidden module is a trusted cross-crate ABI between DREAM's
 //! proc macros, Rustler shim, BIF table, and scheduler. It is not a hostile
@@ -40,6 +40,7 @@ pub(crate) struct DirtyRustlerVm {
 
 struct DirtyRustlerProcess {
     queries: Arc<dyn RustlerDirtyProcessQueries>,
+    effects: Option<Arc<dyn RustlerDirtyProcessEffects>>,
     local_pid_domain: LocalPidDomain,
 }
 
@@ -74,6 +75,39 @@ pub trait RustlerDirtyProcessQueries: Send + Sync {
 
     /// Resolve a registered process name.
     fn whereis_pid(&self, name: &Atom) -> Result<Option<Pid>, RustlerDirtyProcessQueryError>;
+}
+
+/// The scheduler effect route closed before a dirty worker received its reply.
+///
+/// The field is private because callers may observe route closure but must not
+/// fabricate scheduler-specific failure details.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct RustlerDirtyProcessEffectError(());
+
+impl RustlerDirtyProcessEffectError {
+    /// Construct the opaque route-closure error at the scheduler adapter.
+    #[doc(hidden)]
+    pub const fn route_closed() -> Self {
+        Self(())
+    }
+}
+
+/// Scheduler-owned effects available to one admitted dirty Rustler call.
+///
+/// This capability is deliberately distinct from
+/// [`RustlerDirtyProcessQueries`]. It submits only Rustler's synchronous local
+/// NIF-send operation; a dirty worker never receives a process environment,
+/// process table, or general host-operation sender.
+#[doc(hidden)]
+pub trait RustlerDirtyProcessEffects: Send + Sync {
+    /// Send one detached message through the caller's authoritative scheduler.
+    fn nif_send(
+        &self,
+        caller: &Pid,
+        target: &Pid,
+        msg: Term,
+    ) -> Result<bool, RustlerDirtyProcessEffectError>;
 }
 
 /// Borrowed proof that one marked dispatch was admitted by its exact VM.
@@ -197,6 +231,32 @@ impl<'call> RustlerDirtyVm<'call> {
             .whereis_pid(name)
             .expect("dirty Rustler name query route stopped")
     }
+
+    /// Whether this admitted process call carries the NIF-send effect.
+    ///
+    /// Generated compatibility code uses this to reject unsupported dirty
+    /// sends before running the application message encoder.
+    #[doc(hidden)]
+    pub fn supports_nif_send(self) -> bool {
+        self.caller.is_some() && self.process().effects.is_some()
+    }
+
+    /// Submit one Rustler NIF send to the caller's scheduler.
+    #[doc(hidden)]
+    pub fn nif_send(self, target: &Pid, msg: Term) -> bool {
+        let process = self.process();
+        process
+            .effects
+            .as_ref()
+            .expect("dirty Rustler NIF send requires scheduler effect authority")
+            .nif_send(
+                self.caller
+                    .expect("dirty Rustler NIF send requires a scheduled process caller"),
+                target,
+                msg,
+            )
+            .expect("dirty Rustler NIF-send effect route stopped")
+    }
 }
 
 /// Higher-ranked companion called only for a marked Rustler dirty registration.
@@ -248,8 +308,22 @@ pub(crate) fn bind_process(
         .expect("dirty Rustler process queries must bind before the BIF table is shared");
     vm.process = Some(DirtyRustlerProcess {
         queries,
+        effects: None,
         local_pid_domain,
     });
+}
+
+pub(crate) fn bind_process_effects(
+    vm: &mut Arc<DirtyRustlerVm>,
+    effects: Arc<dyn RustlerDirtyProcessEffects>,
+) {
+    let vm = Arc::get_mut(vm)
+        .expect("dirty Rustler process effects must bind before the BIF table is shared");
+    let process = vm
+        .process
+        .as_mut()
+        .expect("dirty Rustler process queries must bind before process effects");
+    process.effects = Some(effects);
 }
 
 /// Run one admitted Rustler dirty body to completion.

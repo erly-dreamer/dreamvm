@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use dreamvm_error::Exception;
 use dreamvm_process::{PreparedNifSend, ProcessTable};
 use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
-use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS};
+use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
 use dreamvm_trace::registry::{
     CallMemoryFrame, CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, SessionMap,
@@ -4181,6 +4181,42 @@ pub fn emit_prepared_nif_send_event(
 ) {
     let event_msg = build_send_event(table, tracee, msg, to);
     route_trace_event_with_prepared_nif(table, tracee, tracer, event_msg, Some(prepared));
+}
+
+/// Admit, trace, and commit one Rustler `enif_send(env, pid, NULL, message)`.
+///
+/// Both normal and dirty Rustler calls enter here while the caller's scheduler
+/// owns its authoritative process table. Keeping the three phases together
+/// preserves ERTS's trace-before-payload ordering and the null-message-env
+/// undefined-token behavior across both scheduling classes.
+#[doc(hidden)]
+pub fn execute_nif_send(
+    table: &mut ProcessTable,
+    caller: &ErlPid,
+    target: &ErlPid,
+    msg: Term,
+) -> bool {
+    let Some(prepared) = table.prepare_nif_send(caller, target) else {
+        return false;
+    };
+
+    // The prepared sibling route holds a liveness reservation rather than the
+    // producer mutex, so the tracer may safely be the receiver itself.
+    let (flags, tracer) = process_trace_pair(table, caller);
+    if flags & TRACE_SEND != 0
+        && let Some(tracer) = tracer
+    {
+        emit_prepared_nif_send_event(
+            table,
+            &prepared,
+            caller,
+            &tracer,
+            msg.clone(),
+            Term::pid(DreamPid::new(target.clone())),
+        );
+    }
+    table.commit_nif_send(prepared, &msg);
+    true
 }
 
 // ---------------------------------------------------------------------------

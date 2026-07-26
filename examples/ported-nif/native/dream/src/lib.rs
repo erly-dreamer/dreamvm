@@ -56,6 +56,7 @@ register_nif_interception! {
         WHEREIS_PID_BIF,
         DIRTY_WHEREIS_PID_BIF,
         SEND_MESSAGE_BIF,
+        DIRTY_SEND_MESSAGE_BIF,
         LOCAL_PID_ORDER_BIF,
         ECHO_REF_BIF,
         MAKE_REFERENCE_BIF,
@@ -435,6 +436,14 @@ fn dirty_whereis_pid(env: &mut dyn EnvOps, name_or_pid: Term) -> Result<Option<P
 
 #[bif(wants_env = true)]
 fn send_message(env: &mut dyn EnvOps, pid: Pid, message: Term) -> bool {
+    env.nif_send(&pid, message)
+}
+
+// The hand-written DREAM leg exercises the same scheduler-owned NIF-send seam.
+// Its native Env is scheduler-bound, while the unchanged Rustler leg submits
+// this operation synchronously from the dirty worker.
+#[bif(wants_env = true)]
+fn dirty_send_message(env: &mut dyn EnvOps, pid: Pid, message: Term) -> bool {
     env.nif_send(&pid, message)
 }
 

@@ -9174,31 +9174,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         msg: Term,
     ) -> bool {
         let caller = self.pid.inner().clone();
-        let Some(prepared) = ctx.table.prepare_nif_send(&caller, target) else {
-            return false;
-        };
-
-        // ERTS traces a successful enif_send before queueing its payload. The
-        // prepared sibling route holds a liveness reservation rather than the
-        // producer mutex, so the tracer may safely be the receiver itself.
-        use dreamvm_bif_erlang::trace::{emit_prepared_nif_send_event, process_trace_pair};
-        use dreamvm_trace::flags::TRACE_SEND;
-
-        let (flags, tracer) = process_trace_pair(ctx.table, &caller);
-        if flags & TRACE_SEND != 0
-            && let Some(tracer) = tracer
-        {
-            emit_prepared_nif_send_event(
-                ctx.table,
-                &prepared,
-                &caller,
-                &tracer,
-                msg.clone(),
-                Term::pid(dreamvm_term::Pid::new(target.clone())),
-            );
-        }
-        ctx.table.commit_nif_send(prepared, &msg);
-        true
+        dreamvm_bif_erlang::trace::execute_nif_send(ctx.table, &caller, target, msg)
     }
 
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {

@@ -2636,6 +2636,20 @@ impl Scheduler {
 
     fn apply_substrate_query(&mut self, query: SubstrateQuery) {
         match query {
+            SubstrateQuery::RustlerNifSend {
+                caller,
+                target,
+                msg,
+                reply,
+            } => {
+                let delivered = dreamvm_bif_erlang::trace::execute_nif_send(
+                    &mut self.kernel.table,
+                    &caller,
+                    &target,
+                    msg.into_term(),
+                );
+                let _ = reply.send(delivered);
+            }
             SubstrateQuery::IsProcessAlive { pid, reply } => {
                 let alive = if self.kernel.table.is_local_node(pid.node()) {
                     self.kernel.table.is_alive(&pid)

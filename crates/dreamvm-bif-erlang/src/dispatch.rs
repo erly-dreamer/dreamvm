@@ -603,6 +603,26 @@ impl BifTable {
         crate::dirty_rustler_vm::bind_process(vm, queries, local_pid_domain);
     }
 
+    /// Bind scheduler-owned process effects for admitted Rustler dirty calls.
+    ///
+    /// This is a separate assembly step from read queries so neither
+    /// capability implies the other. Runtime assembly calls it before the
+    /// table is shared and supplies only the typed synchronous NIF-send route.
+    #[doc(hidden)]
+    pub fn bind_rustler_dirty_process_effects(
+        &mut self,
+        effects: std::sync::Arc<dyn crate::dirty_rustler_vm::RustlerDirtyProcessEffects>,
+    ) {
+        let Some(state) = self.rustler_dirty.as_mut() else {
+            return;
+        };
+        let vm = state
+            .vm
+            .as_mut()
+            .expect("dirty Rustler VM state must bind before process effects");
+        crate::dirty_rustler_vm::bind_process_effects(vm, effects);
+    }
+
     /// Mark every currently registered BIF in `module` as wrapper-required.
     ///
     /// Call this only after all [`Self::extend_entries`] operations. The canonical

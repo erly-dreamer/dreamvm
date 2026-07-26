@@ -724,18 +724,32 @@ fn inspect_while_dirty(
 ```
 
 This grants observation, not general process authority. A dirty worker never
-borrows DREAM's process table or the normal call's mutable environment.
-`Env::send` remains normal-only and rejects a dirty call before it invokes the
-message encoder. Module-load callbacks have no caller or process-query
-capability.
+borrows DREAM's process table or the normal call's mutable environment. The
+separate `Env::send` capability submits one typed operation back to the
+caller's scheduler; it does not turn the read service into a general effect
+handle. Module-load callbacks have no caller, process-query, or send
+capability, and reject before invoking the message encoder.
 
 ### Send a message to a local process
 
-Use `Env::send` when a normal Rustler NIF already has a `LocalPid`:
+Use `Env::send` when a normal or dirty Rustler NIF already has a `LocalPid`:
 
 ```rust
 #[rustler::nif]
 fn notify<'a>(
+    env: rustler::Env<'a>,
+    recipient: rustler::LocalPid,
+    message: rustler::Term<'a>,
+) -> Result<(), rustler::env::SendError> {
+    env.send(&recipient, message)
+}
+```
+
+For blocking or CPU-heavy work, the same source can select a dirty scheduler:
+
+```rust
+#[rustler::nif(schedule = "DirtyIo")]
+fn notify_after_io<'a>(
     env: rustler::Env<'a>,
     recipient: rustler::LocalPid,
     message: rustler::Term<'a>,
@@ -755,10 +769,13 @@ waiting process on the same or another scheduler and remains visible to
 ordinary process tracing, with the send trace published before the payload even
 when the receiver is itself the tracer. Because Rustler passes a null message
 environment, it does not advance or emit sequence tracing and the receiver
-preserves its existing sequence token. Initialization and dirty `Env::send`
-remain gated; they need separately owned effect capabilities rather than a
-fabricated caller. In particular, dirty caller/liveness/name-query support does
-not imply permission to send.
+preserves its existing sequence token. Dirty sends encode in the worker-local
+arena, detach the message, and wait for the caller's scheduler to apply the
+same admission, tracing, delivery, and wakeup path as a normal call. The
+admitted dirty body still runs to completion after caller death, but a send
+attempted after that caller begins exiting returns `SendError`. Initialization
+remains gated because it has no real caller; the capability check happens
+before application encoder side effects.
 
 ### Find a local process by name or pid
 
@@ -832,12 +849,13 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
-This is a bounded call-scoped arena, scheduling, atom, ETF, process-query, and
-normal-resource capability, not general `Env` support. `NewBinary`,
+This is a bounded call-scoped arena, scheduling, atom, ETF, process-query,
+process-send, and normal-resource capability, not general `Env` support. `NewBinary`,
 `MapIterator`, local-pid codecs/liveness, caller identity, and `whereis_pid`
-work through normal and dirty call arenas. `Env::send` and `ResourceArc` remain
-normal-call capabilities. `make_ref` and portable `binary_to_term` work in
-dirty calls and the private initialization arena.
+work through normal and dirty call arenas. `Env::send`, `make_ref`, and
+portable `binary_to_term` work in normal and admitted dirty process calls;
+`ResourceArc` remains a normal-call capability. Reference creation and portable
+ETF decoding also work in the private initialization arena.
 Resource
 callbacks, monitors, resource-backed binaries, dirty resource values, and the
 remaining `Env` verbs are unfinished compatibility work; a
@@ -870,11 +888,12 @@ at the same boundary as stock Rustler.
 Dirty calls use the same return fold for `BadArg`, atom-naming errors,
 `RaiseTerm`, and `Error::Term`. The exact VM is captured before scheduler
 handoff and exposed inside the worker only through borrowed, call-bounded
-atom/reference/portable-ETF and query-only process capabilities. This lets
+atom/reference/portable-ETF, process-query, and process-send capabilities. This lets
 recursive `Atom`/`LocalPid`, all five `Error` variants, atom-bearing serde,
-caller/liveness/name queries, and `Env::make_ref` match Rustler without
-creating an ambient VM accessor. Dirty process effects and resources remain
-separate capability work.
+caller/liveness/name queries, `Env::make_ref`, and local-pid `Env::send` match
+Rustler without creating an ambient VM accessor. The send effect is a separate
+typed capability from those reads. Dirty resources remain separate capability
+work.
 
 Cross-environment `in_env`, raw C-handle operations, and `Env` constructors
 that need unavailable VM capabilities remain unavailable. Incoming normal-call

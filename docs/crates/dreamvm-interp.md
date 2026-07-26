@@ -74,9 +74,12 @@ signal path. They never remove another process from `ProcessTable` directly;
 the target's scheduler drains the signal and owns terminal cleanup.
 
 Rustler's normal-call `Env::send` uses the distinct `BifProcess::nif_send`
-route. `ProcessImpl` supplies the current caller, delegates exact local-pid
-admission to `ProcessTable`, emits ordinary process send tracing only after a
-successful admission and before publishing the payload, then commits delivery.
+route. `ProcessImpl` supplies the current caller and enters the shared exact
+NIF-send executor. Dirty Rustler sends enter that executor from the caller's
+scheduler-owned synchronous effect drain. The executor delegates exact
+local-pid admission to `ProcessTable`, emits ordinary process send tracing only
+after a successful admission and before publishing the payload, then commits
+delivery.
 The cross-scheduler reservation does not hold the receiver's producer lock
 while tracing, so the receiver can itself be the tracer without deadlock. This
 route deliberately does not invoke the general BEAM-send sequence-trace path:

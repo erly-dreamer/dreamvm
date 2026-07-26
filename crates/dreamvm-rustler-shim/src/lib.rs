@@ -434,8 +434,9 @@ impl<'call> Term<'call> {
 /// admitted dirty calls, and module-load callbacks. Caller identity, local-pid
 /// codecs/liveness, and registered-process lookup are available in ordinary
 /// and admitted dirty calls. Same-VM [`LocalPid`] delivery through
-/// [`Env::send`] remains ordinary-only. General send targets, arbitrary term
-/// construction, and the remaining Rustler `Env` verbs are not supported.
+/// [`Env::send`] is available in ordinary and admitted dirty process calls.
+/// General send targets, arbitrary term construction, and the remaining
+/// Rustler `Env` verbs are not supported.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
@@ -465,7 +466,7 @@ impl Eq for Env<'_> {}
 
 /// Rustler's opaque failure from [`Env::send`].
 ///
-/// Upstream intentionally exposes no reason field: a normal-process send
+/// Upstream intentionally exposes no reason field: a process-call send
 /// fails when ERTS cannot admit delivery, including a dead local target or an
 /// exiting current process.
 #[derive(Clone, Copy, Debug)]
@@ -666,7 +667,7 @@ impl<'call> Env<'call> {
             .then(|| LocalPid::bound(pid, process.local_pid_domain()))
     }
 
-    /// Send a message to a local process from this normal NIF call.
+    /// Send a message to a local process from this normal or dirty NIF call.
     ///
     /// The message is encoded in this call's environment. `Err(SendError)` is
     /// returned when the retained pid belongs to another DREAM VM, when the
@@ -680,7 +681,7 @@ impl<'call> Env<'call> {
         // allocate resources, or run application encoder side effects.
         let send = self
             .send
-            .expect("DREAM supports Rustler Env::send only in ordinary process NIF calls");
+            .expect("Rustler Env::send requires an admitted normal or dirty process NIF call");
         let message = message.encode(self);
         let domain = send.local_pid_domain();
         if !pid.belongs_to(&domain) {
@@ -939,6 +940,22 @@ impl ProcessCapability for DirtyTimeslice<'_> {
         self.vm
             .expect("Rustler dirty liveness requires an admitted process call")
             .is_process_alive(pid)
+    }
+}
+
+impl SendCapability for DirtyTimeslice<'_> {
+    #[inline]
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.vm
+            .expect("Rustler dirty NIF send requires an admitted process call")
+            .local_pid_domain()
+    }
+
+    #[inline]
+    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+        self.vm
+            .expect("Rustler dirty NIF send requires an admitted process call")
+            .nif_send(target, msg)
     }
 }
 
@@ -2282,7 +2299,10 @@ pub mod __private {
     ) -> Result<super::RawTerm, dreamvm_error::Exception> {
         let capability = super::DirtyTimeslice { vm };
         let process = vm.map(|_| &capability as &dyn super::ProcessCapability);
-        super::with_nif_call_vm_capabilities(&capability, vm, process, None, move |env| {
+        let send = vm
+            .filter(|vm| vm.supports_nif_send())
+            .map(|_| &capability as &dyn super::SendCapability);
+        super::with_nif_call_vm_capabilities(&capability, vm, process, send, move |env| {
             let args = args.map(|term| super::Term::from_raw(env, term.into_raw()));
             body(env, &args)
         })

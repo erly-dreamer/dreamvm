@@ -21,10 +21,10 @@ larger work package or a partially supported upstream type is complete. The
 roadmap ledger remains authoritative for the exact support classification and
 evidence attached to every Rustler row.
 
-D2-VM and the read-only D2-process query slice are integrated. The next bounded
-restart point is D2-process send/effect operations below. D2-resource does not
-reopen implicitly. AOT and generated NIF-cost work are independent programs
-whose status is owned by their own plans.
+D2-VM and both D2-process slices are integrated. The next bounded restart point
+is D2-resource generation handoff below; it does not reopen implicitly. AOT and
+generated NIF-cost work are independent programs whose status is owned by their
+own plans.
 
 ### Safe pause and restart checkpoint
 
@@ -59,7 +59,7 @@ whose status is owned by their own plans.
   green integration boundary between capability families:
   1. [x] D2-VM.
   2. [x] D2-process query operations.
-  3. [ ] D2-process send/effect operations.
+  3. [x] D2-process send/effect operations.
   4. [ ] D2-resource generation handoff.
   5. [ ] Resource destructor and down callbacks, monitoring/demonitoring, and
      resource-backed binaries.
@@ -111,11 +111,11 @@ whose status is owned by their own plans.
 - [ ] Complete the remaining `Env` verbs and their capability model. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
   atom text conversion, fresh reference creation, process-name lookup,
-  `error_tuple`, and local-pid `send` are shipped for their documented ordinary
-  or initialization contexts. D2-VM also ships dirty atom creation/existing
+  `error_tuple`, and local-pid `send` are shipped for their documented normal,
+  dirty, or initialization contexts. D2-VM also ships dirty atom creation/existing
   lookup, `make_ref`, and portable safe/trusted ETF decoding. D2-process ships
-  dirty caller identity, local-pid codecs/liveness, and `whereis_pid`. Dirty
-  process effects, dirty resources, `LOCAL_EXT`, resource-payload recovery, and
+  dirty caller identity, local-pid codecs/liveness, `whereis_pid`, and the
+  separately authorized send effect. Dirty resources, `LOCAL_EXT`, resource-payload recovery, and
   the other itemized verbs remain.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
@@ -150,13 +150,14 @@ whose status is owned by their own plans.
     domain rejection, admitted query-only authority, cross-home
     caller/liveness/name routing, scheduler wakeup for every synchronous query,
     and shutdown closure.
-- [ ] Add D2-process send/effect authority as a capability distinct from the
+- [x] Add D2-process send/effect authority as a capability distinct from the
   query slice. Reuse the scheduler-owned exact NIF prepare/trace/commit path;
   do not widen read authority into general process effects.
-  - [ ] Differentially cover self/sibling/dead/exiting sends, exit races, trace
-    and sequence-token ordering, waiting wakeup, multi-scheduler routing, and
-    shutdown. Until this lands, dirty `Env::send` rejects before invoking the
-    message encoder.
+  - [x] Differentially cover self, sibling, and dead-target sends. Focused
+    shared-executor and dirty-effect tests cover exiting callers, target-exit
+    races, trace and sequence-token ordering, waiting wakeup, multi-scheduler
+    routing, shutdown, and unsupported dirty/load rejection before the message
+    encoder.
 - [ ] After the VM/process reviews, add D2-resource: resolve and retain the
   exact loaded-resource generation before handoff, install it through worker
   decode/body/encode/detach, and drop it only after completion. Cover dirty
@@ -172,7 +173,8 @@ whose status is owned by their own plans.
 - [x] Certify the `LocalPid` contract: local-only codecs, caller pid, liveness,
   equality/hash/order, and name lookup are shipped for normal and admitted
   dirty calls with an opaque VM-domain token that rejects foreign retained
-  values. Send remains normal-only. Upstream `Copy` and raw C conversion are
+  values. Local-pid send is supported in both scheduling classes through
+  separate effect authority. Upstream `Copy` and raw C conversion are
   permanent boundaries.
 - [x] Ship checked `Binary::make_subbinary` over rooted shared byte windows with
   exact overflow/bounds failure, OTP's through-64-byte copy threshold, larger

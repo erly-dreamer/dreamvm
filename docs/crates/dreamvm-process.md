@@ -82,8 +82,8 @@ public surface covers:
 - spawn and spawn-link, including configured process limits, defaults, and
   checked per-process pending-work constraints;
 - local and routed sends;
-- exact normal-NIF local-pid delivery, including target/sender exit admission
-  and trace-before-payload reservation/commit;
+- exact normal and dirty Rustler NIF local-pid delivery, including
+  target/sender exit admission and trace-before-payload reservation/commit;
 - link, unlink, monitor, demonitor, and exit propagation;
 - local registered names and aliases;
 - suspension, resume, hibernation, flags, and process introspection;

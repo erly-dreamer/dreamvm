@@ -55,6 +55,7 @@ defmodule PortedNif do
     whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
     dirty_whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
     env_send: {true, true, true, true, true},
+    dirty_env_send: {true, true, true, true, true},
     local_pid_serial_order: -1,
     ref_roundtrip: true,
     reference_helpers: {true, true, true},
@@ -220,6 +221,7 @@ defmodule PortedNif do
       whereis_pid: whereis_pid_report(),
       dirty_whereis_pid: whereis_pid_report(&Native.dirty_whereis_pid/1),
       env_send: env_send_report(),
+      dirty_env_send: env_send_report(&Native.dirty_send_message/2),
       local_pid_serial_order:
         Native.local_pid_order(
           :erlang.list_to_pid(~c"<0.10.0>"),
@@ -428,6 +430,10 @@ defmodule PortedNif do
   end
 
   defp env_send_report do
+    env_send_report(&Native.send_message/2)
+  end
+
+  defp env_send_report(send_message) do
     parent = self()
 
     receiver =
@@ -437,7 +443,7 @@ defmodule PortedNif do
         end
       end)
 
-    live_result = Native.send_message(receiver, {:from_nif, 42})
+    live_result = send_message.(receiver, {:from_nif, 42})
 
     live_delivered =
       receive do
@@ -453,8 +459,8 @@ defmodule PortedNif do
       {:DOWN, ^monitor, :process, ^dead, _reason} -> :ok
     end
 
-    dead_rejected = Native.send_message(dead, :too_late) == false
-    self_result = Native.send_message(self(), :ported_nif_self_send)
+    dead_rejected = send_message.(dead, :too_late) == false
+    self_result = send_message.(self(), :ported_nif_self_send)
 
     self_delivered =
       receive do
