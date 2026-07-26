@@ -75,13 +75,11 @@ whose status is owned by their own plans.
        parity through ADR 0040.
   7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
      distribution stack-safety work.
-  8. [ ] Finish realistic ports and unchanged-dependency certification.
+  8. [x] Finish realistic ports and unchanged-dependency certification.
   9. [ ] Close the terminal compatibility ledger plus public-surface,
      performance-isolation, and security-surface audits.
-- [ ] Keep partial-bitstring parity and dormant BootImage producer/carriage
-  cleanup as separate checkpoints; neither is an implicit part of a D2
-  restart. Keep AOT and generated NIF-cost work as separate checkpoints
-  governed by their own plans.
+- [x] Keep partial-bitstring parity as a separate checkpoint rather than an
+  implicit part of a D2 restart.
   - [x] Reconstruct the checked term substrate: extracted partial bitstrings
     through OTP's 512-bit threshold copy into independent right-sized backing,
     while larger and nested results retain the original root through
@@ -94,6 +92,10 @@ whose status is owned by their own plans.
     513-bit values with exact `badarg` across stock Rustler, the DREAM shim, and
     the hand-DREAM `&[u8]` twin, while the separate inspection probe keeps
     `TermType::Binary` and `is_binary == false` distinct.
+- [x] Keep dormant BootImage producer/carriage cleanup as a separate deferred
+  checkpoint owned by the [boot-performance plan](boot-performance.md), not as
+  Rustler work. Keep AOT and generated NIF-cost work as separate checkpoints
+  governed by their own plans.
 
 ### R0 — macro and differential foundation
 
@@ -128,7 +130,7 @@ whose status is owned by their own plans.
   cursor laws while treating pair order as upstream-unspecified.
 - [x] Ship `schedule::consume_timeslice` with checked normal-call accounting and
   dirty-call no-op semantics matching the upstream boundary.
-- [ ] Complete the remaining `Env` verbs and their capability model. Caller
+- [ ] Complete the remaining safe `Env` identity/ETF tails. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
   atom text conversion, fresh reference creation, process-name lookup,
   `error_tuple`, and local-pid `send` are shipped for their documented normal,
@@ -142,7 +144,9 @@ whose status is owned by their own plans.
   A destructor's no-caller environment also ships reference creation,
   portable ETF decoding, local liveness/name lookup, and local-pid send.
   Resource-down callbacks use that same bounded no-caller profile.
-  `LOCAL_EXT`, resource-payload recovery, and the other itemized verbs remain.
+  The exact remaining high-level tails are `LOCAL_EXT`, weak resource-payload
+  recovery, and cross-environment `Term`/`Reference` movement. Raw environment
+  construction and C arguments are permanent boundaries, not remaining verbs.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
   or exception. The unchanged-source differential covers `Term`, `Binary`,
@@ -202,8 +206,8 @@ whose status is owned by their own plans.
   decode/body/encode/detach, and drop it only after completion. Cover dirty
   `ResourceArc` new/owned/borrowed paths, wrong-type/two-VM rejection,
   old/current generations across reload/purge/caller death, and detached magic
-  payload lifetime. Custom destructor execution and process monitoring are
-  shipped in R3; resource-binary lifecycle remains separate work.
+  payload lifetime. Custom destructor execution, process monitoring, and
+  resource-binary lifecycle are shipped in R3.
   - [x] Reuse the immutable `LoadedResourceCallCapability`; do not add a
     resource registry service, worker query/reply route, `ProcessTable`,
     `EnvOps`, or public resource verb. Ordinary stateless dispatch remains on
@@ -402,7 +406,8 @@ whose status is owned by their own plans.
   DirtyCpu, DirtyIo, module-load callback, resource-destructor, and
   unmanaged/off-slot observations.
   Keep it independent of the permanently declined worker-spawn family and do
-  not classify resource `down` callbacks before they are executable.
+  not infer any VM authority from the scheduler marker. Resource `down`
+  callbacks are now executable and covered separately below.
 - [x] Close the capability-bearing resource and callback topology
   that cannot be represented by an empty path alone: `down` callbacks,
   monitors, safe resource-backed binaries, and the other itemized
@@ -519,16 +524,20 @@ whose status is owned by their own plans.
 
 ### R4 — certification and ports
 
-- [ ] Expand the same-source corpus across the remaining feature-gated codecs,
-  dirty paths, generation transitions, and terminal ledger rows.
+- [x] Expand the same-source corpus across feature-gated codecs, dirty paths,
+  generation transitions, and the realistic stateful-resource composition.
+- [ ] Extend the same-source corpus across the remaining ADR 0040 consumers
+  and terminal ledger rows as those semantics land.
 - [x] Add one realistic stateful resource port to the same-source corpus. The
   watched-buffer flow composes synchronized mutation, retained resource-binary
   ownership and decode, monitor/down delivery, successful and repeated
   demonitoring, and scheduler-owned final destruction. Compare the exact
   application outcome on stock Rustler and the unchanged DREAM shim; do not
   force the hand-DREAM port to imitate Rustler's last-owner lifecycle.
-- [ ] Port nontrivial unchanged dependencies, including derive-heavy, dirty,
-  and stateful resource-style crates, through the supported assembly workflow.
+- [x] Prove a nontrivial unchanged dependency graph through the supported
+  assembly workflow. Dedicated same-source fixtures separately cover
+  derive-heavy, dirty, and stateful resource behavior without requiring one
+  ecosystem crate to combine every compatibility family.
   - [x] Compile and run `rustler_logger` 0.4.3 unchanged as the first bounded
     dependency proof. Exercise its `#[log_to_elixir]` proc-macro wrapper,
     scoped `Env`, Atom/map metadata, `whereis_pid`/liveness/send chain, and
@@ -570,9 +579,9 @@ behavior is supported.
 - [x] Load and resource tests cover two independent VMs, generation transitions,
   load-callback order and rollback, duplicate and `register = false` behavior,
   resource-only modules, stale and cross-VM handles, and exactly-once drop.
-- [ ] Assembly proves a nontrivial unchanged Rustler dependency graph, not only a
+- [x] Assembly proves a nontrivial unchanged Rustler dependency graph, not only a
   hand-written shim smoke test.
-- [ ] The public native-extension and assembly guides describe the supported path,
+- [x] The public native-extension and assembly guides describe the supported path,
   caveats, and migration diagnostics for both Rust-first and BEAM-first users.
 - [x] Add `docs/guides/rustler-vs-native.md` with a one-minute choice and the
   same small function implemented both ways. Compare portability, codecs,

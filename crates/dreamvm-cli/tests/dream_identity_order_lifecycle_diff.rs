@@ -7,11 +7,12 @@
 //! them through activation, stop, and same-name restart. Raw runtime pids,
 //! registry owners, node names, and node creations never enter the report.
 //!
-//! The OTP characterization is active. DREAM replay currently stops before
-//! any identity-ordering observation because dynamic `net_kernel:start/1`
-//! returns `{error,not_found}`. The strict replay stays explicitly ignored
-//! while that prerequisite and ADR 0040's provenance/lifecycle foundation are
-//! pending; `docs/plans/rustler-compatibility.md` owns both gaps.
+//! The OTP characterization is active. DREAM's dynamic
+//! `net_kernel:start/1` prerequisite now works, but the unchanged replay also
+//! requires full `net_kernel:stop/0`, visible-identity reset, same-name
+//! restart, and ADR 0040's provenance/collection behavior. The strict replay
+//! stays explicitly ignored while that mutable lifecycle foundation is
+//! pending; `docs/plans/rustler-compatibility.md` owns the gap.
 
 mod support;
 
@@ -302,8 +303,8 @@ fn pinned_otp_29_mutable_identity_ordering_characterization() {
 }
 
 #[test]
-#[ignore = "DREAM replay stops before identity ordering: dynamic net_kernel:start/1 returns {error,not_found}; tracked with ADR 0040 in docs/plans/rustler-compatibility.md"]
-fn dream_identity_ordering_replay_is_blocked_at_dynamic_net_kernel_start() {
+#[ignore = "DREAM replay requires mutable distribution stop/reset/restart plus ADR 0040 identity provenance; tracked in docs/plans/rustler-compatibility.md"]
+fn dream_identity_ordering_replay_is_blocked_on_mutable_identity_lifecycle() {
     let otp_root = required_otp_root();
     let script = tempfile("identity-order-lifecycle", ".escript", PROBE);
 
@@ -323,11 +324,11 @@ fn dream_identity_ordering_replay_is_blocked_at_dynamic_net_kernel_start() {
          pending DREAM differential ran"
     );
 
-    // Today this run stops at the fixture's first dynamic net_kernel:start/1,
-    // before any map, ETS, global-registry, or Mnesia identity observation.
-    // Keep the success and final equality assertions strict so implementing
-    // that prerequisite advances the same replay instead of making its current
-    // early failure acceptable.
+    // Dynamic start is now covered independently. This unchanged fixture goes
+    // further through stop, visible-identity reset, same-name restart, and the
+    // collection observations governed by ADR 0040. Keep the success and final
+    // equality assertions strict so implementing that lifecycle advances this
+    // same replay instead of accepting an intermediate failure.
     let dream_port = free_port();
     let dream = {
         let _epmd = EpmdGuard::start(&otp_root, dream_port);

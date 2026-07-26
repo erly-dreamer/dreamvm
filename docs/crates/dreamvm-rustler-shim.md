@@ -3,8 +3,9 @@
 ## Purpose
 
 A `rustler`-named drop-in compatibility shim so an **unmodified** high-level
-Rustler 0.37.4 NIF crate compiles and runs on DREAM, up to the permanent semantic
-boundaries below. A DREAM build injects a Cargo
+Rustler 0.37.4 NIF crate compiles and runs on DREAM within the supported
+profile below. The remaining identity/ETF tails and permanent semantic
+boundaries are named explicitly. A DREAM build injects a Cargo
 `[patch.crates-io] rustler = { path = <this crate> }`, redirecting a crate that
 depends on `rustler` to the shim. The same native source then runs on stock
 BEAM (real `rustler`) and on DREAM (this shim) -- the dual-run adoption path for
@@ -414,7 +415,7 @@ may appear in calibration reports, but remain report-only.
 Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):
 
-- The remaining `Env<'a>` verbs and term-producing arena consumers. The
+- The remaining VM-local ETF and cross-environment arena consumers. The
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
   fresh reference creation in ordinary, dirty, and initialization environments,
@@ -423,9 +424,11 @@ proof, not a forced mapping):
   Initialization is bound to the real load caller. Resource callback
   environments are fresh, process-independent, and limited to exact-VM
   atom/ref/ETF, liveness/name lookup, and no-sender local delivery.
-  VM-local ETF identities remain itemized
-  separately; exact-generation dirty resource construction and codecs are
-  shipped.
+  VM-local `LOCAL_EXT`, weak resource recovery after ordinary reference ETF,
+  and cross-environment `Term::in_env` / `Reference::in_env` remain itemized
+  separately. Exact-generation dirty resource construction and codecs are
+  shipped. Raw Env construction and C arguments are permanent boundaries, not
+  unfinished verbs.
 - Local ETF recovery of an encoded resource reference. The safe high-level
   resource profile is shipped: registration, normal/dirty construction and
   codecs, safe resource binaries, exact generation checks, scheduler-owned
