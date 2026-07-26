@@ -39,16 +39,21 @@ plus generated NIF-cost work remain independently paused.
   - [x] Once an unchanged Rustler dirty body is admitted, caller death can
     discard only its completion. It cannot cancel a queued fallback body
     before start or a running body. DREAM-native dirty cancellation retains
-    its existing behavior, and a side-effecting before-start regression test
-    distinguishes the two paths.
+    its existing behavior. This is a compositional proof: focused shim tests
+    drop unpolled completions before queued work starts and while work is
+    running, while the process-owner regression proves a fatal exit
+    immediately drops its installed `pending_trap`.
   - [x] The capability scope is installed at a dispatch boundary shared by
     direct MFA calls, external-fun calls, and static or dynamic `apply`, so no
     valid marked Rustler invocation bypasses it or treats a dirty trap as
     unreachable. Same-source coverage exercises those call shapes.
-  - [x] Two-VM, caller-death-before-start, caller-death-during-work, nested
-    dispatch, panic/unwind, and missing-capability tests prove isolation and
-    cleanup. Current local-node/reference behavior may be used only where it
-    matches today's VM model; it must be recorded as migration debt to ADR
+  - [x] Two-VM, queued/running completion-drop, fatal pending-trap owner exit,
+    nested higher-order dirty dispatch, panic/unwind, and missing-capability
+    tests prove isolation and cleanup. The same-source nested proof runs
+    `maps:update_with/3` with `&Native.dirty_vm_error/1`, so an atom-returning
+    dirty Rustler body must retain the exact-VM handoff through the outer
+    continuation. Current local-node/reference behavior may be used only where
+    it matches today's VM model; it must be recorded as migration debt to ADR
     0040 rather than claimed as final per-VM provenance.
 - [ ] Resume the remaining Rustler program in this order, with a review and
   green integration boundary between capability families:
@@ -104,11 +109,12 @@ plus generated NIF-cost work remain independently paused.
   dirty-call no-op semantics matching the upstream boundary.
 - [ ] Complete the remaining `Env` verbs and their capability model. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
-  atom text conversion, fresh reference creation in ordinary and initialization
-  environments, process-name lookup, and
-  `error_tuple` plus normal-call local-pid `send` are shipped. Portable ETF
-  conversion is shipped for ordinary and initialization Envs; dirty
-  term-producing operations, `LOCAL_EXT`, and other itemized verbs remain.
+  atom text conversion, fresh reference creation, process-name lookup,
+  `error_tuple`, and local-pid `send` are shipped for their documented ordinary
+  or initialization contexts. D2-VM also ships dirty atom creation/existing
+  lookup, `make_ref`, and portable safe/trusted ETF decoding. Dirty process
+  queries/effects, dirty resources, `LOCAL_EXT`, resource-payload recovery, and
+  the other itemized verbs remain.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
   or exception. The unchanged-source differential covers `Term`, `Binary`,
@@ -126,9 +132,12 @@ plus generated NIF-cost work remain independently paused.
     may discard completion but must not cancel a body still queued in the
     fallback pool. Keep this non-cancellable admission specific to unchanged
     Rustler dirty bodies; DREAM-native dirty BIF cancellation is unchanged.
-  - [x] Add same-source direct/nested Atom, five-variant Error, reference,
-    safe/trusted ETF, and atom-dependent serde coverage; add focused two-VM
-    atom quota/isolation and caller-death-before-start/during-work proofs.
+    The proof composes the shim's queued/running completion-drop regressions
+    with the process owner's fatal-exit `pending_trap` Drop-sentinel regression.
+  - [x] Add same-source recursive Atom, five-variant Error, reference,
+    safe/trusted ETF, atom-dependent serde, and nested higher-order dirty
+    callback coverage; add focused two-VM atom quota/isolation and
+    queued/running completion-drop and fatal owner-exit proofs.
 - [ ] After D2-VM review, add D2-process as a separate per-invocation
   capability: caller PID and VM domain plus narrow scheduler query/effect
   channels for liveness, `whereis_pid`, and exact NIF send. Never move a
@@ -146,14 +155,17 @@ plus generated NIF-cost work remain independently paused.
   old/current generations across reload/purge/caller death, and detached magic
   payload lifetime. Callback, monitor, and resource-binary lifecycle remain
   separate R3 work.
-- [ ] Finish the representation-partial `Atom` and `LocalPid` contracts. The
-  safe normal-Env Atom/LocalPid slice is shipped;
-  their upstream `Copy` promises are explicit permanent representation
-  boundaries. Atom's exact built-ins, `Send + Sync`, one-way Term equality,
-  truthiness, and expression-complete `atoms!` behavior are shipped. `LocalPid`
-  now carries an opaque VM-domain token, rejecting cross-VM retained-value
-  encoding, liveness, and send; other exact traits and helpers remain itemized
-  in the ledger.
+- [x] Certify the safe high-level `Atom` contract for normal and dirty calls:
+  codecs, exact built-ins, `Send + Sync`, one-way Term equality, truthiness,
+  expression-complete `atoms!`, and exact-VM admission are shipped. Upstream
+  `Copy` and raw C conversion are explicit permanent representation
+  boundaries, not unfinished work.
+- [x] Certify the ordinary-call `LocalPid` contract: local-only codecs, caller
+  pid, liveness, equality/hash/order, name lookup, and send are shipped with an
+  opaque VM-domain token that rejects foreign retained values. Upstream `Copy`
+  and raw C conversion are permanent boundaries. Dirty caller/process
+  operations belong to the separate D2-process capability, not this leaf-type
+  row.
 - [x] Ship checked `Binary::make_subbinary` over rooted shared byte windows with
   exact overflow/bounds failure, OTP's through-64-byte copy threshold, larger
   and nested root retention (including unaligned whole-byte inputs),
@@ -260,8 +272,12 @@ plus generated NIF-cost work remain independently paused.
   complete: declared imports survive lowering/artifacts, trusted decodes stage
   in wire order, successful flips (including `on_load` and delete) promote,
   purge never does, entries are per VM and monotonic, and visibility remains
-  distinct from callability. Completion remains open only on VM-local
-  `LOCAL_EXT` within this row.
+  distinct from callability. Two separate gaps remain: VM-local `LOCAL_EXT`
+  depends on ADR 0040 provenance, while ordinary `NEWER_REFERENCE_EXT` decode
+  does not yet recover a Rustler resource allocation from its weak
+  magic-reference association. Own that payload-recovery work after
+  D2-resource establishes the retained generation/lease path; do not infer a
+  payload from reference identity alone.
   - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.
@@ -427,7 +443,7 @@ behavior is supported.
 - [ ] Every supported semantic row has a stock-Rustler/DREAM same-source oracle or
   another explicitly justified differential proof.
 - [x] Load and resource tests cover two independent VMs, generation transitions,
-  callback order and rollback, duplicate and `register = false` behavior,
+  load-callback order and rollback, duplicate and `register = false` behavior,
   resource-only modules, stale and cross-VM handles, and exactly-once drop.
 - [ ] Assembly proves a nontrivial unchanged Rustler dependency graph, not only a
   hand-written shim smoke test.

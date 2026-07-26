@@ -1280,6 +1280,57 @@ mod tests {
     }
 
     #[test]
+    fn fatal_exit_drops_the_installed_pending_trap() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+
+        struct PendingTrapDropProbe(Arc<AtomicBool>);
+
+        impl Future for PendingTrapDropProbe {
+            type Output = Result<Term, dreamvm_error::Exception>;
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+
+        impl Drop for PendingTrapDropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let a = make_process();
+        let mut b = make_process();
+        let at = atom_table();
+        let dropped = Arc::new(AtomicBool::new(false));
+        b.status = ProcessStatus::TrapWaiting;
+        b.pending_trap = Some(Box::pin(PendingTrapDropProbe(Arc::clone(&dropped))));
+
+        let died = SignalDispatch::deliver_exit_signal(
+            &mut b,
+            &a.pid,
+            ExitReason::Kill,
+            false,
+            false,
+            &at,
+        );
+
+        assert!(died, "a direct kill must terminate the trap owner");
+        assert!(
+            b.pending_trap.is_none(),
+            "fatal exit must clear the process-owned completion"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "clearing pending_trap must drop its future immediately"
+        );
+    }
+
+    #[test]
     fn link_propagated_kill_is_trappable_not_converted_to_killed() {
         // F-0001: a `kill` reason arriving via LINK propagation
         // (ERTS_SIG_Q_OP_EXIT_LINKED) is NOT the untrappable exit/2 kill.

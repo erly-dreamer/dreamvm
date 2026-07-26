@@ -575,6 +575,11 @@ defmodule PortedNif do
 
     {normalized_calls, references} = Enum.unzip(calls)
 
+    higher_order =
+      :maps.update_with(:value, &Native.dirty_vm_error/1, %{value: 1})
+
+    %{value: :dirty_vm_atom_error} = higher_order
+
     errors =
       Enum.map(0..4, fn mode ->
         capture_error(fn -> Native.dirty_vm_error(mode) end)
@@ -599,7 +604,7 @@ defmodule PortedNif do
     references_are_unique = length(Enum.uniq(references)) == length(references)
     true = references_are_unique
 
-    {normalized_calls, references_are_unique, errors, panic, recovery}
+    {normalized_calls, references_are_unique, higher_order, errors, panic, recovery}
   end
 
   defp dirty_vm_call(label, invoke) do

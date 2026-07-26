@@ -268,9 +268,8 @@ fn heavy_sum(values: Vec<i64>) -> i64 {
 }
 
 // A dirty-IO scalar NIF preserves last-option-wins scheduling and unchanged
-// run-to-completion coverage without fabricating VM atom admission. Dirty
-// Atom/Error returns stay gated until DREAM gives dirty work an owned VM
-// capability.
+// run-to-completion coverage. Later probes use the exact admitted VM
+// capability for dirty Atom/Error results without changing this source.
 #[rustler::nif(
     name = "discarded_dirty_io_triple",
     schedule = "Normal",

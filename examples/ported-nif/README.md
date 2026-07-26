@@ -85,7 +85,9 @@ application decoder, recursive atoms, atom-independent and atom-bearing serde,
 all five Rustler error outcomes, fresh reference creation, safe/trusted
 portable ETF, and panic containment/recovery. The VM-capability probe invokes
 the same dirty NIF through direct MFA, a captured external fun, `apply/2`, and
-`apply/3`. It also checks normal-process Env
+`apply/3`. A nested `maps:update_with/3` call invokes the atom-returning
+DirtyIo NIF as its update callback, proving that the exact-VM handoff survives
+the higher-order continuation. It also checks normal-process Env
 caller/liveness, remote-pid rejection, Latin-1 atom creation and existing-only
 lookup, atom text conversion, `error_tuple`, process lookup by direct pid or
 registered name, fresh call-scoped references, and OTP's serial-before-number
@@ -258,6 +260,7 @@ and detaches the selected completion before returning to the scheduler; no
 arena handle crosses a thread. The exact VM is captured at marked dispatch and
 exposed only as a call-bounded atom/reference/ETF view; process effects and
 dirty resources remain separate capability work. The same-source probe covers
-direct MFA, captured external-fun, `apply/2`, and `apply/3` calls.
+direct MFA, captured external-fun, `apply/2`, and `apply/3` calls, plus a
+`maps:update_with/3` callback that returns a newly admitted atom.
 Return an explicit `Exception` from a hand-written port for failures callers
 should handle; do not rely on panic text matching between runtimes.

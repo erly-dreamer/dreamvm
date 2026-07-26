@@ -637,11 +637,11 @@ impl BifTable {
         let Some(view) = self.entry_view(bif) else {
             return false;
         };
-        // Dirty registrations always return a cancellable Trap whose worker
-        // runs off the ordinary scheduler thread. This metadata check covers
-        // both DREAM-native `#[bif(schedule = "dirty_*")]` declarations and
-        // Rustler's `#[nif(schedule = "Dirty*")]` lowering without maintaining
-        // a second MFA inventory here.
+        // Dirty registrations always return a Trap whose worker runs off the
+        // ordinary scheduler thread. DREAM-native dirty work is cancellable;
+        // an admitted unchanged Rustler body runs to completion and only its
+        // completion may be discarded. This metadata check covers both
+        // authoring surfaces without maintaining a second MFA inventory here.
         if !matches!(
             view.cost_metadata.schedule,
             dreamvm_error::BifSchedule::Normal
@@ -927,23 +927,19 @@ impl BifTable {
                 )
             })
         };
-        let is_rustler_dirty = is_rustler_dirty_registration(entry);
-        if is_rustler_dirty {
-            let companion = self
-                .rustler_dirty
-                .as_ref()
-                .and_then(|state| state.companions.get(idx))
-                .and_then(|companion| *companion);
-            let vm = self
-                .rustler_dirty
-                .as_ref()
-                .and_then(|state| state.vm.as_ref());
-            let (Some(companion), Some(vm)) = (companion, vm) else {
+        if let Some((companion, vm)) = self.rustler_dirty.as_ref().and_then(|state| {
+            state
+                .companions
+                .get(idx)
+                .and_then(|companion| *companion)
+                .map(|companion| (companion, state.vm.as_ref()))
+        }) {
+            let Some(vm) = vm else {
                 tracing::error!(
                     module = entry.module,
                     function = entry.function,
                     arity = entry.arity,
-                    "marked Rustler dirty BIF has no admitted companion or exact VM binding"
+                    "marked Rustler dirty BIF has no exact VM binding"
                 );
                 return dreamvm_error::NativeOutcome::Except(rust_panic_exception());
             };
