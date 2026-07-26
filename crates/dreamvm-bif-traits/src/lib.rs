@@ -277,9 +277,9 @@ pub trait ExportLookup: Send + Sync {
 /// methods.
 ///
 /// The implementation owns atom admission and active-code lookup. It exposes
-/// neither a process identity nor the general C NIF environment surface, so
-/// the same capability can be passed to a module-load callback without
-/// fabricating a caller.
+/// neither a process identity nor the general C NIF environment surface.
+/// Module-load callbacks combine it with their real caller through
+/// [`NifLoadProcessEnv`].
 ///
 /// This is Rustler compatibility plumbing, not a preferred DREAM-native codec
 /// API. Native BIFs should accept typed arguments through `dreamvm-nif`.
@@ -299,8 +299,9 @@ pub trait NifExternalTermDecoder {
 /// environments.
 ///
 /// Reference identity belongs to the VM, not to a calling process. Keeping
-/// this capability separate from [`EnvOps`] lets a module-load callback mint a
-/// term without fabricating process authority or gaining atom-table access.
+/// this operation separate from [`EnvOps`] lets a callback mint a term without
+/// gaining the general process environment; module load combines it with the
+/// bounded real-caller capability in [`NifLoadProcessEnv`].
 ///
 /// This is Rustler compatibility plumbing, not a preferred DREAM-native API.
 /// Native BIFs should mint references through [`EnvOps::make_ref`].
@@ -308,6 +309,40 @@ pub trait NifExternalTermDecoder {
 pub trait NifReferenceMint {
     /// Mint one reference in the VM's canonical reference space.
     fn make_ref(&mut self) -> Ref;
+}
+
+/// Narrow process-bound environment for a Rustler module-load callback.
+///
+/// OTP runs a NIF library's `load` callback through `erts_pre_nif` with the
+/// real process that called `load_nif/2`. This capability preserves that
+/// process identity and the small set of high-level Rustler operations which
+/// depend on it without exposing [`EnvOps`], a process table, or an ambient
+/// current VM. Destructor and resource-`down` callbacks use a different
+/// process-independent environment and must not reuse this seam.
+///
+/// The reference and external-term supertraits keep the already-shipped
+/// initialization operations in the same exact-VM capability. This is
+/// Rustler compatibility plumbing, not a DREAM-native callback API.
+#[doc(hidden)]
+pub trait NifLoadProcessEnv: NifReferenceMint + NifExternalTermDecoder {
+    /// Return the process that called `load_nif/2`.
+    fn self_pid(&self) -> Pid;
+    /// Return the VM identity that binds retained Rustler local pids.
+    fn local_pid_domain(&mut self) -> LocalPidDomain;
+    /// Admit one UTF-8 atom name into this VM.
+    fn intern_atom(&mut self, name: &str) -> Result<Term, Exception>;
+    /// Admit one Latin-1 atom name into this VM.
+    fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<Atom, Exception>;
+    /// Look up a Latin-1 atom without admitting it.
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom>;
+    /// Normalize a pid owned by this VM and reject a foreign or remote pid.
+    fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid>;
+    /// Observe whether a local process is alive.
+    fn is_process_alive(&mut self, pid: &Pid) -> bool;
+    /// Resolve a process-only local registered name.
+    fn whereis(&mut self, name: &Atom) -> Option<Pid>;
+    /// Deliver through exact Rustler `enif_send` process-call semantics.
+    fn nif_send(&mut self, target: &Pid, msg: Term) -> bool;
 }
 
 /// Hooks process-aware and higher-order native code invokes on per-process

@@ -28,6 +28,7 @@ static LOAD_TIMESLICE_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static LOAD_ETF_OK: AtomicBool = AtomicBool::new(false);
 static LOAD_SERDE_OK: AtomicBool = AtomicBool::new(false);
 static LOAD_REFERENCE_OK: AtomicBool = AtomicBool::new(false);
+static LOAD_PROCESS_ENV_OK: AtomicBool = AtomicBool::new(false);
 // 0 = callback not called, 1 = scheduler context, 2 = unmanaged context.
 // A boolean could not distinguish an omitted callback from a false result.
 static LOAD_THREAD_CONTEXT: AtomicUsize = AtomicUsize::new(0);
@@ -82,9 +83,9 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         return false;
     };
     LOAD_INFO.store(load_info, Ordering::Relaxed);
-    let serde_init_ok = rustler::serde::to_term(env, "init-serde")
-        .and_then(rustler::serde::from_term::<String>)
-        .is_ok_and(|decoded| decoded == "init-serde");
+    let serde_init_ok = rustler::serde::to_term(env, Ok::<u64, String>(17))
+        .and_then(rustler::serde::from_term::<Result<u64, String>>)
+        .is_ok_and(|decoded| decoded == Ok(17));
     LOAD_SERDE_OK.store(serde_init_ok, Ordering::Relaxed);
     let first_reference = env.make_ref();
     let second_reference = env.make_ref();
@@ -93,6 +94,43 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         && Reference::try_from(rustler::Term::from(first_reference))
             .is_ok_and(|decoded| decoded == first_reference);
     LOAD_REFERENCE_OK.store(reference_init_ok, Ordering::Relaxed);
+
+    let caller = env.pid();
+    let caller_codec_ok = caller
+        .encode(env)
+        .decode::<LocalPid>()
+        .is_ok_and(|pid| pid == caller);
+    let caller_alive = caller.clone().is_alive(env);
+    let direct_lookup_ok = env
+        .whereis_pid(caller.clone())
+        .is_some_and(|pid| pid == caller && pid.is_alive(env));
+    let application_controller = Atom::from_str(env, "application_controller")
+        .ok()
+        .and_then(|name| env.whereis_pid(name));
+    let name_lookup_ok = application_controller.is_some_and(|pid| pid.is_alive(env));
+    let atom_ok = Atom::from_str(env, "ported_nif_init_process_env")
+        .and_then(|created| {
+            Atom::try_from_bytes(env, b"ported_nif_init_process_env")
+                .map(|existing| existing == Some(created))
+        })
+        .unwrap_or(false);
+    let error_tuple_ok = env
+        .error_tuple("init-process")
+        .decode::<(Atom, String)>()
+        .is_ok_and(|(tag, reason)| {
+            tag == rustler::types::atom::error() && reason == "init-process"
+        });
+    let send_ok = env
+        .send(&caller, ("ported_nif_init_process_env", 23_i64))
+        .is_ok();
+    let process_env_ok = caller_codec_ok
+        && caller_alive
+        && direct_lookup_ok
+        && name_lookup_ok
+        && atom_ok
+        && error_tuple_ok
+        && send_ok;
+    LOAD_PROCESS_ENV_OK.store(process_env_ok, Ordering::Relaxed);
 
     // Rustler registers inventory resources before calling this function. OTP
     // treats an exact repeated CREATE as idempotent, while the register=false
@@ -118,11 +156,15 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         .all(|passed| passed);
     LOAD_ETF_OK.store(load_etf_ok, Ordering::Relaxed);
     let registration_and_thread_ok = manual_registered && is_scheduler_thread;
-    registration_and_thread_ok && load_etf_ok && serde_init_ok && reference_init_ok
+    registration_and_thread_ok
+        && load_etf_ok
+        && serde_init_ok
+        && reference_init_ok
+        && process_env_ok
 }
 
 #[rustler::nif]
-fn init_report(env: rustler::Env<'_>) -> (i64, bool, bool, bool, i64, bool, bool) {
+fn init_report(env: rustler::Env<'_>) -> (i64, bool, bool, bool, i64, bool, (bool, bool)) {
     let load_conversions_ok =
         LOAD_SERDE_OK.load(Ordering::Relaxed) && LOAD_REFERENCE_OK.load(Ordering::Relaxed);
     let init_export = export_etf(
@@ -137,7 +179,10 @@ fn init_report(env: rustler::Env<'_>) -> (i64, bool, bool, bool, i64, bool, bool
         LOAD_TIMESLICE_EXHAUSTED.load(Ordering::Relaxed),
         LOAD_THREAD_CONTEXT.load(Ordering::Relaxed) as i64,
         LOAD_ETF_OK.load(Ordering::Relaxed),
-        load_conversions_ok && env.binary_to_term(&init_export).is_some(),
+        (
+            load_conversions_ok && env.binary_to_term(&init_export).is_some(),
+            LOAD_PROCESS_ENV_OK.load(Ordering::Relaxed),
+        ),
     )
 }
 

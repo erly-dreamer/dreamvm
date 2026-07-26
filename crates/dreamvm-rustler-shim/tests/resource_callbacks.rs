@@ -152,10 +152,26 @@ impl NativeLoadTimeslice for TestTimeslice {
     }
 }
 
-#[derive(Default)]
-struct TestExternalTermDecoder;
+struct TestLoadProcess {
+    domain: dreamvm_bif_traits::LocalPidDomain,
+    caller: erly_symbols::Pid,
+}
 
-impl rustler::__private::bif_traits::NifExternalTermDecoder for TestExternalTermDecoder {
+impl Default for TestLoadProcess {
+    fn default() -> Self {
+        Self {
+            domain: dreamvm_bif_traits::LocalPidDomain::new(),
+            caller: erly_symbols::Pid::new(
+                erly_symbols::Atom::known("resource-callbacks@localhost"),
+                1,
+                0,
+                0,
+            ),
+        }
+    }
+}
+
+impl rustler::__private::bif_traits::NifExternalTermDecoder for TestLoadProcess {
     fn decode_nif_external_term(
         &mut self,
         _data: &[u8],
@@ -165,9 +181,7 @@ impl rustler::__private::bif_traits::NifExternalTermDecoder for TestExternalTerm
     }
 }
 
-struct TestReferenceMint;
-
-impl rustler::__private::bif_traits::NifReferenceMint for TestReferenceMint {
+impl rustler::__private::bif_traits::NifReferenceMint for TestLoadProcess {
     fn make_ref(&mut self) -> erly_symbols::Ref {
         erly_symbols::Ref::new(
             erly_symbols::Atom::known("resource-callbacks@localhost"),
@@ -178,19 +192,61 @@ impl rustler::__private::bif_traits::NifReferenceMint for TestReferenceMint {
     }
 }
 
+impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
+    fn self_pid(&self) -> erly_symbols::Pid {
+        self.caller.clone()
+    }
+
+    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.domain.clone()
+    }
+
+    fn intern_atom(&mut self, name: &str) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+        erly_symbols::Atom::from_utf8(name.as_bytes())
+            .map(dreamvm_term::Term::atom)
+            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+    }
+
+    fn intern_atom_latin1(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+        erly_symbols::Atom::from_latin1(bytes)
+            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+    }
+
+    fn existing_atom_latin1(&mut self, _bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        None
+    }
+
+    fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        (pid.node() == self.caller.node()).then(|| pid.clone())
+    }
+
+    fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+        pid == &self.caller
+    }
+
+    fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        None
+    }
+
+    fn nif_send(&mut self, _target: &erly_symbols::Pid, _msg: dreamvm_term::Term) -> bool {
+        false
+    }
+}
+
 #[test]
 fn manual_registration_rejects_callbacks_without_poisoning_a_plain_retry() {
     assert!(std::mem::needs_drop::<ManualPlain>());
     let callback_errors_seen = Cell::new(0);
     let mut transaction = NativeResourceTransaction::new("module", "owner");
     let mut timeslice = TestTimeslice;
-    let mut references = TestReferenceMint;
-    let mut external_term = TestExternalTermDecoder;
+    let mut process = TestLoadProcess::default();
     let loaded = rustler::__private::run_init_callback(
         &mut transaction,
         &mut timeslice,
-        &mut references,
-        &mut external_term,
+        &mut process,
         rustler::__private::term::Term::nil(),
         |env, _load_info| {
             callback_errors_seen.set(

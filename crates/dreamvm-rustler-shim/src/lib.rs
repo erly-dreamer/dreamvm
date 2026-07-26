@@ -73,6 +73,12 @@
 //! cancellation is not retrofitted into it. Calling the generated shim
 //! directly remains synchronous and authority-free, so VM-dependent
 //! operations fail loudly outside admitted runtime dispatch.
+//! The optional module-load callback runs in a private term arena bound to the
+//! real process which called `load_nif/2`, matching OTP's `erts_pre_nif`
+//! setup. It can use caller/local-pid inspection, atoms, references, portable
+//! ETF, registered-process lookup, and local-pid send. Destructor and resource
+//! `down` callbacks use a different process-independent environment and are
+//! not implied by this load-only support.
 //!
 //! With the `serde` Cargo feature, `SerdeTerm` and the `serde` module provide
 //! Rustler 0.37.4's high-level conversion table; the `big_integer` feature
@@ -430,11 +436,10 @@ impl<'call> Term<'call> {
 /// live call arena used by the documented term helpers and the scheduling
 /// capability needed by [`schedule::consume_timeslice`]. The `#[nif]` macro
 /// constructs it for one call; application code cannot construct or retain one.
-/// Fresh reference creation is supported in ordinary process calls,
-/// admitted dirty calls, and module-load callbacks. Caller identity, local-pid
-/// codecs/liveness, and registered-process lookup are available in ordinary
-/// and admitted dirty calls. Same-VM [`LocalPid`] delivery through
-/// [`Env::send`] is available in ordinary and admitted dirty process calls.
+/// Fresh reference creation, caller identity, local-pid codecs/liveness,
+/// registered-process lookup, and same-VM [`LocalPid`] delivery through
+/// [`Env::send`] are supported in ordinary process calls, admitted dirty
+/// calls, and module-load callbacks.
 /// General send targets, arbitrary term construction, and the remaining
 /// Rustler `Env` verbs are not supported.
 #[derive(Clone, Copy)]
@@ -558,14 +563,15 @@ impl<'call> Env<'call> {
 
     /// Return the pid of the process executing this NIF call.
     ///
-    /// Normal calls read the live process environment. An admitted dirty call
-    /// carries the same caller identity into its worker-local environment.
-    /// Module-load and direct off-slot environments have no caller.
+    /// Normal calls and module-load callbacks read the live process
+    /// environment. An admitted dirty call carries the same caller identity
+    /// into its worker-local environment. A direct off-slot shim call has no
+    /// caller.
     ///
     /// # Panics
     ///
-    /// Panics at the shim boundary when called from a module-load or direct
-    /// off-slot environment rather than fabricating an identity.
+    /// Panics at the shim boundary when called from a direct off-slot
+    /// environment rather than fabricating an identity.
     #[inline]
     pub fn pid(self) -> LocalPid {
         let process = self.process_capability();
@@ -638,8 +644,8 @@ impl<'call> Env<'call> {
     /// an atom is resolved through the VM's process-only name registry and is
     /// returned only while the selected local process is live. Missing/dead
     /// names, names registered to ports, and other term shapes return `None`.
-    /// This operation requires a scheduled normal or admitted dirty process
-    /// Env.
+    /// This operation requires a scheduled normal, admitted dirty, or
+    /// module-load process Env.
     ///
     /// # Panics
     ///
@@ -650,9 +656,8 @@ impl<'call> Env<'call> {
     #[inline]
     pub fn whereis_pid(self, name_or_pid: impl Encoder) -> Option<LocalPid> {
         // Acquire this before inspecting the term so every input shape obeys
-        // the same scheduled-process Env boundary. In particular, load and
-        // direct off-slot environments must not turn a non-atom into a silent
-        // `None`.
+        // the same process-bound Env boundary. In particular, a direct
+        // off-slot environment must not turn a non-atom into a silent `None`.
         let process = self.process_capability();
         let name_or_pid = name_or_pid.encode(self);
         if name_or_pid.is_pid() {
@@ -667,7 +672,8 @@ impl<'call> Env<'call> {
             .then(|| LocalPid::bound(pid, process.local_pid_domain()))
     }
 
-    /// Send a message to a local process from this normal or dirty NIF call.
+    /// Send a message to a local process from this normal, dirty, or
+    /// module-load NIF environment.
     ///
     /// The message is encoded in this call's environment. `Err(SendError)` is
     /// returned when the retained pid belongs to another DREAM VM, when the
@@ -677,16 +683,16 @@ impl<'call> Env<'call> {
     #[inline]
     pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), crate::env::SendError> {
         // D2-process queries do not grant D2-process effects. Gate before
-        // encoding so an unsupported dirty/load send cannot admit atoms,
+        // encoding so an unsupported off-slot send cannot admit atoms,
         // allocate resources, or run application encoder side effects.
         let send = self
             .send
-            .expect("Rustler Env::send requires an admitted normal or dirty process NIF call");
-        let message = message.encode(self);
+            .expect("Rustler Env::send requires an admitted process-bound NIF environment");
         let domain = send.local_pid_domain();
         if !pid.belongs_to(&domain) {
             return Err(SendError);
         }
+        let message = message.encode(self);
         send.nif_send(&pid.0, message.raw().clone())
             .then_some(())
             .ok_or(SendError)
@@ -961,8 +967,7 @@ impl SendCapability for DirtyTimeslice<'_> {
 
 struct InitTimeslice<'capability> {
     capability: RefCell<&'capability mut dyn dreamvm_resources::NativeLoadTimeslice>,
-    references: RefCell<&'capability mut dyn dreamvm_bif_traits::NifReferenceMint>,
-    external_term: RefCell<&'capability mut dyn dreamvm_bif_traits::NifExternalTermDecoder>,
+    process: RefCell<&'capability mut dyn dreamvm_bif_traits::NifLoadProcessEnv>,
 }
 
 impl TimesliceCapability for InitTimeslice<'_> {
@@ -973,7 +978,7 @@ impl TimesliceCapability for InitTimeslice<'_> {
 
     #[inline]
     fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
-        self.external_term
+        self.process
             .borrow_mut()
             .decode_nif_external_term(data, safe)
     }
@@ -982,7 +987,64 @@ impl TimesliceCapability for InitTimeslice<'_> {
 impl ReferenceCapability for InitTimeslice<'_> {
     #[inline]
     fn make_ref(&self) -> erly_symbols::Ref {
-        self.references.borrow_mut().make_ref()
+        self.process.borrow_mut().make_ref()
+    }
+}
+
+impl ProcessCapability for InitTimeslice<'_> {
+    #[inline]
+    fn pid(&self) -> erly_symbols::Pid {
+        self.process.borrow().self_pid()
+    }
+
+    #[inline]
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.process.borrow_mut().local_pid_domain()
+    }
+
+    #[inline]
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        self.process.borrow_mut().whereis(name)
+    }
+
+    #[inline]
+    fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+        self.process.borrow_mut().intern_atom(name).map_err(|_| ())
+    }
+
+    #[inline]
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+        self.process
+            .borrow_mut()
+            .intern_atom_latin1(bytes)
+            .map_err(|_| ())
+    }
+
+    #[inline]
+    fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.process.borrow_mut().existing_atom_latin1(bytes)
+    }
+
+    #[inline]
+    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        self.process.borrow_mut().canonical_local_pid(pid)
+    }
+
+    #[inline]
+    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+        self.process.borrow_mut().is_process_alive(pid)
+    }
+}
+
+impl SendCapability for InitTimeslice<'_> {
+    #[inline]
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.process.borrow_mut().local_pid_domain()
+    }
+
+    #[inline]
+    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+        self.process.borrow_mut().nif_send(target, msg)
     }
 }
 
@@ -1999,7 +2061,7 @@ pub mod __private {
     #[doc(hidden)]
     pub mod bif_traits {
         pub use dreamvm_bif_traits::{
-            EnvBifRegistration, EnvOps, NifExternalTermDecoder, NifReferenceMint,
+            EnvBifRegistration, EnvOps, NifExternalTermDecoder, NifLoadProcessEnv, NifReferenceMint,
         };
 
         /// Scheduler marker installed around Rustler-authored calls.
@@ -2114,25 +2176,24 @@ pub mod __private {
     }
 
     /// Run a Rustler `init!` load callback against one private resource
-    /// transaction and a fresh term arena.
+    /// transaction, the real `load_nif/2` caller, and a fresh term arena.
     ///
     /// The callback receives the exact second argument of `load_nif/2`.
     /// Panics are contained here and become a load veto, matching Rustler's
-    /// native callback boundary. The code server lock is not involved in this
-    /// function.
+    /// native callback boundary. The caller capability is bounded to the
+    /// callback and exposes neither `EnvOps` nor a process table. The code
+    /// server lock is not involved in this function.
     #[doc(hidden)]
     pub fn run_init_callback(
         transaction: &mut dreamvm_resources::NativeResourceTransaction,
         timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
-        references: &mut dyn dreamvm_bif_traits::NifReferenceMint,
-        external_term: &mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
+        process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
         load_info: super::RawTerm,
         callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
     ) -> bool {
         let timeslice = super::InitTimeslice {
             capability: std::cell::RefCell::new(timeslice),
-            references: std::cell::RefCell::new(references),
-            external_term: std::cell::RefCell::new(external_term),
+            process: std::cell::RefCell::new(process),
         };
         let registration = super::InitRegistration {
             transaction: std::cell::RefCell::new(transaction),
@@ -2162,8 +2223,8 @@ pub mod __private {
                                         registration: Some(capabilities.1),
                                         reference: Some(capabilities.2),
                                         vm: None,
-                                        process: None,
-                                        send: None,
+                                        process: Some(&timeslice),
+                                        send: Some(&timeslice),
                                         scope: Some(scope),
                                         call_id: std::marker::PhantomData,
                                     };
@@ -3286,6 +3347,117 @@ mod tests {
         }
     }
 
+    struct TestInitProcess<'decoder> {
+        references: TestReferenceMint,
+        external_term: &'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
+        caller: erly_symbols::Pid,
+        domain: dreamvm_bif_traits::LocalPidDomain,
+        admitted: std::collections::HashSet<String>,
+        live: std::collections::HashSet<erly_symbols::Pid>,
+        names: std::collections::HashMap<erly_symbols::Atom, erly_symbols::Pid>,
+        sent: Vec<(erly_symbols::Pid, RawTerm)>,
+    }
+
+    impl<'decoder> TestInitProcess<'decoder> {
+        fn new(
+            external_term: &'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
+        ) -> Self {
+            let caller = erly_symbols::Pid::new(
+                erly_symbols::Atom::known("init-ref-test@localhost"),
+                1,
+                0,
+                0,
+            );
+            Self {
+                references: TestReferenceMint::default(),
+                external_term,
+                caller: caller.clone(),
+                domain: dreamvm_bif_traits::LocalPidDomain::new(),
+                admitted: std::collections::HashSet::new(),
+                live: std::collections::HashSet::from([caller]),
+                names: std::collections::HashMap::new(),
+                sent: Vec::new(),
+            }
+        }
+
+        fn add_named_process(&mut self, name: &str, id: u32) -> erly_symbols::Pid {
+            let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom");
+            self.admitted.insert(name.to_owned());
+            let pid = erly_symbols::Pid::new(self.caller.node().clone(), id, 0, 0);
+            self.live.insert(pid.clone());
+            self.names.insert(atom, pid.clone());
+            pid
+        }
+    }
+
+    impl dreamvm_bif_traits::NifReferenceMint for TestInitProcess<'_> {
+        fn make_ref(&mut self) -> erly_symbols::Ref {
+            self.references.make_ref()
+        }
+    }
+
+    impl dreamvm_bif_traits::NifExternalTermDecoder for TestInitProcess<'_> {
+        fn decode_nif_external_term(
+            &mut self,
+            data: &[u8],
+            safe: bool,
+        ) -> Option<(RawTerm, usize)> {
+            self.external_term.decode_nif_external_term(data, safe)
+        }
+    }
+
+    impl dreamvm_bif_traits::NifLoadProcessEnv for TestInitProcess<'_> {
+        fn self_pid(&self) -> erly_symbols::Pid {
+            self.caller.clone()
+        }
+
+        fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+            self.domain.clone()
+        }
+
+        fn intern_atom(&mut self, name: &str) -> Result<RawTerm, dreamvm_error::Exception> {
+            let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
+                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())?;
+            self.admitted.insert(name.to_owned());
+            Ok(RawTerm::atom(atom))
+        }
+
+        fn intern_atom_latin1(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+            let atom = erly_symbols::Atom::from_latin1(bytes)
+                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())?;
+            self.admitted.insert(atom.as_str().to_owned());
+            Ok(atom)
+        }
+
+        fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+            let atom = erly_symbols::Atom::from_latin1(bytes).ok()?;
+            self.admitted.contains(atom.as_str()).then_some(atom)
+        }
+
+        fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+            (pid.node() == self.caller.node()).then(|| pid.clone())
+        }
+
+        fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+            self.live.contains(pid)
+        }
+
+        fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+            self.names.get(name).cloned()
+        }
+
+        fn nif_send(&mut self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+            if !self.live.contains(&self.caller) || !self.live.contains(target) {
+                return false;
+            }
+            self.sent.push((target.clone(), msg));
+            true
+        }
+    }
+
     #[derive(Default)]
     struct TestExternalTermDecoder {
         safe_flags: Vec<bool>,
@@ -3348,16 +3520,15 @@ mod tests {
 
     #[allow(unsafe_code)]
     #[test]
-    fn init_callback_receives_load_info_registration_timeslice_and_references() {
+    fn init_callback_receives_load_info_registration_timeslice_and_process_env() {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
-        let mut references = TestReferenceMint::default();
         let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
         let loaded = __private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut references,
-            &mut external_term,
+            &mut process,
             RawTerm::int(42),
             |env, load_info| {
                 assert!(thread::is_scheduler_thread());
@@ -3382,7 +3553,8 @@ mod tests {
         assert!(loaded);
         assert!(!thread::is_scheduler_thread());
         assert_eq!(timeslice.consumed, vec![17]);
-        assert_eq!(references.next, 3);
+        assert_eq!(process.references.next, 3);
+        drop(process);
         assert_eq!(external_term.safe_flags, vec![true, false]);
         assert!(
             transaction
@@ -3440,11 +3612,11 @@ mod tests {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |_env, _load_info| panic!("load callback panic"),
         ));
@@ -3456,11 +3628,11 @@ mod tests {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
         assert!(__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |env, _load_info| {
                 let _discarded = f32::NAN.encode(env);
@@ -3503,13 +3675,13 @@ mod tests {
             dreamvm_resources::NativeResourceTransaction::new("mod", "attempt-owner");
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
 
         let loaded = with_loaded_resource_call(Some(outer_capability), || {
             let loaded = __private::run_init_callback(
                 &mut rejected,
                 &mut timeslice,
-                &mut TestReferenceMint::default(),
-                &mut external_term,
+                &mut process,
                 RawTerm::nil(),
                 |env, _load_info| {
                     env.register::<InitAllocationProbe>().unwrap();
@@ -3561,8 +3733,7 @@ mod tests {
         assert!(__private::run_init_callback(
             &mut subsequent,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |env, _load_info| {
                 env.register::<InitAllocationProbe>().unwrap();
@@ -3604,11 +3775,11 @@ mod tests {
             .is_none()
         );
 
+        let mut process = TestInitProcess::new(&mut external_term);
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |env, _load_info| {
                 env.register::<InitResource>().unwrap();
@@ -3616,6 +3787,7 @@ mod tests {
                 false
             },
         ));
+        drop(process);
 
         assert!(
             dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
@@ -3648,11 +3820,11 @@ mod tests {
             .is_none()
         );
 
+        let mut process = TestInitProcess::new(&mut external_term);
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |env, _load_info| {
                 env.register::<InitResource>().unwrap();
@@ -3660,6 +3832,7 @@ mod tests {
                 panic!("load callback panic after trusted decode")
             },
         ));
+        drop(process);
 
         assert!(
             dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
@@ -3688,7 +3861,7 @@ mod tests {
     }
 
     #[test]
-    fn whereis_pid_is_loudly_gated_in_unadmitted_dirty_and_init_environments() {
+    fn whereis_pid_is_loudly_gated_in_unadmitted_dirty_environments() {
         let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
             __private::NifReturned::BadArg
@@ -3698,40 +3871,91 @@ mod tests {
             dirty.value.as_atom().unwrap().atom().as_str(),
             "nif_panicked"
         );
+    }
 
+    #[test]
+    fn process_bound_init_env_supports_atoms_pids_liveness_names_and_error_tuple() {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
-        assert!(!__private::run_init_callback(
+        let mut process = TestInitProcess::new(&mut external_term);
+        let caller = process.caller.clone();
+        let named = process.add_named_process("init_receiver", 2);
+        let foreign_domain = dreamvm_bif_traits::LocalPidDomain::new();
+
+        assert!(__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |env, _load_info| {
-                let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
+                let self_pid = env.pid();
+                assert_eq!(self_pid.0, caller);
+                assert!(self_pid.clone().is_alive(env));
+                assert_eq!(self_pid.encode(env).decode::<LocalPid>().unwrap(), self_pid);
+
+                let created = Atom::from_str(env, "init_atom_ÿ").unwrap();
+                assert_eq!(created.as_str(), "init_atom_ÿ");
+                assert_eq!(
+                    Atom::try_from_bytes(env, b"init_atom_\xff")
+                        .unwrap()
+                        .unwrap(),
+                    created
+                );
+                assert_eq!(
+                    created.clone().encode(env).decode::<Atom>().unwrap(),
+                    created
+                );
+
+                let named_pid = env
+                    .whereis_pid(Atom::from_name("init_receiver").unwrap())
+                    .unwrap();
+                assert_eq!(named_pid.0, named);
+                assert!(env.is_process_alive(named_pid.clone()));
+                assert_eq!(env.whereis_pid(named_pid.clone()).unwrap(), named_pid);
+                assert!(
+                    env.whereis_pid(Atom::from_name("init_missing").unwrap())
+                        .is_none()
+                );
+                assert!(env.whereis_pid(42_i64).is_none());
+
+                let foreign = LocalPid::bound(caller.clone(), foreign_domain);
+                assert!(!env.is_process_alive(foreign));
+
+                let error = env.error_tuple("reason");
+                let fields = error.raw().as_tuple().expect("error tuple");
+                assert_eq!(fields[0].as_atom().unwrap().atom().as_str(), "error");
+                assert_eq!(fields[1].as_binary(), Some(b"reason".as_slice()));
                 true
             },
         ));
+    }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn process_bound_init_env_supports_atom_bearing_serde() {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
-        assert!(!__private::run_init_callback(
+        let mut process = TestInitProcess::new(&mut external_term);
+        assert!(__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |env, _load_info| {
-                let _ = env.whereis_pid(42_i64);
+                let term = crate::serde::to_term(env, Some(17_u64)).unwrap();
+                assert_eq!(
+                    crate::serde::from_term::<Option<u64>>(term).unwrap(),
+                    Some(17)
+                );
                 true
             },
         ));
     }
 
     #[test]
-    fn send_is_loudly_gated_before_encoding_in_dirty_and_init_environments() {
+    fn init_send_uses_exact_process_authority_and_rejects_foreign_pids_before_encoding() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -3744,13 +3968,13 @@ mod tests {
             }
         }
 
-        let pid = LocalPid::bound(
+        let foreign_pid = LocalPid::bound(
             erly_symbols::Pid::new(erly_symbols::Atom::known("nonode@nohost"), 1, 0, 0),
             dreamvm_bif_traits::LocalPidDomain::new(),
         );
         let dirty_encoded = Arc::new(AtomicBool::new(false));
         let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
-            let _ = env.send(&pid, ObservedEncoder(Arc::clone(&dirty_encoded)));
+            let _ = env.send(&foreign_pid, ObservedEncoder(Arc::clone(&dirty_encoded)));
             __private::NifReturned::BadArg
         })
         .expect_err("dirty process queries do not grant the send effect");
@@ -3766,16 +3990,74 @@ mod tests {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
-        assert!(!__private::run_init_callback(
+        let mut process = TestInitProcess::new(&mut external_term);
+        let target = process.add_named_process("init_send_target", 2);
+        let foreign = LocalPid::bound(target.clone(), dreamvm_bif_traits::LocalPidDomain::new());
+        let foreign_encoded = Arc::new(AtomicBool::new(false));
+        assert!(__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
-            &mut TestReferenceMint::default(),
-            &mut external_term,
+            &mut process,
             RawTerm::nil(),
             |env, _load_info| {
-                let _ = env.send(&pid, 1_i64);
+                let target = env
+                    .whereis_pid(Atom::from_name("init_send_target").unwrap())
+                    .unwrap();
+                assert!(env.send(&target, ("init", 1_i64)).is_ok());
+                assert!(
+                    env.send(&foreign, ObservedEncoder(Arc::clone(&foreign_encoded)))
+                        .is_err()
+                );
                 true
             },
         ));
+        assert!(!foreign_encoded.load(Ordering::SeqCst));
+        assert_eq!(process.sent.len(), 1);
+        assert_eq!(process.sent[0].0, target);
+        let sent = process.sent[0].1.as_tuple().expect("sent tuple");
+        assert_eq!(sent[0].as_binary(), Some(b"init".as_slice()));
+        assert_eq!(sent[1], RawTerm::int(1));
+    }
+
+    #[test]
+    fn init_send_side_effect_survives_callback_veto_and_panic() {
+        let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
+        let caller = process.caller.clone();
+
+        let mut vetoed = dreamvm_resources::NativeResourceTransaction::new("mod", "vetoed");
+        assert!(!__private::run_init_callback(
+            &mut vetoed,
+            &mut timeslice,
+            &mut process,
+            RawTerm::nil(),
+            |env, _load_info| {
+                let caller = env.pid();
+                env.send(&caller, "before-veto").unwrap();
+                false
+            },
+        ));
+
+        let mut panicked = dreamvm_resources::NativeResourceTransaction::new("mod", "panicked");
+        assert!(!__private::run_init_callback(
+            &mut panicked,
+            &mut timeslice,
+            &mut process,
+            RawTerm::nil(),
+            |env, _load_info| {
+                let caller = env.pid();
+                env.send(&caller, "before-panic").unwrap();
+                panic!("veto after send")
+            },
+        ));
+
+        assert_eq!(
+            process.sent,
+            vec![
+                (caller.clone(), RawTerm::binary(b"before-veto".to_vec())),
+                (caller, RawTerm::binary(b"before-panic".to_vec())),
+            ]
+        );
     }
 }

@@ -17,23 +17,102 @@ use crate::{AtomTableLowerer, ProcessBifCtx};
 
 use super::runtime_module_info::{extract_prepared_code_bytes, module_info_answer};
 
-struct RuntimeNifReferenceMint {
-    local_node: erly_symbols::Atom,
+/// The real `load_nif/2` caller projected to Rustler's narrow load-callback
+/// process capability.
+///
+/// OTP initializes the load callback's `ErlNifEnv` with the calling `Process`
+/// through `erts_pre_nif`. DREAM keeps the equivalent authority call-bounded:
+/// this adapter owns no registry and exposes neither `ProcessBifCtx` nor the
+/// general `EnvOps` surface.
+struct RuntimeNifLoadProcess<'env, 'ctx> {
+    caller: erly_symbols::Pid,
+    ctx: &'env mut ProcessBifCtx<'ctx>,
 }
 
-impl RuntimeNifReferenceMint {
-    fn new(local_node: erly_symbols::Atom) -> Self {
-        Self { local_node }
-    }
+fn mint_nif_reference(local_node: &erly_symbols::Atom) -> erly_symbols::Ref {
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    erly_symbols::Ref::new(local_node.clone(), 0, &[lo, hi, 0])
+        .expect("fresh initialization ref: valid node + counter words")
 }
 
-impl dreamvm_bif_traits::NifReferenceMint for RuntimeNifReferenceMint {
+impl dreamvm_bif_traits::NifReferenceMint for RuntimeNifLoadProcess<'_, '_> {
     fn make_ref(&mut self) -> erly_symbols::Ref {
-        let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-        erly_symbols::Ref::new(self.local_node.clone(), 0, &[lo, hi, 0])
-            .expect("fresh initialization ref: valid node + counter words")
+        mint_nif_reference(self.ctx.table.local_node())
     }
+}
+
+impl dreamvm_bif_traits::NifExternalTermDecoder for RuntimeNifLoadProcess<'_, '_> {
+    fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
+        dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(self.ctx, data, safe)
+    }
+}
+
+impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
+    fn self_pid(&self) -> erly_symbols::Pid {
+        self.caller.clone()
+    }
+
+    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.ctx.table.local_pid_domain()
+    }
+
+    fn intern_atom(&mut self, name: &str) -> Result<Term, Exception> {
+        self.ctx
+            .atom_table
+            .intern(name)
+            .map(Term::atom_indexed)
+            .map_err(|_| Exception::system_limit_no_interner())
+    }
+
+    fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<erly_symbols::Atom, Exception> {
+        self.ctx
+            .atom_table
+            .intern_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+            .map_err(|_| Exception::system_limit_no_interner())
+    }
+
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.ctx
+            .atom_table
+            .existing_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+    }
+
+    fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        self.ctx
+            .table
+            .canonical_local_pid(pid)
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+        self.ctx.table.is_alive_observed(pid)
+    }
+
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        let name = self.ctx.atom_table.existing(name.as_str())?;
+        match self.ctx.table.whereis_name(&name) {
+            Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+            Some(dreamvm_process::RegName::Port(_)) | None => None,
+        }
+    }
+
+    fn nif_send(&mut self, target: &erly_symbols::Pid, msg: Term) -> bool {
+        dreamvm_bif_erlang::trace::execute_nif_send(self.ctx.table, &self.caller, target, msg)
+    }
+}
+
+/// Caller state needed by code-loading BIFs.
+///
+/// Keep the exact process and code-generation identity together with the
+/// optional load-callback budget. These values describe one direct call and
+/// must not be reconstructed from ambient VM state.
+pub(crate) struct CodeLoadingCaller<'a> {
+    pub(crate) pid: &'a erly_symbols::Pid,
+    pub(crate) direct_module: Option<&'a DreamModule>,
+    pub(crate) timeslice: Option<&'a mut dyn dreamvm_resources::NativeLoadTimeslice>,
 }
 
 pub(crate) fn declared_etf_entries(
@@ -68,8 +147,7 @@ pub(crate) fn dispatch_code_loading_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
-    direct_caller: Option<&DreamModule>,
-    mut load_timeslice: Option<&mut dyn dreamvm_resources::NativeLoadTimeslice>,
+    mut caller: CodeLoadingCaller<'_>,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -538,7 +616,7 @@ pub(crate) fn dispatch_code_loading_bif(
             // OTP implements the direct form as an instruction so the caller's
             // exact code generation is available. The ordinary BIF stub exists
             // only to reject `apply(erlang, load_nif, ...)`.
-            let Some(caller) = direct_caller else {
+            let Some(direct_module) = caller.direct_module else {
                 return Some(Ok(load_nif_error(
                     "bad_lib",
                     "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
@@ -576,9 +654,9 @@ pub(crate) fn dispatch_code_loading_bif(
                 // code server owns whether this exact pending/current/old
                 // generation loaded it.
                 let lifecycle = match ctx.code_server.as_deref() {
-                    Some(server) => server.lock().unwrap().begin_module_nif_load(caller),
+                    Some(server) => server.lock().unwrap().begin_module_nif_load(direct_module),
                     None => {
-                        if nif_interception::module_interception(caller.name.atom().as_str())
+                        if nif_interception::module_interception(direct_module.name.atom().as_str())
                             .is_some()
                         {
                             ModuleNifLoadResult::UnknownGeneration
@@ -599,16 +677,16 @@ pub(crate) fn dispatch_code_loading_bif(
                                     return false;
                                 }
                                 match attempt.load_callback() {
-                                    Some(callback) => match load_timeslice.as_deref_mut() {
+                                    Some(callback) => match caller.timeslice.as_deref_mut() {
                                         Some(timeslice) => {
-                                            let mut references = RuntimeNifReferenceMint::new(
-                                                ctx.table.local_node().clone(),
-                                            );
+                                            let mut process = RuntimeNifLoadProcess {
+                                                caller: caller.pid.clone(),
+                                                ctx,
+                                            };
                                             callback(
                                                 &mut transaction,
                                                 timeslice,
-                                                &mut references,
-                                                ctx,
+                                                &mut process,
                                                 args[1].clone(),
                                             )
                                         }
@@ -637,7 +715,7 @@ pub(crate) fn dispatch_code_loading_bif(
                             load_nif_error("load", "Library load-call unsuccessful (1).")
                         }
                     }
-                    other => module_nif_load_response(other, caller.name.atom().as_str()),
+                    other => module_nif_load_response(other, direct_module.name.atom().as_str()),
                 }
             };
             Some(Ok(response))
@@ -929,7 +1007,7 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RuntimeNifReferenceMint, charlist_to_string, load_nif_error, module_nif_load_response,
+        charlist_to_string, load_nif_error, mint_nif_reference, module_nif_load_response,
         nif_basename,
     };
     use dreamvm_code_server::ModuleNifLoadResult;
@@ -1064,9 +1142,8 @@ mod tests {
     #[test]
     fn initialization_reference_mint_uses_the_canonical_vm_shape() {
         let node = erly_symbols::Atom::known("init-ref-test@localhost");
-        let mut mint = RuntimeNifReferenceMint::new(node.clone());
-        let first = dreamvm_bif_traits::NifReferenceMint::make_ref(&mut mint);
-        let second = dreamvm_bif_traits::NifReferenceMint::make_ref(&mut mint);
+        let first = mint_nif_reference(&node);
+        let second = mint_nif_reference(&node);
 
         assert_eq!(first.node(), &node);
         assert_eq!(first.creation(), 0);

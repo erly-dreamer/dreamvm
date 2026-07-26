@@ -7904,18 +7904,11 @@ fn dispatch_runtime_bif(
             });
         }
     }
-    dispatch_erlang_runtime_bif(
-        func_name,
-        arity,
-        args,
-        ctx,
-        bif_resolver,
-        caller.direct_module,
-        caller.timeslice,
-    )
-    .map(|result| RuntimeBifDispatch {
-        result,
-        extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
+    dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver, caller).map(|result| {
+        RuntimeBifDispatch {
+            result,
+            extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
+        }
     })
 }
 
@@ -7945,8 +7938,7 @@ fn dispatch_erlang_runtime_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
-    direct_caller: Option<&DreamModule>,
-    load_timeslice: Option<&mut dyn dreamvm_resources::NativeLoadTimeslice>,
+    caller: RuntimeBifCaller<'_>,
 ) -> Option<Result<Term, Exception>> {
     // Fan-out: try each sub-dispatcher in turn.
     // code-loading arms (module_loaded, check_process_code, get_module_info,
@@ -7957,8 +7949,11 @@ fn dispatch_erlang_runtime_bif(
         args,
         ctx,
         bif_resolver,
-        direct_caller,
-        load_timeslice,
+        dispatch::runtime_code_loading::CodeLoadingCaller {
+            pid: caller.pid,
+            direct_module: caller.direct_module,
+            timeslice: caller.timeslice,
+        },
     ) {
         return Some(r);
     }
