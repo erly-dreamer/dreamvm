@@ -52,6 +52,84 @@ fn heavy_sum(values: Vec<i64>) -> i64 {
     values.iter().sum()
 }
 
+static DIRTY_RESOURCE_IDENTITY_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DIRTY_RESOURCE_COMPLETION_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DIRTY_RESOURCE_BODY_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRTY_RESOURCE_BODY_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRTY_RESOURCE_BODY_FINISHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct DirtyResource {
+    value: std::sync::atomic::AtomicI64,
+}
+
+#[rustler::resource_impl(name = "shim-smoke-dirty-resource")]
+impl rustler::Resource for DirtyResource {}
+
+impl Drop for DirtyResource {
+    fn drop(&mut self) {
+        match self.value.load(std::sync::atomic::Ordering::SeqCst) {
+            41 => {
+                DIRTY_RESOURCE_IDENTITY_DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            99 => {
+                DIRTY_RESOURCE_COMPLETION_DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct OtherDirtyResource;
+
+#[rustler::resource_impl(name = "shim-smoke-other-dirty-resource")]
+impl rustler::Resource for OtherDirtyResource {}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_new(value: i64) -> rustler::ResourceArc<DirtyResource> {
+    rustler::ResourceArc::new(DirtyResource {
+        value: std::sync::atomic::AtomicI64::new(value),
+    })
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_read_owned(resource: rustler::ResourceArc<DirtyResource>) -> i64 {
+    resource.value.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_resource_read_borrowed(resource: &DirtyResource) -> i64 {
+    resource.value.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_echo(
+    resource: rustler::ResourceArc<DirtyResource>,
+) -> rustler::ResourceArc<DirtyResource> {
+    resource
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_resource_wrong_type(_resource: rustler::ResourceArc<OtherDirtyResource>) -> bool {
+    true
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_hold(
+    resource: rustler::ResourceArc<DirtyResource>,
+) -> rustler::ResourceArc<DirtyResource> {
+    DIRTY_RESOURCE_BODY_STARTED.store(true, std::sync::atomic::Ordering::Release);
+    while !DIRTY_RESOURCE_BODY_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    DIRTY_RESOURCE_BODY_FINISHED.store(true, std::sync::atomic::Ordering::Release);
+    resource
+}
+
 struct DirtyBorrowed<'a>(&'a [u8]);
 
 impl<'a> rustler::Decoder<'a> for DirtyBorrowed<'a> {
@@ -725,6 +803,276 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries for SmokeD
     > {
         Ok(None)
     }
+}
+
+fn dirty_resource_capability(
+    domain: &std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
+    local_node: &erly_symbols::Atom,
+) -> dreamvm_resources::LoadedResourceCallCapability {
+    let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
+        "Elixir.Shim.Smoke",
+        "dreamvm-rustler-shim-smoke",
+    );
+    transaction
+        .register(
+            dreamvm_resources::NativeResourceRegistration::new::<DirtyResource>()
+                .with_name("shim-smoke-dirty-resource"),
+        )
+        .unwrap();
+    transaction
+        .register(
+            dreamvm_resources::NativeResourceRegistration::new::<OtherDirtyResource>()
+                .with_name("shim-smoke-other-dirty-resource"),
+        )
+        .unwrap();
+    let resources = std::sync::Arc::new(
+        transaction
+            .finish()
+            .bind_to_domain(std::sync::Arc::clone(domain), "Elixir.Shim.Smoke"),
+    );
+    dreamvm_resources::LoadedResourceCallCapability::new(
+        "Elixir.Shim.Smoke",
+        resources,
+        local_node.clone(),
+    )
+}
+
+fn dirty_resource_table(local_node: &erly_symbols::Atom) -> dreamvm_bif_erlang::BifTable {
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+    table.bind_rustler_dirty_vm(
+        std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
+        std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
+        local_node.clone(),
+    );
+    table.bind_rustler_dirty_process_queries(
+        std::sync::Arc::new(SmokeDirtyProcessQueries {
+            local_node: local_node.clone(),
+        }),
+        dreamvm_bif_traits::LocalPidDomain::new(),
+    );
+    table
+}
+
+async fn complete_dirty_resource(
+    outcome: dreamvm_error::NativeOutcome,
+) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+    let dreamvm_error::NativeOutcome::Trap(completion) = outcome else {
+        panic!("an admitted dirty resource NIF must trap")
+    };
+    completion.await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
+    use std::sync::atomic::Ordering;
+
+    DIRTY_RESOURCE_IDENTITY_DROPS.store(0, Ordering::SeqCst);
+    let local_node = erly_symbols::Atom::known("dirty-resource@localhost");
+    let caller = erly_symbols::Pid::new(local_node.clone(), 17, 0, 0);
+    let domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
+    let capability = dirty_resource_capability(&domain, &local_node);
+    let table = dirty_resource_table(&local_node);
+
+    let constructor = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_new", 1)
+        .unwrap();
+    let resource = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        constructor,
+        &[dreamvm_term::Term::int(41)],
+        &caller,
+        capability.clone(),
+    ))
+    .await
+    .expect("dirty resource constructor succeeds");
+    let original_reference = resource
+        .as_reference()
+        .expect("Rustler resource term is a magic reference")
+        .clone();
+    assert!(resource.magic_payload().is_some());
+
+    for function in ["dirty_resource_read_owned", "dirty_resource_read_borrowed"] {
+        let bif = table.lookup("Elixir.Shim.Smoke", function, 1).unwrap();
+        let value = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+            bif,
+            std::slice::from_ref(&resource),
+            &caller,
+            capability.clone(),
+        ))
+        .await
+        .expect("dirty owned and borrowed resource decoders succeed");
+        assert_eq!(value.as_int(), Some(41));
+    }
+
+    let echo = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_echo", 1)
+        .unwrap();
+    let echoed = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        echo,
+        std::slice::from_ref(&resource),
+        &caller,
+        capability.clone(),
+    ))
+    .await
+    .expect("dirty resource echo succeeds");
+    assert_eq!(echoed.as_reference(), Some(&original_reference));
+    assert!(echoed.magic_payload().is_some());
+
+    let wrong = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_wrong_type", 1)
+        .unwrap();
+    let error = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        wrong,
+        std::slice::from_ref(&resource),
+        &caller,
+        capability,
+    ))
+    .await
+    .expect_err("wrong dirty resource type is badarg");
+    assert_eq!(
+        error.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("badarg")
+    );
+
+    drop(resource);
+    assert_eq!(DIRTY_RESOURCE_IDENTITY_DROPS.load(Ordering::SeqCst), 0);
+    drop(echoed);
+    assert_eq!(DIRTY_RESOURCE_IDENTITY_DROPS.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_resources_retain_old_generation_and_reject_replacement_or_foreign_vm() {
+    let local_node = erly_symbols::Atom::known("dirty-generation@localhost");
+    let caller = erly_symbols::Pid::new(local_node.clone(), 23, 0, 0);
+    let domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
+    let old = dirty_resource_capability(&domain, &local_node);
+    old.resources()
+        .open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+        .unwrap();
+    let table = dirty_resource_table(&local_node);
+    let constructor = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_new", 1)
+        .unwrap();
+    let reader = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_read_owned", 1)
+        .unwrap();
+    let resource = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        constructor,
+        &[dreamvm_term::Term::int(73)],
+        &caller,
+        old.clone(),
+    ))
+    .await
+    .unwrap();
+
+    old.resources().unlink_resource_types();
+    let replacement = dirty_resource_capability(&domain, &local_node);
+    replacement
+        .resources()
+        .open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+        .unwrap();
+
+    let value = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        reader,
+        std::slice::from_ref(&resource),
+        &caller,
+        old,
+    ))
+    .await
+    .expect("admitted old-generation worker retains exact identity after purge");
+    assert_eq!(value.as_int(), Some(73));
+
+    let replacement_error =
+        complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+            reader,
+            std::slice::from_ref(&resource),
+            &caller,
+            replacement,
+        ))
+        .await
+        .expect_err("replacement generation rejects old resource");
+    assert_eq!(
+        replacement_error
+            .value
+            .as_atom()
+            .map(|atom| atom.atom().as_str()),
+        Some("badarg")
+    );
+
+    let foreign_domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
+    let foreign = dirty_resource_capability(&foreign_domain, &local_node);
+    let foreign_error = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        reader,
+        std::slice::from_ref(&resource),
+        &caller,
+        foreign,
+    ))
+    .await
+    .expect_err("another DREAM VM rejects the resource");
+    assert_eq!(
+        foreign_error
+            .value
+            .as_atom()
+            .map(|atom| atom.atom().as_str()),
+        Some("badarg")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
+    use std::sync::atomic::Ordering;
+
+    DIRTY_RESOURCE_COMPLETION_DROPS.store(0, Ordering::SeqCst);
+    DIRTY_RESOURCE_BODY_STARTED.store(false, Ordering::Release);
+    DIRTY_RESOURCE_BODY_RELEASE.store(false, Ordering::Release);
+    DIRTY_RESOURCE_BODY_FINISHED.store(false, Ordering::Release);
+
+    let local_node = erly_symbols::Atom::known("dirty-drop@localhost");
+    let caller = erly_symbols::Pid::new(local_node.clone(), 29, 0, 0);
+    let domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
+    let capability = dirty_resource_capability(&domain, &local_node);
+    let table = dirty_resource_table(&local_node);
+    let constructor = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_new", 1)
+        .unwrap();
+    let resource = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        constructor,
+        &[dreamvm_term::Term::int(99)],
+        &caller,
+        capability.clone(),
+    ))
+    .await
+    .unwrap();
+    let hold = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_hold", 1)
+        .unwrap();
+    let dreamvm_error::NativeOutcome::Trap(completion) = table
+        .dispatch_for_process_with_loaded_resource(
+            hold,
+            std::slice::from_ref(&resource),
+            &caller,
+            capability,
+        )
+    else {
+        panic!("dirty resource hold must trap")
+    };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !DIRTY_RESOURCE_BODY_STARTED.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    drop(completion);
+    drop(resource);
+    assert_eq!(DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst), 0);
+
+    DIRTY_RESOURCE_BODY_RELEASE.store(true, Ordering::Release);
+    while !DIRTY_RESOURCE_BODY_FINISHED.load(Ordering::Acquire)
+        || DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst) == 0
+    {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

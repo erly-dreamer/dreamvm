@@ -355,7 +355,6 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
 
     let env_param = rustler_env_param(&user_fn)?;
     if schedule.is_dirty() {
-        validate_dirty_resource_shape(&user_fn)?;
         lower_dirty_semantic_call(&mut user_fn, env_param.as_ref())?;
         // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
         // body contract adds a trailing `token: CancelToken`. Synthesize and
@@ -430,74 +429,6 @@ fn is_rustler_env_type(ty: &Type) -> bool {
         ty,
         Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "Env")
     )
-}
-
-fn type_contains_named_path(ty: &Type, names: &[&str]) -> bool {
-    match ty {
-        Type::Array(array) => type_contains_named_path(&array.elem, names),
-        Type::BareFn(function) => {
-            function
-                .inputs
-                .iter()
-                .any(|input| type_contains_named_path(&input.ty, names))
-                || matches!(&function.output, ReturnType::Type(_, ty) if type_contains_named_path(ty, names))
-        }
-        Type::Group(group) => type_contains_named_path(&group.elem, names),
-        Type::Paren(paren) => type_contains_named_path(&paren.elem, names),
-        Type::Path(path) => {
-            path.path
-                .segments
-                .last()
-                .is_some_and(|segment| names.iter().any(|name| segment.ident == *name))
-                || path.path.segments.iter().any(|segment| {
-                    matches!(
-                    &segment.arguments,
-                    syn::PathArguments::AngleBracketed(arguments)
-                        if arguments.args.iter().any(|argument| match argument {
-                            syn::GenericArgument::Type(ty) => type_contains_named_path(ty, names),
-                            syn::GenericArgument::AssocType(binding) => {
-                                type_contains_named_path(&binding.ty, names)
-                            }
-                            _ => false,
-                        })
-                    )
-                })
-        }
-        Type::Ptr(pointer) => type_contains_named_path(&pointer.elem, names),
-        Type::Reference(reference) => type_contains_named_path(&reference.elem, names),
-        Type::Slice(slice) => type_contains_named_path(&slice.elem, names),
-        Type::Tuple(tuple) => tuple
-            .elems
-            .iter()
-            .any(|ty| type_contains_named_path(ty, names)),
-        _ => false,
-    }
-}
-
-/// Reject owned `ResourceArc` values on dirty call signatures. Resource terms
-/// depend on the normal call's exact VM and loaded module-generation
-/// capability, which a dirty worker cannot establish without weakening decode
-/// identity or destructor ownership.
-fn validate_dirty_resource_shape(user_fn: &ItemFn) -> syn::Result<()> {
-    const DIAGNOSTIC: &str = "dirty Rustler ResourceArc arguments and returns require DREAM's owned dirty resource-call capability; use `schedule = \"Normal\"` for now";
-
-    for input in &user_fn.sig.inputs {
-        let FnArg::Typed(param) = input else {
-            continue;
-        };
-        if is_rustler_env_type(&param.ty) {
-            continue;
-        }
-        if type_contains_named_path(&param.ty, &["ResourceArc"]) {
-            return Err(syn::Error::new_spanned(&param.ty, DIAGNOSTIC));
-        }
-    }
-
-    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_named_path(ty, &["ResourceArc"]))
-    {
-        return Err(syn::Error::new_spanned(&user_fn.sig.output, DIAGNOSTIC));
-    }
-    Ok(())
 }
 
 /// Move every normal NIF onto one raw-term process Env pole.

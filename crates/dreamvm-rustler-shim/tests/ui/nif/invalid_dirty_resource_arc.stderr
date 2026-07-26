@@ -1,5 +1,0 @@
-error: dirty Rustler ResourceArc arguments and returns require DREAM's owned dirty resource-call capability; use `schedule = "Normal"` for now
- --> tests/ui/nif/invalid_dirty_resource_arc.rs:6:19
-  |
-6 | fn read(_counter: rustler::ResourceArc<Counter>) -> u64 {
-  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

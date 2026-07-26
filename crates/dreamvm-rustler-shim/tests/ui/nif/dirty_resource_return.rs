@@ -7,6 +7,6 @@ fn make() -> rustler::ResourceArc<Counter> {
     rustler::ResourceArc::new(Counter)
 }
 
-rustler::init!("Elixir.InvalidDirtyResourceReturn");
+rustler::init!("Elixir.DirtyResourceReturn");
 
 fn main() {}

@@ -17,18 +17,18 @@ use crate::{Decoder, Encoder, Env, Error, NifResult, Resource, Term};
 /// not clone `T`, and [`Deref`] lends `&T`. Put a `Mutex`, `RwLock`, or atomic
 /// inside `T` when the resource needs mutation.
 ///
-/// Construction is available only while a normal NIF call from the resource's
-/// registered module generation is running. ERTS defines no supported resource
+/// Construction is available only while a normal or admitted dirty NIF call
+/// from the resource's registered module generation is running. ERTS defines no supported resource
 /// allocation behavior in its load/upgrade contexts; DREAM vetoes an attempted
 /// allocation in its Rustler load callback. Encoding may occur from any later
-/// normal call in the same DREAM VM. Decoding is stricter: the current module
+/// loaded-resource call in the same DREAM VM. Decoding is stricter: the current module
 /// generation must own the exact registered resource type.
 ///
 /// # Panics
 ///
-/// [`new`](Self::new) panics outside a scoped normal NIF call (including
+/// [`new`](Self::new) panics outside a scoped loaded-resource NIF call (including
 /// during DREAM's Rustler module-load callback), or when `T` was not registered
-/// by that exact module generation. Encoding panics outside a scoped normal
+/// by that exact module generation. Encoding panics outside such a scoped
 /// call or when the destination belongs to another DREAM VM.
 pub struct ResourceArc<T>
 where
@@ -175,7 +175,7 @@ where
 
 fn current_capability(operation: &str) -> LoadedResourceCallCapability {
     current_loaded_resource_call()
-        .unwrap_or_else(|| panic!("{operation} requires a scoped normal loaded-resource NIF call"))
+        .unwrap_or_else(|| panic!("{operation} requires a scoped loaded-resource NIF call"))
 }
 
 struct NativeResourceTermOwner(ErasedNativeResource);

@@ -118,11 +118,20 @@ pub trait RustlerDirtyProcessEffects: Send + Sync {
 pub struct RustlerDirtyDispatch<'dispatch> {
     vm: &'dispatch Arc<DirtyRustlerVm>,
     caller: Option<&'dispatch Pid>,
+    loaded_resource_call: Option<dreamvm_resources::LoadedResourceCallCapability>,
 }
 
 impl<'dispatch> RustlerDirtyDispatch<'dispatch> {
-    pub(crate) fn new(vm: &'dispatch Arc<DirtyRustlerVm>, caller: Option<&'dispatch Pid>) -> Self {
-        Self { vm, caller }
+    pub(crate) fn new(
+        vm: &'dispatch Arc<DirtyRustlerVm>,
+        caller: Option<&'dispatch Pid>,
+        loaded_resource_call: Option<dreamvm_resources::LoadedResourceCallCapability>,
+    ) -> Self {
+        Self {
+            vm,
+            caller,
+            loaded_resource_call,
+        }
     }
 }
 
@@ -344,6 +353,7 @@ where
 
     let vm = Arc::clone(dispatch.vm);
     let caller = dispatch.caller.cloned();
+    let loaded_resource_call = dispatch.loaded_resource_call;
     let blocking_pool = dreamvm_resources::blocking_pool::current();
     let worker = move || {
         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
@@ -351,9 +361,11 @@ where
             vm: &vm,
             caller: caller.as_ref(),
         };
-        dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| work(call_vm))
-            .map(|term| OffHeapTerm::detach(&term))
-            .map_err(OffHeapException::detach)
+        dreamvm_resources::with_loaded_resource_call(loaded_resource_call, || {
+            dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| work(call_vm))
+                .map(|term| OffHeapTerm::detach(&term))
+                .map_err(OffHeapException::detach)
+        })
     };
 
     let completion: WorkerFuture = match tokio::runtime::Handle::try_current() {

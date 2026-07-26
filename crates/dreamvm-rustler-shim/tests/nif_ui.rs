@@ -24,8 +24,8 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     #[cfg(not(feature = "serde"))]
     tests.compile_fail("tests/ui/nif/invalid_feature_absent_serde_term.rs");
     tests.pass("tests/ui/nif/dirty_result_atom.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_resource_arc.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_resource_return.rs");
+    tests.pass("tests/ui/nif/dirty_resource_arc.rs");
+    tests.pass("tests/ui/nif/dirty_resource_return.rs");
     tests.pass("tests/ui/nif/dirty_qualified_error.rs");
     tests.compile_fail("tests/ui/nif/invalid_env_later.rs");
     tests.compile_fail("tests/ui/nif/invalid_final_name.rs");

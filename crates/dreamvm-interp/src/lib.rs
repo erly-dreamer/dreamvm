@@ -8858,6 +8858,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
         outcome
     }
+
+    /// Dispatch one marked dirty Rustler BIF with the exact resource
+    /// generation resolved by the interpreter.
+    ///
+    /// This stays separate from [`Self::dispatch_bif`] so ordinary stateless
+    /// BIF traffic does not acquire resource-routing work or a wider call
+    /// shape.
+    fn dispatch_bif_with_loaded_resource(
+        &mut self,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        bif: BifRef,
+        args: &[Term],
+        loaded_resource_call: dreamvm_resources::LoadedResourceCallCapability,
+    ) -> NativeOutcome {
+        self.charge_raw_reductions(bif_table.reduction_cost(bif, args));
+        let outcome = with_caught_dispatch(|| {
+            bif_table.dispatch_for_process_with_loaded_resource(
+                bif,
+                args,
+                self.pid.inner(),
+                loaded_resource_call,
+            )
+        });
+        self.charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
+        outcome
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11482,6 +11508,10 @@ impl LoadedResourceCallRoute {
             ),
         }
     }
+
+    fn into_capability(self) -> dreamvm_resources::LoadedResourceCallCapability {
+        self.capability
+    }
 }
 
 /// Require both the exact Rustler module declaration and the native owner of
@@ -11495,6 +11525,26 @@ fn linked_resource_call_owner(
     let entry = process_bif_table.entry_view(idx)?;
     if entry.pole != dreamvm_error::BifCostPole::Env
         || entry.module != module
+        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+    {
+        return None;
+    }
+    let interception = dreamvm_code_server::nif_interception::module_interception(module)?;
+    (entry.native_impl == interception.native_impl).then_some(interception)
+}
+
+/// Require a marked Rustler dirty companion and the linked native owner of its
+/// stateless table slot before lending exact loaded-resource authority.
+fn linked_dirty_resource_call_owner(
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    bif: BifRef,
+    module: &str,
+) -> Option<&'static dreamvm_code_server::nif_interception::ModuleNifInterception> {
+    if !bif_table.is_rustler_dirty(bif) {
+        return None;
+    }
+    let entry = bif_table.entry_view(bif)?;
+    if entry.module != module
         || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
     {
         return None;
@@ -11554,6 +11604,31 @@ fn exact_loaded_resource_call_route(
     ))
 }
 
+/// Resolve exact-generation resource authority for a marked dirty Rustler
+/// companion invoked from one known loaded module generation.
+fn exact_dirty_loaded_resource_call_route(
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    bif: BifRef,
+    target: &DreamModule,
+    ctx: &ProcessBifCtx<'_>,
+) -> Option<LoadedResourceCallRoute> {
+    let interception =
+        linked_dirty_resource_call_owner(bif_table, bif, target.name.atom().as_str())?;
+    let local_node = ctx.table.local_node().clone();
+    let resources = {
+        let code_server = ctx.code_server.as_ref()?;
+        let code_server = code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        code_server.module_nif_resources(target)?
+    };
+    Some(LoadedResourceCallRoute::new(
+        interception,
+        resources,
+        local_node,
+    ))
+}
+
 /// Resolve a cross-module call against the code server's current generation.
 ///
 /// The module-table snapshot is deliberately not authoritative here: it may
@@ -11566,6 +11641,32 @@ fn current_loaded_resource_call_route(
     ctx: &ProcessBifCtx<'_>,
 ) -> Option<LoadedResourceCallRoute> {
     let interception = linked_resource_call_owner(process_bif_table, idx, module)?;
+    let module_atom = ctx.atom_table.by_name(interception.module)?;
+    let local_node = ctx.table.local_node().clone();
+    let resources = {
+        let code_server = ctx.code_server.as_ref()?;
+        let code_server = code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = code_server.lookup_current(module_atom.atom())?;
+        code_server.module_nif_resources(&target)?
+    };
+    Some(LoadedResourceCallRoute::new(
+        interception,
+        resources,
+        local_node,
+    ))
+}
+
+/// Resolve a cross-module dirty Rustler call against the code server's current
+/// generation.
+fn current_dirty_loaded_resource_call_route(
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    bif: BifRef,
+    module: &str,
+    ctx: &ProcessBifCtx<'_>,
+) -> Option<LoadedResourceCallRoute> {
+    let interception = linked_dirty_resource_call_owner(bif_table, bif, module)?;
     let module_atom = ctx.atom_table.by_name(interception.module)?;
     let local_node = ctx.table.local_node().clone();
     let resources = {
@@ -11596,6 +11697,22 @@ fn mfa_loaded_resource_call_route(
         exact_loaded_resource_call_route(process_bif_table, idx, executing, ctx)
     } else {
         current_loaded_resource_call_route(process_bif_table, idx, module, ctx)
+    }
+}
+
+/// Select exact executing-generation authority for a same-module dirty call
+/// and current target-generation authority for a cross-module call.
+fn mfa_dirty_loaded_resource_call_route(
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    bif: BifRef,
+    module: &str,
+    executing: &DreamModule,
+    ctx: &ProcessBifCtx<'_>,
+) -> Option<LoadedResourceCallRoute> {
+    if executing.name.atom().as_str() == module {
+        exact_dirty_loaded_resource_call_route(bif_table, bif, executing, ctx)
+    } else {
+        current_dirty_loaded_resource_call_route(bif_table, bif, module, ctx)
     }
 }
 
@@ -14856,6 +14973,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.dispatch_bif(self.bif_table, bif, args)
     }
 
+    fn dispatch_bif_with_loaded_resource(
+        &mut self,
+        bif: BifRef,
+        args: &[Term],
+        loaded_resource_call: LoadedResourceCallRoute,
+    ) -> NativeOutcome {
+        self.process.dispatch_bif_with_loaded_resource(
+            self.bif_table,
+            bif,
+            args,
+            loaded_resource_call.into_capability(),
+        )
+    }
+
     fn scale_bif_cost(raw: u32) -> u32 {
         raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
@@ -15030,7 +15161,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             outcome
         } else {
-            self.dispatch_bif(bif, &args)
+            let loaded_resource_call = self.proc_ctx.as_deref().and_then(|ctx| {
+                exact_dirty_loaded_resource_call_route(self.bif_table, bif, module, ctx)
+            });
+            match loaded_resource_call {
+                Some(route) => self.dispatch_bif_with_loaded_resource(bif, &args, route),
+                None => self.dispatch_bif(bif, &args),
+            }
         };
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -22602,7 +22739,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_ctx,
             );
         }
-        let dispatch_result = self.dispatch_bif(bif_ref, &args);
+        let loaded_resource_call = self.proc_ctx.as_deref().and_then(|ctx| {
+            mfa_dirty_loaded_resource_call_route(
+                self.bif_table,
+                bif_ref,
+                module_name,
+                &self.cur_module,
+                ctx,
+            )
+        });
+        let dispatch_result = match loaded_resource_call {
+            Some(route) => self.dispatch_bif_with_loaded_resource(bif_ref, &args, route),
+            None => self.dispatch_bif(bif_ref, &args),
+        };
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 self.process.x_regs[0] = result;

@@ -1,12 +1,12 @@
-//! Exact loaded-resource state for one synchronous linked-native call.
+//! Exact loaded-resource state for one linked-native call.
 //!
-//! The state here is workspace-internal plumbing. A normal linked Rustler call
+//! The state here is workspace-internal plumbing. A linked Rustler call
 //! needs the immutable resource registrations committed with its exact module
 //! generation plus the VM's local-node identity. Future resource allocation
 //! and codecs can consult that capability without teaching the public BIF
 //! environment about code-server ownership.
 //!
-//! Every relevant synchronous native boundary installs one logical frame. A
+//! Every relevant normal or admitted dirty boundary installs one logical frame. A
 //! Rustler resource call pushes `Some(capability)`; a boundary without resource
 //! authority pushes `None` when it must mask an active outer call. With no
 //! active authority the `None` path stays direct, avoiding TLS writes for
@@ -33,7 +33,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// Immutable resource authority installed for one synchronous native call.
+/// Immutable resource authority installed for one linked native call.
 ///
 /// The module and set identify one committed code generation. `local_node` is
 /// cloned from the same VM's process table before the native body receives its

@@ -963,6 +963,73 @@ impl BifTable {
         self.dispatch_with_caller(bif, args, Some(caller))
     }
 
+    /// Dispatch one marked dirty Rustler NIF with exact loaded-resource
+    /// authority resolved by the interpreter.
+    ///
+    /// This is deliberately separate from [`Self::dispatch_for_process`]:
+    /// ordinary BIF traffic keeps its existing path, while the owned
+    /// capability crosses only the dirty worker boundary that needs it.
+    #[doc(hidden)]
+    pub fn dispatch_for_process_with_loaded_resource(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+        caller: &erly_symbols::Pid,
+        loaded_resource_call: dreamvm_resources::LoadedResourceCallCapability,
+    ) -> dreamvm_error::NativeOutcome {
+        let idx = bif.index() as usize;
+        let entry = self.entry_view(bif).unwrap_or_else(|| {
+            panic!(
+                "BifRef({}) has no dispatchable entry for dirty Rustler resource dispatch",
+                bif.index()
+            )
+        });
+        let (companion, vm) = self
+            .rustler_dirty
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .companions
+                    .get(idx)
+                    .and_then(|companion| *companion)
+                    .map(|companion| (companion, state.vm.as_ref()))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}:{}/{} received loaded-resource authority without a marked Rustler dirty companion",
+                    entry.module, entry.function, entry.arity
+                )
+            });
+        let Some(vm) = vm else {
+            tracing::error!(
+                module = entry.module,
+                function = entry.function,
+                arity = entry.arity,
+                "marked Rustler dirty BIF has no exact VM binding"
+            );
+            return dreamvm_error::NativeOutcome::Except(rust_panic_exception());
+        };
+        Self::dispatch_rustler_dirty_isolated(
+            companion,
+            vm,
+            Some(caller),
+            Some(loaded_resource_call),
+            args,
+        )
+    }
+
+    /// Whether `bif` has a same-declaration Rustler dirty companion.
+    #[doc(hidden)]
+    pub fn is_rustler_dirty(&self, bif: BifRef) -> bool {
+        let idx = bif.index() as usize;
+        self.rustler_dirty.as_ref().is_some_and(|state| {
+            state
+                .companions
+                .get(idx)
+                .is_some_and(|companion| companion.is_some())
+        })
+    }
+
     fn dispatch_with_caller(
         &self,
         bif: BifRef,
@@ -1008,7 +1075,7 @@ impl BifTable {
                 );
                 return dreamvm_error::NativeOutcome::Except(rust_panic_exception());
             };
-            return Self::dispatch_rustler_dirty_isolated(companion, vm, caller, args);
+            return Self::dispatch_rustler_dirty_isolated(companion, vm, caller, None, args);
         }
         let func = entry.func;
         Self::dispatch_isolated(func, args)
@@ -1018,10 +1085,14 @@ impl BifTable {
         func: RustlerDirtyBifFn,
         vm: &std::sync::Arc<DirtyRustlerVm>,
         caller: Option<&erly_symbols::Pid>,
+        loaded_resource_call: Option<dreamvm_resources::LoadedResourceCallCapability>,
         args: &[Term],
     ) -> dreamvm_error::NativeOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            func(RustlerDirtyDispatch::new(vm, caller), args)
+            func(
+                RustlerDirtyDispatch::new(vm, caller, loaded_resource_call),
+                args,
+            )
         })) {
             Ok(outcome) => outcome,
             Err(_) => dreamvm_error::NativeOutcome::Except(rust_panic_exception()),
