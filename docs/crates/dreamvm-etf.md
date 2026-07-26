@@ -39,7 +39,9 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
 - `etf_to_dream_with_atom` is the low-level caller-binding seam for internal
   formats that have already validated and admitted an explicit atom
   dictionary. Every ETF atom must resolve through the supplied callback; the
-  converter never invents a packed index.
+  converter never invents a packed index. This includes atoms carried by
+  exports, local-fun metadata, pid/port/reference node identities, and native
+  record metadata, in their ETF wire order.
 - `dream_to_etf` converts DREAM terms to the generic ETF tree. Encoding reads
   atom names from their canonical identity and does not need an atom table.
 
@@ -88,10 +90,10 @@ deep-term destruction, exact comparison/hashing, and flat sizing are also
 iterative. Direct encoding likewise schedules tuple siblings, list heads and
 tails, map pairs, fun environments, and native-record values on an explicit
 worklist; a finish frame patches each `NEW_FUN_EXT` size after its environment.
-Structural deep-term clone/copy is iterative as well. Removing the retained
-public depth mismatch still waits for iterative safe-export walking; VM-local
-identity validation and conversion remain the separate `LOCAL_EXT` design
-below.
+Structural deep-term clone/copy and conversion between DREAM and the generic
+`erly_etf::Term` tree are iterative as well. Removing the retained public depth
+mismatch still waits for the remaining distribution and formatting walks;
+VM-local identity validation remains the separate `LOCAL_EXT` design below.
 
 `COMPRESSED_EXT` is handled only by the outer post-version decode wrapper,
 matching OTP's root-only grammar. The inflated body runs through the same
@@ -164,8 +166,9 @@ byte-slice scans only.
 
 The caller-binding converter does not own artifact validation, admission
 ordering, or atom-table mutation policy. Those decisions remain with its
-internal caller; this crate only applies the supplied canonical binding while
-recursively constructing the term.
+internal caller; this crate applies the supplied canonical binding while
+constructing the term with an explicit worklist. Callback failure stops the
+walk immediately, so no later atom is observed or admitted.
 
 ## Verification
 
@@ -182,6 +185,10 @@ recursively constructing the term.
   map-value, fun-environment, and native-record shapes on a 128 KiB native
   stack. Exact shallow bytes, canonical HAMT order, invalid-term precedence,
   and `NEW_FUN_EXT` size patching pin the former recursive wire contract.
+- Generic-conversion tests run 50,000-level DREAM-to-erly and erly-to-DREAM
+  tuple trees on a 128 KiB native stack, including teardown. Callback logs cover
+  containers, exports, local funs, identity-node atoms, and native-record
+  metadata, including exact stop-after-first-failure behavior.
 - Golden tests compare tag selection and deterministic bytes with the OTP
   version pinned in `mise.toml`.
 - Fuzz targets exercise the plain and option-aware decoders with arbitrary

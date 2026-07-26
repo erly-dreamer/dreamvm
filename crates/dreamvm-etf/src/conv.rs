@@ -13,8 +13,9 @@ use erly_etf::{
     BigInt as EtfBigInt, BitBinary as EtfBitBinary, EtfFloat, Export as EtfExport,
     NativeRecord as EtfNativeRecord, NewFun as EtfNewFun, Sign as EtfSign, Term as EtfTerm,
 };
-use erly_symbols::{Atom as ErlAtom, Port as ErlPort, Ref as ErlRef};
+use erly_symbols::{Atom as ErlAtom, Port as ErlPort};
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
+use smallvec::{SmallVec, smallvec};
 
 use crate::error::EtfError;
 
@@ -78,7 +79,9 @@ pub fn etf_to_dream_unindexed(etf: &EtfTerm) -> Result<Term, EtfError> {
 /// Relocatable formats use this after replaying their explicit atom-admission
 /// plan: every atom in the ETF tree must resolve through the caller's
 /// already-bound dictionary. The callback is therefore a binding seam, not an
-/// instruction to invent a packed atom index from artifact bytes.
+/// instruction to invent a packed atom index from artifact bytes. Atoms are
+/// presented in ETF wire order, including identity-node and fun/record metadata
+/// atoms, and conversion stops immediately when the callback returns an error.
 pub fn etf_to_dream_with_atom(
     etf: &EtfTerm,
     mk_atom: &dyn Fn(&ErlAtom) -> Result<AtomIndex, EtfError>,
@@ -86,203 +89,219 @@ pub fn etf_to_dream_with_atom(
     etf_to_dream_with(etf, mk_atom)
 }
 
-/// The recursive decode core, parameterised by the atom-building strategy.
+enum EtfToDreamWork<'a> {
+    Visit(&'a EtfTerm),
+    FinishTuple(usize),
+    FinishList(usize),
+    FinishMap(usize),
+    FinishNewFun {
+        fun: &'a EtfNewFun,
+        module: AtomIndex,
+    },
+    FinishNativeRecord {
+        module: AtomIndex,
+        name: AtomIndex,
+        is_exported: bool,
+        field_names: Vec<AtomIndex>,
+    },
+}
+
+fn take_last<T, A>(values: &mut SmallVec<A>, count: usize) -> Vec<T>
+where
+    A: smallvec::Array<Item = T>,
+{
+    let start = values
+        .len()
+        .checked_sub(count)
+        .expect("conversion finish frame has all child results");
+    values.drain(start..).collect()
+}
+
+/// The iterative decode core, parameterised by the atom-building strategy.
 fn etf_to_dream_with(
     etf: &EtfTerm,
     mk_atom: &dyn Fn(&ErlAtom) -> Result<AtomIndex, EtfError>,
 ) -> Result<Term, EtfError> {
-    match etf {
-        EtfTerm::Nil => Ok(Term::nil()),
+    let mut work: SmallVec<[EtfToDreamWork<'_>; 8]> = smallvec![EtfToDreamWork::Visit(etf)];
+    let mut values: SmallVec<[Term; 8]> = SmallVec::new();
 
-        EtfTerm::SmallInteger(v) => Ok(Term::int(*v as i64)),
-
-        EtfTerm::Integer(v) => Ok(Term::int(*v as i64)),
-
-        EtfTerm::Float(f) => Ok(Term::float(f.value())),
-
-        EtfTerm::Atom(a) => Ok(Term::atom_indexed(mk_atom(a)?)),
-
-        EtfTerm::Pid(p) => {
-            let dream_pid = DreamPid::new(p.clone());
-            Ok(Term::pid(dream_pid))
-        }
-
-        EtfTerm::Reference(r) => {
-            let dream_ref = DreamRef::new(r.clone());
-            Ok(Term::reference(dream_ref))
-        }
-
-        EtfTerm::Tuple(elems) => {
-            let converted: Result<Vec<Term>, EtfError> = elems
-                .iter()
-                .map(|e| etf_to_dream_with(e, mk_atom))
-                .collect();
-            Ok(Term::tuple(converted?))
-        }
-
-        EtfTerm::List { elements, tail } => {
-            // Build a cons chain from right-to-left.
-            // OTP reference: `erl_dist_protocol.md` LIST_EXT wire shape.
-            let tail_term = etf_to_dream_with(tail, mk_atom)?;
-            let head_terms: Result<Vec<Term>, EtfError> = elements
-                .iter()
-                .map(|e| etf_to_dream_with(e, mk_atom))
-                .collect();
-            let mut result = tail_term;
-            for h in head_terms?.into_iter().rev() {
-                result = Term::cons(h, result);
+    while let Some(step) = work.pop() {
+        match step {
+            EtfToDreamWork::Visit(EtfTerm::Nil) => values.push(Term::nil()),
+            EtfToDreamWork::Visit(EtfTerm::SmallInteger(value)) => {
+                values.push(Term::int(i64::from(*value)));
             }
-            Ok(result)
-        }
+            EtfToDreamWork::Visit(EtfTerm::Integer(value)) => {
+                values.push(Term::int(i64::from(*value)));
+            }
+            EtfToDreamWork::Visit(EtfTerm::Float(value)) => {
+                values.push(Term::float(value.value()));
+            }
+            EtfToDreamWork::Visit(EtfTerm::Atom(atom)) => {
+                values.push(Term::atom_indexed(mk_atom(atom)?));
+            }
+            EtfToDreamWork::Visit(EtfTerm::Pid(pid)) => {
+                mk_atom(pid.node())?;
+                values.push(Term::pid(DreamPid::new(pid.clone())));
+            }
+            EtfToDreamWork::Visit(EtfTerm::Reference(reference)) => {
+                mk_atom(reference.node())?;
+                values.push(Term::reference(DreamRef::new(reference.clone())));
+            }
+            EtfToDreamWork::Visit(EtfTerm::Tuple(elements)) => {
+                work.push(EtfToDreamWork::FinishTuple(elements.len()));
+                work.extend(elements.iter().rev().map(EtfToDreamWork::Visit));
+            }
+            EtfToDreamWork::Visit(EtfTerm::List { elements, tail }) => {
+                work.push(EtfToDreamWork::FinishList(elements.len()));
+                work.push(EtfToDreamWork::Visit(tail));
+                work.extend(elements.iter().rev().map(EtfToDreamWork::Visit));
+            }
+            EtfToDreamWork::Visit(EtfTerm::Binary(bytes)) => {
+                values.push(Term::binary(bytes.clone()));
+            }
 
-        EtfTerm::Binary(bytes) => Ok(Term::binary(bytes.clone())),
+            // MAP_EXT (tag 116). DREAM canonicalises the wire-ordered pairs
+            // after all key/value children have been converted.
+            EtfToDreamWork::Visit(EtfTerm::Map(pairs)) => {
+                work.push(EtfToDreamWork::FinishMap(pairs.len()));
+                for (key, value) in pairs.iter().rev() {
+                    work.push(EtfToDreamWork::Visit(value));
+                    work.push(EtfToDreamWork::Visit(key));
+                }
+            }
 
-        // MAP_EXT (tag 116). Each key/value is converted recursively. DREAM
-        // stores map pairs in a `Vec<(Term, Term)>`; `Term::map` canonicalises
-        // them into term-sorted key order (the dreamvm-term map invariant).
-        // OTP source: `erts/emulator/beam/external.c` `dec_term` MAP_EXT arm.
-        EtfTerm::Map(pairs) => {
-            let converted: Result<Vec<(Term, Term)>, EtfError> = pairs
-                .iter()
-                .map(|(k, v)| {
-                    Ok((
-                        etf_to_dream_with(k, mk_atom)?,
-                        etf_to_dream_with(v, mk_atom)?,
-                    ))
-                })
-                .collect();
-            Ok(make_map(converted?))
-        }
+            EtfToDreamWork::Visit(EtfTerm::BigInt(bigint)) => {
+                let sign = match bigint.sign {
+                    EtfSign::Positive => NumSign::Plus,
+                    EtfSign::Negative => NumSign::Minus,
+                };
+                let value = NumBigInt::from_bytes_le(sign, &bigint.digits);
+                values.push(Term::bigint_or_int(value));
+            }
 
-        // SMALL_BIG_EXT (tag 110) / LARGE_BIG_EXT (tag 111) -- both arrive
-        // as EtfTerm::BigInt after erly-etf decoding.
-        // OTP source: `erts/emulator/beam/external.c` `dec_term` tag 110:
-        // reads sign byte + little-endian magnitude bytes; if the value fits
-        // in a small integer, OTP returns a small (DREAM demotes to Int too).
-        EtfTerm::BigInt(b) => {
-            let sign = match b.sign {
-                EtfSign::Positive => NumSign::Plus,
-                EtfSign::Negative => NumSign::Minus,
-            };
-            // erly-etf BigInt.digits is little-endian base-256 (d[0] = LSB),
-            // which matches num_bigint::BigInt::from_bytes_le.
-            let n = NumBigInt::from_bytes_le(sign, &b.digits);
-            // Demote to Int when the value fits in i64, matching OTP's
-            // "small integers stay small" invariant.
-            // OTP source: external.c dec_term tag 110, IS_SSMALL check.
-            Ok(Term::bigint_or_int(n))
-        }
+            EtfToDreamWork::Visit(EtfTerm::BitBinary(bit_binary)) => {
+                let bytes = bit_binary.bytes();
+                let bit_len = if bytes.is_empty() {
+                    0
+                } else {
+                    (bytes.len() as u64 - 1) * 8 + u64::from(bit_binary.bits_in_last_byte())
+                };
+                values.push(Term::bitstring(std::sync::Arc::from(bytes), 0, bit_len));
+            }
 
-        // BIT_BINARY_EXT (tag 77) -- a sub-byte bitstring. erly-etf has already
-        // validated the OTP bit-count rule (`bits_in_last_byte` in 1..=8 for a
-        // non-empty buffer, 0 only for the empty bitstring) on decode. The wire
-        // carries `(bytes, bits_in_last_byte)`; the significant bits are stored
-        // MSB-first, with the last byte's `bits_in_last_byte` high bits live.
-        // The bit length is therefore `(len-1)*8 + bits_in_last_byte`, or 0 for
-        // an empty buffer. `Term::bitstring` demotes a byte-aligned result back
-        // to `Repr::Binary` (the canonical-repr invariant), so a whole-byte
-        // value that somehow arrives as tag 77 still lands as `Repr::Binary`.
-        // OTP source: `erts/emulator/beam/external.c` `dec_term` BIT_BINARY_EXT;
-        // `external.h` `BIT_BINARY_EXT` (tag 77).
-        EtfTerm::BitBinary(bb) => {
-            let bytes = bb.bytes();
-            let bit_len = if bytes.is_empty() {
-                0
-            } else {
-                (bytes.len() as u64 - 1) * 8 + u64::from(bb.bits_in_last_byte())
-            };
-            Ok(Term::bitstring(std::sync::Arc::from(bytes), 0, bit_len))
-        }
+            EtfToDreamWork::Visit(EtfTerm::Port(port)) => {
+                mk_atom(port.node())?;
+                values.push(Term::port(DreamPort::new(port.clone())));
+            }
 
-        // V4_PORT_EXT (tag 120) / NEW_PORT_EXT (tag 89) -- both arrive as
-        // EtfTerm::Port after erly-etf decoding (the decoder widens legacy
-        // tags to the canonical V4 shape).
-        // OTP source: `erts/emulator/beam/external.c` `dec_term` tag 120/89.
-        EtfTerm::Port(p) => {
-            let dream_port = DreamPort::new(p.clone());
-            Ok(Term::port(dream_port))
-        }
+            EtfToDreamWork::Visit(EtfTerm::Export(export)) => {
+                let module = mk_atom(&export.module)?;
+                let function = mk_atom(&export.function)?;
+                values.push(Term::fun(FunClosure {
+                    module,
+                    function,
+                    arity: u32::from(export.arity),
+                    fun_label: u32::MAX,
+                    env: Vec::new(),
+                    index: 0,
+                    old_uniq: 0,
+                    new_uniq: None,
+                    kind: FunKind::External,
+                    creator: None,
+                }));
+            }
 
-        // EXPORT_EXT (tag 113) -- an external `fun M:F/A` reference. Built as an
-        // external `FunClosure` with no environment; the interpreter dispatches
-        // it by MFA at call time, so `fun_label` carries the `u32::MAX`
-        // "resolve at call time" sentinel (mirrors the loader's literal-table
-        // lowering in `dreamvm-ir::lower`). OTP source:
-        // `erts/emulator/beam/external.c` `dec_term` EXPORT_EXT arm +
-        // `erl_fun.h` (`is_external_fun`).
-        EtfTerm::Export(e) => {
-            let module = AtomIndex::pack(e.module.clone(), 0, 0);
-            let function = AtomIndex::pack(e.function.clone(), 0, 0);
-            Ok(Term::fun(FunClosure {
-                module,
-                function,
-                arity: u32::from(e.arity),
-                fun_label: u32::MAX,
-                env: Vec::new(),
-                index: 0,
-                old_uniq: 0,
-                new_uniq: None,
-                kind: FunKind::External,
-                creator: None,
-            }))
-        }
+            EtfToDreamWork::Visit(EtfTerm::NewFun(fun)) => {
+                let module = mk_atom(&fun.module)?;
+                mk_atom(fun.pid.node())?;
+                work.push(EtfToDreamWork::FinishNewFun { fun, module });
+                work.extend(fun.free_vars.iter().rev().map(EtfToDreamWork::Visit));
+            }
 
-        // NEW_FUN_EXT (tag 112) -- a local closure. Carries the 16-byte MD5
-        // `uniq`, the per-module `index`, the legacy `old_uniq`, the creator
-        // pid, and the free-variable environment. `fun_label` is the
-        // "resolve at call time" sentinel: an ETF-decoded fun has no entry
-        // label until it is resolved against the loaded module's fun table
-        // (OTP does this at call time via `erts_fun_entry_get_or_make_stub`).
-        // NEW_FUN_EXT carries no function-name atom, so `function` mirrors
-        // `module` as a placeholder until the entry is resolved -- the same
-        // shape `dreamvm-ir::lower` produces for ETF-sourced funs.
-        // OTP source: `erts/emulator/beam/external.c` `dec_term` NEW_FUN_EXT arm.
-        EtfTerm::NewFun(f) => {
-            let module = AtomIndex::pack(f.module.clone(), 0, 0);
-            let function = module.clone();
-            let env: Result<Vec<Term>, EtfError> = f
-                .free_vars
-                .iter()
-                .map(|v| etf_to_dream_with(v, mk_atom))
-                .collect();
-            Ok(Term::fun(FunClosure {
-                module,
-                function,
-                arity: u32::from(f.arity),
-                fun_label: u32::MAX,
-                env: env?,
-                index: f.index,
-                old_uniq: f.old_uniq as u32,
-                new_uniq: Some(Box::new(f.uniq)),
-                kind: FunKind::Local,
-                creator: Some(DreamPid::new(f.pid.clone())),
-            }))
-        }
-
-        // RECORD_EXT (tag 67) -> a DREAM native record (OTP 29 typed records).
-        // The wire form is fully self-describing (module, name, export flag, and
-        // the field-name atoms + values in definition order), so a decoded
-        // record needs no reference to the defining module's loaded definition --
-        // exactly OTP's `binary_to_term` behaviour (external.c:5236 rebuilds the
-        // ErtsRecordDefinition from the wire bytes, `erts_canonical_record_def`).
-        // `erly_etf` decodes RECORD_EXT into `EtfTerm::NativeRecord` preserving
-        // the definition field order; the DREAM instance mirrors that order.
-        EtfTerm::NativeRecord(rec) => {
-            let module = mk_atom(&rec.module)?;
-            let name = mk_atom(&rec.name)?;
-            let fields = rec
-                .fields
-                .iter()
-                .map(|(fname, fval)| Ok((mk_atom(fname)?, etf_to_dream_with(fval, mk_atom)?)))
-                .collect::<Result<Vec<_>, EtfError>>()?;
-            Ok(Term::native_record(dreamvm_term::NativeRecord {
+            EtfToDreamWork::Visit(EtfTerm::NativeRecord(record)) => {
+                let module = mk_atom(&record.module)?;
+                let name = mk_atom(&record.name)?;
+                let field_names = record
+                    .fields
+                    .iter()
+                    .map(|(field, _)| mk_atom(field))
+                    .collect::<Result<Vec<_>, _>>()?;
+                work.push(EtfToDreamWork::FinishNativeRecord {
+                    module,
+                    name,
+                    is_exported: record.is_exported,
+                    field_names,
+                });
+                work.extend(
+                    record
+                        .fields
+                        .iter()
+                        .rev()
+                        .map(|(_, value)| EtfToDreamWork::Visit(value)),
+                );
+            }
+            EtfToDreamWork::FinishTuple(count) => {
+                let elements = take_last(&mut values, count);
+                values.push(Term::tuple(elements));
+            }
+            EtfToDreamWork::FinishList(element_count) => {
+                let mut children = take_last(&mut values, element_count + 1);
+                let tail = children.pop().expect("list finish frame has tail");
+                let mut list = tail;
+                for head in children.into_iter().rev() {
+                    list = Term::cons(head, list);
+                }
+                values.push(list);
+            }
+            EtfToDreamWork::FinishMap(pair_count) => {
+                let children = take_last(&mut values, pair_count * 2);
+                let mut iter = children.into_iter();
+                let pairs = (0..pair_count)
+                    .map(|_| {
+                        (
+                            iter.next().expect("map finish frame has key"),
+                            iter.next().expect("map finish frame has value"),
+                        )
+                    })
+                    .collect();
+                values.push(make_map(pairs));
+            }
+            EtfToDreamWork::FinishNewFun { fun, module } => {
+                let env = take_last(&mut values, fun.free_vars.len());
+                let function = module.clone();
+                values.push(Term::fun(FunClosure {
+                    module,
+                    function,
+                    arity: u32::from(fun.arity),
+                    fun_label: u32::MAX,
+                    env,
+                    index: fun.index,
+                    old_uniq: fun.old_uniq as u32,
+                    new_uniq: Some(Box::new(fun.uniq)),
+                    kind: FunKind::Local,
+                    creator: Some(DreamPid::new(fun.pid.clone())),
+                }));
+            }
+            EtfToDreamWork::FinishNativeRecord {
                 module,
                 name,
-                is_exported: rec.is_exported,
-                fields,
-            }))
+                is_exported,
+                field_names,
+            } => {
+                let field_values = take_last(&mut values, field_names.len());
+                values.push(Term::native_record(dreamvm_term::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    fields: field_names.into_iter().zip(field_values).collect(),
+                }));
+            }
         }
     }
+
+    debug_assert_eq!(values.len(), 1);
+    Ok(values.pop().expect("root conversion produces one term"))
 }
 
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for outbound encoding.
@@ -290,7 +309,8 @@ fn etf_to_dream_with(
 /// Encoding does not need an atom table. An `AtomIndex` carries its canonical
 /// `erly_symbols::Atom` identity, so the encoder reads the atom name directly
 /// from the term. Returns [`EtfError::UnsupportedTermShape`] for shapes DREAM
-/// cannot serialise.
+/// cannot serialise. Compound terms are traversed with an explicit worklist, so
+/// manually constructed deep terms do not consume the Rust call stack.
 pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
     dream_to_etf_inner(term)
 }
@@ -385,191 +405,261 @@ fn dream_to_etf_display_inner(term: &Term) -> EtfTerm {
             EtfTerm::Map(converted)
         }
 
-        // All other arms: delegate to the infallible standard conversion.
-        // The only shapes dream_to_etf_inner can fail on are Resource (handled
-        // above), NonValue, and MatchContext. Those two are internal sentinels
-        // that never appear as user-supplied io:format args; fall through to the
-        // standard path which will fail loudly if they do appear.
+        // All other arms delegate to the standard conversion. Resource is
+        // handled above; any other internal or malformed value that the ETF
+        // bridge cannot represent receives the same diagnostic placeholder
+        // this display-only path has historically used.
         _ => dream_to_etf_inner(term).unwrap_or_else(|_| {
-            // NonValue / MatchContext: produce a recognisable atom placeholder
-            // rather than panicking. These are internal sentinels and should
-            // never reach a user-visible io:format call; the placeholder aids
-            // debugging if they somehow do.
+            // Produce a recognisable placeholder rather than panicking in the
+            // display adapter. Internal sentinels and malformed closures should
+            // not reach a user-visible io:format call; the placeholder aids
+            // debugging if they do.
             let node = ErlAtom::known("nonode@nohost");
             EtfTerm::Port(ErlPort::new(node, 0, 0))
         }),
     }
 }
 
-fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
-    match term.view() {
-        ReprView::Nil => Ok(EtfTerm::Nil),
+enum DreamToEtfWork<'a> {
+    Visit(&'a Term),
+    FinishTuple(usize),
+    FinishList(usize),
+    FinishMap(usize),
+    FinishNativeRecord {
+        module: ErlAtom,
+        name: ErlAtom,
+        is_exported: bool,
+        field_names: Vec<ErlAtom>,
+    },
+    FinishNewFun {
+        arity: u8,
+        uniq: [u8; 16],
+        index: u32,
+        module: ErlAtom,
+        old_index: i32,
+        old_uniq: i32,
+        pid: erly_symbols::Pid,
+        free_count: usize,
+    },
+}
 
-        ReprView::Int(v) => {
-            if (0..=255).contains(&v) {
-                // DRIFT 1 fix: OTP emits SMALL_INTEGER_EXT (tag 97) for unsigned
-                // bytes 0..=255; INTEGER_EXT (tag 98) only for the rest of
-                // sint32. Emitting Integer here would diverge from OTP's
-                // canonical wire shape.
-                // OTP source: `external.c` SMALL_DEF -- `if ((Uint)val < 256)`.
-                Ok(EtfTerm::SmallInteger(v as u8))
-            } else if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
-                Ok(EtfTerm::Integer(v as i32))
-            } else {
-                // i64 value outside i32 range: encode as SMALL_BIG_EXT.
-                // OTP encodes out-of-range integers as bignums on the wire.
-                // OTP source: `external.c` `enc_term` INTEGER_EXT path falls
-                // through to bignum encoding for values outside sint32 range.
-                let n = NumBigInt::from(v);
-                Ok(bigint_to_etf(&n))
+fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
+    let mut work: SmallVec<[DreamToEtfWork<'_>; 8]> = smallvec![DreamToEtfWork::Visit(term)];
+    let mut values: SmallVec<[EtfTerm; 8]> = SmallVec::new();
+
+    while let Some(step) = work.pop() {
+        match step {
+            DreamToEtfWork::Visit(term) => match term.view() {
+                ReprView::Nil => values.push(EtfTerm::Nil),
+                ReprView::Int(value) if (0..=255).contains(&value) => {
+                    values.push(EtfTerm::SmallInteger(value as u8));
+                }
+                ReprView::Int(value)
+                    if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value) =>
+                {
+                    values.push(EtfTerm::Integer(value as i32));
+                }
+                ReprView::Int(value) => {
+                    values.push(bigint_to_etf(&NumBigInt::from(value)));
+                }
+                ReprView::Float(value) => {
+                    let float =
+                        EtfFloat::try_from(value).map_err(|_| EtfError::UnsupportedTermShape {
+                            reason: "non-finite float cannot be encoded in ETF",
+                        })?;
+                    values.push(EtfTerm::Float(float));
+                }
+                ReprView::Atom(index) => {
+                    values.push(EtfTerm::Atom(index.atom().clone()));
+                }
+                ReprView::Pid(pid) => values.push(EtfTerm::Pid(pid.inner().clone())),
+                ReprView::Ref(reference) => {
+                    values.push(EtfTerm::Reference(reference.inner().clone()));
+                }
+                ReprView::Tuple(elements) => {
+                    work.push(DreamToEtfWork::FinishTuple(elements.len()));
+                    work.extend(elements.iter().rev().map(DreamToEtfWork::Visit));
+                }
+                ReprView::Cons(head, tail) => {
+                    let mut elements = vec![head];
+                    let mut final_tail = tail;
+                    while let ReprView::Cons(next_head, next_tail) = final_tail.view() {
+                        elements.push(next_head);
+                        final_tail = next_tail;
+                    }
+                    work.push(DreamToEtfWork::FinishList(elements.len()));
+                    work.push(DreamToEtfWork::Visit(final_tail));
+                    work.extend(elements.into_iter().rev().map(DreamToEtfWork::Visit));
+                }
+                ReprView::Binary(bytes) => values.push(EtfTerm::Binary(bytes.to_vec())),
+                ReprView::BitBinary(bit_binary) => {
+                    let (bytes, tail_bits) = bit_binary.to_canonical_bytes();
+                    let bit_binary = EtfBitBinary::new(bytes, tail_bits)
+                        .expect("canonical BitBinary has 1..=7 tail bits over a non-empty buffer");
+                    values.push(EtfTerm::BitBinary(bit_binary));
+                }
+                ReprView::Map(map) => {
+                    work.push(DreamToEtfWork::FinishMap(map.len()));
+                    for (key, value) in map.iter().rev() {
+                        work.push(DreamToEtfWork::Visit(value));
+                        work.push(DreamToEtfWork::Visit(key));
+                    }
+                }
+                ReprView::HamtMap(map) => {
+                    let mut pairs: Vec<(&Term, &Term)> = map.iter().collect();
+                    pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                    work.push(DreamToEtfWork::FinishMap(pairs.len()));
+                    for (key, value) in pairs.into_iter().rev() {
+                        work.push(DreamToEtfWork::Visit(value));
+                        work.push(DreamToEtfWork::Visit(key));
+                    }
+                }
+                ReprView::BigInt(value) => values.push(bigint_to_etf(value)),
+                ReprView::Port(port) => values.push(EtfTerm::Port(port.inner().clone())),
+                ReprView::Fun(fun) => {
+                    let arity =
+                        u8::try_from(fun.arity).map_err(|_| EtfError::UnsupportedTermShape {
+                            reason: "fun arity exceeds the 255 ETF wire limit",
+                        })?;
+                    match fun.kind {
+                        FunKind::External => values.push(EtfTerm::Export(EtfExport {
+                            module: fun.module.atom().clone(),
+                            function: fun.function.atom().clone(),
+                            arity,
+                        })),
+                        FunKind::Local => {
+                            let uniq =
+                                fun.new_uniq
+                                    .as_deref()
+                                    .copied()
+                                    .ok_or(EtfError::UnsupportedTermShape {
+                                        reason:
+                                            "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
+                                    })?;
+                            let creator =
+                                fun.creator
+                                    .as_ref()
+                                    .ok_or(EtfError::UnsupportedTermShape {
+                                        reason:
+                                            "local fun cannot be ETF-encoded without its creator pid",
+                                    })?;
+                            work.push(DreamToEtfWork::FinishNewFun {
+                                arity,
+                                uniq,
+                                index: fun.index,
+                                module: fun.module.atom().clone(),
+                                old_index: i32::try_from(fun.index).unwrap_or(0),
+                                old_uniq: fun.old_uniq as i32,
+                                pid: creator.inner().clone(),
+                                free_count: fun.env.len(),
+                            });
+                            work.extend(fun.env.iter().rev().map(DreamToEtfWork::Visit));
+                        }
+                    }
+                }
+                ReprView::Resource(_) => {
+                    return Err(EtfError::UnsupportedTermShape {
+                        reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+                    });
+                }
+                ReprView::NonValue => {
+                    return Err(EtfError::UnsupportedTermShape {
+                        reason: "NonValue sentinel must never be serialised",
+                    });
+                }
+                ReprView::MatchContext(_) => {
+                    return Err(EtfError::UnsupportedTermShape {
+                        reason: "binary match context must never be serialised",
+                    });
+                }
+                ReprView::NativeRecord(record) => {
+                    let field_names = record
+                        .fields
+                        .iter()
+                        .map(|(name, _)| name.atom().clone())
+                        .collect();
+                    work.push(DreamToEtfWork::FinishNativeRecord {
+                        module: record.module.atom().clone(),
+                        name: record.name.atom().clone(),
+                        is_exported: record.is_exported,
+                        field_names,
+                    });
+                    work.extend(
+                        record
+                            .fields
+                            .iter()
+                            .rev()
+                            .map(|(_, value)| DreamToEtfWork::Visit(value)),
+                    );
+                }
+            },
+            DreamToEtfWork::FinishTuple(count) => {
+                let elements = take_last(&mut values, count);
+                values.push(EtfTerm::Tuple(elements));
+            }
+            DreamToEtfWork::FinishList(element_count) => {
+                let mut children = take_last(&mut values, element_count + 1);
+                let tail = children.pop().expect("list finish frame has tail");
+                values.push(EtfTerm::List {
+                    elements: children,
+                    tail: Box::new(tail),
+                });
+            }
+            DreamToEtfWork::FinishMap(pair_count) => {
+                let children = take_last(&mut values, pair_count * 2);
+                let mut iter = children.into_iter();
+                let pairs = (0..pair_count)
+                    .map(|_| {
+                        (
+                            iter.next().expect("map finish frame has key"),
+                            iter.next().expect("map finish frame has value"),
+                        )
+                    })
+                    .collect();
+                values.push(EtfTerm::Map(pairs));
+            }
+            DreamToEtfWork::FinishNativeRecord {
+                module,
+                name,
+                is_exported,
+                field_names,
+            } => {
+                let field_values = take_last(&mut values, field_names.len());
+                values.push(EtfTerm::NativeRecord(EtfNativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    fields: field_names.into_iter().zip(field_values).collect(),
+                }));
+            }
+            DreamToEtfWork::FinishNewFun {
+                arity,
+                uniq,
+                index,
+                module,
+                old_index,
+                old_uniq,
+                pid,
+                free_count,
+            } => {
+                let free_vars = take_last(&mut values, free_count);
+                values.push(EtfTerm::NewFun(EtfNewFun {
+                    size: 0,
+                    arity,
+                    uniq,
+                    index,
+                    module,
+                    old_index,
+                    old_uniq,
+                    pid,
+                    free_vars,
+                }));
             }
         }
-
-        ReprView::Float(f) => {
-            EtfFloat::try_from(f)
-                .map(EtfTerm::Float)
-                .map_err(|_| EtfError::UnsupportedTermShape {
-                    reason: "non-finite float cannot be encoded in ETF",
-                })
-        }
-
-        // The canonical atom carries the name directly (ADR 0004), so no
-        // atom-table lookup is needed; `idx.atom()` is the authority.
-        ReprView::Atom(idx) => Ok(EtfTerm::Atom(idx.atom().clone())),
-
-        ReprView::Pid(p) => {
-            let erl_pid = p.inner().clone();
-            Ok(EtfTerm::Pid(erl_pid))
-        }
-
-        ReprView::Ref(r) => {
-            let erl_ref: ErlRef = r.inner().clone();
-            Ok(EtfTerm::Reference(erl_ref))
-        }
-
-        ReprView::Tuple(elems) => {
-            let converted: Result<Vec<EtfTerm>, EtfError> =
-                elems.iter().map(dream_to_etf_inner).collect();
-            Ok(EtfTerm::Tuple(converted?))
-        }
-
-        ReprView::Cons(cell_h, cell_t) => {
-            // Flatten the cons chain.
-            let (head_terms, tail_term) = flatten_cons(cell_h, cell_t)?;
-            Ok(EtfTerm::List {
-                elements: head_terms,
-                tail: Box::new(tail_term),
-            })
-        }
-
-        ReprView::Binary(bytes) => Ok(EtfTerm::Binary(bytes.to_vec())),
-
-        // A sub-byte bitstring encodes to BIT_BINARY_EXT (tag 77;
-        // `EtfTerm::BitBinary`). `to_canonical_bytes` normalises the view to an
-        // offset-0 buffer (`ceil(bit_len/8)` bytes, significant bits packed
-        // MSB-first, trailing low bits zeroed) plus `tail_bits = bit_len % 8`.
-        // That is exactly OTP's wire layout: e.g. `<<5:3>>` -> `([160], 3)`.
-        // The canonical-repr invariant guarantees a `ReprView::BitBinary` is never
-        // byte-aligned, so `tail_bits` is always in `1..=7` here and satisfies
-        // erly-etf's `BitBinary::new` rule (`bits_in_last_byte` in `1..=8` for a
-        // non-empty buffer). `BitBinary::new` is total over that range; the
-        // `expect` documents the invariant rather than guarding a runtime case.
-        // OTP source: `erts/emulator/beam/external.c` `enc_term` BIT_BINARY_EXT.
-        ReprView::BitBinary(bb) => {
-            let (bytes, tail_bits) = bb.to_canonical_bytes();
-            let bit_bin = EtfBitBinary::new(bytes, tail_bits)
-                .expect("canonical BitBinary has 1..=7 tail bits over a non-empty buffer");
-            Ok(EtfTerm::BitBinary(bit_bin))
-        }
-
-        // MAP_EXT (tag 116). Each key/value is converted recursively. DREAM
-        // stores map pairs in term-sorted key order; OTP does not guarantee a
-        // particular order, so the pair order DREAM emits is a documented
-        // BEAM-safe choice.
-        // OTP source: `erts/emulator/beam/external.c` `enc_term` MAP_EXT arm.
-        ReprView::Map(sm) => {
-            let converted: Result<Vec<(EtfTerm, EtfTerm)>, EtfError> = sm
-                .iter()
-                .map(|(k, v)| Ok((dream_to_etf_inner(k)?, dream_to_etf_inner(v)?)))
-                .collect();
-            Ok(EtfTerm::Map(converted?))
-        }
-        ReprView::HamtMap(hamt) => {
-            // Encode large map in sorted-key order for deterministic ETF output.
-            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
-            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            let converted: Result<Vec<(EtfTerm, EtfTerm)>, EtfError> = pairs
-                .iter()
-                .map(|(k, v)| Ok((dream_to_etf_inner(k)?, dream_to_etf_inner(v)?)))
-                .collect();
-            Ok(EtfTerm::Map(converted?))
-        }
-
-        // BigInt -> SMALL_BIG_EXT (tag 110) if magnitude fits in u8 bytes,
-        // else LARGE_BIG_EXT (tag 111). erly-etf's encode selects tag based
-        // on the digit count (n <= 255 -> SMALL_BIG_EXT, else LARGE_BIG_EXT).
-        // OTP source: `external.c` `enc_term` bignum path (enc_big / tag 110/111).
-        ReprView::BigInt(n) => Ok(bigint_to_etf(n)),
-
-        // Encode as V4_PORT_EXT (tag 120). erly-etf's encoder emits
-        // TAG_V4_PORT_EXT with node atom + u64 id + u32 creation.
-        // OTP source: `erts/emulator/beam/external.c` `enc_term` port path.
-        ReprView::Port(p) => {
-            let erl_port: ErlPort = p.inner().clone();
-            Ok(EtfTerm::Port(erl_port))
-        }
-
-        // OTP encodes external `fun M:F/A` references as EXPORT_EXT (tag 113)
-        // and local closures as NEW_FUN_EXT (tag 112).
-        // OTP source: erts/emulator/beam/external.c `enc_term` NEW_FUN_EXT /
-        // EXPORT_EXT paths.
-        ReprView::Fun(closure) => fun_to_etf(closure),
-
-        // Resources are not ETF-serialisable. OTP raises an error if Erlang
-        // code attempts to pass a resource through the external term format.
-        // OTP source: erts_encode_ext in erts/emulator/beam/external.c returns
-        // EXP_FAIL for the resource type.
-        ReprView::Resource(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
-        }),
-
-        ReprView::NonValue => Err(EtfError::UnsupportedTermShape {
-            reason: "NonValue sentinel must never be serialised",
-        }),
-
-        // A binary match context is a transient internal interpreter value; it
-        // never escapes the binary-matching opcode sequence and is never sent
-        // over the distribution protocol. OTP's match context (ErlSubBits
-        // flagged ERL_SUB_BITS_FLAGS_MATCH_CONTEXT) is likewise not a term that
-        // can be ETF-encoded.
-        ReprView::MatchContext(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "binary match context must never be serialised",
-        }),
-
-        // Native records (OTP 29 typed records) -> RECORD_EXT (tag 67). OTP's
-        // wire layout (external.c:4002 `enc_term` RECORD_DEF arm) is: tag,
-        // put_int32(field_count), is_exported byte, module atom, name atom, then
-        // the field-name atoms in DEFINITION order, then the field values in the
-        // same order. `erly_etf`'s `write_native_record` emits exactly that; the
-        // canonical `AtomIndex` carries its `erly_symbols::Atom` (ADR 0004), so
-        // module / name / field-name atoms read straight from the index.
-        // DREAM's `NativeRecord.fields` are stored in definition order (built by
-        // `put_record` creation from the `RecordDef`'s definition-ordered field
-        // list), matching OTP's wire emission order byte-for-byte.
-        ReprView::NativeRecord(rec) => {
-            let fields = rec
-                .fields
-                .iter()
-                .map(|(name, val)| Ok((name.atom().clone(), dream_to_etf_inner(val)?)))
-                .collect::<Result<Vec<_>, EtfError>>()?;
-            Ok(EtfTerm::NativeRecord(EtfNativeRecord {
-                module: rec.module.atom().clone(),
-                name: rec.name.atom().clone(),
-                is_exported: rec.is_exported,
-                fields,
-            }))
-        }
     }
+
+    debug_assert_eq!(values.len(), 1);
+    Ok(values.pop().expect("root conversion produces one term"))
 }
 
 /// Convert a `num_bigint::BigInt` to an `erly_etf::Term::BigInt`.
@@ -593,67 +683,6 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
     })
 }
 
-/// Encode a `FunClosure` to its ETF form: EXPORT_EXT for external `fun M:F/A`
-/// references, NEW_FUN_EXT for local closures.
-///
-/// External funs need only module / function / arity, all of which the closure
-/// carries. The generic `erly_etf::Export` representation narrows arity to
-/// `u8`, however, so an OTP-accepted wide external arity must use DREAM's
-/// direct codec instead. Local closures need the 16-byte MD5 `uniq`
-/// (`FunClosure.new_uniq`) and the creator pid (`FunClosure.creator`) to build a
-/// `NEW_FUN_EXT` the receiving node can match against its fun table; a closure
-/// missing either cannot be encoded without fabricating identity bytes, which
-/// would make the re-decoded fun fail to match the loaded module's fun entry on
-/// the receiving node, so we return an error rather than emit a divergent term.
-///
-/// OTP source: `erts/emulator/beam/external.c` `enc_term` NEW_FUN_EXT /
-/// EXPORT_EXT paths; `erl_fun.c` (the `uniq` MD5 is the fun-entry identity key).
-fn fun_to_etf(closure: &FunClosure) -> Result<EtfTerm, EtfError> {
-    // The generic erly_etf tree narrows both fun shapes to u8. DREAM's direct
-    // EXPORT_EXT codec separately preserves OTP's accepted wide-MFA edge.
-    let arity = u8::try_from(closure.arity).map_err(|_| EtfError::UnsupportedTermShape {
-        reason: "fun arity exceeds the 255 ETF wire limit",
-    })?;
-
-    match closure.kind {
-        FunKind::External => Ok(EtfTerm::Export(EtfExport {
-            module: closure.module.atom().clone(),
-            function: closure.function.atom().clone(),
-            arity,
-        })),
-        FunKind::Local => {
-            let uniq = closure
-                .new_uniq
-                .as_ref()
-                .ok_or(EtfError::UnsupportedTermShape {
-                    reason: "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
-                })?;
-            let creator = closure
-                .creator
-                .as_ref()
-                .ok_or(EtfError::UnsupportedTermShape {
-                    reason: "local fun cannot be ETF-encoded without its creator pid",
-                })?;
-            let free_vars: Result<Vec<EtfTerm>, EtfError> =
-                closure.env.iter().map(dream_to_etf_inner).collect();
-            Ok(EtfTerm::NewFun(EtfNewFun {
-                // The encoder recomputes `size` from the body, so 0 is fine.
-                size: 0,
-                arity,
-                uniq: **uniq,
-                index: closure.index,
-                module: closure.module.atom().clone(),
-                // OTP emits OldIndex / OldUniq through encode_small; DREAM keeps
-                // `index` and `old_uniq` as the source of those legacy fields.
-                old_index: i32::try_from(closure.index).unwrap_or(0),
-                old_uniq: closure.old_uniq as i32,
-                pid: creator.inner().clone(),
-                free_vars: free_vars?,
-            }))
-        }
-    }
-}
-
 /// Build a `Repr::Map` from key/value pairs, enforcing DREAM's map invariant:
 /// pairs sorted by key in BEAM term order, duplicate keys collapsed
 /// last-write-wins.
@@ -672,29 +701,6 @@ fn make_map(pairs: Vec<(Term, Term)>) -> Term {
     // value in list wins). Wire pair order is the input here, so the right
     // value falls out by construction.
     Term::map_from_pairs(pairs)
-}
-
-/// Flatten a Cons chain into `(head_elements, tail)` for ETF List encoding.
-fn flatten_cons(head: &Term, tail: &Term) -> Result<(Vec<EtfTerm>, EtfTerm), EtfError> {
-    let mut heads = vec![dream_to_etf_inner(head)?];
-    let mut current_tail = tail;
-
-    loop {
-        match current_tail.view() {
-            ReprView::Cons(cell_h, cell_t) => {
-                heads.push(dream_to_etf_inner(cell_h)?);
-                current_tail = cell_t;
-            }
-            ReprView::Nil => {
-                return Ok((heads, EtfTerm::Nil));
-            }
-            _ => {
-                // Improper list tail that isn't a Cons or Nil.
-                let etf_tail = dream_to_etf_inner(current_tail)?;
-                return Ok((heads, etf_tail));
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
