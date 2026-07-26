@@ -344,6 +344,35 @@ impl DistributionRuntime {
         ))
     }
 
+    /// Drive one bounded batch published by active dynamic workers.
+    ///
+    /// The dynamic owner calls this immediately before the primary node drive.
+    /// Shared auto-connect requests are resolved first so a worker operation
+    /// published in the same cycle observes the new connection. This active
+    /// path is deliberately distinct from [`Self::drain_quiesced_worker_ops`],
+    /// which consumes every final operation only after worker acknowledgements.
+    #[doc(hidden)]
+    pub async fn drive_dynamic_worker_ops(
+        &mut self,
+        primary: &mut Scheduler,
+    ) -> Result<usize, DistributionWorkerDrainError> {
+        let binding = self
+            .dynamic_workers
+            .as_ref()
+            .ok_or(DistributionWorkerDrainError::UnboundRuntime)?;
+        let sender = primary.host_op_sender();
+        if binding.primary_scheduler != primary.scheduler_id()
+            || !binding.vm_scope.same_vm(sender.reply_scope())
+        {
+            return Err(DistributionWorkerDrainError::ForeignPrimary);
+        }
+        let coordinator = binding.coordinator.clone();
+        crate::driver::drain_beam_connect_requests(&mut self.node, primary).await;
+        Ok(self
+            .flush_dynamic_worker_ops(primary, &coordinator, WORKER_DIST_OPS_PER_DRIVE)
+            .await)
+    }
+
     /// Drain every operation published before worker-quiescence acknowledgements.
     ///
     /// The dynamic worker bridge orders each endpoint's final publication before

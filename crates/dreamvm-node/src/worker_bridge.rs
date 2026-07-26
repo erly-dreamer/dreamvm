@@ -510,6 +510,17 @@ pub struct DistributionWorkerEndpoint {
 }
 
 impl DistributionWorkerEndpoint {
+    /// Whether this endpoint currently owns a live worker capability.
+    ///
+    /// Runtime owners use this after a quiescence command to avoid running an
+    /// ordinary BEAM slot after the endpoint has published its final operation
+    /// batch and removed the capability.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
     /// Apply pending generation commands and publish current worker operations.
     ///
     /// # Errors
@@ -765,12 +776,12 @@ mod tests {
     use std::time::Duration;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_process::PendingDistRelationshipNoproc;
+    use dreamvm_process::{DistSendTarget, PendingDistRelationshipNoproc, PendingDistSend};
     use dreamvm_sched::{Scheduler, SchedulerSet};
+    use dreamvm_term::{OffHeapTerm, Term};
     use erly_symbols::{Atom, NodeName, Pid, Ref};
 
     use super::*;
-    use crate::driver::WorkerDistOp;
     use crate::{DistributionRuntime, DreamNode};
 
     fn scheduler() -> Scheduler {
@@ -829,9 +840,9 @@ mod tests {
         DistributionWorkerGeneration(NonZeroU64::new(value).unwrap())
     }
 
-    #[test]
-    fn s2_activation_installs_wire_alias_and_publishes_worker_ops() {
-        let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+    #[tokio::test]
+    async fn s2_activation_drives_bounded_active_fifo_without_losing_remainder() {
+        let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
         let transition = bridge.activate(&runtime).unwrap();
         assert!(matches!(
             drive_transition(&mut primary, &mut worker, &mut endpoint, &transition),
@@ -845,22 +856,25 @@ mod tests {
         assert_eq!(primary.eval_handle().live_node(), expected_node);
         assert_eq!(worker.eval_handle().live_node(), expected_node);
 
-        let local = Pid::new("dynamic@host".parse().unwrap(), 19, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
-        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[72]).unwrap();
-        worker
-            .process_table_mut()
-            .pending_dist_relationship_noprocs
-            .push(PendingDistRelationshipNoproc::Monitor {
-                local,
-                watcher,
-                ref_,
-            });
-        endpoint.drive(&mut worker).unwrap();
-        assert!(matches!(
-            runtime.try_take_worker_op_for_test(),
-            Some(WorkerDistOp::RelationshipNoprocs(entries)) if entries.len() == 1
-        ));
+        let from = Pid::new("dynamic@host".parse().unwrap(), 19, 0, 0);
+        let target = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
+        for value in 0..65 {
+            worker
+                .process_table_mut()
+                .pending_dist_sends
+                .push(PendingDistSend {
+                    target: DistSendTarget::Pid(target.clone()),
+                    from: from.clone(),
+                    msg: OffHeapTerm::detach(&Term::int(value)),
+                    trace_token: None,
+                });
+            // Publish each send as its own FIFO operation so the active owner's
+            // 64-op bound, rather than batch size, is what the test exercises.
+            endpoint.drive(&mut worker).unwrap();
+        }
+        assert_eq!(runtime.drive_dynamic_worker_ops(&mut primary).await, Ok(64));
+        assert_eq!(runtime.drive_dynamic_worker_ops(&mut primary).await, Ok(1));
+        assert_eq!(runtime.drive_dynamic_worker_ops(&mut primary).await, Ok(0));
     }
 
     #[tokio::test]
@@ -1030,7 +1044,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dynamic_drain_rejects_a_non_primary_scheduler_without_consuming() {
+    async fn active_dynamic_drain_rejects_foreign_primary_without_consuming() {
         let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
         let activate = bridge.activate(&runtime).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
@@ -1049,11 +1063,11 @@ mod tests {
         endpoint.drive(&mut worker).unwrap();
 
         assert_eq!(
-            runtime.drain_quiesced_worker_ops(&mut worker).await,
+            runtime.drive_dynamic_worker_ops(&mut worker).await,
             Err(crate::DistributionWorkerDrainError::ForeignPrimary)
         );
         assert_eq!(
-            runtime.drain_quiesced_worker_ops(&mut primary).await,
+            runtime.drive_dynamic_worker_ops(&mut primary).await,
             Ok(1),
             "the rejected drain must leave the dynamic FIFO untouched"
         );

@@ -139,13 +139,14 @@ lease, weak worker send capabilities, the coordinator wake, and node name. The
 primary scheduler remains the distribution coordinator; each non-primary
 scheduler owns one endpoint. Workers never receive `DreamNode` or peer access.
 
-The bridge is opt-in and is not connected to named-node boot or the default
-scheduler loop. Its constructor accepts the actual assembly-time
+The bridge is opt-in and is not connected to named-node boot or the generic
+scheduler constructor. The unnamed `dreamvm erl` composition installs it when
+assembling a multi-scheduler VM so a later `net_kernel:start/1,2` can activate
+the already-running workers. Its constructor accepts the actual assembly-time
 `SchedulerSet`, not a caller-built scheduler slice. Each endpoint records that
 set's shared VM scope and assigned scheduler ID and rejects a drive from a
-foreign VM or the wrong worker before consuming a command. A composition which
-uses the bridge must install and drive the dormant endpoints at scheduler
-boundaries.
+foreign VM or the wrong worker before consuming a command. The CLI drives each
+dormant or active endpoint at scheduler boundaries.
 
 Activation is generation-tagged. A transition reserves both its operation and
 rollback generations before sending either, so exhaustion cannot leave a
@@ -155,13 +156,17 @@ scheduler's process-table wire alias, and publishes any already-pending worker
 operations. An older activation or quiescence command is an acknowledged no-op
 rather than a state reversal.
 
-Before activation, the owning composition must opt the runtime into dynamic
+Before activation, the owning composition opts the runtime into dynamic
 workers with `DistributionRuntime::bind_dynamic_workers` and the scheduler-set
 primary. That bind checks the node and scheduler share one atom table, records
 the set's reply scope and primary scheduler ID, and creates a separate dynamic
 worker FIFO. Activation rejects an unbound runtime or a runtime bound to another
 set before reserving a generation, creating a capability, or publishing a
-command. The final dynamic drain repeats the scope and primary-ID check.
+command. While active,
+`DistributionRuntime::drive_dynamic_worker_ops` drains at most 64 operations
+per primary drive so workers cannot monopolize a scheduler boundary. The final
+unbounded `drain_quiesced_worker_ops` repeats the scope and primary-ID check and
+is available only after every endpoint has quiesced.
 
 The established statically named-node path keeps its original direct
 `mpsc::Sender`/`Receiver` pair. It does not acquire the dynamic queue's mutex or
@@ -206,9 +211,10 @@ already published by an endpoint. Until exact identity cleanup exists, an
 owner which integrates this dormant seam must treat any activation failure
 after publication as VM-fatal teardown; it must not resume the caller as an
 ordinary non-distributed VM. Those are lifecycle decisions for the composition
-which owns `DistributionRuntime`. Before integrating the bridge, that
-composition also needs a dormant endpoint-driving hook which adds no work to
-scheduler configurations that do not request dynamic distribution.
+which owns `DistributionRuntime`. The CLI owner follows that rule and performs
+listener stop, worker quiescence, the final unbounded drain, peer shutdown, and
+EPMD release in that order. It makes no stop, reset, or restart claim. A
+composition which does not install the bridge pays none of this endpoint work.
 
 `LocalClusterConfig::new(cookie).node(node_name, vm_config)` declares a full
 mesh using validated `NodeName` identities. The cluster root acquires one EPMD lease, lends its actual address and one
