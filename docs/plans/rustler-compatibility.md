@@ -21,10 +21,10 @@ larger work package or a partially supported upstream type is complete. The
 roadmap ledger remains authoritative for the exact support classification and
 evidence attached to every Rustler row.
 
-D2-VM and both D2-process slices are integrated. The next bounded restart point
-is D2-resource generation handoff below; it does not reopen implicitly. AOT and
-generated NIF-cost work are independent programs whose status is owned by their
-own plans.
+D2-VM, both D2-process slices, and D2-resource are integrated. The next bounded
+restart point is the callback/monitor/resource-binary family below; it does not
+reopen implicitly. AOT and generated NIF-cost work are independent programs
+whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
 
@@ -60,7 +60,7 @@ own plans.
   1. [x] D2-VM.
   2. [x] D2-process query operations.
   3. [x] D2-process send/effect operations.
-  4. [ ] D2-resource generation handoff.
+  4. [x] D2-resource generation handoff.
   5. [ ] Resource destructor and down callbacks, monitoring/demonitoring, and
      resource-backed binaries.
   6. [ ] Validate and integrate dynamic distribution, then implement ADR
@@ -127,8 +127,10 @@ own plans.
   dirty, or initialization contexts. D2-VM also ships dirty atom creation/existing
   lookup, `make_ref`, and portable safe/trusted ETF decoding. D2-process ships
   dirty caller identity, local-pid codecs/liveness, `whereis_pid`, and the
-  separately authorized send effect. Dirty resources, `LOCAL_EXT`, resource-payload recovery, and
-  the other itemized verbs remain.
+  separately authorized send effect. D2-resource ships dirty resource
+  construction, owned/borrowed decode, and return through an exact-generation
+  capability. `LOCAL_EXT`, resource-payload recovery, and the other itemized
+  verbs remain.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
   or exception. The unchanged-source differential covers `Term`, `Binary`,
@@ -170,13 +172,25 @@ own plans.
     races, trace and sequence-token ordering, waiting wakeup, multi-scheduler
     routing, shutdown, and unsupported dirty/load rejection before the message
     encoder.
-- [ ] After the VM/process reviews, add D2-resource: resolve and retain the
+- [x] Add D2-resource: resolve and retain the
   exact loaded-resource generation before handoff, install it through worker
   decode/body/encode/detach, and drop it only after completion. Cover dirty
   `ResourceArc` new/owned/borrowed paths, wrong-type/two-VM rejection,
   old/current generations across reload/purge/caller death, and detached magic
   payload lifetime. Callback, monitor, and resource-binary lifecycle remain
   separate R3 work.
+  - [x] Reuse the immutable `LoadedResourceCallCapability`; do not add a
+    resource registry service, worker query/reply route, `ProcessTable`,
+    `EnvOps`, or public resource verb. Ordinary stateless dispatch remains on
+    its unchanged path.
+  - [x] Compile-check owned, borrowed, return, and aliased signatures. Focused
+    worker tests prove stable magic-reference identity, wrong-type and
+    two-VM rejection, exact old-generation survival after unlink/replacement,
+    exactly-once final Drop, and run-to-completion after the caller discards
+    its result.
+  - [x] Extend the same-source stock/DREAM corpus with DirtyCpu construction,
+    owned decode/return, and DirtyIo borrowed decode. Keep callbacks, monitors,
+    resource binaries, and local ETF payload recovery outside this slice.
 - [x] Certify the safe high-level `Atom` contract for normal and dirty calls:
   codecs, exact built-ins, `Send + Sync`, one-way Term equality, truthiness,
   expression-complete `atoms!`, and exact-VM admission are shipped. Upstream
@@ -341,8 +355,8 @@ own plans.
 - [ ] Close the remaining capability-bearing resource and callback topology
   that cannot be represented by an empty path alone: destructors, down
   callbacks and monitors, resource-backed binaries, and the other itemized
-  resource APIs. Normal `ResourceArc`, `serde`, `types::elixir_struct`, and the
-  standalone scheduler-thread query are shipped with their checked
+  resource APIs. Normal/dirty `ResourceArc`, `serde`,
+  `types::elixir_struct`, and the standalone scheduler-thread query are shipped with their checked
   construction, conversion, and callback-context behavior. NIF-version
   spellings now resolve in
   the exact upstream chain as compatibility/minimum markers rather than C-ABI
@@ -404,6 +418,10 @@ own plans.
   without exercising Rustler's unsupported CREATE-only hot-upgrade boundary.
 - [x] Add ordinary resource argument/return codecs, borrowed `&T` decode,
   `Term::try_get_resource`, type naming, and registration-order selection.
+- [x] Carry exact loaded-resource authority into marked dirty Rustler workers
+  for construction, owned/borrowed decode, return encoding, and detached
+  completion. Preserve old-generation and caller-death lifetime without
+  exposing scheduler state or widening ordinary dispatch.
 - [x] Keep Rustler last-term destruction distinct from DREAM's force-close and
   tombstone lifecycle; neither contract may be approximated by the other.
 - [x] Source-verify that Rustler's `ResourceArc::new` reaches

@@ -372,10 +372,10 @@ distinct lease and cannot decode old values. This matches pinned OTP
 `run_resource_dtor`. The earlier opposite premise confused refcount lifetime
 with membership in `resource_type_list`. Rustler 0.37.4 always requests CREATE.
 TAKEOVER remains loudly unsupported because DREAM does not implement callback
-and existing-instance inheritance. Normal-call `ResourceArc` values and codecs
-now consume these exact leases; callbacks, monitoring, dirty/load-callback
-allocation, and resource-backed binaries remain open in the Rustler
-compatibility plan.
+and existing-instance inheritance. Normal and admitted dirty `ResourceArc`
+construction and codecs now consume these exact leases. Allocation during a
+load callback remains rejected; callbacks, monitoring, and resource-backed
+binaries remain open in the Rustler compatibility plan.
 
 Repeating the call in one generation reports `reload`; a candidate whose
 predecessor is loaded reports unsupported `upgrade`; old code reports

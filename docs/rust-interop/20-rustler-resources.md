@@ -1,8 +1,8 @@
 # Keep Rustler resources when moving a NIF to DREAM
 
 DREAM can run the common Rustler resource pattern unchanged: allocate shared
-Rust state in a normal NIF, return an opaque handle to BEAM code, and accept
-that handle in later normal NIF calls. The same Rust source can run with
+Rust state in a NIF, return an opaque handle to BEAM code, and accept that
+handle in later normal or dirty NIF calls. The same Rust source can run with
 Rustler 0.37.4 on stock BEAM and with DREAM's Rustler shim.
 
 ## Start with a counter
@@ -65,7 +65,7 @@ There are two kinds of owner, but one allocation:
 | Owner | What cloning does | How it reaches `Counter` |
 | --- | --- | --- |
 | Rust `ResourceArc<Counter>` | Adds a shared owner | `Deref<Target = Counter>` |
-| Local BEAM resource term | Adds a shared owner when the term is copied or sent | Decode it in a matching normal NIF |
+| Local BEAM resource term | Adds a shared owner when the term is copied or sent | Decode it in a matching normal or dirty NIF |
 
 The value remains alive while either kind of owner exists. Its ordinary Rust
 `Drop` runs once after the final mixed owner disappears. There is no explicit
@@ -94,7 +94,7 @@ fn echo(counter: rustler::ResourceArc<Counter>) -> rustler::ResourceArc<Counter>
 }
 ```
 
-Use `&T` when the function only needs the value during this normal call:
+Use `&T` when the function only needs the value during this call:
 
 ```rust
 #[rustler::nif]
@@ -114,12 +114,41 @@ opaque reference raises `badarg` through an ordinary NIF argument decoder.
 In particular, a DREAM-native resource can be reference-shaped without being
 a `ResourceArc<T>` of the requested Rustler type.
 
+## Move long work to a dirty scheduler
+
+Resource arguments and returns use the same source shape in normal and dirty
+NIFs. Choose the schedule for the work, not for the resource:
+
+```rust
+#[rustler::nif(schedule = "DirtyCpu")]
+fn calculate(counter: rustler::ResourceArc<Counter>) -> i64 {
+    expensive_calculation(counter.value.load(Ordering::SeqCst))
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn wait_for_device(counter: &Counter) -> i64 {
+    blocking_device_read(counter)
+}
+```
+
+Use `DirtyCpu` for sustained computation and `DirtyIo` for blocking I/O.
+Keep short operations normal: moving them to a worker costs more than running
+them directly.
+
+DREAM detaches the resource term before handing it to the worker, preserving
+the same opaque allocation and reference identity. Owned `ResourceArc<T>`
+values may be returned normally; borrowed `&T` values remain scoped to the
+worker call. Once a dirty call is admitted, it runs to completion even if its
+calling BEAM process exits and no longer waits for the result. Resource
+ownership therefore remains alive until the worker has finished and its
+result has been handed back or discarded.
+
 ## Understand registration and code versions
 
 `#[resource_impl]` registers automatic resource declarations before the
 optional `init!(..., load = callback)` callback. A type declared with
 `register = false` must instead be registered through `Env::register::<T>()`
-inside that callback. Allocation in an ordinary NIF succeeds only when its
+inside that callback. Allocation in an ordinary or dirty NIF succeeds only when its
 current module generation registered `T`; an unregistered allocation panics,
 matching Rustler's high-level behavior.
 
@@ -138,7 +167,8 @@ authority, so an explicit `IMPLEMENTS_DESTRUCTOR = false` or
 Code replacement gives the new module generation a distinct resource-type
 identity. An old allocation may remain alive and may still be encoded inside
 the same DREAM VM, but new code cannot decode it as its newly registered type.
-Old code running under its retained generation can still decode its old value.
+Old code or an admitted dirty worker running under its retained generation can
+still decode its old value.
 This avoids silently treating two generations' callback code and type
 contracts as interchangeable.
 
@@ -149,10 +179,10 @@ identity, but the in-memory Rust value remains local to the VM that owns it.
 
 ## Current limits
 
-The supported value and codec path is for normal NIF calls. Use
-`schedule = "Normal"` for functions with `ResourceArc` arguments or returns;
-the shim emits a focused compile error for dirty `ResourceArc` signatures.
-Borrowed `&T` values are call-scoped and likewise cannot move to dirty work.
+Normal, dirty CPU, and dirty I/O calls support `ResourceArc<T>` construction,
+owned and borrowed arguments, and resource returns. Dirty support does not add
+new resource operations: it carries the same allocation and codec contract
+onto the selected worker.
 
 Do not allocate a `ResourceArc` in the module load callback. Rustler's
 constructor calls `enif_alloc_resource`; ERTS has an internal checked-build

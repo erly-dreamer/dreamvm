@@ -43,10 +43,11 @@ just ported-nif
 Use the first example to learn DREAM's full native API. Use the second to
 decide whether an existing Rustler crate fits the shim or needs a port.
 
-Existing Rustler resources can keep their normal-call `ResourceArc` allocation,
-owned and borrowed arguments, and opaque BEAM handles. Start with
+Existing Rustler resources can keep their normal- and dirty-call `ResourceArc`
+allocation, owned and borrowed arguments, and opaque BEAM handles. Start with
 [Using Rustler resources](20-rustler-resources.md) for the smallest complete
-example, ownership model, and current callback/dirty limits.
+example, ownership model, dirty scheduling guidance, and current callback
+limits.
 
 Existing Serde models can use Rustler's feature-gated `SerdeTerm<T>` wrapper or
 the fallible `rustler::serde::{from_term, to_term}` functions. See
@@ -319,7 +320,7 @@ lifecycle those callbacks require. Plain Rust `Drop` remains supported, and
 explicit `false` constants override callback methods exactly as they do in
 Rustler's generated implementation.
 
-Normal NIFs may now construct and return `ResourceArc<T>`, accept owned
+Normal and dirty NIFs may construct and return `ResourceArc<T>`, accept owned
 `ResourceArc<T>` or borrowed `&T` arguments, and inspect a checked borrow with
 `Term::try_get_resource`. See [Using Rustler resources](20-rustler-resources.md)
 for the complete example and ownership model. Do not allocate a `ResourceArc`
@@ -332,8 +333,8 @@ commit; the load is vetoed and no candidate types are published. A callback may
 use the exact `load_info`, `Env::register`, and `schedule::consume_timeslice`;
 do not rely on other `Env` verbs. As on stock BEAM, side effects performed by
 callback code outside the registration transaction cannot be rolled back.
-Destructor/down execution, resource monitors, dirty resource values, and
-resource-backed binary aliasing remain unavailable. Callback execution will
+Destructor/down execution, resource monitors, and resource-backed binary
+aliasing remain unavailable. Callback execution will
 require a scheduler-owned queue and, for `down`, independent monitor identity;
 registration does not guess an execution context in the meantime.
 
@@ -526,9 +527,10 @@ The current subset includes:
 
 - `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
   `DirtyCpu`, and `DirtyIo` scheduling;
-- `ResourceArc` construction, cloning, dereferencing, stable normal-call term
-  encoding, owned and borrowed decoding, checked term borrows, automatic and
-  manual registration, resource-only modules, and optional `load` callbacks;
+- normal- and dirty-call `ResourceArc` construction, cloning, dereferencing,
+  stable term encoding, owned and borrowed decoding, checked term borrows,
+  automatic and manual registration, resource-only modules, and optional
+  `load` callbacks;
 - primitive, string, vector/list, tuple, `Option`, tagged `Result`, `HashMap`,
   inclusive range, path, truthiness, Erlang-style option, big-integer, binary,
   atom, local-pid, and reference arguments and returns;
@@ -857,23 +859,22 @@ the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
 This is a bounded call-scoped arena, scheduling, atom, ETF, process-query,
-process-send, and normal-resource capability, not general `Env` support. `NewBinary`,
+process-send, and resource capability, not general `Env` support. `NewBinary`,
 `MapIterator`, local-pid codecs/liveness, caller identity, and `whereis_pid`
 work through normal and dirty call arenas. `Env::send`, `make_ref`, and
 portable `binary_to_term` work in normal and admitted dirty process calls;
-`ResourceArc` remains a normal-call capability. Reference creation and portable
-ETF decoding also work in the private initialization arena.
-Resource
-callbacks, monitors, resource-backed binaries, dirty resource values, and the
-remaining `Env` verbs are unfinished compatibility work; a
+`ResourceArc` construction and codecs work in normal and admitted dirty calls.
+Reference creation and portable ETF decoding also work in the private
+initialization arena. Resource callbacks, monitors, resource-backed binaries,
+and the remaining `Env` verbs are unfinished compatibility work; a
 crate that uses those paths currently needs a DREAM-native port. Load-callback
 resource allocation is different: upstream defines no supported behavior for
 it, so DREAM deliberately vetoes its load callback instead of treating
 allocation there as a future compatibility feature.
 Hand-written `Encoder` and `Decoder` implementations and all eight derives
 above are supported in normal NIFs. Dirty calls support the same semantic codec
-path, including atom-bearing values through their exact-VM handoff; resources
-remain a separate capability.
+path, including atom-bearing values and resources through exact VM and loaded
+generation handoffs.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. For a dirty
 call DREAM detaches argv on the scheduler, sends only owned storage to the
@@ -899,8 +900,10 @@ atom/reference/portable-ETF, process-query, and process-send capabilities. This 
 recursive `Atom`/`LocalPid`, all five `Error` variants, atom-bearing serde,
 caller/liveness/name queries, `Env::make_ref`, and local-pid `Env::send` match
 Rustler without creating an ambient VM accessor. The send effect is a separate
-typed capability from those reads. Dirty resources remain separate capability
-work.
+typed capability from those reads. Registered `ResourceArc<T>` values use
+another exact-generation capability, so dirty construction, owned or borrowed
+decode, and return retain the selected module generation without exposing a
+general resource registry.
 
 Cross-environment `in_env`, raw C-handle operations, and `Env` constructors
 that need unavailable VM capabilities remain unavailable. Incoming normal-call

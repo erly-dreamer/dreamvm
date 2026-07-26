@@ -129,10 +129,10 @@ The shim path and the hand-written port are different migration choices:
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 | Process-query `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; local-pid codecs and caller/liveness reads also work in admitted dirty calls. Clone Atom/LocalPid values before consuming helpers when reused on DREAM | Route the same behavior through `EnvOps`; reject remote pids before the body |
 | `Env::whereis_pid` | Pass a local pid or registered process-name atom from a normal or admitted dirty call; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
-| `Env::send` + `env::SendError` | From a normal call, send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM. Dirty query authority does not grant send and rejects before message encoding | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
+| `Env::send` + `env::SendError` | From a normal or admitted dirty call, send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM. Dirty query and send authority stay separate, and a call without the send capability rejects before message encoding | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
 | `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, malformed input, and compressed rejection. A trusted export staged by the load callback becomes safe-visible only after that successful load commits; visibility does not claim the function is callable. | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, live init timeslice accounting, and fresh reference minting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
-| Normal- and dirty-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, a handle sent to another local process, and dirty CPU/I/O construction and codecs | The comparison port uses an example-local magic reference with the same opaque shared-state behavior; new DREAM-native code normally uses `dreamvm_native::resources` |
+| Normal- and dirty-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, a handle sent to another local process, and dirty CPU/I/O construction and codecs | The comparison port uses an example-local magic reference with the same opaque shared-state behavior. Its constructor stays a short normal Env-aware BIF to mint the canonical VM-local reference; its owned read, borrowed read, and echo twins use dirty CPU/I/O. The unchanged Rustler source on stock BEAM and through the shim is the dirty-construction proof. New DREAM-native code normally uses `dreamvm_native::resources` |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
 | Built-in atoms, Elixir-struct helpers, ETF, and term hashes | Keep the exact accessors, `atoms!` expressions, `types::elixir_struct`, `Term::to_binary`, VM-local `hash_internal`, and portable `hash_phash2`; the stock/shim-only probe normalizes their documented portability boundaries | Use DREAM's native atom/map/ETF/hash APIs according to the port's actual protocol rather than emulating Rustler's internal hash |
@@ -155,14 +155,15 @@ is not available.
 
 The fixture exercises the call-scoped `Env` capability for
 `rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
-the same call on dirty work returns `false`. Normal-call `Env::send` is
-supported for same-VM local pids and reports a dead destination; general term
-verbs and reference verbs beyond `make_ref` are still unsupported. Normal
+the same call on dirty work returns `false`. Normal and admitted dirty
+`Env::send` calls support same-VM local pids and report a dead destination;
+general term verbs and reference verbs beyond `make_ref` are still unsupported. Normal
 calls additionally expose the caller pid, local-pid liveness,
 registered-process lookup, Latin-1 atom helpers, atom text conversion, and
 `error_tuple`. Admitted dirty calls expose caller identity, local-pid
-codecs/liveness, and registered-process lookup through query-only authority;
-dirty send remains unavailable and rejects before encoding. Load environments
+codecs/liveness, and registered-process lookup through query-only authority,
+plus a separately admitted local-pid send capability. A dirty call without
+that effect capability rejects before encoding. Load environments
 have no process view. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
 supplies it through ordinary-call VM capability or a narrow load-callback mint.
 Dirty calls borrow that reference allocator, atom admission, and portable ETF
@@ -184,6 +185,10 @@ callback is a source-verified invalid ERTS boundary and DREAM rejects it;
 callbacks after load, monitoring, and resource-backed binaries remain
 unfinished. Dirty `ResourceArc` construction, owned and borrowed arguments,
 and returns use the same checked resource identity as normal calls. Dirty
+construction is compared between stock Rustler and the unchanged shim source.
+The hand-written DREAM comparison deliberately constructs its example-local
+magic reference in a short normal Env-aware BIF, then exercises its owned read,
+borrowed read, and echo twins on dirty CPU/I/O workers.
 `SerdeTerm` supports atom-bearing shapes through the same exact-VM handoff.
 The load-callback probe checks a direct binary round trip. Other
 initialization conversions work only when they avoid `Env` atom creation or

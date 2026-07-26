@@ -168,13 +168,21 @@ and unwind-safe and never appears on public `EnvOps`.
 dispatcher with the task's exact `Arc<DreamModule>`; dispatcher park/resume
 state carries that same `Arc` rather than reconstructing a module by name.
 
-The fast authoring-surface rejection happens before interception inventory or
-the code-server mutex, so DREAM-native BIFs retain their existing dispatch
-cost. A matching Rustler call currently pays one resource-resolution lock,
-owned `Arc`/local-node clones, and one TLS frame. Benchmark that complete cost
-with the public `ResourceArc` value/codec slice; a cache before that consumer
-exists would add lifecycle invalidation complexity without representative
-evidence.
+Marked dirty Rustler companions use the same generation selection without
+widening ordinary `BifTable` dispatch. The local `nif_start` intercept resolves
+its exact module generation; the shared static-MFA funnel selects the exact
+executing generation for same-module calls and current target generation for
+cross-module calls. It hands the owned capability through a dirty-only table
+entry, and the worker installs it around decode, body, return conversion, and
+detachment. No `ProcessTable`, mutable process Env, or resource registry query
+crosses to the worker.
+
+The fast dirty-companion and authoring-surface rejection happens before
+interception inventory or the code-server mutex. Ordinary BIFs therefore avoid
+the resource-resolution lock, owned `Arc`/local-node clones, and TLS frame; a
+matching Rustler call pays those costs. Benchmark that complete cost with the
+public `ResourceArc` value/codec slice; a cache before that consumer exists
+would add lifecycle invalidation complexity without representative evidence.
 
 ### Code loading and invalidation
 

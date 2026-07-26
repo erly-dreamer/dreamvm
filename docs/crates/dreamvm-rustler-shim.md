@@ -283,8 +283,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   decoding. This supports call-scoped `Term`, `Binary`, `Reference`,
   borrowed/application codecs, recursive `Atom`, atom-bearing serde, all
   semantic `Error` variants, and `Env::make_ref` without bypassing the selected
-  VM's atom quota. Process and resource capabilities remain separate. After
-  resolving overrides, the actual
+  VM's atom quota. Resource values use a separate exact-generation capability;
+  process reads and sends likewise remain distinct from both VM and resource
+  access. After resolving overrides, the actual
   exported NIF name (or the Rust function identifier by default) must contain
   only non-control ASCII, matching Rustler 0.37.4. Retrofitting cancellation into
   an unmodified body stays a non-goal (below).
@@ -400,12 +401,14 @@ proof, not a forced mapping):
   fresh reference creation in ordinary, dirty, and initialization environments,
   process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
   ETF decoding in ordinary, dirty, and initialization environments. Dirty
-  process/resource operations and VM-local ETF identities remain itemized
-  separately.
-- Resource callbacks and extended ownership. Registration, ordinary-call
+  process operations and VM-local ETF identities remain itemized separately;
+  exact-generation dirty resource construction and codecs are shipped.
+- Resource callbacks and extended ownership. Registration, normal/dirty
   `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
   codecs, exact generation/type rejection, and ordinary final `Drop` are
-  shipped. Resource allocation in initialization is not a remaining
+  shipped. Dirty workers retain the exact generation through completion and
+  preserve the magic payload across detached transport. Resource allocation
+  in initialization is not a remaining
   compatibility feature: ERTS has an internal checked-build assertion that it
   is not allowed in load/upgrade contexts and defines no supported result.
   Rustler 0.37 exposes no upgrade callback; in DREAM's load callback the shim

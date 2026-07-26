@@ -134,13 +134,13 @@ also requires VM-owned resource-monitor identity and target-exit race handling;
 silently borrowing ordinary call context for either callback is not allowed.
 
 This layer registers types and owns the immutable erased allocation substrate.
-The Rustler shim now exposes `ResourceArc` and normal-call resource codecs over
+The Rustler shim exposes `ResourceArc` and normal/dirty resource codecs over
 that substrate: a magic-reference term owns an erased allocation clone and
 reuses the allocation's stable reference identity. Owned decode reconstructs a
 typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
 generation/type leases govern decode, while same-domain later generations may
 re-encode an old allocation. Executing env-taking destructor/down callbacks,
-resource monitors, dirty resources, and resource-backed binary ownership remain
+resource monitors, and resource-backed binary ownership remain
 separate work and must reuse this identity rather than adding close semantics.
 Resource allocation during NIF initialization is not future work: ERTS has an internal
 checked-build assertion that it is not allowed in load/upgrade contexts and
@@ -149,10 +149,12 @@ initialization violation and rejects the attempt without publishing the
 candidate registration set, even if callback code catches the constructor
 panic.
 
-`loaded_resource_call` is the internal normal-call bridge into that substrate.
-The interpreter installs one immutable capability containing the exact
+`loaded_resource_call` is the internal call bridge into that substrate. The
+interpreter resolves one immutable capability containing the exact
 generation's module, `Arc<NativeResourceSet>`, and that VM's cloned local-node
-identity only while a matching linked Rustler process-BIF body runs. One nested
+identity. A normal process-BIF installs it around its body; a marked dirty
+companion moves it into the admitted worker and installs it through
+decode/body/encode/detach. One nested
 thread-local stack holds `Option<capability>` frames: a matching call pushes
 `Some`, while an intervening synchronous native boundary pushes `None` when it
 must mask an active outer generation. Lookups inspect only the top frame, so an
@@ -160,9 +162,9 @@ must mask an active outer generation. Lookups inspect only the top frame, so an
 through B to the stale A frame. Guards cannot move between threads and restore
 the prior frame on ordinary return or unwind; accessors return owned clones,
 never a borrow into thread-local storage. With no active outer capability the
-`None` path avoids a TLS write. The shim consumes this scope for normal-call
-`ResourceArc` allocation and codecs. Dirty workers do not yet receive resource
-allocation authority. DREAM's initialization callback deliberately receives a
+`None` path avoids a TLS write. The shim consumes this scope for normal- and
+dirty-call `ResourceArc` allocation and codecs. DREAM's initialization
+callback deliberately receives a
 masking `None` frame: ERTS defines no supported `enif_alloc_resource` behavior
 in its load/upgrade contexts, so even re-entrant initialization cannot inherit
 an outer normal call's generation capability.

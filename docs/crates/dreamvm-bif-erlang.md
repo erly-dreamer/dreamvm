@@ -59,6 +59,14 @@ instruction that stores the generic handle shape: it accepts only a canonical
 resolver sentinel and returns its `ProcessBifTable` slot. Attempting to dispatch
 such a sentinel through `BifTable` remains an invariant violation.
 
+Marked Rustler dirty registrations carry a same-declaration companion. The
+ordinary stateless path remains unchanged; an interpreter that has resolved
+exact loaded-resource authority uses a separate hidden entry which moves that
+owned capability into the companion's admitted worker. The worker receives
+only its existing exact-VM atom/reference/ETF capability, narrow process
+queries/effects, and the resource scope consumed by Rustler codecs. It never
+receives `ProcessTable`, `EnvOps`, or a general resource-registry service.
+
 Every path returns `NativeOutcome`: a value, an exception, a trap, or a
 mailbox wait. User-supplied bad arguments become BEAM exceptions. Panics are
 contained at the dispatch boundary and become a process-level `rust_panic`
