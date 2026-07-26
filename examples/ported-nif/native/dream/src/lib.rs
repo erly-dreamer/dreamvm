@@ -349,6 +349,16 @@ fn export_etf(module: &[u8], function: &[u8], arity: u8) -> Vec<u8> {
     data
 }
 
+fn deep_unary_tuple_etf(depth: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(1 + depth * 2 + 2);
+    data.push(131);
+    for _ in 0..depth {
+        data.extend_from_slice(&[104, 1]);
+    }
+    data.extend_from_slice(&[97, 42]);
+    data
+}
+
 #[bif(wants_env = true)]
 fn rustler_etf_probe(env: &mut dyn EnvOps, compressed: &[u8]) -> (usize, Vec<bool>) {
     let trailing = [131, 97, 42, 0];
@@ -361,6 +371,7 @@ fn rustler_etf_probe(env: &mut dyn EnvOps, compressed: &[u8]) -> (usize, Vec<boo
     let novel_export_module_atom = small_atom_etf(novel_export_module);
     let novel_export_function_atom = small_atom_etf(novel_export_function);
     let novel_export = export_etf(novel_export_module, novel_export_function, 3);
+    let deep = deep_unary_tuple_etf(2_048);
 
     let trailing_result = env.decode_nif_external_term(&trailing, true);
     let trailing_used = trailing_result.as_ref().map_or(0, |(_, used)| *used);
@@ -394,6 +405,8 @@ fn rustler_etf_probe(env: &mut dyn EnvOps, compressed: &[u8]) -> (usize, Vec<boo
             safe_export_before,
             trusted_export,
             safe_export_after,
+            env.decode_nif_external_term(&deep, true).is_some(),
+            env.decode_nif_external_term(&deep, false).is_some(),
             env.decode_nif_external_term(compressed, true).is_none(),
             env.decode_nif_external_term(compressed, false).is_none(),
         ],

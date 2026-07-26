@@ -703,6 +703,16 @@ fn export_etf_arity_256(module: &[u8], function: &[u8]) -> Vec<u8> {
     data
 }
 
+fn deep_unary_tuple_etf(depth: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(1 + depth * 2 + 2);
+    data.push(131);
+    for _ in 0..depth {
+        data.extend_from_slice(&[104, 1]);
+    }
+    data.extend_from_slice(&[97, 42]);
+    data
+}
+
 fn etf_decode_checks(
     env: rustler::Env<'_>,
     compressed: Option<&[u8]>,
@@ -722,6 +732,7 @@ fn etf_decode_checks(
     let novel_export_function_atom = small_atom_etf(&novel_export_function);
     let novel_export = export_etf(&novel_export_module, &novel_export_function, 3);
     let wide_novel_export = export_etf_arity_256(&novel_export_module, &novel_export_function);
+    let deep = deep_unary_tuple_etf(2_048);
 
     let trailing_result = env.binary_to_term(&trailing);
     let trailing_used = trailing_result.as_ref().map_or(0, |(_, used)| *used);
@@ -763,6 +774,8 @@ fn etf_decode_checks(
         safe_export_visibility_ok,
         trusted_export && trusted_wide_export,
         safe_export_visibility_ok,
+        env.binary_to_term(&deep).is_some(),
+        unsafe { env.binary_to_term_trusted(&deep) }.is_some(),
     ];
     if let Some(compressed) = compressed {
         checks.push(env.binary_to_term(compressed).is_none());

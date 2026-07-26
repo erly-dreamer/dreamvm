@@ -21,9 +21,11 @@ use crate::error::EtfError;
 // ETF version prefix byte.
 const VERSION_BYTE: u8 = 131;
 
-// Depth cap, matching `erly_etf::decode::DEPTH_CAP`. Defensive against
-// deeply-nested inputs that would otherwise overflow the stack.
-const DEPTH_CAP: usize = 1024;
+// The direct decoder is iterative. Keep its remaining-depth counter as a
+// sentinel-backed integer rather than adding optional state to every build
+// frame. Public finite limits are enforced by the structural scanner before
+// this constructor runs.
+const UNLIMITED_DEPTH: usize = usize::MAX;
 
 // Maximum decompressed size for COMPRESSED terms, matching OTP's
 // `dest_len > 32*1024*1024` guard and `erly_etf::decode`.
@@ -98,7 +100,7 @@ fn decode_prefixed(
     atom_hook: Option<&mut dyn FnMut(&ErlAtom) -> bool>,
     export_hook: Option<&mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
 ) -> Result<(Term, usize), EtfError> {
-    decode_prefixed_with_depth(bytes, DEPTH_CAP, atom_hook, export_hook)
+    decode_prefixed_with_depth(bytes, UNLIMITED_DEPTH, atom_hook, export_hook)
 }
 
 fn decode_prefixed_with_depth(
@@ -334,8 +336,9 @@ impl<'input> Decoder<'input, '_, '_> {
     }
 
     /// Decode one term with an explicit stack of partially-built containers.
-    /// `depth` retains the legacy public construction ceiling; it is a policy
-    /// counter, not a Rust call-stack guard.
+    /// `depth` is a remaining-depth budget used by focused tests; production
+    /// direct decoding passes [`UNLIMITED_DEPTH`]. It is a policy counter, not
+    /// a Rust call-stack guard.
     fn read_term(&mut self, depth: usize) -> Result<Term, EtfError> {
         let mut frames = Vec::new();
         let mut next_depth = depth;
@@ -1190,32 +1193,37 @@ mod tests {
     }
 
     #[test]
-    fn explicit_frames_decode_deep_tuples_without_changing_the_public_ceiling() {
+    fn default_direct_decoder_accepts_and_drops_deep_tuples_on_a_small_stack() {
         let deep = prefixed(unary_tuple_body(DEEP, &[tag::SMALL_INTEGER_EXT, 7]));
-        let (term, used) = decode_prefixed_with_depth(&deep, DEEP + 1, None, None).unwrap();
-        assert_eq!(used, deep.len());
+        let truncated = prefixed(unary_tuple_body(DEEP, &[]));
+        std::thread::Builder::new()
+            .name("deep-default-etf-decode".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let (term, used) = binary_to_term_used(&deep).unwrap();
+                assert_eq!(used, deep.len());
 
-        let mut cursor: &Term = &term;
-        for _ in 0..DEEP {
-            let ReprView::Tuple(elements) = cursor.view() else {
-                panic!("expected unary tuple");
-            };
-            assert_eq!(elements.len(), 1);
-            cursor = &elements[0];
-        }
-        assert!(matches!(cursor.view(), ReprView::Int(7)));
+                {
+                    let mut cursor: &Term = &term;
+                    for _ in 0..DEEP {
+                        let ReprView::Tuple(elements) = cursor.view() else {
+                            panic!("expected unary tuple");
+                        };
+                        assert_eq!(elements.len(), 1);
+                        cursor = &elements[0];
+                    }
+                    assert!(matches!(cursor.view(), ReprView::Int(7)));
+                }
+                drop(term);
 
-        let at_limit = prefixed(unary_tuple_body(
-            DEPTH_CAP - 1,
-            &[tag::SMALL_INTEGER_EXT, 1],
-        ));
-        let (accepted, _) = binary_to_term_used(&at_limit).unwrap();
-        drop(accepted);
-        let over_limit = prefixed(unary_tuple_body(DEPTH_CAP, &[tag::SMALL_INTEGER_EXT, 1]));
-        assert!(matches!(
-            binary_to_term(&over_limit),
-            Err(EtfError::Decode(DecodeError::DepthExceeded))
-        ));
+                assert!(matches!(
+                    binary_to_term(&truncated),
+                    Err(EtfError::Decode(DecodeError::Truncated))
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
@@ -1364,7 +1372,7 @@ mod tests {
                 atom_admission_failed: false,
                 export_hook: None,
             };
-            let error = decoder.read_term(DEPTH_CAP).unwrap_err();
+            let error = decoder.read_term(UNLIMITED_DEPTH).unwrap_err();
             (error, decoder.pos)
         };
         assert!(matches!(
@@ -1435,7 +1443,7 @@ mod tests {
         let events = std::cell::RefCell::new(Vec::new());
         let (term, used) = decode_prefixed_with_depth(
             &bytes,
-            DEPTH_CAP,
+            UNLIMITED_DEPTH,
             Some(&mut |atom: &ErlAtom| {
                 events.borrow_mut().push(format!("atom:{}", atom.as_str()));
                 true

@@ -378,8 +378,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `Env::binary_to_term_trusted` are available in ordinary calls, dirty calls,
   and the optional module-load callback. Both decode one portable ETF prefix,
   return its exact consumed byte count, ignore trailing bytes, reject
-  compressed tags at any nesting depth, and keep DREAM's bounded size/depth
-  checks. Safe-mode active-export validation is iterative within those bounds.
+  compressed tags at any nesting depth, retain DREAM's 32 MiB default size
+  bound, and apply no default depth ceiling. Safe-mode active-export validation
+  is iterative. BEAM-side callers that need a protocol-specific nesting bound
+  can use `erlang:binary_to_term/2` with `{max_term_depth, N}`; Rustler's exact
+  `Env` API has no limit option.
   The safe form
   admits no new atoms. For `EXPORT_EXT`, safe decoding reads the VM's monotonic
   active export-entry table, not callable-export liveness.

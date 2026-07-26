@@ -27,8 +27,9 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
   OTP's `binary_to_term/1` behavior.
 - `binary_to_term_used` also returns the number of input bytes consumed.
 - `binary_to_term_with_opts` and `binary_to_term_used_with_opts` add safe atom
-  checking plus depth and size limits. Both option-aware forms share the same
-  validation path.
+  checking plus caller-selected depth and size limits. Both option-aware forms
+  share the same validation path. By default the 32 MiB size bound remains
+  active and nesting depth is unbounded.
 - `external_term_prefix_len_with_opts` is a doc-hidden runtime seam for
   Rustler/ERTS NIF decoding. It validates and sizes exactly the first ETF term,
   bounds that consumed prefix rather than irrelevant trailing bytes, and
@@ -85,26 +86,27 @@ a precise malformed-edge limitation rather than a normal compiler contract.
 
 `DecodeLimits::max_size_bytes` bounds the complete input slice, including the
 version byte and trailing bytes, and a compressed term's declared inflated
-size. `max_depth` is a DREAM extension. Structural validation carries depth in
-an explicit frame stack, so configured limits do not consume the Rust stack or
-impose a second hidden structural ceiling. The direct term decoder now also
-uses explicit build frames for tuples, lists, maps, native records, exports,
-and new funs, so decoding mechanics do not recurse on wire nesting. Its public
-entry points intentionally retain the legacy 1024-level construction policy;
-deep-term destruction, exact comparison/hashing, and flat sizing are also
-iterative. Direct encoding likewise schedules tuple siblings, list heads and
-tails, map pairs, fun environments, and native-record values on an explicit
-worklist; a finish frame patches each `NEW_FUN_EXT` size after its environment.
+size. `max_depth` is a DREAM extension. Its default sentinel applies no depth
+policy; a caller-selected finite value is still enforced. Structural
+validation carries depth in an explicit frame stack, so configured limits do
+not consume the Rust stack or impose a second hidden structural ceiling. The
+direct term decoder also uses explicit build frames for tuples, lists, maps,
+native records, exports, and new funs, so decoding mechanics do not recurse on
+wire nesting and carry no private construction ceiling. Deep-term destruction,
+exact comparison/hashing, and flat sizing are also iterative. Direct encoding
+likewise schedules tuple siblings, list heads and tails, map pairs, fun
+environments, and native-record values on an explicit worklist; a finish frame
+patches each `NEW_FUN_EXT` size after its environment.
 Structural deep-term clone/copy and conversion between DREAM and the generic
 `erly_etf::Term` tree are iterative as well. This includes the display-only
 conversion used before `io:format` and logger rendering; its resource and
 diagnostic substitutions use the same leaf-first continuation engine rather
 than a recursive side path. It holds one active child plus O(depth) parent
 state: flat tuple, list, map, fun-environment, and record runs enter their final
-output vectors directly instead of also queueing O(width) work entries. Removing
-the retained public depth mismatch still waits for the remaining distribution
-work; VM-local identity validation remains the separate `LOCAL_EXT` design
-below.
+output vectors directly instead of also queueing O(width) work entries. The
+separate generic erly/distribution decoder retains its own ceiling pending
+VM-local identity and normalization work; removing the direct-codec ceilings
+does not change that boundary.
 
 `COMPRESSED_EXT` is handled only by the outer post-version decode wrapper,
 matching OTP's root-only grammar. The inflated body runs through the same
@@ -185,13 +187,14 @@ walk immediately, so no later atom is observed or admitted.
 
 - Unit and integration tests cover supported shapes, malformed input, limits,
   safe atom handling, compression, trailing-byte behavior, 100,000-level
-  structural scans, exact N/N+1 depth boundaries, deepest truncation, and a
-  deep/wide sibling shape that detects recursive re-sizing. Direct-decoder
-  tests use generated 20,000-level tuple, list, map-value, compressed, and
-  malformed payloads plus 8,000 nested native-record fields without recursively
-  constructing source terms; they also pin the retained public depth policy,
-  physical `used` width, improper tails, deep duplicate-key `Term` equality/
-  hashing and timing, normal deep destruction, and new-fun creator tag errors.
+  structural scans, exact explicit N/N+1 depth boundaries, deepest truncation,
+  and a deep/wide sibling shape that detects recursive re-sizing.
+  Direct-decoder tests use generated 20,000-level tuple, list, map-value,
+  compressed, and malformed payloads plus 8,000 nested native-record fields
+  without recursively constructing source terms; they also pin default
+  unbounded decoding on a 128 KiB stack, physical `used` width, improper tails,
+  deep duplicate-key `Term` equality/hashing and timing, normal deep
+  destruction, and new-fun creator tag errors.
 - Direct-encoder tests run 50,000-level tuple, list-head, improper-tail,
   map-value, fun-environment, and native-record shapes on a 128 KiB native
   stack. Exact shallow bytes, canonical HAMT order, invalid-term precedence,

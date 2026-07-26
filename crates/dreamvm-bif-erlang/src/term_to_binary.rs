@@ -584,11 +584,10 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 //     absent MFA with `badarg`. This table is deliberately distinct from
 //     callable exports, matching OTP's inactive error-handler stubs/imports.
 //
-// `max_term_depth` and `max_term_size` are DREAM-specific extensions: they cap
-// the raw payload size and the nesting depth before decode begins. OTP's
-// equivalent bounds are the C-stack for depth and the 32 MB COMPRESSED_EXT
-// guard for size (`dest_len > 32*1024*1024` in `external.c`). DREAM makes
-// both tunable per call.
+// `max_term_depth` and `max_term_size` are DREAM-specific extensions: callers
+// can cap raw payload size and nesting depth before decode begins. The default
+// retains the 32 MiB COMPRESSED_EXT correctness bound
+// (`dest_len > 32*1024*1024` in `external.c`) but applies no depth policy.
 //
 // OTP source: `external.c` `binary_to_term_2` -- `opts |= ERTS_DIST_EXT_BTT_SAFE`;
 // `dec_term` depth bounded by C-stack; size guard at `dest_len > 32*1024*1024`.
@@ -596,6 +595,8 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 /// `erlang:binary_to_term/1` -- decode from the external term format.
 ///
 /// Malformed or truncated bytes raise `badarg`, matching OTP.
+/// The default 32 MiB size bound remains active, while nesting has no default
+/// ceiling because scanning, construction, and cleanup are iterative.
 ///
 /// A non-safe decode interns every atom it reaches in wire order into the node
 /// atom table (OTP's `dec_atom` -> `erts_atom_put`), so a novel atom decoded here is
@@ -675,7 +676,8 @@ pub fn bif_binary_to_term_1(
 ///   matching OTP, which reports the bytes physically read from the binary.
 ///   OTP source: `external.c` `binary_to_term_int` with `ERTS_DIST_EXT_BTT_USED`.
 ///
-/// `[]` or missing options: same as `binary_to_term/1`.
+/// `[]` or missing options: same as `binary_to_term/1`, including its 32 MiB
+/// default size bound and default-unbounded nesting depth.
 /// Any other option or a non-proper option list is `badarg`.
 ///
 /// OTP source: `external.c` `binary_to_term_2`.
@@ -940,8 +942,10 @@ fn all_external_mfas_active(term: &Term, export_lookup: Option<&dyn ExportLookup
 /// This is deliberately separate from `erlang:binary_to_term/1,2`:
 /// `enif_binary_to_term` rejects top-level `COMPRESSED_EXT`, returns an exact
 /// consumed-prefix count, and selects either lookup-only atom/export checks or
-/// trusted atom admission with a flag. DREAM retains its defensive default
-/// depth and size limits for both forms.
+/// trusted atom admission with a flag. DREAM retains its default 32 MiB size
+/// limit for both forms. Nesting is unbounded by default because the complete
+/// direct path is iterative; BEAM callers can still select
+/// `{max_term_depth, N}` through `erlang:binary_to_term/2`.
 ///
 /// Rustler compatibility seam. DREAM-native BIFs should accept typed
 /// `dreamvm-nif` arguments. Runtime code that owns ETF bytes should use
@@ -1588,14 +1592,49 @@ mod tests {
     }
 
     #[test]
-    fn nif_decoder_preserves_the_default_depth_bound() {
-        let atoms = AtomTable::default();
-        let mut bytes = vec![131];
-        for _ in 0..=DecodeLimits::default().max_depth {
-            bytes.extend_from_slice(&[104, 1]);
-        }
-        bytes.extend_from_slice(&[97, 0]);
-        assert!(decode_nif_external_term(&bytes, false, &atoms, None).is_none());
+    fn default_bif_and_nif_decoders_accept_deep_terms_and_malformed_cleanup_on_a_small_stack() {
+        const DEPTH: usize = 20_000;
+        let valid = deep_unary_tuple_etf(DEPTH, &[97, 7]);
+        let truncated = deep_unary_tuple_etf(DEPTH, &[]);
+
+        std::thread::Builder::new()
+            .name("deep-default-bif-nif-etf".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let pid = dummy_pid();
+                let mut table = make_proc_table();
+                let decoded = super::bif_binary_to_term_1_inner(
+                    &pid,
+                    Term::binary(valid.clone()),
+                    &mut table,
+                )
+                .expect("binary_to_term/1 has no default depth ceiling");
+                drop(decoded);
+
+                let decoded = bif_binary_to_term_2_inner(
+                    &pid,
+                    Term::binary(valid.clone()),
+                    Term::nil(),
+                    &mut table,
+                )
+                .expect("binary_to_term(Bin, []) has no default depth ceiling");
+                drop(decoded);
+
+                let atoms = AtomTable::default();
+                for safe in [true, false] {
+                    let (decoded, used) = decode_nif_external_term(&valid, safe, &atoms, None)
+                        .expect("Rustler's safe and trusted defaults accept deep ETF");
+                    assert_eq!(used, valid.len());
+                    drop(decoded);
+                    assert!(
+                        decode_nif_external_term(&truncated, safe, &atoms, None).is_none(),
+                        "deep truncation remains a bounded malformed-input failure"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     // --- term_to_binary/1 round-trips through binary_to_term/1 ---
@@ -2272,11 +2311,14 @@ mod tests {
         bytes
     }
 
-    fn safe_depth_options(depth: usize) -> Term {
-        list(vec![
-            atom("safe"),
-            tuple(vec![atom("max_term_depth"), Term::from((depth + 8) as i64)]),
-        ])
+    fn deep_unary_tuple_etf(depth: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(1 + depth * 2 + leaf.len());
+        bytes.push(131);
+        for _ in 0..depth {
+            bytes.extend_from_slice(&[104, 1]);
+        }
+        bytes.extend_from_slice(leaf);
+        bytes
     }
 
     /// `[safe]` decodes an EXPORT_EXT whose MFA has an active export entry.
@@ -2440,17 +2482,14 @@ mod tests {
     }
 
     #[test]
-    fn bif_safe_decode_walks_deep_active_and_inactive_exports_on_a_small_stack() {
-        // The direct decoder deliberately retains its independent 1024-level
-        // ceiling. Stay below it while making the former recursive post-decode
-        // walk fail on this deliberately small native stack.
-        const DEPTH: usize = 900;
+    fn bif_safe_default_walks_deep_active_and_inactive_exports_on_a_small_stack() {
+        const DEPTH: usize = 20_000;
         let active = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_REVERSE_1[1..]);
         let inactive = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
 
         std::thread::Builder::new()
             .name("deep-bif-safe-export".into())
-            .stack_size(64 * 1024)
+            .stack_size(128 * 1024)
             .spawn(move || {
                 for (bytes, accepted) in [(active, true), (inactive, false)] {
                     let pid = dummy_pid();
@@ -2458,7 +2497,7 @@ mod tests {
                     let result = bif_binary_to_term_2_inner(
                         &pid,
                         Term::binary(bytes),
-                        safe_depth_options(DEPTH),
+                        list(vec![atom("safe")]),
                         &mut table,
                     );
                     assert_eq!(result.is_ok(), accepted);
@@ -2470,16 +2509,14 @@ mod tests {
     }
 
     #[test]
-    fn nif_safe_decode_walks_max_depth_active_and_inactive_exports_on_a_small_stack() {
-        // Rustler's decoder intentionally retains DecodeLimits::default(); the
-        // 240-level shape approaches that public bound without changing it.
-        const DEPTH: usize = 240;
+    fn nif_safe_default_walks_deep_active_and_inactive_exports_on_a_small_stack() {
+        const DEPTH: usize = 20_000;
         let active = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_REVERSE_1[1..]);
         let inactive = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
 
         std::thread::Builder::new()
             .name("deep-nif-safe-export".into())
-            .stack_size(64 * 1024)
+            .stack_size(128 * 1024)
             .spawn(move || {
                 let table = proc_table_with_lists_exports();
                 let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
@@ -2488,6 +2525,11 @@ mod tests {
                 );
                 assert!(
                     decode_nif_external_term(&inactive, true, table.atom_table(), lookup).is_none()
+                );
+                assert!(
+                    decode_nif_external_term(&inactive, false, table.atom_table(), lookup)
+                        .is_some(),
+                    "trusted Rustler decoding accepts inactive exports at deep nesting"
                 );
             })
             .unwrap()
@@ -2602,26 +2644,33 @@ mod tests {
         );
     }
 
-    /// {max_term_depth, N} rejects terms nested more than N levels deep.
-    ///
-    /// OTP analogy: dec_term C-stack depth; DREAM makes this explicit.
-    /// Uses nested tuples: `{1, {1, {1, ...}}}` where each level is one more
-    /// nesting depth (unlike a flat list which is depth 1 regardless of length).
+    /// `{max_term_depth, N}` accepts exactly N nested containers and rejects
+    /// N+1 even though the default path is unbounded.
     #[test]
-    fn b2t_2_max_term_depth_rejects_deep_list() {
-        // Build a 15-deep tuple nest: {1, {1, {1, ... 1 ...}}}.
-        let mut t = Term::from(1i64);
-        for _ in 0..15 {
-            t = Term::tuple(vec![Term::from(1i64), t]);
-        }
-        let bin = bif_term_to_binary_1_inner(t).unwrap();
-        let result = b2t_2(
-            bin,
-            list(vec![tuple(vec![atom("max_term_depth"), Term::from(5i64)])]),
+    fn b2t_2_max_term_depth_accepts_n_and_rejects_n_plus_one() {
+        const LIMIT: usize = 64;
+        let options = || {
+            list(vec![tuple(vec![
+                atom("max_term_depth"),
+                Term::from(LIMIT as i64),
+            ])])
+        };
+
+        assert!(
+            b2t_2(
+                Term::binary(deep_unary_tuple_etf(LIMIT, &[97, 1])),
+                options(),
+            )
+            .is_ok(),
+            "an explicit depth limit accepts exactly N nested containers"
         );
         assert!(
-            result.is_err(),
-            "15-deep tuple nest must be rejected at max_term_depth=5, got: {result:?}"
+            b2t_2(
+                Term::binary(deep_unary_tuple_etf(LIMIT + 1, &[97, 1])),
+                options(),
+            )
+            .is_err(),
+            "an explicit depth limit rejects N+1 nested containers"
         );
     }
 

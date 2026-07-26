@@ -49,6 +49,22 @@ and pre-evaluating them must not change error precedence, segment evaluation
 order, or `system_limit` behavior. This is not a mechanical `with_capacity`
 change.
 
+## `binary:copy/2` large-result stall in one assembled shape
+
+The Rustler-through-DREAM ported-NIF executable did not complete
+`binary:copy(<<104, 1>>, 2048)` within ten seconds, while a count of 1025
+completed with process startup in about half a second. The hand-DREAM ported
+executable completed the 2048 case in about the same time. This was isolated
+while building the default-unbounded ETF oracle: Rustler safe/trusted decoding
+of the already-built 2048-level input completed quickly, so the observation is
+not evidence of a decoder regression.
+
+Reproduce this outside the fixture and profile the 4096-byte result boundary
+before scheduling work. Compare the two assembly shapes and nearby input
+lengths; preserve OTP byte-exact results and error behavior. The ETF oracle
+uses a compile-time binary literal so this separate construction lead cannot
+mask decoder parity.
+
 ## Box allocation accounting in arena GC
 
 Physical-word heap accounting keeps a two-`usize` generation record for every

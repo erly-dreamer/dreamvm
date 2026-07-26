@@ -379,7 +379,7 @@ whose status is owned by their own plans.
       output, compact formatter-mode behavior, special leaf forms, and prompt
       writer-error propagation; keep flat-width traversal state bounded and
       retain only HAMT display's required sorted pair vector.
-    - [ ] Remove DREAM's default BIF/NIF depth policy and private direct-decoder
+    - [x] Remove DREAM's default BIF/NIF depth policy and private direct-decoder
       ceiling while retaining explicit caller-selected depth and size bounds.
       This direct codec does not pass through distribution normalization.
     - [ ] Complete VM-local identity provenance and delete the temporary

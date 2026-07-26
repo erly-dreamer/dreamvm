@@ -20,6 +20,12 @@ defmodule PortedNif do
 
   alias PortedNif.Native
 
+  # Construct this while compiling the fixture. At runtime every leg receives
+  # the same ordinary BEAM binary literal, so the oracle measures
+  # binary_to_term rather than binary:copy.
+  @deep_tuple_prefix :binary.copy(<<104, 1>>, 1_025)
+  @deep_external_term <<131, @deep_tuple_prefix::binary, 97, 42>>
+
   @expected [
     checksum_empty: 0,
     checksum_bytes: 1_410,
@@ -52,8 +58,27 @@ defmodule PortedNif do
     remote_pid_badarg: {:error, :badarg},
     dirty_pid_queries: {true, true, false},
     env_atom_helpers: {{true, true}, {true, "é", true, true, true}, {:error, "reason"}},
+    deep_binary_to_term: {true, true, true},
     rustler_etf:
-      {3, [true, true, true, true, true, true, true, true, true, true, true, true, true, true]},
+      {3,
+       [
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true,
+         true
+       ]},
     whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
     dirty_whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
     env_send: {true, true, true, true, true},
@@ -181,6 +206,7 @@ defmodule PortedNif do
     tagged_keys = tagged_fields |> Map.keys() |> Enum.sort()
     small_limit_map = Map.new(1..32, &{&1, &1 * 10})
     hamt_map = Map.new(1..33, &{&1, &1 * 10})
+    deep_binary_to_term = deep_binary_to_term_report()
 
     [
       checksum_empty: Native.checksum(<<>>),
@@ -224,6 +250,7 @@ defmodule PortedNif do
       remote_pid_badarg: capture_error(fn -> Native.echo_pid(remote_pid()) end),
       dirty_pid_queries: dirty_pid_query_report(),
       env_atom_helpers: Native.env_atom_helpers(self()),
+      deep_binary_to_term: deep_binary_to_term,
       rustler_etf: Native.rustler_etf_probe(compressed),
       whereis_pid: whereis_pid_report(),
       dirty_whereis_pid: whereis_pid_report(&Native.dirty_whereis_pid/1),
@@ -332,6 +359,13 @@ defmodule PortedNif do
       inspect_atom: Native.inspect_term(:hello),
       inspect_partial_bits: Native.inspect_term(<<1::1>>)
     ]
+  end
+
+  defp deep_binary_to_term_report do
+    decoded = :erlang.binary_to_term(@deep_external_term)
+    {decoded_with_used, used} = :erlang.binary_to_term(@deep_external_term, [:used])
+
+    {is_tuple(decoded), is_tuple(decoded_with_used), used == byte_size(@deep_external_term)}
   end
 
   defp map_iterator_report(map) do

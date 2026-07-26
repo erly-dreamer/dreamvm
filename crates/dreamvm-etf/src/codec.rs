@@ -37,22 +37,33 @@ use crate::error::EtfError;
 ///
 /// The size limit covers both the complete input slice (including the version
 /// byte and any trailing bytes) and a compressed term's declared inflated
-/// size. The depth limit is a DREAM extension; OTP's decoder has no equivalent
-/// user option.
+/// size. Decoding has no default depth ceiling. A caller may still select a
+/// finite depth limit; that option is a DREAM extension because OTP's decoder
+/// has no equivalent user option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeLimits {
     /// Maximum nesting depth (tuples, lists, maps count as one level each).
     ///
-    /// Defaults to 256.
+    /// Defaults to [`DecodeLimits::UNLIMITED_DEPTH`]. Set a smaller value when
+    /// the caller wants a protocol- or application-specific nesting bound.
     pub max_depth: u32,
     /// Maximum input or declared inflated size in bytes. Defaults to 32 MiB.
     pub max_size_bytes: usize,
 }
 
+impl DecodeLimits {
+    /// Sentinel used when decoding has no caller-selected depth limit.
+    ///
+    /// The default 32 MiB size bound makes this sentinel unreachable as an
+    /// actual ETF nesting depth while keeping the scanner's hot frame state a
+    /// plain integer.
+    pub const UNLIMITED_DEPTH: u32 = u32::MAX;
+}
+
 impl Default for DecodeLimits {
     fn default() -> Self {
         Self {
-            max_depth: 256,
+            max_depth: Self::UNLIMITED_DEPTH,
             max_size_bytes: 32 * 1024 * 1024,
         }
     }
@@ -717,7 +728,7 @@ pub fn binary_to_term_used_structurally_validated_trusted_with_hooks(
 }
 
 /// Return the exact byte length of the first version-prefixed ETF term while
-/// applying DREAM's defensive decode limits to that term alone.
+/// applying DREAM's decode limits to that term alone.
 ///
 /// Trailing bytes are deliberately outside the size bound. This is the sizing
 /// contract used by `enif_binary_to_term`: ERTS validates and decodes one term,
@@ -772,10 +783,10 @@ pub fn external_term_prefix_len_with_opts(
 ///   (`ERTS_DIST_EXT_BTT_SAFE` in `external.c`).
 /// - `atom_table`: the node-level atom table for safe-mode pre-scan lookups.
 ///   Only consulted when `safe = true`.
-/// - `limits`: depth and size caps. Enforced before the full decode; a payload
-///   whose raw byte size exceeds `limits.max_size_bytes` is rejected without
-///   decode. The depth cap is enforced by the direct decoder's legacy
-///   1024-level ceiling together with DREAM's configured depth check.
+/// - `limits`: caller-selected depth and size caps. Enforced before the full
+///   decode; a payload whose raw byte size exceeds `limits.max_size_bytes` is
+///   rejected without decode. [`DecodeLimits::default`] retains the 32 MiB
+///   size cap but applies no depth cap.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2`;
 /// `ERTS_DIST_EXT_BTT_SAFE` guard; `dest_len > 32*1024*1024` compressed-size
@@ -811,9 +822,9 @@ fn validate_decode_options(
         });
     }
 
-    // This pass also validates a compressed term's declared inflated size.
-    // The direct decoder retains its separate hard cap of 1024 levels, so a
-    // configured value above that does not weaken its stack-safety bound.
+    // This pass also validates a compressed term's declared inflated size and
+    // enforces a finite caller-selected depth limit before construction. The
+    // direct decoder itself is iterative and has no separate depth ceiling.
     let payload = if bytes.len() > 1 { &bytes[1..] } else { &[] };
     check_depth(payload, limits)?;
 
@@ -2122,6 +2133,10 @@ mod tests {
     /// Default limits accept normal-sized terms.
     #[test]
     fn default_limits_accept_normal_term() {
+        assert_eq!(
+            DecodeLimits::default().max_depth,
+            DecodeLimits::UNLIMITED_DEPTH
+        );
         let at = make_atom_table();
         at.intern("ok").unwrap();
         let term = atom("ok");

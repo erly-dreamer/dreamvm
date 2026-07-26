@@ -40,10 +40,12 @@
 //! - [`term_to_binary`] / [`term_to_binary_opts`] encode a term to ETF bytes.
 //! - [`binary_to_term`] decodes the first term; [`binary_to_term_used`] also
 //!   reports bytes consumed; the `_with_opts` forms add safe atom checking and
-//!   limits.
+//!   caller-selected limits. Those option-aware forms default to a 32 MiB size
+//!   bound and no nesting-depth ceiling.
 //! - [`dream_to_etf`] / [`etf_to_dream`] convert between `dreamvm_term::Term`
 //!   and the generic `erly_etf::Term` tree.
-//! - [`DecodeLimits`] bounds depth and size during option-aware decoding.
+//! - [`DecodeLimits`] keeps the default size bound and lets a caller select a
+//!   finite nesting-depth or smaller size bound.
 //! - [`EtfError`] is the typed failure surface.
 //!
 //! # Related crates

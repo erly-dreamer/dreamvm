@@ -131,8 +131,10 @@ no side effect.
 The post-decode safe-export check uses an explicit borrowed continuation
 worklist. It checks an external fun before its captured environment and visits
 tuple, list, map, and record children in the same short-circuit order as the
-recursive definition, without consuming native stack per nesting level. This
-does not change the decoder's separate depth and size bounds.
+recursive definition, without consuming native stack per nesting level. Direct
+BIF and NIF decoding retains the 32 MiB default size bound but has no default
+depth ceiling. `erlang:binary_to_term/2` can still select an explicit
+`{max_term_depth, N}` bound.
 
 The helper intentionally does not accept `LOCAL_EXT`. Export-entry promotion is
 owned by code-loading seams: imports are active before `on_load`, successful

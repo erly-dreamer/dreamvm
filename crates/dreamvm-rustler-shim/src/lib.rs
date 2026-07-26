@@ -614,9 +614,11 @@ impl<'call> Env<'call> {
     /// The returned byte count includes the ETF version byte and the complete
     /// first term but excludes arbitrary trailing bytes. Malformed input and
     /// `COMPRESSED_EXT` return `None`, matching Rustler 0.37.4's
-    /// `enif_binary_to_term` wrapper. This operation is available in ordinary
-    /// NIF calls, module-load callbacks, resource destructor/down callbacks,
-    /// and admitted dirty calls.
+    /// `enif_binary_to_term` wrapper. DREAM bounds the first term to 32 MiB but
+    /// applies no default nesting-depth ceiling; its scanner, constructor, and
+    /// cleanup are iterative. This operation is available in ordinary NIF
+    /// calls, module-load callbacks, resource destructor/down callbacks, and
+    /// admitted dirty calls.
     #[inline]
     pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
         let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
@@ -627,9 +629,11 @@ impl<'call> Env<'call> {
     /// and accepting inactive `fun M:F/A` references carried by that term.
     ///
     /// Malformed input and `COMPRESSED_EXT` still return `None`; trailing bytes
-    /// are accepted and excluded from the returned consumed count. This
-    /// operation is available in ordinary NIF calls, module-load callbacks,
-    /// resource destructor/down callbacks, and admitted dirty calls.
+    /// are accepted and excluded from the returned consumed count. The same
+    /// 32 MiB size bound and default-unbounded iterative depth contract as
+    /// [`Env::binary_to_term`] applies. This operation is available in ordinary
+    /// NIF calls, module-load callbacks, resource destructor/down callbacks,
+    /// and admitted dirty calls.
     ///
     /// # Safety
     ///
@@ -3713,6 +3717,21 @@ mod tests {
     }
 
     #[derive(Default)]
+    struct RealExternalTermDecoder {
+        atoms: dreamvm_atom_table::AtomTable,
+    }
+
+    impl dreamvm_bif_traits::NifExternalTermDecoder for RealExternalTermDecoder {
+        fn decode_nif_external_term(
+            &mut self,
+            data: &[u8],
+            safe: bool,
+        ) -> Option<(RawTerm, usize)> {
+            dreamvm_bif_erlang::decode_nif_external_term(data, safe, &self.atoms, None)
+        }
+    }
+
+    #[derive(Default)]
     struct PersistentTestExternalTermDecoder {
         admitted_inputs: Vec<Vec<u8>>,
     }
@@ -3737,6 +3756,16 @@ mod tests {
         assert!(name.len() <= u8::MAX as usize);
         let mut bytes = vec![131, 119, name.len() as u8];
         bytes.extend_from_slice(name.as_bytes());
+        bytes
+    }
+
+    fn deep_unary_tuple_etf(depth: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(1 + depth * 2 + leaf.len());
+        bytes.push(131);
+        for _ in 0..depth {
+            bytes.extend_from_slice(&[104, 1]);
+        }
+        bytes.extend_from_slice(leaf);
         bytes
     }
 
@@ -3820,6 +3849,41 @@ mod tests {
         });
         assert_eq!(returned, RawTerm::int(42));
         assert_eq!(decoder.safe_flags, vec![true, false]);
+    }
+
+    #[allow(unsafe_code)]
+    #[test]
+    fn binary_to_term_safe_and_trusted_defaults_accept_deep_etf_on_a_small_stack() {
+        const DEPTH: usize = 20_000;
+        let bytes = deep_unary_tuple_etf(DEPTH, &[97, 42]);
+
+        std::thread::Builder::new()
+            .name("deep-rustler-env-etf".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut decoder = RealExternalTermDecoder::default();
+                let capability = TestDecodeTimeslice {
+                    decoder: RefCell::new(&mut decoder),
+                };
+                let returned = with_term_call_capabilities(&capability, None, |env| {
+                    let (safe, safe_used) = env
+                        .binary_to_term(&bytes)
+                        .expect("safe Env decode has no default depth ceiling");
+                    assert_eq!(safe_used, bytes.len());
+                    let _ = safe;
+
+                    let (trusted, trusted_used) = unsafe {
+                        env.binary_to_term_trusted(&bytes)
+                            .expect("trusted Env decode has no default depth ceiling")
+                    };
+                    assert_eq!(trusted_used, bytes.len());
+                    trusted
+                });
+                drop(returned);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[allow(unsafe_code)]
