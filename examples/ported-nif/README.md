@@ -216,6 +216,13 @@ where ERTS's coercing comparison ties values that are not exactly equal. The
 unsafe unchecked subbinary helper remains absent under DREAM's safe-Rust
 policy.
 
+Rustler's `TermType::Binary` is a broad NIF category: it includes bitstrings
+with a partial final byte. The narrower `Term::is_binary` predicate and typed
+`Binary<'_>` decoder accept only whole-byte binaries. The corpus passes copied
+511-bit and retained 513-bit values to the unchanged
+`checksum(Binary<'_>)`; stock Rustler, the shim, and the native `&[u8]` twin
+all raise exactly `badarg` without returning a partial value.
+
 For the same reason, Rustler's `Term::hash_internal` and Rust `Hash` output are
 only stable inputs inside one runtime; use `hash_phash2` for portable BEAM
 partitioning. `Term::to_binary` is fresh minor-version-2 ETF and always

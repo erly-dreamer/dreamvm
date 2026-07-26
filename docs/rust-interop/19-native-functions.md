@@ -663,6 +663,13 @@ versions and must not be persisted. Raw `Term::get_erl_type()` is not part of
 the shim because its result is a C `sys` enum. Use the safe
 `term.get_type() -> TermType` API instead.
 
+`TermType::Binary` is broader than the typed byte decoder: with Rustler's
+default NIF 2.15 classification it includes partial-byte bitstrings.
+`term.is_binary()`, `Binary::from_term`, and a `Binary<'_>` NIF argument still
+require a whole-byte binary and return or raise `badarg` for a partial value.
+The ported-NIF oracle checks both a copied 511-bit value and a retained 513-bit
+value so this contract does not depend on DREAM's private ownership shape.
+
 ### Ask about processes from normal or dirty work
 
 A normal NIF runs as the BEAM process that called it. Its `Env` can report that

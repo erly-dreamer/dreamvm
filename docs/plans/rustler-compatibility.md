@@ -81,8 +81,11 @@ own plans.
   - [x] Route `binary:referenced_byte_size/1` and `erlang:split_binary/2`
     through the substrate, with canonical pinned-OTP ownership, predicate,
     binary-only rejection, and error differentials.
-  - [ ] Add the Rustler typed-`Binary` partial-input differential before
-    claiming the certification checkpoint complete.
+  - [x] Add the Rustler typed-`Binary` partial-input differential: the existing
+    unchanged `checksum(Binary<'_>)` body rejects copied 511-bit and retained
+    513-bit values with exact `badarg` across stock Rustler, the DREAM shim, and
+    the hand-DREAM `&[u8]` twin, while the separate inspection probe keeps
+    `TermType::Binary` and `is_binary == false` distinct.
 
 ### R0 — macro and differential foundation
 

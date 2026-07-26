@@ -114,7 +114,12 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   64 bytes copy into small storage while larger ranges retain their root
   allocation, including whole-byte inputs that begin at an unaligned bit
   offset, matching OTP's observable `binary:referenced_byte_size/1` behavior.
-  The unsafe unchecked helper remains absent.
+  The unsafe unchecked helper remains absent. Rustler's broad
+  `TermType::Binary` classification includes partial-byte bitstrings, while
+  `Term::is_binary`, `Binary::from_term`, and the typed `Binary<'a>` decoder
+  remain whole-byte-only. The same-source corpus checks exact `badarg` rejection
+  on copied 511-bit and retained 513-bit values, so classification cannot leak
+  a partial value into the byte-slice body.
 - `OwnedBinary` -- an owned mutable BEAM binary with the safe Rustler
   allocation, resize, conversion, release, collection, borrow, equality, and
   hash surface. Raw construction is declined; unchecked subbinary construction

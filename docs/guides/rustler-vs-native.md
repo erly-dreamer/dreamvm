@@ -104,6 +104,14 @@ Both are called the same way:
 1410 = PortedNif.Native.checksum(<<0, 1, 2, 255>>)
 ```
 
+One binary edge is worth learning early. Rustler's `TermType::Binary` is a
+broad NIF classification that includes a bitstring with a partial final byte,
+but `term.is_binary()` and the typed `Binary<'_>` decoder accept only
+whole-byte binaries. Passing `<<1::1>>` to the Rustler `checksum/1` above
+therefore raises `badarg` before its Rust body runs. DREAM-native `&[u8]` has
+the same whole-byte input contract. Use a raw term plus bitstring-aware APIs
+when the partial value itself is intentional.
+
 Run `just ported-nif` from the DREAM repository root to build the stock Rustler
 library, the unchanged shimmed source, and the hand-written DREAM-native port
 against one result corpus.

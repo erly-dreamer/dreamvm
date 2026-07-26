@@ -24,6 +24,8 @@ defmodule PortedNif do
     checksum_empty: 0,
     checksum_bytes: 1_410,
     checksum_utf8: 4_307_530_107,
+    checksum_partial_copied: {:error, :badarg},
+    checksum_partial_retained: {:error, :badarg},
     noop: {},
     scaled: [6, 0, -8],
     tagged: {"héllo:7", 5},
@@ -155,6 +157,9 @@ defmodule PortedNif do
     <<131, 80, _::binary>> = compressed
     derived_map = Native.derived_map_echo(%{count: 2, label: "map", extra: :dropped})
     dirty_ref = make_ref()
+    partial_parent = :binary.copy(<<0xA5>>, 1_024)
+    <<_::5, copied_partial::bitstring-size(511), _::bitstring>> = partial_parent
+    <<_::5, retained_partial::bitstring-size(513), _::bitstring>> = partial_parent
 
     {dirty_term, dirty_binary, dirty_borrowed_len, dirty_returned_ref} =
       Native.dirty_semantic({:kept, [1, 2]}, "beam", "borrowed", dirty_ref, 0)
@@ -181,6 +186,8 @@ defmodule PortedNif do
       checksum_empty: Native.checksum(<<>>),
       checksum_bytes: Native.checksum(<<0, 1, 2, 255>>),
       checksum_utf8: Native.checksum("héllo"),
+      checksum_partial_copied: capture_error(fn -> Native.checksum(copied_partial) end),
+      checksum_partial_retained: capture_error(fn -> Native.checksum(retained_partial) end),
       noop: Native.noop(),
       scaled: Native.scale([-3, 0, 4], -2),
       tagged: Native.tag("héllo", 7),
