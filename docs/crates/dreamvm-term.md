@@ -158,6 +158,13 @@ thread-local worklist. Under `unsafe-arena`, dropping a non-final `Rc` or `Arc`
 owner still only releases that reference; interior destruction begins exactly
 once, when the final owner goes away.
 
+Public `Term` display and debug formatting are also iterative across every
+compound position they expose. Flat tuples, maps, records, and list spines
+advance with constant traversal state with respect to width. Displaying a HAMT
+keeps the existing borrowed pair vector needed for deterministic sorted-key
+output. Formatting remains linear in the emitted output and propagates writer
+failure immediately once the writer reports it.
+
 Use `OffHeapTerm::detach()` when a value must outlive its source process or be
 stored outside a process GC root. Its private field ensures construction goes
 through the detach operation. `Arena::off_heap()` and `with_shared_boxes()` are

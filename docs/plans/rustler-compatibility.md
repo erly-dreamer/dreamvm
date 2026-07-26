@@ -372,8 +372,11 @@ independent programs whose status is owned by their own plans.
       inline-small O(depth) parent continuations, direct flat-width output
       accumulation (including field-at-a-time native-record metadata), and only
       the canonical HAMT source-order allocation.
-    - [ ] Make public DREAM `Term` Display/Debug traversal stack-safe as the
-      remaining independent deep-formatting path.
+    - [x] Make public DREAM `Term` Display/Debug traversal stack-safe across
+      every compound position those formatters expose. Preserve exact shallow
+      output, compact formatter-mode behavior, special leaf forms, and prompt
+      writer-error propagation; keep flat-width traversal state bounded and
+      retain only HAMT display's required sorted pair vector.
     - [ ] Remove DREAM's default BIF/NIF depth policy and private direct-decoder
       ceiling while retaining explicit caller-selected depth and size bounds.
       This direct codec does not pass through distribution normalization.

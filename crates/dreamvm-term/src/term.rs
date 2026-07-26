@@ -26,6 +26,16 @@
 //! integer when the result fits, matching OTP's normalize-to-small behaviour
 //! (`IS_SSMALL` check).
 //!
+//! ## Formatting
+//!
+//! [`Term`]'s [`std::fmt::Display`] and [`std::fmt::Debug`] implementations
+//! walk compound terms iteratively. Formatting an accepted nested term does
+//! not depend on the native thread stack. Flat tuples, maps, records, and list
+//! spines keep constant traversal state with respect to width; deterministic
+//! display of a HAMT map still sorts one borrowed pair vector. Output remains
+//! proportional to the formatted value, and formatter errors are returned to
+//! the caller without completing the traversal.
+//!
 //! ## `BifRef`
 //!
 //! `BifRef` is a sibling type in `dreamvm-term`, not a `Term` variant. It is an
@@ -2400,66 +2410,152 @@ impl std::fmt::Debug for Term {
     }
 }
 
-/// `Debug` helper for [`Term`], projecting through [`Term::view`]. Reproduces
-/// the exact pre-N3 boxed-`Repr` Debug output (the frozen golden oracle pins
-/// it): `Int(42)`, `Atom("a")`, `Tuple([..])`, the iterative `[h1, h2 | T]`
-/// cons walk, etc.
-fn debug_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match t.view() {
-        ReprView::Int(n) => write!(f, "Int({n})"),
-        ReprView::BigInt(n) => write!(f, "BigInt({n})"),
-        ReprView::Float(v) => write!(f, "Float({v})"),
-        ReprView::Atom(a) => write!(f, "Atom({:?})", a.atom()),
-        ReprView::Ref(r) => write!(f, "Ref({r:?})"),
-        ReprView::Fun(c) => write!(
-            f,
-            "Fun({:?}/{}/env_len={})",
-            c.function.atom(),
-            c.arity,
-            c.env.len()
-        ),
-        ReprView::Port(p) => write!(f, "Port({p:?})"),
-        ReprView::Resource(r) => write!(f, "Resource({})", r.type_name()),
-        ReprView::Pid(p) => write!(f, "Pid({p:?})"),
-        ReprView::Tuple(elems) => write!(f, "Tuple({elems:?})"),
-        ReprView::Map(sm) => write!(f, "Map({:?})", sm.as_slice()),
-        ReprView::HamtMap(m) => write!(f, "HamtMap(size={})", m.len()),
-        ReprView::Nil => write!(f, "Nil"),
-        ReprView::Cons(head, tail) => {
-            // Iterative cons Debug -- avoids stack overflow on long lists.
-            // Proper lists print as `[h1, h2, h3]`, improper as `[h1, h2 | T]`.
-            write!(f, "[")?;
-            write!(f, "{head:?}")?;
-            let mut cur: &Term = tail;
-            loop {
-                match cur.view() {
-                    ReprView::Cons(h, t) => {
-                        write!(f, ", {h:?}")?;
-                        cur = t;
-                    }
-                    ReprView::Nil => break,
-                    _ => {
-                        write!(f, " | {cur:?}")?;
-                        break;
+enum DebugFrame<'a> {
+    Term(&'a Term),
+    TupleRest {
+        elems: &'a [Term],
+        next: usize,
+    },
+    MapKey {
+        pairs: &'a [(Term, Term)],
+        index: usize,
+    },
+    MapAfterKey {
+        pairs: &'a [(Term, Term)],
+        index: usize,
+    },
+    MapAfterValue {
+        pairs: &'a [(Term, Term)],
+        index: usize,
+    },
+    ListTail(&'a Term),
+    End(&'static str),
+}
+
+/// `Debug` helper for [`Term`], projecting through [`Term::view`].
+///
+/// The explicit continuation stack reproduces the exact compact output of the
+/// former recursive implementation while making nested tuples, flat maps, and
+/// list heads independent of the native thread stack. Flat tuples, maps, and
+/// list spines retain one continuation regardless of width.
+fn debug_term(root: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let mut pending = SmallVec::<[DebugFrame<'_>; 16]>::new();
+    pending.push(DebugFrame::Term(root));
+
+    while let Some(frame) = pending.pop() {
+        match frame {
+            DebugFrame::Term(term) => match term.view() {
+                ReprView::Int(n) => write!(f, "Int({n})")?,
+                ReprView::BigInt(n) => write!(f, "BigInt({n})")?,
+                ReprView::Float(v) => write!(f, "Float({v})")?,
+                ReprView::Atom(a) => write!(f, "Atom({:?})", a.atom())?,
+                ReprView::Ref(r) => write!(f, "Ref({r:?})")?,
+                ReprView::Fun(c) => write!(
+                    f,
+                    "Fun({:?}/{}/env_len={})",
+                    c.function.atom(),
+                    c.arity,
+                    c.env.len()
+                )?,
+                ReprView::Port(p) => write!(f, "Port({p:?})")?,
+                ReprView::Resource(r) => write!(f, "Resource({})", r.type_name())?,
+                ReprView::Pid(p) => write!(f, "Pid({p:?})")?,
+                ReprView::Tuple(elems) => {
+                    f.write_str("Tuple([")?;
+                    if let Some(first) = elems.first() {
+                        pending.push(DebugFrame::TupleRest { elems, next: 1 });
+                        pending.push(DebugFrame::Term(first));
+                    } else {
+                        f.write_str("])")?;
                     }
                 }
+                ReprView::Map(map) => {
+                    let pairs = map.as_slice();
+                    f.write_str("Map([")?;
+                    if pairs.is_empty() {
+                        f.write_str("])")?;
+                    } else {
+                        pending.push(DebugFrame::MapKey { pairs, index: 0 });
+                    }
+                }
+                ReprView::HamtMap(map) => write!(f, "HamtMap(size={})", map.len())?,
+                ReprView::Nil => f.write_str("Nil")?,
+                ReprView::Cons(head, tail) => {
+                    f.write_str("[")?;
+                    pending.push(DebugFrame::ListTail(tail));
+                    pending.push(DebugFrame::Term(head));
+                }
+                ReprView::Binary(bytes) => write!(f, "Binary({bytes:?})")?,
+                ReprView::BitBinary(binary) => write!(f, "{binary:?}")?,
+                ReprView::NonValue => f.write_str("NonValue")?,
+                ReprView::MatchContext(context) => write!(
+                    f,
+                    "MatchContext(pos={}/{})",
+                    context.bit_pos(),
+                    context.end_bit_pos()
+                )?,
+                ReprView::NativeRecord(record) => write!(
+                    f,
+                    "NativeRecord({:?}:{:?}/{})",
+                    record.module.atom(),
+                    record.name.atom(),
+                    record.fields.len()
+                )?,
+            },
+            DebugFrame::TupleRest { elems, next } => {
+                if next == elems.len() {
+                    f.write_str("])")?;
+                } else {
+                    f.write_str(", ")?;
+                    pending.push(DebugFrame::TupleRest {
+                        elems,
+                        next: next + 1,
+                    });
+                    pending.push(DebugFrame::Term(&elems[next]));
+                }
             }
-            write!(f, "]")
+            DebugFrame::MapKey { pairs, index } => {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                f.write_str("(")?;
+                pending.push(DebugFrame::MapAfterKey { pairs, index });
+                pending.push(DebugFrame::Term(&pairs[index].0));
+            }
+            DebugFrame::MapAfterKey { pairs, index } => {
+                f.write_str(", ")?;
+                pending.push(DebugFrame::MapAfterValue { pairs, index });
+                pending.push(DebugFrame::Term(&pairs[index].1));
+            }
+            DebugFrame::MapAfterValue { pairs, index } => {
+                f.write_str(")")?;
+                if index + 1 == pairs.len() {
+                    f.write_str("])")?;
+                } else {
+                    pending.push(DebugFrame::MapKey {
+                        pairs,
+                        index: index + 1,
+                    });
+                }
+            }
+            DebugFrame::ListTail(tail) => match tail.view() {
+                ReprView::Cons(head, next) => {
+                    f.write_str(", ")?;
+                    pending.push(DebugFrame::ListTail(next));
+                    pending.push(DebugFrame::Term(head));
+                }
+                ReprView::Nil => f.write_str("]")?,
+                _ => {
+                    f.write_str(" | ")?;
+                    pending.push(DebugFrame::End("]"));
+                    pending.push(DebugFrame::Term(tail));
+                }
+            },
+            DebugFrame::End(text) => f.write_str(text)?,
         }
-        ReprView::Binary(bytes) => write!(f, "Binary({bytes:?})"),
-        ReprView::BitBinary(bb) => write!(f, "{bb:?}"),
-        ReprView::NonValue => write!(f, "NonValue"),
-        ReprView::MatchContext(c) => {
-            write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.end_bit_pos())
-        }
-        ReprView::NativeRecord(rec) => write!(
-            f,
-            "NativeRecord({:?}:{:?}/{})",
-            rec.module.atom(),
-            rec.name.atom(),
-            rec.fields.len()
-        ),
     }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2471,6 +2567,10 @@ impl std::fmt::Display for Term {
     ///
     /// This is the canonical user-visible printer. It matches the output
     /// of OTP's `~p` (pretty-print) format for each term variant.
+    ///
+    /// Compound terms are traversed iteratively. Accepted nesting depth does
+    /// not consume one native call frame per child, and formatter failures are
+    /// returned immediately.
     ///
     /// ## Atom quoting
     ///
@@ -2548,7 +2648,7 @@ impl std::fmt::Display for Term {
     /// `#NonValue<sentinel>` to aid debugging; this form is never
     /// produced by OTP.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        display_term(self, f)
+        display_term_iterative(self, f)
     }
 }
 
@@ -2586,235 +2686,268 @@ fn display_channel_no(node: &erly_symbols::Atom, creation: u32) -> u32 {
     }
 }
 
-/// Recursive Display helper for `Term`.
-///
-/// Separated from the `Display` impl to allow a clean recursive call without
-/// re-entrant trait dispatch overhead. All internal formatting decisions are
-/// documented on the `Display` impl above.
-fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match t.view() {
-        // --- integers ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` SMALL_DEF case:
-        // `integer_to_list(Term)`.
-        ReprView::Int(n) => write!(f, "{n}"),
-        // BigInt: decimal representation.
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` BIG_DEF case:
-        // `erts_big_to_string(wobj, 10, ...)`.
-        ReprView::BigInt(n) => write!(f, "{n}"),
-        // Float: OTP routes `~w`/`~p` through `io_lib_format:fwrite_g/1` ->
-        // `float_to_list(F, [short])` -> Ryu shortest digits laid out by
-        // `erts/emulator/ryu/to_chars.h`. `crate::float_fmt::format_float`
-        // is a faithful port of that layout. See that module for the algorithm
-        // and the OTP-28 golden values pinning it.
-        // OTP source: `lib/stdlib/src/io_lib.erl` `write1` float case (line ~817).
-        ReprView::Float(v) => write!(f, "{}", crate::float_fmt::format_float(v)),
+enum DisplayMapPairs<'a> {
+    Flat(&'a [(Term, Term)]),
+    Hamt(Vec<(&'a Term, &'a Term)>),
+}
 
-        // --- atom ---
-        ReprView::Atom(a) => display_atom(a.atom().as_str(), f),
-
-        // --- nil ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` NIL_DEF: `"[]"`.
-        ReprView::Nil => write!(f, "[]"),
-
-        // --- list (cons) ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` LIST_DEF case (~line 540):
-        // detects printable strings first, then falls through to `[H|T]` notation.
-        ReprView::Cons(head, tail) => display_list(head, tail, f),
-
-        // --- tuple ---
-        // OTP source: `lib/stdlib/src/io_lib.erl` `write1` tuple case (line ~828):
-        // `{e1,e2,...}`.
-        ReprView::Tuple(elems) => {
-            write!(f, "{{")?;
-            for (i, e) in elems.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ",")?;
-                }
-                display_term(e, f)?;
-            }
-            write!(f, "}}")
-        }
-
-        // --- map (small, sorted-Vec) ---
-        // `#{k => v, ...}` with keys in sorted map order.
-        //
-        // DREAM DIVERGENCE (deliberate, additive): OTP's default `~p`
-        // formatter does NOT sort map keys. `io_lib:write_map/4`
-        // (`lib/stdlib/src/io_lib.erl:876`) iterates via
-        // `maps:iterator(Map, undefined)`, which for the default `undefined`
-        // order yields keys in the map's internal HAMT-traversal order
-        // (`lib/stdlib/src/maps.erl:1060` returns `[0 | M]`). That order is
-        // implementation-defined and unspecified -- it depends on OTP's exact
-        // HAMT bucket layout, which DREAM's term representation does not (and
-        // is not required to) reproduce byte-for-byte. DREAM instead prints in
-        // deterministic sorted-key order; only `io_lib:format("~pk", ...)` /
-        // the `maps_order => ordered` option produces sorted output on OTP.
-        ReprView::Map(sm) => {
-            write!(f, "#{{")?;
-            // SortedMap invariant: pairs are already in sorted key order.
-            for (i, (k, v)) in sm.as_slice().iter().enumerate() {
-                if i > 0 {
-                    write!(f, ",")?;
-                }
-                display_term(k, f)?;
-                write!(f, " => ")?;
-                display_term(v, f)?;
-            }
-            write!(f, "}}")
-        }
-
-        // --- map (large, HAMT) ---
-        // Display in sorted-key order for deterministic output. See the
-        // `Repr::Map` arm above for the deliberate divergence from OTP's
-        // default unsorted `~p` map output.
-        ReprView::HamtMap(hamt) => {
-            write!(f, "#{{")?;
-            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
-            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            for (i, (k, v)) in pairs.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ",")?;
-                }
-                display_term(k, f)?;
-                write!(f, " => ")?;
-                display_term(v, f)?;
-            }
-            write!(f, "}}")
-        }
-
-        // --- binary ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` `write_binary_body`
-        // (line ~916): `<<b0,b1,...>>` decimal bytes comma-separated.
-        ReprView::Binary(bytes) => {
-            write!(f, "<<")?;
-            for (i, b) in bytes.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ",")?;
-                }
-                write!(f, "{b}")?;
-            }
-            write!(f, ">>")
-        }
-
-        // --- bitstring (sub-byte) ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` `write_binary_body`:
-        // full bytes comma-separated as decimals, then a trailing `Value:Bits`
-        // for a sub-byte tail, e.g. `<<1,2,5:3>>`.
-        ReprView::BitBinary(bb) => {
-            write!(f, "<<")?;
-            bit_binary::display_bits(f, bb.data(), bb.bit_offset(), bb.bit_len())?;
-            write!(f, ">>")
-        }
-
-        // --- pid ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` PID_DEF case (line ~509):
-        // `<channel_no.pid_number.pid_serial>` where `channel_no = pid_channel_no(wobj)`
-        // -- `0` for a local pid, NOT the creation. See `display_channel_no`.
-        ReprView::Pid(p) => {
-            let ip = p.inner();
-            let chan = display_channel_no(ip.node(), ip.creation());
-            write!(f, "<{}.{}.{}>", chan, ip.id(), ip.serial())
-        }
-
-        // --- ref ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` REF_DEF case (line ~498):
-        // `#Ref<channel_no.ids[n-1]...ids[0]>` where `channel_no = ref_channel_no(wobj)`
-        // -- `0` for a local ref, NOT the creation -- then ids high-to-low. See
-        // `display_channel_no`.
-        ReprView::Ref(r) => {
-            let ir = r.inner();
-            let chan = display_channel_no(ir.node(), ir.creation());
-            write!(f, "#Ref<{chan}")?;
-            // ids() returns the significant slice; OTP prints from highest index
-            // to lowest (high-to-low order per erl_printf_term.c line 503:
-            // `for (i = ref_no_numbers-1; i >= 0; i--)`).
-            for id_word in ir.ids().iter().rev() {
-                write!(f, ".{id_word}")?;
-            }
-            write!(f, ">")
-        }
-
-        // --- port ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` PORT_DEF case (line ~521):
-        // `#Port<channel_no.id>` where `channel_no = port_channel_no(wobj)` -- `0`
-        // for a local port, NOT the creation. See `display_channel_no`.
-        ReprView::Port(p) => {
-            let ip = p.inner();
-            let chan = display_channel_no(ip.node(), ip.creation());
-            write!(f, "#Port<{}.{}>", chan, ip.id())
-        }
-
-        // --- fun ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` FUN_DEF case (line ~674):
-        //   - local fun:    `#Fun<module_atom.old_index.old_uniq>`.
-        //   - external fun: `fun module:function/arity`.
-        // The branch is `is_local_fun(funp)` -- DREAM keys it off `FunKind`.
-        //
-        // For local funs OTP prints `ErlFunEntry.old_index` (the FunT table
-        // position `i`, set in `emu_load.c:645-650`). DREAM carries only the
-        // chunk `fun_index` (`FunClosure.index`); the two coincide for
-        // compiler-emitted funs. The divergence (and why we do not thread the
-        // table position through the IR for a print-only field) is documented
-        // on `FunClosure.index`.
-        ReprView::Fun(c) => match c.kind {
-            FunKind::Local => {
-                let mod_str = c.module.atom().as_str();
-                write!(f, "#Fun<")?;
-                display_atom(mod_str, f)?;
-                write!(f, ".{}.{}>", c.index, c.old_uniq)
-            }
-            FunKind::External => {
-                write!(f, "fun ")?;
-                display_atom(c.module.atom().as_str(), f)?;
-                write!(f, ":")?;
-                display_atom(c.function.atom().as_str(), f)?;
-                write!(f, "/{}", c.arity)
-            }
-        },
-
-        // --- resource ---
-        // OTP stores NIF resources as magic references and prints them as `#Ref<...>`.
-        // DREAM's Resource variant has no equivalent numeric identifiers, so we use
-        // a DREAM-specific form that is unambiguous and informative. This is an
-        // additive extension (pure-BEAM code does not produce Resource terms from
-        // Erlang source). Any downstream tool that parses DREAM output must handle
-        // this form.
-        ReprView::Resource(r) => write!(f, "#Resource<{}>", r.type_name()),
-
-        // --- NonValue ---
-        // Internal sentinel. Printed in a distinct form that is clearly not a BEAM
-        // term, to aid debugging of call sites that incorrectly propagate NonValue
-        // beyond the BIF-dispatch boundary.
-        ReprView::NonValue => write!(f, "#NonValue<sentinel>"),
-
-        // --- MatchContext ---
-        // Internal binary-match cursor; never a user-visible term. Printed in
-        // a distinct form for debugging, like NonValue.
-        ReprView::MatchContext(c) => {
-            write!(f, "#MatchContext<{}/{}>", c.bit_pos(), c.end_bit_pos())
-        }
-
-        // --- native record (OTP 29 typed records) ---
-        // OTP source: `erts/emulator/beam/erl_printf_term.c` RECORD_DEF case:
-        // `#Module:Name{key1=val1, key2=val2, ...}` with fields in definition
-        // order -- exactly the order DREAM's instance stores them.
-        ReprView::NativeRecord(rec) => {
-            write!(f, "#")?;
-            display_atom(rec.module.atom().as_str(), f)?;
-            write!(f, ":")?;
-            display_atom(rec.name.atom().as_str(), f)?;
-            write!(f, "{{")?;
-            for (i, (k, v)) in rec.fields.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ",")?;
-                }
-                display_atom(k.atom().as_str(), f)?;
-                write!(f, " = ")?;
-                display_term(v, f)?;
-            }
-            write!(f, "}}")
+impl<'a> DisplayMapPairs<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(pairs) => pairs.len(),
+            Self::Hamt(pairs) => pairs.len(),
         }
     }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Flat(pairs) => pairs.is_empty(),
+            Self::Hamt(pairs) => pairs.is_empty(),
+        }
+    }
+
+    fn pair(&self, index: usize) -> (&'a Term, &'a Term) {
+        match self {
+            Self::Flat(pairs) => (&pairs[index].0, &pairs[index].1),
+            Self::Hamt(pairs) => pairs[index],
+        }
+    }
+}
+
+enum DisplayFrame<'a> {
+    Term(&'a Term),
+    TupleRest {
+        elems: &'a [Term],
+        next: usize,
+    },
+    MapKey {
+        pairs: DisplayMapPairs<'a>,
+        index: usize,
+    },
+    MapAfterKey {
+        pairs: DisplayMapPairs<'a>,
+        index: usize,
+    },
+    MapAfterValue {
+        pairs: DisplayMapPairs<'a>,
+        index: usize,
+    },
+    ListTail(&'a Term),
+    RecordField {
+        record: &'a NativeRecord,
+        index: usize,
+    },
+    RecordAfterValue {
+        record: &'a NativeRecord,
+        index: usize,
+    },
+    End(&'static str),
+}
+
+/// Format a term without using the native thread stack for term nesting.
+///
+/// Flat tuples, maps, records, and list spines retain one continuation while
+/// advancing by index. Large HAMTs still need their sorted pair vector because
+/// deterministic key order is part of DREAM's documented display contract.
+fn display_term_iterative(root: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let mut pending = SmallVec::<[DisplayFrame<'_>; 16]>::new();
+    pending.push(DisplayFrame::Term(root));
+
+    while let Some(frame) = pending.pop() {
+        match frame {
+            DisplayFrame::Term(term) => match term.view() {
+                ReprView::Int(n) => write!(f, "{n}")?,
+                ReprView::BigInt(n) => write!(f, "{n}")?,
+                ReprView::Float(value) => write!(f, "{}", crate::float_fmt::format_float(value))?,
+                ReprView::Atom(atom) => display_atom(atom.atom().as_str(), f)?,
+                ReprView::Nil => f.write_str("[]")?,
+                ReprView::Cons(head, tail) => {
+                    if is_printable_list(head, tail) {
+                        display_printable_list(head, tail, f)?;
+                    } else {
+                        f.write_str("[")?;
+                        pending.push(DisplayFrame::ListTail(tail));
+                        pending.push(DisplayFrame::Term(head));
+                    }
+                }
+                ReprView::Tuple(elems) => {
+                    f.write_str("{")?;
+                    if let Some(first) = elems.first() {
+                        pending.push(DisplayFrame::TupleRest { elems, next: 1 });
+                        pending.push(DisplayFrame::Term(first));
+                    } else {
+                        f.write_str("}")?;
+                    }
+                }
+                ReprView::Map(map) => {
+                    let pairs = DisplayMapPairs::Flat(map.as_slice());
+                    f.write_str("#{")?;
+                    if pairs.is_empty() {
+                        f.write_str("}")?;
+                    } else {
+                        pending.push(DisplayFrame::MapKey { pairs, index: 0 });
+                    }
+                }
+                ReprView::HamtMap(map) => {
+                    let mut pairs: Vec<(&Term, &Term)> = map.iter().collect();
+                    pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                    f.write_str("#{")?;
+                    if pairs.is_empty() {
+                        f.write_str("}")?;
+                    } else {
+                        pending.push(DisplayFrame::MapKey {
+                            pairs: DisplayMapPairs::Hamt(pairs),
+                            index: 0,
+                        });
+                    }
+                }
+                ReprView::Binary(bytes) => {
+                    f.write_str("<<")?;
+                    for (index, byte) in bytes.iter().enumerate() {
+                        if index > 0 {
+                            f.write_str(",")?;
+                        }
+                        write!(f, "{byte}")?;
+                    }
+                    f.write_str(">>")?;
+                }
+                ReprView::BitBinary(binary) => {
+                    f.write_str("<<")?;
+                    bit_binary::display_bits(
+                        f,
+                        binary.data(),
+                        binary.bit_offset(),
+                        binary.bit_len(),
+                    )?;
+                    f.write_str(">>")?;
+                }
+                ReprView::Pid(pid) => {
+                    let pid = pid.inner();
+                    let channel = display_channel_no(pid.node(), pid.creation());
+                    write!(f, "<{}.{}.{}>", channel, pid.id(), pid.serial())?;
+                }
+                ReprView::Ref(reference) => {
+                    let reference = reference.inner();
+                    let channel = display_channel_no(reference.node(), reference.creation());
+                    write!(f, "#Ref<{channel}")?;
+                    for id_word in reference.ids().iter().rev() {
+                        write!(f, ".{id_word}")?;
+                    }
+                    f.write_str(">")?;
+                }
+                ReprView::Port(port) => {
+                    let port = port.inner();
+                    let channel = display_channel_no(port.node(), port.creation());
+                    write!(f, "#Port<{}.{}>", channel, port.id())?;
+                }
+                ReprView::Fun(closure) => match closure.kind {
+                    FunKind::Local => {
+                        f.write_str("#Fun<")?;
+                        display_atom(closure.module.atom().as_str(), f)?;
+                        write!(f, ".{}.{}>", closure.index, closure.old_uniq)?;
+                    }
+                    FunKind::External => {
+                        f.write_str("fun ")?;
+                        display_atom(closure.module.atom().as_str(), f)?;
+                        f.write_str(":")?;
+                        display_atom(closure.function.atom().as_str(), f)?;
+                        write!(f, "/{}", closure.arity)?;
+                    }
+                },
+                ReprView::Resource(resource) => write!(f, "#Resource<{}>", resource.type_name())?,
+                ReprView::NonValue => f.write_str("#NonValue<sentinel>")?,
+                ReprView::MatchContext(context) => write!(
+                    f,
+                    "#MatchContext<{}/{}>",
+                    context.bit_pos(),
+                    context.end_bit_pos()
+                )?,
+                ReprView::NativeRecord(record) => {
+                    f.write_str("#")?;
+                    display_atom(record.module.atom().as_str(), f)?;
+                    f.write_str(":")?;
+                    display_atom(record.name.atom().as_str(), f)?;
+                    f.write_str("{")?;
+                    if record.fields.is_empty() {
+                        f.write_str("}")?;
+                    } else {
+                        pending.push(DisplayFrame::RecordField { record, index: 0 });
+                    }
+                }
+            },
+            DisplayFrame::TupleRest { elems, next } => {
+                if next == elems.len() {
+                    f.write_str("}")?;
+                } else {
+                    f.write_str(",")?;
+                    pending.push(DisplayFrame::TupleRest {
+                        elems,
+                        next: next + 1,
+                    });
+                    pending.push(DisplayFrame::Term(&elems[next]));
+                }
+            }
+            DisplayFrame::MapKey { pairs, index } => {
+                if index > 0 {
+                    f.write_str(",")?;
+                }
+                let (key, _) = pairs.pair(index);
+                pending.push(DisplayFrame::MapAfterKey { pairs, index });
+                pending.push(DisplayFrame::Term(key));
+            }
+            DisplayFrame::MapAfterKey { pairs, index } => {
+                f.write_str(" => ")?;
+                let (_, value) = pairs.pair(index);
+                pending.push(DisplayFrame::MapAfterValue { pairs, index });
+                pending.push(DisplayFrame::Term(value));
+            }
+            DisplayFrame::MapAfterValue { pairs, index } => {
+                if index + 1 == pairs.len() {
+                    f.write_str("}")?;
+                } else {
+                    pending.push(DisplayFrame::MapKey {
+                        pairs,
+                        index: index + 1,
+                    });
+                }
+            }
+            DisplayFrame::ListTail(tail) => match tail.view() {
+                ReprView::Cons(head, next) => {
+                    f.write_str(",")?;
+                    pending.push(DisplayFrame::ListTail(next));
+                    pending.push(DisplayFrame::Term(head));
+                }
+                ReprView::Nil => f.write_str("]")?,
+                _ => {
+                    f.write_str("|")?;
+                    pending.push(DisplayFrame::End("]"));
+                    pending.push(DisplayFrame::Term(tail));
+                }
+            },
+            DisplayFrame::RecordField { record, index } => {
+                if index > 0 {
+                    f.write_str(",")?;
+                }
+                display_atom(record.fields[index].0.atom().as_str(), f)?;
+                f.write_str(" = ")?;
+                pending.push(DisplayFrame::RecordAfterValue { record, index });
+                pending.push(DisplayFrame::Term(&record.fields[index].1));
+            }
+            DisplayFrame::RecordAfterValue { record, index } => {
+                if index + 1 == record.fields.len() {
+                    f.write_str("}")?;
+                } else {
+                    pending.push(DisplayFrame::RecordField {
+                        record,
+                        index: index + 1,
+                    });
+                }
+            }
+            DisplayFrame::End(text) => f.write_str(text)?,
+        }
+    }
+
+    Ok(())
 }
 
 /// Determine whether an atom name needs single-quoting per OTP rules.
@@ -2980,83 +3113,206 @@ fn is_printable_char_code(n: i64) -> bool {
     (32..=126).contains(&n) || matches!(n, 8 | 9 | 10 | 11 | 12 | 13 | 27)
 }
 
-/// Collect the elements of a proper list into a Vec, returning None if it
-/// is not a proper list (improper tail or element not a term).
-fn collect_proper_list<'a>(head: &'a Term, tail: &'a Term) -> Option<Vec<&'a Term>> {
-    let mut elems = Vec::new();
-    let mut h = head;
-    let mut t = tail;
+/// Return whether this nonempty cons chain is a printable proper string.
+///
+/// The scan carries only the current cons pair. The formatter performs a
+/// second pass to emit a confirmed string, avoiding the former `Vec<&Term>`
+/// whose auxiliary memory grew with a flat list's width.
+fn is_printable_list(head: &Term, tail: &Term) -> bool {
+    let mut head = head;
+    let mut tail = tail;
     loop {
-        elems.push(h);
-        match t.view() {
-            ReprView::Nil => return Some(elems),
-            ReprView::Cons(head, tail) => {
-                h = head;
-                t = tail;
+        if !matches!(head.view(), ReprView::Int(value) if is_printable_char_code(value)) {
+            return false;
+        }
+        match tail.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(next_head, next_tail) => {
+                head = next_head;
+                tail = next_tail;
             }
-            _ => return None,
+            _ => return false,
         }
     }
 }
 
-/// Format a cons cell (list or printable string).
-///
-/// If the list is proper and every element is a printable character code,
-/// print as `"string"`. Otherwise print as `[e1,e2,...|tail]`.
-fn display_list(head: &Term, tail: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    // Try the printable-string fast path first.
-    if let Some(elems) = collect_proper_list(head, tail) {
-        // Check every element is an Int in the printable range.
-        let all_printable = elems.iter().all(|e| {
-            if let ReprView::Int(n) = e.view() {
-                is_printable_char_code(n)
-            } else {
-                false
+fn display_printable_list(
+    head: &Term,
+    tail: &Term,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    f.write_str("\"")?;
+    let mut head = head;
+    let mut tail = tail;
+    loop {
+        let ReprView::Int(value) = head.view() else {
+            unreachable!("printable-list validation fixes every element as an integer");
+        };
+        match value as u8 {
+            b'\n' => f.write_str("\\n")?,
+            b'\r' => f.write_str("\\r")?,
+            b'\t' => f.write_str("\\t")?,
+            b'\\' => f.write_str("\\\\")?,
+            b'"' => f.write_str("\\\"")?,
+            other => write!(f, "{}", other as char)?,
+        }
+        match tail.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(next_head, next_tail) => {
+                head = next_head;
+                tail = next_tail;
             }
-        });
-        if all_printable && !elems.is_empty() {
-            // Print as a double-quoted string.
-            // OTP source: `erts/emulator/beam/erl_printf_term.c` LIST_DEF case
-            // (~line 541): `is_printable_string` branch emits `"..."`.
-            write!(f, "\"")?;
-            for e in &elems {
-                if let ReprView::Int(n) = e.view() {
-                    let c = n as u8;
-                    match c {
-                        b'\n' => write!(f, "\\n")?,
-                        b'\r' => write!(f, "\\r")?,
-                        b'\t' => write!(f, "\\t")?,
-                        b'\\' => write!(f, "\\\\")?,
-                        b'"' => write!(f, "\\\"")?,
-                        other => write!(f, "{}", other as char)?,
-                    }
-                }
-            }
-            return write!(f, "\"");
+            _ => unreachable!("printable-list validation fixes a proper tail"),
+        }
+    }
+    f.write_str("\"")
+}
+
+#[cfg(test)]
+mod deep_format_tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    const DEEP: usize = 20_000;
+    const WIDE: usize = 250_000;
+
+    #[derive(Default)]
+    struct CountingSink {
+        bytes: usize,
+    }
+
+    impl std::fmt::Write for CountingSink {
+        fn write_str(&mut self, value: &str) -> std::fmt::Result {
+            self.bytes += value.len();
+            Ok(())
         }
     }
 
-    // General list: `[e1,e2,...|tail]` or `[e1,e2,...]` for proper lists.
-    write!(f, "[")?;
-    display_term(head, f)?;
-    let mut cur = tail;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, t) => {
-                write!(f, ",")?;
-                display_term(h, f)?;
-                cur = t;
+    struct FailingSink {
+        remaining: usize,
+    }
+
+    impl std::fmt::Write for FailingSink {
+        fn write_str(&mut self, value: &str) -> std::fmt::Result {
+            if value.len() > self.remaining {
+                return Err(std::fmt::Error);
             }
-            _ => {
-                // Improper list tail.
-                write!(f, "|")?;
-                display_term(cur, f)?;
-                break;
-            }
+            self.remaining -= value.len();
+            Ok(())
         }
     }
-    write!(f, "]")
+
+    fn atom(name: &str) -> AtomIndex {
+        AtomIndex::pack(name.parse().expect("valid test atom"), 0, 0)
+    }
+
+    fn small_stack(name: &str, test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(128 * 1024)
+            .spawn(test)
+            .expect("spawn deep term formatter")
+            .join()
+            .expect("term formatter must not overflow or panic");
+    }
+
+    fn deep_display_term() -> Term {
+        let mut term = Term::int(0);
+        for index in 0..DEEP {
+            term = match index % 4 {
+                0 => Term::tuple(vec![term]),
+                1 => Term::map_from_pairs(vec![(Term::int(0), term)]),
+                2 => Term::cons(term, Term::nil()),
+                _ => Term::native_record(NativeRecord {
+                    module: atom("deep_format"),
+                    name: atom("wrapper"),
+                    is_exported: true,
+                    fields: vec![(atom("value"), term)],
+                }),
+            };
+        }
+        term
+    }
+
+    fn deep_debug_term() -> Term {
+        let mut term = Term::int(0);
+        for index in 0..DEEP {
+            term = match index % 3 {
+                0 => Term::tuple(vec![term]),
+                1 => Term::map_from_pairs(vec![(Term::int(0), term)]),
+                _ => Term::cons(term, Term::nil()),
+            };
+        }
+        term
+    }
+
+    #[test]
+    fn public_formatters_handle_deep_mixed_terms_on_small_stack() {
+        small_stack("term-deep-format", || {
+            let display_term = deep_display_term();
+            let mut display_sink = CountingSink::default();
+            display_sink
+                .write_fmt(format_args!("{display_term}"))
+                .expect("deep Display succeeds");
+            assert!(display_sink.bytes > DEEP);
+
+            let debug_term = deep_debug_term();
+            let mut debug_sink = CountingSink::default();
+            debug_sink
+                .write_fmt(format_args!("{debug_term:?}"))
+                .expect("deep Debug succeeds");
+            assert!(debug_sink.bytes > DEEP);
+        });
+    }
+
+    #[test]
+    fn public_formatters_keep_flat_width_off_native_stack() {
+        small_stack("term-wide-format", || {
+            let tuple = Term::tuple((0..WIDE).map(|_| Term::int(0)).collect());
+            let mut display_sink = CountingSink::default();
+            display_sink
+                .write_fmt(format_args!("{tuple}"))
+                .expect("wide tuple Display succeeds");
+            assert!(display_sink.bytes > WIDE);
+
+            let mut debug_sink = CountingSink::default();
+            debug_sink
+                .write_fmt(format_args!("{tuple:?}"))
+                .expect("wide tuple Debug succeeds");
+            assert!(debug_sink.bytes > WIDE);
+
+            let mut list = Term::nil();
+            for _ in 0..WIDE {
+                list = Term::cons(Term::int(0), list);
+            }
+            let mut list_sink = CountingSink::default();
+            list_sink
+                .write_fmt(format_args!("{list}"))
+                .expect("wide list Display succeeds");
+            assert!(list_sink.bytes > WIDE);
+        });
+    }
+
+    #[test]
+    fn public_formatters_propagate_writer_failure() {
+        let term = deep_display_term();
+
+        let mut display_sink = FailingSink { remaining: 32 };
+        assert!(display_sink.write_fmt(format_args!("{term}")).is_err());
+
+        let mut debug_sink = FailingSink { remaining: 32 };
+        assert!(debug_sink.write_fmt(format_args!("{term:?}")).is_err());
+    }
+
+    #[test]
+    fn formatter_flags_keep_the_existing_compact_shape() {
+        let term = Term::tuple(vec![Term::int(1), Term::cons(Term::int(2), Term::nil())]);
+
+        assert_eq!(format!("{term:#}"), "{1,[2]}");
+        assert_eq!(format!("{term:>20}"), "{1,[2]}");
+        assert_eq!(format!("{term:#?}"), "Tuple([Int(1), [Int(2)]])");
+    }
 }
 
 // ---------------------------------------------------------------------------
