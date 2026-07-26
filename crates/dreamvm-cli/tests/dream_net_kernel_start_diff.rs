@@ -563,6 +563,232 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
     );
 }
 
+#[test]
+fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+    let epmd_port = free_port();
+    let crash_dump = std::env::temp_dir().join(format!(
+        "dreamvm-net-kernel-stop-restart-{}-{epmd_port}.dump",
+        std::process::id()
+    ));
+    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("ERL_CRASH_DUMP", &crash_dump)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "+S",
+                "2:2",
+                "-eval",
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 {ok,P1}=net_kernel:start([restartable,shortnames]), \
+                 C1=erlang:system_info(creation), \
+                 Nk=whereis(net_kernel), \
+                 ConnectRef=make_ref(), ProbeRef=make_ref(), \
+                 Nk ! {'$gen_call',{self(),ConnectRef}, \
+                       {connect,normal,'never@127.0.0.1'}}, \
+                 Nk ! {'$gen_call',{self(),ProbeRef},nodename}, \
+                 receive {ProbeRef,_} -> ok after 1000 -> exit(probe_timeout) end, \
+                 ok=net_kernel:stop(), \
+                 OldControl=receive {ConnectRef,false} -> settled \
+                            after 0 -> late end, \
+                 Stopped={node(),is_alive(),nodes(), \
+                          erlang:system_info(creation),whereis(net_kernel)}, \
+                 {ok,P2}=net_kernel:start([restartable,shortnames]), \
+                 C2=erlang:system_info(creation), \
+                 Running={node(),is_alive(),nodes(),whereis(net_kernel)=:=P2}, \
+                 StaleControl=receive {ConnectRef,_} -> true \
+                              after 100 -> false end, \
+                 ok=net_kernel:stop(), \
+                 io:format(\"RESTART=~w~n\", \
+                           [{P1=/=P2,C1=/=C2,OldControl,StaleControl,Stopped,Running, \
+                             node(),is_alive(),whereis(net_kernel)}]), \
+                 halt(0).",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let result = tagged_line(&dream_out, "RESTART=")
+        .unwrap_or_else(|| panic!("DREAM produced no RESTART= line; got {dream_out:?}"));
+    assert!(
+        result.starts_with(
+            "{true,true,settled,false,{nonode@nohost,false,[],0,undefined},\
+             {restartable@"
+        ) && result.ends_with(",true,[],true},nonode@nohost,false,undefined}"),
+        "stop must reset every visible identity surface and permit a fresh \
+         multi-scheduler activation; got {result:?}"
+    );
+}
+
+#[test]
+fn net_kernel_stop_reports_otp_owner_errors() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+    let epmd_port = free_port();
+    let crash_dump = std::env::temp_dir().join(format!(
+        "dreamvm-net-kernel-stop-errors-{}-{epmd_port}.dump",
+        std::process::id()
+    ));
+    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+
+    let dormant = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("ERL_CRASH_DUMP", &crash_dump)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "-eval",
+                "io:format(\"STOP=~p~n\",[net_kernel:stop()]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    assert_eq!(tagged_line(&dormant, "STOP="), Some("{error,not_found}"));
+
+    let static_node = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("ERL_CRASH_DUMP", &crash_dump)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "-sname",
+                "staticstop",
+                "-eval",
+                "io:format(\"STOP=~p~n\",[net_kernel:stop()]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    assert_eq!(
+        tagged_line(&static_node, "STOP="),
+        Some("{error,not_allowed}")
+    );
+}
+
+#[test]
+fn net_kernel_start_then_halt_finishes_cleanly() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+    let epmd_port = free_port();
+    let crash_dump = std::env::temp_dir().join(format!(
+        "dreamvm-net-kernel-halt-{}-{epmd_port}.dump",
+        std::process::id()
+    ));
+    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+
+    let output = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("ERL_CRASH_DUMP", &crash_dump)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "-eval",
+            "{ok,_}=net_kernel:start([haltowner,shortnames]), halt().",
+        ])
+        .output()
+        .expect("spawn DREAM");
+    assert!(
+        output.status.success(),
+        "on-demand distribution must finish during an ordinary halt; status={:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn net_kernel_stop_fanouts_peer_down_before_restart() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+    let epmd_port = free_port();
+    let crash_dump = std::env::temp_dir().join(format!(
+        "dreamvm-net-kernel-stop-peer-{}-{epmd_port}.dump",
+        std::process::id()
+    ));
+    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+    let host_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "{ok,_}=net_kernel:start([stoppeerhost,shortnames]), \
+                 io:format(\"HOST=~s~n\",[lists:nth(2, string:split(atom_to_list(node()),\"@\"))]), \
+                 halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let host = tagged_line(&host_out, "HOST=")
+        .unwrap_or_else(|| panic!("OTP reference produced no HOST= line; got {host_out:?}"));
+    let cookie = "stoppeer";
+    let peer_node = format!("stoppeerremote@{host}");
+    let _peer = PeerGuard::start(&otp_root, epmd_port, &peer_node, cookie).expect("start OTP peer");
+
+    let eval = format!(
+        "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                     {{ok,_}}=net_kernel:start([stoppeerlocal,shortnames]), \
+                     pong=net_adm:ping('{peer_node}'), \
+                     true=erlang:monitor_node('{peer_node}',true), \
+                     ok=net_kernel:stop(), \
+                     NodeDown=receive {{nodedown,'{peer_node}'}} -> true \
+                          after 1000 -> false end, \
+                     {{ok,_}}=net_kernel:start([stoppeerlocal,shortnames]), \
+                     Again=net_adm:ping('{peer_node}'), \
+                     Stale=receive \
+                               {{nodedown,'{peer_node}'}} -> duplicate_nodedown \
+                           after 100 -> none end, \
+                     io:format(\"PEERSTOP=~w~n\", \
+                               [{{NodeDown,nodes(),Again,Stale}}]), \
+                     halt()."
+    );
+    let dream = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("ERL_CRASH_DUMP", &crash_dump)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "+S",
+            "2:2",
+            "-setcookie",
+            cookie,
+            "-eval",
+            &eval,
+        ])
+        .output()
+        .expect("spawn DREAM");
+    let dream_out = String::from_utf8_lossy(&dream.stdout);
+    let expected = format!("{{true,[{peer_node}],pong,none}}");
+    assert_eq!(
+        tagged_line(&dream_out, "PEERSTOP="),
+        Some(expected.as_str()),
+        "peer teardown must deliver nodedown and a fresh incarnation must dial again; \
+         status={:?}, stdout={}, stderr={}",
+        dream.status,
+        dream_out,
+        String::from_utf8_lossy(&dream.stderr)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Case 6: a scheduler-2 caller fills and crosses the bounded worker FIFO while
 // preserving exact peer-reply order.

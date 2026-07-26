@@ -33,6 +33,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
@@ -48,6 +49,7 @@ use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SendTarget, SubstrateEvent};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::SubstrateWiring;
@@ -78,6 +80,95 @@ pub struct SupervisedNetKernelHost {
 pub struct NetKernelHostInbound {
     rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     connect_state: Arc<ConnectState>,
+    lifecycle: NetKernelHostLifecycle,
+}
+
+/// A completion fence for one restartable native `net_kernel` incarnation.
+///
+/// Stopping rejects new connection-reply tasks, wakes the drive loop, and
+/// waits through each supervised task's panic/cancellation translation. Once
+/// [`Self::stop`] returns, this incarnation cannot enqueue another host op.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct NetKernelHostLifecycle {
+    state: Arc<NetKernelHostLifecycleState>,
+}
+
+struct NetKernelHostLifecycleState {
+    stopping: AtomicBool,
+    active_tasks: AtomicUsize,
+    changed: Notify,
+}
+
+struct NetKernelHostTaskGuard {
+    lifecycle: NetKernelHostLifecycle,
+}
+
+impl NetKernelHostLifecycle {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(NetKernelHostLifecycleState {
+                stopping: AtomicBool::new(false),
+                active_tasks: AtomicUsize::new(0),
+                changed: Notify::new(),
+            }),
+        }
+    }
+
+    fn begin_task(&self) -> Option<NetKernelHostTaskGuard> {
+        if self.state.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        self.state.active_tasks.fetch_add(1, Ordering::AcqRel);
+        if self.state.stopping.load(Ordering::Acquire) {
+            self.finish_task();
+            return None;
+        }
+        Some(NetKernelHostTaskGuard {
+            lifecycle: self.clone(),
+        })
+    }
+
+    fn finish_task(&self) {
+        let previous = self.state.active_tasks.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "net_kernel task count underflow");
+        self.state.changed.notify_waiters();
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            if self.state.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let changed = self.state.changed.notified();
+            if self.state.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Stop task admission and wait until every task and watcher has settled.
+    pub async fn stop(&self) {
+        self.state.stopping.store(true, Ordering::Release);
+        self.state.changed.notify_waiters();
+        loop {
+            if self.state.active_tasks.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let changed = self.state.changed.notified();
+            if self.state.active_tasks.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+impl Drop for NetKernelHostTaskGuard {
+    fn drop(&mut self) {
+        self.lifecycle.finish_task();
+    }
 }
 
 impl SupervisedNetKernelHost {
@@ -92,12 +183,17 @@ impl SupervisedNetKernelHost {
     #[must_use]
     pub fn new(connect_state: Arc<ConnectState>) -> (Self, NetKernelHostInbound) {
         let (inbound_tx, rx) = unbounded_channel();
+        let lifecycle = NetKernelHostLifecycle::new();
         (
             Self {
                 inbound_tx,
                 pending: PendingMessageTracker::new(),
             },
-            NetKernelHostInbound { rx, connect_state },
+            NetKernelHostInbound {
+                rx,
+                connect_state,
+                lifecycle,
+            },
         )
     }
 
@@ -128,7 +224,7 @@ impl SupervisedNetKernelHost {
         net_ticktime: u32,
         longnames: bool,
         runtime: &Handle,
-    ) {
+    ) -> NetKernelHostLifecycle {
         let SubstrateWiring {
             host_op_tx,
             pid_gen,
@@ -158,7 +254,11 @@ impl SupervisedNetKernelHost {
             pid: supervisor_pid,
             host_op_tx: host_op_tx.clone(),
         });
-        crate::supervise::spawn_supervised(
+        let lifecycle = inbound.lifecycle;
+        let task_guard = lifecycle
+            .begin_task()
+            .expect("a newly constructed net_kernel lifecycle accepts its drive task");
+        let watcher = crate::supervise::spawn_supervised_tracked(
             runtime,
             "net_kernel",
             exit_route,
@@ -169,8 +269,14 @@ impl SupervisedNetKernelHost {
                 atom_table,
                 config,
                 inbound.connect_state,
+                lifecycle.clone(),
             ),
         );
+        runtime.spawn(async move {
+            let _ = watcher.await;
+            drop(task_guard);
+        });
+        lifecycle
     }
 }
 
@@ -235,11 +341,28 @@ pub fn install_net_kernel_host(
     longnames: bool,
     runtime: &Handle,
 ) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
+    install_net_kernel_host_with_lifecycle(sched, node_name, net_ticktime, longnames, runtime)
+        .map(|(pid, _lifecycle)| pid)
+}
+
+/// Install a native `net_kernel` and retain its task-completion lifecycle.
+///
+/// This is the restartable counterpart to [`install_net_kernel_host`]. The
+/// on-demand distribution owner must stop the returned lifecycle and drain the
+/// resulting host ops before resetting or publishing a new incarnation.
+#[doc(hidden)]
+pub fn install_net_kernel_host_with_lifecycle(
+    sched: &mut Scheduler,
+    node_name: Atom,
+    net_ticktime: u32,
+    longnames: bool,
+    runtime: &Handle,
+) -> Result<(ErlPid, NetKernelHostLifecycle), dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
-    SupervisedNetKernelHost::start(
+    let lifecycle = SupervisedNetKernelHost::start(
         supervisor_pid.clone(),
         inbound,
         SubstrateWiring {
@@ -257,7 +380,7 @@ pub fn install_net_kernel_host(
     );
 
     sched.install_rust_host(Box::new(host), "net_kernel");
-    Ok(supervisor_pid)
+    Ok((supervisor_pid, lifecycle))
 }
 
 /// The static net_kernel configuration the host answers state queries from.
@@ -309,6 +432,7 @@ async fn drive(
     atom_table: Arc<AtomTable>,
     config: NetKernelConfig,
     connect_state: Arc<ConnectState>,
+    lifecycle: NetKernelHostLifecycle,
 ) {
     let mut tx = DreamSubstrateTx::new(
         host_op_tx.clone(),
@@ -317,7 +441,17 @@ async fn drive(
     );
     let mut state = NetKernelState::new();
 
-    while let Some(dream_term) = inbound_rx.recv().await {
+    loop {
+        let dream_term = tokio::select! {
+            biased;
+            () = lifecycle.cancelled() => break,
+            message = inbound_rx.recv() => {
+                let Some(message) = message else {
+                    break;
+                };
+                message
+            }
+        };
         let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
         // term that does not convert is dropped (a non-protocol info message
@@ -351,6 +485,7 @@ async fn drive(
                     &atom_table,
                     &envelope,
                     node,
+                    &lifecycle,
                 );
                 continue;
             }
@@ -407,7 +542,11 @@ fn spawn_connect_reply(
     atom_table: &Arc<AtomTable>,
     envelope: &GenCallEnvelope,
     node: NodeName,
+    lifecycle: &NetKernelHostLifecycle,
 ) {
+    let Some(task_guard) = lifecycle.begin_task() else {
+        return;
+    };
     let (otx, orx) = tokio::sync::oneshot::channel::<bool>();
     connect_state.push(ConnectReq {
         node,
@@ -420,7 +559,8 @@ fn spawn_connect_reply(
     let pid_gen = Arc::clone(pid_gen);
     let atom_table = Arc::clone(atom_table);
     let envelope = envelope.clone();
-    crate::supervise::spawn_supervised(
+    let lifecycle = lifecycle.clone();
+    let watcher = crate::supervise::spawn_supervised_tracked(
         &Handle::current(),
         "net_kernel_connect_reply",
         // A transient reply task backs no BEAM pid of its own, so a panic here
@@ -431,12 +571,20 @@ fn spawn_connect_reply(
             // A dropped sender (nothing drained the queue -- distribution is not
             // being served) resolves `false`, so the caller's `gen_server:call`
             // returns rather than hanging.
-            let connected = orx.await.unwrap_or(false);
+            let connected = tokio::select! {
+                biased;
+                () = lifecycle.cancelled() => false,
+                result = orx => result.unwrap_or(false),
+            };
             let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, atom_table);
             let reply = atom(if connected { "true" } else { "false" });
             let _ = tx.reply_gen_call(&envelope, reply);
         },
     );
+    Handle::current().spawn(async move {
+        let _ = watcher.await;
+        drop(task_guard);
+    });
 }
 
 /// Lift a forwarded node-event sentinel term to a [`SubstrateEvent`].
@@ -714,7 +862,9 @@ fn node_atom(node: &NodeName) -> Atom {
 
 #[cfg(test)]
 mod tests {
-    use super::non_negative_integer;
+    use std::time::Duration;
+
+    use super::{NetKernelHostLifecycle, non_negative_integer};
 
     #[test]
     fn ticktime_reply_preserves_values_beyond_integer_ext() {
@@ -725,5 +875,55 @@ mod tests {
         let maximum = non_negative_integer(maximum_milliseconds);
         assert!(matches!(maximum, erly_etf::Term::BigInt(_)));
         assert_eq!(erly_etf::term_to_u64(&maximum), Some(maximum_milliseconds));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_stop_waits_for_normal_and_panicking_watchers() {
+        let lifecycle = NetKernelHostLifecycle::new();
+        let normal_guard = lifecycle.begin_task().expect("normal task admission");
+        let cancelled_guard = lifecycle.begin_task().expect("cancelled task admission");
+        let panic_guard = lifecycle.begin_task().expect("panic task admission");
+
+        let normal_watcher = crate::supervise::spawn_supervised_tracked(
+            &tokio::runtime::Handle::current(),
+            "net_kernel_lifecycle_normal_test",
+            None,
+            async {},
+        );
+        tokio::spawn(async move {
+            let _ = normal_watcher.await;
+            drop(normal_guard);
+        });
+
+        let cancelled_lifecycle = lifecycle.clone();
+        let cancelled_watcher = crate::supervise::spawn_supervised_tracked(
+            &tokio::runtime::Handle::current(),
+            "net_kernel_lifecycle_cancel_test",
+            None,
+            async move { cancelled_lifecycle.cancelled().await },
+        );
+        tokio::spawn(async move {
+            let _ = cancelled_watcher.await;
+            drop(cancelled_guard);
+        });
+
+        let panic_watcher = crate::supervise::spawn_supervised_tracked(
+            &tokio::runtime::Handle::current(),
+            "net_kernel_lifecycle_panic_test",
+            None,
+            async { panic!("expected lifecycle test panic") },
+        );
+        tokio::spawn(async move {
+            let _ = panic_watcher.await;
+            drop(panic_guard);
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), lifecycle.stop())
+            .await
+            .expect("normal and panic watcher completion is bounded");
+        assert!(
+            lifecycle.begin_task().is_none(),
+            "a stopped incarnation rejects later task admission"
+        );
     }
 }

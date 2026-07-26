@@ -204,6 +204,27 @@ impl ConnectState {
             pending.remove(node);
         }
     }
+
+    /// Retire every request and deduplication mark owned by one distribution
+    /// incarnation.
+    ///
+    /// The distribution owner calls this only after it has stopped accepting
+    /// new ingress. Reply-bearing requests complete with `false`; auto-connect
+    /// requests have no reply. The monotonic overload counter is deliberately
+    /// retained across restarts.
+    pub fn reset_distribution_incarnation(&self) -> usize {
+        let requests = self.drain();
+        let count = requests.len();
+        if let Ok(mut pending) = self.pending_nodes.lock() {
+            pending.clear();
+        }
+        for request in requests {
+            if let Some(reply) = request.reply {
+                reply(false);
+            }
+        }
+        count
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +282,32 @@ mod tests {
         assert!(fired_a.load(Ordering::SeqCst));
         assert!(!fired_b.load(Ordering::SeqCst));
         assert_eq!(b.depth(), 1);
+    }
+
+    #[test]
+    fn distribution_reset_fails_pending_replies_and_clears_deduplication() {
+        let state = ConnectState::new();
+        let peer = node_name("old-peer@host");
+        let replied = Arc::new(AtomicBool::new(false));
+        let replied_clone = Arc::clone(&replied);
+
+        assert!(state.mark_pending(&peer));
+        state.push(ConnectReq {
+            node: peer.clone(),
+            reply: Some(Box::new(move |connected| {
+                assert!(!connected);
+                replied_clone.store(true, Ordering::SeqCst);
+            })),
+        });
+
+        assert_eq!(state.reset_distribution_incarnation(), 1);
+        assert!(replied.load(Ordering::SeqCst));
+        assert_eq!(state.depth(), 0);
+        assert!(!state.is_pending(&peer));
+        assert!(
+            state.mark_pending(&peer),
+            "a later incarnation may dial again"
+        );
     }
 
     #[test]

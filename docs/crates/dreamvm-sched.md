@@ -473,6 +473,17 @@ registered sends, remote spawn requests, and node-up/down fanout. Replies that
 must return to the wire are staged for the outer distribution owner rather
 than written from the scheduler.
 
+A completed dynamic-distribution incarnation has one narrower system drain.
+After the owner has fenced ingress and emitted peer node-down events, each
+scheduler applies final host, distribution, and cross-scheduler effects, folds
+the resulting wakeups, discards any now-undeliverable outbound distribution
+work and wire replies, and clears its wire alias without dispatching an
+ordinary BEAM process. This keeps old-incarnation relationship cleanup ahead
+of the identity reset and later worker reactivation. A wake addressed through
+the temporary wire alias is normalized to the resident task's internal pid
+before run-queue insertion, so clearing that alias cannot strand an
+old-incarnation pid token in a later slot.
+
 `HostOp` applies the same rule to trusted in-process hosts. The first-party
 lane is unbounded because those compiled-in hosts have bounded behavior. The
 external `Node` lane is bounded; producers await capacity and each scheduler

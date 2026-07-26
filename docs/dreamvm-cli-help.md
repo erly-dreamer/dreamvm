@@ -206,8 +206,23 @@ Without `-no_epmd`, an unnamed `dreamvm erl` VM may start distribution later
 with `net_kernel:start/1,2`. This works with the scheduler count selected by
 `+S`; no listener, peer, or EPMD resource is acquired before the request. The
 call returns only after the listener and every scheduler's distribution worker
-are ready. This is currently a start-only workflow: dynamic stop, reset, and
-same-name restart are not yet supported.
+are ready. The same VM can stop that on-demand node and start a fresh
+distribution incarnation later:
+
+```erlang
+{ok, _Pid} = net_kernel:start([worker, shortnames]),
+true = is_alive(),
+ok = net_kernel:stop(),
+nonode@nohost = node(),
+{ok, _NewPid} = net_kernel:start([worker, shortnames]).
+```
+
+`net_kernel:stop/0` closes peers, reports node-down events, releases the
+listener and EPMD registration, removes the native `net_kernel` process, and
+resets `node()`, `is_alive()`, `nodes()`, and the node creation before it
+returns. It returns `{error, not_found}` when no on-demand node is running.
+A node started with `-name` or `-sname` has a process-level owner, so trying to
+stop it from BEAM code returns `{error, not_allowed}`.
 
 `dreamvm erl -sname CHILD -master MASTER` starts an OTP-compatible master
 child. During boot its local `file_server_2` and `user` processes relay file

@@ -526,6 +526,28 @@ impl Scheduler {
         }
     }
 
+    /// Settle scheduler-owned effects from a completed distribution
+    /// incarnation without dispatching an ordinary BEAM process.
+    ///
+    /// The distribution owner calls this after peer node-down events have been
+    /// emitted and worker ingress is quiescent. Node-down application may route
+    /// relationship signals to sibling owners, so each scheduler performs both
+    /// drains before dropping its wire alias.
+    #[doc(hidden)]
+    pub fn reset_distribution_incarnation(&mut self) {
+        let _vm_global_guard = self.install_vm_globals();
+        // A fenced native owner may have deposited its final reply or
+        // termination effect. Apply those before node-down, then discard any
+        // remote output they produced after the old peer pool is gone.
+        self.drain_host_ops();
+        self.drain_dist_inbox();
+        self.drain_scheduler_inbox();
+        self.drain_table_signal_wakeups();
+        self.kernel.table.clear_pending_distribution_incarnation();
+        let _ = self.take_pending_dist_replies();
+        self.kernel.table.clear_wire_node_alias();
+    }
+
     /// Reap parked introspection requests on a task-less process by delivering
     /// the frame-less fallback used by runtime-tool and observer-backend
     /// sweeps.

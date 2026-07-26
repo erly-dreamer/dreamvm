@@ -146,6 +146,12 @@ carry. Their calls are intercepted here and delegated to the owning subsystem.
 Keep these intercepts narrow and route reusable behavior downward rather than
 growing an alternative runtime inside the dispatcher.
 
+The unnamed CLI distribution path uses that rule for `net_kernel:start/1,2`
+and `net_kernel:stop/0`. Start and stop park the caller on VM-owned request
+queues while the CLI owner acquires or tears down transport resources. Stop is
+classified synchronously before trapping: an alive static owner returns
+`{error, not_allowed}` and a dormant owner returns `{error, not_found}`.
+
 Every dispatch site that can invoke the same MFA must preserve the same
 precedence. This includes direct external calls, tail calls, dynamic apply,
 external funs, and higher-order BIF callbacks.

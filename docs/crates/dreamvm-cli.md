@@ -294,10 +294,22 @@ idle primary ends its slot batch so the next outer pass services them again.
 Shutdown first stops listener admission, then quiesces the workers through the
 VM-wide fence. While waiting, the primary drains capacity for any retained
 final batch, runs a primary slot between drains, and performs the final
-unbounded drain before releasing peers and EPMD. At `+S 1:1` no worker bridge
-exists; the primary performs the same start, serve, and shutdown lifecycle
-directly. This is a start-only lifecycle: DREAM does not yet claim dynamic
-`net_kernel` stop, reset, or same-name restart compatibility.
+unbounded worker drain. Once no ordinary slot can run, the primary performs
+one final old-incarnation network drive across every outbound operation class.
+`net_kernel:stop/0` then closes and joins the native host's drive and pending
+connect-reply tasks, fans node-down through every scheduler, clears residual
+outbound work and each wire alias, terminates the host process, resets the
+VM-visible name and creation, releases EPMD, and returns the worker owner to
+`Dormant`. Only after that complete reset does the trapped caller receive
+`ok`; a later start creates a fresh runtime and host. A statically named live
+node returns `{error, not_allowed}`, while a dormant owner returns
+`{error, not_found}`. At `+S 1:1` no worker bridge exists; the primary performs
+the same lifecycle directly.
+
+Listener shutdown is the stop transaction's irreversible commit point. A
+later bridge or ownership failure fails the VM closed rather than resuming
+BEAM code with a partial identity. Final process shutdown uses the same
+quiescence and drain but returns workers to `Terminal`, not `Dormant`.
 
 Locally minted identities retain their internal `nonode@nohost` stamp for
 process routing; `node/1`, ETF serialization, and the distribution encoder

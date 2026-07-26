@@ -4489,11 +4489,18 @@ async fn run_node(
         // runtime alive until its timeout fires). The abort is best-effort;
         // if the task already exited we get a JoinError on poll which is fine.
         if let Some(distribution) = on_demand_dist.take() {
-            finish_on_demand_dist(
-                distribution,
-                &mut scheduler,
-                &tokio::runtime::Handle::current(),
-            );
+            // `run_node` itself runs on the multi-thread Tokio runtime, while
+            // the synchronous distribution owner uses `Handle::block_on` to
+            // drive its bounded teardown. Yield this worker thread to Tokio
+            // before entering that owner so an ordinary
+            // `net_kernel:start(...), halt().` cannot nest `block_on`.
+            tokio::task::block_in_place(|| {
+                finish_on_demand_dist(
+                    distribution,
+                    &mut scheduler,
+                    &tokio::runtime::Handle::current(),
+                );
+            });
         }
         shim_siblings.shutdown();
         boot_sigterm_watch.abort();
@@ -6730,6 +6737,9 @@ impl DynamicDistWorkers {
             DistributionWorkerTransitionOutcome::Quiesced(_) => {
                 Err("distribution worker activation returned quiescence".to_owned())
             }
+            DistributionWorkerTransitionOutcome::IncarnationReset(_) => {
+                Err("distribution worker activation returned incarnation reset".to_owned())
+            }
         }
     }
 
@@ -6753,9 +6763,23 @@ impl DynamicDistWorkers {
             .map_err(|error| format!("distribution worker quiescence failed: {error}"))
     }
 
-    fn finish_quiescence(&self) {
+    fn finish_quiescence_terminal(&self) {
         debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Quiescing);
         self.set_phase(DynamicDistWorkerPhase::Terminal);
+    }
+
+    fn finish_stop(&self) {
+        debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Quiescing);
+        self.set_phase(DynamicDistWorkerPhase::Dormant);
+    }
+
+    fn begin_incarnation_reset(
+        &self,
+    ) -> Result<dreamvm_node::DistributionWorkerTransition, String> {
+        debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Quiescing);
+        self.bridge
+            .reset_incarnation()
+            .map_err(|error| format!("distribution worker incarnation reset failed: {error}"))
     }
 
     fn fail_terminal(&self) {
@@ -7185,6 +7209,7 @@ fn run_erl_shim_inner(
     // never reached -- only the `-eval`/`-s`/`-run` shim installs the hook.
     let handle = tokio::runtime::Handle::current();
     let net_kernel_start_queue = scheduler.net_kernel_start_queue();
+    let net_kernel_stop_queue = scheduler.net_kernel_stop_queue();
     let mut idle_hook = move |sched: &mut Scheduler| {
         pump_on_demand_dist_boot(
             sched,
@@ -7192,6 +7217,7 @@ fn run_erl_shim_inner(
             dynamic_dist,
             &handle,
             &net_kernel_start_queue,
+            &net_kernel_stop_queue,
         )
     };
 
@@ -10211,6 +10237,7 @@ async fn drive_scheduler_until_signal(
     // interpreter recursion through apply_fun (Phoenix.Logger /
     // Inspect.Algebra) can exhaust a default thread stack.
     let net_kernel_start_queue = scheduler.net_kernel_start_queue();
+    let net_kernel_stop_queue = scheduler.net_kernel_stop_queue();
     let drive_scheduler = move || {
         let _guard = handle.enter();
         // #158: this thread drives the primary scheduler (scheduler 1). Pin
@@ -10290,6 +10317,12 @@ async fn drive_scheduler_until_signal(
             // inert and the reduction batch below is byte-identical. This
             // adds an inert branch to the NON-daemon drive loop; it does NOT
             // touch the daemon serve loop (`run_until_signal`).
+            drain_on_demand_stop_requests(
+                &mut scheduler,
+                &mut on_demand,
+                &handle,
+                &net_kernel_stop_queue,
+            );
             for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(&net_kernel_start_queue)
             {
                 if on_demand.is_some() {
@@ -11191,6 +11224,8 @@ async fn service_inbound_listener(distribution: &mut DistributionRuntime) {
 struct OnDemandDist {
     runtime: DistributionRuntime,
     workers: Option<DynamicDistWorkers>,
+    net_kernel_pid: erly_symbols::Pid,
+    net_kernel_lifecycle: dreamvm_host_runtime::NetKernelHostLifecycle,
     listener_stopped: bool,
 }
 
@@ -11256,6 +11291,13 @@ fn finish_on_demand_dist(
                     "distribution worker quiescence returned activation".to_owned(),
                 );
             }
+            Some(Ok(DistributionWorkerTransitionOutcome::IncarnationReset(_))) => {
+                fail_closed_on_demand_dist(
+                    distribution,
+                    handle,
+                    "distribution worker quiescence returned incarnation reset".to_owned(),
+                );
+            }
             Some(Err(error)) => {
                 fail_closed_on_demand_dist(
                     distribution,
@@ -11286,7 +11328,7 @@ fn finish_on_demand_dist(
     }
 
     match handle.block_on(distribution.runtime.drain_quiesced_worker_ops(scheduler)) {
-        Ok(_) => workers.finish_quiescence(),
+        Ok(_) => workers.finish_quiescence_terminal(),
         Err(error) => fail_closed_on_demand_dist(
             distribution,
             handle,
@@ -11294,6 +11336,146 @@ fn finish_on_demand_dist(
         ),
     }
     handle.block_on(distribution.runtime.finish_shutdown());
+}
+
+/// Stop one restartable on-demand distribution incarnation.
+///
+/// Listener admission is the irreversible commit point. Any later ownership
+/// failure terminates the VM rather than resuming BEAM code with partially
+/// reset peers, aliases, or identity.
+fn stop_on_demand_dist(
+    mut distribution: OnDemandDist,
+    scheduler: &mut Scheduler,
+    handle: &tokio::runtime::Handle,
+) {
+    handle.block_on(distribution.begin_shutdown());
+
+    if let Some(workers) = distribution.workers.clone() {
+        let transition = match workers.begin_quiescence() {
+            Ok(transition) => transition,
+            Err(error) => fail_closed_on_demand_dist(distribution, handle, error),
+        };
+        loop {
+            match transition.try_wait() {
+                Some(Ok(DistributionWorkerTransitionOutcome::Quiesced(_))) => break,
+                Some(Ok(outcome)) => fail_closed_on_demand_dist(
+                    distribution,
+                    handle,
+                    format!("distribution worker quiescence returned {outcome:?}"),
+                ),
+                Some(Err(error)) => fail_closed_on_demand_dist(
+                    distribution,
+                    handle,
+                    format!("distribution worker quiescence failed: {error}"),
+                ),
+                None => {
+                    if let Err(error) =
+                        handle.block_on(distribution.runtime.drive_dynamic_worker_ops(scheduler))
+                    {
+                        fail_closed_on_demand_dist(
+                            distribution,
+                            handle,
+                            format!("distribution worker quiescence drain failed: {error}"),
+                        );
+                    }
+                    let _ = scheduler.run_one_gated();
+                }
+            }
+        }
+        if let Err(error) =
+            handle.block_on(distribution.runtime.drain_quiesced_worker_ops(scheduler))
+        {
+            fail_closed_on_demand_dist(
+                distribution,
+                handle,
+                format!("final distribution worker drain failed: {error}"),
+            );
+        }
+    }
+
+    // No ordinary primary or sibling BEAM slot can run after this point. Give
+    // every primary-origin output class one final old-incarnation drive before
+    // task admission closes and peers are reported down.
+    if let Err(error) = handle.block_on(
+        distribution
+            .runtime
+            .node_mut()
+            .drive_scheduler_boot_once(scheduler),
+    ) {
+        fail_closed_on_demand_dist(
+            distribution,
+            handle,
+            format!("final primary distribution drain failed: {error}"),
+        );
+    }
+
+    let vm_regs = scheduler.vm_registries();
+    if handle
+        .block_on(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            distribution.net_kernel_lifecycle.stop(),
+        ))
+        .is_err()
+    {
+        fail_closed_on_demand_dist(
+            distribution,
+            handle,
+            "native net_kernel task fence timed out".to_owned(),
+        );
+    }
+    scheduler.terminate_process(
+        &distribution.net_kernel_pid,
+        dreamvm_process::ExitReason::Normal,
+    );
+    let _ = vm_regs.connect_state.reset_distribution_incarnation();
+    let _ = dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&vm_regs);
+    let _ = dreamvm_bif_erlang::lifecycle::drain_node_flag_changes_on(&vm_regs);
+
+    let peer_inbox = scheduler.dist_inbox_sender();
+    let peers = distribution.runtime.node().nodes_connected();
+    for peer in peers {
+        handle.block_on(
+            distribution
+                .runtime
+                .node_mut()
+                .disconnect_and_fanout(&peer, &peer_inbox),
+        );
+    }
+    scheduler.reset_distribution_incarnation();
+
+    if let Some(workers) = distribution.workers.clone() {
+        let transition = match workers.begin_incarnation_reset() {
+            Ok(transition) => transition,
+            Err(error) => fail_closed_on_demand_dist(distribution, handle, error),
+        };
+        loop {
+            match transition.try_wait() {
+                Some(Ok(DistributionWorkerTransitionOutcome::IncarnationReset(_))) => break,
+                Some(Ok(outcome)) => fail_closed_on_demand_dist(
+                    distribution,
+                    handle,
+                    format!("distribution worker incarnation reset returned {outcome:?}"),
+                ),
+                Some(Err(error)) => fail_closed_on_demand_dist(
+                    distribution,
+                    handle,
+                    format!("distribution worker incarnation reset failed: {error}"),
+                ),
+                None => std::thread::yield_now(),
+            }
+        }
+    }
+
+    dreamvm_bif_erlang::lifecycle::reset_distribution_incarnation(&vm_regs);
+    scheduler.assign_live_identity(dreamvm_term::VmWireIdentity::new(
+        erly_symbols::NodeName::parse("nonode@nohost").expect("default node identity is valid"),
+        0,
+    ));
+
+    handle.block_on(distribution.runtime.finish_shutdown());
+    if let Some(workers) = &distribution.workers {
+        workers.finish_stop();
+    }
 }
 
 /// Resolve the cookie for an on-demand `net_kernel:start` (no daemon config to
@@ -11328,7 +11510,7 @@ async fn bring_up_on_demand_dist(
     dynamic_dist: Option<&DynamicDistWorkers>,
     handle: &tokio::runtime::Handle,
 ) -> Result<(OnDemandDist, erly_symbols::Pid), String> {
-    use dreamvm_host_runtime::install_net_kernel_host;
+    use dreamvm_host_runtime::install_net_kernel_host_with_lifecycle;
     use erly_symbols::Atom;
 
     // `erl -no_epmd` deliberately omits OTP's EPMD client. The launcher
@@ -11424,17 +11606,22 @@ async fn bring_up_on_demand_dist(
         runtime.finish_shutdown().await;
         fail_closed_dynamic_distribution(error);
     }
-    let supervisor_pid =
-        match install_net_kernel_host(scheduler, name_atom.clone(), 60, req.longnames, handle) {
-            Ok(pid) => pid,
-            Err(error) => {
-                if let Some(workers) = dynamic_dist {
-                    workers.restore_dormant();
-                }
-                runtime.finish_shutdown().await;
-                return Err(format!("net_kernel host install failed: {error}"));
+    let (supervisor_pid, net_kernel_lifecycle) = match install_net_kernel_host_with_lifecycle(
+        scheduler,
+        name_atom.clone(),
+        60,
+        req.longnames,
+        handle,
+    ) {
+        Ok(installed) => installed,
+        Err(error) => {
+            if let Some(workers) = dynamic_dist {
+                workers.restore_dormant();
             }
-        };
+            runtime.finish_shutdown().await;
+            return Err(format!("net_kernel host install failed: {error}"));
+        }
+    };
 
     // Host installation succeeded. Publish all primary identity surfaces before
     // applying its queued registration, so no runnable observer can see a
@@ -11458,6 +11645,7 @@ async fn bring_up_on_demand_dist(
         runtime.finish_shutdown().await;
         fail_closed_dynamic_distribution(error);
     }
+    dreamvm_bif_erlang::lifecycle::seed_dynamic_distribution_stop_allowed(&vm_regs, true);
 
     daemon_note!(
         "dreamvm daemon: net_kernel:start brought up distribution \
@@ -11469,10 +11657,35 @@ async fn bring_up_on_demand_dist(
         OnDemandDist {
             runtime,
             workers: dynamic_dist.cloned(),
+            net_kernel_pid: supervisor_pid.clone(),
+            net_kernel_lifecycle,
             listener_stopped: false,
         },
         supervisor_pid,
     ))
+}
+
+fn drain_on_demand_stop_requests(
+    scheduler: &mut Scheduler,
+    on_demand: &mut Option<OnDemandDist>,
+    handle: &tokio::runtime::Handle,
+    queue: &dreamvm_bif_erlang::NetKernelStopQueue,
+) -> bool {
+    let requests = dreamvm_bif_erlang::drain_net_kernel_stop_requests(queue);
+    if requests.is_empty() {
+        return false;
+    }
+    for request in requests {
+        if let Some(distribution) = on_demand.take() {
+            stop_on_demand_dist(distribution, scheduler, handle);
+            let _ = request.reply.send(Ok(()));
+        } else {
+            let _ = request
+                .reply
+                .send(Err(dreamvm_bif_erlang::NetKernelStopError::NotFound));
+        }
+    }
+    true
 }
 
 /// Pump on-demand `net_kernel:start` work from the SYNCHRONOUS boot pump
@@ -11499,8 +11712,14 @@ fn pump_on_demand_dist_boot(
     dynamic_dist: Option<&DynamicDistWorkers>,
     handle: &tokio::runtime::Handle,
     net_kernel_start_queue: &dreamvm_bif_erlang::NetKernelStartQueue,
+    net_kernel_stop_queue: &dreamvm_bif_erlang::NetKernelStopQueue,
 ) -> bool {
     let mut progressed = false;
+    if !net_kernel_stop_queue.is_empty() {
+        progressed |= tokio::task::block_in_place(|| {
+            drain_on_demand_stop_requests(scheduler, on_demand, handle, net_kernel_stop_queue)
+        });
+    }
     for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(net_kernel_start_queue) {
         if on_demand.is_some() {
             // Already distributed: the intercept's whereis guard normally

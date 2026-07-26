@@ -255,6 +255,15 @@ pub struct VmRegistries {
     /// queue, even when local pid spaces overlap.
     pub net_kernel_start_queue: Arc<crate::lifecycle::NetKernelStartQueue>,
 
+    /// On-demand `net_kernel:stop/0` requests for this VM's distribution
+    /// owner. Statically named nodes never enable the matching owner gate.
+    pub net_kernel_stop_queue: Arc<crate::lifecycle::NetKernelStopQueue>,
+
+    /// Whether this VM's current distribution incarnation is owned by the
+    /// restartable on-demand path. This is separate from dynamic node naming:
+    /// a statically named node is alive but must report `not_allowed`.
+    pub dynamic_distribution_stop_allowed: std::sync::atomic::AtomicBool,
+
     /// Per-VM outbound distribution connect queue, pending-node set, and
     /// overload counter. Producers and the distribution driver share this
     /// explicit handle so another VM in the same process cannot consume or
@@ -718,6 +727,8 @@ impl VmRegistries {
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
             net_kernel_start_queue: Arc::new(crate::lifecycle::NetKernelStartQueue::new()),
+            net_kernel_stop_queue: Arc::new(crate::lifecycle::NetKernelStopQueue::new()),
+            dynamic_distribution_stop_allowed: std::sync::atomic::AtomicBool::new(false),
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             environment,
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),

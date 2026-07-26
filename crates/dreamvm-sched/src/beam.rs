@@ -1535,6 +1535,11 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.net_kernel_start_queue)
     }
 
+    /// Per-VM on-demand distribution stop queue.
+    pub fn net_kernel_stop_queue(&self) -> Arc<dreamvm_bif_erlang::NetKernelStopQueue> {
+        Arc::clone(&self.env.vm_registries.net_kernel_stop_queue)
+    }
+
     /// Per-VM interactive boot-completion gate.
     pub fn init_started_gate(&self) -> Arc<dreamvm_interp::InitStartedGate> {
         Arc::clone(&self.env.init_started_gate)
@@ -5879,6 +5884,26 @@ mod tests {
             reply.watched_name, None,
             "a pid-target monitor's noproc reply must carry no watched name \
              (the watched slot is the pid)"
+        );
+    }
+
+    #[test]
+    fn distribution_incarnation_reset_discards_pending_wire_replies() {
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        sched.apply_dist_events(vec![DistEvent::MonitorP {
+            to: DreamPid::new(make_erl_pid_remote("nonode@nohost")),
+            ref_: DreamRef::new(make_erl_ref_sched(92)),
+            by: DreamPid::new(make_erl_pid_remote("watcher@host")),
+        }]);
+        assert_eq!(sched.io.pending_dist_replies.len(), 1);
+
+        sched.reset_distribution_incarnation();
+
+        assert!(
+            sched.take_pending_dist_replies().is_empty(),
+            "a noproc reply from the old peer pool must not reach a new incarnation"
         );
     }
 

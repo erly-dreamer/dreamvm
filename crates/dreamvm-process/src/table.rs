@@ -1321,6 +1321,19 @@ impl DistSpawnCleanupRegistry {
             registry: Arc::clone(self),
         }
     }
+
+    /// Retire every late-reply artifact owned by a completed distribution
+    /// incarnation while preserving VM topology and any migration reservation
+    /// which is already unwinding.
+    fn clear_incarnation(&self) {
+        let mut state = self
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned");
+        state.entries.clear();
+        state.quarantined_peers.clear();
+        state.pending_quarantines.clear();
+    }
 }
 
 fn release_completed_dist_spawn_quarantines(state: &mut DistSpawnCleanupRegistryState) {
@@ -2617,6 +2630,38 @@ impl ProcessTable {
     /// the message).
     pub fn take_pending_dist_sends(&mut self) -> Vec<PendingDistSend> {
         std::mem::take(&mut self.pending_dist_sends)
+    }
+
+    /// Drop every scheduler-owned outbound artifact from the old distribution
+    /// incarnation.
+    ///
+    /// The dynamic owner first gives the old node coordinator one final chance
+    /// to flush ordinary work. It calls this only after task and worker ingress
+    /// is fenced and peers have been reported down, so anything still present
+    /// cannot be delivered and must never become input to a later same-name
+    /// incarnation.
+    #[doc(hidden)]
+    pub fn clear_pending_distribution_incarnation(&mut self) {
+        self.pending_dist_sends.clear();
+        self.pending_dist_monitors.clear();
+        self.pending_off_vm_remote_channel_monitors.clear();
+        self.established_off_vm_remote_channel_monitors.clear();
+        self.pending_off_vm_remote_channel_demonitors.clear();
+        self.pending_dist_name_monitor_binds.clear();
+        self.inbound_dist_name_monitors
+            .write()
+            .expect("inbound distribution name-monitor registry poisoned")
+            .clear();
+        self.pending_dist_demonitors.clear();
+        self.pending_dist_links.clear();
+        self.pending_dist_exits.clear();
+        self.pending_dist_link_exits.clear();
+        self.pending_dist_relationship_noprocs.clear();
+        self.pending_dist_unlinks.clear();
+        self.pending_dist_spawn_requests.clear();
+        self.pending_dist_spawn_links.clear();
+        self.dist_spawn_cleanup.clear_incarnation();
+        self.pending_dist_spawn_req_replies.clear();
     }
 
     /// Compatibility seam for the slot-boundary GC root builder.
@@ -4488,6 +4533,15 @@ impl ProcessTable {
     /// process as its `nonode@nohost` internal key.
     pub fn set_wire_node_alias(&mut self, node: erly_symbols::Atom) {
         self.wire_node_alias = Some(node);
+    }
+
+    /// Clear the wire alias after its complete distribution incarnation has
+    /// been torn down.
+    ///
+    /// The runtime owner must settle peer node-down effects before calling
+    /// this. Listener-only shutdown must retain the alias while peers remain.
+    pub fn clear_wire_node_alias(&mut self) {
+        self.wire_node_alias = None;
     }
 
     /// The wire-visible alias assigned to this VM after scheduler construction.
@@ -15903,6 +15957,180 @@ mod tests {
         let mut t = table();
         t.resume_dist_port(&dist_port(99));
         assert!(t.take_pending_wakeups().is_empty());
+    }
+
+    /// A dynamic distribution restart must not inherit any scheduler-owned
+    /// wire work or connection-adjacent relationship index from the prior
+    /// incarnation. Seed every current class explicitly so extending this
+    /// inventory requires an equally explicit reset-test update.
+    #[test]
+    fn distribution_incarnation_reset_clears_every_pending_artifact_class() {
+        let mut t = table();
+        let peer_node = NodeName::parse("peer@host").expect("valid peer node");
+        let peer_atom = "peer@host".parse::<Atom>().expect("valid peer atom");
+        let local = pid(1);
+        let remote = ErlPid::new(peer_atom, 2, 0, 1);
+        t.set_dist_spawn_cleanup_limit(
+            DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
+        );
+
+        t.pending_dist_sends.push(PendingDistSend {
+            target: DistSendTarget::Pid(remote.clone()),
+            from: local.clone(),
+            msg: off(Term::int(1)),
+            trace_token: None,
+        });
+        t.pending_dist_monitors.push(PendingDistMonitor {
+            target_node: peer_node.clone(),
+            watcher: local.clone(),
+            target: remote.clone(),
+            ref_: make_ref(2),
+            watched_name: None,
+        });
+        let channel_monitor = pending_remote_call(3);
+        t.establish_off_vm_remote_channel_monitor(&channel_monitor);
+        t.pending_off_vm_remote_channel_monitors
+            .push(channel_monitor);
+        t.pending_off_vm_remote_channel_demonitors
+            .push(PendingOffVmRemoteChannelDemonitor {
+                target_node: peer_node.clone(),
+                ref_: make_ref(4),
+            });
+        t.bind_inbound_dist_name_monitor(peer_node.clone(), make_ref(5), local.clone());
+        t.pending_dist_demonitors.push(PendingDistDemonitor {
+            target_node: peer_node.clone(),
+            watcher: local.clone(),
+            target: remote.clone(),
+            ref_: make_ref(6),
+            watched_name: None,
+        });
+        t.pending_dist_links.push(PendingDistLink {
+            target_node: peer_node.clone(),
+            local: local.clone(),
+            remote: remote.clone(),
+        });
+        t.pending_dist_exits.push(PendingDistExit {
+            target_node: peer_node.clone(),
+            from: local.clone(),
+            to: DistExitTarget::Pid(remote.clone()),
+            reason: off(Term::atom(Atom::known("shutdown"))),
+            priority: false,
+        });
+        t.pending_dist_link_exits.push(PendingDistLinkExit {
+            pid: local.clone(),
+            reason: off(Term::atom(Atom::known("normal"))),
+        });
+        t.pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Link {
+                local: local.clone(),
+                remote: remote.clone(),
+            });
+        t.pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local: local.clone(),
+                watcher: remote.clone(),
+                ref_: make_ref(7),
+            });
+        t.pending_dist_unlinks.push(PendingDistUnlink {
+            target_node: peer_node.clone(),
+            id: 8,
+            local: local.clone(),
+            remote: remote.clone(),
+        });
+        t.pending_dist_spawn_requests.push(PendingDistSpawnRequest {
+            target_node: peer_node.clone(),
+            from: local.clone(),
+            group_leader: local.clone(),
+            module: Atom::known("erlang"),
+            function: Atom::known("apply"),
+            arity: 0,
+            args: off(Term::nil()),
+            request_ref: make_ref(9),
+            link: true,
+            monitor: true,
+        });
+        t.pending_dist_spawn_links.push(PendingDistSpawnLink {
+            peer_node: peer_node.clone(),
+            requester: local.clone(),
+            child: remote.clone(),
+            outcome: DistSpawnLinkOutcome::Bind,
+        });
+        t.pending_dist_spawn_req_replies
+            .push(PendingDistSpawnReply {
+                peer_node,
+                to: remote,
+                request_id: make_ref(10),
+                result: Some(local),
+                error_reason: String::new(),
+                link_setup: true,
+                monitor_setup: true,
+            });
+        assert!(t.record_dist_spawn_cleanup(
+            pid(11),
+            make_ref(11),
+            dist_spawn_cleanup(&NodeName::parse("retained@host").expect("valid retained peer")),
+        ));
+        assert!(!t.record_dist_spawn_cleanup(
+            pid(12),
+            make_ref(12),
+            dist_spawn_cleanup(
+                &NodeName::parse("quarantined@host").expect("valid quarantine peer")
+            ),
+        ));
+
+        assert_eq!(t.pending_dist_sends.len(), 1);
+        assert_eq!(t.pending_dist_monitors.len(), 1);
+        assert_eq!(t.pending_off_vm_remote_channel_monitors.len(), 1);
+        assert_eq!(t.established_off_vm_remote_channel_monitors.len(), 1);
+        assert_eq!(t.pending_off_vm_remote_channel_demonitors.len(), 1);
+        assert_eq!(t.pending_dist_name_monitor_binds.len(), 1);
+        assert_eq!(
+            t.inbound_dist_name_monitors
+                .read()
+                .expect("inbound name-monitor registry")
+                .len(),
+            1
+        );
+        assert_eq!(t.pending_dist_demonitors.len(), 1);
+        assert_eq!(t.pending_dist_links.len(), 1);
+        assert_eq!(t.pending_dist_exits.len(), 1);
+        assert_eq!(t.pending_dist_link_exits.len(), 1);
+        assert_eq!(t.pending_dist_relationship_noprocs.len(), 2);
+        assert_eq!(t.pending_dist_unlinks.len(), 1);
+        assert_eq!(t.pending_dist_spawn_requests.len(), 1);
+        assert_eq!(t.pending_dist_spawn_links.len(), 1);
+        assert_eq!(t.dist_spawn_cleanup_len(), 1);
+        assert!(t.dist_spawn_cleanup_peer_quarantined(
+            &NodeName::parse("quarantined@host").expect("valid quarantine peer")
+        ));
+        assert_eq!(t.pending_dist_spawn_req_replies.len(), 1);
+
+        t.clear_pending_distribution_incarnation();
+
+        assert!(t.pending_dist_sends.is_empty());
+        assert!(t.pending_dist_monitors.is_empty());
+        assert!(t.pending_off_vm_remote_channel_monitors.is_empty());
+        assert!(t.established_off_vm_remote_channel_monitors.is_empty());
+        assert!(t.pending_off_vm_remote_channel_demonitors.is_empty());
+        assert!(t.pending_dist_name_monitor_binds.is_empty());
+        assert!(
+            t.inbound_dist_name_monitors
+                .read()
+                .expect("inbound name-monitor registry")
+                .is_empty()
+        );
+        assert!(t.pending_dist_demonitors.is_empty());
+        assert!(t.pending_dist_links.is_empty());
+        assert!(t.pending_dist_exits.is_empty());
+        assert!(t.pending_dist_link_exits.is_empty());
+        assert!(t.pending_dist_relationship_noprocs.is_empty());
+        assert!(t.pending_dist_unlinks.is_empty());
+        assert!(t.pending_dist_spawn_requests.is_empty());
+        assert!(t.pending_dist_spawn_links.is_empty());
+        assert_eq!(t.dist_spawn_cleanup_len(), 0);
+        assert!(t.dist_spawn_cleanup_quarantined_peers().is_empty());
+        assert!(t.take_dist_spawn_cleanup_quarantines().is_empty());
+        assert!(t.pending_dist_spawn_req_replies.is_empty());
     }
 
     /// Pending distribution payloads own detached copies, so process GC has no

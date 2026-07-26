@@ -75,8 +75,9 @@
 //!
 //! The scheduler owns process state; process-aware BIFs receive it through
 //! explicit traits and tables rather than reaching into the interpreter.
-//! Distribution BIFs can queue connect, disconnect, node-flag, and
-//! `net_kernel:start` requests, but a higher runtime driver must service them.
+//! Distribution BIFs can queue connect, disconnect, node-flag,
+//! `net_kernel:start`, and restartable `net_kernel:stop` requests, but a higher
+//! runtime driver must service them.
 
 // Safe Rust is the default. The crate uses `unsafe_code = "deny"` so the two
 // audited FFI modules can open only their own blocks. No other module should
@@ -143,9 +144,11 @@ pub use dreamvm_test::native_module_present;
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
-    ConnectReq, ConnectedPeers, HaltAction, NetKernelStartQueue, NetKernelStartReq, NodeFlagChange,
-    connected_peers_snapshot, drain_net_kernel_start_requests, get_default_cookie,
-    parse_halt_options, parse_halt_status, request_net_kernel_start, update_node_pool,
+    ConnectReq, ConnectedPeers, HaltAction, NetKernelStartQueue, NetKernelStartReq,
+    NetKernelStopError, NetKernelStopQueue, NetKernelStopReq, NodeFlagChange,
+    connected_peers_snapshot, drain_net_kernel_start_requests, drain_net_kernel_stop_requests,
+    get_default_cookie, parse_halt_options, parse_halt_status, request_net_kernel_start,
+    request_net_kernel_stop, update_node_pool,
 };
 /// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
 pub use stdlib::arm_signal_watcher;

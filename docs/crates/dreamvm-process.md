@@ -79,6 +79,15 @@ Lookup, lifecycle bookkeeping, scheduler-home resolution, and the inbox
 directory all normalize that wire form to the same local `(id, serial)`
 identity. A genuinely foreign node remains on the distribution path.
 
+The wire alias belongs to one complete distribution incarnation. Dynamic stop
+keeps it while peers and their node-down cleanup remain live, then clears it on
+each scheduler owner before the VM returns to its non-distributed state. The
+same reset drops every residual outbound send, relationship, distributed-spawn,
+late-reply cleanup/quarantine, name-monitor binding, and off-VM channel-monitor
+artifact after the old coordinator's final flush, so none can reach a same-name
+restart. A later activation installs a fresh alias without rewriting resident
+pids.
+
 ## Process table responsibilities
 
 `ProcessTable` is the lifecycle coordinator for its resident processes. Its

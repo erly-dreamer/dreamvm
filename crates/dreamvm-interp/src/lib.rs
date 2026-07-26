@@ -17668,6 +17668,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "net_kernel" {
             return None;
         }
+        if func_name == "stop" && arity == 0 {
+            return Some(self.try_net_kernel_stop(func_name, dest_arity, is_tail));
+        }
         // On-demand `net_kernel:start/1,2`. A non-distributed node calling
         // `net_kernel:start([Name, NameDomain])` (or the `start(Name, #{...})`
         // map form) must bring DREAM's own distribution listener up on-demand and
@@ -17795,6 +17798,62 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         });
         trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
         Some(self.bif_trap_step(trap_future, is_tail))
+    }
+
+    /// Stop the current on-demand distribution incarnation.
+    ///
+    /// OTP permits this only for its dynamically started `net_sup_dynamic`
+    /// owner. A statically named live node returns `not_allowed`; an unnamed
+    /// or already-stopped VM returns `not_found`. The allowed path traps until
+    /// the CLI owner has closed ingress, settled peers and worker shards, reset
+    /// identity, and released EPMD.
+    fn try_net_kernel_stop(
+        &mut self,
+        func_name: &str,
+        dest_arity: u32,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        let error_value = |reason: &'static [u8]| {
+            Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
+                Term::atom(erly_symbols::Atom::from_utf8(reason).expect("static atom")),
+            ])
+        };
+        let Some(vm) = dreamvm_bif_erlang::vm_registries::current_vm() else {
+            return self.finish_intercept_value(error_value(b"not_found"), is_tail);
+        };
+        if !dreamvm_bif_erlang::lifecycle::dynamic_distribution_stop_allowed(&vm) {
+            let reason = if vm.is_alive.load(std::sync::atomic::Ordering::Acquire) {
+                b"not_allowed".as_slice()
+            } else {
+                b"not_found".as_slice()
+            };
+            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+            return self.finish_intercept_value(error_value(reason), is_tail);
+        }
+        let Some(receiver) = dreamvm_bif_erlang::request_net_kernel_stop(&vm.net_kernel_stop_queue)
+        else {
+            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+            return self.finish_intercept_value(error_value(b"not_found"), is_tail);
+        };
+        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+            let mut receiver = receiver;
+            std::future::poll_fn(move |_cx| match receiver.try_recv() {
+                Ok(Ok(())) => std::task::Poll::Ready(Ok(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"ok").expect("static atom"),
+                ))),
+                Ok(Err(dreamvm_bif_erlang::NetKernelStopError::NotFound)) => {
+                    std::task::Poll::Ready(Ok(error_value(b"not_found")))
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => std::task::Poll::Pending,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    std::task::Poll::Ready(Ok(error_value(b"not_found")))
+                }
+            })
+            .await
+        });
+        trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
+        self.bif_trap_step(trap_future, is_tail)
     }
 
     /// Try the `erl_prim_loader:*` intercept (iter 34). The OTP module sends

@@ -223,16 +223,19 @@ every remaining live endpoint before reporting the failure. Transitions run on
 an owned coordinator thread, so dropping the caller's wait handle does not
 cancel activation, quiescence, or rollback.
 
-This seam does not stop `net_kernel` or `net_sup`, close peers, clear the wire
-alias, or reset visible node identity. A compensating activation rollback can
-remove capabilities, but it cannot retract a live-node identity or wire alias
-already published by an endpoint. Until exact identity cleanup exists, an
-owner which integrates this dormant seam must treat any activation failure
-after publication as VM-fatal teardown; it must not resume the caller as an
-ordinary non-distributed VM. Those are lifecycle decisions for the composition
-which owns `DistributionRuntime`. The CLI owner follows that rule and performs
-listener stop, worker quiescence, the final unbounded drain, peer shutdown, and
-EPMD release in that order. It makes no stop, reset, or restart claim. A
+This seam does not stop `net_kernel`, close peers, or reset visible node
+identity. Those remain lifecycle decisions for the composition which owns
+`DistributionRuntime`. After successful quiescence, the bridge does provide
+one generation-ordered incarnation-reset command. Each endpoint drains the old
+node-down and cross-scheduler effects and clears its process-table wire alias
+without running an ordinary BEAM slot. The CLI owner uses that command only
+after it has fenced ingress, drained final worker operations, and fanned out
+every peer's node-down. It then resets the primary identity and returns the
+bridge to its inactive state for a later activation.
+
+A compensating activation rollback still cannot retract a live-node identity
+already published by an endpoint. An activation failure after publication, or
+a stop failure after listener admission closes, is therefore VM-fatal. A
 composition which does not install the bridge pays none of this endpoint work.
 
 `LocalClusterConfig::new(cookie).node(node_name, vm_config)` declares a full
@@ -552,7 +555,8 @@ Integration tests cover:
 Internal scheduler-set worker-bridge tests additionally cover activation,
 bounded FIFO publication with exact order, no loss or duplication, one retained
 batch, capacity-delayed quiescence acknowledgement, the real primary drain API
-after final-operation quiescence ordering, stale-generation no-ops, an actual
+after final-operation quiescence ordering, generation-ordered incarnation reset,
+wire-alias removal and reactivation, stale-generation no-ops, an actual
 never-active drive, a dropped endpoint, live-endpoint rollback after partial
 activation, receiver lease lifetime and dead-receiver preservation,
 foreign-scheduler rejection, pre-application generation exhaustion, and

@@ -92,10 +92,11 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   Mnesia schema is RAM-only, its configured directory is isolated in
   harness-owned scratch, and every access has a hard bound so stale routing
   cannot wedge the oracle. Dynamic `net_kernel:start/1` now works through the
-  VM-owned start bridge. Keep the strict DREAM replay ignored until ADR 0040's
-  complete distribution stop/reset/restart domain lifecycle and collection
-  behavior match the same fixture. Repeated creation collisions and
-  last-carrier release remain required before selecting a DREAM data structure.
+  VM-owned lifecycle bridge, including stop/reset and same-name restart. Keep
+  the strict DREAM replay ignored until ADR 0040's explicit provenance and
+  collection behavior match the same fixture. Repeated creation collisions
+  and last-carrier release remain required before selecting a DREAM data
+  structure.
   Keep known-source cross-VM values External even on an exact visible match.
   Run the characterization and the pending direct comparison with:
 
@@ -145,8 +146,8 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   and reference exact-current/stale/foreign cases, it proves creator erasure and
   oversized exact-current rejection without reporting raw identities, node
   names, creations, host names, hashes, or port IDs. DREAM replay remains
-  ignored until ADR 0040's wrappers and mutable stop/reset/restart lifecycle
-  exist.
+  ignored until ADR 0040's Internal/External wrappers, classification, and
+  collision behavior exist.
 - **Authority:** OTP 29
   `erts/emulator/beam/external.c::{enc_term,dec_term}` (`FUN_DEF` and
   `NEW_FUN_EXT`) and

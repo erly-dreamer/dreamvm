@@ -78,19 +78,27 @@ enum WorkerCommand {
         generation: DistributionWorkerGeneration,
         ack: mpsc::SyncSender<EndpointAck>,
     },
+    ResetIncarnation {
+        generation: DistributionWorkerGeneration,
+        ack: mpsc::SyncSender<EndpointAck>,
+    },
 }
 
 impl WorkerCommand {
     fn generation(&self) -> DistributionWorkerGeneration {
         match self {
-            Self::Activate { generation, .. } | Self::Quiesce { generation, .. } => *generation,
+            Self::Activate { generation, .. }
+            | Self::Quiesce { generation, .. }
+            | Self::ResetIncarnation { generation, .. } => *generation,
         }
     }
 
     fn acknowledge(self, index: usize, disposition: EndpointDisposition) {
         let generation = self.generation();
         let ack = match self {
-            Self::Activate { ack, .. } | Self::Quiesce { ack, .. } => ack,
+            Self::Activate { ack, .. }
+            | Self::Quiesce { ack, .. }
+            | Self::ResetIncarnation { ack, .. } => ack,
         };
         let _ = ack.send(EndpointAck {
             index,
@@ -290,6 +298,29 @@ impl DistributionWorkerBridge {
         }))
     }
 
+    /// Settle old-incarnation scheduler effects and clear every worker alias.
+    ///
+    /// This transition is valid only after successful quiescence removed the
+    /// active worker capability. It keeps command ordering generation-tagged
+    /// and leaves the bridge inactive so the same scheduler set may activate a
+    /// later distribution incarnation.
+    pub fn reset_incarnation(
+        &self,
+    ) -> Result<DistributionWorkerTransition, DistributionWorkerTransitionError> {
+        let generations = self.begin_transition(false)?;
+        let bridge = self.clone();
+        Ok(DistributionWorkerTransition::spawn(move || {
+            let outcome = bridge
+                .apply_reset_incarnation(generations.transition)
+                .map(|()| {
+                    DistributionWorkerTransitionOutcome::IncarnationReset(generations.transition)
+                });
+            let mut state = bridge.state.lock().expect("worker bridge state poisoned");
+            state.transition_in_flight = false;
+            outcome
+        }))
+    }
+
     fn begin_transition(
         &self,
         require_active: bool,
@@ -415,6 +446,17 @@ impl DistributionWorkerBridge {
             generation,
             |ack| WorkerCommand::Quiesce { generation, ack },
             tolerate_closed,
+        )
+    }
+
+    fn apply_reset_incarnation(
+        &self,
+        generation: DistributionWorkerGeneration,
+    ) -> Result<(), DistributionWorkerTransitionError> {
+        self.apply_command(
+            generation,
+            |ack| WorkerCommand::ResetIncarnation { generation, ack },
+            false,
         )
     }
 
@@ -682,6 +724,14 @@ impl DistributionWorkerEndpoint {
                     Err(error) => (Err(error), None),
                 }
             }
+            WorkerCommand::ResetIncarnation { .. } => {
+                debug_assert!(
+                    self.active.is_none(),
+                    "incarnation reset follows successful worker quiescence"
+                );
+                scheduler.reset_distribution_incarnation();
+                (Ok(()), None)
+            }
         };
         self.last_generation = generation.get();
         if let Some(delayed) = delayed {
@@ -736,6 +786,8 @@ pub enum DistributionWorkerTransitionOutcome {
     Activated(DistributionWorkerGeneration),
     /// Every worker published final operations and removed its capability.
     Quiesced(DistributionWorkerGeneration),
+    /// Every worker settled old node-down effects and cleared its wire alias.
+    IncarnationReset(DistributionWorkerGeneration),
 }
 
 /// A non-cancelling wait handle for a distribution-worker transition.
@@ -945,6 +997,39 @@ mod tests {
 
     fn generation(value: u64) -> DistributionWorkerGeneration {
         DistributionWorkerGeneration(NonZeroU64::new(value).unwrap())
+    }
+
+    #[test]
+    fn quiesced_endpoint_resets_alias_and_can_activate_again() {
+        let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+
+        let activation = bridge.activate(&runtime, &primary).unwrap();
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &activation),
+            Ok(DistributionWorkerTransitionOutcome::Activated(_))
+        ));
+        assert_eq!(
+            worker.process_table().wire_node_alias().map(Atom::as_str),
+            Some("dynamic@host")
+        );
+
+        let quiescence = bridge.quiesce().unwrap();
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &quiescence),
+            Ok(DistributionWorkerTransitionOutcome::Quiesced(_))
+        ));
+        let reset = bridge.reset_incarnation().unwrap();
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &reset),
+            Ok(DistributionWorkerTransitionOutcome::IncarnationReset(_))
+        ));
+        assert!(worker.process_table().wire_node_alias().is_none());
+
+        let second_activation = bridge.activate(&runtime, &primary).unwrap();
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &second_activation),
+            Ok(DistributionWorkerTransitionOutcome::Activated(_))
+        ));
     }
 
     #[test]

@@ -209,10 +209,16 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// would touch a task already in slot, breaking the
     /// run-queue/task-map invariant.
     pub fn wake(&mut self, pid: ErlPid) {
-        if let Some(task) = self.tasks.get(&pool_key(&pid)) {
+        let key = pool_key(&pid);
+        if let Some(task) = self.tasks.get(&key) {
             let prio = task.priority;
-            if self.in_queue.insert(pool_key(&pid)) {
-                self.run_queue.enqueue(pid, prio);
+            // Distribution may address a resident task through this VM's
+            // temporary wire alias. Lookup accepts that packed local identity,
+            // but the run queue must retain the task's canonical internal pid
+            // so an incarnation reset cannot make a later dequeue look remote.
+            let canonical = task.pid.inner().clone();
+            if self.in_queue.insert(key) {
+                self.run_queue.enqueue(canonical, prio);
             }
         }
     }
@@ -235,12 +241,14 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Returns `true` if a task was found. A receiver that was `Waiting` must
     /// have a BEAM task, so `false` reports a lifecycle/pool invariant failure.
     pub fn wake_preflipped(&mut self, pid: ErlPid, prio: Priority) -> bool {
-        let Some(task) = self.tasks.get_mut(&pool_key(&pid)) else {
+        let key = pool_key(&pid);
+        let Some(task) = self.tasks.get_mut(&key) else {
             return false;
         };
         task.priority = prio;
-        if self.in_queue.insert(pool_key(&pid)) {
-            self.run_queue.enqueue(pid, prio);
+        let canonical = task.pid.inner().clone();
+        if self.in_queue.insert(key) {
+            self.run_queue.enqueue(canonical, prio);
         }
         true
     }
@@ -557,6 +565,27 @@ mod tests {
         assert!(pool.dequeue().is_none());
         pool.wake(erl_pid.clone());
         assert_eq!(pool.dequeue(), Some(erl_pid));
+    }
+
+    #[test]
+    fn wire_alias_wakes_enqueue_the_canonical_task_pid() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let canonical = make_pid(1);
+        let task = make_task(1, &atom_table, Priority::Normal);
+        pool.insert_parked(&canonical, task);
+        let wire_alias = ErlPid::new(Atom::known("dream@host"), 1, 0, 41);
+
+        pool.wake(wire_alias.clone());
+        assert_eq!(pool.dequeue(), Some(canonical.clone()));
+
+        pool.park(&canonical);
+        assert!(pool.wake_preflipped(wire_alias, Priority::High));
+        assert_eq!(
+            pool.dequeue(),
+            Some(canonical),
+            "a distribution alias must never survive in the scheduler run queue"
+        );
     }
 
     #[test]

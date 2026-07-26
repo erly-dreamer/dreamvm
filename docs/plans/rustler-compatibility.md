@@ -70,9 +70,12 @@ whose status is owned by their own plans.
   6. [ ] Complete ADR 0040's identity-provenance program after the validated
      dynamic-distribution start owner prerequisite:
      - [x] integrate the start-only multi-scheduler owner, worker activation,
-       serving, boot handoff, and quiesced final drain; and
-     - [ ] add mutable identity lifecycle, stop/reset/restart, and collection
-       parity through ADR 0040.
+       serving, boot handoff, and quiesced final drain;
+     - [x] add the narrow on-demand owner lifecycle for
+       `net_kernel:stop/0`, system-only worker reset, peer node-down, and
+       same-name restart; and
+     - [ ] complete Internal/External provenance, collection parity,
+       collision leases, and terminal lifecycle through ADR 0040.
   7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
      distribution stack-safety work.
   8. [x] Finish realistic ports and unchanged-dependency certification.
@@ -250,12 +253,12 @@ whose status is owned by their own plans.
     same-name restart.
     - [x] Keep the pinned-OTP 29.0.1 characterization active and deterministic:
       project runtime pids to semantic labels and raw creations to predicates.
-    - [ ] Complete the direct DREAM replay. The start-only multi-scheduler
-      distribution owner now reaches a live node and removes the earlier
-      `{error,not_found}` prerequisite. Keep the temporary `#[ignore]` until
-      ADR 0040's mutable domain lifecycle and collection behavior run the same
-      fixture through activation, stop, and same-name restart. A permanent skip
-      or a DREAM-only expected value is not an acceptable completion.
+    - [ ] Complete the direct DREAM replay. The multi-scheduler distribution
+      owner now covers activation, stop/reset, and same-name restart, removing
+      the earlier lifecycle prerequisite. Keep the temporary `#[ignore]` until
+      ADR 0040's explicit Internal/External provenance and collection behavior
+      run that owner through the same fixture. A permanent skip or a
+      DREAM-only expected value is not an acceptable completion.
     - [x] Extend the pinned-OTP evidence to the actual arbitrary-term registry
       and Mnesia rather than inferring either from flat maps or ETS. `global`
       is the relevant registry: it retains lookup and mutation behavior in its
@@ -308,8 +311,15 @@ whose status is owned by their own plans.
         `net_kernel:start`, and dynamically named remote-client activation
         owner. Pre-existing primary and sibling handles observe that shared
         snapshot, and production exposes no name-only domain mutation. This
-        closes start-time publication only; stop/restart, collision leases,
-        terminal state, and wrapper provenance remain open.
+        substep certifies start-time publication; the following substep closes
+        the on-demand stop/restart owner. Collision leases, terminal state, and
+        wrapper provenance remain open.
+      - [x] Reset the complete wire snapshot to
+        `nonode@nohost`/creation `0` after the on-demand owner has closed
+        ingress, quiesced workers, reported peer node-down, and cleared every
+        scheduler-local wire alias. Same-name restart publishes a fresh
+        snapshot before reactivating those workers. Collision leases, terminal
+        state, and wrapper provenance remain open.
     - [ ] Avoid every live external node/creation collision during activation
       and retain a terminal collision lease while outliving values remain
       encodable.

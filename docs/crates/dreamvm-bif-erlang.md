@@ -168,6 +168,13 @@ identity, tracing sessions, environment, system flags, signal subscriptions,
 distribution request queues, debugger state, and supporting resource
 registries.
 
+The distribution request state distinguishes restartable on-demand ownership
+from node naming. `net_kernel:stop/0` therefore reports `not_allowed` for a
+live static node and `not_found` for a dormant node without guessing from a
+node-name shape. A completed on-demand stop clears the live name, creation,
+peer view, pending control requests, and connect incarnation through the same
+VM-owned registry.
+
 The scheduler installs the owning `Arc<VmRegistries>` in a slot-scoped
 thread-local while it dispatches synchronous BIFs. Off-slot and asynchronous
 work must capture an explicit `Arc`; it must not rely on scheduler-thread
@@ -271,8 +278,9 @@ should not fork their identity or lifecycle types.
 
 ## Current limitations
 
-- Distribution BIFs can queue connect, disconnect, node-flag, and
-  `net_kernel:start` requests, but a higher runtime driver must service them.
+- Distribution BIFs can queue connect, disconnect, node-flag,
+  `net_kernel:start`, and restartable `net_kernel:stop` requests, but a higher
+  runtime driver must service them.
   Embedded `VmConfig` does not install that driver yet.
 - Terminal behavior depends on Unix file descriptors, termios, terminfo, and
   the host libc width tables. Non-interactive streams follow the corresponding

@@ -206,9 +206,17 @@ cadence; an idle primary reaches the next outer service pass after ending its
 slot batch. Shutdown stops admission, crosses the VM-wide quiescence fence,
 drains capacity while a final endpoint batch is retained, and performs one
 final unbounded primary drain after every endpoint acknowledges. A
-single-scheduler VM uses the same lifecycle without a bridge. A failure after
-identity publication is terminal because the current start-only contract
-cannot retract that identity.
+single-scheduler VM uses the same lifecycle without a bridge.
+
+For the unnamed CLI owner, `net_kernel:stop/0` first commits by closing
+listener ingress, then applies that same quiescence fence. It drains all worker
+traffic without dispatching ordinary BEAM work, reports peer node-down events,
+clears scheduler-local wire aliases and per-incarnation connect/control
+queues, terminates the native `net_kernel`, resets the shared wire identity,
+releases EPMD, and returns every endpoint to `Dormant`. A later
+`net_kernel:start/1,2` creates a fresh incarnation on those endpoints. Any
+failure after listener ingress closes is fail-closed rather than publishing a
+partially reset VM.
 
 ## Reductions and fairness
 
@@ -299,8 +307,9 @@ suite deliberately uses a small scheduler default.
 - The generic embedded runtime still needs an explicit composition to install
   dormant dynamic-distribution endpoints. The unnamed CLI composition supplies
   that owner and has two-worker start, connection, alias-reply, boot-handoff,
-  dormancy, and publication-order coverage. Dynamic stop, reset, and same-name
-  restart remain outside that start-only slice.
+  stop/reset, peer node-down, dormancy, same-name restart, and
+  publication-order coverage. Other embedded compositions must install and
+  drive an equivalent owner explicitly.
 - Port-owning processes stay pinned until ports have an ownership-transfer
   protocol. This is a performance limitation, not a message-correctness gap.
 - Fibers and active trap continuations stay pinned by design.

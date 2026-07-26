@@ -295,7 +295,10 @@ pub use embed::{
 #[cfg(not(feature = "beam"))]
 pub use embed::{Vm, VmConfig};
 #[cfg(feature = "beam")]
-pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
+pub use net_kernel_host::{
+    NetKernelHostInbound, NetKernelHostLifecycle, SupervisedNetKernelHost, install_net_kernel_host,
+    install_net_kernel_host_with_lifecycle,
+};
 #[cfg(feature = "beam")]
 pub use node::CompileError;
 pub use node::{

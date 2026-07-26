@@ -650,6 +650,13 @@ The `Supervised*Host`, `*Inbound`, `SubstrateWiring`, and raw installer types
 are assembly seams. Normal services should use the facade's `Node`, service,
 and supervision APIs.
 
+The CLI's restartable on-demand distribution owner retains one hidden
+`net_kernel` lifecycle fence. It closes task admission, cancels queued drive
+messages, resolves pending connect replies as `false`, and waits through the
+supervised task watchers before the old distribution identity can be reset.
+Static hosts keep their existing process-owned lifetime and do not expose that
+owner seam.
+
 `dreamvm:spawn_native/2,3` also crosses this assembly layer. Its erased
 spawner carries detached DREAM terms for both initialization and failure, so
 it does not serialize an in-memory VM operation through ETF or flatten a BEAM

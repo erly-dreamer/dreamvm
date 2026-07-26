@@ -9,8 +9,9 @@
 //! The report is semantic and deterministic: runtime identities, host names,
 //! raw creations, and hashes never enter it. OTP's characterization is active.
 //! DREAM replay remains explicitly ignored because DREAM cannot yet represent
-//! Internal versus External identity provenance and still lacks the complete
-//! mutable distribution stop/reset/restart owner required by the fixture.
+//! Internal versus External identity provenance or the required classification
+//! and collision behavior. The on-demand distribution owner itself now covers
+//! activation, stop/reset, and same-name restart.
 
 mod support;
 
@@ -294,7 +295,7 @@ fn pinned_otp_29_identity_provenance_lifecycle_characterization() {
 }
 
 #[test]
-#[ignore = "DREAM replay requires ADR 0040 Internal/External wrappers and complete mutable distribution stop/reset/restart; tracked in docs/plans/rustler-compatibility.md"]
+#[ignore = "DREAM replay requires ADR 0040 Internal/External wrappers, classification, and collision behavior; tracked in docs/plans/rustler-compatibility.md"]
 fn dream_identity_provenance_replay_is_blocked_on_adr_0040_lifecycle() {
     let otp_root = required_otp_root();
     let script = tempfile("identity-provenance-lifecycle", ".escript", PROBE);

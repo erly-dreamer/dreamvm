@@ -120,9 +120,11 @@ tables, port tables, schedulers, reply capabilities, and host handles share
 this handle at construction. Every current distribution activation owner
 publishes the complete registered node and creation through that shared
 domain; no production path may update the name while retaining an unrelated
-creation. Pid/port/ref provenance, classification, routing, codec
-normalization, stop/restart behavior, lifecycle collision policy, and terminal
-state remain later ADR 0040 slices; this nucleus does not change `Term` or
+creation. The unnamed CLI's on-demand owner also resets that snapshot to
+`nonode@nohost`/creation `0` on `net_kernel:stop/0`, and a later start publishes
+the next complete incarnation. Pid/port/ref provenance, classification,
+routing, codec normalization, lifecycle collision policy, and terminal state
+remain later ADR 0040 slices; this nucleus does not change `Term` or
 boxed-payload layout.
 
 Both ordinary and magic references project through the reference variant.

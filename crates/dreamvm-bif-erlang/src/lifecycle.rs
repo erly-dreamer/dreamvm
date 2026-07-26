@@ -1332,6 +1332,118 @@ pub fn drain_net_kernel_start_requests(queue: &NetKernelStartQueue) -> Vec<NetKe
     }
 }
 
+// ---------------------------------------------------------------------------
+// net_kernel:stop/0 -- on-demand distribution teardown
+// ---------------------------------------------------------------------------
+
+/// A pending `net_kernel:stop/0` request for the runtime owner.
+pub struct NetKernelStopReq {
+    /// Completion of the full distribution-incarnation teardown.
+    pub reply: tokio::sync::oneshot::Sender<Result<(), NetKernelStopError>>,
+}
+
+/// A stop request which lost the race with another completed stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetKernelStopError {
+    /// No active dynamically started distribution owner remains.
+    NotFound,
+}
+
+/// Pending on-demand distribution stops owned by one VM.
+pub struct NetKernelStopQueue {
+    requests: Mutex<Vec<NetKernelStopReq>>,
+}
+
+impl NetKernelStopQueue {
+    /// Create an empty queue for one VM.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Number of requests awaiting this VM's runtime owner.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.requests.lock().map(|q| q.len()).unwrap_or_default()
+    }
+
+    /// Whether this VM currently has no pending stops.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for NetKernelStopQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Queue an on-demand distribution stop and return its completion receiver.
+pub fn request_net_kernel_stop(
+    queue: &NetKernelStopQueue,
+) -> Option<tokio::sync::oneshot::Receiver<Result<(), NetKernelStopError>>> {
+    let (reply, receiver) = tokio::sync::oneshot::channel();
+    if let Ok(mut requests) = queue.requests.lock() {
+        requests.push(NetKernelStopReq { reply });
+        Some(receiver)
+    } else {
+        None
+    }
+}
+
+/// Drain every stop request currently owned by this VM.
+pub fn drain_net_kernel_stop_requests(queue: &NetKernelStopQueue) -> Vec<NetKernelStopReq> {
+    if let Ok(mut requests) = queue.requests.lock() {
+        std::mem::take(&mut *requests)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Mark whether the current distribution incarnation belongs to the
+/// restartable on-demand owner.
+pub fn seed_dynamic_distribution_stop_allowed(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+    allowed: bool,
+) {
+    vm.dynamic_distribution_stop_allowed
+        .store(allowed, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether `net_kernel:stop/0` may ask this VM's runtime owner to stop.
+#[must_use]
+pub fn dynamic_distribution_stop_allowed(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+) -> bool {
+    vm.dynamic_distribution_stop_allowed
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Reset the BIF-visible state owned by a completed distribution incarnation.
+///
+/// The runtime owner calls this only after listener admission, worker ingress,
+/// peers, and scheduler-owned node-down effects have been settled.
+pub fn reset_distribution_incarnation(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>) {
+    seed_dynamic_distribution_stop_allowed(vm, false);
+    seed_node_alive(vm, false);
+    seed_dynamic_node_name(vm, false);
+    if let Ok(mut live_node) = vm.live_node.write() {
+        *live_node = None;
+    }
+    seed_node_creation(vm, 0);
+    update_node_pool_on(vm, Vec::new(), Vec::new());
+    if let Ok(mut flags) = vm.node_flags.write() {
+        *flags = NodeFlags::default();
+    }
+    let _ = drain_node_flag_changes_on(vm);
+    let _ = drain_disconnect_requests_on(vm);
+    let _ = vm.connect_state.reset_distribution_incarnation();
+}
+
 /// Check whether `node_name` is present in the BIF-layer node pool snapshot.
 ///
 /// Consults both the visible and hidden peer snapshots that the daemon pushes
@@ -1880,6 +1992,56 @@ mod tests {
         let reply = erly_symbols::Pid::new(node, 42, 0, 0);
         request.reply.send(Ok(reply.clone())).expect("waiter live");
         assert_eq!(waiter.try_recv(), Ok(Ok(reply)));
+    }
+
+    #[test]
+    fn net_kernel_stop_queue_and_owner_gate_are_vm_owned() {
+        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        seed_dynamic_distribution_stop_allowed(&vm_a, true);
+        assert!(dynamic_distribution_stop_allowed(&vm_a));
+        assert!(!dynamic_distribution_stop_allowed(&vm_b));
+
+        let mut reply =
+            request_net_kernel_stop(&vm_a.net_kernel_stop_queue).expect("A stop request");
+        assert_eq!(vm_a.net_kernel_stop_queue.len(), 1);
+        assert!(vm_b.net_kernel_stop_queue.is_empty());
+        let request = drain_net_kernel_stop_requests(&vm_a.net_kernel_stop_queue)
+            .pop()
+            .expect("A request");
+        request.reply.send(Ok(())).expect("live receiver");
+        assert!(matches!(reply.try_recv(), Ok(Ok(()))));
+    }
+
+    #[test]
+    fn distribution_reset_restores_bif_visible_nonode_state() {
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        seed_node_alive(&vm, true);
+        seed_dynamic_node_name(&vm, true);
+        seed_live_node(&vm, "active@host");
+        seed_node_creation(&vm, 17);
+        seed_dynamic_distribution_stop_allowed(&vm, true);
+        update_node_pool_on(
+            &vm,
+            vec![("visible@host".to_owned(), 1)],
+            vec![("hidden@host".to_owned(), 2)],
+        );
+
+        reset_distribution_incarnation(&vm);
+
+        assert!(!vm.is_alive.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(
+            !vm.dynamic_node_name
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(vm.live_node.read().unwrap().is_none());
+        assert_eq!(
+            vm.node_creation.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(!dynamic_distribution_stop_allowed(&vm));
+        let peers = connected_peers_snapshot_on(&vm);
+        assert!(peers.visible.is_empty() && peers.hidden.is_empty());
     }
 
     #[test]

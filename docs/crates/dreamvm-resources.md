@@ -298,6 +298,11 @@ atoms and configuration text are parsed by their producers before entering the
 queue, so the daemon consumer never has to rediscover whether a queued peer is
 a valid node identity.
 
+Queued connect work is scoped to one distribution incarnation. Dynamic stop
+drains every request, answers reply-bearing requests with `false`, and clears
+the auto-connect deduplication set before identity reset. The overload counter
+remains monotonic across later restarts.
+
 Production code reaches these stores through an explicitly installed current-VM
 context or a captured `Arc`. Some stores retain thread-local fallbacks for
 focused BIF tests that do not construct a scheduler; they are not a

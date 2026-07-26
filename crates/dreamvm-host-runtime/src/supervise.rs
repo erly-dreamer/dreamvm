@@ -64,6 +64,24 @@ pub(crate) fn spawn_supervised<F>(
 ) where
     F: Future<Output = ()> + Send + 'static,
 {
+    drop(spawn_supervised_tracked(runtime, service, exit_route, fut));
+}
+
+/// Spawn a supervised task and return a handle which completes after panic or
+/// cancellation translation has also settled.
+///
+/// Most host tasks use [`spawn_supervised`] and need no completion fence.
+/// Restartable lifecycle owners retain this watcher so they can prove that no
+/// task-side effect can arrive after an incarnation reset.
+pub(crate) fn spawn_supervised_tracked<F>(
+    runtime: &Handle,
+    service: &'static str,
+    exit_route: Option<HostExitRoute>,
+    fut: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let handle = runtime.spawn(fut);
     runtime.spawn(async move {
         match handle.await {
@@ -106,7 +124,7 @@ pub(crate) fn spawn_supervised<F>(
                 }
             }
         }
-    });
+    })
 }
 
 /// Surface a host-task panic loudly: a structured error log, plus the test hook
