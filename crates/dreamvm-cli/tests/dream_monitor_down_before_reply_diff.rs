@@ -58,9 +58,14 @@ main(_) ->
     A2 = collect(M2),
     io:format("reply_then_down|~p|~p~n", [A1, A2]),
 
-    %% Live process that finishes: DOWN reason normal.
-    D = spawn(fun() -> ok end),
+    %% Live process that finishes: DOWN reason normal. Keep D blocked until
+    %% after monitor/2: OTP's monitor request and the later finish message are
+    %% signals from the same sender to D, so OTP's signal-ordering guarantee
+    %% makes the monitor observable before D is allowed to exit
+    %% (erts/preloaded/src/erlang.erl, monitor/2 documentation).
+    D = spawn(fun() -> receive finish -> ok end end),
     MD1 = monitor(process, D),
+    D ! finish,
     RD1 = receive {'DOWN', MD1, process, _, Rn} -> Rn after 5000 -> timeout end,
     io:format("first_exit|~p~n", [RD1]),
 
