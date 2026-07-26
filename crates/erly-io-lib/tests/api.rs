@@ -274,6 +274,48 @@ fn depth_limited_write_and_print() {
     ]);
     assert_eq!(format("~W", &[nested.clone(), i(2)]).unwrap(), "{a,...}");
     assert_eq!(format("~P", &[nested, i(2)]).unwrap(), "{a,...}");
+
+    // io_lib_pretty checks the depth boundary before printable-list/binary
+    // detection. Their content first appears at depth 2.
+    assert_eq!(
+        format("~P", &[list(vec![i(104), i(105)]), i(1)]).unwrap(),
+        "[...]"
+    );
+    assert_eq!(
+        format("~P", &[list(vec![i(104), i(105)]), i(2)]).unwrap(),
+        "\"hi\""
+    );
+    assert_eq!(
+        format("~P", &[Term::Binary(b"hi".to_vec()), i(1)]).unwrap(),
+        "<<...>>"
+    );
+    assert_eq!(
+        format("~P", &[Term::Binary(b"hi".to_vec()), i(2)]).unwrap(),
+        "<<\"hi\">>"
+    );
+
+    // io_lib_pretty checks map exhaustion before the next depth check.
+    let one_pair = Term::Map(vec![(atom("a"), i(1))]);
+    let two_pairs = Term::Map(vec![(atom("a"), i(1)), (atom("b"), i(2))]);
+    assert_eq!(format("~P", &[one_pair.clone(), i(1)]).unwrap(), "#{...}");
+    assert_eq!(
+        format("~P", &[one_pair.clone(), i(2)]).unwrap(),
+        "#{a => 1}"
+    );
+    assert_eq!(
+        format("~P", &[two_pairs.clone(), i(2)]).unwrap(),
+        "#{a => 1,...}"
+    );
+    assert_eq!(
+        format("~P", &[two_pairs, i(3)]).unwrap(),
+        "#{a => 1,b => 2}"
+    );
+
+    // io_lib:write deliberately uses a different map countdown: depth 1
+    // hides all pairs and depth 2 includes a trailing ellipsis even when the
+    // only pair exhausted the iterator.
+    assert_eq!(format("~W", &[one_pair.clone(), i(1)]).unwrap(), "#{}");
+    assert_eq!(format("~W", &[one_pair, i(2)]).unwrap(), "#{a => 1,...}");
 }
 
 #[test]

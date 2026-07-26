@@ -125,8 +125,11 @@ The single-line form is faithful: printable lists render as
 quoted per `erl_scan` rules, depth limits truncate to `...`.
 Unlimited `~p` and negative-depth `~P` share the stack-safe
 compound traversal used by `write`/`~w`. Explicit non-negative
-`~P`/`~W` depths remain bounded countdowns, so changing traversal
-does not change where OTP inserts `...`.
+`~P`/`~W` depths use their respective OTP countdowns. At depth 1,
+pretty printable lists and binaries truncate before string detection.
+Pretty maps check iterator exhaustion before applying the next depth
+step, so a one-pair map is complete at `~P` depth 2; `~W` deliberately
+retains `io_lib:write`'s different behavior and appends `,...` there.
 
 ## Performance budget
 
@@ -235,7 +238,7 @@ because the whole risk in that pair is drawing the line one case
 wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (114 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (124 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte
 equality with the OTP-produced reference output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
@@ -247,8 +250,10 @@ cases that neighbour `FieldWidthBelowPrecision`, and the
 shortest-round-trip float path behind `~w`/`~p`/`write` -- the
 fixed-vs-scientific notation boundaries, negative zero, and the
 subnormal and finite extremes. Generated nested-tuples pin unlimited
-`write`, `~w`, and single-line `~p` traversal to OTP output. Regenerate with
-`cargo xtask gen-io-lib-oracle`.
+`write`, `~w`, and single-line `~p` traversal to OTP output. Explicit
+depth-boundary rows distinguish printable list/binary truncation and
+the intentionally different `~P`/`~W` map exhaustion rules. Regenerate
+with `cargo xtask gen-io-lib-oracle`.
 
 **`tests/stack_safety.rs`** (4 tests). An exact nested-container
 fixture pins continuation order across records, maps, tuples, proper

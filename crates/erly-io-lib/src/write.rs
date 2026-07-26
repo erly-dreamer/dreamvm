@@ -494,6 +494,11 @@ fn begin_unlimited_compound<'a>(
 }
 
 fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode: Mode) {
+    if depth == 1 {
+        out.push_str("[...]");
+        return;
+    }
+
     // Print mode: printable-list detection. OTP's pretty path only treats a
     // *proper* list (Nil tail) made of printable codepoints as a string.
     if let Mode::Print {
@@ -508,10 +513,6 @@ fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode
         return;
     }
 
-    if depth == 1 {
-        out.push_str("[...]");
-        return;
-    }
     out.push('[');
     let mut d = depth;
     for (i, el) in elements.iter().enumerate() {
@@ -566,6 +567,11 @@ fn write_tuple(out: &mut String, elems: &[Term], depth: i32, mode: Mode) {
 }
 
 fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
+    if matches!(mode, Mode::Print { .. }) {
+        write_print_map(out, pairs, depth, mode);
+        return;
+    }
+
     if pairs.is_empty() {
         out.push_str("#{}");
         return;
@@ -625,6 +631,42 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
     out.push('}');
 }
 
+/// `io_lib_pretty:print_length_map/7` and `print_length_map_pairs/8`.
+///
+/// Pretty maps differ subtly from `io_lib:write` maps: the iterator is
+/// checked for exhaustion before the depth countdown. A one-pair map at
+/// depth 2 is therefore complete, while a second pair at that same depth is
+/// replaced by `...`.
+fn write_print_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
+    out.push_str("#{");
+    let entries = MapEntries::new(pairs, mode.sort_map_keys());
+    let child_depth = depth - 1;
+    let mut index = 0usize;
+    let mut remaining = depth;
+
+    loop {
+        let Some((key, value)) = entries.get(index) else {
+            out.push('}');
+            return;
+        };
+        if remaining == 1 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str("...}");
+            return;
+        }
+        if index != 0 {
+            out.push(',');
+        }
+        write_term(out, key, child_depth, mode);
+        out.push_str(" => ");
+        write_term(out, value, child_depth, mode);
+        index += 1;
+        remaining -= 1;
+    }
+}
+
 fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i32, mode: Mode) {
     out.push('#');
     erly_symbols::push_atom_name(out, rec.module.as_str());
@@ -648,22 +690,22 @@ fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i3
 
 /// `io_lib:write_binary/3` (write mode) and the printable-binary `~p` path.
 fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
+    out.push_str("<<");
+    if depth == 1 && !bytes.is_empty() {
+        out.push_str("...>>");
+        return;
+    }
+
     if let Mode::Print { strings: true, .. } = mode {
         // io_lib_pretty: a binary whose bytes are a printable latin1 string
         // renders as <<"...">>. Under the default `printable_range` (latin1)
         // each byte is a latin1 codepoint
         // (`io_lib_pretty::printable_bin/5` -> `printable_latin1_bin`).
         if binary_is_printable(bytes) {
-            out.push_str("<<");
             write_quoted_codepoints(out, bytes.iter().map(|byte| u32::from(*byte)));
             out.push_str(">>");
             return;
         }
-    }
-    out.push_str("<<");
-    if depth == 1 && !bytes.is_empty() {
-        out.push_str("...>>");
-        return;
     }
     let mut d = depth;
     for (i, b) in bytes.iter().enumerate() {

@@ -376,6 +376,18 @@ kind = "format"
 format = "~W"
 args_source = "[#{a => 1, b => 2, c => 3}, 4]"
 
+[[input]]
+description = "W: one-pair map depth 1 hides the pair"
+kind = "format"
+format = "~W"
+args_source = "[#{a => 1}, 1]"
+
+[[input]]
+description = "W: one-pair map depth 2 retains trailing ellipsis"
+kind = "format"
+format = "~W"
+args_source = "[#{a => 1}, 2]"
+
 # ---------------------------------------------------------------------------
 # ~p / ~P pretty (single-line) printable detection
 # ---------------------------------------------------------------------------
@@ -463,6 +475,54 @@ description = "P: depth-limited pretty"
 kind = "format"
 format = "~P"
 args_source = "[{a, [1, 2, 3], {b, c}}, 2]"
+
+[[input]]
+description = "P: printable list depth 1 truncates before string detection"
+kind = "format"
+format = "~P"
+args_source = "[\"hi\", 1]"
+
+[[input]]
+description = "P: printable list depth 2 renders string content"
+kind = "format"
+format = "~P"
+args_source = "[\"hi\", 2]"
+
+[[input]]
+description = "P: printable binary depth 1 truncates before string detection"
+kind = "format"
+format = "~P"
+args_source = "[<<\"hi\">>, 1]"
+
+[[input]]
+description = "P: printable binary depth 2 renders string content"
+kind = "format"
+format = "~P"
+args_source = "[<<\"hi\">>, 2]"
+
+[[input]]
+description = "P: one-pair map depth 1 truncates the map"
+kind = "format"
+format = "~P"
+args_source = "[#{a => 1}, 1]"
+
+[[input]]
+description = "P: one-pair map depth 2 exhausts before ellipsis"
+kind = "format"
+format = "~P"
+args_source = "[#{a => 1}, 2]"
+
+[[input]]
+description = "P: two-pair map depth 2 renders first pair and ellipsis"
+kind = "format"
+format = "~P"
+args_source = "[#{a => 1, b => 2}, 2]"
+
+[[input]]
+description = "P: two-pair map depth 3 exhausts before ellipsis"
+kind = "format"
+format = "~P"
+args_source = "[#{a => 1, b => 2}, 3]"
 
 # ---------------------------------------------------------------------------
 # ~e / ~f / ~g floats

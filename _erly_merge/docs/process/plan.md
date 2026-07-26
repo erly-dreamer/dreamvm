@@ -44,23 +44,10 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**DREAM R5 unlimited IO formatting stack safety.** Audit and replace
-recursive whole-term traversal behind unlimited `io_lib:write/1`,
-`~w`, and single-line `~p` with explicit continuation frames. Preserve
-OTP output, sibling order, printable list/binary heuristics, optional
-map-key sorting, improper-list tails, native records, and leaf identity
-forms. Explicit caller depth remains authoritative: non-negative
-`write_limited`, `~W`, and `~P` keep their existing bounded semantics;
-a negative explicit depth takes the same unlimited iterative path.
-
-Definition of done: unlimited write/print completes on a small native
-stack for deep mixed valid terms; flat compounds use direct loops and
-live traversal state is O(depth), not O(width), except the explicitly
-requested map-sort index; exact shallow and pinned-OTP differential
-output stays unchanged; bounded-depth fixtures keep their exact
-truncation; the audit records that the current `String` API has no
-fallible writer cleanup path and that chardata bounds are separate;
-focused/full crate tests, `just gate`, and fresh-eyes review are green.
+**DREAM R5 handoff.** The requested erly deep-term substrate is
+complete through unlimited IO formatting. No further erly
+implementation slice is active; DREAM owns the runtime-side
+erly-to-DREAM and DREAM-to-erly conversion work.
 
 ## Up next
 
@@ -70,8 +57,8 @@ drift, write-BIF fixture orchestration, reap-timing rework,
 foreign-substrate emergence, etc.). Pick up items as their
 triggers fire.
 
-- **DREAM R5 handoff.** After distribution-output stack safety integrates,
-  DREAM owns iterative DREAM-to-erly / erly-to-DREAM conversion plus
+- **DREAM R5 handoff.** DREAM owns iterative DREAM-to-erly /
+  erly-to-DREAM conversion plus
   fallible atom-callback coverage.
 
 - **Periodic-audit continuation.** Axes 1-4 saturated. Axes 5-9
@@ -104,13 +91,18 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**DREAM R5 distribution-output stack safety.** Native-record
-capability scanning, first-seen atom collection, and cache-aware
-encoding use O(depth) continuation frames with flat fast paths.
-Canonical list selection, nested cached-fun size patching, every
-atom-bearing first-seen position, million-element flat width, and
-cache-on/cache-off/observer/native-feature small-stack sends are
-covered. Fresh review and full preflight passed.
+**DREAM R5 unlimited IO formatting stack safety.** Unlimited
+`io_lib:write/1`, `~w`, single-line `~p`, and negative-depth
+`~W`/`~P` use O(depth) continuation frames across tuples, proper
+and improper lists, maps, and native records. Flat traversal does
+not allocate by width except for explicitly requested map sorting;
+printable list/binary probes scan in place. Explicit non-negative
+depth retains the distinct OTP semantics: pretty printable content
+truncates at depth 1, pretty maps check exhaustion before depth, and
+write maps retain their trailing-ellipsis rule. Small-stack deep
+terms, million-element flat width, exact continuation order, and
+pinned OTP differential boundaries are covered. Focused tests,
+doctests, the fresh-review findings, and `just gate` are green.
 
 ## Recent discoveries
 

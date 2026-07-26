@@ -166,8 +166,8 @@ args_etf_hex = "836C000000016C00000001610161026A"
 description = "w: map"
 kind = "format"
 format = "~w"
-output_hex = "237B61203D3E20312C62203D3E20327D"
-args_etf_hex = "836C000000017400000002770161610177016261026A"
+output_hex = "237B62203D3E20322C61203D3E20317D"
+args_etf_hex = "836C000000017400000002770162610277016161016A"
 
 [[entry]]
 description = "w: empty containers"
@@ -370,28 +370,42 @@ description = "W: depth-limited map depth 1 shows empty"
 kind = "format"
 format = "~W"
 output_hex = "237B7D"
-args_etf_hex = "836C00000002740000000377016361037701616101770162610261016A"
+args_etf_hex = "836C00000002740000000377016361037701626102770161610161016A"
 
 [[entry]]
 description = "W: depth-limited map depth 2 shows first pair"
 kind = "format"
 format = "~W"
 output_hex = "237B63203D3E20332C2E2E2E7D"
-args_etf_hex = "836C00000002740000000377016361037701616101770162610261026A"
+args_etf_hex = "836C00000002740000000377016361037701626102770161610161026A"
 
 [[entry]]
 description = "W: depth-limited map depth 3 shows two pairs"
 kind = "format"
 format = "~W"
-output_hex = "237B63203D3E20332C61203D3E20312C2E2E2E7D"
-args_etf_hex = "836C00000002740000000377016361037701616101770162610261036A"
+output_hex = "237B63203D3E20332C62203D3E20322C2E2E2E7D"
+args_etf_hex = "836C00000002740000000377016361037701626102770161610161036A"
 
 [[entry]]
 description = "W: depth-limited map depth 4 shows all pairs"
 kind = "format"
 format = "~W"
-output_hex = "237B63203D3E20332C61203D3E20312C62203D3E20322C2E2E2E7D"
-args_etf_hex = "836C00000002740000000377016361037701616101770162610261046A"
+output_hex = "237B63203D3E20332C62203D3E20322C61203D3E20312C2E2E2E7D"
+args_etf_hex = "836C00000002740000000377016361037701626102770161610161046A"
+
+[[entry]]
+description = "W: one-pair map depth 1 hides the pair"
+kind = "format"
+format = "~W"
+output_hex = "237B7D"
+args_etf_hex = "836C000000027400000001770161610161016A"
+
+[[entry]]
+description = "W: one-pair map depth 2 retains trailing ellipsis"
+kind = "format"
+format = "~W"
+output_hex = "237B61203D3E20312C2E2E2E7D"
+args_etf_hex = "836C000000027400000001770161610161026A"
 
 [[entry]]
 description = "p: char list as string"
@@ -483,6 +497,62 @@ kind = "format"
 format = "~P"
 output_hex = "7B612C2E2E2E7D"
 args_etf_hex = "836C0000000268037701616B0003010203680277016277016361026A"
+
+[[entry]]
+description = "P: printable list depth 1 truncates before string detection"
+kind = "format"
+format = "~P"
+output_hex = "5B2E2E2E5D"
+args_etf_hex = "836C000000026B0002686961016A"
+
+[[entry]]
+description = "P: printable list depth 2 renders string content"
+kind = "format"
+format = "~P"
+output_hex = "22686922"
+args_etf_hex = "836C000000026B0002686961026A"
+
+[[entry]]
+description = "P: printable binary depth 1 truncates before string detection"
+kind = "format"
+format = "~P"
+output_hex = "3C3C2E2E2E3E3E"
+args_etf_hex = "836C000000026D00000002686961016A"
+
+[[entry]]
+description = "P: printable binary depth 2 renders string content"
+kind = "format"
+format = "~P"
+output_hex = "3C3C226869223E3E"
+args_etf_hex = "836C000000026D00000002686961026A"
+
+[[entry]]
+description = "P: one-pair map depth 1 truncates the map"
+kind = "format"
+format = "~P"
+output_hex = "237B2E2E2E7D"
+args_etf_hex = "836C000000027400000001770161610161016A"
+
+[[entry]]
+description = "P: one-pair map depth 2 exhausts before ellipsis"
+kind = "format"
+format = "~P"
+output_hex = "237B61203D3E20317D"
+args_etf_hex = "836C000000027400000001770161610161026A"
+
+[[entry]]
+description = "P: two-pair map depth 2 renders first pair and ellipsis"
+kind = "format"
+format = "~P"
+output_hex = "237B62203D3E20322C2E2E2E7D"
+args_etf_hex = "836C0000000274000000027701626102770161610161026A"
+
+[[entry]]
+description = "P: two-pair map depth 3 exhausts before ellipsis"
+kind = "format"
+format = "~P"
+output_hex = "237B62203D3E20322C61203D3E20317D"
+args_etf_hex = "836C0000000274000000027701626102770161610161036A"
 
 [[entry]]
 description = "e: default precision"
