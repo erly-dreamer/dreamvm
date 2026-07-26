@@ -30,6 +30,7 @@ struct RegisteredOnly;
 
 fn callback_only(
     _transaction: &mut dreamvm_resources::NativeResourceTransaction,
+    _resource_domain: &Arc<dreamvm_resources::NativeResourceDomain>,
     _timeslice: &mut dyn NativeLoadTimeslice,
     _process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
     _load_info: Term,

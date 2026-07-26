@@ -22,10 +22,11 @@ roadmap ledger remains authoritative for the exact support classification and
 evidence attached to every Rustler row.
 
 D2-VM, both D2-process slices, D2-resource, and scheduler-owned custom resource
-destructors are integrated. Resource monitoring/down callbacks are complete in
-the current R3 slice. The next bounded restart point is resource-backed
-binaries; it does not reopen implicitly. AOT and generated NIF-cost work are
-independent programs whose status is owned by their own plans.
+destructors are integrated. Resource monitoring/down callbacks and safe
+resource-backed binaries are complete in the current R3 slice. The next
+bounded restart point is the remaining identity-provenance work; it does not
+reopen implicitly. AOT and generated NIF-cost work are independent programs
+whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
 
@@ -62,10 +63,10 @@ independent programs whose status is owned by their own plans.
   2. [x] D2-process query operations.
   3. [x] D2-process send/effect operations.
   4. [x] D2-resource generation handoff.
-  5. [ ] Resource callbacks and extended ownership:
+  5. [x] Resource callbacks and extended ownership:
      - [x] scheduler-owned custom destructors and ordinary `Drop`;
      - [x] `down` callbacks and monitoring/demonitoring; and
-     - [ ] resource-backed binaries.
+     - [x] safe resource-backed binaries.
   6. [ ] Complete ADR 0040's identity-provenance program after the validated
      dynamic-distribution start owner prerequisite:
      - [x] integrate the start-only multi-scheduler owner, worker activation,
@@ -214,8 +215,9 @@ independent programs whose status is owned by their own plans.
     its result.
   - [x] Extend the same-source stock/DREAM corpus with DirtyCpu construction,
     owned decode/return, and DirtyIo borrowed decode. R3 adds a separate
-    same-source custom-destructor lifecycle result; resource binaries and local
-    ETF payload recovery remain outside this slice.
+    same-source custom-destructor lifecycle result. Resource binaries are now
+    covered by their own same-source result; local ETF payload recovery remains
+    outside this slice.
 - [x] Certify the safe high-level `Atom` contract for normal and dirty calls:
   codecs, exact built-ins, `Send + Sync`, one-way Term equality, truthiness,
   expression-complete `atoms!`, and exact-VM admission are shipped. Upstream
@@ -397,9 +399,9 @@ independent programs whose status is owned by their own plans.
   unmanaged/off-slot observations.
   Keep it independent of the permanently declined worker-spawn family and do
   not classify resource `down` callbacks before they are executable.
-- [ ] Close the remaining capability-bearing resource and callback topology
-  that cannot be represented by an empty path alone: `down` callbacks and
-  monitors, resource-backed binaries, and the other itemized
+- [x] Close the capability-bearing resource and callback topology
+  that cannot be represented by an empty path alone: `down` callbacks,
+  monitors, safe resource-backed binaries, and the other itemized
   resource APIs. Normal/dirty `ResourceArc`, `serde`,
   `types::elixir_struct`, and the standalone scheduler-thread query are shipped with their checked
   construction, conversion, and callback-context behavior. NIF-version
@@ -503,8 +505,13 @@ independent programs whose status is owned by their own plans.
   resource destruction, purge and stopping, callback panic, final-owner
   ordering, concurrent demonitor/exit/final release, and sibling-scheduler
   process exit.
-- [ ] Add resource-backed binary aliasing only after the backing allocation is
-  proven to outlive every returned binary view.
+- [x] Add safe resource-backed binary aliasing with an erased allocation owner
+  that outlives every retained binary view. Strengthen the selector to a
+  higher-ranked borrow, accept retained binaries in exact resource decoders,
+  preserve the 512-bit copied-view boundary, cover normal/dirty/init
+  authority, send, generation replacement, panic, copy/ETF identity loss, and
+  final ownership in focused and same-source tests, and keep the unchecked
+  helper absent.
 
 ### R4 — certification and ports
 

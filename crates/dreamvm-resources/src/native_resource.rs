@@ -389,25 +389,31 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
         Arc::ptr_eq(&self.allocation, &other.allocation)
     }
 
+    /// Whether this allocation belongs to one exact VM resource domain.
+    #[doc(hidden)]
+    pub fn belongs_to_domain(&self, domain: &Arc<crate::NativeResourceDomain>) -> bool {
+        Arc::ptr_eq(self.allocation.lease().domain(), domain)
+    }
+
     /// Construct a binary whose bytes are selected from this allocation.
     ///
     /// The selector must return bytes borrowed from `T` (or static bytes), so
     /// the type system rejects unrelated captured storage. The selected
     /// window and this exact allocation are then yoked together without
-    /// `unsafe` in DREAM. `retained_byte_size` is carried unchanged into the
-    /// term substrate; the compatibility shim owns its policy.
+    /// `unsafe` in DREAM. DREAM reports the selected window's length as the
+    /// retained binary size. It does not invent an ERTS resource-header size
+    /// for its different allocation representation.
     ///
     /// ```compile_fail
     /// # use dreamvm_resources::NativeResourceArc;
     /// # fn rejected(resource: &NativeResourceArc<Vec<u8>>) {
     /// let unrelated = vec![1, 2, 3];
-    /// let _ = resource.compat_binary_from_selector(3, move |_| unrelated.as_slice());
+    /// let _ = resource.compat_binary_from_selector(move |_| unrelated.as_slice());
     /// # }
     /// ```
     #[doc(hidden)]
     pub fn compat_binary_from_selector<F>(
         &self,
-        retained_byte_size: usize,
         selector: F,
     ) -> Result<dreamvm_term::Term, NativeResourceBinaryError>
     where
@@ -428,6 +434,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             std::mem::forget(payload);
             NativeResourceBinaryError::SelectorPanicked
         })?;
+        let retained_byte_size = owner.as_ref().len();
 
         Ok(dreamvm_term::Term::compat_binary_from_owner(
             Arc::new(owner),
@@ -557,10 +564,42 @@ impl ErasedNativeResource {
     /// and return `None`.
     #[doc(hidden)]
     pub fn from_compat_binary(term: &dreamvm_term::Term) -> Option<Self> {
-        let owner = term.compat_binary_owner::<NativeResourceBinaryOwner>()?;
+        let owner = native_resource_binary_owner(term)?;
         Some(Self {
             allocation: Arc::clone(owner.selected.backing_cart()),
         })
+    }
+
+    /// Borrow the exact lease retained by a compatibility binary root.
+    ///
+    /// Copied and materialized binary values have no compatible owner and
+    /// return `None`.
+    #[doc(hidden)]
+    pub fn compat_binary_lease(term: &dreamvm_term::Term) -> Option<&NativeResourceTypeLease> {
+        Some(
+            native_resource_binary_owner(term)?
+                .selected
+                .backing_cart()
+                .lease(),
+        )
+    }
+
+    /// Borrow the selected binary's retained allocation as `T`.
+    ///
+    /// The returned borrow is anchored in `term`, which owns the external
+    /// binary root for the complete call.
+    #[doc(hidden)]
+    pub fn compat_binary_downcast_ref<T: Send + Sync + 'static>(
+        term: &dreamvm_term::Term,
+    ) -> Option<Result<&T, NativeResourceTypeMismatch>> {
+        let allocation = native_resource_binary_owner(term)?.selected.backing_cart();
+        let actual = allocation.value_type_id();
+        Some(
+            allocation
+                .value()
+                .downcast_ref::<T>()
+                .ok_or_else(|| NativeResourceTypeMismatch::new::<T>(actual)),
+        )
     }
 }
 
@@ -584,6 +623,10 @@ impl std::fmt::Debug for ErasedNativeResource {
 
 struct NativeResourceBinaryOwner {
     selected: Yoke<&'static [u8], Arc<dyn ErasedNativeResourceAllocation>>,
+}
+
+fn native_resource_binary_owner(term: &dreamvm_term::Term) -> Option<&NativeResourceBinaryOwner> {
+    term.compat_binary_owner::<NativeResourceBinaryOwner>()
 }
 
 impl AsRef<[u8]> for NativeResourceBinaryOwner {
@@ -643,26 +686,24 @@ mod tests {
         });
 
         let field = resource
-            .compat_binary_from_selector(12, |value| &value.prefix)
+            .compat_binary_from_selector(|value| &value.prefix)
             .unwrap();
         let interior = resource
-            .compat_binary_from_selector(34, |value| &value.nested[1..4])
+            .compat_binary_from_selector(|value| &value.nested[1..4])
             .unwrap();
-        let static_bytes = resource
-            .compat_binary_from_selector(56, |_| b"static")
-            .unwrap();
+        let static_bytes = resource.compat_binary_from_selector(|_| b"static").unwrap();
         let empty = resource
-            .compat_binary_from_selector(78, |value| &value.suffix[..0])
+            .compat_binary_from_selector(|value| &value.suffix[..0])
             .unwrap();
 
         assert_eq!(field.as_binary(), Some(&[1, 2][..]));
         assert_eq!(interior.as_binary(), Some(&[20, 30, 40][..]));
         assert_eq!(static_bytes.as_binary(), Some(&b"static"[..]));
         assert_eq!(empty.as_binary(), Some(&[][..]));
-        assert_eq!(field.bitstring_referenced_byte_size(), Some(12));
-        assert_eq!(interior.bitstring_referenced_byte_size(), Some(34));
-        assert_eq!(static_bytes.bitstring_referenced_byte_size(), Some(56));
-        assert_eq!(empty.bitstring_referenced_byte_size(), Some(78));
+        assert_eq!(field.bitstring_referenced_byte_size(), Some(2));
+        assert_eq!(interior.bitstring_referenced_byte_size(), Some(3));
+        assert_eq!(static_bytes.bitstring_referenced_byte_size(), Some(6));
+        assert_eq!(empty.bitstring_referenced_byte_size(), Some(0));
 
         for binary in [&field, &interior, &static_bytes, &empty] {
             let owner =
@@ -697,7 +738,7 @@ mod tests {
         )
         .unwrap();
         let binary = resource
-            .compat_binary_from_selector(4, |value| &value.bytes[1..3])
+            .compat_binary_from_selector(|value| &value.bytes[1..3])
             .unwrap();
         let owner = ErasedNativeResource::from_compat_binary(&binary).unwrap();
 
@@ -729,7 +770,7 @@ mod tests {
 
         let drops = Arc::new(AtomicUsize::new(0));
         let resource = allocation(Value(Arc::clone(&drops)));
-        let result = resource.compat_binary_from_selector(0, |_| panic!("selector panic"));
+        let result = resource.compat_binary_from_selector(|_| panic!("selector panic"));
 
         assert_eq!(
             result.unwrap_err(),
@@ -879,7 +920,7 @@ mod tests {
         )
         .unwrap();
         let binary = resource
-            .compat_binary_from_selector(4, |value| &value.bytes)
+            .compat_binary_from_selector(|value| &value.bytes)
             .unwrap();
 
         drop(resource);

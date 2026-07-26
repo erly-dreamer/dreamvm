@@ -912,10 +912,12 @@ work through normal, dirty, and initialization call arenas. `Env::send`,
 `make_ref`, and portable `binary_to_term` work in all three process-bound
 environments. `ResourceArc` construction and codecs work in normal and
 admitted dirty calls, but remain vetoed during initialization. Initialization
-also supports atom-bearing Serde conversion. Resource callbacks, monitors,
-resource-backed binaries, and the
-remaining `Env` verbs are unfinished compatibility work; a
-crate that uses those paths currently needs a DREAM-native port. Load-callback
+also supports atom-bearing Serde conversion and may expose bytes from an
+already-owned same-VM resource. Resource callbacks, independent monitors, and
+safe resource-backed binaries are supported. Remaining `Env` verbs and weak
+same-VM resource recovery after ordinary ETF decoding are unfinished
+compatibility work; a crate that uses those paths currently needs a
+DREAM-native port. Load-callback
 resource allocation is different: upstream defines no supported behavior for
 it, so DREAM deliberately vetoes its load callback instead of treating
 allocation there as a future compatibility feature.

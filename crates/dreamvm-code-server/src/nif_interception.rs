@@ -370,6 +370,7 @@ pub struct ModuleNifInterception {
 #[doc(hidden)]
 pub type ModuleNifLoadCallback = fn(
     &mut dreamvm_resources::NativeResourceTransaction,
+    &std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
     &mut dyn dreamvm_resources::NativeLoadTimeslice,
     &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
     dreamvm_term::Term,

@@ -117,6 +117,57 @@ opaque reference raises `badarg` through an ordinary NIF argument decoder.
 In particular, a DREAM-native resource can be reference-shaped without being
 a `ResourceArc<T>` of the requested Rustler type.
 
+## Return resource-owned bytes without copying
+
+Use `ResourceArc::make_binary` when bytes already live inside a resource and
+BEAM code should read them without copying the payload into another buffer:
+
+```rust
+struct Packet {
+    bytes: Box<[u8]>,
+}
+
+#[rustler::resource_impl(name = "packet")]
+impl rustler::Resource for Packet {}
+
+#[rustler::nif]
+fn packet_bytes<'a>(
+    env: rustler::Env<'a>,
+    packet: rustler::ResourceArc<Packet>,
+) -> rustler::Binary<'a> {
+    packet.make_binary(env, |packet| &packet.bytes)
+}
+```
+
+The returned value is an ordinary BEAM binary. Binary equality, hashing,
+ordering, pattern matching, sending, and cloning all use its bytes. Behind
+that value, the binary owns the resource allocation, so its byte slice remains
+valid after the original `ResourceArc` and opaque resource term disappear. A
+matching NIF can also decode the retained binary as `ResourceArc<Packet>` or
+`&Packet`.
+
+The selector may return a field, an interior range, an empty range, or static
+bytes. DREAM strengthens Rustler 0.37.4's safe selector lifetime so the
+compiler accepts only a slice that works for every possible borrow of the
+resource. This prevents accidentally capturing unrelated short-lived storage.
+The unchecked `make_binary_unsafe` helper is deliberately absent from DREAM's
+safe shim.
+
+Derived binary views follow OTP's small-binary rule. Extracting at most 64
+bytes, or at most 512 bits, copies the selected value and releases its resource
+identity. A larger sub-binary retains the original resource owner, including
+through nested large views. `binary:copy/1` always materializes independent
+bytes and releases the owner deliberately. Portable ETF encoding,
+distribution, and decoding also preserve the byte value but not the local Rust
+resource identity.
+
+`binary:referenced_byte_size/1` reveals retained storage, not a portable
+resource-allocation size. ERTS reports its internal resource allocation, which
+can be smaller than the selected window when that window points to separate
+storage. DREAM reports the selected resource-owned window. Use the value only
+to decide whether to copy a long-lived view, not to compare allocator layouts
+between runtimes.
+
 ## Move long work to a dirty scheduler
 
 Resource arguments and returns use the same source shape in normal and dirty
@@ -306,9 +357,13 @@ without publishing the candidate resource types even when callback code catches
 the panic. Source verification and DREAM's rejection test therefore replace a
 stock-runtime oracle here.
 
-The following remain separate work:
+An initialization callback may call `make_binary` on a `ResourceArc` it
+already holds from the same DREAM VM. This narrow operation does not grant
+allocation or general resource decoding. A resource from another VM is
+rejected before the selector runs.
 
-- resource-backed binaries; and
+The following remains separate work:
+
 - recovering a live resource payload after ordinary ETF encoding and decoding.
 
 For the last item, DREAM currently decodes the reference identity but not its

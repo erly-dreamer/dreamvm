@@ -117,7 +117,15 @@ generated precedence row discards the pending `f32` badarg and then raises
 runtimes. The lifecycle comparison also retains a resource term across module
 deletion, purge, and a fresh load: the term remains an opaque reference, the
 new exact resource type rejects it with `badarg`, and a newly allocated
-resource works.
+resource works. Its resource-binary probe exposes field, interior, static, and
+empty byte windows from one unchanged `ResourceArc`, then checks ordinary
+binary behavior and retained resource decoding on stock Rustler and DREAM. It
+covers normal and dirty calls, local send/clone, the 64-byte and 512-bit copied
+view thresholds, nested views, final-owner destruction, selector panic,
+`binary:copy`, ETF identity loss, and rejection by a fresh module generation.
+Referenced storage sizes are normalized because ERTS reports its internal
+resource allocation while DREAM reports the selected window; both must report
+a nonzero retained owner for a nonempty source.
 One separate lifecycle result releases the final BEAM owner from a short-lived
 process and compares the resulting custom destructor on stock BEAM and DREAM.
 The unchanged callback must run on a scheduler, create a fresh reference,
@@ -150,6 +158,7 @@ The shim path and the hand-written port are different migration choices:
 | `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, malformed input, and compressed rejection. A trusted export staged by the load callback becomes safe-visible only after that successful load commits; visibility does not claim the function is callable. | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, live init timeslice accounting, and fresh reference minting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal- and dirty-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, a handle sent to another local process, and dirty CPU/I/O construction and codecs | The comparison port uses an example-local magic reference with the same opaque shared-state behavior. Its constructor stays a short normal Env-aware BIF to mint the canonical VM-local reference; its owned read, borrowed read, and echo twins use dirty CPU/I/O. The unchanged Rustler source on stock BEAM and through the shim is the dirty-construction proof. New DREAM-native code normally uses `dreamvm_native::resources` |
+| `ResourceArc::make_binary` | Return a field or slice as an ordinary BEAM binary while the binary retains the resource owner. Matching resource decoders accept the retained binary; small derived views, `binary:copy`, and ETF materialization keep the bytes but lose resource identity. DREAM strengthens the safe selector lifetime and omits the unchecked helper | Choose a DREAM-native byte owner whose lifecycle matches the application instead of depending on the Rustler compatibility allocation |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
 | Built-in atoms, Elixir-struct helpers, ETF, and term hashes | Keep the exact accessors, `atoms!` expressions, `types::elixir_struct`, `Term::to_binary`, VM-local `hash_internal`, and portable `hash_phash2`; the stock/shim-only probe normalizes their documented portability boundaries | Use DREAM's native atom/map/ETF/hash APIs according to the port's actual protocol rather than emulating Rustler's internal hash |
@@ -197,11 +206,11 @@ corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
 the buffer and currently copies completed nonempty bytes when freezing;
 portable source must initialize every byte and cannot assume zero-copy or ERTS
 small-binary placement. Rustler resource declaration, module-load registration,
-and normal/dirty `ResourceArc` values and codecs work. Allocation during the load
-callback is a source-verified invalid ERTS boundary and DREAM rejects it;
-callbacks after load, monitoring, and resource-backed binaries remain
-unfinished. Dirty `ResourceArc` construction, owned and borrowed arguments,
-and returns use the same checked resource identity as normal calls. Dirty
+normal/dirty `ResourceArc` values and codecs, callbacks after load, monitoring,
+and safe resource-backed binaries work. Allocation during the load callback is
+a source-verified invalid ERTS boundary and DREAM rejects it. Dirty
+`ResourceArc` construction, owned and borrowed arguments, and returns use the
+same checked resource identity as normal calls. Dirty
 construction is compared between stock Rustler and the unchanged shim source.
 The hand-written DREAM comparison deliberately constructs its example-local
 magic reference in a short normal Env-aware BIF, then exercises its owned read,

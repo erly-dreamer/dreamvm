@@ -29,11 +29,12 @@ normalization removal. D1's worker-local dirty arena and D2-VM's exact-VM
 atom/reference/portable-ETF capability and D2-process read/send capabilities
 are complete. D2-resource's exact-generation normal and dirty `ResourceArc`
 construction and codecs are likewise certified by focused isolation tests plus
-the same-source stock-Rustler/DREAM corpus. Active implementation completes at
-that reviewed boundary. The next bounded slices are the process-bound
-initialization `Env` surface, followed by R3 resource destructor callbacks,
-monitor/down behavior, and resource-backed binaries in the detailed Rustler
-plan. The general C NIF ABI, handleless environments,
+the same-source stock-Rustler/DREAM corpus. The process-bound initialization
+`Env`, scheduler-owned resource destruction, monitor/down behavior, and safe
+resource-backed binaries are also complete. The next bounded Rustler slices
+are weak same-VM resource ETF recovery, identity provenance, remaining
+default-unbounded codec work, realistic ports, and terminal certification in
+the detailed Rustler plan. The general C NIF ABI, handleless environments,
 arbitrary-thread send, and retrofitted cancellation into unmodified dirty
 bodies remain
 permanently declined. See the

@@ -161,6 +161,34 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `erl_nif.c::enif_make_sub_binary`, `erl_bits.c::erts_build_sub_bitstring`,
   and `erl_bits.h::ERL_ONHEAP_BINARY_LIMIT`.
 
+### Rustler's safe resource-binary selector lifetime is too weak
+
+- **Audit:** can a closure passed to a safe
+  `ResourceArc::make_binary` return unrelated captured storage instead of a
+  slice borrowed from the resource?
+- **What bit us:** Rustler 0.37.4 declares separate method lifetime `'a` and
+  requires only `F: FnOnce(&'a T) -> &'a [u8]`. The caller can select a short
+  `'a`, so the closure may ignore `T` and return a captured local slice that
+  lives for that call. ERTS then builds a resource binary whose pointer is
+  retained with the resource allocation even though the pointed-to storage is
+  not owned by that resource. The signature therefore does not enforce the
+  safety property claimed by the method.
+- **DREAM behavior:** the shim strengthens the safe method to
+  `F: for<'a> FnOnce(&'a T) -> &'a [u8]`. The selector must produce a valid
+  slice for every possible borrow lifetime, which admits fields, interior
+  ranges, empty ranges, and static bytes while rejecting unrelated captured
+  locals. `make_binary_unsafe` remains absent under DREAM's safe-Rust policy.
+- **Mitigation and proof:** keep the external compile-pass coverage for
+  resource fields and the compile-fail case for an unrelated captured slice.
+  Retain runtime coverage for selected windows, owner lifetime, selector panic,
+  exact VM/generation decoding, and copied versus retained derived views.
+  Portable Rustler code should select bytes owned by the resource even when
+  compiling against an upstream version whose signature accepts more.
+- **Authority:** Rustler 0.37.4
+  `src/resource/arc.rs::ResourceArc::make_binary` and
+  `make_binary_unsafe`; pinned OTP
+  `erts/emulator/beam/erl_nif.c::enif_make_resource_binary`.
+
 ### `ResourceArc::new` has no supported initialization behavior
 
 - **Audit:** does a Rustler compatibility layer let a module initialization

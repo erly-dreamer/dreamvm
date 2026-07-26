@@ -841,6 +841,7 @@ fn manual_registration_accepts_destructor_down_and_drop_only_types() {
     let mut process = TestLoadProcess::default();
     let loaded = rustler::__private::run_init_callback(
         &mut transaction,
+        &std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new()),
         &mut timeslice,
         &mut process,
         rustler::__private::term::Term::nil(),

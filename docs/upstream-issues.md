@@ -15,6 +15,30 @@ Surprising behavior that downstream code must account for, including behavior
 that is not an upstream bug, belongs in
 [Upstream footguns](upstream-footguns.md). Some findings belong in both files.
 
+## Rustler
+
+### `ResourceArc::make_binary` does not enforce its claimed selector lifetime
+
+- **Project / module:** `rusterlium/rustler`,
+  `src/resource/arc.rs::ResourceArc::make_binary`
+- **Found while:** implementing safe resource-backed binaries in DREAM's
+  Rustler 0.37.4 compatibility shim.
+- **Status:** noted
+- **Reference release:** Rustler 0.37.4
+
+The safe method uses `F: FnOnce(&'a T) -> &'a [u8]`, where `'a` is selected for
+the individual call. A closure can ignore the resource and return an unrelated
+captured local slice by choosing a sufficiently short `'a`. ERTS then retains
+that pointer behind the resource binary even though the resource does not own
+the pointed-to storage.
+
+A higher-ranked bound,
+`F: for<'a> FnOnce(&'a T) -> &'a [u8]`, enforces the documented relationship:
+the result must be valid for every borrow lifetime of `T`. DREAM uses that
+stronger safe signature and compile-checks rejection of the captured-local
+case. The unchecked helper remains outside DREAM's safe shim. Report this
+upstream with the reduced compile example and proposed higher-ranked signature.
+
 ## Erlang/OTP
 
 <a id="otp-internal-identity-ordered-collections"></a>

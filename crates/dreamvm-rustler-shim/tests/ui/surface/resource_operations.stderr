@@ -1,5 +1,0 @@
-error[E0599]: no method named `make_binary` found for reference `&ResourceArc<T>` in the current scope
-  --> tests/ui/surface/resource_operations.rs:13:22
-   |
-13 |     let _ = resource.make_binary(env, |_| &[]);
-   |                      ^^^^^^^^^^^ method not found in `&ResourceArc<T>`

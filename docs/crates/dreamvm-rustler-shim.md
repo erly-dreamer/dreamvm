@@ -423,30 +423,13 @@ proof, not a forced mapping):
   VM-local ETF identities remain itemized
   separately; exact-generation dirty resource construction and codecs are
   shipped.
-- Resource extended ownership. Registration, normal/dirty
-  `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
-  codecs, exact generation/type rejection, scheduler-owned custom destructors,
-  ordinary final `Drop`, independent process monitoring/demonitoring, and
-  process-down callbacks are shipped. Dirty workers retain the exact
-  generation through completion and preserve the magic payload across detached
-  transport. The final owner queues non-trivial payloads into a bounded per-VM
-  auxiliary lane; the callback receives no caller pid or timeslice, and
-  callback-time allocation is admitted only against its still-searchable exact
-  generation while the VM is running. Resource allocation
-  in initialization is not a remaining
-  compatibility feature: ERTS has an internal checked-build assertion that it
-  is not allowed in load/upgrade contexts and defines no supported result.
-  Rustler 0.37 exposes no upgrade callback; in DREAM's load callback the shim
-  masks normal-call authority and records a sticky initialization violation so
-  an attempted `ResourceArc::new` safely vetoes the load even if callback code
-  catches its panic. `Monitor` is an operational, copyable, opaque token bound
-  through the resource registry to the runtime's canonical VM identity;
-  dropping it has no effect. Each successful call is independent, repeated
-  demonitoring fails, target exit queues borrowed `down` before destruction can
-  overtake it, and resource destruction silently removes active monitors.
-  Resource-backed binaries remain a separate scheduler-owned design. Target
-  death invokes `down` without closing the resource, so DREAM's single-owner
-  force-close facility remains deliberately separate.
+- Local ETF recovery of an encoded resource reference. The safe high-level
+  resource profile is shipped: registration, normal/dirty construction and
+  codecs, safe resource binaries, exact generation checks, scheduler-owned
+  destruction, and process monitoring/down. Ordinary ETF encoding of an opaque
+  resource reference still does not recover its weak VM-local payload
+  association after decode. Resource-binary ETF materialization deliberately
+  loses its owner and is not part of this remaining identity task.
 
 A design gate is an interim state, not a completion classification. At
 completion every public Rustler 0.37.4 item is either supported under the
@@ -481,7 +464,7 @@ cancellation into an unmodified dirty body is likewise a non-goal; the shim
 preserves stock run-to-completion behavior. These surfaces must fail at compile
 time with migration guidance rather than disappear or misbehave silently.
 Compile-fail facade tests pin `OwnedEnv`/`SavedTerm`, the worker-spawn family,
-raw C modules, unfinished resource-binary methods, and unrelated
+raw C modules, the unchecked resource-binary helper, and unrelated
 `__private` implementation types as absent. The external-consumer check also
 asks Cargo to resolve the declined `allocator` feature and requires that
 resolution to fail.

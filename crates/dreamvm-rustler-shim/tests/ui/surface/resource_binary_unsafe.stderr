@@ -1,0 +1,11 @@
+error[E0599]: no method named `make_binary_unsafe` found for reference `&ResourceArc<Bytes>` in the current scope
+ --> tests/ui/surface/resource_binary_unsafe.rs:8:31
+  |
+8 |     let _ = unsafe { resource.make_binary_unsafe(env, |value| value.0.as_slice()) };
+  |                               ^^^^^^^^^^^^^^^^^^
+  |
+help: there is a method `make_binary` with a similar name
+  |
+8 -     let _ = unsafe { resource.make_binary_unsafe(env, |value| value.0.as_slice()) };
+8 +     let _ = unsafe { resource.make_binary(env, |value| value.0.as_slice()) };
+  |

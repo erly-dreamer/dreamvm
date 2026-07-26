@@ -671,6 +671,13 @@ pub(crate) fn dispatch_code_loading_bif(
                             attempt.module(),
                             attempt.native_impl(),
                         );
+                        let resource_domain = ctx
+                            .code_server
+                            .as_ref()
+                            .expect("a started module NIF load has a code server")
+                            .lock()
+                            .unwrap()
+                            .native_resource_domain();
                         let initialized =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 if transaction.register_collected().is_err() {
@@ -685,6 +692,7 @@ pub(crate) fn dispatch_code_loading_bif(
                                             };
                                             callback(
                                                 &mut transaction,
+                                                &resource_domain,
                                                 timeslice,
                                                 &mut process,
                                                 args[1].clone(),

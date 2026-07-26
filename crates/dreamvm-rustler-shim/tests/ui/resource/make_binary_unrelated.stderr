@@ -1,0 +1,8 @@
+error[E0515]: cannot return value referencing local data `captured`
+  --> tests/ui/resource/make_binary_unrelated.rs:12:48
+   |
+12 |     let _ = resource.make_binary(env, move |_| captured.as_slice());
+   |                                                --------^^^^^^^^^^^
+   |                                                |
+   |                                                returns a value referencing data owned by the current function
+   |                                                `captured` is borrowed here

@@ -65,6 +65,7 @@ static DIRTY_RESOURCE_BODY_FINISHED: std::sync::atomic::AtomicBool =
 
 struct DirtyResource {
     value: std::sync::atomic::AtomicI64,
+    bytes: Vec<u8>,
 }
 
 #[rustler::resource_impl(name = "shim-smoke-dirty-resource")]
@@ -93,6 +94,7 @@ impl rustler::Resource for OtherDirtyResource {}
 fn dirty_resource_new(value: i64) -> rustler::ResourceArc<DirtyResource> {
     rustler::ResourceArc::new(DirtyResource {
         value: std::sync::atomic::AtomicI64::new(value),
+        bytes: vec![value as u8; 128],
     })
 }
 
@@ -111,6 +113,19 @@ fn dirty_resource_echo(
     resource: rustler::ResourceArc<DirtyResource>,
 ) -> rustler::ResourceArc<DirtyResource> {
     resource
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_make_binary<'a>(
+    env: rustler::Env<'a>,
+    resource: rustler::ResourceArc<DirtyResource>,
+) -> rustler::Binary<'a> {
+    resource.make_binary(env, |resource| resource.bytes.as_slice())
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_resource_read_binary(resource: rustler::ResourceArc<DirtyResource>) -> i64 {
+    resource.value.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
@@ -917,6 +932,32 @@ async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
     assert_eq!(echoed.as_reference(), Some(&original_reference));
     assert!(echoed.magic_payload().is_some());
 
+    let make_binary = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_make_binary", 1)
+        .unwrap();
+    let binary = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        make_binary,
+        std::slice::from_ref(&resource),
+        &caller,
+        capability.clone(),
+    ))
+    .await
+    .expect("dirty resource binary return succeeds");
+    assert_eq!(binary.as_binary(), Some(&[41; 128][..]));
+    let cloned_binary = binary.clone();
+    let read_binary = table
+        .lookup("Elixir.Shim.Smoke", "dirty_resource_read_binary", 1)
+        .unwrap();
+    let value = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
+        read_binary,
+        std::slice::from_ref(&cloned_binary),
+        &caller,
+        capability.clone(),
+    ))
+    .await
+    .expect("dirty resource decoder accepts its returned binary");
+    assert_eq!(value.as_int(), Some(41));
+
     let wrong = table
         .lookup("Elixir.Shim.Smoke", "dirty_resource_wrong_type", 1)
         .unwrap();
@@ -936,6 +977,9 @@ async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
     drop(resource);
     assert_eq!(DIRTY_RESOURCE_IDENTITY_DROPS.load(Ordering::SeqCst), 0);
     drop(echoed);
+    drop(binary);
+    assert_eq!(DIRTY_RESOURCE_IDENTITY_DROPS.load(Ordering::SeqCst), 0);
+    drop(cloned_binary);
     assert_eq!(DIRTY_RESOURCE_IDENTITY_DROPS.load(Ordering::SeqCst), 1);
 }
 

@@ -65,6 +65,8 @@ impl rustler::Resource for ManualResource {}
 
 struct CounterResource {
     value: AtomicI64,
+    prefix: [u8; 2],
+    bytes: Vec<u8>,
 }
 
 #[rustler::resource_impl(name = "ported-nif-counter")]
@@ -274,6 +276,8 @@ fn resource_destructor_new(receiver: LocalPid) -> rustler::ResourceArc<Destructo
 fn resource_new(value: i64) -> rustler::ResourceArc<CounterResource> {
     rustler::ResourceArc::new(CounterResource {
         value: AtomicI64::new(value),
+        prefix: [1, 2],
+        bytes: (0..192).map(|byte| byte as u8).collect(),
     })
 }
 
@@ -281,6 +285,8 @@ fn resource_new(value: i64) -> rustler::ResourceArc<CounterResource> {
 fn resource_from(value: i64) -> rustler::ResourceArc<CounterResource> {
     CounterResource {
         value: AtomicI64::new(value),
+        prefix: [1, 2],
+        bytes: (0..192).map(|byte| byte as u8).collect(),
     }
     .into()
 }
@@ -307,10 +313,46 @@ fn resource_echo(
     resource
 }
 
+#[rustler::nif]
+fn resource_binary<'a>(
+    env: rustler::Env<'a>,
+    resource: rustler::ResourceArc<CounterResource>,
+) -> rustler::Binary<'a> {
+    resource.make_binary(env, |resource| resource.bytes.as_slice())
+}
+
+#[rustler::nif]
+fn resource_binary_windows<'a>(
+    env: rustler::Env<'a>,
+    resource: rustler::ResourceArc<CounterResource>,
+) -> (
+    rustler::Binary<'a>,
+    rustler::Binary<'a>,
+    rustler::Binary<'a>,
+    rustler::Binary<'a>,
+) {
+    (
+        resource.make_binary(env, |resource| &resource.prefix),
+        resource.make_binary(env, |resource| &resource.bytes[17..82]),
+        resource.make_binary(env, |_| b"static"),
+        resource.make_binary(env, |resource| &resource.bytes[..0]),
+    )
+}
+
+#[rustler::nif]
+fn resource_binary_selector_panic<'a>(
+    env: rustler::Env<'a>,
+    resource: rustler::ResourceArc<CounterResource>,
+) -> rustler::Binary<'a> {
+    resource.make_binary(env, |_| panic!("resource binary selector panic"))
+}
+
 #[rustler::nif(schedule = "DirtyCpu")]
 fn dirty_resource_new(value: i64) -> rustler::ResourceArc<CounterResource> {
     rustler::ResourceArc::new(CounterResource {
         value: AtomicI64::new(value),
+        prefix: [1, 2],
+        bytes: (0..192).map(|byte| byte as u8).collect(),
     })
 }
 
@@ -329,6 +371,14 @@ fn dirty_resource_echo(
     resource: rustler::ResourceArc<CounterResource>,
 ) -> rustler::ResourceArc<CounterResource> {
     resource
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_binary<'a>(
+    env: rustler::Env<'a>,
+    resource: rustler::ResourceArc<CounterResource>,
+) -> rustler::Binary<'a> {
+    resource.make_binary(env, |resource| resource.bytes.as_slice())
 }
 
 #[rustler::nif]

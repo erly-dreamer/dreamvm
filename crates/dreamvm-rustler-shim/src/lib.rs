@@ -453,6 +453,7 @@ pub struct Env<'call> {
     vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'call>>,
     process: Option<&'call dyn ProcessCapability>,
     send: Option<&'call dyn SendCapability>,
+    resource_binary_domain: Option<&'call std::sync::Arc<dreamvm_resources::NativeResourceDomain>>,
     scope: Option<CallScope<'call, RawTerm>>,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
@@ -1165,6 +1166,7 @@ fn with_term_call_capabilities(
                 vm: None,
                 process: capabilities.1,
                 send: None,
+                resource_binary_domain: None,
                 scope: Some(scope),
                 call_id: PhantomData,
             };
@@ -1220,6 +1222,7 @@ fn with_nif_call_vm_capabilities(
                     vm: capabilities.1,
                     process: capabilities.2,
                     send: capabilities.3,
+                    resource_binary_domain: None,
                     scope: Some(scope),
                     call_id: PhantomData,
                 };
@@ -2212,7 +2215,7 @@ pub mod __private {
     #[doc(hidden)]
     pub mod resources {
         pub use dreamvm_resources::{
-            CaughtDispatch, NativeLoadTimeslice, NativeResourceDeclaration,
+            CaughtDispatch, NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceDomain,
             NativeResourceTransaction,
         };
 
@@ -2342,6 +2345,7 @@ pub mod __private {
                             vm: None,
                             process: Some(&callback_capabilities),
                             send: Some(&callback_capabilities),
+                            resource_binary_domain: None,
                             scope: Some(scope),
                             call_id: std::marker::PhantomData,
                         };
@@ -2385,6 +2389,7 @@ pub mod __private {
                             vm: None,
                             process: Some(&callback_capabilities),
                             send: Some(&callback_capabilities),
+                            resource_binary_domain: None,
                             scope: Some(scope),
                             call_id: std::marker::PhantomData,
                         };
@@ -2407,6 +2412,7 @@ pub mod __private {
     #[doc(hidden)]
     pub fn run_init_callback(
         transaction: &mut dreamvm_resources::NativeResourceTransaction,
+        resource_domain: &std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
         timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
         process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
         load_info: super::RawTerm,
@@ -2446,6 +2452,7 @@ pub mod __private {
                                         vm: None,
                                         process: Some(&timeslice),
                                         send: Some(&timeslice),
+                                        resource_binary_domain: Some(resource_domain),
                                         scope: Some(scope),
                                         call_id: std::marker::PhantomData,
                                     };
@@ -3521,11 +3528,21 @@ mod tests {
 
     impl Resource for InitResource {}
 
+    fn init_resource_domain() -> std::sync::Arc<dreamvm_resources::NativeResourceDomain> {
+        std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new())
+    }
+
     struct InitAllocationProbe {
         drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Resource for InitAllocationProbe {}
+
+    struct InitBinaryProbe {
+        bytes: Vec<u8>,
+    }
+
+    impl Resource for InitBinaryProbe {}
 
     impl Drop for InitAllocationProbe {
         fn drop(&mut self) {
@@ -3748,6 +3765,7 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
         let loaded = __private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::int(42),
@@ -3836,6 +3854,7 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
         assert!(!__private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -3852,6 +3871,7 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
         assert!(__private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -3901,6 +3921,7 @@ mod tests {
         let loaded = with_loaded_resource_call(Some(outer_capability), || {
             let loaded = __private::run_init_callback(
                 &mut rejected,
+                &init_resource_domain(),
                 &mut timeslice,
                 &mut process,
                 RawTerm::nil(),
@@ -3953,6 +3974,7 @@ mod tests {
             dreamvm_resources::NativeResourceTransaction::new("mod", "subsequent-owner");
         assert!(__private::run_init_callback(
             &mut subsequent,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -3973,6 +3995,115 @@ mod tests {
             subsequent.is_resource_type_searchable(std::any::type_name::<InitAllocationProbe>())
         );
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn initialization_env_accepts_same_vm_and_rejects_foreign_before_selector() {
+        use dreamvm_resources::{
+            LoadedResourceCallCapability, NativeResourceDomain, NativeResourceOpenMode,
+            NativeResourceRegistration, with_loaded_resource_call,
+        };
+
+        let outer_domain = std::sync::Arc::new(NativeResourceDomain::new());
+        let mut outer_transaction =
+            dreamvm_resources::NativeResourceTransaction::new("mod", "outer-owner");
+        outer_transaction
+            .register(NativeResourceRegistration::new::<InitBinaryProbe>())
+            .unwrap();
+        let outer_set = std::sync::Arc::new(
+            outer_transaction
+                .finish()
+                .bind_to_domain(std::sync::Arc::clone(&outer_domain), "mod"),
+        );
+        outer_set
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        let outer_capability = LoadedResourceCallCapability::new(
+            "mod",
+            std::sync::Arc::clone(&outer_set),
+            erly_symbols::Atom::known("load-binary-test@localhost"),
+        );
+        let resource = with_loaded_resource_call(Some(outer_capability.clone()), || {
+            ResourceArc::new(InitBinaryProbe {
+                bytes: vec![1, 2, 3],
+            })
+        });
+
+        let foreign_domain = std::sync::Arc::new(NativeResourceDomain::new());
+        let mut foreign_transaction =
+            dreamvm_resources::NativeResourceTransaction::new("mod", "foreign-owner");
+        foreign_transaction
+            .register(NativeResourceRegistration::new::<InitBinaryProbe>())
+            .unwrap();
+        let foreign_set = std::sync::Arc::new(
+            foreign_transaction
+                .finish()
+                .bind_to_domain(foreign_domain, "mod"),
+        );
+        foreign_set
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        let foreign_capability = LoadedResourceCallCapability::new(
+            "mod",
+            foreign_set,
+            erly_symbols::Atom::known("foreign-load-binary-test@localhost"),
+        );
+        let foreign_resource = with_loaded_resource_call(Some(foreign_capability), || {
+            ResourceArc::new(InitBinaryProbe {
+                bytes: vec![4, 5, 6],
+            })
+        });
+
+        let same_vm_selector_calls = std::sync::atomic::AtomicUsize::new(0);
+        let foreign_selector_calls = std::sync::atomic::AtomicUsize::new(0);
+        let foreign_denied = std::cell::Cell::new(false);
+        let mut transaction =
+            dreamvm_resources::NativeResourceTransaction::new("mod", "attempt-owner");
+        let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
+
+        let loaded = with_loaded_resource_call(Some(outer_capability), || {
+            let loaded = __private::run_init_callback(
+                &mut transaction,
+                &outer_domain,
+                &mut timeslice,
+                &mut process,
+                RawTerm::nil(),
+                |env, _load_info| {
+                    env.register::<InitBinaryProbe>().unwrap();
+                    let binary = resource.make_binary(env, |resource| {
+                        same_vm_selector_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        resource.bytes.as_slice()
+                    });
+                    assert_eq!(binary.as_slice(), &[1, 2, 3]);
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = foreign_resource.make_binary(env, |resource| {
+                            foreign_selector_calls
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            resource.bytes.as_slice()
+                        });
+                    }));
+                    foreign_denied.set(result.is_err());
+                    true
+                },
+            );
+            assert!(dreamvm_resources::current_loaded_resource_call().is_some());
+            loaded
+        });
+
+        assert!(loaded);
+        assert!(foreign_denied.get());
+        assert_eq!(
+            same_vm_selector_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            foreign_selector_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(dreamvm_resources::current_loaded_resource_call().is_none());
     }
 
     #[allow(unsafe_code)]
@@ -3999,6 +4130,7 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
         assert!(!__private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -4044,6 +4176,7 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
         assert!(!__private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -4106,6 +4239,7 @@ mod tests {
 
         assert!(__private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -4161,6 +4295,7 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
         assert!(__private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -4217,6 +4352,7 @@ mod tests {
         let foreign_encoded = Arc::new(AtomicBool::new(false));
         assert!(__private::run_init_callback(
             &mut transaction,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -4250,6 +4386,7 @@ mod tests {
         let mut vetoed = dreamvm_resources::NativeResourceTransaction::new("mod", "vetoed");
         assert!(!__private::run_init_callback(
             &mut vetoed,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),
@@ -4263,6 +4400,7 @@ mod tests {
         let mut panicked = dreamvm_resources::NativeResourceTransaction::new("mod", "panicked");
         assert!(!__private::run_init_callback(
             &mut panicked,
+            &init_resource_domain(),
             &mut timeslice,
             &mut process,
             RawTerm::nil(),

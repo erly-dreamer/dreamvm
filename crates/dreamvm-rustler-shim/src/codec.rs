@@ -653,6 +653,7 @@ mod tests {
                     vm: None,
                     process: None,
                     send: None,
+                    resource_binary_domain: None,
                     scope: Some(scope),
                     call_id: PhantomData,
                 })
@@ -747,6 +748,7 @@ mod tests {
                     vm: None,
                     process: Some(&*TEST_PROCESS),
                     send: Some(&*TEST_PROCESS),
+                    resource_binary_domain: None,
                     scope: Some(scope),
                     call_id: PhantomData,
                 })

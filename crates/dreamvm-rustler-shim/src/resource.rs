@@ -88,8 +88,83 @@ where
         Self { allocation }
     }
 
+    /// Expose bytes owned by this resource as a BEAM binary without copying.
+    ///
+    /// The selector may return a field, an interior range, an empty range, or
+    /// static bytes. Its higher-ranked lifetime requires the returned slice to
+    /// be borrowed from every possible borrow of `T`, which prevents a closure
+    /// from smuggling unrelated captured storage into the binary.
+    ///
+    /// The returned binary keeps this exact resource allocation alive even
+    /// after every Rust handle and resource-reference term is dropped. Checked
+    /// sub-binaries through 64 bytes are copied by the VM and therefore stop
+    /// owning the resource; larger views keep the same owner. A later
+    /// `ResourceArc<T>` or `&T` decoder accepts a retained resource binary just
+    /// as it accepts the opaque resource reference.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # struct Packet { bytes: Vec<u8> }
+    /// # impl rustler::Resource for Packet {}
+    /// # fn view<'a>(
+    /// #     env: rustler::Env<'a>,
+    /// #     packet: rustler::ResourceArc<Packet>,
+    /// # ) -> rustler::Binary<'a> {
+    /// packet.make_binary(env, |packet| &packet.bytes[1..])
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics before invoking `selector` unless `env` belongs to the same VM.
+    /// Normal, admitted dirty, and resource-callback calls additionally require
+    /// this resource's exact registered type and module generation. A module
+    /// load callback may expose an already-owned same-VM resource, but it still
+    /// cannot allocate or generally decode resources. A selector panic is
+    /// contained by the resource substrate and re-raised once at the NIF
+    /// boundary as `nif_panicked`.
+    pub fn make_binary<'env, F>(&self, env: Env<'env>, selector: F) -> crate::Binary<'env>
+    where
+        F: for<'a> FnOnce(&'a T) -> &'a [u8],
+    {
+        assert!(
+            env.scope.is_some(),
+            "rustler::ResourceArc::make_binary requires a NIF call environment"
+        );
+        if let Some(domain) = env.resource_binary_domain {
+            assert!(
+                self.allocation.belongs_to_domain(domain),
+                "rustler::ResourceArc::make_binary cannot expose a resource from another DREAM VM"
+            );
+        } else {
+            let capability = current_capability("rustler::ResourceArc::make_binary");
+            let expected = capability.resources().lease_for::<T>().unwrap_or_else(|| {
+                panic!(
+                    "rustler::ResourceArc::make_binary requires its Rust type to be registered in the current module generation"
+                )
+            });
+            assert!(
+                expected.same_type(self.allocation.lease()),
+                "rustler::ResourceArc::make_binary requires the resource's exact VM, type, and module generation"
+            );
+        }
+
+        let raw = self
+            .allocation
+            .compat_binary_from_selector(selector)
+            .unwrap_or_else(|_| {
+                std::panic::resume_unwind(Box::new(
+                    "rustler::ResourceArc::make_binary selector panicked",
+                ))
+            });
+        let term = Term::from_raw(env, raw);
+        crate::Binary::from_term(term)
+            .expect("a resource-owned byte selector must produce a complete binary")
+    }
+
     fn from_term(term: Term<'_>) -> NifResult<Self> {
-        matching_resource::<T>(term)
+        owned_matching_resource::<T>(term)
             .and_then(|allocation| allocation.downcast::<T>().ok())
             .map(|allocation| Self { allocation })
             .ok_or(Error::BadArg)
@@ -228,20 +303,44 @@ pub(crate) fn borrow_resource<'call, T>(term: Term<'call>) -> Option<&'call T>
 where
     T: Resource + 'call,
 {
-    matching_resource::<T>(term)?.downcast_ref::<T>().ok()
+    let expected = expected_resource_lease::<T>()?;
+    if let Some(allocation) = magic_resource(term) {
+        return expected
+            .same_type(allocation.lease())
+            .then(|| allocation.downcast_ref::<T>().ok())
+            .flatten();
+    }
+
+    let lease = ErasedNativeResource::compat_binary_lease(term.raw())?;
+    if !expected.same_type(lease) {
+        return None;
+    }
+    ErasedNativeResource::compat_binary_downcast_ref::<T>(term.raw())?.ok()
 }
 
-fn matching_resource<'call, T>(term: Term<'call>) -> Option<&'call ErasedNativeResource>
+fn owned_matching_resource<T>(term: Term<'_>) -> Option<ErasedNativeResource>
 where
-    T: Resource + 'call,
+    T: Resource,
 {
-    let capability = current_loaded_resource_call()?;
-    let expected = capability.resources().lease_for::<T>()?;
-    let owner = term
-        .raw()
-        .magic_payload()?
-        .downcast_ref::<NativeResourceTermOwner>()?;
-    expected.same_type(owner.0.lease()).then_some(&owner.0)
+    let expected = expected_resource_lease::<T>()?;
+    let allocation = magic_resource(term)
+        .cloned()
+        .or_else(|| ErasedNativeResource::from_compat_binary(term.raw()))?;
+    expected.same_type(allocation.lease()).then_some(allocation)
+}
+
+fn expected_resource_lease<T: Resource>() -> Option<dreamvm_resources::NativeResourceTypeLease> {
+    current_loaded_resource_call()?.resources().lease_for::<T>()
+}
+
+fn magic_resource(term: Term<'_>) -> Option<&ErasedNativeResource> {
+    Some(
+        &term
+            .raw()
+            .magic_payload()?
+            .downcast_ref::<NativeResourceTermOwner>()?
+            .0,
+    )
 }
 
 fn current_capability(operation: &str) -> LoadedResourceCallCapability {
@@ -287,6 +386,27 @@ mod tests {
     struct Other;
 
     impl Resource for Other {}
+
+    struct BinaryResource {
+        prefix: [u8; 2],
+        bytes: Vec<u8>,
+        suffix: [u8; 2],
+    }
+
+    impl Resource for BinaryResource {}
+
+    struct BinaryDropProbe {
+        bytes: Vec<u8>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Resource for BinaryDropProbe {}
+
+    impl Drop for BinaryDropProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     struct DropProbe {
         drops: Arc<AtomicUsize>,
@@ -570,6 +690,21 @@ mod tests {
         })
     }
 
+    fn make_binary<T: Resource, F>(
+        capability: &LoadedResourceCallCapability,
+        resource: &ResourceArc<T>,
+        selector: F,
+    ) -> RawTerm
+    where
+        F: for<'a> FnOnce(&'a T) -> &'a [u8],
+    {
+        with_loaded_resource_call(Some(capability.clone()), || {
+            with_term_call(&TestTimeslice, |env| {
+                resource.make_binary(env, selector).into()
+            })
+        })
+    }
+
     fn inspect(
         capability: &LoadedResourceCallCapability,
         raw: RawTerm,
@@ -779,6 +914,197 @@ mod tests {
         let foreign_encode =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(&foreign, &resource)));
         assert!(foreign_encode.is_err());
+    }
+
+    #[test]
+    fn make_binary_supports_selected_windows_and_byte_semantics() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let call = capability(
+            "resource_binary_mod",
+            bound_set::<BinaryResource>(&domain, "resource_binary_mod", "bytes"),
+        );
+        let resource = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(BinaryResource {
+                prefix: [1, 2],
+                bytes: vec![10, 20, 30, 40, 50],
+                suffix: [8, 9],
+            })
+        });
+
+        let field = make_binary(&call, &resource, |value| &value.prefix);
+        let interior = make_binary(&call, &resource, |value| &value.bytes[1..4]);
+        let static_bytes = make_binary(&call, &resource, |_| b"static");
+        let empty = make_binary(&call, &resource, |value| &value.suffix[..0]);
+
+        for (term, expected, retained) in [
+            (&field, &[1, 2][..], 2),
+            (&interior, &[20, 30, 40][..], 3),
+            (&static_bytes, &b"static"[..], 6),
+            (&empty, &[][..], 0),
+        ] {
+            assert_eq!(term.as_binary(), Some(expected));
+            assert_eq!(term.binary_referenced_byte_size(), Some(retained));
+            inspect(&call, term.clone(), |term| {
+                let decoded = ResourceArc::<BinaryResource>::decode(term).unwrap();
+                assert!(resource.allocation.same_allocation(&decoded.allocation));
+                assert!(term.try_get_resource::<BinaryResource>().is_some());
+            });
+
+            let ordinary = RawTerm::binary(expected.to_vec());
+            assert_eq!(term, &ordinary);
+            assert_eq!(term.cmp(&ordinary), std::cmp::Ordering::Equal);
+            let hash = |value: &RawTerm| {
+                let mut hasher = DefaultHasher::new();
+                value.hash(&mut hasher);
+                hasher.finish()
+            };
+            assert_eq!(hash(term), hash(&ordinary));
+        }
+    }
+
+    #[test]
+    fn derived_resource_binaries_follow_the_512_bit_owner_threshold() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let call = capability(
+            "resource_binary_threshold",
+            bound_set::<BinaryResource>(&domain, "resource_binary_threshold", "bytes"),
+        );
+        let resource = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(BinaryResource {
+                prefix: [0; 2],
+                bytes: (0..=255).cycle().take(1_024).collect(),
+                suffix: [0; 2],
+            })
+        });
+        let source = make_binary(&call, &resource, |value| value.bytes.as_slice());
+        let bytes64 = source.binary_subrange(9, 64).unwrap();
+        let bytes65 = source.binary_subrange(9, 65).unwrap();
+        let bits512 = source.bitstring_subrange(5, 512).unwrap();
+        let bits513 = source.bitstring_subrange(5, 513).unwrap();
+        let nested_large = bytes65.binary_subrange(0, 65).unwrap();
+        let nested_small = bytes65.binary_subrange(0, 64).unwrap();
+
+        for copied in [bytes64, bits512, nested_small] {
+            inspect(&call, copied, |term| {
+                assert!(term.try_get_resource::<BinaryResource>().is_none());
+                assert!(matches!(
+                    ResourceArc::<BinaryResource>::decode(term),
+                    Err(Error::BadArg)
+                ));
+            });
+        }
+        for retained in [source, bytes65, bits513, nested_large] {
+            inspect(&call, retained, |term| {
+                let decoded = ResourceArc::<BinaryResource>::decode(term).unwrap();
+                assert!(resource.allocation.same_allocation(&decoded.allocation));
+            });
+        }
+    }
+
+    #[test]
+    fn make_binary_checks_exact_authority_before_selector_side_effects() {
+        let first_domain = Arc::new(NativeResourceDomain::new());
+        let second_domain = Arc::new(NativeResourceDomain::new());
+        let old = capability(
+            "resource_binary_authority",
+            bound_set::<BinaryResource>(&first_domain, "resource_binary_authority", "bytes"),
+        );
+        let replacement = capability(
+            "resource_binary_authority",
+            bound_set::<BinaryResource>(&first_domain, "resource_binary_authority", "bytes"),
+        );
+        let foreign = capability(
+            "resource_binary_authority",
+            bound_set::<BinaryResource>(&second_domain, "resource_binary_authority", "bytes"),
+        );
+        let resource = with_loaded_resource_call(Some(old.clone()), || {
+            ResourceArc::new(BinaryResource {
+                prefix: [0; 2],
+                bytes: vec![1, 2, 3],
+                suffix: [0; 2],
+            })
+        });
+        let calls = AtomicUsize::new(0);
+
+        let exact = make_binary(&old, &resource, |value| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            value.bytes.as_slice()
+        });
+        assert_eq!(exact.as_binary(), Some(&[1, 2, 3][..]));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        for denied in [Some(replacement.clone()), Some(foreign), None] {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_loaded_resource_call(denied, || {
+                    with_term_call(&TestTimeslice, |env| {
+                        resource
+                            .make_binary(env, |value| {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                value.bytes.as_slice()
+                            })
+                            .into()
+                    })
+                })
+            }));
+            assert!(outcome.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn materialized_and_etf_roundtrip_binaries_lose_resource_identity() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let call = capability(
+            "resource_binary_materialize",
+            bound_set::<BinaryResource>(&domain, "resource_binary_materialize", "bytes"),
+        );
+        let resource = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(BinaryResource {
+                prefix: [0; 2],
+                bytes: vec![1; 128],
+                suffix: [0; 2],
+            })
+        });
+        let source = make_binary(&call, &resource, |value| value.bytes.as_slice());
+        let copied = RawTerm::binary(source.as_binary().unwrap().to_vec());
+        let external = dreamvm_etf::term_to_binary(&source).unwrap();
+        let decoded_external = dreamvm_etf::binary_to_term(&external).unwrap();
+
+        for materialized in [copied, decoded_external] {
+            assert_eq!(materialized, source);
+            inspect(&call, materialized, |term| {
+                assert!(term.try_get_resource::<BinaryResource>().is_none());
+                assert!(ResourceArc::<BinaryResource>::decode(term).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn selector_panic_is_contained_and_binary_is_the_final_owner() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let call = capability(
+            "resource_binary_drop",
+            bound_set::<BinaryDropProbe>(&domain, "resource_binary_drop", "bytes"),
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(BinaryDropProbe {
+                bytes: vec![1; 128],
+                drops: Arc::clone(&drops),
+            })
+        });
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            make_binary(&call, &resource, |_| panic!("selector panic"))
+        }));
+        assert!(panic.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let binary = make_binary(&call, &resource, |value| value.bytes.as_slice());
+        drop(resource);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(binary);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

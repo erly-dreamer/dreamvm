@@ -557,8 +557,94 @@ defmodule PortedNif do
   end
 
   @doc false
+  def rustler_resource_binary_probe do
+    resource = Native.resource_new(81)
+    dirty_resource = Native.dirty_resource_new(82)
+    source = Native.resource_binary(resource)
+    dirty_source = Native.dirty_resource_binary(dirty_resource)
+    {field, interior, static, empty} = Native.resource_binary_windows(resource)
+
+    <<_::5, copied_bits::bitstring-size(512), _::bitstring>> = source
+    <<_::5, retained_bits::bitstring-size(513), _::bitstring>> = source
+    copied_bytes = binary_part(source, 9, 64)
+    retained_bytes = binary_part(source, 9, 65)
+    nested_large = binary_part(retained_bytes, 0, 65)
+    nested_small = binary_part(retained_bytes, 0, 64)
+    copied = :binary.copy(source)
+    etf = source |> :erlang.term_to_binary() |> :erlang.binary_to_term()
+    expected_interior = binary_part(source, 17, 65)
+
+    parent = self()
+
+    child =
+      spawn(fn ->
+        receive do
+          {:resource_binary, binary} ->
+            send(parent, {:resource_binary_read, Native.resource_read_owned(binary)})
+        end
+      end)
+
+    send(child, {:resource_binary, source})
+
+    sent =
+      receive do
+        {:resource_binary_read, value} -> value
+      after
+        1_000 -> :timeout
+      end
+
+    report =
+      {
+        {source == :erlang.list_to_binary(Enum.to_list(0..191)), byte_size(source),
+         :binary.referenced_byte_size(source) > 0},
+        {field, interior, static, empty},
+        Enum.map([field, interior, static, empty], &Native.resource_read_owned/1),
+        {
+          capture_error(fn -> Native.resource_read_owned(copied_bits) end),
+          Native.resource_read_owned(retained_bits),
+          capture_error(fn -> Native.resource_read_owned(copied_bytes) end),
+          Native.resource_read_owned(retained_bytes),
+          Native.resource_read_owned(nested_large),
+          capture_error(fn -> Native.resource_read_owned(nested_small) end)
+        },
+        {
+          capture_error(fn -> Native.resource_read_owned(copied) end),
+          capture_error(fn -> Native.resource_read_owned(etf) end)
+        },
+        {
+          sent,
+          Native.resource_read_owned(source),
+          Native.dirty_resource_read_owned(source),
+          Native.resource_read_owned(dirty_source),
+          Native.dirty_resource_read_borrowed(dirty_source)
+        },
+        {
+          source === copied,
+          :erlang.phash2(source) == :erlang.phash2(copied),
+          not (source < copied),
+          not (source > copied)
+        },
+        capture_error(fn -> Native.resource_binary_selector_panic(resource) end)
+      }
+
+    {
+      {true, 192, true},
+      {<<1, 2>>, ^expected_interior, "static", <<>>},
+      [81, 81, 81, 81],
+      {{:error, :badarg}, 81, {:error, :badarg}, 81, 81, {:error, :badarg}},
+      {{:error, :badarg}, {:error, :badarg}},
+      {81, 81, 81, 82, 82},
+      {true, true, true, true},
+      {:error, :nif_panicked}
+    } = report
+
+    report
+  end
+
+  @doc false
   def rustler_resource_generation_probe do
     retained = Native.resource_new(41)
+    retained_binary = Native.resource_binary(retained)
     true = :code.delete(Native)
     # `code:purge/1` reports whether it killed a lingering process. There is no
     # such process here, so a successful purge returns false.
@@ -569,14 +655,25 @@ defmodule PortedNif do
     report =
       {
         Native.resource_shape(retained),
+        Native.resource_shape(retained_binary),
         capture_error(fn -> Native.resource_read_owned(retained) end),
+        capture_error(fn -> Native.resource_read_owned(retained_binary) end),
         capture_error(fn -> Native.dirty_resource_read_owned(retained) end),
         Native.resource_read_owned(fresh),
         Native.dirty_resource_read_borrowed(fresh),
         Native.dirty_resource_echo(fresh) === fresh
       }
 
-    {{true, true, false}, {:error, :badarg}, {:error, :badarg}, 42, 42, true} =
+    {
+      {true, true, false},
+      {false, false, false},
+      {:error, :badarg},
+      {:error, :badarg},
+      {:error, :badarg},
+      42,
+      42,
+      true
+    } =
       report
 
     report

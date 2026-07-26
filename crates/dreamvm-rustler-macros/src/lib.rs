@@ -906,12 +906,14 @@ pub fn init(input: TokenStream) -> TokenStream {
                 #[doc(hidden)]
                 fn __dream_rustler_load(
                     transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
+                    resource_domain: &::std::sync::Arc<::rustler::__private::resources::NativeResourceDomain>,
                     timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
                     process: &mut dyn ::rustler::__private::bif_traits::NifLoadProcessEnv,
                     load_info: ::rustler::__private::term::Term,
                 ) -> bool {
                     ::rustler::__private::run_init_callback(
                         transaction,
+                        resource_domain,
                         timeslice,
                         process,
                         load_info,
