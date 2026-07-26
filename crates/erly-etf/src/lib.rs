@@ -81,6 +81,11 @@
 //! children without cloning them, match on `&mut term` and use
 //! [`std::mem::take`] on the child vector.
 //!
+//! Debug formatting is stack-safe too. It streams the complete term in
+//! the usual compact enum representation; alternate Debug (`{:#?}`)
+//! remains compact rather than adding pretty indentation. Debug text is
+//! intended for diagnostics, not as a stable serialization format.
+//!
 //! ## Shape helpers
 //!
 //! When decoding typed replies from a BEAM peer (for example an RPC

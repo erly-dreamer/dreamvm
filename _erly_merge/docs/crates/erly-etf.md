@@ -140,14 +140,18 @@ big-integer sign byte, zlib decompression failure, compressed size
 exceeding the 32 MiB cap, and so on. No `panic!` on user input.
 
 `Term` owns compound children structurally. Its `Drop`, `Clone`, `Eq`,
-and `Hash` implementations use explicit work stacks, so manually built
-terms remain safe at depths beyond the decoder's input cap without
+`Hash`, and `Debug` implementations use explicit work stacks, so manually
+built terms remain safe at depths beyond the decoder's input cap without
 consuming the Rust call stack. Traversal continuation state scales with
-nesting depth, not sibling count; destruction retains each compound
-node's original child allocation instead of copying a wide node into a
-second work buffer. Cloning copies the compound structure into the
-eventual output containers, while atoms and identity values retain their
-shared backing where applicable.
+nesting depth, not sibling count; destruction retains each compound node's
+original child allocation instead of copying a wide node into a second work
+buffer. Cloning copies the compound structure into the eventual output
+containers, while atoms and identity values retain their shared backing where
+applicable. Debug streams the established compact enum representation directly
+to the formatter. Alternate Debug (`{:#?}`) intentionally remains compact:
+pretty indentation is diagnostic presentation, not a stable text contract, and
+would reintroduce recursive formatter state when a `Term` is embedded inside
+another derived value.
 
 The decoder materializes compound terms with an explicit build-frame
 stack as well. Tuple elements, list elements and tail, map keys and
@@ -421,13 +425,14 @@ higher since it skips atom allocation entirely.
 - **Deep-term value-trait tests.** `tests/term_stack_safety.rs` builds
   manually nested terms that alternate tuple, list, map, native-record,
   and new-fun nodes. It exercises destruction on a 64 KiB thread stack
-  and clone/equality/hash on a 128 KiB thread stack, pins the 64-bit
-  `Term` layout, and compares iterative hashing with the previous
-  derived field order across every variant.
+  and clone/equality/hash/Debug on a 128 KiB thread stack, pins the 64-bit
+  `Term` layout, compares iterative hashing with the previous derived field
+  order, and pins compact Debug output across every variant. Formatter failure
+  and alternate-compact behavior are covered explicitly.
 - **Wide-term continuation tests.** Unit coverage constructs a
   10,000-element tuple, verifies destruction keeps the original child
-  allocation, and records that clone, equality, hashing, and destruction
-  retain one parent continuation instead of one task per sibling.
+  allocation, and records that clone, equality, hashing, Debug, and
+  destruction retain one parent continuation instead of one task per sibling.
 - **Differential oracle (ADR 0008).** `tests/etf_oracle.rs`. A
   curated set of Erlang source terms run through OTP 29's
   `term_to_binary/1` via `cargo xtask gen-etf-oracle`; oracle

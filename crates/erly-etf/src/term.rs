@@ -4,6 +4,7 @@
 //! and are carried verbatim. Wire-format-only shapes (`BigInt`,
 //! `Export`, `NewFun`, `EtfFloat`) live here.
 
+use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use erly_symbols::{Atom, Pid, Port, Ref};
@@ -12,10 +13,10 @@ use erly_symbols::{Atom, Pid, Port, Ref};
 ///
 /// Variants cover the OTP-29 tag set in scope per the crate's scope
 /// doc. Legacy tags are widened at decode time so callers see only
-/// canonical OTP-26+ shapes. Clone, equality, hashing, and destruction
-/// use explicit work stacks so deeply nested values do not consume the
-/// Rust call stack.
-#[derive(Debug)]
+/// canonical OTP-26+ shapes. Clone, equality, hashing, debug formatting,
+/// and destruction use explicit work stacks so deeply nested values do
+/// not consume the Rust call stack. Debug output is always compact:
+/// `{:#?}` deliberately produces the same representation as `{:?}`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Term {
     /// `SMALL_INTEGER_EXT` (97). Unsigned byte value.
@@ -73,6 +74,324 @@ pub enum Term {
     /// `NEW_FUN_EXT` (112). A compiled-fun reference with free
     /// variables.
     NewFun(NewFun),
+}
+
+impl fmt::Debug for Term {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        format_term(self, f)
+    }
+}
+
+enum DebugFrame<'a> {
+    Tuple {
+        elements: &'a [Term],
+        next: usize,
+    },
+    List {
+        elements: &'a [Term],
+        tail: &'a Term,
+        next: usize,
+        tail_written: bool,
+    },
+    Map {
+        pairs: &'a [(Term, Term)],
+        next: usize,
+        phase: PairPhase,
+    },
+    NativeRecord {
+        fields: &'a [(Atom, Term)],
+        next: usize,
+        close_pair: bool,
+    },
+    NewFun {
+        free_vars: &'a [Term],
+        next: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PairPhase {
+    Key,
+    Value,
+    Close,
+}
+
+impl<'a> DebugFrame<'a> {
+    fn next_child(&mut self, f: &mut fmt::Formatter<'_>) -> Result<Option<&'a Term>, fmt::Error> {
+        match self {
+            Self::Tuple { elements, next } => {
+                if let Some(child) = elements.get(*next) {
+                    if *next != 0 {
+                        f.write_str(", ")?;
+                    }
+                    *next += 1;
+                    Ok(Some(child))
+                } else {
+                    f.write_str("])")?;
+                    Ok(None)
+                }
+            }
+            Self::List {
+                elements,
+                tail,
+                next,
+                tail_written,
+            } => {
+                if let Some(child) = elements.get(*next) {
+                    if *next != 0 {
+                        f.write_str(", ")?;
+                    }
+                    *next += 1;
+                    return Ok(Some(child));
+                }
+                if !*tail_written {
+                    *tail_written = true;
+                    f.write_str("], tail: ")?;
+                    return Ok(Some(*tail));
+                }
+                f.write_str(" }")?;
+                Ok(None)
+            }
+            Self::Map { pairs, next, phase } => loop {
+                match phase {
+                    PairPhase::Key => {
+                        let Some((key, _)) = pairs.get(*next) else {
+                            f.write_str("])")?;
+                            return Ok(None);
+                        };
+                        if *next != 0 {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("(")?;
+                        *phase = PairPhase::Value;
+                        return Ok(Some(key));
+                    }
+                    PairPhase::Value => {
+                        f.write_str(", ")?;
+                        *phase = PairPhase::Close;
+                        return Ok(Some(&pairs[*next].1));
+                    }
+                    PairPhase::Close => {
+                        f.write_str(")")?;
+                        *next += 1;
+                        *phase = PairPhase::Key;
+                    }
+                }
+            },
+            Self::NativeRecord {
+                fields,
+                next,
+                close_pair,
+            } => loop {
+                if *close_pair {
+                    f.write_str(")")?;
+                    *next += 1;
+                    *close_pair = false;
+                    continue;
+                }
+                let Some((name, value)) = fields.get(*next) else {
+                    f.write_str("] })")?;
+                    return Ok(None);
+                };
+                if *next != 0 {
+                    f.write_str(", ")?;
+                }
+                f.write_str("(")?;
+                write_compact_debug(f, name)?;
+                f.write_str(", ")?;
+                *close_pair = true;
+                return Ok(Some(value));
+            },
+            Self::NewFun { free_vars, next } => {
+                if let Some(child) = free_vars.get(*next) {
+                    if *next != 0 {
+                        f.write_str(", ")?;
+                    }
+                    *next += 1;
+                    Ok(Some(child))
+                } else {
+                    f.write_str("] })")?;
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+fn write_compact_debug<T: fmt::Debug + ?Sized>(
+    f: &mut fmt::Formatter<'_>,
+    value: &T,
+) -> fmt::Result {
+    // A nested formatting argument has its own flags. In particular, it keeps
+    // leaf carriers compact when the outer Term was requested with `{:#?}`.
+    write!(f, "{value:?}")
+}
+
+fn begin_debug_term<'a>(
+    term: &'a Term,
+    f: &mut fmt::Formatter<'_>,
+) -> Result<Option<DebugFrame<'a>>, fmt::Error> {
+    match term {
+        Term::SmallInteger(value) => {
+            f.write_str("SmallInteger(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Integer(value) => {
+            f.write_str("Integer(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::BigInt(value) => {
+            f.write_str("BigInt(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Float(value) => {
+            f.write_str("Float(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Atom(value) => {
+            f.write_str("Atom(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Tuple(elements) => {
+            f.write_str("Tuple([")?;
+            Ok(Some(DebugFrame::Tuple { elements, next: 0 }))
+        }
+        Term::Nil => {
+            f.write_str("Nil")?;
+            Ok(None)
+        }
+        Term::List { elements, tail } => {
+            f.write_str("List { elements: [")?;
+            Ok(Some(DebugFrame::List {
+                elements,
+                tail,
+                next: 0,
+                tail_written: false,
+            }))
+        }
+        Term::Binary(value) => {
+            f.write_str("Binary(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::BitBinary(value) => {
+            f.write_str("BitBinary(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Map(pairs) => {
+            f.write_str("Map([")?;
+            Ok(Some(DebugFrame::Map {
+                pairs,
+                next: 0,
+                phase: PairPhase::Key,
+            }))
+        }
+        Term::NativeRecord(record) => {
+            f.write_str("NativeRecord(NativeRecord { module: ")?;
+            write_compact_debug(f, &record.module)?;
+            f.write_str(", name: ")?;
+            write_compact_debug(f, &record.name)?;
+            f.write_str(", is_exported: ")?;
+            write_compact_debug(f, &record.is_exported)?;
+            f.write_str(", fields: [")?;
+            Ok(Some(DebugFrame::NativeRecord {
+                fields: &record.fields,
+                next: 0,
+                close_pair: false,
+            }))
+        }
+        Term::Pid(value) => {
+            f.write_str("Pid(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Port(value) => {
+            f.write_str("Port(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Reference(value) => {
+            f.write_str("Reference(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::Export(value) => {
+            f.write_str("Export(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        Term::NewFun(fun) => {
+            f.write_str("NewFun(NewFun { size: ")?;
+            write_compact_debug(f, &fun.size)?;
+            f.write_str(", arity: ")?;
+            write_compact_debug(f, &fun.arity)?;
+            f.write_str(", uniq: ")?;
+            write_compact_debug(f, &fun.uniq)?;
+            f.write_str(", index: ")?;
+            write_compact_debug(f, &fun.index)?;
+            f.write_str(", module: ")?;
+            write_compact_debug(f, &fun.module)?;
+            f.write_str(", old_index: ")?;
+            write_compact_debug(f, &fun.old_index)?;
+            f.write_str(", old_uniq: ")?;
+            write_compact_debug(f, &fun.old_uniq)?;
+            f.write_str(", pid: ")?;
+            write_compact_debug(f, &fun.pid)?;
+            f.write_str(", free_vars: [")?;
+            Ok(Some(DebugFrame::NewFun {
+                free_vars: &fun.free_vars,
+                next: 0,
+            }))
+        }
+    }
+}
+
+fn format_term(root: &Term, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut parents = Vec::new();
+    let mut active = None;
+    let mut current = Some(root);
+
+    loop {
+        if let Some(term) = current.take()
+            && let Some(mut frame) = begin_debug_term(term, f)?
+            && let Some(child) = frame.next_child(f)?
+        {
+            if let Some(parent) = active.take() {
+                parents.push(parent);
+            }
+            active = Some(frame);
+            current = Some(child);
+            continue;
+        }
+
+        loop {
+            let Some(frame) = active.as_mut() else {
+                return Ok(());
+            };
+            if let Some(child) = frame.next_child(f)? {
+                current = Some(child);
+                break;
+            }
+            active = parents.pop();
+        }
+    }
 }
 
 impl Drop for Term {
