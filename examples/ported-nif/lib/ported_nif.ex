@@ -63,7 +63,7 @@ defmodule PortedNif do
     reference_helpers: {true, true, true},
     resource_values:
       {10, 20, 15, 15, true, true, {true, true, true}, {:error, :badarg}, {:error, :nif_panicked},
-       15},
+       15, 30, 30, true},
     term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
     custom_codec: 42,
     custom_badarg: {:error, :badarg},
@@ -365,6 +365,7 @@ defmodule PortedNif do
   defp resource_report do
     new_resource = apply(Native, :resource_new, [10])
     from_resource = Native.resource_from(20)
+    dirty_resource = Native.dirty_resource_new(30)
     {first_clone, second_clone} = Native.resource_clone_pair(new_resource)
 
     {
@@ -377,7 +378,10 @@ defmodule PortedNif do
       Native.resource_shape(new_resource),
       capture_error(fn -> Native.resource_wrong_type(new_resource) end),
       capture_error(fn -> Native.resource_unregistered() end),
-      resource_cross_process_read(new_resource)
+      resource_cross_process_read(new_resource),
+      Native.dirty_resource_read_owned(dirty_resource),
+      Native.dirty_resource_read_borrowed(dirty_resource),
+      Native.dirty_resource_echo(dirty_resource) === dirty_resource
     }
   end
 
@@ -566,10 +570,15 @@ defmodule PortedNif do
       {
         Native.resource_shape(retained),
         capture_error(fn -> Native.resource_read_owned(retained) end),
-        Native.resource_read_owned(fresh)
+        capture_error(fn -> Native.dirty_resource_read_owned(retained) end),
+        Native.resource_read_owned(fresh),
+        Native.dirty_resource_read_borrowed(fresh),
+        Native.dirty_resource_echo(fresh) === fresh
       }
 
-    {{true, true, false}, {:error, :badarg}, 42} = report
+    {{true, true, false}, {:error, :badarg}, {:error, :badarg}, 42, 42, true} =
+      report
+
     report
   end
 

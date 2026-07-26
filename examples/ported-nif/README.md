@@ -132,7 +132,7 @@ The shim path and the hand-written port are different migration choices:
 | `Env::send` + `env::SendError` | From a normal call, send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM. Dirty query authority does not grant send and rejects before message encoding | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
 | `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, malformed input, and compressed rejection. A trusted export staged by the load callback becomes safe-visible only after that successful load commits; visibility does not claim the function is callable. | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, live init timeslice accounting, and fresh reference minting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
-| Normal-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, and a handle sent to another local process | The comparison port uses an example-local magic reference with the same opaque shared-state behavior; new DREAM-native code normally uses `dreamvm_native::resources` |
+| Normal- and dirty-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, a handle sent to another local process, and dirty CPU/I/O construction and codecs | The comparison port uses an example-local magic reference with the same opaque shared-state behavior; new DREAM-native code normally uses `dreamvm_native::resources` |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
 | Built-in atoms, Elixir-struct helpers, ETF, and term hashes | Keep the exact accessors, `atoms!` expressions, `types::elixir_struct`, `Term::to_binary`, VM-local `hash_internal`, and portable `hash_phash2`; the stock/shim-only probe normalizes their documented portability boundaries | Use DREAM's native atom/map/ETF/hash APIs according to the port's actual protocol rather than emulating Rustler's internal hash |
@@ -179,11 +179,11 @@ corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
 the buffer and currently copies completed nonempty bytes when freezing;
 portable source must initialize every byte and cannot assume zero-copy or ERTS
 small-binary placement. Rustler resource declaration, module-load registration,
-and normal-call `ResourceArc` values/codecs work. Allocation during the load
+and normal/dirty `ResourceArc` values and codecs work. Allocation during the load
 callback is a source-verified invalid ERTS boundary and DREAM rejects it;
 callbacks after load, monitoring, and resource-backed binaries remain
-unfinished. Dirty `ResourceArc` signatures receive a focused compile error.
-Crates that need dirty resources currently require a hand-written port. Dirty
+unfinished. Dirty `ResourceArc` construction, owned and borrowed arguments,
+and returns use the same checked resource identity as normal calls. Dirty
 `SerdeTerm` supports atom-bearing shapes through the same exact-VM handoff.
 The load-callback probe checks a direct binary round trip. Other
 initialization conversions work only when they avoid `Env` atom creation or
@@ -267,7 +267,8 @@ portable ETF, and panic containment. DREAM detaches argv before worker handoff
 and detaches the selected completion before returning to the scheduler; no
 arena handle crosses a thread. The exact VM is captured at marked dispatch and
 exposed only as call-bounded atom/reference/ETF plus query-only caller/pid
-views; process effects and dirty resources remain separate capability work.
+views; process effects and exact-generation resource authority remain separate
+capabilities rather than a general process environment.
 The same-source probe covers
 direct MFA, captured external-fun, `apply/2`, and `apply/3` calls, plus a
 `maps:update_with/3` callback that returns a newly admitted atom.

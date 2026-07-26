@@ -202,6 +202,30 @@ fn resource_echo(
     resource
 }
 
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_new(value: i64) -> rustler::ResourceArc<CounterResource> {
+    rustler::ResourceArc::new(CounterResource {
+        value: AtomicI64::new(value),
+    })
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_read_owned(resource: rustler::ResourceArc<CounterResource>) -> i64 {
+    resource.value.load(Ordering::SeqCst)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_resource_read_borrowed(resource: &CounterResource) -> i64 {
+    resource.value.load(Ordering::SeqCst)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_resource_echo(
+    resource: rustler::ResourceArc<CounterResource>,
+) -> rustler::ResourceArc<CounterResource> {
+    resource
+}
+
 #[rustler::nif]
 fn resource_clone_pair(
     resource: rustler::ResourceArc<CounterResource>,

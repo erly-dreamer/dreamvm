@@ -67,6 +67,10 @@ register_nif_interception! {
         RESOURCE_READ_BORROWED_BIF,
         RESOURCE_ADD_BORROWED_BIF,
         RESOURCE_ECHO_BIF,
+        DIRTY_RESOURCE_NEW_BIF,
+        DIRTY_RESOURCE_READ_OWNED_BIF,
+        DIRTY_RESOURCE_READ_BORROWED_BIF,
+        DIRTY_RESOURCE_ECHO_BIF,
         RESOURCE_CLONE_PAIR_BIF,
         RESOURCE_SHAPE_BIF,
         RESOURCE_WRONG_TYPE_BIF,
@@ -536,6 +540,37 @@ fn resource_add_borrowed(resource: Term, amount: i64) -> Result<i64, Exception> 
 #[bif]
 fn resource_echo(resource: Term) -> Result<Term, Exception> {
     let _ = counter_resource(&resource)?;
+    Ok(resource)
+}
+
+// The DREAM-native resource constructor needs the live call Env to mint its
+// opaque reference, so this comparison twin remains a short normal BIF. The
+// unchanged Rustler source is what proves dirty-worker ResourceArc allocation.
+#[bif(wants_env = true)]
+fn dirty_resource_new(env: &mut dyn EnvOps, value: i64) -> Term {
+    make_counter_resource(env, value)
+}
+
+#[bif(schedule = "dirty_cpu")]
+fn dirty_resource_read_owned(resource: OwnedTerm, _token: CancelToken) -> Result<i64, Exception> {
+    Ok(counter_resource(resource.borrow().raw())?
+        .value
+        .load(Ordering::SeqCst))
+}
+
+#[bif(schedule = "dirty_io")]
+fn dirty_resource_read_borrowed(
+    resource: OwnedTerm,
+    _token: CancelToken,
+) -> Result<i64, Exception> {
+    Ok(counter_resource(resource.borrow().raw())?
+        .value
+        .load(Ordering::SeqCst))
+}
+
+#[bif(schedule = "dirty_cpu")]
+fn dirty_resource_echo(resource: OwnedTerm, _token: CancelToken) -> Result<OwnedTerm, Exception> {
+    let _ = counter_resource(resource.borrow().raw())?;
     Ok(resource)
 }
 
