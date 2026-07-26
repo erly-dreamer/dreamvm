@@ -1,9 +1,14 @@
 #![allow(missing_docs)]
 
+use std::any::Any;
 use std::cell::RefCell;
+use std::sync::Arc;
 
-use dreamvm_etf::{EtfError, dream_to_etf, etf_to_dream_with_atom};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Term};
+use dreamvm_etf::{EtfError, dream_to_etf, dream_to_etf_for_format, etf_to_dream_with_atom};
+use dreamvm_term::{
+    AtomIndex, ErasedResource, FunClosure, FunKind, NativeRecord as DreamNativeRecord,
+    Pid as DreamPid, ResourceRef, Term,
+};
 use erly_etf::{Export, NativeRecord, NewFun, Term as EtfTerm};
 use erly_symbols::{Atom, Pid, Port, Ref};
 
@@ -14,6 +19,59 @@ fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid test atom")
 }
 
+fn atom_index(name: &str) -> AtomIndex {
+    AtomIndex::pack(atom(name), 0, 0)
+}
+
+fn creator() -> DreamPid {
+    DreamPid::new(Pid::new(atom("nonode@nohost"), 7, 0, 0))
+}
+
+fn local_fun(env: Vec<Term>) -> Term {
+    Term::fun(FunClosure {
+        module: atom_index("conversion_test"),
+        function: atom_index("nested"),
+        arity: 0,
+        fun_label: 0,
+        env,
+        index: 3,
+        old_uniq: 4,
+        new_uniq: Some(Box::new([0x5a; 16])),
+        kind: FunKind::Local,
+        creator: Some(creator()),
+    })
+}
+
+fn native_record(value: Term) -> Term {
+    Term::native_record(DreamNativeRecord {
+        module: atom_index("conversion_test"),
+        name: atom_index("wrapper"),
+        is_exported: true,
+        fields: vec![(atom_index("value"), value)],
+    })
+}
+
+struct DummyResource;
+
+impl ErasedResource for DummyResource {
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn force_close(&self) {}
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn resource() -> Term {
+    Term::resource(ResourceRef::from_erased(
+        Arc::new(DummyResource),
+        "conversion_test::DummyResource",
+    ))
+}
+
 fn run_on_small_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(SMALL_STACK)
@@ -21,6 +79,200 @@ fn run_on_small_stack(f: impl FnOnce() + Send + 'static) {
         .expect("spawn conversion thread")
         .join()
         .expect("conversion must not overflow the native stack");
+}
+
+fn count_etf_nodes(root: &EtfTerm) -> usize {
+    let mut pending = vec![root];
+    let mut count = 0;
+    while let Some(term) = pending.pop() {
+        count += 1;
+        match term {
+            EtfTerm::Tuple(elements) => pending.extend(elements),
+            EtfTerm::List { elements, tail } => {
+                pending.extend(elements);
+                pending.push(tail);
+            }
+            EtfTerm::Map(pairs) => {
+                for (key, value) in pairs {
+                    pending.push(key);
+                    pending.push(value);
+                }
+            }
+            EtfTerm::NewFun(fun) => pending.extend(&fun.free_vars),
+            EtfTerm::NativeRecord(record) => {
+                pending.extend(record.fields.iter().map(|(_, value)| value));
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn assert_display_conversion(name: &str, build: impl FnOnce() -> Term + Send + 'static) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            let dream = build();
+            let etf = dream_to_etf_for_format(&dream);
+            assert!(
+                !matches!(etf, EtfTerm::Port(_)),
+                "a valid compound root must not collapse to the display placeholder"
+            );
+            assert!(
+                count_etf_nodes(&etf) > DEEP_NESTING,
+                "display conversion must retain the complete deep structure"
+            );
+            drop(etf);
+            drop(dream);
+        })
+        .expect("spawn conversion thread")
+        .join()
+        .expect("display conversion and cleanup must fit on the small native stack");
+}
+
+#[test]
+fn display_conversion_is_stack_safe_across_every_compound_position() {
+    assert_display_conversion("display-conversion-deep-tuple", || {
+        let mut value = Term::int(0);
+        for _ in 0..DEEP_NESTING {
+            value = Term::tuple1(value);
+        }
+        value
+    });
+    assert_display_conversion("display-conversion-deep-list-head", || {
+        let mut value = Term::int(0);
+        for _ in 0..DEEP_NESTING {
+            value = Term::cons(value, Term::nil());
+        }
+        value
+    });
+    assert_display_conversion("display-conversion-deep-improper-tail", || {
+        let mut value = Term::int(0);
+        for _ in 0..DEEP_NESTING {
+            value = Term::cons(Term::int(0), Term::tuple1(value));
+        }
+        value
+    });
+    assert_display_conversion("display-conversion-deep-map-value", || {
+        let mut value = Term::int(0);
+        for _ in 0..DEEP_NESTING {
+            value = Term::map_from_pairs(vec![(Term::int(0), value)]);
+        }
+        value
+    });
+    assert_display_conversion("display-conversion-deep-fun-environment", || {
+        let mut value = Term::int(0);
+        for _ in 0..DEEP_NESTING {
+            value = local_fun(vec![value]);
+        }
+        value
+    });
+    assert_display_conversion("display-conversion-deep-record-field", || {
+        let mut value = Term::int(0);
+        for _ in 0..DEEP_NESTING {
+            value = native_record(value);
+        }
+        value
+    });
+}
+
+#[test]
+fn display_conversion_substitutes_nested_resource_and_invalid_leaves_locally() {
+    let resource = resource();
+    let expected_port_id = resource.as_resource().expect("resource term").as_ptr() as usize as u64;
+    let hamt = Term::map_from_pairs(
+        (0..33)
+            .map(|key| {
+                let value = if key == 17 {
+                    resource.clone()
+                } else {
+                    Term::int(key + 100)
+                };
+                (Term::int(key), value)
+            })
+            .collect(),
+    );
+    let term = Term::tuple(vec![
+        Term::cons(resource.clone(), Term::tuple1(resource.clone())),
+        Term::map_from_pairs(vec![(Term::int(1), resource.clone())]),
+        hamt,
+        local_fun(vec![resource.clone()]),
+        native_record(resource),
+        Term::tuple1(Term::NON_VALUE),
+    ]);
+
+    let converted = dream_to_etf_for_format(&term);
+    let EtfTerm::Tuple(elements) = &converted else {
+        panic!("display conversion must retain the tuple root");
+    };
+
+    let assert_resource_port = |term: &EtfTerm| {
+        let EtfTerm::Port(port) = term else {
+            panic!("nested resource must become a synthetic port, got {term:?}");
+        };
+        assert_eq!(port.node().as_str(), "nonode@nohost");
+        assert_eq!(port.id(), expected_port_id);
+        assert_eq!(port.creation(), 0);
+    };
+    let assert_placeholder = |term: &EtfTerm| {
+        let EtfTerm::Port(port) = term else {
+            panic!("invalid leaf must become the display placeholder, got {term:?}");
+        };
+        assert_eq!(port.id(), 0);
+    };
+
+    let EtfTerm::List {
+        elements: list_elements,
+        tail,
+    } = &elements[0]
+    else {
+        panic!("first element must remain a list");
+    };
+    assert_resource_port(&list_elements[0]);
+    let EtfTerm::Tuple(improper_tail) = tail.as_ref() else {
+        panic!("improper tail must remain a tuple");
+    };
+    assert_resource_port(&improper_tail[0]);
+
+    let EtfTerm::Map(pairs) = &elements[1] else {
+        panic!("second element must remain a map");
+    };
+    assert_resource_port(&pairs[0].1);
+
+    let EtfTerm::Map(hamt_pairs) = &elements[2] else {
+        panic!("third element must remain a HAMT-backed map");
+    };
+    assert_eq!(hamt_pairs.len(), 33);
+    for (expected_key, (key, _value)) in hamt_pairs.iter().enumerate() {
+        assert!(
+            matches!(key, EtfTerm::SmallInteger(actual) if usize::from(*actual) == expected_key),
+            "HAMT keys must retain deterministic sorted order"
+        );
+    }
+    assert_resource_port(&hamt_pairs[17].1);
+
+    let EtfTerm::NewFun(fun) = &elements[3] else {
+        panic!("resource-bearing fun must retain its NEW_FUN_EXT shape");
+    };
+    assert_resource_port(&fun.free_vars[0]);
+
+    let EtfTerm::NativeRecord(record) = &elements[4] else {
+        panic!("resource-bearing record must retain its RECORD_EXT shape");
+    };
+    assert_resource_port(&record.fields[0].1);
+
+    let EtfTerm::Tuple(invalid_wrapper) = &elements[5] else {
+        panic!("invalid leaf wrapper must remain a tuple");
+    };
+    assert_placeholder(&invalid_wrapper[0]);
+
+    assert!(matches!(
+        dream_to_etf(&term),
+        Err(EtfError::UnsupportedTermShape {
+            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)"
+        })
+    ));
 }
 
 #[test]

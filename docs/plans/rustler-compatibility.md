@@ -345,13 +345,14 @@ independent programs whose status is owned by their own plans.
   - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary after the ADR
     0040 identity-provenance foundation above is complete.
   - [ ] Complete the default-unbounded ETF stack-safety program before removing
-    DREAM's current BIF/NIF depth defaults or direct-decoder ceiling. The
+    the remaining default depth ceilings. The
     structural scanner, direct decoder mechanics, deep `Term` destruction,
     exact equality/ordering/hashing, flat sizing, structural clone/copy, direct
-    encoding, and safe-export walking are iterative. VM-local identity
-    validation plus the generic erly/distribution conversion path remain under
-    the separate `LOCAL_EXT` and identity-provenance program above. Do not treat
-    the direct codec prerequisites as completion of that broader program.
+    encoding, safe-export walking, generic conversion, and the display-only
+    DREAM-to-erly formatting bridge are iterative. VM-local identity validation
+    and the temporary distribution normalization walks remain under the
+    separate `LOCAL_EXT` and identity-provenance program above. Do not treat
+    direct-codec completion as completion of that broader program.
     - [x] Replace recursive direct ETF container construction with explicit
       build frames while retaining the public legacy construction ceiling.
     - [x] Make deep `Term` destruction, exact equality/ordering/hashing, and flat
@@ -362,9 +363,17 @@ independent programs whose status is owned by their own plans.
       and leaf fast paths, with adversarial deep-copy coverage.
     - [x] Make the safe-export walker iterative while preserving external-fun,
       environment, tuple, list, map, and record short-circuit order.
-    - [ ] Complete VM-local identity validation and the generic erly/
-      distribution conversion stack before removing the public BIF/NIF depth
-      defaults and decoder ceiling together.
+    - [x] Make the display-only DREAM-to-erly converter iterative across tuple,
+      list head/tail, map, fun environment, and native-record positions while
+      keeping resource and malformed-value substitution local to the leaf.
+    - [ ] Make public DREAM `Term` Display/Debug traversal stack-safe as the
+      remaining independent deep-formatting path.
+    - [ ] Remove DREAM's default BIF/NIF depth policy and private direct-decoder
+      ceiling while retaining explicit caller-selected depth and size bounds.
+      This direct codec does not pass through distribution normalization.
+    - [ ] Complete VM-local identity provenance and delete the temporary
+      recursive distribution normalization walks before removing the separate
+      erly/distribution decoder ceiling.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,

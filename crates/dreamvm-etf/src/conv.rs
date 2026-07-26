@@ -320,6 +320,11 @@ pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
 ///
 /// Identical to [`dream_to_etf`] except that `Repr::Resource` terms
 /// are converted to a synthetic `EtfTerm::Port` instead of returning an error.
+/// Other internal or malformed leaves retain the historical diagnostic port
+/// placeholder. Both substitutions are local to the leaf, so an otherwise
+/// valid containing tuple, list, map, fun, or native record remains visible.
+/// Compound traversal uses the same explicit worklist as strict conversion and
+/// therefore does not consume native stack in proportion to term depth.
 ///
 /// ## OTP fidelity
 ///
@@ -332,91 +337,35 @@ pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
 /// OTP source for port printing: `lib/stdlib/src/io_lib.erl::write1/4`,
 /// `is_port` guard -> `erlang:port_to_list(Term)` -> `"#Port<0.N>"`.
 pub fn dream_to_etf_for_format(term: &Term) -> EtfTerm {
-    dream_to_etf_display_inner(term)
+    dream_to_etf_inner_with_policy(term, DreamToEtfPolicy::Display)
+        .expect("display conversion replaces unsupported leaves instead of returning errors")
 }
 
-/// Recursive helper for [`dream_to_etf_for_format`].
-///
-/// Mirrors `dream_to_etf_inner` but substitutes Resource terms with a synthetic
-/// port. Every other arm delegates to `dream_to_etf_inner` for the leaves, and
-/// recurses through `dream_to_etf_display_inner` for containers.
-fn dream_to_etf_display_inner(term: &Term) -> EtfTerm {
-    match term.view() {
-        // Resource: synthesise a port whose id is the Arc pointer address.
-        // The node atom "nonode@nohost" is OTP's standard local-node name
-        // (the default when no -name/-sname is given).  creation = 0 matches
-        // the local-encoding fast path (ADR 0012 / OTP erts_node_tabs.c).
-        // OTP source: erl_printf_term.c PORT_DEF "#Port<channel_no.id>".
-        ReprView::Resource(rref) => {
-            let id = rref.as_ptr() as usize as u64;
-            let node = ErlAtom::known("nonode@nohost");
-            let port = ErlPort::new(node, id, 0);
-            EtfTerm::Port(port)
-        }
+#[derive(Clone, Copy)]
+enum DreamToEtfPolicy {
+    Strict,
+    Display,
+}
 
-        // Containers: recurse via the display variant so nested resources are
-        // handled too.
-        ReprView::Tuple(elems) => {
-            EtfTerm::Tuple(elems.iter().map(dream_to_etf_display_inner).collect())
-        }
-        ReprView::Cons(cell_h, cell_t) => {
-            // Flatten the cons chain the same way dream_to_etf_inner does, but
-            // recurse through the display variant.
-            let mut elements = Vec::new();
-            let mut head = cell_h;
-            let mut tail = cell_t;
-            loop {
-                elements.push(dream_to_etf_display_inner(head));
-                match tail.view() {
-                    ReprView::Nil => {
-                        return EtfTerm::List {
-                            elements,
-                            tail: Box::new(EtfTerm::Nil),
-                        };
-                    }
-                    ReprView::Cons(h, t) => {
-                        head = h;
-                        tail = t;
-                    }
-                    _ => {
-                        // Improper list: the tail becomes the ETF tail.
-                        return EtfTerm::List {
-                            elements,
-                            tail: Box::new(dream_to_etf_display_inner(tail)),
-                        };
-                    }
-                }
-            }
-        }
-        ReprView::Map(sm) => {
-            let pairs = sm
-                .iter()
-                .map(|(k, v)| (dream_to_etf_display_inner(k), dream_to_etf_display_inner(v)))
-                .collect();
-            EtfTerm::Map(pairs)
-        }
-        ReprView::HamtMap(hamt) => {
-            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
-            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            let converted = pairs
-                .iter()
-                .map(|(k, v)| (dream_to_etf_display_inner(k), dream_to_etf_display_inner(v)))
-                .collect();
-            EtfTerm::Map(converted)
-        }
+fn display_port(id: u64) -> EtfTerm {
+    EtfTerm::Port(ErlPort::new(ErlAtom::known("nonode@nohost"), id, 0))
+}
 
-        // All other arms delegate to the standard conversion. Resource is
-        // handled above; any other internal or malformed value that the ETF
-        // bridge cannot represent receives the same diagnostic placeholder
-        // this display-only path has historically used.
-        _ => dream_to_etf_inner(term).unwrap_or_else(|_| {
-            // Produce a recognisable placeholder rather than panicking in the
-            // display adapter. Internal sentinels and malformed closures should
-            // not reach a user-visible io:format call; the placeholder aids
-            // debugging if they do.
-            let node = ErlAtom::known("nonode@nohost");
-            EtfTerm::Port(ErlPort::new(node, 0, 0))
-        }),
+fn unsupported_leaf(
+    policy: DreamToEtfPolicy,
+    values: &mut SmallVec<[EtfTerm; 8]>,
+    reason: &'static str,
+) -> Result<(), EtfError> {
+    match policy {
+        DreamToEtfPolicy::Strict => Err(EtfError::UnsupportedTermShape { reason }),
+        DreamToEtfPolicy::Display => {
+            // Internal sentinels and malformed closures should not reach a
+            // user-visible formatter. Retain the historical diagnostic
+            // placeholder at the unsupported leaf without discarding its
+            // otherwise valid containing tuple, list, map, fun, or record.
+            values.push(display_port(0));
+            Ok(())
+        }
     }
 }
 
@@ -444,6 +393,13 @@ enum DreamToEtfWork<'a> {
 }
 
 fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
+    dream_to_etf_inner_with_policy(term, DreamToEtfPolicy::Strict)
+}
+
+fn dream_to_etf_inner_with_policy(
+    term: &Term,
+    policy: DreamToEtfPolicy,
+) -> Result<EtfTerm, EtfError> {
     let mut work: SmallVec<[DreamToEtfWork<'_>; 8]> = smallvec![DreamToEtfWork::Visit(term)];
     let mut values: SmallVec<[EtfTerm; 8]> = SmallVec::new();
 
@@ -462,13 +418,14 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
                 ReprView::Int(value) => {
                     values.push(bigint_to_etf(&NumBigInt::from(value)));
                 }
-                ReprView::Float(value) => {
-                    let float =
-                        EtfFloat::try_from(value).map_err(|_| EtfError::UnsupportedTermShape {
-                            reason: "non-finite float cannot be encoded in ETF",
-                        })?;
-                    values.push(EtfTerm::Float(float));
-                }
+                ReprView::Float(value) => match EtfFloat::try_from(value) {
+                    Ok(float) => values.push(EtfTerm::Float(float)),
+                    Err(_) => unsupported_leaf(
+                        policy,
+                        &mut values,
+                        "non-finite float cannot be encoded in ETF",
+                    )?,
+                },
                 ReprView::Atom(index) => {
                     values.push(EtfTerm::Atom(index.atom().clone()));
                 }
@@ -517,10 +474,14 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
                 ReprView::BigInt(value) => values.push(bigint_to_etf(value)),
                 ReprView::Port(port) => values.push(EtfTerm::Port(port.inner().clone())),
                 ReprView::Fun(fun) => {
-                    let arity =
-                        u8::try_from(fun.arity).map_err(|_| EtfError::UnsupportedTermShape {
-                            reason: "fun arity exceeds the 255 ETF wire limit",
-                        })?;
+                    let Ok(arity) = u8::try_from(fun.arity) else {
+                        unsupported_leaf(
+                            policy,
+                            &mut values,
+                            "fun arity exceeds the 255 ETF wire limit",
+                        )?;
+                        continue;
+                    };
                     match fun.kind {
                         FunKind::External => values.push(EtfTerm::Export(EtfExport {
                             module: fun.module.atom().clone(),
@@ -528,21 +489,22 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
                             arity,
                         })),
                         FunKind::Local => {
-                            let uniq =
-                                fun.new_uniq
-                                    .as_deref()
-                                    .copied()
-                                    .ok_or(EtfError::UnsupportedTermShape {
-                                        reason:
-                                            "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
-                                    })?;
-                            let creator =
-                                fun.creator
-                                    .as_ref()
-                                    .ok_or(EtfError::UnsupportedTermShape {
-                                        reason:
-                                            "local fun cannot be ETF-encoded without its creator pid",
-                                    })?;
+                            let Some(uniq) = fun.new_uniq.as_deref().copied() else {
+                                unsupported_leaf(
+                                    policy,
+                                    &mut values,
+                                    "local fun cannot be ETF-encoded without its 16-byte MD5 uniq",
+                                )?;
+                                continue;
+                            };
+                            let Some(creator) = fun.creator.as_ref() else {
+                                unsupported_leaf(
+                                    policy,
+                                    &mut values,
+                                    "local fun cannot be ETF-encoded without its creator pid",
+                                )?;
+                                continue;
+                            };
                             work.push(DreamToEtfWork::FinishNewFun {
                                 arity,
                                 uniq,
@@ -557,20 +519,31 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
                         }
                     }
                 }
-                ReprView::Resource(_) => {
-                    return Err(EtfError::UnsupportedTermShape {
-                        reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
-                    });
-                }
+                ReprView::Resource(resource) => match policy {
+                    DreamToEtfPolicy::Strict => {
+                        return Err(EtfError::UnsupportedTermShape {
+                            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+                        });
+                    }
+                    DreamToEtfPolicy::Display => {
+                        // The pointer address is the stable display-only port id
+                        // used by the existing io:format resource contract.
+                        values.push(display_port(resource.as_ptr() as usize as u64));
+                    }
+                },
                 ReprView::NonValue => {
-                    return Err(EtfError::UnsupportedTermShape {
-                        reason: "NonValue sentinel must never be serialised",
-                    });
+                    unsupported_leaf(
+                        policy,
+                        &mut values,
+                        "NonValue sentinel must never be serialised",
+                    )?;
                 }
                 ReprView::MatchContext(_) => {
-                    return Err(EtfError::UnsupportedTermShape {
-                        reason: "binary match context must never be serialised",
-                    });
+                    unsupported_leaf(
+                        policy,
+                        &mut values,
+                        "binary match context must never be serialised",
+                    )?;
                 }
                 ReprView::NativeRecord(record) => {
                     let field_names = record

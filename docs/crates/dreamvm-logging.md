@@ -27,7 +27,11 @@ The callback sends the standard event map
 renders its message, stores it in the current VM's ring, and emits a host
 `tracing` event. Format messages use the same `erly-io-lib` formatter as
 DREAM's `io:format` implementation. Malformed formatting input falls back to a
-readable representation; logging must not crash the VM.
+readable representation; logging must not crash the VM. The DREAM-to-erly
+conversion before that formatter uses an explicit worklist, including nested
+list heads and tails, maps, fun environments, and native-record fields, so an
+accepted deeply nested message does not consume native stack in the bridge.
+Display-only resource and diagnostic substitutions remain local to their leaf.
 
 The crate provides the native `error_logger` accessors that need VM settings:
 `get_format_depth/0`, `limit_term/1`, and `warning_map/0`. Legacy report and

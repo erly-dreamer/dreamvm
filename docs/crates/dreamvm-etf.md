@@ -44,6 +44,11 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
   record metadata, in their ETF wire order.
 - `dream_to_etf` converts DREAM terms to the generic ETF tree. Encoding reads
   atom names from their canonical identity and does not need an atom table.
+- `dream_to_etf_for_format` uses the same iterative conversion engine but maps
+  DREAM-only resource leaves to display-only synthetic ports and malformed
+  internal leaves to a diagnostic placeholder. Substitution is local to the
+  leaf, so a containing tuple, list, map, fun, or native record keeps its
+  structure.
 
 `prescan_atoms_safe` and `intern_atoms` operate on the ETF body after the
 leading version byte. They exist for runtime integration; application code
@@ -91,9 +96,12 @@ iterative. Direct encoding likewise schedules tuple siblings, list heads and
 tails, map pairs, fun environments, and native-record values on an explicit
 worklist; a finish frame patches each `NEW_FUN_EXT` size after its environment.
 Structural deep-term clone/copy and conversion between DREAM and the generic
-`erly_etf::Term` tree are iterative as well. Removing the retained public depth
-mismatch still waits for the remaining distribution and formatting walks;
-VM-local identity validation remains the separate `LOCAL_EXT` design below.
+`erly_etf::Term` tree are iterative as well. This includes the display-only
+conversion used before `io:format` and logger rendering; its resource and
+diagnostic substitutions use the same explicit worklist rather than a
+recursive side path. Removing the retained public depth mismatch still waits
+for the remaining distribution work; VM-local identity validation remains the
+separate `LOCAL_EXT` design below.
 
 `COMPRESSED_EXT` is handled only by the outer post-version decode wrapper,
 matching OTP's root-only grammar. The inflated body runs through the same
@@ -186,9 +194,12 @@ walk immediately, so no later atom is observed or admitted.
   stack. Exact shallow bytes, canonical HAMT order, invalid-term precedence,
   and `NEW_FUN_EXT` size patching pin the former recursive wire contract.
 - Generic-conversion tests run 50,000-level DREAM-to-erly and erly-to-DREAM
-  tuple trees on a 128 KiB native stack, including teardown. Callback logs cover
-  containers, exports, local funs, identity-node atoms, and native-record
-  metadata, including exact stop-after-first-failure behavior.
+  tuple trees on a 128 KiB native stack, including teardown. Display conversion
+  adds tuple, list-head, improper-tail, map-value, fun-environment, and
+  native-record-field coverage at the same depth and stack size, plus
+  leaf-local resource and diagnostic substitution across small and HAMT maps.
+  Callback logs cover containers, exports, local funs, identity-node atoms, and
+  native-record metadata, including exact stop-after-first-failure behavior.
 - Golden tests compare tag selection and deterministic bytes with the OTP
   version pinned in `mise.toml`.
 - Fuzz targets exercise the plain and option-aware decoders with arbitrary
