@@ -94,9 +94,12 @@ Demonitor, target exit, and final allocation release race for the same monitor:
 - allocation release wins by canceling the weak monitor before destruction, so
   no callback runs.
 
-Tokens contain a private VM-domain identity and serial. They are copyable and
-dropping a token is inert. A token from another VM or another allocation cannot
-demonitor this resource. This registry is intentionally independent of
+Tokens contain a process-wide unique operational serial. They are copyable and
+dropping a token is inert. The registry is bound to the runtime's canonical
+`VmIdentityDomain` and checks the exact allocation, so a token from another VM,
+resource domain, or allocation cannot demonitor this resource. The serial is
+monitor identity, not a second VM-identity mechanism. This registry is
+intentionally independent of
 DREAM-native `ResourceOwner`, whose single transferable owner and
 cleanup-before-close contract do not model Rustler's many non-owning monitors.
 

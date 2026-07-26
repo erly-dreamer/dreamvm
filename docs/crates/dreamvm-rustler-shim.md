@@ -439,7 +439,8 @@ proof, not a forced mapping):
   Rustler 0.37 exposes no upgrade callback; in DREAM's load callback the shim
   masks normal-call authority and records a sticky initialization violation so
   an attempted `ResourceArc::new` safely vetoes the load even if callback code
-  catches its panic. `Monitor` is an operational, copyable, per-VM token;
+  catches its panic. `Monitor` is an operational, copyable, opaque token bound
+  through the resource registry to the runtime's canonical VM identity;
   dropping it has no effect. Each successful call is independent, repeated
   demonitoring fails, target exit queues borrowed `down` before destruction can
   overtake it, and resource destruction silently removes active monitors.

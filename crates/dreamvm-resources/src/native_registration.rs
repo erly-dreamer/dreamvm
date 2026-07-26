@@ -71,13 +71,12 @@ pub type NativeResourceDown = fn(
 
 /// Opaque identity of one active Rustler resource monitor.
 ///
-/// Tokens are unique inside one VM domain and retain that domain identity when
-/// copied outside it. Only the resource allocation that created a token can
-/// demonitor it.
+/// Tokens are unique across the process. The resource domain still validates
+/// the exact allocation and canonical VM identity before accepting one, so a
+/// copied token cannot move a monitor between resources or VMs.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NativeResourceMonitor {
-    domain: u64,
     serial: u64,
 }
 
@@ -293,26 +292,19 @@ impl std::error::Error for NativeResourceRegistrationError {}
 /// [`crate::ResourceTypeInfo`].
 #[doc(hidden)]
 pub struct NativeResourceDomain {
-    identity: u64,
     searchable: Mutex<HashMap<(&'static str, &'static str), Weak<NativeResourceSet>>>,
     finalizers: Mutex<NativeResourceFinalizerState>,
     finalizers_pending: AtomicBool,
     monitors_active: AtomicBool,
 }
 
-static NEXT_NATIVE_RESOURCE_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_NATIVE_RESOURCE_MONITOR: AtomicU64 = AtomicU64::new(1);
 
 impl NativeResourceDomain {
     /// Mint one resource identity domain for a VM owner such as `CodeServer`.
     #[doc(hidden)]
     pub fn new() -> Self {
-        let identity = NEXT_NATIVE_RESOURCE_DOMAIN_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .expect("native resource VM identity exhausted");
         Self {
-            identity,
             searchable: Mutex::new(HashMap::new()),
             finalizers: Mutex::new(NativeResourceFinalizerState::default()),
             finalizers_pending: AtomicBool::new(false),
@@ -578,11 +570,12 @@ impl NativeResourceDomain {
         let liveness = state.process_liveness.as_ref()?.upgrade()?;
         allocation.lease().registration.down_callback()?;
 
-        let serial = state.next_monitor;
-        let next_monitor = serial.checked_add(1)?;
         let monitor = NativeResourceMonitor {
-            domain: self.identity,
-            serial,
+            serial: NEXT_NATIVE_RESOURCE_MONITOR
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_add(1)
+                })
+                .expect("native resource monitor identity exhausted"),
         };
         if reserve_finalizer_locked(&mut state).is_err() {
             return None;
@@ -591,7 +584,6 @@ impl NativeResourceDomain {
             release_reservation_locked(&mut state);
             return None;
         }
-        state.next_monitor = next_monitor;
         state.monitors.insert(
             monitor,
             NativeResourceMonitorEntry {
@@ -636,9 +628,6 @@ impl NativeResourceDomain {
         monitor: NativeResourceMonitor,
         caller_domain: Option<&dreamvm_bif_traits::LocalPidDomain>,
     ) -> bool {
-        if monitor.domain != self.identity {
-            return false;
-        }
         let mut state = self
             .finalizers
             .lock()
@@ -764,7 +753,6 @@ struct NativeResourceFinalizerState {
     monitors: HashMap<NativeResourceMonitor, NativeResourceMonitorEntry>,
     by_target: HashMap<erly_symbols::Pid, Vec<NativeResourceMonitor>>,
     by_allocation: HashMap<NativeResourceAllocationKey, Vec<NativeResourceMonitor>>,
-    next_monitor: u64,
     notifiers: Vec<(u64, Weak<tokio::sync::Notify>)>,
     next_notifier: usize,
     next_attachment: u64,
@@ -783,7 +771,6 @@ impl Default for NativeResourceFinalizerState {
             monitors: HashMap::new(),
             by_target: HashMap::new(),
             by_allocation: HashMap::new(),
-            next_monitor: 1,
             notifiers: Vec::new(),
             next_notifier: 0,
             next_attachment: 1,

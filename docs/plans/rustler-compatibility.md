@@ -473,11 +473,13 @@ independent programs whose status is owned by their own plans.
 - [x] Add the `#[resource_impl]` process-`down` callback profile after defining
   its monitor lifecycle.
 - [x] Add independent process monitoring and demonitoring for resources with
-  exact callback context and panic handling. Each call mints an opaque,
-  copyable token scoped to the exact VM and allocation. Exit claims a strong
-  borrowed callback job before final destruction, while demonitor, resource
-  destruction, or shutdown silently cancel work they claim first. The shared
-  per-VM auxiliary bound is reserved before a monitor becomes observable.
+  exact callback context and panic handling. Each call mints a globally unique,
+  opaque, copyable monitor token; the registry binds it to the exact allocation
+  and the runtime's canonical `VmIdentityDomain` rather than minting a parallel
+  VM identity. Exit claims a strong borrowed callback job before final
+  destruction, while demonitor, resource destruction, or shutdown silently
+  cancel work they claim first. The shared per-VM auxiliary bound is reserved
+  before a monitor becomes observable.
   Focused tests cover dead and foreign targets, multiple same-target tokens,
   exact callback pid/token, repeated and cross-resource/VM demonitoring,
   resource destruction, purge and stopping, callback panic, final-owner

@@ -441,9 +441,15 @@ mod tests {
 
     impl MonitorHarness {
         fn new(module: &'static str) -> Self {
+            Self::new_in_identity(module, dreamvm_bif_traits::LocalPidDomain::new())
+        }
+
+        fn new_in_identity(
+            module: &'static str,
+            pid_domain: dreamvm_bif_traits::LocalPidDomain,
+        ) -> Self {
             let domain = Arc::new(NativeResourceDomain::new());
             let liveness = Arc::new(MonitorLiveness::new());
-            let pid_domain = dreamvm_bif_traits::LocalPidDomain::new();
             let node = erly_symbols::Atom::known("resource-monitors@localhost");
             domain.bind_process_liveness(pid_domain.clone(), Arc::clone(&liveness));
             let scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
@@ -944,6 +950,27 @@ mod tests {
         assert!(!same_vm_other.demonitor(None, &monitor));
         assert!(!foreign_resource.demonitor(None, &monitor));
         assert!(first_resource.demonitor(None, &monitor));
+    }
+
+    #[test]
+    fn independent_resource_domains_in_one_vm_cannot_collide_monitor_tokens() {
+        let identity = dreamvm_bif_traits::LocalPidDomain::new();
+        let first = MonitorHarness::new_in_identity("monitor_domain_first", identity.clone());
+        let second = MonitorHarness::new_in_identity("monitor_domain_second", identity);
+        let first_target = first.pid(49);
+        let second_target = second.pid(49);
+        first.spawn(&first_target);
+        second.spawn(&second_target);
+        let first_resource = first.resource(Arc::new(Mutex::new(Vec::new())), false);
+        let second_resource = second.resource(Arc::new(Mutex::new(Vec::new())), false);
+        let first_monitor = first_resource.monitor(None, &first_target).unwrap();
+        let second_monitor = second_resource.monitor(None, &second_target).unwrap();
+
+        assert!(first_monitor != second_monitor);
+        assert!(!second_resource.demonitor(None, &first_monitor));
+        assert!(!first_resource.demonitor(None, &second_monitor));
+        assert!(first_resource.demonitor(None, &first_monitor));
+        assert!(second_resource.demonitor(None, &second_monitor));
     }
 
     #[test]

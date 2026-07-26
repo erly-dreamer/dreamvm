@@ -138,8 +138,9 @@ pid, or timeslice authority.
 
 `NativeResourceDomain` also owns per-allocation process monitors. One active
 monitor reserves one slot in the same bounded scheduler auxiliary queue as
-finalizers. It carries an opaque per-VM token, a weak allocation handle, the
-exact target pid/domain, and its retained callback registration. The process
+finalizers. It carries an opaque operational token, a weak allocation handle,
+the exact target pid and canonical VM identity domain, and its retained callback
+registration. The process
 crate's shared live-pid set is the one liveness/exit seam: successful
 registration observes that set while holding the resource-domain state, and
 successful target removal enters the same domain. A dead-before-registration

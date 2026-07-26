@@ -1369,7 +1369,7 @@ impl LocalPid {
 
 /// Opaque resource-monitor token used by Rustler resource callback signatures.
 ///
-/// Tokens compare by their exact VM-local monitor identity. Copying or dropping
+/// Tokens compare by their exact opaque monitor identity. Copying or dropping
 /// the handle does not change the active monitor; use
 /// [`ResourceArc::demonitor`] or [`Env::demonitor`] to remove it.
 #[derive(Clone, Copy)]

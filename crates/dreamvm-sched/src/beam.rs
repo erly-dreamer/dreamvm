@@ -1259,7 +1259,7 @@ impl Scheduler {
         let slot_context_cache = SlotContextCache::new(&env);
         let native_resource_domain = env.code_server.lock().unwrap().native_resource_domain();
         native_resource_domain.bind_process_liveness(
-            kernel.table.local_pid_domain(),
+            kernel.table.identity_domain().clone(),
             kernel.table.live_set_handle(),
         );
         let native_resource_scheduler =
@@ -4059,7 +4059,7 @@ mod tests {
         )
         .unwrap();
         let _monitor = resource
-            .monitor_process(target.clone(), &primary.process_table().local_pid_domain())
+            .monitor_process(target.clone(), primary.process_table().identity_domain())
             .unwrap();
 
         sibling.terminate_process(&target, dreamvm_process::ExitReason::Normal);
