@@ -125,6 +125,11 @@ shim enters it around the optional load callback and each scheduler-owned
 resource destructor. Direct/off-slot calls remain false. Resource `down`
 callbacks are not executable yet.
 
+The hidden `LocalPidDomain` name used by Rustler compatibility traits is a
+direct re-export of `dreamvm_term::VmIdentityDomain`. It preserves the
+established retained-`LocalPid` checks without allocating a second, competing
+VM token.
+
 `EnvBifRegistration` is the link-time inventory row for a
 `#[bif(wants_env = true)]` declaration. Its function pointer and executable
 `BifCostModel` feed process-aware dispatch. Its cold metadata, declaring Cargo package,

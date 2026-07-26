@@ -37,6 +37,11 @@ share a `PortIdGenerator`, so every port receives a VM-wide unique canonical
 `erly_symbols::Port` identity without putting ordinary table access behind a
 global mutex. Owners are stored as complete `erly_symbols::Pid` values.
 
+Each table also receives the VM's `VmIdentityDomain` at construction. This is
+the same handle held by its sibling process table and scheduler views; the
+current port representation and routing remain unchanged until ADR 0040's
+later provenance slice.
+
 An OS-backed port contains the child or inherited streams and a channel from
 its reader task. The scheduler drains pending `PortMessage` values and turns
 them into ordinary BEAM messages or exit signals. Reader tasks notify the

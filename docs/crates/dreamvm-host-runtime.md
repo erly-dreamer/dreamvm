@@ -134,6 +134,11 @@ or the name established by its distribution service before embedded startup retu
 Its debug output shows that same name without exposing the private ingress
 identity.
 
+That scope is backed by the scheduler-supplied `VmIdentityDomain`, the same
+opaque identity used by process tables, port tables, reply capabilities, and
+live-node views. It no longer derives identity from the address of the eval
+pending registry.
+
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
 canonical `erly_symbols::Atom`. Fixed protocol names continue to use

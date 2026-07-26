@@ -617,11 +617,15 @@ impl SupervisorSpec {
     ) -> Result<StartedSupervisor, SpecError> {
         self.validate()?;
         let max_seconds = self.restart_period.as_secs();
-        let children = self.lower_children(runtime, Arc::clone(&thread_pool), scope);
+        let children = self.lower_children(runtime, Arc::clone(&thread_pool), scope.clone());
         let dynamic_runtime = runtime.clone();
         let dynamic_thread_pool = Arc::clone(&thread_pool);
         let dynamic_lowerer: DynamicChildLowerer = Arc::new(move |child| {
-            child.lower_dynamic(&dynamic_runtime, Arc::clone(&dynamic_thread_pool), scope)
+            child.lower_dynamic(
+                &dynamic_runtime,
+                Arc::clone(&dynamic_thread_pool),
+                scope.clone(),
+            )
         });
         spawn_supervisor_initializing(
             sched,
@@ -654,7 +658,9 @@ impl SupervisorSpec {
             .iter()
             .map(|child| SupervisedChildSpec {
                 spec: child.spec.lower(),
-                factory: child.source.lower(runtime, Arc::clone(&thread_pool), scope),
+                factory: child
+                    .source
+                    .lower(runtime, Arc::clone(&thread_pool), scope.clone()),
             })
             .collect()
     }
@@ -689,7 +695,7 @@ fn nested_factory(
 ) -> ChildFactory {
     Arc::new(move |sched: &mut Scheduler| {
         spec.clone()
-            .start_with_thread_pool(sched, &runtime, Arc::clone(&thread_pool), scope)
+            .start_with_thread_pool(sched, &runtime, Arc::clone(&thread_pool), scope.clone())
             .map(StartedSupervisor::into_child)
             .map_err(|e| -> ChildSpawnError { Box::new(e) })
     })

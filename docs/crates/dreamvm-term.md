@@ -23,6 +23,9 @@ The main public types are:
   payloads used by corresponding term variants;
 - `AtomIndex`, `Pid`, `Port`, `Ref`, and `NodeName`, DREAM's VM-facing identity
   wrappers and re-exports;
+- `VmIdentityDomain`, the hidden construction capability that gives one VM's
+  runtime components an opaque shared identity and one atomic node/creation
+  snapshot;
 - `Arena`, `OffHeapScope`, and `OffHeapTerm`, the low-level process-heap and
   detached-storage boundary;
 - `BitBinary`, `BinaryBuilder`, `BinaryMatchContext`, and their error and flag
@@ -93,6 +96,16 @@ use the wrapper, while process-table and scheduler APIs use the canonical
 Atoms are immediate words backed by the process-wide immutable atom registry.
 Pids, ports, and references are boxed because their canonical node and creation
 data must remain available without consulting a VM-specific lookup table.
+
+`VmIdentityDomain` is the ADR 0040 construction nucleus. Independent domains
+remain distinct even when both currently report `nonode@nohost`/creation `0`;
+clones compare by shared allocation identity. Its `VmWireIdentity` projection
+publishes node and creation together as one atomic snapshot; reads are
+lock-free, so a reader cannot combine two distribution incarnations. Process
+tables, port tables, schedulers, reply capabilities, and host handles share
+this handle at construction. Pid/port/ref provenance, classification, routing,
+codec normalization, lifecycle collision policy, and terminal state remain later
+ADR 0040 slices; this nucleus does not change `Term` or boxed-payload layout.
 
 Both ordinary and magic references project through the reference variant.
 Legacy `ResourceRef` values keep a separate representation because they have

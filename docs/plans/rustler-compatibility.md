@@ -258,7 +258,7 @@ status is owned by their own plans.
       operation bound, stop restores access, and restart loses it again. Keep
       that public boundary; raw access to Mnesia's named ETS table is not
       Mnesia evidence.
-  - [ ] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
+  - [x] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
     re-export the existing `LocalPidDomain` so Rustler and core identities share
     one source-VM token rather than parallel domains. Rebase the existing
     `ReplyScope`, `LiveNodeIdentity`, and `VmScopeId` same-VM checks onto that
@@ -268,13 +268,16 @@ status is owned by their own plans.
     excluding provenance from BEAM Eq/Ord/Hash. Make one coordinated API cut,
     migrate all in-repository callers, and delete ambiguous constructors rather
     than retaining deprecated aliases or requiring a version bump.
-  - [ ] Share one domain across every scheduler/process/port table and node
-    service in a VM. Keep source ownership stable while the atomically observed
-    current wire name/creation follows OTP's non-distributed -> distributed ->
-    stopped -> restarted -> terminal lifecycle; listener-only shutdown must not
-    rebind identities while peers remain. Avoid every live external
-    node/creation collision during activation and retain a terminal collision
-    lease while outliving values remain encodable.
+  - [ ] Complete VM-domain runtime and lifecycle integration.
+    - [x] Inject one domain into every scheduler/process/port table and node
+      service at construction; remove allocate-then-replace assembly seams.
+    - [ ] Keep source ownership stable while the atomically observed current
+      wire name/creation follows OTP's non-distributed -> distributed ->
+      stopped -> restarted -> terminal lifecycle; listener-only shutdown must
+      not rebind identities while peers remain.
+    - [ ] Avoid every live external node/creation collision during activation
+      and retain a terminal collision lease while outliving values remain
+      encodable.
   - [ ] Convert every local pid, port, reference, monitor/timer/alias/request,
     magic-resource reference, and local-fun creator mint to explicit Internal
     construction.

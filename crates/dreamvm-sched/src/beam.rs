@@ -1225,6 +1225,7 @@ impl Scheduler {
             Arc::clone(&vm_registries.io_accounting),
             Arc::clone(&vm_registries.environment),
             dreamvm_port::PortIdGenerator::new(kernel.table.local_node().clone()),
+            kernel.table.identity_domain().clone(),
         );
         // Dirty workers submit read-only process queries through the scheduler
         // owner rather than touching ProcessTable off-slot. Notify after every
@@ -1358,13 +1359,14 @@ impl Scheduler {
         let port_id_generator = self.io.port_table.id_generator();
         let pid_gen = self.kernel.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
-        let mut table = ProcessTable::with_arc_pid_gen_and_defaults(
+        let identity_domain = self.kernel.table.identity_domain().clone();
+        let mut table = ProcessTable::with_arc_pid_gen_and_defaults_in_domain(
             pid_gen,
             Arc::clone(&atom_table),
             Arc::clone(&env.vm_registries.spawn_defaults),
             self.kernel.table.pending_work_defaults_store(),
+            identity_domain.clone(),
         );
-        table.share_local_pid_domain_with(&self.kernel.table);
         table.share_process_admission_with(&self.kernel.table);
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.table.export_lookup() {
@@ -1403,15 +1405,15 @@ impl Scheduler {
         // A task-less local pid for runtime-owned operations. Spawn from the
         // shared generator so it is unique across the scheduler set.
         let runtime_helper_pid = table.spawn(SpawnOpts::default());
-        let mut kernel = ProcessKernel::from_table_with_scope(
-            atom_table,
-            table,
-            self.kernel.reply_scope(),
-        );
-        kernel.share_live_node_identity(self.kernel.live_node_identity());
+        let mut kernel = ProcessKernel::from_table(atom_table, table);
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
-        let io = SchedulerIo::new(io_accounting, environment, port_id_generator);
+        let io = SchedulerIo::new(
+            io_accounting,
+            environment,
+            port_id_generator,
+            identity_domain,
+        );
         let native_resource_domain = Arc::clone(&self.native_resource_domain);
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(false, Arc::clone(&io.sched_inbox_notify));
@@ -6803,6 +6805,26 @@ mod tests {
 
         assert!(sibling.process_table().is_local_node(&alias));
         assert_eq!(sibling.process_table().wire_node_alias(), Some(&alias));
+    }
+
+    #[test]
+    fn scheduler_components_receive_one_vm_identity_at_construction() {
+        let primary = make_scheduler_with_atom_table(AtomTable::default());
+        let sibling = primary.new_sibling(SchedulerId(2));
+        let independent = make_scheduler_with_atom_table(AtomTable::default());
+
+        let domain = primary.process_table().identity_domain();
+        assert!(domain.same_vm(primary.io.port_table.identity_domain()));
+        assert!(domain.same_vm(primary.kernel.reply_scope().domain()));
+        assert!(domain.same_vm(primary.eval_handle().vm_identity_domain()));
+        assert!(domain.same_vm(sibling.process_table().identity_domain()));
+        assert!(domain.same_vm(sibling.io.port_table.identity_domain()));
+        assert!(domain.same_vm(sibling.kernel.reply_scope().domain()));
+        assert!(domain.same_vm(sibling.eval_handle().vm_identity_domain()));
+        assert!(
+            !domain.same_vm(independent.process_table().identity_domain()),
+            "independently constructed VMs must not alias at nonode@nohost/0"
+        );
     }
 
     #[test]

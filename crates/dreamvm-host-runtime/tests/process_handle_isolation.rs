@@ -130,7 +130,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
     );
 
     // Node owns mutable routing machinery, but its Eq and Hash implementations
-    // observe only the immutable VM-ingress identity.
+    // observe only the opaque identity of its shared VM domain.
     #[allow(clippy::mutable_key_type)]
     let nodes = HashSet::from([node_a, node_a_clone, node_b]);
     assert_eq!(nodes.len(), 2);

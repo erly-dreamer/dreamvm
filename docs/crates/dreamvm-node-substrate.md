@@ -60,6 +60,12 @@ so an effect queued after the scheduler parks wakes it promptly. The
 `without_wake` constructor is for synchronous drivers and tests that never
 park; background schedulers must use the wake-aware constructor.
 
+`EvalHandle`, `HostOpSender`, and their live-node/reply views retain the one
+`VmIdentityDomain` supplied by runtime construction. The live-node view reads
+the domain's atomic node/creation snapshot, while the reply view uses its
+opaque same-VM identity. These are two views of one capability rather than
+parallel registries or allocation tokens.
+
 The `HostOp` surface covers:
 
 - local, registered-name, alias, remote-pid, and remote-name sends;

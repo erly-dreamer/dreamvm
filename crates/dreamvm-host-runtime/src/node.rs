@@ -366,9 +366,9 @@ impl From<dreamvm_atom_table::AtomTableError> for AtomInternError {
     }
 }
 
-/// Stable identity for the VM-owned ingress shared by one node's handles.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct VmScopeId(usize);
+/// Stable identity for one VM, shared by its node and process handles.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct VmScopeId(dreamvm_term::VmIdentityDomain);
 
 /// A canonical BEAM pid bound to the VM whose [`Node`] produced it.
 ///
@@ -452,7 +452,9 @@ impl std::fmt::Debug for Node {
 
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
-        self.eval.shares_vm_ingress_with(&other.eval)
+        self.eval
+            .vm_identity_domain()
+            .same_vm(other.eval.vm_identity_domain())
     }
 }
 
@@ -460,7 +462,7 @@ impl Eq for Node {}
 
 impl std::hash::Hash for Node {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.eval.vm_ingress_identity().hash(state);
+        std::hash::Hash::hash(self.eval.vm_identity_domain(), state);
     }
 }
 
@@ -951,8 +953,8 @@ impl ProcessHandle {
         self.node.vm_scope_id() == node.vm_scope_id()
     }
 
-    pub(crate) fn into_link_parent_pid(self, scope: VmScopeId) -> Result<Pid, SpawnError> {
-        if self.node.vm_scope_id() == scope {
+    pub(crate) fn into_link_parent_pid(self, scope: &VmScopeId) -> Result<Pid, SpawnError> {
+        if &self.node.vm_scope_id() == scope {
             Ok(self.pid)
         } else {
             Err(SpawnError::ForeignProcessHandle { pid: self.pid })
@@ -1302,7 +1304,7 @@ impl Node {
     }
 
     pub(crate) fn vm_scope_id(&self) -> VmScopeId {
-        VmScopeId(self.eval.vm_ingress_identity() as usize)
+        VmScopeId(self.eval.vm_identity_domain().clone())
     }
 
     /// Return this VM's current BEAM node name.
@@ -3070,7 +3072,7 @@ impl ProcessHome for home::AsyncTask {
                 init_timeout,
                 pending_work_limits,
             } = spec;
-            let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+            let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = async_spawn_factory(
                 home.body,
@@ -3097,7 +3099,7 @@ impl ProcessHome for home::AsyncTask {
             init_timeout,
             pending_work_limits,
         } = spec;
-        let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+        let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
         let factory = async_spawn_factory(
@@ -3127,7 +3129,7 @@ impl ProcessHome for home::Thread {
                 init_timeout,
                 pending_work_limits,
             } = spec;
-            let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+            let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
             let permit =
                 node.thread_pool
                     .try_acquire()
@@ -3161,7 +3163,7 @@ impl ProcessHome for home::Thread {
             init_timeout,
             pending_work_limits,
         } = spec;
-        let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+        let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
         let permit =
             node.thread_pool
                 .try_acquire()
@@ -3198,7 +3200,7 @@ impl ProcessHome for home::Fiber {
                 init_timeout,
                 pending_work_limits,
             } = spec;
-            let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+            let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let stack_bytes = home
                 .stack_bytes
@@ -3229,7 +3231,7 @@ impl ProcessHome for home::Fiber {
             init_timeout,
             pending_work_limits,
         } = spec;
-        let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+        let link_to_parent = resolve_link_parent(&node.vm_scope_id(), link_to_parent)?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
         let stack_bytes = home

@@ -35400,11 +35400,11 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
-        let mut receiver_table = ProcessTable::with_arc_pid_gen(
+        let mut receiver_table = ProcessTable::with_arc_pid_gen_in_domain(
             process_table.arc_pid_gen(),
             std::sync::Arc::clone(&atom_table),
+            process_table.local_pid_domain(),
         );
-        receiver_table.share_local_pid_domain_with(&process_table);
         let receiver = receiver_table.spawn(SpawnOpts::default());
         // A process may trace to the receiver itself. This is the case that
         // would deadlock if prepare held the receiver's producer mutex across

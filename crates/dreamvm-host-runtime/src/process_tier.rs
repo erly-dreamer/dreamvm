@@ -2171,7 +2171,7 @@ pub(crate) fn async_supervised_factory(
             init_timeout,
             pending_work_limits,
         } = make_spec();
-        let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
+        let link_to_parent = resolve_link_parent(&scope, link_to_parent)?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let factory = async_spawn_factory(
             home.body,
@@ -2200,7 +2200,7 @@ pub(crate) fn thread_supervised_factory(
             init_timeout,
             pending_work_limits,
         } = make_spec();
-        let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
+        let link_to_parent = resolve_link_parent(&scope, link_to_parent)?;
         let permit = thread_pool
             .try_acquire()
             .ok_or_else(|| -> ChildSpawnError {
@@ -2237,7 +2237,7 @@ pub(crate) fn fiber_supervised_factory(
             init_timeout,
             pending_work_limits,
         } = make_spec();
-        let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
+        let link_to_parent = resolve_link_parent(&scope, link_to_parent)?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let factory = sync_spawn_factory(
             home.body,
@@ -2256,7 +2256,7 @@ pub(crate) fn fiber_supervised_factory(
 }
 
 pub(crate) fn resolve_link_parent(
-    scope: VmScopeId,
+    scope: &VmScopeId,
     parent: Option<ProcessHandle>,
 ) -> Result<Option<ErlPid>, SpawnError> {
     parent

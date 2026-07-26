@@ -2,8 +2,7 @@
 
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_nif::Encode;
-use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term};
-use std::sync::Arc;
+use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term, VmIdentityDomain};
 
 /// Opaque identity for the VM that produced a process-home reply capability.
 ///
@@ -11,21 +10,35 @@ use std::sync::Arc;
 /// VM. Application code never constructs or inspects it.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct ReplyScope(Arc<()>);
+pub struct ReplyScope(VmIdentityDomain);
 
 impl ReplyScope {
     /// Create a scope for one VM runtime.
     #[doc(hidden)]
     #[must_use]
     pub fn new() -> Self {
-        Self(Arc::new(()))
+        Self(VmIdentityDomain::new())
+    }
+
+    /// Bind reply capabilities to an existing VM identity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_domain(domain: VmIdentityDomain) -> Self {
+        Self(domain)
     }
 
     /// Whether two handles belong to the same VM runtime.
     #[doc(hidden)]
     #[must_use]
     pub fn same_vm(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.same_vm(&other.0)
+    }
+
+    /// Borrow the canonical VM identity behind this purpose-specific scope.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn domain(&self) -> &VmIdentityDomain {
+        &self.0
     }
 }
 

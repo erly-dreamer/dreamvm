@@ -33,7 +33,7 @@ use dreamvm_resources::io_accounting::IoAccounting;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 use tokio::sync::Notify;
 
-use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Term, VmIdentityDomain};
 
 use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage};
@@ -81,6 +81,8 @@ pub struct PortInfoSnapshot {
 /// it (via `select!`) so the thread wakes immediately when port data arrives
 /// rather than sleeping until the next timer deadline.
 pub struct PortTable {
+    /// VM identity shared with the owning process table and scheduler siblings.
+    identity_domain: VmIdentityDomain,
     /// Environment inherited by children spawned from this VM.
     environment: Arc<EnvStore>,
     /// VM-owned aggregate used by `statistics(io)`.
@@ -306,7 +308,24 @@ impl PortTable {
         environment: Arc<EnvStore>,
         id_gen: PortIdGenerator,
     ) -> Self {
+        Self::with_vm_resources_and_id_generator_in_domain(
+            io_accounting,
+            environment,
+            id_gen,
+            VmIdentityDomain::new(),
+        )
+    }
+
+    /// Create an empty port table inside an established VM identity domain.
+    #[doc(hidden)]
+    pub fn with_vm_resources_and_id_generator_in_domain(
+        io_accounting: Arc<IoAccounting>,
+        environment: Arc<EnvStore>,
+        id_gen: PortIdGenerator,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
         Self {
+            identity_domain,
             environment,
             io_accounting,
             ports: HashMap::new(),
@@ -321,6 +340,13 @@ impl PortTable {
             monitored_by: HashMap::new(),
             pending_monitor_downs: Vec::new(),
         }
+    }
+
+    /// Return the VM identity shared with this table's runtime siblings.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
     }
 
     /// Clone the node-wide port-ID sequence used by this table.

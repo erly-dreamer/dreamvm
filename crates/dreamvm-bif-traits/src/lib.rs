@@ -70,10 +70,6 @@
 //! multi-thread runtime and under the no-runtime boot path. Concrete
 //! implementations are out of scope here by design.
 
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
-
 use dreamvm_error::{AppEnvLookupError, Exception};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -97,79 +93,12 @@ pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
 pub use native_spawn::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
 
-/// Opaque identity shared by every process table in one VM for retained
-/// Rustler `LocalPid` values.
+/// Compatibility name for the VM identity retained by Rustler `LocalPid`.
 ///
-/// Rustler's `LocalPid` is an ERTS-owned handle, so two otherwise-identical
-/// local pid values from different in-process VMs cannot alias. DREAM carries
-/// this lightweight allocation identity alongside retained local pids to
-/// preserve that rule. Holding a clone retains no process table, registry, or
-/// other VM state.
-///
-/// This is a Rustler compatibility seam, not DREAM's canonical pid API.
-/// DREAM-native code should carry [`Pid`] values and use [`EnvOps::send`] or a
-/// native process handle, rather than construct or compare this token.
+/// ADR 0040 gives the allocation to `dreamvm-term`; this re-export keeps the
+/// Rustler-facing trait vocabulary without minting a second VM token.
 #[doc(hidden)]
-#[derive(Clone)]
-pub struct LocalPidDomain(Arc<()>);
-
-impl LocalPidDomain {
-    /// Create the Rustler-local-pid identity for one independently constructed
-    /// VM.
-    ///
-    /// Compatibility-only constructor. DREAM-native code should carry
-    /// canonical [`Pid`] values rather than mint this token.
-    #[doc(hidden)]
-    pub fn new() -> Self {
-        Self(Arc::new(()))
-    }
-
-    /// Whether two retained Rustler local-pid capabilities belong to the same
-    /// VM.
-    ///
-    /// Compatibility-only query. DREAM-native process routing validates
-    /// canonical [`Pid`] values through its owning runtime.
-    #[doc(hidden)]
-    pub fn same_vm(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    fn identity(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
-    }
-}
-
-impl PartialEq for LocalPidDomain {
-    fn eq(&self, other: &Self) -> bool {
-        self.same_vm(other)
-    }
-}
-
-impl Eq for LocalPidDomain {}
-
-impl PartialOrd for LocalPidDomain {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for LocalPidDomain {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.identity().cmp(&other.identity())
-    }
-}
-
-impl Hash for LocalPidDomain {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.identity().hash(state);
-    }
-}
-
-impl fmt::Debug for LocalPidDomain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("LocalPidDomain(..)")
-    }
-}
+pub use dreamvm_term::VmIdentityDomain as LocalPidDomain;
 
 /// A per-Scheduler view of the loaded-module export table that
 /// `erlang:function_exported/3` queries.

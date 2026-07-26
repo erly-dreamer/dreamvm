@@ -50,6 +50,10 @@ impl HostOpSender {
         reply_scope: ReplyScope,
         live_node: LiveNodeIdentity,
     ) -> Self {
+        assert!(
+            live_node.domain().same_vm(reply_scope.domain()),
+            "host live-node and reply capabilities must share one VM identity"
+        );
         Self {
             tx,
             notify: Some(notify),
@@ -74,11 +78,14 @@ impl HostOpSender {
     /// Background schedulers must use [`Self::new`] so work queued after an
     /// idle transition cannot wait for a polling backstop.
     pub fn without_wake_on_node(tx: std::sync::mpsc::Sender<HostOp>, live_node: NodeName) -> Self {
+        let identity_domain = dreamvm_term::VmIdentityDomain::with_wire_identity(
+            dreamvm_term::VmWireIdentity::new(live_node, 0),
+        );
         Self {
             tx,
             notify: None,
-            reply_scope: ReplyScope::new(),
-            live_node: LiveNodeIdentity::new(live_node),
+            reply_scope: ReplyScope::from_domain(identity_domain.clone()),
+            live_node: LiveNodeIdentity::from_domain(identity_domain),
         }
     }
 

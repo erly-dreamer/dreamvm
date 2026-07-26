@@ -89,6 +89,7 @@ pub mod resource;
 #[allow(unsafe_code)]
 mod tagged;
 mod term;
+mod vm_identity;
 
 /// The fixnum (small-integer) tag scheme used by the JIT.
 ///
@@ -141,3 +142,5 @@ pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
 pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term};
+#[doc(hidden)]
+pub use vm_identity::{VmIdentityDomain, VmWireIdentity};

@@ -22,7 +22,7 @@ use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{OffHeapTerm, VmIdentityDomain};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::NoprocReply;
@@ -349,16 +349,18 @@ impl SchedulerIo {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         port_id_generator: PortIdGenerator,
+        identity_domain: VmIdentityDomain,
     ) -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
         Self {
-            port_table: PortTable::with_vm_resources_and_id_generator(
+            port_table: PortTable::with_vm_resources_and_id_generator_in_domain(
                 io_accounting,
                 environment,
                 port_id_generator,
+                identity_domain,
             ),
             dist_inbox_tx,
             dist_inbox_rx,

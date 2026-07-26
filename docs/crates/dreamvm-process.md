@@ -52,7 +52,8 @@ twice.
 Sibling tables in one VM share the state that must have node-wide meaning:
 
 - `PidGenerator` and the atom table;
-- the opaque local-pid identity domain used by retained Rustler handles;
+- the term-owned VM identity domain shared with retained Rustler handles and
+  sibling runtime components;
 - registered-name and alias registries;
 - the live-pid set and inbox directory;
 - process spawn defaults and pending-work limits;
@@ -62,6 +63,10 @@ Sibling tables in one VM share the state that must have node-wide meaning:
 Those values are supplied when the scheduler set is assembled. Separate VMs
 receive separate instances, so a pid, name, or alias from one VM does not become
 local state in another merely because both VMs live in the same host process.
+
+Runtime assembly obtains the identity capability through the canonical hidden
+`identity_domain` accessor. The older `local_pid_domain` name remains only as
+Rustler compatibility vocabulary and returns the exact same handle.
 
 PID, reference, port, and atom identity comes from `erly-symbols`.
 `dreamvm-term` supplies the in-VM packed representation; this crate does not

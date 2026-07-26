@@ -193,18 +193,9 @@ impl ProcessKernel {
     }
 
     pub(crate) fn from_table(atom_table: Arc<AtomTable>, table: ProcessTable) -> Self {
-        Self::from_table_with_scope(atom_table, table, ReplyScope::new())
-    }
-
-    pub(crate) fn from_table_with_scope(
-        atom_table: Arc<AtomTable>,
-        table: ProcessTable,
-        reply_scope: ReplyScope,
-    ) -> Self {
-        let live_node = LiveNodeIdentity::new(
-            erly_symbols::NodeName::parse(table.local_node().as_str())
-                .expect("a process table's local node atom is always a validated node name"),
-        );
+        let identity_domain = table.identity_domain().clone();
+        let live_node = LiveNodeIdentity::from_domain(identity_domain.clone());
+        let reply_scope = ReplyScope::from_domain(identity_domain);
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
@@ -244,16 +235,6 @@ impl ProcessKernel {
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn assign_live_node(&self, name: erly_symbols::NodeName) {
         self.live_node.assign(name);
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn share_live_node_identity(&mut self, identity: LiveNodeIdentity) {
-        self.live_node = identity;
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn live_node_identity(&self) -> LiveNodeIdentity {
-        self.live_node.clone()
     }
 
     /// Install the collection accounting shared by every scheduler in this VM.
@@ -2962,11 +2943,25 @@ mod tests {
         let before = kernel.eval_handle();
         let assigned = erly_symbols::NodeName::parse("embedded@host").unwrap();
 
+        assert!(
+            before
+                .vm_identity_domain()
+                .same_vm(kernel.reply_scope().domain())
+        );
         kernel.assign_live_node(assigned.clone());
         let after = kernel.eval_handle();
 
+        assert!(
+            before
+                .vm_identity_domain()
+                .same_vm(after.vm_identity_domain())
+        );
         assert_eq!(before.live_node(), assigned);
         assert_eq!(after.live_node(), assigned);
+        assert_eq!(
+            after.vm_identity_domain().wire_identity().creation(),
+            kernel.table.arc_pid_gen().creation()
+        );
         assert_eq!(before.node().as_str(), "nonode@nohost");
         assert_eq!(before.mint_alias().node().as_str(), "nonode@nohost");
     }

@@ -75,11 +75,13 @@ runtime metrics, init settings, scheduler counts, the halt latch, and the
 migration override directory. Mutable members provide their own
 synchronization.
 
-Each sibling `ProcessTable` also clones the primary table's lightweight opaque
-local-pid domain token. This lets a retained Rustler `LocalPid` address any
+Primary and sibling construction injects one term-owned `VmIdentityDomain`
+into every process table, port table, reply scope, live-node view, eval handle,
+and host-facing VM scope. This lets a retained Rustler `LocalPid` address any
 scheduler shard in the same VM while independent VMs remain distinct even when
-their visible pid bits collide. The token retains no scheduler or registry
-state.
+their visible pid bits collide. Siblings receive the domain before spawning
+their helper process; no table allocates a private token and replaces it after
+construction. The handle retains identity state, not a scheduler or registry.
 
 Environment construction takes the immutable cost overlay retained by the
 stateless BIF table and uses that same value to build the process and

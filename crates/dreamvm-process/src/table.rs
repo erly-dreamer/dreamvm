@@ -96,7 +96,9 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
             | CrossSchedSignal::SystemTask { .. }
     )
 }
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{
+    AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term, VmIdentityDomain, VmWireIdentity,
+};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
@@ -1680,11 +1682,11 @@ pub struct ProcessTable {
     /// status as the shared `Arc<AtomTable>` below: a pure counter is not
     /// runtime state, so the by-value-table rule is unaffected.
     pid_gen: Arc<PidGenerator>,
-    /// Opaque identity shared by every table shard in this VM.
+    /// Term-owned identity shared by every runtime component in this VM.
     ///
-    /// A retained Rustler `LocalPid` clones only this zero-payload allocation,
-    /// never a registry or process table.
-    local_pid_domain: LocalPidDomain,
+    /// A retained Rustler `LocalPid` clones this compact domain handle, never a
+    /// registry or process table.
+    identity_domain: VmIdentityDomain,
     /// Wire-visible name for a VM whose process identities were minted before
     /// distribution established its public identity.
     ///
@@ -2224,6 +2226,19 @@ impl ProcessTable {
         )
     }
 
+    /// Create an empty table inside an established VM identity domain.
+    #[doc(hidden)]
+    pub fn new_in_domain(atom_table: Arc<AtomTable>, domain: VmIdentityDomain) -> Self {
+        let pid_gen = Arc::new(PidGenerator::local());
+        Self::with_arc_pid_gen_and_defaults_in_domain(
+            pid_gen,
+            atom_table,
+            Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
+            domain,
+        )
+    }
+
     /// Create an empty process table with an explicit VM-owned defaults store.
     pub fn new_with_spawn_defaults(
         atom_table: Arc<AtomTable>,
@@ -2242,56 +2257,15 @@ impl ProcessTable {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
     ) -> Self {
-        Self {
-            processes: LocalPidMap::new(),
-            pending_work_limited_processes: HashSet::new(),
-            prepared_native_timers: HashMap::new(),
-            pid_gen: Arc::new(PidGenerator::local()),
-            local_pid_domain: LocalPidDomain::new(),
-            wire_node_alias: None,
+        let pid_gen = Arc::new(PidGenerator::local());
+        let domain = Self::domain_for_pid_generator(&pid_gen);
+        Self::with_arc_pid_gen_and_defaults_in_domain(
+            pid_gen,
             atom_table,
             spawn_defaults,
             pending_work_defaults,
-            pending_work_defaults_cache: Cell::new(PendingWorkDefaultsCache::default()),
-            pending_wakeups: Vec::new(),
-            pending_fiber_apply_cancels: Vec::new(),
-            os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
-            pending_work: PendingWorkIndex::default(),
-            dist_port_suspends: HashMap::new(),
-            pending_self_gc: false,
-            pending_self_system_task: false,
-            pending_self_signal_drain: false,
-            pending_dist_sends: Vec::new(),
-            pending_dist_monitors: Vec::new(),
-            pending_off_vm_remote_channel_monitors: Vec::new(),
-            established_off_vm_remote_channel_monitors: HashMap::new(),
-            pending_off_vm_remote_channel_demonitors: Vec::new(),
-            pending_dist_name_monitor_binds: Vec::new(),
-            inbound_dist_name_monitors: Arc::new(RwLock::new(HashMap::new())),
-            pending_dist_demonitors: Vec::new(),
-            pending_dist_links: Vec::new(),
-            pending_dist_exits: Vec::new(),
-            pending_dist_link_exits: Vec::new(),
-            pending_dist_relationship_noprocs: Vec::new(),
-            pending_dist_unlinks: Vec::new(),
-            pending_dist_spawn_requests: Vec::new(),
-            pending_dist_spawn_links: Vec::new(),
-            dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
-            pending_dist_spawn_req_replies: Vec::new(),
-            alias_table: crate::alias_registry::new_shared(),
-            monitor_tags: HashMap::new(),
-            name_registry: crate::name_registry::new_shared(),
-            live_set: crate::live_set::new_shared(),
-            timers: TimerWheel::new(),
-            export_lookup: Some(Arc::new(EmptyExportLookup)),
-            native_spawner: None,
-            process_admission: Arc::new(crate::process_limit::ProcessAdmission::new(
-                Self::DEFAULT_MAX_PROCESSES,
-            )),
-            cross_sched: None,
-            inbox_directory: None,
-            receive_trace_hook: None,
-        }
+            domain,
+        )
     }
 
     /// Install the scheduler's ordinary receive-trace implementation.
@@ -2336,6 +2310,22 @@ impl ProcessTable {
         )
     }
 
+    /// Create a table with shared PID state inside an established VM domain.
+    #[doc(hidden)]
+    pub fn with_arc_pid_gen_in_domain(
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+        domain: VmIdentityDomain,
+    ) -> Self {
+        Self::with_arc_pid_gen_and_defaults_in_domain(
+            pid_gen,
+            atom_table,
+            Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
+            domain,
+        )
+    }
+
     /// Create a table with shared PID and VM-owned spawn-default state.
     pub fn with_arc_pid_gen_and_spawn_defaults(
         pid_gen: Arc<PidGenerator>,
@@ -2357,13 +2347,32 @@ impl ProcessTable {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
     ) -> Self {
+        let domain = Self::domain_for_pid_generator(&pid_gen);
+        Self::with_arc_pid_gen_and_defaults_in_domain(
+            pid_gen,
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            domain,
+        )
+    }
+
+    /// Create a table inside an already-established VM identity domain.
+    #[doc(hidden)]
+    pub fn with_arc_pid_gen_and_defaults_in_domain(
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
         let timers = TimerWheel::with_node(pid_gen.node().clone());
         Self {
             processes: LocalPidMap::new(),
             pending_work_limited_processes: HashSet::new(),
             prepared_native_timers: HashMap::new(),
             pid_gen,
-            local_pid_domain: LocalPidDomain::new(),
+            identity_domain,
             wire_node_alias: None,
             atom_table,
             spawn_defaults,
@@ -2410,6 +2419,12 @@ impl ProcessTable {
         }
     }
 
+    fn domain_for_pid_generator(pid_gen: &PidGenerator) -> VmIdentityDomain {
+        let node = erly_symbols::NodeName::parse(pid_gen.node().as_str())
+            .expect("a pid generator's node atom is always a validated node name");
+        VmIdentityDomain::with_wire_identity(VmWireIdentity::new(node, pid_gen.creation()))
+    }
+
     /// Set the maximum process count (from `+P` / `configure_vm_flags`).
     ///
     /// Must be called before the first `try_spawn`; changing it after processes
@@ -2441,26 +2456,21 @@ impl ProcessTable {
         self.process_admission = Arc::clone(&owner.process_admission);
     }
 
-    /// Join another empty table's VM-local pid identity domain.
-    ///
-    /// Rustler compatibility seam for retained `LocalPid` handles. Native code
-    /// should carry canonical pids and use ordinary process-table routing.
+    /// Return the VM identity shared by this table's runtime siblings.
     #[doc(hidden)]
-    pub fn share_local_pid_domain_with(&mut self, owner: &Self) {
-        assert!(
-            self.processes.is_empty(),
-            "local pid identity can only be shared by an empty table"
-        );
-        self.local_pid_domain = owner.local_pid_domain.clone();
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
     }
 
-    /// Return the lightweight identity attached to Rustler local-pid handles.
+    /// Return the VM identity retained by Rustler local-pid handles.
     ///
-    /// Rustler compatibility seam. Native code should carry canonical pids and
-    /// use ordinary process-table routing.
+    /// Compatibility vocabulary over [`Self::identity_domain`]. Runtime
+    /// assembly should use the canonical accessor.
     #[doc(hidden)]
+    #[must_use]
     pub fn local_pid_domain(&self) -> LocalPidDomain {
-        self.local_pid_domain.clone()
+        self.identity_domain().clone()
     }
 
     /// Return a cloneable handle for reserving helper-process slots before an
@@ -10490,30 +10500,22 @@ mod tests {
     }
 
     #[test]
-    fn local_pid_domains_are_independent_until_tables_join_one_vm() {
+    fn vm_identity_domains_are_chosen_at_table_construction() {
+        let atoms = Arc::new(AtomTable::default());
         let owner = table();
-        let mut sibling = table();
+        let independent = table();
         assert!(
             !owner
-                .local_pid_domain()
-                .same_vm(&sibling.local_pid_domain())
+                .identity_domain()
+                .same_vm(independent.identity_domain())
         );
-
-        sibling.share_local_pid_domain_with(&owner);
         assert!(
-            owner
-                .local_pid_domain()
-                .same_vm(&sibling.local_pid_domain())
+            owner.identity_domain().same_vm(&owner.local_pid_domain()),
+            "the Rustler compatibility accessor must not mint a parallel token"
         );
-    }
 
-    #[test]
-    #[should_panic(expected = "local pid identity can only be shared by an empty table")]
-    fn local_pid_domain_refuses_to_move_a_resident_table_between_vms() {
-        let owner = table();
-        let mut occupied = table();
-        occupied.spawn(SpawnOpts::default());
-        occupied.share_local_pid_domain_with(&owner);
+        let sibling = ProcessTable::new_in_domain(atoms, owner.identity_domain().clone());
+        assert!(owner.identity_domain().same_vm(sibling.identity_domain()));
     }
 
     // -----------------------------------------------------------------------
@@ -14344,8 +14346,11 @@ mod tests {
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
-        sched_b.share_local_pid_domain_with(&sched_a);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
         let caller = sched_a.spawn(SpawnOpts::default());
         let target = sched_b.spawn(SpawnOpts::default());
         let producer = sched_b.get(&target).unwrap().inbox.producer();

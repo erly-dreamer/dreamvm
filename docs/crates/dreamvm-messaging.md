@@ -93,6 +93,11 @@ capacity. Process-home receive paths bind `ReplyTo` to their VM; a process
 context or `Node` rejects a capability from another VM before routing its
 canonical pid or alias values.
 
+The hidden `ReplyScope` wrapper is purpose-specific vocabulary over the
+runtime's shared `VmIdentityDomain`, not a separate allocation identity.
+Scheduler siblings therefore validate reply capabilities against the same
+domain used by their process and port tables.
+
 `ReplyTo::reply_in_env` is the separate non-suspending path for an unscoped
 capability parsed from a raw gen-call envelope inside an in-scheduler `Env`.
 It rejects the VM-scoped capabilities returned by process-home receive APIs.

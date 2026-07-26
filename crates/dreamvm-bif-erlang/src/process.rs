@@ -17014,9 +17014,11 @@ mod tests {
 
         let atoms = Arc::new(AtomTable::default());
         let mut requester_table = ProcessTable::new(Arc::clone(&atoms));
-        let mut target_table =
-            ProcessTable::with_arc_pid_gen(requester_table.arc_pid_gen(), Arc::clone(&atoms));
-        target_table.share_local_pid_domain_with(&requester_table);
+        let mut target_table = ProcessTable::with_arc_pid_gen_in_domain(
+            requester_table.arc_pid_gen(),
+            Arc::clone(&atoms),
+            requester_table.local_pid_domain(),
+        );
 
         let caller_erl = requester_table.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());

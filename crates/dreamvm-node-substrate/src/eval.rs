@@ -20,11 +20,14 @@
 //! parked VM observes the request promptly.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use dreamvm_messaging::ReplyScope;
 use dreamvm_process::CompletionSender;
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
+use dreamvm_term::{
+    OffHeapTerm, Term as DreamTerm, VmIdentityDomain, VmWireIdentity, next_ref_counter,
+    ref_counter_words,
+};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::{HostOp, SendDest};
@@ -48,30 +51,47 @@ pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
 /// the process table's internal pid identity.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct LiveNodeIdentity(Arc<RwLock<NodeName>>);
+pub struct LiveNodeIdentity(VmIdentityDomain);
 
 impl LiveNodeIdentity {
     /// Start with the process table's current local-node identity.
     #[must_use]
     pub fn new(name: NodeName) -> Self {
-        Self(Arc::new(RwLock::new(name)))
+        Self(VmIdentityDomain::with_wire_identity(VmWireIdentity::new(
+            name, 0,
+        )))
+    }
+
+    /// Observe an existing VM identity through the live-node vocabulary.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_domain(domain: VmIdentityDomain) -> Self {
+        Self(domain)
+    }
+
+    /// Whether two live-node views belong to the same VM.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn same_vm(&self, other: &Self) -> bool {
+        self.0.same_vm(&other.0)
     }
 
     /// Return the VM's current public node name.
     #[must_use]
     pub fn name(&self) -> NodeName {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.wire_identity().node().clone()
     }
 
     /// Publish the node name selected by the VM's distribution service.
     pub fn assign(&self, name: NodeName) {
-        *self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+        self.0.assign_node(name);
+    }
+
+    /// Borrow the canonical VM identity behind this live-node view.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn domain(&self) -> &VmIdentityDomain {
+        &self.0
     }
 }
 
@@ -123,25 +143,11 @@ impl EvalHandle {
         self.ingress.is_closed()
     }
 
-    /// Whether two handles feed the same VM-owned eval registry.
-    ///
-    /// Used by the host facade to scope process handles without exposing the
-    /// registry itself. Every `Scheduler::eval_handle` for one VM clones the
-    /// same registry `Arc`; independent VMs never do.
+    /// Borrow the VM identity shared by this handle's runtime.
     #[doc(hidden)]
-    pub fn shares_vm_ingress_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.pending, &other.pending)
-    }
-
-    /// Return the stable identity of this handle's VM-owned eval registry.
-    ///
-    /// The registry `Arc` remains alive for the lifetime of every handle that
-    /// can return this token, so its address cannot be reused while two tokens
-    /// are compared or hashed. Host facades use the token to keep canonical
-    /// pid values scoped to the VM that minted their process handles.
-    #[doc(hidden)]
-    pub fn vm_ingress_identity(&self) -> *const () {
-        Arc::as_ptr(&self.pending).cast()
+    #[must_use]
+    pub fn vm_identity_domain(&self) -> &VmIdentityDomain {
+        self.live_node.domain()
     }
 
     /// Build a handle from the scheduler's eval wiring. Called by
@@ -167,11 +173,13 @@ impl EvalHandle {
     ) -> Self {
         let node = NodeName::parse(node.as_str())
             .expect("a VM's local node atom is always a validated node name");
+        let live_node = LiveNodeIdentity::from_domain(reply_scope.domain().clone());
+        live_node.assign(node);
         Self::with_live_node(
             ingress,
             cleanup,
             pending,
-            LiveNodeIdentity::new(node),
+            live_node,
             caller,
             notify,
             reply_scope,
@@ -189,6 +197,10 @@ impl EvalHandle {
         notify: Arc<tokio::sync::Notify>,
         reply_scope: ReplyScope,
     ) -> Self {
+        assert!(
+            live_node.domain().same_vm(reply_scope.domain()),
+            "eval live-node and reply capabilities must share one VM identity"
+        );
         Self {
             ingress,
             cleanup,
