@@ -525,6 +525,48 @@ format = "~P"
 args_source = "[<<\"abcdefghi\">>, 3]"
 
 [[input]]
+description = "P: depth 2 ignores bad byte after four printable bytes"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abcd\", 0>>, 2]"
+
+[[input]]
+description = "P: depth 2 keeps long-enough printable prefix before bad byte"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abc\", 0, \"e\">>, 2]"
+
+[[input]]
+description = "P: depth 2 falls back when bad byte has no printable prefix"
+kind = "format"
+format = "~P"
+args_source = "[<<0, \"bcde\">>, 2]"
+
+[[input]]
+description = "P: depth 3 ignores bad byte after eight printable bytes"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abcdefgh\", 0>>, 3]"
+
+[[input]]
+description = "P: depth 3 keeps seven-byte printable prefix before bad byte"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abcdefg\", 0, \"i\">>, 3]"
+
+[[input]]
+description = "P: depth 3 keeps minimum two-byte printable prefix"
+kind = "format"
+format = "~P"
+args_source = "[<<\"ab\", 0, \"defghi\">>, 3]"
+
+[[input]]
+description = "P: depth 3 falls back below two-byte printable prefix"
+kind = "format"
+format = "~P"
+args_source = "[<<\"a\", 0, \"cdefghi\">>, 3]"
+
+[[input]]
 description = "P: one-pair map depth 1 truncates the map"
 kind = "format"
 format = "~P"

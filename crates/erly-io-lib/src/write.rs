@@ -705,15 +705,7 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
         // renders as <<"...">>. Under the default `printable_range` (latin1)
         // each byte is a latin1 codepoint
         // (`io_lib_pretty::printable_bin/5` -> `printable_latin1_bin`).
-        if binary_is_printable(bytes) {
-            let printable_len = if depth > 0 {
-                usize::try_from(depth - 1)
-                    .expect("positive depth has a non-negative remainder")
-                    .saturating_mul(PRINTABLE_BINARY_BYTES_PER_DEPTH)
-                    .min(bytes.len())
-            } else {
-                bytes.len()
-            };
+        if let Some(printable_len) = printable_binary_prefix(bytes, depth) {
             write_quoted_codepoints(
                 out,
                 bytes[..printable_len].iter().map(|byte| u32::from(*byte)),
@@ -729,6 +721,9 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
     let mut d = depth;
     for (i, b) in bytes.iter().enumerate() {
         if d == 1 {
+            if i != 0 && matches!(mode, Mode::Print { .. }) {
+                out.push(',');
+            }
             out.push_str("...");
             out.push_str(">>");
             return;
@@ -854,14 +849,42 @@ fn elements_are_printable(elements: &[Term], range: PrintableRange) -> bool {
         .all(|element| small_int_value(element).is_some_and(printable))
 }
 
-/// `io_lib:printable_latin1_bin/2`: a binary renders as `<<"...">>` under
-/// `~p` only when every byte is a printable latin1 char (each byte is one
-/// latin1 codepoint; no UTF-8 decode under the default latin1 range).
-fn binary_is_printable(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes
+/// The payload prefix `io_lib_pretty:printable_bin0/5` selects for quoted
+/// latin1 rendering, or `None` when the binary must use numeric rendering.
+///
+/// Unlimited printing requires every byte to be printable. At an explicit
+/// depth, OTP inspects at most `4 * (depth - 1)` bytes. A bad byte inside
+/// that window still permits the printable prefix when it contains at least
+/// `depth - 1` bytes; the bad byte itself is never included.
+fn printable_binary_prefix(bytes: &[u8], depth: i32) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if depth < 0 {
+        return bytes
             .iter()
             .all(|byte| is_printable_latin1(u32::from(*byte)))
+            .then_some(bytes.len());
+    }
+    if depth <= 1 {
+        return None;
+    }
+
+    let remaining_depth =
+        usize::try_from(depth - 1).expect("depth above one has a positive remainder");
+    let inspected_len = remaining_depth
+        .saturating_mul(PRINTABLE_BINARY_BYTES_PER_DEPTH)
+        .min(bytes.len());
+    let printable_len = bytes[..inspected_len]
+        .iter()
+        .take_while(|byte| is_printable_latin1(u32::from(**byte)))
+        .count();
+
+    if printable_len == inspected_len || printable_len >= remaining_depth {
+        Some(printable_len)
+    } else {
+        None
+    }
 }
 
 fn small_int_value(t: &Term) -> Option<u32> {

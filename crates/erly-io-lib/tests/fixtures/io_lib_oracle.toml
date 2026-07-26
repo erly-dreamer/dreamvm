@@ -555,6 +555,55 @@ output_hex = "3C3C226162636465666768222E2E2E3E3E"
 args_etf_hex = "836C000000026D0000000961626364656667686961036A"
 
 [[entry]]
+description = "P: depth 2 ignores bad byte after four printable bytes"
+kind = "format"
+format = "~P"
+output_hex = "3C3C2261626364222E2E2E3E3E"
+args_etf_hex = "836C000000026D00000005616263640061026A"
+
+[[entry]]
+description = "P: depth 2 keeps long-enough printable prefix before bad byte"
+kind = "format"
+format = "~P"
+output_hex = "3C3C22616263222E2E2E3E3E"
+args_etf_hex = "836C000000026D00000005616263006561026A"
+
+[[entry]]
+description = "P: depth 2 falls back when bad byte has no printable prefix"
+kind = "format"
+format = "~P"
+output_hex = "3C3C302C2E2E2E3E3E"
+args_etf_hex = "836C000000026D00000005006263646561026A"
+
+[[entry]]
+description = "P: depth 3 ignores bad byte after eight printable bytes"
+kind = "format"
+format = "~P"
+output_hex = "3C3C226162636465666768222E2E2E3E3E"
+args_etf_hex = "836C000000026D0000000961626364656667680061036A"
+
+[[entry]]
+description = "P: depth 3 keeps seven-byte printable prefix before bad byte"
+kind = "format"
+format = "~P"
+output_hex = "3C3C2261626364656667222E2E2E3E3E"
+args_etf_hex = "836C000000026D0000000961626364656667006961036A"
+
+[[entry]]
+description = "P: depth 3 keeps minimum two-byte printable prefix"
+kind = "format"
+format = "~P"
+output_hex = "3C3C226162222E2E2E3E3E"
+args_etf_hex = "836C000000026D0000000961620064656667686961036A"
+
+[[entry]]
+description = "P: depth 3 falls back below two-byte printable prefix"
+kind = "format"
+format = "~P"
+output_hex = "3C3C39372C302C2E2E2E3E3E"
+args_etf_hex = "836C000000026D0000000961006364656667686961036A"
+
+[[entry]]
 description = "P: one-pair map depth 1 truncates the map"
 kind = "format"
 format = "~P"
