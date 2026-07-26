@@ -138,16 +138,24 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   is still a binary: DREAM exposes repacked canonical bytes but retains its
   original root above 64, matching ERTS's otherwise easy-to-miss behavior.
   Rustler's checked subbinary helper and `erlang:binary_part/{2,3}` both use
-  this path.
+  this path. Partial-byte extraction uses the same threshold in bits:
+  `0..=512` copies, while larger values retain their root.
+  `erlang:split_binary/2` accepts those partial bitstrings and applies the rule
+  independently to each half.
   `binary:referenced_byte_size/1` exposes the choice; `binary:copy/1` releases a
-  retained parent deliberately. The unsafe unchecked Rustler method remains
-  declined.
+  retained parent deliberately. Despite its public `binary()` spec,
+  `referenced_byte_size/1` accepts partial bitstrings too, flooring the
+  complete-byte count for a small value. The unsafe unchecked Rustler method
+  remains declined.
 - **Mitigation and proof:** keep same-source stock/shim coverage at
   `0/1/64/65/128`, including nested and unaligned whole-byte views plus the copy
   escape. Keep the BEAM differential projection `{64,1024}` for 64- and
-  65-byte `binary_part` results from a 1024-byte parent. Test patterned content,
-  overflow/bounds errors, source drop, destination copy, matching, and ETF
-  separately so representation parity does not hide a value or lifetime bug.
+  65-byte `binary_part` results from a 1024-byte parent, plus the bit-precise
+  ownership projection
+  `{63,1024,0,1024,1,505,63,1024,1024,64,1024}`. Test patterned
+  content, overflow/bounds errors, source drop, destination copy, matching,
+  and ETF separately so representation parity does not hide a value or
+  lifetime bug.
 - **Authority:** Rustler 0.37.4
   `src/types/binary.rs::Binary::make_subbinary`; pinned OTP
   `erl_nif.c::enif_make_sub_binary`, `erl_bits.c::erts_build_sub_bitstring`,

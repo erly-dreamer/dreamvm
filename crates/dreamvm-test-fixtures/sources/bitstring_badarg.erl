@@ -27,9 +27,12 @@
     binary_to_atom_badarg/1,
     binary_part_badarg/1,
     binary_part_ownership_thresholds/0,
+    binary_module_rejections/1,
     split_empty_prefix_tail_bits/1,
     split_byte_prefix_first/1,
     split_byte_prefix_tail_bits/1,
+    split_error_edges/1,
+    ownership_thresholds/0,
     nibble_pair_builds_byte/2,
     nibble_pair_is_binary/2
 ]).
@@ -71,6 +74,29 @@ binary_part_ownership_thresholds() ->
         binary:referenced_byte_size(Part65)
     }.
 
+classify_binary_only(Fun) ->
+    try _ = Fun(), accepted
+    catch error:Reason -> Reason end.
+
+%% Representative binary-module families continue to reject the partial value.
+%% This guards against accidentally widening unrelated operations when the
+%% bitstring-aware referenced-size primitive is enabled.
+%% OTP 29.0.1: binary_module_rejections(<<160>>) =
+%%   {badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg}
+binary_module_rejections(Bin) ->
+    Tail = make_tail3(Bin),
+    {
+        classify_binary_only(fun() -> binary:copy(Tail) end),
+        classify_binary_only(fun() -> binary:first(Tail) end),
+        classify_binary_only(fun() -> binary:at(Tail, 0) end),
+        classify_binary_only(fun() -> binary:decode_unsigned(Tail) end),
+        classify_binary_only(fun() -> binary:match(Tail, <<0>>) end),
+        classify_binary_only(fun() -> binary:matches(Tail, <<0>>) end),
+        classify_binary_only(fun() -> binary:split(Tail, <<0>>) end),
+        classify_binary_only(fun() -> binary:encode_hex(Tail) end),
+        classify_binary_only(fun() -> binary:part(Tail, 0, 0) end)
+    }.
+
 %% --- split_binary/2 ACCEPTS a sub-byte bitstring (does not badarg) ---
 
 %% split_binary(<<0:3>>, 0) = {<<>>, <<0:3>>}. The first half is the empty
@@ -100,6 +126,53 @@ split_byte_prefix_first(Bin) ->
 split_byte_prefix_tail_bits(Bin) ->
     {_First, Tail} = split_binary(make_tail11(Bin), 1),
     bit_size(Tail).
+
+%% Negative, non-integer, and past-the-complete-byte-bound positions remain
+%% badarg. A non-bitstring subject is rejected before any extraction.
+%% OTP 29.0.1: split_error_edges(<<255,224>>) =
+%%   {badarg,badarg,badarg,badarg}
+split_error_edges(Bin) ->
+    Tail = make_tail11(Bin),
+    {
+        classify_binary_only(fun() -> split_binary(Tail, -1) end),
+        classify_binary_only(fun() -> split_binary(Tail, invalid) end),
+        classify_binary_only(fun() -> split_binary(Tail, 2) end),
+        classify_binary_only(fun() -> split_binary(not_a_bitstring, 0) end)
+    }.
+
+%% --- OTP's 512-bit heap-bits / retained-root boundary ---
+
+%% Return only ordinary integers so the oracle can compare ownership behavior
+%% without needing partial-bitstring term notation. The nested extraction goes
+%% through a large whole-byte value beginning five bits into Parent; its
+%% canonical bytes differ from the retained 1024-byte root.
+%%
+%% OTP 29.0.1:
+%% ownership_thresholds() =
+%%   {63,1024,0,1024,1,505,63,1024,1024,64,1024}
+ownership_thresholds() ->
+    Parent = binary:copy(<<16#A5>>, 1024),
+    <<_:5, Small:511/bitstring, _/bitstring>> = Parent,
+    <<_:5, Large:513/bitstring, _/bitstring>> = Parent,
+    {Empty, Retained} = split_binary(Large, 0),
+    {First, CopiedTail} = split_binary(Large, 1),
+    <<_:5, Repacked:1600/bitstring, _/bitstring>> = Parent,
+    <<_:3, Nested:513/bitstring, _/bitstring>> = Repacked,
+    Part64 = binary_part(Parent, 100, 64),
+    Part65 = binary_part(Parent, 100, 65),
+    {
+        binary:referenced_byte_size(Small),
+        binary:referenced_byte_size(Large),
+        binary:referenced_byte_size(Empty),
+        binary:referenced_byte_size(Retained),
+        binary:referenced_byte_size(First),
+        bit_size(CopiedTail),
+        binary:referenced_byte_size(CopiedTail),
+        binary:referenced_byte_size(Repacked),
+        binary:referenced_byte_size(Nested),
+        binary:referenced_byte_size(Part64),
+        binary:referenced_byte_size(Part65)
+    }.
 
 %% --- The decode_hex construct mechanism (the headline) ---
 

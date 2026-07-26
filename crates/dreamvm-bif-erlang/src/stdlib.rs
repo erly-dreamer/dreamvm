@@ -6465,61 +6465,47 @@ pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception
 // erlang:split_binary/2 -- split a binary at a byte position
 // ---------------------------------------------------------------------------
 
-/// `erlang:split_binary(Bin, Pos)` -- split `Bin` at byte offset `Pos`,
-/// returning `{Part1, Part2}` where `Part1 = binary_part(Bin, 0, Pos)` and
-/// `Part2 = binary_part(Bin, Pos, byte_size(Bin) - Pos)`.
+/// `erlang:split_binary(Bitstring, Pos)` -- split a bitstring at byte offset
+/// `Pos`. The first result contains `Pos` whole bytes; the second contains all
+/// remaining bits and may therefore have a partial final byte.
 ///
-/// `Pos` must be in `0..=byte_size(Bin)`. `Pos = 0` gives `{<<>>, Bin}`;
-/// `Pos = byte_size(Bin)` gives `{Bin, <<>>}`.
+/// `Pos` must be in `0..=bit_size(Bitstring) div 8`. Unlike `binary_part/3`,
+/// OTP intentionally accepts partial-byte bitstrings here. Both results apply
+/// OTP's 512-bit small-copy threshold independently.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::split_binary/2` (NIF stub);
-/// `bif erlang:split_binary/2` in `bif.tab:143`.
+/// `erts/emulator/beam/binary.c::split_binary_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "split_binary", arity = 2, cost = 1)]
 pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
+    // OTP checks the subject before converting the position
+    // (`is_bitstring(ARG1) && term_to_Uint(ARG2, ...)`).
+    let bit_len = bin
+        .bit_size()
+        .and_then(|bits| usize::try_from(bits).ok())
+        .ok_or_else(Exception::badarg_no_interner)?;
     let pos_i = match pos.view() {
-        ReprView::Int(n) if n >= 0 => n as u64,
+        ReprView::Int(n) if n >= 0 => {
+            usize::try_from(n).map_err(|_| Exception::badarg_no_interner())?
+        }
+        ReprView::BigInt(n) => {
+            use num_traits::ToPrimitive;
+            n.to_usize().ok_or_else(Exception::badarg_no_interner)?
+        }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match bin.view() {
-        // Byte-aligned fast path: both halves are whole-byte binaries.
-        ReprView::Binary(bytes) => {
-            if pos_i > bytes.len() as u64 {
-                return Err(Exception::badarg_no_interner());
-            }
-            let split = pos_i as usize;
-            let first = Term::binary(bytes[..split].to_vec());
-            let second = Term::binary(bytes[split..].to_vec());
-            Ok(Term::tuple(vec![first, second]))
-        }
-        // Sub-byte bitstring. OTP's `split_binary/2` accepts any bitstring:
-        // `Pos` is a *byte* offset, valid when `Pos <= bit_size div 8` (floor),
-        // and the *second* half carries the remaining bits, which may be
-        // sub-byte. The first half is always whole bytes (byte-aligned).
-        // OTP source: `erts/emulator/beam/binary.c::split_binary_2` (line 488:
-        // `split_at <= (size / 8)`; `erts_build_sub_bitstring` for each half).
-        // Probed (29.0.1): split_binary(<<5:4>>, 0) = {<<>>, <<5:4>>};
-        // split_binary(<<5:4>>, 1) = badarg;
-        // split_binary(<<255,3:4>>, 1) = {<<255>>, <<3:4>>}.
-        ReprView::BitBinary(bb) => {
-            let bit_len = bb.bit_len();
-            // Floor division: `Pos` counts whole bytes available in the value.
-            if pos_i > bit_len / 8 {
-                return Err(Exception::badarg_no_interner());
-            }
-            let split_bits = pos_i * 8;
-            // Normalise the view to an offset-0 buffer once; both halves index
-            // into the same shared backing bytes (Arc clone, no copy).
-            let (canonical, _tail) = bb.to_canonical_bytes();
-            let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(canonical);
-            // First half: whole bytes -> demotes to Repr::Binary.
-            let first = Term::bitstring(std::sync::Arc::clone(&shared), 0, split_bits);
-            // Second half: the remaining bits (sub-byte when bit_len is not a
-            // multiple of 8 and the split leaves a partial tail).
-            let second = Term::bitstring(shared, split_bits, bit_len - split_bits);
-            Ok(Term::tuple(vec![first, second]))
-        }
-        _ => Err(Exception::badarg_no_interner()),
+    if pos_i > bit_len / 8 {
+        return Err(Exception::badarg_no_interner());
     }
+    let split_bits = pos_i
+        .checked_mul(8)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let first = bin
+        .bitstring_subrange(0, split_bits)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let second = bin
+        .bitstring_subrange(split_bits, bit_len - split_bits)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    Ok(Term::tuple(vec![first, second]))
 }
 
 // ---------------------------------------------------------------------------
@@ -10407,5 +10393,105 @@ mod bitstring_size_bif_tests {
         // (bit_size 12, floor(12/8) = 1, so Pos=2 is out of range).
         let s = sub_byte(&[0xFF, 0x30], 0, 12);
         assert!(super::bif_split_binary_2_inner(s, Term::int(2)).is_err());
+    }
+
+    #[test]
+    fn split_partial_applies_the_copy_boundary_to_each_half_independently() {
+        let parent = Term::binary(vec![0xA5; 1024]);
+
+        for (tail_bits, expected_refsize) in [(511, 63), (512, 64), (513, 1024)] {
+            let source = parent
+                .bitstring_subrange(5, 8 + tail_bits)
+                .expect("valid retained partial source");
+            let (first, second) =
+                tuple_parts(super::bif_split_binary_2_inner(source, Term::int(1)).unwrap());
+            assert_eq!(first.bit_size(), Some(8));
+            assert_eq!(first.bitstring_referenced_byte_size(), Some(1));
+            assert_eq!(second.bit_size(), Some(tail_bits as u64));
+            assert_eq!(
+                second.bitstring_referenced_byte_size(),
+                Some(expected_refsize)
+            );
+        }
+
+        let source = parent
+            .bitstring_subrange(5, 1041)
+            .expect("valid retained partial source");
+        let (small_first, large_second) =
+            tuple_parts(super::bif_split_binary_2_inner(source.clone(), Term::int(64)).unwrap());
+        assert_eq!(small_first.bit_size(), Some(512));
+        assert_eq!(small_first.bitstring_referenced_byte_size(), Some(64));
+        assert_eq!(large_second.bit_size(), Some(529));
+        assert_eq!(large_second.bitstring_referenced_byte_size(), Some(1024));
+
+        let (large_first, large_second) =
+            tuple_parts(super::bif_split_binary_2_inner(source, Term::int(65)).unwrap());
+        assert_eq!(large_first.bit_size(), Some(520));
+        assert_eq!(large_first.bitstring_referenced_byte_size(), Some(1024));
+        assert_eq!(large_second.bit_size(), Some(521));
+        assert_eq!(large_second.bitstring_referenced_byte_size(), Some(1024));
+    }
+
+    #[test]
+    fn split_small_exact_binary_halves_release_the_source_allocation() {
+        let backing: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let source = Term::try_bitstring(Arc::clone(&backing), 0, 24).expect("valid binary source");
+        assert_eq!(Arc::strong_count(&backing), 2);
+
+        let (first, second) =
+            tuple_parts(super::bif_split_binary_2_inner(source, Term::int(1)).unwrap());
+        assert_eq!(first.as_binary(), Some(&[1][..]));
+        assert_eq!(second.as_binary(), Some(&[2, 3][..]));
+        assert_eq!(
+            Arc::strong_count(&backing),
+            1,
+            "both small extracted halves must own independent storage"
+        );
+    }
+
+    #[test]
+    fn split_nested_unaligned_partial_survives_original_source_drop() {
+        let root: Arc<[u8]> = Arc::from(vec![0xA5; 1024]);
+        let weak_root = Arc::downgrade(&root);
+        let repacked =
+            Term::try_bitstring(Arc::clone(&root), 5, 1600).expect("valid unaligned binary");
+        let nested = repacked
+            .bitstring_subrange(3, 1041)
+            .expect("valid nested partial source");
+        drop(repacked);
+        drop(root);
+
+        let (first, second) =
+            tuple_parts(super::bif_split_binary_2_inner(nested, Term::int(65)).unwrap());
+        assert_eq!(first.bitstring_referenced_byte_size(), Some(1024));
+        assert_eq!(second.bitstring_referenced_byte_size(), Some(1024));
+        assert_eq!(first.as_binary().map(<[u8]>::len), Some(65));
+        assert_eq!(second.bit_size(), Some(521));
+        assert!(weak_root.upgrade().is_some());
+
+        drop(first);
+        drop(second);
+        assert!(
+            weak_root.upgrade().is_none(),
+            "split results must be the last owners of the original root"
+        );
+    }
+
+    #[test]
+    fn split_partial_rejects_malformed_and_out_of_range_positions() {
+        let partial = sub_byte(&[0xFF, 0x30], 0, 12);
+        assert!(super::bif_split_binary_2_inner(partial.clone(), Term::int(-1)).is_err());
+        assert!(
+            super::bif_split_binary_2_inner(partial.clone(), Term::atom("bad".parse().unwrap()))
+                .is_err()
+        );
+        assert!(super::bif_split_binary_2_inner(partial, Term::int(2)).is_err());
+        assert!(
+            super::bif_split_binary_2_inner(
+                Term::atom("not_a_bitstring".parse().unwrap()),
+                Term::int(0)
+            )
+            .is_err()
+        );
     }
 }

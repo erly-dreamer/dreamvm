@@ -1,8 +1,8 @@
 # Offset-sharing byte-aligned sub-binaries
 
-Status: shared-window substrate, Rustler checked sub-binaries, and
-`binary:part/2,3` adoption implemented; `split_binary/2`, partial-byte
-ownership, and performance measurement remain.
+Status: shared-window substrate, Rustler checked sub-binaries,
+`binary:part/2,3`, `split_binary/2`, and partial-byte ownership implemented;
+performance measurement remains.
 
 ## Current representation
 
@@ -10,16 +10,17 @@ ownership, and performance measurement remain.
 sending, and starting a binary match retain the exact byte window and shared
 owner without teaching value consumers about backing offsets.
 
-`BitBinary` already represents a bit offset and bit length over shared backing,
-but it is reserved for values whose length is not divisible by eight. A BEAM
-binary is defined by its value length, not its backing offset, so using
+`BitBinary` represents a bit offset and bit length over shared backing plus an
+earlier retained root when unaligned repacking separates value bytes from
+ownership. It is reserved for values whose length is not divisible by eight.
+A BEAM binary is defined by its value length, not its backing offset, so using
 `BitBinary` for a whole-byte-length slice would give `is_binary/1` the wrong
 answer.
 
 `Term::bitstring` and `Term::binary_subrange` handle whole-byte-length values
 as follows:
 
-- a view spanning the complete allocation reuses the `Arc`;
+- a fresh value spanning the complete allocation may reuse the `Arc`;
 - an aligned view through 64 bytes copies into independent small storage;
 - a larger aligned view clones the `Arc` and records its byte window; and
 - an unaligned view is repacked into offset-zero value bytes, releases its
@@ -49,9 +50,9 @@ binary throughout `ReprView`, comparison, hashing, ETF, BIFs, NIF codecs, ETS,
 messages, and binary matching. Callers that only need bytes should continue to
 receive a slice rather than learning about backing offsets.
 
-Rustler's checked `Binary::make_subbinary`, byte-aligned match tails, and
-`binary:part/2,3` use the window. `split_binary/2` has not yet been routed
-through it. A partial-byte result still uses `BitBinary`.
+Rustler's checked `Binary::make_subbinary`, byte-aligned match tails,
+`binary:part/2,3`, and `split_binary/2` use the window. Partial-byte extraction
+uses the same 512-bit threshold and retains the original root above it.
 
 ## Observable behavior
 
@@ -78,12 +79,11 @@ The implementation must preserve:
 
 ## Measurement
 
-Measure the remaining call-site adoption on workloads where the copy is
-visible:
+Measure the landed call sites on workloads where the copy is visible:
 
 - repeated parsing of a large binary into byte-aligned fields;
-- `binary:part` and `split_binary` over a large source, attributing the landed
-  `binary:part` path separately from the remaining split adoption;
+- `binary:part` and `split_binary` over a large source, attributing the two
+  call paths separately;
 - fan-out of extracted slices to several processes; and
 - a retention case where a small slice keeps a large parent allocation alive.
 

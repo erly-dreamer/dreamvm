@@ -2466,18 +2466,21 @@ scheduled = true
 # Sub-byte tails are extracted from binary inputs. Each function passes the tail across a call
 # boundary so the OTP 29 compiler cannot constant-fold the BIF calls.
 #
-# `is_bitstring` on the byte-aligned control input drives the {bif,
-# is_bitstring, ...} opcode path (the compiler knows the sub-byte tail IS a
-# bitstring and folds is_bitstring to {atom, true}; it cannot fold it for a
-# plain binary input whose type annotation is is_binary-guarded only).
+# `is_bitstring` on the byte-aligned control input drives the direct BIF
+# instruction. The partial-value case goes through an opaque `apply/3` helper,
+# because otherwise OTP 29 erlc proves the extracted tail is a bitstring and
+# folds the result to `true` before either runtime sees it.
 #
 # Verified against OTP 29.0.1 (erl -noshell, mis exec):
 #   bitstring_predicates:tail_bit_size_3(<<160>>)   = 3
 #   bitstring_predicates:tail_byte_size_3(<<160>>)  = 1
+#   bitstring_predicates:tail_size_3(<<160>>)       = 0
+#   bitstring_predicates:tail_is_bitstring_3(<<160>>) = true
 #   bitstring_predicates:tail_is_binary_3(<<160>>)  = false
 #   bitstring_predicates:tail_bit_size_7(<<200,255>>) = 7
 #   bitstring_predicates:tail_byte_size_7(<<200,255>>) = 1
 #   bitstring_predicates:tail_is_binary_7(<<200,255>>) = false
+#   bitstring_predicates:tail_size_9(<<200,255>>)   = 1
 #   bitstring_predicates:whole_bit_size(<<255>>)    = 8
 #   bitstring_predicates:whole_byte_size(<<255>>)   = 1
 #   bitstring_predicates:whole_is_binary(<<255>>)   = true
@@ -2503,6 +2506,21 @@ fixture = "bitstring_predicates"
 function = "tail_byte_size_3"
 args = ["<<160>>"]
 expected_value = "1"
+
+[[entries]]
+name = "bitstring_predicates_tail_size_3"
+fixture = "bitstring_predicates"
+function = "tail_size_3"
+args = ["<<160>>"]
+expected_value = "0"
+
+[[entries]]
+name = "bitstring_predicates_tail_is_bitstring_3"
+fixture = "bitstring_predicates"
+function = "tail_is_bitstring_3"
+args = ["<<160>>"]
+expected_value = "true"
+scheduled = true
 
 [[entries]]
 name = "bitstring_predicates_tail_is_binary_3"
@@ -2531,6 +2549,13 @@ fixture = "bitstring_predicates"
 function = "tail_is_binary_7"
 args = ["<<200,255>>"]
 expected_value = "false"
+
+[[entries]]
+name = "bitstring_predicates_tail_size_9"
+fixture = "bitstring_predicates"
+function = "tail_size_9"
+args = ["<<200,255>>"]
+expected_value = "1"
 
 [[entries]]
 name = "bitstring_predicates_whole_bit_size"
@@ -2579,9 +2604,15 @@ expected_value = "true"
 #   bitstring_badarg:binary_to_atom_badarg(<<160>>)        = badarg
 #   bitstring_badarg:binary_part_badarg(<<160>>)           = badarg
 #   bitstring_badarg:binary_part_ownership_thresholds()    = {64,1024}
+#   bitstring_badarg:binary_module_rejections(<<160>>)     =
+#     {badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg}
 #   bitstring_badarg:split_empty_prefix_tail_bits(<<160>>) = 3
 #   bitstring_badarg:split_byte_prefix_first(<<255,224>>)  = true
 #   bitstring_badarg:split_byte_prefix_tail_bits(<<255,224>>) = 3
+#   bitstring_badarg:split_error_edges(<<255,224>>) =
+#     {badarg,badarg,badarg,badarg}
+#   bitstring_badarg:ownership_thresholds() =
+#     {63,1024,0,1024,1,505,63,1024,1024,64,1024}
 #   bitstring_badarg:nibble_pair_builds_byte(6, 6)         = <<102>>  (<<"f">>)
 #   bitstring_badarg:nibble_pair_is_binary(6, 6)           = true
 #
@@ -2629,6 +2660,14 @@ expected_value = "{64,1024}"
 scheduled = true
 
 [[entries]]
+name = "bitstring_badarg_binary_module_rejections"
+fixture = "bitstring_badarg"
+function = "binary_module_rejections"
+args = ["<<160>>"]
+expected_value = "{badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg}"
+scheduled = true
+
+[[entries]]
 name = "bitstring_badarg_split_empty_prefix_tail_bits"
 fixture = "bitstring_badarg"
 function = "split_empty_prefix_tail_bits"
@@ -2648,6 +2687,22 @@ fixture = "bitstring_badarg"
 function = "split_byte_prefix_tail_bits"
 args = ["<<255,224>>"]
 expected_value = "3"
+
+[[entries]]
+name = "bitstring_badarg_split_error_edges"
+fixture = "bitstring_badarg"
+function = "split_error_edges"
+args = ["<<255,224>>"]
+expected_value = "{badarg,badarg,badarg,badarg}"
+scheduled = true
+
+[[entries]]
+name = "bitstring_badarg_ownership_thresholds"
+fixture = "bitstring_badarg"
+function = "ownership_thresholds"
+args = []
+expected_value = "{63,1024,0,1024,1,505,63,1024,1024,64,1024}"
+scheduled = true
 
 [[entries]]
 name = "bitstring_badarg_nibble_pair_builds_byte"

@@ -1263,7 +1263,7 @@ impl Term {
         bit_offset: u64,
         bit_len: u64,
         retained_root: Option<Arc<[u8]>>,
-        copy_small_partial: bool,
+        copy_small_extraction: bool,
     ) -> Result<Term, crate::BitstringBoundsError> {
         // u128 avoids overflow in both the requested end and backing bit size.
         let requested_end = u128::from(bit_offset) + u128::from(bit_len);
@@ -1282,7 +1282,12 @@ impl Term {
                 let end = start
                     .checked_add((bit_len / 8) as usize)
                     .expect("validated byte-aligned bitstring range must not overflow");
-                BinaryData::from_arc_range_with_retained(data, start, end - start, retained_root)
+                let byte_len = end - start;
+                if copy_small_extraction && byte_len <= ON_HEAP_BINARY_LIMIT {
+                    BinaryData::from_vec(data[start..end].to_vec())
+                } else {
+                    BinaryData::from_arc_range_with_retained(data, start, byte_len, retained_root)
+                }
             } else {
                 let byte_len = (bit_len / 8) as usize;
                 let retained_root = (byte_len > ON_HEAP_BINARY_LIMIT)
@@ -1302,7 +1307,7 @@ impl Term {
             // right-sized allocation; extraction always produces an
             // independent allocation, including for a whole-value subrange.
             let value_bytes = bit_len.div_ceil(8) as usize;
-            let (data, bit_offset) = if !copy_small_partial
+            let (data, bit_offset) = if !copy_small_extraction
                 && bit_offset == 0
                 && data.len() == value_bytes
                 && retained_root.is_none()
@@ -7545,6 +7550,25 @@ mod tests {
         assert_eq!(
             large.as_bit_binary().unwrap().to_canonical_bytes().0.len(),
             65
+        );
+    }
+
+    #[test]
+    fn exact_small_binary_bitstring_subrange_releases_its_source() {
+        let backing: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let source = Term::try_bitstring(Arc::clone(&backing), 0, 24).expect("valid binary source");
+        assert_eq!(Arc::strong_count(&backing), 2);
+
+        let extracted = source
+            .bitstring_subrange(0, 24)
+            .expect("valid whole-value extraction");
+        drop(source);
+
+        assert_eq!(extracted.as_binary(), Some(&[1, 2, 3][..]));
+        assert_eq!(
+            Arc::strong_count(&backing),
+            1,
+            "an exact small extraction must not retain its source allocation"
         );
     }
 

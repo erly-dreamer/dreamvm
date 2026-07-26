@@ -1396,16 +1396,20 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
 // `binary_referenced_byte_size_1` (~line 2508):
 //   For a sub-binary: returns the `orig_size` of the underlying refc binary.
 //   For a heap binary: returns `BYTE_SIZE(size)` (the binary's own byte size).
-//   Non-binary argument: badarg.
+//   Non-bitstring argument: badarg. Although the public Erlang type spec says
+//   `binary()`, the BIF intentionally accepts partial-byte bitstrings too.
 //
 // DREAM retains the same distinction with a private window over `Arc<[u8]>`:
 // small extracted values own their bytes, while large sub-binaries retain the
 // root allocation.
 
-/// `binary:referenced_byte_size(Binary) -> non_neg_integer()`.
+/// `binary:referenced_byte_size(Bitstring) -> non_neg_integer()`.
 ///
-/// For an ordinary or small extracted binary, returns `byte_size(Binary)`.
-/// For a large sub-binary, returns the backing allocation's byte size.
+/// For an ordinary binary, returns its byte size. For a small extracted
+/// partial-byte value, returns the complete-byte count (flooring the final
+/// partial byte). A large sub-bitstring returns its backing allocation's byte
+/// size. This partial-byte behavior is source-confirmed even though OTP's
+/// public `binary()` spec does not advertise it.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_referenced_byte_size_1` (~line 2508).
@@ -1413,7 +1417,7 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
 #[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
 pub fn bif_binary_referenced_byte_size_1(binary: Term) -> Result<Term, Exception> {
     binary
-        .binary_referenced_byte_size()
+        .bitstring_referenced_byte_size()
         .map(|size| Term::int(size as i64))
         .ok_or_else(Exception::badarg_no_interner)
 }
@@ -2205,11 +2209,11 @@ mod tests {
         assert_eq!(result, Term::int(0));
     }
 
-    /// Non-binary is badarg.
+    /// Non-bitstring is badarg.
     ///
     /// OTP: `is_not_bitstring(BIF_ARG_1)` -> `BIF_ERROR(BIF_P, BADARG)`.
     #[test]
-    fn referenced_byte_size_non_binary_is_badarg() {
+    fn referenced_byte_size_non_bitstring_is_badarg() {
         assert!(bif_binary_referenced_byte_size_1_inner(Term::int(42)).is_err());
     }
 
@@ -2236,6 +2240,33 @@ mod tests {
         assert_eq!(
             bif_binary_referenced_byte_size_1_inner(small).unwrap(),
             Term::int(64)
+        );
+    }
+
+    #[test]
+    fn referenced_byte_size_accepts_partial_bitstrings_at_the_otp_threshold() {
+        let parent = Term::binary(vec![0xA5; 1024]);
+        let small = parent
+            .bitstring_subrange(5, 511)
+            .expect("valid small bit range");
+        let boundary = parent
+            .bitstring_subrange(5, 512)
+            .expect("valid boundary range");
+        let large = parent
+            .bitstring_subrange(5, 513)
+            .expect("valid large bit range");
+
+        assert_eq!(
+            bif_binary_referenced_byte_size_1_inner(small).unwrap(),
+            Term::int(63)
+        );
+        assert_eq!(
+            bif_binary_referenced_byte_size_1_inner(boundary).unwrap(),
+            Term::int(64)
+        );
+        assert_eq!(
+            bif_binary_referenced_byte_size_1_inner(large).unwrap(),
+            Term::int(1024)
         );
     }
 }

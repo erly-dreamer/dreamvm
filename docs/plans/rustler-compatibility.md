@@ -78,8 +78,11 @@ own plans.
     through OTP's 512-bit threshold copy into independent right-sized backing,
     while larger and nested results retain the original root through
     unaligned extraction, rematching, cloning, and destination copies.
-  - [ ] Route the partial-bitstring BIFs and Rustler input differentials
-    through the substrate before claiming parity.
+  - [x] Route `binary:referenced_byte_size/1` and `erlang:split_binary/2`
+    through the substrate, with canonical pinned-OTP ownership, predicate,
+    binary-only rejection, and error differentials.
+  - [ ] Add the Rustler typed-`Binary` partial-input differential before
+    claiming the certification checkpoint complete.
 
 ### R0 — macro and differential foundation
 

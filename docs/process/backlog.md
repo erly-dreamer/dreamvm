@@ -312,17 +312,10 @@ alone.
   liveness source exists. A prior resume-instruction approximation omitted
   roots and caused a use-after-free. The contract is in the
   [`dreamvm-gc` scope](../crates/dreamvm-gc.md).
-- Route `split_binary` through the term layer's checked shared-window subrange
-  now used by Rustler `Binary::make_subbinary` and `binary:part`, then benchmark
-  repeated parsing and the retained-parent memory tradeoff. Keep OTP's
-  through-64-byte copy threshold and `binary:copy/1` escape exact.
-- Complete `binary:referenced_byte_size/1` for partial-byte bitstrings. OTP
-  accepts every bitstring and reports either its heap-bit size or retained
-  `BinRef` allocation. DREAM's checked term substrate now copies extracted
-  partial values through 512 bits and retains the original root above that
-  threshold, but the BIF still accepts only whole-byte binaries. Route it
-  through the substrate and close the pinned-OTP differential before claiming
-  parity.
+- Benchmark `binary:part`, `split_binary`, and repeated parsing over the landed
+  checked shared-window substrate. Measure both avoided copies and the
+  retained-parent memory tradeoff while keeping OTP's through-512-bit copy
+  threshold and `binary:copy/1` escape exact.
 - Reconfirm the process inbox hot path with
   `dreamvm-process/benches/inbox_recv.rs`; add real-BEAM arrival-order fixtures
   only where the existing signal-order coverage is insufficient.

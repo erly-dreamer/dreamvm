@@ -126,7 +126,7 @@ owned by code-loading seams: imports are active before `on_load`, successful
 callbacks and delete flip the staging table, failed callbacks leave their stubs
 for the next unrelated flip, and purge does not flip or erase entries.
 
-### Binary extraction ownership
+### Bitstring extraction ownership
 
 `erlang:binary_part/{2,3}` and its `binary:part/{2,3}` wrapper accept only
 whole-byte binaries and return a checked window through
@@ -135,6 +135,15 @@ larger results retain the source allocation. This matches OTP's
 `erts_build_sub_bitstring` boundary and is observable through
 `binary:referenced_byte_size/1`. Bounds, negative-length handling, and
 partial-byte input rejection remain the ordinary OTP `badarg` contract.
+
+`erlang:split_binary/2` follows OTP's broader C BIF contract: its subject may
+be any bitstring, its byte position is bounded by `bit_size div 8`, and the
+second result keeps any partial final byte. Each half independently copies
+through 512 bits and retains the original root above that threshold.
+`binary:referenced_byte_size/1` accepts the same bitstring superset: a small
+partial value reports its complete-byte count (floor), while a large value
+reports the retained allocation. Other `binary` module operations remain
+whole-byte-only.
 
 ## VM-scoped state
 

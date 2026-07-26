@@ -85,6 +85,9 @@ buffer may become an ordinary binary or a `BitBinary`; there is no special
   values.
 - Formatting writes full bytes followed by `Value:Bits` for a partial final
   byte.
+- `binary:referenced_byte_size/1` accepts every bitstring despite OTP's public
+  `binary()` type spec. Small partial values report `bit_size div 8`; larger
+  values report their retained root allocation.
 
 The primary differential fixtures are `bin_match_bits`,
 `bin_construct_bits`, `bitstring_predicates`, and `bitstring_badarg`. They
@@ -131,13 +134,14 @@ relative to the current value and keep the original root above the threshold.
 `Term::bitstring_subrange` applies the same rule at bit precision: through 512
 bits it releases the parent, and above 512 bits it retains the original root
 across nested extraction, unaligned whole-byte repacking, re-matching, clone,
-detach, and destination copy. The term-level referenced-size projection now
-has a separate bitstring-wide form, but the BEAM BIF still calls the
-whole-byte-only form until the separate BIF-parity slice lands.
+detach, and destination copy.
 
-`binary:part` uses the checked byte subrange API, with pinned-OTP differential
-coverage for the 64/65-byte ownership boundary. Remaining work is routing
-partial `binary:referenced_byte_size/1` and `split_binary/2` through the
-bit-precise substrate, adding their differentials, and measuring both avoided
-copies and the cost of a long-lived view retaining a large parent. The
-value-level rule remains: every bitstring with a whole-byte length is a binary.
+`binary:part` uses the checked byte subrange API.
+`erlang:split_binary/2` uses the checked bit subrange API so its two results
+apply the threshold independently, and `binary:referenced_byte_size/1` exposes
+the result for both binary and partial-byte values. Pinned-OTP differentials
+cover the 511/512/513-bit boundary, nested unaligned retention, split errors,
+predicate behavior, and unchanged rejection by other binary-only operations.
+Remaining work here is measuring both avoided copies and the cost of a
+long-lived view retaining a large parent. The value-level rule remains: every
+bitstring with a whole-byte length is a binary.
