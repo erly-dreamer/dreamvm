@@ -144,21 +144,22 @@ discarded non-finite encode does not by itself veto a callback that returns
 
 ## Know the current execution boundary
 
-Serde conversion is supported in ordinary and dirty Rustler-compatible NIFs.
-Dirty calls detach argv and run conversion in a worker-local term arena, so
-strings, numbers, binaries, atom-bearing structs/enums, and containers work
-normally. Atom creation and existing lookup borrow a call-bounded capability
-for the selected VM; no ambient or process capability enters the worker.
+Serde conversion is supported in ordinary, dirty, and initialization
+Rustler-compatible Envs. Dirty calls detach argv and run conversion in a
+worker-local term arena, so strings, numbers, binaries, atom-bearing
+structs/enums, and containers work normally. Atom creation and existing lookup
+borrow a call-bounded capability for the selected VM; no ambient VM or process
+table enters the worker.
 
-The direct `from_term` and `to_term` functions can also use the initialization
-`Env` passed to a Rustler load callback when the selected conversion does not
-ask the environment to create or look up an atom. A binary round trip is part
-of the stock/shim check; numbers, binaries, and containers of those values use
-the same path. Decoding an already-present boolean, `nil`, or unit-variant atom
-does not need an environment lookup. Encoding `None`/unit and converting named
-struct or enum forms does, and DREAM's initialization `Env` has no ordinary
-process atom-admission capability. Keep those application-data conversions in
-a normal NIF.
+The direct `from_term` and `to_term` functions can use the initialization
+`Env` passed to a Rustler load callback, including shapes whose Serde
+representation contains atoms such as `Result`, named structs, and enums. OTP
+binds this callback to the real process that called `load_nif/2`; DREAM gives
+the private initialization arena a narrow view of that caller and VM rather
+than fabricating an identity. The stock/shim check covers an atom-bearing
+`Result` round trip during load. As in any NIF context, creating atoms is
+permanent VM state, so keep unbounded or untrusted names out of Serde field and
+variant vocabulary.
 
 ## If you need the machinery
 

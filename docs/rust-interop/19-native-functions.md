@@ -330,8 +330,10 @@ load/upgrade" and no defined supported behavior. Rustler 0.37 exposes no
 upgrade callback. DREAM contains the constructor panic and records the attempt
 as a sticky initialization violation, so catching it cannot make DREAM's load
 commit; the load is vetoed and no candidate types are published. A callback may
-use the exact `load_info`, `Env::register`, and `schedule::consume_timeslice`;
-do not rely on other `Env` verbs. As on stock BEAM, side effects performed by
+use the exact `load_info`, `Env::register`, caller/local-pid inspection, atom
+creation and lookup, `Env::whereis_pid`, `Env::send`, `Env::make_ref`,
+`Env::error_tuple`, portable ETF conversion, Serde conversion, and
+`schedule::consume_timeslice`. As on stock BEAM, side effects performed by
 callback code outside the registration transaction cannot be rolled back.
 Destructor/down execution, resource monitors, and resource-backed binary
 aliasing remain unavailable. Callback execution will
@@ -736,12 +738,45 @@ This grants observation, not general process authority. A dirty worker never
 borrows DREAM's process table or the normal call's mutable environment. The
 separate `Env::send` capability submits one typed operation back to the
 caller's scheduler; it does not turn the read service into a general effect
-handle. Module-load callbacks have no caller, process-query, or send
-capability, and reject before invoking the message encoder.
+handle.
+
+### Use the process environment during module load
+
+Rustler's optional `load` callback is process-bound too. OTP runs it with the
+real process that called `load_nif/2`, and DREAM preserves that behavior:
+
+```rust
+fn load(env: rustler::Env<'_>, owner: rustler::Term<'_>) -> bool {
+    let caller = env.pid();
+    let Some(owner) = env.whereis_pid(owner) else {
+        return false;
+    };
+
+    caller.clone().is_alive(env)
+        && env.send(&owner, ("native_loaded", caller)).is_ok()
+}
+
+rustler::init!("Elixir.MyApp.Native", load = load);
+```
+
+The callback uses a private term arena plus a narrow view of the caller's VM.
+It can create and look up atoms, encode/decode local pids, inspect liveness,
+resolve a local process name, send to a local pid, create references and error
+tuples, and use portable ETF or Serde conversion. It does not receive DREAM's
+general process environment, process table, or an ambient "current VM."
+
+This distinction matters for lifecycle code: resource destructors and
+resource-`down` callbacks use an OTP-created environment that is not attached
+to a real application process. DREAM does not treat support for load callbacks
+as support for those callbacks. Also remember that registration is
+transactional but BEAM side effects are not. If the example sends its message
+and then returns `false` or panics, the candidate native registration rolls
+back, but the already-delivered message remains delivered.
 
 ### Send a message to a local process
 
-Use `Env::send` when a normal or dirty Rustler NIF already has a `LocalPid`:
+Use `Env::send` when a normal or dirty Rustler NIF—or its module-load
+callback—already has a `LocalPid`:
 
 ```rust
 #[rustler::nif]
@@ -783,8 +818,9 @@ arena, detach the message, and wait for the caller's scheduler to apply the
 same admission, tracing, delivery, and wakeup path as a normal call. The
 admitted dirty body still runs to completion after caller death, but a send
 attempted after that caller begins exiting returns `SendError`. Initialization
-remains gated because it has no real caller; the capability check happens
-before application encoder side effects.
+uses the same executor with the real `load_nif/2` caller. A retained pid from
+another in-process DREAM VM is rejected before application encoder side
+effects in every environment.
 
 ### Find a local process by name or pid
 
@@ -812,8 +848,8 @@ Rustler 0.37.4 has one surprising edge: it recognizes a remote pid as a pid,
 then unwraps decoding it as `LocalPid`. That panic reaches callers as
 `error:nif_panicked`; DREAM preserves the behavior for source compatibility
 rather than turning it into `nil`. Reject remote pids before this helper when
-they can come from untrusted input. DREAM supports this lookup from normal and
-admitted dirty NIF Envs; module-load environments have no process view.
+they can come from untrusted input. DREAM supports this lookup from normal,
+admitted dirty, and module-load NIF Envs.
 
 ### Create a reference for a reply tag
 
@@ -841,10 +877,10 @@ returned to the caller remains an ordinary reference after the Rust handle is
 gone. Rustler's operation requires an `Env`, not a caller pid. DREAM wires
 reference minting for ordinary calls, dirty calls, and module load callbacks.
 A dirty call borrows the exact VM's narrow mint only inside its worker arena.
-The load callback receives the same kind of narrow VM service rather than a
-fabricated process or atom capability. The reference and its Rust term handle
-remain inside either private arena; the lifetime prevents the handle from
-escaping.
+The load callback's narrow capability is bound to its real caller and exact VM;
+it does not fabricate a process or use an ambient VM accessor. The reference
+and its Rust term handle remain inside either private arena; the lifetime
+prevents the handle from escaping.
 
 ### Know the current Rustler limits
 
@@ -861,12 +897,13 @@ attribute spelling.
 This is a bounded call-scoped arena, scheduling, atom, ETF, process-query,
 process-send, and resource capability, not general `Env` support. `NewBinary`,
 `MapIterator`, local-pid codecs/liveness, caller identity, and `whereis_pid`
-work through normal and dirty call arenas. `Env::send`, `make_ref`, and
-portable `binary_to_term` work in normal and admitted dirty process calls;
-`ResourceArc` construction and codecs work in normal and admitted dirty calls.
-Reference creation and portable ETF decoding also work in the private
-initialization arena. Resource callbacks, monitors, resource-backed binaries,
-and the remaining `Env` verbs are unfinished compatibility work; a
+work through normal, dirty, and initialization call arenas. `Env::send`,
+`make_ref`, and portable `binary_to_term` work in all three process-bound
+environments. `ResourceArc` construction and codecs work in normal and
+admitted dirty calls, but remain vetoed during initialization. Initialization
+also supports atom-bearing Serde conversion. Resource callbacks, monitors,
+resource-backed binaries, and the
+remaining `Env` verbs are unfinished compatibility work; a
 crate that uses those paths currently needs a DREAM-native port. Load-callback
 resource allocation is different: upstream defines no supported behavior for
 it, so DREAM deliberately vetoes its load callback instead of treating

@@ -189,18 +189,28 @@ trace semantics differ from `enif_send`.
 
 Rustler external-term decoding uses a separate `NifExternalTermDecoder`
 capability. It exposes only one-term ETF decoding plus the safe/trusted mode,
-so the interpreter can provide the live VM atom and export state to both an
-ordinary process Env and an initialization Env without fabricating a caller.
-The ordinary `Env`/`EnvOps` path forwards to the same capability. Stub
-processes return `None`, and dirty Rustler calls receive no decoder capability.
+so the interpreter can provide the live VM atom and export state without
+exposing the decoder itself. The ordinary `Env`/`EnvOps` path forwards to the
+same capability. Stub processes return `None`.
 
-Rustler initialization reference creation uses the separate object-safe
-`NifReferenceMint` capability. It exposes only canonical VM-owned reference
-allocation, so a load callback can implement `Env::make_ref` without a caller
-pid, process-table access, or atom-table authority. The interpreter supplies
-the VM's canonical local node and the same global counter/three-word shape as
-ordinary `EnvOps::make_ref`; dirty calls receive neither this capability nor a
-term arena.
+Rustler initialization uses the object-safe `NifLoadProcessEnv` capability.
+OTP's `erts_pre_nif` gives a library `load` callback the real process that
+called `load_nif/2`; it does not use the pseudo-process environment reserved
+for destructor and resource-`down` callbacks. DREAM therefore projects that
+exact caller and VM into a narrow, callback-bounded service: caller/local-pid
+identity, atoms, references, liveness, process-only registered-name lookup,
+local-pid NIF send, and portable ETF decoding. The `NifReferenceMint` and
+`NifExternalTermDecoder` supertraits keep the already-supported initialization
+operations on that same exact-VM capability. The adapter exposes neither
+`EnvOps`, the process table, nor an ambient current VM, and cannot outlive the
+load callback.
+
+The interpreter supplies the VM's canonical local node and the same global
+counter/three-word reference shape as ordinary `EnvOps::make_ref`.
+Initialization send uses the same Rustler-specific prepare/trace/commit
+executor as ordinary and dirty calls. A callback veto or panic rolls back
+staged resource registration but, like OTP, does not undo already-admitted
+atoms, messages, or other external side effects.
 
 The runtime hooks are DEFAULTED methods ON `BifProcess`, then forwarded by
 `Env` and the object-safe `EnvOps` facade, because
@@ -216,9 +226,8 @@ interpreter override uses `ctx.table.local_node()` and
 `dreamvm_term::next_ref_counter()`, the same counter space used by monitors and
 timers. Rustler's `enif_make_ref` requires an Env, not a caller pid. Ordinary
 calls route it through `BifProcess`/`EnvOps`; initialization uses
-`NifReferenceMint`. Future dirty support needs that narrow allocator plus an
-appropriate term arena instead of fabricated process identity. This is the
-same layering trick as the GAT: layer 5 names the
+`NifLoadProcessEnv`; dirty calls borrow the selected VM's narrow allocator.
+This is the same layering trick as the GAT: layer 5 names the
 layer-7 effect surface through the trait without a layer inversion. The shape
 was compile-proved on `perf/nif1-env-prototype` (borrow structure + the
 two-lifetime `apply` split) before it shipped here.
@@ -378,9 +387,9 @@ process-aware shim against the concrete process-table signature.
 The interpreter wiring test
 `env_verbs_route_through_process_impl_into_the_table` proves the live ordinary
 `make_ref` route and its shared collision-free reference space. The runtime
-loading test and Rustler callback tests prove initialization uses the same
-canonical shape through `NifReferenceMint`, while dirty environments still
-reject `make_ref` loudly because they lack both mint and term arena.
+loading and Rustler callback tests prove initialization uses the same canonical
+shape through `NifLoadProcessEnv`; dirty tests prove their call-bounded exact-VM
+mint and worker-local term arena.
 
 ## Runtime stance
 

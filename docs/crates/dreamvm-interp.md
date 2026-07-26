@@ -80,6 +80,13 @@ scheduler-owned synchronous effect drain. The executor delegates exact
 local-pid admission to `ProcessTable`, emits ordinary process send tracing only
 after a successful admission and before publishing the payload, then commits
 delivery.
+Rustler module-load callbacks enter the same executor through a separate,
+call-bounded adapter over the real process that invoked `load_nif/2`, matching
+OTP's `erts_pre_nif` setup. The adapter also projects only the atom, reference,
+local-pid/liveness/name-lookup, and portable-ETF operations the initialization
+`Env` needs. It exposes neither `ProcessBifCtx`, `EnvOps`, the process table,
+nor an ambient VM, and it is not reused for destructor or resource-`down`
+pseudo-process environments.
 The cross-scheduler reservation does not hold the receiver's producer lock
 while tracing, so the receiver can itself be the tracer without deadlock. This
 route deliberately does not invoke the general BEAM-send sequence-trace path:

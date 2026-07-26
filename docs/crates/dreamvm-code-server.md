@@ -306,12 +306,14 @@ unsupported.
 Beginning a load marks that exact generation `Loading` and returns a unique,
 non-cloneable attempt token. The interpreter releases the code-server lock,
 stages automatic resource registrations, and invokes the optional callback.
-The callback receives a narrow external-term decoder backed by that VM's live
-atom and export state plus a separate canonical reference mint. Neither seam
-fabricates a caller pid or grants process/atom authority. Trusted ETF atom
-admission is append-only and therefore survives callback `false` or panic,
-matching the node-level atom contract. Resource registrations remain in the load
-transaction and are unpublished on either veto.
+The callback receives one bounded process/VM capability over the real process
+that called `load_nif/2`, matching OTP's `erts_pre_nif` load path. It supplies
+only the caller/local-pid, atom, reference, liveness/name-lookup/send, and
+portable-ETF operations Rustler's initialization `Env` needs; it exposes no
+`EnvOps`, process table, or ambient VM. Trusted ETF atom admission, atom
+creation, messages, and other external side effects are not transactional and
+therefore survive callback `false` or panic. Resource registrations remain in
+the load transaction and are unpublished on either veto.
 Finalization accepts only the original code-server identity, generation, and
 attempt token: a stale attempt cannot commit after abort, rollback, or another
 attempt. Success installs one immutable resource-registration set with the

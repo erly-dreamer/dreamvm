@@ -129,8 +129,10 @@ whose status is owned by their own plans.
   dirty caller identity, local-pid codecs/liveness, `whereis_pid`, and the
   separately authorized send effect. D2-resource ships dirty resource
   construction, owned/borrowed decode, and return through an exact-generation
-  capability. `LOCAL_EXT`, resource-payload recovery, and the other itemized
-  verbs remain.
+  capability. Initialization binds the process/atom/reference/send operations
+  to the real load caller and supports atom-bearing Serde in its private arena.
+  Destructor/down pseudo-process environments, `LOCAL_EXT`, resource-payload
+  recovery, and the other itemized verbs remain.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
   or exception. The unchanged-source differential covers `Term`, `Binary`,
@@ -170,8 +172,21 @@ whose status is owned by their own plans.
   - [x] Differentially cover self, sibling, and dead-target sends. Focused
     shared-executor and dirty-effect tests cover exiting callers, target-exit
     races, trace and sequence-token ordering, waiting wakeup, multi-scheduler
-    routing, shutdown, and unsupported dirty/load rejection before the message
-    encoder.
+    routing, shutdown, and unsupported off-slot/foreign-domain rejection before
+    the message encoder.
+- [x] Bind Rustler's optional initialization `Env` to the real
+  `load_nif/2` caller, matching OTP's `erts_pre_nif` path rather than the
+  pseudo-process environment used by destructor/down callbacks. Project only
+  caller/local-pid identity, atoms, references, liveness, process-name lookup,
+  exact local-pid NIF send, portable ETF, and atom-bearing Serde through one
+  callback-bounded capability; expose no `EnvOps`, process table, or ambient
+  VM.
+  - [x] Extend the same-source load callback with caller codec/liveness,
+    direct/name lookup, atom create/existing lookup, `error_tuple`, self-send,
+    and atom-bearing Serde. Focused tests cover foreign-domain rejection before
+    encoder side effects, and the existing load-veto/panic transaction tests
+    preserve the boundary that registration rolls back while external effects
+    do not.
 - [x] Add D2-resource: resolve and retain the
   exact loaded-resource generation before handoff, install it through worker
   decode/body/encode/detach, and drop it only after completion. Cover dirty
@@ -197,11 +212,11 @@ whose status is owned by their own plans.
   `Copy` and raw C conversion are explicit permanent representation
   boundaries, not unfinished work.
 - [x] Certify the `LocalPid` contract: local-only codecs, caller pid, liveness,
-  equality/hash/order, and name lookup are shipped for normal and admitted
-  dirty calls with an opaque VM-domain token that rejects foreign retained
-  values. Local-pid send is supported in both scheduling classes through
-  separate effect authority. Upstream `Copy` and raw C conversion are
-  permanent boundaries.
+  equality/hash/order, and name lookup are shipped for normal, admitted dirty,
+  and initialization calls with an opaque VM-domain token that rejects foreign
+  retained values. Local-pid send is supported in all three process-bound
+  environments through exact authority. Upstream `Copy` and raw C conversion
+  are permanent boundaries.
 - [x] Ship checked `Binary::make_subbinary` over rooted shared byte windows with
   exact overflow/bounds failure, OTP's through-64-byte copy threshold, larger
   and nested root retention (including unaligned whole-byte inputs),
@@ -285,9 +300,10 @@ whose status is owned by their own plans.
 - [x] Ship exact `Reference<'a>` and `Env::make_ref` for ordinary calls and
   initialization: the call-scoped `Copy` term wrapper, conversions, codecs,
   same-environment `in_env`, and VM-owned creation have focused coverage. The
-  same-source oracle checks both ordinary and load-callback creation while the
-  initialization path receives only a narrow reference mint, never fabricated
-  process or atom authority.
+  same-source oracle checks both ordinary and load-callback creation.
+  Initialization receives the bounded real-caller/VM process capability
+  described above, not a fabricated identity, ambient VM, `EnvOps`, or process
+  table.
 - [x] Ship exact ordinary-call `Env::whereis_pid`: direct local pids bypass
   liveness, atoms resolve only live registered processes, missing/dead names,
   registered ports, and other shapes return `None`, and Rustler's remote-pid
@@ -343,8 +359,9 @@ whose status is owned by their own plans.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,
-  a checked initialization binary round trip with an explicit atom-capability
-  boundary, and atom-dependent dirty conversion through D2-VM are shipped.
+  checked initialization binary and atom-bearing `Result` round trips through
+  the bounded load-caller atom capability, and atom-dependent dirty conversion
+  through D2-VM are shipped.
 - [x] Ship exact `SchedulerFlags` values, safe root/type aliases and module
   paths for the implemented surface, the empty `derive` feature spelling,
   external-facade compile coverage, and a same-source scheduler-flags oracle.

@@ -248,8 +248,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   complete high-level conversion table for normal and dirty calls, including
   borrowed strings/bytes, detailed errors, and exact wrapper panic behavior.
   Dirty `SerdeTerm` uses the worker arena and its borrowed exact-VM atom
-  capability for atom-bearing shapes. Direct initialization conversion
-  likewise supports only shapes that do not require process atom authority.
+  capability for atom-bearing shapes. Direct initialization conversion uses
+  the load caller's bounded exact-VM atom capability, so atom-bearing shapes
+  work there too.
   The version spellings are compatibility/minimum markers, not selectors for
   an ERTS C ABI. `Term::get_erl_type` remains
   deliberately absent because it returns `sys::ErlNifTermType` from the
@@ -310,12 +311,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   local-pid domain, while liveness and registered-name reads cross a narrow
   synchronous scheduler-query channel; it never receives `EnvOps` or a process
   table borrow. Ordinary `Env::make_ref` rides the `EnvOps` route for a narrower
-  VM-level service; initialization uses a separate object-safe reference mint,
-  and a dirty call borrows the same narrow service from its admitted VM.
+  VM-level service; initialization receives one object-safe, process-bound
+  exact-VM capability, and a dirty call borrows the same narrow reference
+  service from its admitted VM.
   All take the canonical node from the live process table and draw from
   DREAM's node-wide counter shared with monitors and timers; the shim
   synthesizes neither. Rustler requires an `Env` for reference creation, not a
-  caller pid. Ordinary and admitted dirty `Env::whereis_pid` reuse the
+  caller pid. Ordinary, admitted dirty, and initialization
+  `Env::whereis_pid` reuse the
   existing node-global process registry, canonical-local-pid check, and live
   process observation. Direct local pids are returned without a liveness
   check; atoms resolve only live processes; missing/dead names, direct port
@@ -323,8 +326,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Rustler's direct remote-pid path
   unwraps failed `LocalPid` decoding and therefore raises `nif_panicked`; the
   shim preserves and differentially checks that surprising edge.
-  Normal and admitted dirty `Env::send(&LocalPid, message)` encode in their
-  respective call arenas and return the opaque `env::SendError` on a dead target, exiting sender, or
+  Normal, admitted dirty, and initialization
+  `Env::send(&LocalPid, message)` encode in their respective call arenas and
+  return the opaque `env::SendError` on a dead target, exiting sender, or
   foreign-VM retained pid. Its local-pid-only runtime seam wakes resident and
   sibling targets, reports producer admission across the target-exit race,
   carries ERTS's `am_undefined` message token, emits ordinary process send
@@ -347,16 +351,21 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   timeslice capability inside its worker arena and returns `false`, matching
   `erl_nif.c::enif_consume_timeslice`. Nothing is stored in TLS or retained
   after the body returns. The documented term
-  helpers consume this same arena. Initialization has a narrow canonical
-  reference mint and private arena, so `make_ref` works there without process
-  identity. Dirty `make_ref` and atom operations use D2-VM. Dirty
+  helpers consume this same arena. Initialization has a private arena and a
+  narrow view of the real `load_nif/2` caller, matching OTP's `erts_pre_nif`
+  setup. Caller/local-pid codecs and liveness, atom admission/existing lookup,
+  `whereis_pid`, `error_tuple`, `make_ref`, portable ETF, and local-pid send
+  work there without exposing `EnvOps`, a process table, or an ambient VM.
+  Destructor and resource-`down` pseudo-process environments are a distinct
+  future surface. Dirty `make_ref` and atom operations use D2-VM. Dirty
   `whereis_pid`, caller identity, and pid liveness use the query-only
   D2-process capability. Dirty `send` uses a distinct synchronous effect
   capability routed to the caller's scheduler. The worker detaches its encoded
   term before submission; the scheduler applies the same exact
-  prepare/trace/commit executor as an ordinary call. Missing effect authority
-  and initialization contexts reject before the message encoder, so query
-  authority cannot trigger encoder side effects or acquire send authority.
+  prepare/trace/commit executor as an ordinary call. Initialization send uses
+  that executor directly through its active caller. Missing effect authority
+  and foreign-VM pids reject before the message encoder, so an unsupported
+  path cannot trigger encoder side effects.
   Option-free ETF encoding is available
   directly on `Term`. Source-exact Rustler `Env::binary_to_term` and unsafe
   `Env::binary_to_term_trusted` are available in ordinary calls, dirty calls,
@@ -400,9 +409,11 @@ proof, not a forced mapping):
   operations, the identity/root capability needed by direct Term pass-through,
   fresh reference creation in ordinary, dirty, and initialization environments,
   process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
-  ETF decoding in ordinary, dirty, and initialization environments. Dirty
-  process operations and VM-local ETF identities remain itemized separately;
-  exact-generation dirty resource construction and codecs are shipped.
+  ETF decoding in ordinary, dirty, and initialization environments.
+  Initialization is bound to the real load caller; destructor/down callback
+  environments remain separate. VM-local ETF identities remain itemized
+  separately; exact-generation dirty resource construction and codecs are
+  shipped.
 - Resource callbacks and extended ownership. Registration, normal/dirty
   `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
   codecs, exact generation/type rejection, and ordinary final `Drop` are
