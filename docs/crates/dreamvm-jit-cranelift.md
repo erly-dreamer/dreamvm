@@ -362,9 +362,26 @@ consumer projection and its tests. An object adapter must consume these recipes
 rather than rerun SCC discovery or infer a recipe from a role; doing so would
 create a second definition-graph authority that can drift from planning.
 
-The next AOT slice defines the minimum object-consumer projection and validates
-every local or runtime import before emitting one deterministic baseline object.
-There is still no object backend, manifest, runtime registry, or AOT product.
+The minimum object-consumer projection is private and value-only: exact
+artifact identity, deterministic symbols, catalog-versus-internal linkage,
+calling convention, recipes, and dense context ordinals. An emitter-owned
+binding arena declares the whole graph before resolving those ordinals and
+contains every transient Cranelift `FuncId`; neither the plan nor the native ABI
+exposes one.
+
+Before definition, the consumer verifies the completed CLIF function identity
+and signature and accounts for every external function declaration. Namespace
+zero may name only an explicitly bound local definition with its exact
+signature and relocation metadata. Runtime helpers remain indirect table
+calls. The initial libcall allowlist is empty, and foreign namespaces,
+libcalls, test names, and known symbols fail closed. This is the exact
+pre-emission CLIF check. A future object adapter must separately validate its
+final relocations and undefined symbols because machine lowering may introduce
+a libcall that completed CLIF did not contain.
+
+The next AOT slice emits one deterministic baseline object and performs that
+product-side validation. There is still no object backend, manifest, runtime
+registry, or AOT product.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

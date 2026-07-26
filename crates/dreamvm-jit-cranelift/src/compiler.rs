@@ -59,7 +59,8 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlagsData, SigRef, UserFuncName, Value,
+    AbiParam, Block, BlockArg, ExternalName, Function, InstBuilder, LibCall, MemFlagsData, SigRef,
+    Signature, UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -1441,8 +1442,8 @@ type RecursionCallOutPlan = (JitNativeCalleePlan, Vec<CompiledFunction>);
 /// selected emission family and canonical SCC member/body relationships so an
 /// object adapter never has to recover them from a role or rerun recursion
 /// analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 enum ArtifactCallConvention {
     /// Use the target ISA's default calling convention (`main_sig(..., None)`).
     Standard,
@@ -1451,7 +1452,7 @@ enum ArtifactCallConvention {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+#[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 enum ArtifactEmissionRecipe {
     Ordinary {
         entry_label: u32,
@@ -1486,7 +1487,7 @@ enum ArtifactEmissionRecipe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+#[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 struct ArtifactDefinitionPlan {
     identity: NativeFunctionIdentity,
     symbol: String,
@@ -1534,14 +1535,196 @@ enum ArtifactPlanError {
 /// fixed lowering policy is the persistent counterpart of the live JIT's
 /// benchmark-tunable policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+#[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 struct ArtifactModulePlan {
     artifact_key: ArtifactPlanKey,
     definitions: BTreeMap<NativeFunctionIdentity, ArtifactDefinitionPlan>,
     rejected_entries: BTreeSet<u32>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+/// Linkage selected by the private object-consumer adapter.
+///
+/// This is intentionally not persistent manifest or native-ABI vocabulary.
+/// Catalog entries must remain externally referenceable by the catalog object;
+/// implementation bodies remain object-local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum ArtifactConsumerLinkage {
+    CatalogEntry,
+    InternalBody,
+}
+
+impl ArtifactConsumerLinkage {
+    fn cranelift(self) -> Linkage {
+        match self {
+            Self::CatalogEntry => Linkage::Export,
+            Self::InternalBody => Linkage::Local,
+        }
+    }
+}
+
+/// One deterministic context-table binding required by an artifact definition.
+///
+/// The ordinal is a portable value used while constructing that definition's
+/// private code context. The Cranelift `FuncId` is resolved later inside one
+/// emitter-owned arena and can never escape into this projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ArtifactLocalBinding {
+    ordinal: u32,
+    target: NativeFunctionIdentity,
+}
+
+/// Minimum value-only input consumed by an object-module adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ArtifactConsumerDefinition {
+    identity: NativeFunctionIdentity,
+    symbol: String,
+    linkage: ArtifactConsumerLinkage,
+    calling_convention: ArtifactCallConvention,
+    local_bindings: Vec<ArtifactLocalBinding>,
+    recipe: ArtifactEmissionRecipe,
+}
+
+/// Closed, deterministic object-consumer projection for one module artifact.
+///
+/// This remains private to the Cranelift adapter. It deliberately exposes no
+/// JIT context layout, live address, backend identifier, or runtime ownership
+/// as a durable AOT contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ArtifactConsumerPlan {
+    artifact_key: ArtifactPlanKey,
+    definitions: BTreeMap<NativeFunctionIdentity, ArtifactConsumerDefinition>,
+}
+
+/// A backend-local definition and its resolved context bindings.
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct BoundArtifactDefinition {
+    func_id: FuncId,
+    signature: Signature,
+    linkage: ArtifactConsumerLinkage,
+    local_bindings: Vec<(u32, NativeFunctionIdentity, FuncId)>,
+}
+
+/// Cranelift identifiers owned only for the lifetime of one module emitter.
+///
+/// The arena declares the whole closed graph before resolving any edge. This
+/// is the object-side equivalent of allocating SCC contexts before binding
+/// them, without making a transient `FuncId` part of the artifact plan.
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ArtifactModuleBindingArena {
+    definitions: BTreeMap<NativeFunctionIdentity, BoundArtifactDefinition>,
+    identities_by_func_id: BTreeMap<FuncId, NativeFunctionIdentity>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum ArtifactConsumerError {
+    #[error(
+        "artifact definition map key {key:?} does not match stored definition identity {definition:?}"
+    )]
+    DefinitionIdentityMismatch {
+        key: NativeFunctionIdentity,
+        definition: NativeFunctionIdentity,
+    },
+    #[error("artifact definition {definition:?} has a non-canonical symbol")]
+    NonCanonicalSymbol { definition: NativeFunctionIdentity },
+    #[error("artifact definition {definition:?} has too many local bindings")]
+    TooManyLocalBindings { definition: NativeFunctionIdentity },
+    #[error("artifact definition {definition:?} repeats local binding {target:?}")]
+    DuplicateLocalBinding {
+        definition: NativeFunctionIdentity,
+        target: NativeFunctionIdentity,
+    },
+    #[error("artifact definition {definition:?} references missing local binding {target:?}")]
+    UnresolvedLocalBinding {
+        definition: NativeFunctionIdentity,
+        target: NativeFunctionIdentity,
+    },
+    #[error("Cranelift reused function id {func_id:?} for {first:?} and {second:?}")]
+    DuplicateFunctionId {
+        func_id: FuncId,
+        first: NativeFunctionIdentity,
+        second: NativeFunctionIdentity,
+    },
+    #[error("artifact binding arena does not contain definition {definition:?}")]
+    UnknownDefinition { definition: NativeFunctionIdentity },
+    #[error("completed CLIF for {definition:?} does not have a module-local function identity")]
+    UnsupportedDefinitionName { definition: NativeFunctionIdentity },
+    #[error(
+        "completed CLIF for {definition:?} has function identity u{namespace}:{index}, expected u0:{expected}"
+    )]
+    DefinitionNameMismatch {
+        definition: NativeFunctionIdentity,
+        namespace: u32,
+        index: u32,
+        expected: u32,
+    },
+    #[error("completed CLIF for {definition:?} has the wrong native entry signature")]
+    DefinitionSignatureMismatch { definition: NativeFunctionIdentity },
+    #[error(
+        "completed CLIF for {definition:?} imports unsupported user namespace {namespace} index {index}"
+    )]
+    UnsupportedUserNamespace {
+        definition: NativeFunctionIdentity,
+        namespace: u32,
+        index: u32,
+    },
+    #[error("completed CLIF for {definition:?} has invalid user-name reference {name_reference}")]
+    InvalidUserNameReference {
+        definition: NativeFunctionIdentity,
+        name_reference: u32,
+    },
+    #[error(
+        "completed CLIF for {definition:?} imports unknown module function id {function_index}"
+    )]
+    UnknownFunctionImport {
+        definition: NativeFunctionIdentity,
+        function_index: u32,
+    },
+    #[error("completed CLIF for {definition:?} imports unbound local function {target:?}")]
+    UnboundLocalImport {
+        definition: NativeFunctionIdentity,
+        target: NativeFunctionIdentity,
+    },
+    #[error("completed CLIF for {definition:?} imports {target:?} with the wrong signature")]
+    LocalImportSignatureMismatch {
+        definition: NativeFunctionIdentity,
+        target: NativeFunctionIdentity,
+    },
+    #[error(
+        "completed CLIF for {definition:?} imports {import} with an invalid signature reference"
+    )]
+    InvalidImportSignature {
+        definition: NativeFunctionIdentity,
+        import: String,
+    },
+    #[error(
+        "completed CLIF for {definition:?} has invalid local relocation metadata for {target:?}"
+    )]
+    InvalidLocalRelocation {
+        definition: NativeFunctionIdentity,
+        target: NativeFunctionIdentity,
+    },
+    #[error("completed CLIF for {definition:?} imports non-allowlisted libcall {libcall}")]
+    UnsupportedLibCall {
+        definition: NativeFunctionIdentity,
+        libcall: LibCall,
+    },
+    #[error("completed CLIF for {definition:?} imports unsupported symbol {import}")]
+    UnsupportedSymbolImport {
+        definition: NativeFunctionIdentity,
+        import: String,
+    },
+    #[error("cranelift module error: {0}")]
+    Module(#[from] cranelift_module::ModuleError),
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 impl ArtifactModulePlan {
     fn new(
         module: &DreamModule,
@@ -1615,7 +1798,259 @@ impl ArtifactModulePlan {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+impl ArtifactEmissionRecipe {
+    fn calling_convention(&self) -> ArtifactCallConvention {
+        match self {
+            Self::RecursionBody {
+                calling_convention, ..
+            } => *calling_convention,
+            Self::Ordinary { .. }
+            | Self::ListFilterRemNeZero { .. }
+            | Self::TailEntryWrapper { .. }
+            | Self::FusedCall { .. }
+            | Self::FusedSharedBody { .. }
+            | Self::FusedEntryWrapper { .. }
+            | Self::FusedTail { .. } => ArtifactCallConvention::Standard,
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ArtifactConsumerPlan {
+    fn from_plan(plan: &ArtifactModulePlan) -> Result<Self, ArtifactConsumerError> {
+        let artifact = plan.artifact_key.digest();
+        let mut definitions = BTreeMap::new();
+
+        for (&identity, definition) in &plan.definitions {
+            if definition.identity != identity {
+                return Err(ArtifactConsumerError::DefinitionIdentityMismatch {
+                    key: identity,
+                    definition: definition.identity,
+                });
+            }
+            let canonical_symbol = ArtifactFunctionSymbol::new(artifact, identity).linker_name();
+            if definition.symbol != canonical_symbol {
+                return Err(ArtifactConsumerError::NonCanonicalSymbol {
+                    definition: identity,
+                });
+            }
+
+            let mut seen_targets = BTreeSet::new();
+            let mut local_bindings = Vec::with_capacity(definition.local_contexts.len());
+            for (index, &target) in definition.local_contexts.iter().enumerate() {
+                if !plan.definitions.contains_key(&target) {
+                    return Err(ArtifactConsumerError::UnresolvedLocalBinding {
+                        definition: identity,
+                        target,
+                    });
+                }
+                if !seen_targets.insert(target) {
+                    return Err(ArtifactConsumerError::DuplicateLocalBinding {
+                        definition: identity,
+                        target,
+                    });
+                }
+                let ordinal = u32::try_from(index).map_err(|_| {
+                    ArtifactConsumerError::TooManyLocalBindings {
+                        definition: identity,
+                    }
+                })?;
+                local_bindings.push(ArtifactLocalBinding { ordinal, target });
+            }
+
+            definitions.insert(
+                identity,
+                ArtifactConsumerDefinition {
+                    identity,
+                    symbol: canonical_symbol,
+                    linkage: if definition.catalog_entry {
+                        ArtifactConsumerLinkage::CatalogEntry
+                    } else {
+                        ArtifactConsumerLinkage::InternalBody
+                    },
+                    calling_convention: definition.recipe.calling_convention(),
+                    local_bindings,
+                    recipe: definition.recipe.clone(),
+                },
+            );
+        }
+
+        Ok(Self {
+            artifact_key: plan.artifact_key.clone(),
+            definitions,
+        })
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ArtifactModuleBindingArena {
+    /// Declare the complete graph, then resolve every context-table edge.
+    ///
+    /// A declaration error can leave `module_backend` partially populated, so
+    /// callers must discard that backend instead of trying to emit a subset.
+    fn declare(
+        module_backend: &mut impl Module,
+        plan: &ArtifactConsumerPlan,
+    ) -> Result<Self, ArtifactConsumerError> {
+        let mut definitions = BTreeMap::new();
+        let mut identities_by_func_id = BTreeMap::new();
+
+        for (&identity, definition) in &plan.definitions {
+            let call_conv = match definition.calling_convention {
+                ArtifactCallConvention::Standard => None,
+                ArtifactCallConvention::Tail => Some(CallConv::Tail),
+            };
+            let linkage = definition.linkage.cranelift();
+            let func_id =
+                declare_native_function(module_backend, &definition.symbol, linkage, call_conv)?;
+            if let Some(first) = identities_by_func_id.insert(func_id, identity) {
+                return Err(ArtifactConsumerError::DuplicateFunctionId {
+                    func_id,
+                    first,
+                    second: identity,
+                });
+            }
+            definitions.insert(
+                identity,
+                BoundArtifactDefinition {
+                    func_id,
+                    signature: main_sig(module_backend, call_conv),
+                    linkage: definition.linkage,
+                    local_bindings: Vec::with_capacity(definition.local_bindings.len()),
+                },
+            );
+        }
+
+        for (&identity, definition) in &plan.definitions {
+            let mut resolved = Vec::with_capacity(definition.local_bindings.len());
+            for binding in &definition.local_bindings {
+                let target = definitions.get(&binding.target).ok_or(
+                    ArtifactConsumerError::UnresolvedLocalBinding {
+                        definition: identity,
+                        target: binding.target,
+                    },
+                )?;
+                resolved.push((binding.ordinal, binding.target, target.func_id));
+            }
+            definitions
+                .get_mut(&identity)
+                .expect("all definitions were declared above")
+                .local_bindings = resolved;
+        }
+
+        Ok(Self {
+            definitions,
+            identities_by_func_id,
+        })
+    }
+
+    /// Reject every completed-CLIF import outside the closed local graph.
+    ///
+    /// Runtime helpers are table-loaded `call_indirect` operations and
+    /// therefore do not appear here. The initial object consumer has an empty
+    /// libcall allowlist: any backend libcall or other symbol class fails
+    /// closed until it is deliberately reviewed and represented in a manifest.
+    fn validate_completed_clif(
+        &self,
+        definition: NativeFunctionIdentity,
+        function: &Function,
+    ) -> Result<(), ArtifactConsumerError> {
+        let bound = self
+            .definitions
+            .get(&definition)
+            .ok_or(ArtifactConsumerError::UnknownDefinition { definition })?;
+
+        let Some(name) = function.name.get_user() else {
+            return Err(ArtifactConsumerError::UnsupportedDefinitionName { definition });
+        };
+        if name.namespace != 0 || name.index != bound.func_id.as_u32() {
+            return Err(ArtifactConsumerError::DefinitionNameMismatch {
+                definition,
+                namespace: name.namespace,
+                index: name.index,
+                expected: bound.func_id.as_u32(),
+            });
+        }
+        if function.signature != bound.signature {
+            return Err(ArtifactConsumerError::DefinitionSignatureMismatch { definition });
+        }
+
+        for external in function.dfg.ext_funcs.values() {
+            match &external.name {
+                ExternalName::User(name_ref) => {
+                    let name = function.params.user_named_funcs().get(*name_ref).ok_or(
+                        ArtifactConsumerError::InvalidUserNameReference {
+                            definition,
+                            name_reference: name_ref.as_u32(),
+                        },
+                    )?;
+                    if name.namespace != 0 {
+                        return Err(ArtifactConsumerError::UnsupportedUserNamespace {
+                            definition,
+                            namespace: name.namespace,
+                            index: name.index,
+                        });
+                    }
+                    let func_id = FuncId::from_u32(name.index);
+                    let target = self.identities_by_func_id.get(&func_id).copied().ok_or(
+                        ArtifactConsumerError::UnknownFunctionImport {
+                            definition,
+                            function_index: name.index,
+                        },
+                    )?;
+                    if !bound
+                        .local_bindings
+                        .iter()
+                        .any(|(_, candidate, _)| *candidate == target)
+                    {
+                        return Err(ArtifactConsumerError::UnboundLocalImport {
+                            definition,
+                            target,
+                        });
+                    }
+                    let target_definition = &self.definitions[&target];
+                    let import_signature = function
+                        .dfg
+                        .signatures
+                        .get(external.signature)
+                        .ok_or_else(|| ArtifactConsumerError::InvalidImportSignature {
+                            definition,
+                            import: format!("u{}:{}", name.namespace, name.index),
+                        })?;
+                    if import_signature != &target_definition.signature {
+                        return Err(ArtifactConsumerError::LocalImportSignatureMismatch {
+                            definition,
+                            target,
+                        });
+                    }
+                    if external.patchable
+                        || external.colocated != target_definition.linkage.cranelift().is_final()
+                    {
+                        return Err(ArtifactConsumerError::InvalidLocalRelocation {
+                            definition,
+                            target,
+                        });
+                    }
+                }
+                ExternalName::LibCall(libcall) => {
+                    return Err(ArtifactConsumerError::UnsupportedLibCall {
+                        definition,
+                        libcall: *libcall,
+                    });
+                }
+                ExternalName::TestCase(_) | ExternalName::KnownSymbol(_) => {
+                    return Err(ArtifactConsumerError::UnsupportedSymbolImport {
+                        definition,
+                        import: external.name.display(Some(&function.params)).to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 struct ArtifactModulePlanner<'a> {
     module: &'a DreamModule,
     artifact: ArtifactKeyDigest,
@@ -1626,7 +2061,7 @@ struct ArtifactModulePlanner<'a> {
     catalog_identities: BTreeMap<u32, NativeFunctionIdentity>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+#[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 impl ArtifactModulePlanner<'_> {
     fn plan_entry(&mut self, entry_label: u32) -> Option<NativeFunctionIdentity> {
         if self.rejected_entries.contains(&entry_label) {
@@ -3874,9 +4309,9 @@ fn declare_native_function(
     symbol_name: &str,
     linkage: Linkage,
     call_conv: Option<CallConv>,
-) -> Result<FuncId, JitError> {
+) -> Result<FuncId, cranelift_module::ModuleError> {
     let signature = main_sig(module_backend, call_conv);
-    Ok(module_backend.declare_function(symbol_name, linkage, &signature)?)
+    module_backend.declare_function(symbol_name, linkage, &signature)
 }
 
 fn declare_jit_function(
@@ -3897,7 +4332,12 @@ fn declare_jit_function_identity(
     call_conv: Option<CallConv>,
 ) -> Result<FuncId, JitError> {
     let symbol_name = NativeSymbolNamespace::Jit(namespace).function_name(function);
-    declare_native_function(module_backend, &symbol_name, Linkage::Local, call_conv)
+    Ok(declare_native_function(
+        module_backend,
+        &symbol_name,
+        Linkage::Local,
+        call_conv,
+    )?)
 }
 
 fn emit_main_wrapper(
@@ -15760,6 +16200,209 @@ mod tests {
             definition.symbol
                 == ArtifactFunctionSymbol::new(artifact, definition.identity).linker_name()
         }));
+    }
+
+    #[test]
+    fn artifact_consumer_projection_is_value_only_canonical_and_closed() {
+        let module = fused_pair_module();
+        let artifact = ArtifactKeyDigest::new([0x43; 32]);
+        let bif_table = BifTable::new();
+        let forward = ArtifactModulePlan::from_roots(&module, artifact, &bif_table, [2, 4]);
+        let reverse = ArtifactModulePlan::from_roots(&module, artifact, &bif_table, [4, 2]);
+
+        let forward =
+            ArtifactConsumerPlan::from_plan(&forward).expect("closed plan must project exactly");
+        let reverse = ArtifactConsumerPlan::from_plan(&reverse)
+            .expect("root order must not affect projection");
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.artifact_key.digest(), artifact);
+
+        let body = NativeFunctionIdentity::new(2, NativeFunctionRole::FusedBody);
+        assert_eq!(
+            forward.definitions[&body].linkage,
+            ArtifactConsumerLinkage::InternalBody
+        );
+        assert!(forward.definitions[&body].local_bindings.is_empty());
+        for entry in [2, 4] {
+            let identity = NativeFunctionIdentity::new(entry, NativeFunctionRole::FusedEntry);
+            let definition = &forward.definitions[&identity];
+            assert_eq!(definition.linkage, ArtifactConsumerLinkage::CatalogEntry);
+            assert_eq!(
+                definition.local_bindings,
+                [ArtifactLocalBinding {
+                    ordinal: 0,
+                    target: body,
+                }]
+            );
+            assert_eq!(
+                definition.calling_convention,
+                ArtifactCallConvention::Standard
+            );
+        }
+
+        let mut malformed = ArtifactModulePlan::from_roots(
+            &module,
+            ArtifactKeyDigest::new([0x44; 32]),
+            &bif_table,
+            [2],
+        );
+        let entry = NativeFunctionIdentity::new(2, NativeFunctionRole::FusedEntry);
+        malformed
+            .definitions
+            .get_mut(&entry)
+            .expect("fused entry")
+            .identity = body;
+        assert!(matches!(
+            ArtifactConsumerPlan::from_plan(&malformed),
+            Err(ArtifactConsumerError::DefinitionIdentityMismatch {
+                key,
+                definition,
+            }) if key == entry && definition == body
+        ));
+
+        malformed
+            .definitions
+            .get_mut(&entry)
+            .expect("fused entry")
+            .identity = entry;
+        malformed.definitions.remove(&body);
+        assert!(matches!(
+            ArtifactConsumerPlan::from_plan(&malformed),
+            Err(ArtifactConsumerError::UnresolvedLocalBinding {
+                definition,
+                target,
+            }) if definition == entry && target == body
+        ));
+    }
+
+    fn artifact_test_module() -> JITModule {
+        JITModule::new(
+            JITBuilder::new(cranelift_module::default_libcall_names()).expect("test JIT builder"),
+        )
+    }
+
+    fn empty_bound_artifact_function(
+        arena: &ArtifactModuleBindingArena,
+        identity: NativeFunctionIdentity,
+    ) -> Function {
+        let bound = &arena.definitions[&identity];
+        Function::with_name_signature(
+            UserFuncName::user(0, bound.func_id.as_u32()),
+            bound.signature.clone(),
+        )
+    }
+
+    #[test]
+    fn artifact_binding_arena_resolves_local_ids_and_accepts_only_bound_clif_imports() {
+        let module = fused_pair_module();
+        let artifact = ArtifactKeyDigest::new([0x45; 32]);
+        let graph = ArtifactModulePlan::from_roots(&module, artifact, &BifTable::new(), [4, 2]);
+        let projection = ArtifactConsumerPlan::from_plan(&graph).expect("fused graph must project");
+        let mut backend = artifact_test_module();
+        let arena = ArtifactModuleBindingArena::declare(&mut backend, &projection)
+            .expect("closed projection must bind");
+
+        let body = NativeFunctionIdentity::new(2, NativeFunctionRole::FusedBody);
+        let entry = NativeFunctionIdentity::new(4, NativeFunctionRole::FusedEntry);
+        let body_id = arena.definitions[&body].func_id;
+        let entry_binding = &arena.definitions[&entry];
+        assert_eq!(entry_binding.local_bindings, [(0, body, body_id)]);
+        assert_eq!(
+            backend.declarations().get_function_decl(body_id).linkage,
+            Linkage::Local
+        );
+        assert_eq!(
+            backend
+                .declarations()
+                .get_function_decl(entry_binding.func_id)
+                .linkage,
+            Linkage::Export
+        );
+
+        let mut function = empty_bound_artifact_function(&arena, entry);
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
+        let block = builder.create_block();
+        builder.append_block_params_for_function_params(block);
+        builder.switch_to_block(block);
+        builder.seal_block(block);
+        let frame = builder.block_params(block)[0];
+        let code_ctx = builder.block_params(block)[1];
+        let body_ref = backend.declare_func_in_func(body_id, builder.func);
+        let call = builder.ins().call(body_ref, &[frame, code_ctx]);
+        let status = builder.inst_results(call)[0];
+        builder.ins().return_(&[status]);
+        builder.finalize();
+
+        arena
+            .validate_completed_clif(entry, &function)
+            .expect("the wrapper's one declared local edge is closed");
+
+        let rogue_signature = main_sig(&backend, None);
+        let rogue = backend
+            .declare_function(
+                "rogue_object_import",
+                Linkage::Preemptible,
+                &rogue_signature,
+            )
+            .expect("rogue declaration");
+        let mut rogue_function = empty_bound_artifact_function(&arena, entry);
+        backend.declare_func_in_func(rogue, &mut rogue_function);
+        assert!(matches!(
+            arena.validate_completed_clif(entry, &rogue_function),
+            Err(ArtifactConsumerError::UnknownFunctionImport {
+                definition,
+                function_index,
+            }) if definition == entry && function_index == rogue.as_u32()
+        ));
+    }
+
+    #[test]
+    fn artifact_import_validation_rejects_libcalls_and_foreign_namespaces() {
+        let module = s3d_graph_module();
+        let artifact = ArtifactKeyDigest::new([0x46; 32]);
+        let graph = ArtifactModulePlan::from_roots(&module, artifact, &BifTable::new(), [2, 4]);
+        let projection =
+            ArtifactConsumerPlan::from_plan(&graph).expect("ordinary graph must project");
+        let mut backend = artifact_test_module();
+        let arena = ArtifactModuleBindingArena::declare(&mut backend, &projection)
+            .expect("ordinary graph must bind");
+        let leaf = NativeFunctionIdentity::new(4, NativeFunctionRole::Entry);
+
+        let mut libcall_function = empty_bound_artifact_function(&arena, leaf);
+        let signature = libcall_function.import_signature(main_sig(&backend, None));
+        libcall_function.import_function(cranelift_codegen::ir::ExtFuncData {
+            name: ExternalName::LibCall(LibCall::Memcpy),
+            signature,
+            colocated: false,
+            patchable: false,
+        });
+        assert!(matches!(
+            arena.validate_completed_clif(leaf, &libcall_function),
+            Err(ArtifactConsumerError::UnsupportedLibCall {
+                definition,
+                libcall: LibCall::Memcpy,
+            }) if definition == leaf
+        ));
+
+        let mut foreign_function = empty_bound_artifact_function(&arena, leaf);
+        let name = foreign_function
+            .declare_imported_user_function(cranelift_codegen::ir::UserExternalName::new(7, 11));
+        let signature = foreign_function.import_signature(main_sig(&backend, None));
+        foreign_function.import_function(cranelift_codegen::ir::ExtFuncData {
+            name: ExternalName::user(name),
+            signature,
+            colocated: false,
+            patchable: false,
+        });
+        assert!(matches!(
+            arena.validate_completed_clif(leaf, &foreign_function),
+            Err(ArtifactConsumerError::UnsupportedUserNamespace {
+                definition,
+                namespace: 7,
+                index: 11,
+            }) if definition == leaf
+        ));
     }
 
     #[test]

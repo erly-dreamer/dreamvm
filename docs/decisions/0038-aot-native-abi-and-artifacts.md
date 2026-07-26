@@ -304,8 +304,13 @@ production plan can be built from a digest alone: it retains the complete
 `PersistentArtifactKey` and rejects synthetic modules or an exact raw-source
 mismatch before planning. No object backend, manifest product, or runtime
 registry is added by this step.
-The next object-emission slice consumes this closed plan rather than
-rediscovering definitions from JIT compilation order.
+The object-consumer projection now consumes this closed plan rather than
+rediscovering definitions from JIT compilation order. It remains private to
+the Cranelift adapter and carries only stable identities, symbols,
+catalog-versus-internal linkage, calling conventions, recipes, and dense local
+context ordinals. A module-emitter-owned binding arena declares the complete
+graph before resolving those ordinals; transient Cranelift function IDs never
+become persistent or native-ABI vocabulary.
 
 Each planned definition now carries an explicit value-only emission recipe.
 The recipe records ordinary or list-filter-specialized lowering, canonical SCC
@@ -315,9 +320,18 @@ prove canonical recipe topology and confirm matching live-compiler definition
 counts for the initial graph shapes. They do not yet prove recipe-to-lowering
 semantic parity. The object adapter must consume the recipe rather than rerun
 recursion analysis or reconstruct a lowering shape from the role discriminant;
-the artifact plan remains the single definition-graph authority. The next
-implementation slice is the minimum object-consumer projection and exact
-import validation before one deterministic baseline object.
+the artifact plan remains the single definition-graph authority.
+
+Completed CLIF is accepted only when its own function identity and signature
+match the arena and every external function declaration resolves to an
+explicitly bound namespace-zero local definition with the exact signature and
+relocation metadata. Runtime helpers remain indirect table calls. The initial
+libcall allowlist is empty; foreign namespaces, libcalls, test names, and known
+symbols fail closed. This validation is deliberately before object emission.
+The first object adapter must additionally reject unexpected final relocations
+and undefined symbols, since machine lowering can introduce libcalls after the
+completed-CLIF seam. That deterministic baseline object is the next
+implementation slice.
 
 ## Consequences
 

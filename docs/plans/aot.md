@@ -45,9 +45,12 @@ registration, or a user-facing workflow.
   artifact.
 - [x] Keep panic containment, epoch/reclamation ownership, and bytecode fallback
   at the existing native dispatch boundary.
-- [ ] Define the minimum object-consumer projection and binding arena only when
-  an emitter can validate all imports; do not publish JIT-private layout as the
-  general AOT contract.
+- [x] Define the minimum private object-consumer projection and emitter-owned
+  binding arena. Stable identities, symbols, calling conventions, linkage
+  classification, recipes, and context ordinals remain values; transient
+  Cranelift function IDs exist only in the arena. Validate every completed-CLIF
+  function identity and local import exactly, with an empty libcall allowlist,
+  without publishing JIT-private layout as a general AOT contract.
 
 ### A2 — canonical artifact planning
 
@@ -69,9 +72,10 @@ registration, or a user-facing workflow.
 
 ### A3 — object and assembly path
 
-> **Active boundary.** Begin with the minimum object-consumer projection and
-> exact import validation, then one deterministic baseline object. Static
-> assembly and runtime registration remain separate later slices.
+> **Active boundary.** The private consumer projection and pre-emission CLIF
+> import validation are complete. The next slice is one deterministic baseline
+> object. Static assembly and runtime registration remain separate later
+> slices.
 
 - [ ] Add a `cranelift-object` emitter for baseline x86_64 Linux ELF/PIC and the
   accepted ISA profile, beginning with an explicitly narrow ordinary-leaf
@@ -127,10 +131,21 @@ an adapter consumes the recipe and must not rediscover those relationships or
 infer them from a role. There is still no object backend, manifest, static-link
 consumer, runtime AOT registry, or AOT product.
 
-The next bounded slice is the minimum object-consumer projection and import
-validation, followed by one deterministic baseline object. Assembly,
-registration, execution, and product work remain open and do not become
-available merely because recipe planning is complete.
+The private object-consumer projection now retains only those stable values plus
+catalog-versus-internal linkage and dense local-context ordinals. A
+module-emitter-owned arena declares the complete graph before resolving those
+bindings; its Cranelift function IDs never enter the plan or native ABI.
+Completed CLIF must identify the bound definition exactly. Every direct import
+must resolve through namespace zero to an allowed local binding with the exact
+native signature and relocation metadata. Runtime helpers remain indirect
+table calls, while libcalls and every other external symbol class fail closed.
+
+This is the exact pre-emission check, not a claim about machine code that does
+not exist yet. The first object adapter must also inspect its final relocation
+and undefined-symbol inventory, because Cranelift machine lowering can
+introduce a libcall after completed CLIF. That product-side validation and one
+deterministic baseline object are the next bounded slice. Assembly,
+registration, execution, and product work remain open.
 
 If object emission later resumes and completes, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
