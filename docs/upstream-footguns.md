@@ -78,8 +78,12 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Related activation rule:** OTP `setnode_2` raises creations below `4` and
   increments past every referenced external `(node, creation)`. That prevents
   activation from changing equality as well as order. DREAM must hold the same
-  live external-node lease across pid, port, reference, and fun-creator
-  carriers as well as live distribution peer/node entries.
+  live external-node lease across retained pid, port, and reference carriers as
+  well as live distribution peer/node entries. DREAM's current `FunClosure`
+  retains a creator pid, so its eventual provenance representation must not
+  release a lease prematurely. Do not infer that retention from OTP's
+  `NEW_FUN_EXT` decoder, however: as described below, OTP validates and discards
+  that wire field.
 - **Mitigation and proof:**
   `dream_identity_order_lifecycle_diff` runs one compiled escript against the
   pinned runtime with a private EPMD and projects runtime identities and
@@ -87,21 +91,19 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   flat-map, ETS, `global`, Mnesia, stop, and restart observations above. The
   Mnesia schema is RAM-only, its configured directory is isolated in
   harness-owned scratch, and every access has a hard bound so stale routing
-  cannot wedge the oracle. Its strict DREAM replay first proves live OTP still
-  equals that golden, but currently stops before any DREAM identity-ordering
-  observation: dynamic `net_kernel:start/1` returns `{error,not_found}`. Treat
-  that startup support as a prerequisite blocker, not identity-order evidence.
-  Once unblocked, keep the replay ignored until ADR 0040's domain lifecycle
-  matches the same fixture. Repeated creation collisions and last-carrier
-  release remain required before selecting a DREAM data structure. Keep
-  known-source cross-VM values External even on an exact visible match.
+  cannot wedge the oracle. Dynamic `net_kernel:start/1` now works through the
+  VM-owned start bridge. Keep the strict DREAM replay ignored until ADR 0040's
+  complete distribution stop/reset/restart domain lifecycle and collection
+  behavior match the same fixture. Repeated creation collisions and
+  last-carrier release remain required before selecting a DREAM data structure.
+  Keep known-source cross-VM values External even on an exact visible match.
   Run the characterization and the pending direct comparison with:
 
   ```bash
   cargo test -p dreamvm-cli --test dream_identity_order_lifecycle_diff \
     pinned_otp_29_mutable_identity_ordering_characterization -- --exact
   cargo test -p dreamvm-cli --test dream_identity_order_lifecycle_diff \
-    dream_identity_ordering_replay_is_blocked_at_dynamic_net_kernel_start \
+    dream_identity_ordering_replay_is_blocked_on_mutable_identity_lifecycle \
     -- --ignored --exact
   ```
 - **Upstream status:** [reduced for reporting](upstream-issues.md#otp-internal-identity-ordered-collections).
@@ -118,6 +120,48 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   lifecycle and public name operations; `mnesia_loader.erl`'s RAM table
   construction; and `mnesia.erl`'s `dirty_rpc/4` and `do_dirty_rpc/5`
   read-location routing.
+
+### `NEW_FUN_EXT`'s creator pid is validated and discarded
+
+- **Audit:** does a decoder treat the creator pid inside `NEW_FUN_EXT` as a
+  retained OTP fun-identity field, or assume it is the process that formed the
+  closure?
+- **What bit us:** OTP 29's encoder writes `erts_init_process_id`, not the
+  calling process, into every local `NEW_FUN_EXT`. Its decoder recursively
+  decodes the creator, requires it to be a pid, and then discards it.
+  `fun_info(Fun, pid)` likewise reports `erts_init_process_id` for every local
+  fun. Consequently, changing a valid encoded creator to a stale or
+  foreign-node pid does not change the decoded fun or its reported pid. An
+  oversized exact-current creator still makes `binary_to_term/1` raise
+  `badarg`, because `dec_pid` applies internal pid bounds before the field is
+  discarded.
+- **DREAM behavior:** ADR 0040 still has to preserve DREAM's currently retained
+  `FunClosure::creator` safely while wrappers migrate, but compatibility logic
+  must not claim OTP makes the NEW_FUN_EXT field part of fun equality, ordering,
+  hashing, or retained node-table lifetime. Encoder and `fun_info` parity must
+  be reviewed when that representation changes.
+- **Mitigation and proof:** `dream_identity_provenance_lifecycle_diff` runs a
+  compiled companion escript against pinned OTP 29.0.1. Alongside pid, port,
+  and reference exact-current/stale/foreign cases, it proves creator erasure and
+  oversized exact-current rejection without reporting raw identities, node
+  names, creations, host names, hashes, or port IDs. DREAM replay remains
+  ignored until ADR 0040's wrappers and mutable stop/reset/restart lifecycle
+  exist.
+- **Authority:** OTP 29
+  `erts/emulator/beam/external.c::{enc_term,dec_term}` (`FUN_DEF` and
+  `NEW_FUN_EXT`) and
+  `erts/emulator/beam/erl_bif_info.c::fun_info_2`.
+- **Test:**
+
+  ```bash
+  cargo test -p dreamvm-cli \
+    --test dream_identity_provenance_lifecycle_diff \
+    pinned_otp_29_identity_provenance_lifecycle_characterization -- --exact
+  cargo test -p dreamvm-cli \
+    --test dream_identity_provenance_lifecycle_diff \
+    dream_identity_provenance_replay_is_blocked_on_adr_0040_lifecycle \
+    -- --ignored --exact
+  ```
 
 ## Native APIs with status and output values
 

@@ -266,6 +266,16 @@ whose status is owned by their own plans.
       operation bound, stop restores access, and restart loses it again. Keep
       that public boundary; raw access to Mnesia's named ETS table is not
       Mnesia evidence.
+    - [x] Add a separate pinned-OTP 29.0.1 identity-provenance characterization
+      for pid, port, reference, and local-fun creator behavior. It covers
+      exact-current decode following stop/restart, stale and foreign identities,
+      same-name restart, and oversized exact-current rejection with semantic
+      predicates only. OTP's `NEW_FUN_EXT` encoder uses the init pid and its
+      decoder validates then discards the creator, so stale/foreign creators do
+      not change the decoded fun while an oversized exact-current creator still
+      raises `badarg`. Keep the direct DREAM replay ignored until the wrapper
+      and mutable lifecycle prerequisites land; this evidence does not complete
+      the aggregate ADR item or the known-source two-VM matrix.
   - [x] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
     re-export the existing `LocalPidDomain` so Rustler and core identities share
     one source-VM token rather than parallel domains. Rebase the existing

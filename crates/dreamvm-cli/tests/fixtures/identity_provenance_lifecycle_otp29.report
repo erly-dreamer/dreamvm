@@ -1,0 +1,4 @@
+# Generated from identity_provenance_lifecycle.escript on the mise.toml-pinned
+# OTP 29.0.1. The report contains semantic predicates only: it excludes raw
+# pids, ports, refs, node names, creations, hashes, and host names.
+REPORT={{true,true,true,true,true,true,true,true,true},{true,true,true,true,true,true,true},{badarg,badarg,badarg,badarg},{true,true,true,true,true,true},{true,true,true,true,true,true,true},{true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true}}
