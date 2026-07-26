@@ -35,6 +35,22 @@ artifacts:
 - `rustler_codegen` 0.37.4, checksum
   `afb5848e9c4cf3796f190d9b4516523af27f3444a3af1771f20465f6586d40b2`.
 
+The first unchanged dependency proof adds these exact published packages:
+
+- `rustler_logger` 0.4.3, checksum
+  `d67518b1450dfb3e6654c6e5067cf97d2644d0cbee5ad0758f598a9ab7c19aca`;
+- `rustler_logger_macro` 0.4.3, checksum
+  `18b1ded502129491e7eb96ad79a4600b3bf325442ec880aec204e8e31910c01d`;
+- `scoped_thread_local` 1.0.0, checksum
+  `72f74536a5851ef52e5e8a5e8ba1449fe69a310181df41c453a0b31d0d9a3a0c`;
+  and
+- `proc_macro_tools` 0.1.17, checksum
+  `73896fc97fb55b1845bcc4517428528b08970fd3042262cf0f5207763e2bacef`.
+
+Their remaining transitive selections are recorded in the same committed lock
+file; this list names the dependency proof's direct and macro-layer anchors
+rather than duplicating the whole Cargo graph.
+
 Both packages now come from the same 0.37.4 release. References such as
 `rustler/src/env.rs:29-350` and
 `rustler_codegen/src/nif.rs:11-156` below name files and line spans in those
@@ -112,6 +128,38 @@ The `resource` and `nif` modules themselves are private upstream; their selected
 items are re-exported at the root. `Registration` is reachable only through
 the doc-hidden `codegen_runtime::ResourceRegistration` alias. DREAM need not
 make private upstream modules public while implementing their root contracts.
+
+## Unchanged dependency proofs
+
+`rustler_logger` 0.4.3 is the first checked crates.io dependency above the
+Rustler facade. Its published source depends on Rustler `^0.37.1` plus
+`rustler_logger_macro` 0.4.3 and `scoped_thread_local` 1.x. The checked
+ported-NIF source uses its unchanged `#[log_to_elixir]` attribute and `info!`
+macro. That path installs a scoped call `Env`, creates atom-keyed metadata and
+a map, resolves `logger_proxy`, checks its `LocalPid` liveness, and sends the
+five-element Elixir log tuple. The Elixir probe traces the tuple received by
+the proxy and normalizes file/line/column values before the stock/shim ETF
+comparison.
+
+This is a bounded dependency proof, not a certification of arbitrary Rustler
+crates or even every `rustler_logger` path. The fixture deliberately does not
+call `rustler_logger::log_init()`, whose only current effect is replacing
+Rust's process-global panic hook. The proof also required the shim's
+domain-bearing, non-`Copy` `LocalPid::is_alive` receiver to borrow rather than
+consume the value. The exact published source
+(`rustler_logger/src/message.rs:198-217`) obtains the pid, calls the upstream
+by-value method, and then borrows that same pid for `Env::send`; this works
+because upstream `LocalPid` is `Copy`
+(`rustler/src/types/local_pid.rs:7-25`). DREAM cannot make its pid `Copy`
+without discarding the owned canonical node atom and originating-VM domain
+token that enforce cross-VM rejection. Borrowing instead keeps ordinary
+method-call source compatible: both `pid.is_alive(env)` and
+`(&pid).is_alive(env)` compile on stock Rustler and DREAM, and the unchanged
+dependency proves the reuse case. Direct by-value UFCS
+(`LocalPid::is_alive(pid, env)`) and taking `LocalPid::is_alive` as a function
+item with an explicitly by-value function-pointer type are not signature
+compatible; those uncommon forms are named migration edges rather than reasons
+to weaken DREAM's pid identity.
 
 ## Macro and attribute matrix
 

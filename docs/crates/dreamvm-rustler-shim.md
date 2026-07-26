@@ -341,6 +341,13 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   follows OTP `enif_compare_pids`/`pid_common`: serial, process number, node
   atom, then creation. It is `Clone` rather than upstream's `Copy` because
   DREAM owns its canonical node atom and domain identity.
+  `LocalPid::is_alive` borrows this representation even though upstream takes
+  its `Copy` handle by value, preserving the common unchanged-source pattern
+  that checks liveness and then passes the same pid to `Env::send`. Ordinary
+  method-call syntax stays compatible. Direct by-value UFCS
+  (`LocalPid::is_alive(pid, env)`) must become method syntax, and code that
+  assigns `LocalPid::is_alive` to an explicitly by-value function pointer must
+  use a small closure on DREAM.
   Dirty signatures may directly or recursively name `LocalPid`; worker decode
   and encode use the admitted VM's same domain. A retained value from another
   in-process VM is still rejected rather than being accepted from matching

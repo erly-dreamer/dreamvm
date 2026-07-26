@@ -44,6 +44,15 @@ retry behavior, option-free ETF, VM-local hashing, and portable `phash2`.
 Non-map ETF bytes are compared directly; a 33-entry map is decoded and compared
 by value because stock ERTS may emit HAMT order while DREAM term-sorts maps.
 
+The same two legs also compile the published `rustler_logger` 0.4.3 crate
+unchanged. Its `#[log_to_elixir]` wrapper scopes the NIF environment, and its
+logging macro builds atom-keyed metadata, finds and checks OTP's
+`logger_proxy`, and sends the normal Elixir log tuple. The probe observes that
+tuple at the proxy and compares a normalized value, so source file and line
+details do not make the check host-dependent. It deliberately does not call
+`rustler_logger::log_init`; replacing the process-wide Rust panic hook is not
+part of this first dependency proof.
+
 The stock oracle follows Rustler 0.37.4's Rust 1.91 toolchain floor. That is an
 upstream dependency requirement for the `.so` leg, not a change to DREAM's
 workspace or source-shim MSRV.
@@ -109,6 +118,9 @@ runtimes. The lifecycle comparison also retains a resource term across module
 deletion, purge, and a fresh load: the term remains an opaque reference, the
 new exact resource type rejects it with `badarg`, and a newly allocated
 resource works.
+It also checks one real unchanged dependency graph through `rustler_logger`
+0.4.3 and its proc-macro crate. This is evidence for the exercised logging
+path, not a blanket promise that arbitrary Rustler ecosystem crates work.
 
 The shim path and the hand-written port are different migration choices:
 
@@ -127,7 +139,7 @@ The shim path and the hand-written port are different migration choices:
 | `thread::is_scheduler_thread` | Query the current Rustler callback context; normal, both dirty classes, and the load callback report true | No hand-written twin is needed; this is a Rustler source-compatibility query rather than a BEAM value protocol |
 | `serde` + `SerdeTerm<T>` | Keep Serde derives and the wrapper for normal NIF arguments/results, or use fallible `from_term`/`to_term`; the Rustler-only probe compares the stock and shim term shapes | Use DREAM's native codec derives for a new port; no hand-written twin is needed for this compatibility-only proof |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
-| Process-query `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; local-pid codecs and caller/liveness reads also work in admitted dirty calls. Clone Atom/LocalPid values before consuming helpers when reused on DREAM | Route the same behavior through `EnvOps`; reject remote pids before the body |
+| Process-query `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; local-pid codecs and caller/liveness reads also work in admitted dirty calls. Clone an Atom before a consuming helper when it is reused; `LocalPid::is_alive` borrows the domain-bearing value so unchanged code can send with it afterward | Route the same behavior through `EnvOps`; reject remote pids before the body |
 | `Env::whereis_pid` | Pass a local pid or registered process-name atom from a normal or admitted dirty call; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
 | `Env::send` + `env::SendError` | From a normal or admitted dirty call, send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM. Dirty query and send authority stay separate, and a call without the send capability rejects before message encoding | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
 | `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, malformed input, and compressed rejection. A trusted export staged by the load callback becomes safe-visible only after that successful load commits; visibility does not claim the function is callable. | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |

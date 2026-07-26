@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use rustler::nif;
 use rustler::{
     Atom, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, MapIterator, NewBinary,
     OwnedBinary, Reference,
 };
+use rustler_logger::{info, log_to_elixir};
 
 rustler::atoms! {
     ready,
@@ -208,6 +210,22 @@ fn scheduler_thread_dirty_child() -> (bool, bool) {
         .join()
         .expect("scheduler-thread child query");
     (current, child)
+}
+
+// This NIF is wrapped by rustler_logger 0.4.3's unchanged proc macro. Its log
+// path scopes the call Env, creates atom-keyed metadata, resolves and checks
+// OTP's logger_proxy process, then sends the conventional Elixir log tuple.
+// The fixture deliberately does not call rustler_logger::log_init(): that
+// process-global panic-hook integration is a separate compatibility question.
+#[log_to_elixir]
+#[nif]
+fn rustler_logger_emit(value: i64) -> bool {
+    info!(
+        "rustler_logger dependency ~p",
+        value,
+        component = "ported_nif"
+    );
+    true
 }
 
 #[rustler::nif]

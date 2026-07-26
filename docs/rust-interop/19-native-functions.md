@@ -42,6 +42,11 @@ just ported-nif
 
 Use the first example to learn DREAM's full native API. Use the second to
 decide whether an existing Rustler crate fits the shim or needs a port.
+The Rustler path also compiles `rustler_logger` 0.4.3 unchanged and compares
+its received Elixir log tuple after normalizing source-location metadata. That
+proves the dependency's wrapped normal-NIF logging path; it does not yet
+certify the crate's optional process-global panic-hook initialization or other
+Rustler dependencies.
 
 Existing Rustler resources can keep their normal- and dirty-call `ResourceArc`
 allocation, owned and borrowed arguments, and opaque BEAM handles. Start with
@@ -688,7 +693,7 @@ fn caller_status<'a>(
     env: Env<'a>,
     caller: LocalPid,
 ) -> NifResult<(bool, String, Term<'a>)> {
-    let alive = caller.clone().is_alive(env);
+    let alive = caller.is_alive(env);
     let status = Atom::from_bytes(env, b"ready")?;
     let status_text = status.clone().to_term(env).atom_to_string()?;
     Ok((alive, status_text, env.error_tuple("not ready")))
@@ -708,9 +713,14 @@ the VM already knows, because atoms are not garbage-collected.
 
 Upstream Rustler represents `Atom` and `LocalPid` as copyable raw handles.
 DREAM's canonical identities own reference-counted names, so these two shim
-types are intentionally `Clone`, not `Copy`. The consuming method signatures
-still match Rustler; clone first when the value is used afterward, as the
-example does. This difference is caught at compile time rather than hidden.
+types are intentionally `Clone`, not `Copy`. Clone an `Atom` before a consuming
+helper such as `to_term` when it is needed afterward. `LocalPid::is_alive`
+borrows DREAM's domain-bearing value: upstream consumes a `Copy` handle and
+real dependencies commonly reuse that pid for `Env::send`, so the borrowed
+receiver preserves that unchanged-source pattern. Normal calls such as
+`pid.is_alive(env)` remain source-compatible. Direct by-value UFCS such as
+`LocalPid::is_alive(pid, env)` and explicitly by-value function pointers do
+not; switch the former to method syntax and wrap the latter in a closure.
 
 You may retain a shim `LocalPid` across calls. DREAM carries a lightweight,
 opaque originating-VM identity beside the visible pid, without retaining the

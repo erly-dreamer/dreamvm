@@ -1262,11 +1262,15 @@ impl LocalPid {
 
     /// Whether this local pid is alive as observed by the ordinary NIF call.
     ///
-    /// The receiver matches Rustler's consuming signature. Because DREAM's
-    /// representation is not `Copy`, clone it first when it is needed again.
+    /// Upstream takes this receiver by value, but its raw handle is `Copy`.
+    /// DREAM borrows its non-`Copy` domain-bearing representation so unchanged
+    /// source can make the same liveness check and then reuse the pid.
+    /// Ordinary method-call syntax is compatible. Direct by-value UFCS calls
+    /// and explicitly by-value function pointers need method syntax or a
+    /// closure instead.
     #[inline]
-    pub fn is_alive(self, env: Env<'_>) -> bool {
-        env.is_process_alive(self)
+    pub fn is_alive(&self, env: Env<'_>) -> bool {
+        env.is_process_alive(self.clone())
     }
 }
 

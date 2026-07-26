@@ -466,6 +466,11 @@ whose status is owned by their own plans.
   generation transitions, resource callbacks, monitors, and binaries.
 - [ ] Port nontrivial unchanged dependencies, including derive-heavy, dirty,
   and stateful resource-style crates, through the supported assembly workflow.
+  - [x] Compile and run `rustler_logger` 0.4.3 unchanged as the first bounded
+    dependency proof. Exercise its `#[log_to_elixir]` proc-macro wrapper,
+    scoped `Env`, Atom/map metadata, `whereis_pid`/liveness/send chain, and
+    normalize the log tuple observed by Elixir across stock Rustler and DREAM.
+    Do not call its process-global panic-hook initializer in this first proof.
 - [ ] Publish an assembly compatibility report whose remaining rows are either
   supported with evidence or named permanent declines.
 - [ ] Remove every remaining `partial / design-gated` ledger row by supporting

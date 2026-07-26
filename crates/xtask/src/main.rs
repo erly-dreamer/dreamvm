@@ -1530,6 +1530,111 @@ fn build_distribution_cli(
         .join(format!("dreamvm{}", std::env::consts::EXE_SUFFIX)))
 }
 
+#[derive(Debug)]
+enum BoundedCommandError {
+    Io(std::io::Error),
+    TimedOut {
+        timeout: std::time::Duration,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+}
+
+impl std::fmt::Display for BoundedCommandError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(source) => source.fmt(formatter),
+            Self::TimedOut {
+                timeout,
+                stdout,
+                stderr,
+            } => write!(
+                formatter,
+                "timed out after {timeout:?}:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(stdout),
+                String::from_utf8_lossy(stderr)
+            ),
+        }
+    }
+}
+
+impl From<std::io::Error> for BoundedCommandError {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io(source)
+    }
+}
+
+fn collect_bounded_output(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn run_command_bounded(
+    command: &mut Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, BoundedCommandError> {
+    let stdout_file = tempfile::tempfile()?;
+    let stderr_file = tempfile::tempfile()?;
+    let mut child = command
+        .stdout(std::process::Stdio::from(stdout_file.try_clone()?))
+        .stderr(std::process::Stdio::from(stderr_file.try_clone()?))
+        .spawn()?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut poll_error = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    if let Err(source) = child.kill() {
+                        poll_error = Some(source);
+                    }
+                    break;
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(std::time::Duration::from_millis(10)),
+                );
+            }
+            Err(source) => {
+                poll_error = Some(source);
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+
+    let status = child.wait();
+    let stdout = collect_bounded_output(stdout_file)?;
+    let stderr = collect_bounded_output(stderr_file)?;
+    if let Some(source) = poll_error {
+        return Err(BoundedCommandError::Io(source));
+    }
+    let status = status?;
+    if timed_out {
+        return Err(BoundedCommandError::TimedOut {
+            timeout,
+            stdout,
+            stderr,
+        });
+    }
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn check_source_free_erl_eval(
     example: &std::path::Path,
     output: &str,
@@ -1546,14 +1651,15 @@ fn check_source_free_erl_eval(
     std::fs::copy(example.join(output), &binary)
         .map_err(|error| format!("cannot copy assembled {label} executable: {error}"))?;
 
-    let runtime = Command::new(&binary)
+    let mut runtime = Command::new(&binary);
+    runtime
         .current_dir(clean.path())
         .env_clear()
         .env("PATH", clean.path())
         .env("HOME", clean.path())
         .env("ERL_LIBS", "")
-        .args(["erl", "-noshell", "-eval", eval])
-        .output()
+        .args(["erl", "-noshell", "-eval", eval]);
+    let runtime = run_command_bounded(&mut runtime, std::time::Duration::from_secs(120))
         .map_err(|error| format!("failed to run assembled {label} executable: {error}"))?;
     if !runtime.status.success() {
         return Err(format!(
@@ -2120,7 +2226,10 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         )
     })?;
 
-    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); {bytes, referenced, copied} = PortedNif.subbinary_representation_probe(); thresholds = PortedNif.subbinary_threshold_probe(); lifecycle = PortedNif.load_nif_lifecycle_probe(); init_report = PortedNif.rustler_init_report_probe(); leaf = PortedNif.rustler_leaf_probe(); scheduler_thread = PortedNif.rustler_scheduler_thread_probe(); serde = PortedNif.rustler_serde_probe(); resource_generation = PortedNif.rustler_resource_generation_probe(); dirty_vm = PortedNif.rustler_dirty_vm_probe(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus))); IO.puts(\"PORTED_NIF_SUBBINARY=#{bytes}/#{referenced}/#{copied}\"); IO.puts(\"PORTED_NIF_SUBBINARY_THRESHOLDS=\" <> Base.encode64(:erlang.term_to_binary(thresholds))); IO.puts(\"PORTED_NIF_LOAD_LIFECYCLE=\" <> Base.encode64(:erlang.term_to_binary(lifecycle))); IO.puts(\"PORTED_NIF_INIT=\" <> Base.encode64(:erlang.term_to_binary(init_report))); IO.puts(\"PORTED_NIF_LEAF=\" <> Base.encode64(:erlang.term_to_binary(leaf))); IO.puts(\"PORTED_NIF_SCHEDULER_THREAD=\" <> Base.encode64(:erlang.term_to_binary(scheduler_thread))); IO.puts(\"PORTED_NIF_SERDE=\" <> Base.encode64(:erlang.term_to_binary(serde))); IO.puts(\"PORTED_NIF_RESOURCE_GENERATION=\" <> Base.encode64(:erlang.term_to_binary(resource_generation))); IO.puts(\"PORTED_NIF_DIRTY_VM=\" <> Base.encode64(:erlang.term_to_binary(dirty_vm)))";
+    // The probe traces delivery to `logger_proxy` itself. Remove only the
+    // downstream console handler so its timestamped rendering cannot pollute
+    // this exact stdout oracle.
+    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); {bytes, referenced, copied} = PortedNif.subbinary_representation_probe(); thresholds = PortedNif.subbinary_threshold_probe(); lifecycle = PortedNif.load_nif_lifecycle_probe(); init_report = PortedNif.rustler_init_report_probe(); leaf = PortedNif.rustler_leaf_probe(); scheduler_thread = PortedNif.rustler_scheduler_thread_probe(); serde = PortedNif.rustler_serde_probe(); resource_generation = PortedNif.rustler_resource_generation_probe(); dirty_vm = PortedNif.rustler_dirty_vm_probe(); :ok = :logger.remove_handler(:default); rustler_logger = PortedNif.rustler_logger_dependency_probe(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus))); IO.puts(\"PORTED_NIF_SUBBINARY=#{bytes}/#{referenced}/#{copied}\"); IO.puts(\"PORTED_NIF_SUBBINARY_THRESHOLDS=\" <> Base.encode64(:erlang.term_to_binary(thresholds))); IO.puts(\"PORTED_NIF_LOAD_LIFECYCLE=\" <> Base.encode64(:erlang.term_to_binary(lifecycle))); IO.puts(\"PORTED_NIF_INIT=\" <> Base.encode64(:erlang.term_to_binary(init_report))); IO.puts(\"PORTED_NIF_LEAF=\" <> Base.encode64(:erlang.term_to_binary(leaf))); IO.puts(\"PORTED_NIF_SCHEDULER_THREAD=\" <> Base.encode64(:erlang.term_to_binary(scheduler_thread))); IO.puts(\"PORTED_NIF_SERDE=\" <> Base.encode64(:erlang.term_to_binary(serde))); IO.puts(\"PORTED_NIF_RESOURCE_GENERATION=\" <> Base.encode64(:erlang.term_to_binary(resource_generation))); IO.puts(\"PORTED_NIF_DIRTY_VM=\" <> Base.encode64(:erlang.term_to_binary(dirty_vm))); IO.puts(\"PORTED_NIF_RUSTLER_LOGGER=\" <> Base.encode64(:erlang.term_to_binary(rustler_logger)))";
     let oracle = Command::new("mise")
         .current_dir(&example)
         .env("MIX_ENV", "dev")
@@ -2148,6 +2257,7 @@ fn cmd_check_ported_nif() -> Result<(), String> {
     let stock_serde = oracle_lines.next().unwrap_or_default();
     let stock_resource_generation = oracle_lines.next().unwrap_or_default();
     let stock_dirty_vm = oracle_lines.next().unwrap_or_default();
+    let stock_rustler_logger = oracle_lines.next().unwrap_or_default();
     if !expected.starts_with("PORTED_NIF=")
         || stock_subbinary != "PORTED_NIF_SUBBINARY=128/1048576/128"
         || !stock_subbinary_thresholds.starts_with("PORTED_NIF_SUBBINARY_THRESHOLDS=")
@@ -2158,6 +2268,7 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         || !stock_serde.starts_with("PORTED_NIF_SERDE=")
         || !stock_resource_generation.starts_with("PORTED_NIF_RESOURCE_GENERATION=")
         || !stock_dirty_vm.starts_with("PORTED_NIF_DIRTY_VM=")
+        || !stock_rustler_logger.starts_with("PORTED_NIF_RUSTLER_LOGGER=")
         || oracle_lines.next().is_some()
     {
         return Err(format!(
@@ -2259,10 +2370,10 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         );
     }
 
-    let rustler_eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), {Bytes,Referenced,Copied}='Elixir.PortedNif':subbinary_representation_probe(), Thresholds='Elixir.PortedNif':subbinary_threshold_probe(), Lifecycle='Elixir.PortedNif':load_nif_lifecycle_probe(), InitReport='Elixir.PortedNif':rustler_init_report_probe(), Leaf='Elixir.PortedNif':rustler_leaf_probe(), SchedulerThread='Elixir.PortedNif':rustler_scheduler_thread_probe(), Serde='Elixir.PortedNif':rustler_serde_probe(), ResourceGeneration='Elixir.PortedNif':rustler_resource_generation_probe(), DirtyVm='Elixir.PortedNif':rustler_dirty_vm_probe(), Encoded=base64:encode(term_to_binary(Corpus)), ThresholdsEncoded=base64:encode(term_to_binary(Thresholds)), LifecycleEncoded=base64:encode(term_to_binary(Lifecycle)), InitEncoded=base64:encode(term_to_binary(InitReport)), LeafEncoded=base64:encode(term_to_binary(Leaf)), SchedulerThreadEncoded=base64:encode(term_to_binary(SchedulerThread)), SerdeEncoded=base64:encode(term_to_binary(Serde)), ResourceGenerationEncoded=base64:encode(term_to_binary(ResourceGeneration)), DirtyVmEncoded=base64:encode(term_to_binary(DirtyVm)), io:format(\"PORTED_NIF=~s~nPORTED_NIF_SUBBINARY=~B/~B/~B~nPORTED_NIF_SUBBINARY_THRESHOLDS=~s~nPORTED_NIF_LOAD_LIFECYCLE=~s~nPORTED_NIF_INIT=~s~nPORTED_NIF_LEAF=~s~nPORTED_NIF_SCHEDULER_THREAD=~s~nPORTED_NIF_SERDE=~s~nPORTED_NIF_RESOURCE_GENERATION=~s~nPORTED_NIF_DIRTY_VM=~s~n\", [Encoded,Bytes,Referenced,Copied,ThresholdsEncoded,LifecycleEncoded,InitEncoded,LeafEncoded,SchedulerThreadEncoded,SerdeEncoded,ResourceGenerationEncoded,DirtyVmEncoded]), halt(0).";
+    let rustler_eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), {Bytes,Referenced,Copied}='Elixir.PortedNif':subbinary_representation_probe(), Thresholds='Elixir.PortedNif':subbinary_threshold_probe(), Lifecycle='Elixir.PortedNif':load_nif_lifecycle_probe(), InitReport='Elixir.PortedNif':rustler_init_report_probe(), Leaf='Elixir.PortedNif':rustler_leaf_probe(), SchedulerThread='Elixir.PortedNif':rustler_scheduler_thread_probe(), Serde='Elixir.PortedNif':rustler_serde_probe(), ResourceGeneration='Elixir.PortedNif':rustler_resource_generation_probe(), DirtyVm='Elixir.PortedNif':rustler_dirty_vm_probe(), ok=logger:remove_handler(default), RustlerLogger='Elixir.PortedNif':rustler_logger_dependency_probe(), Encoded=base64:encode(term_to_binary(Corpus)), ThresholdsEncoded=base64:encode(term_to_binary(Thresholds)), LifecycleEncoded=base64:encode(term_to_binary(Lifecycle)), InitEncoded=base64:encode(term_to_binary(InitReport)), LeafEncoded=base64:encode(term_to_binary(Leaf)), SchedulerThreadEncoded=base64:encode(term_to_binary(SchedulerThread)), SerdeEncoded=base64:encode(term_to_binary(Serde)), ResourceGenerationEncoded=base64:encode(term_to_binary(ResourceGeneration)), DirtyVmEncoded=base64:encode(term_to_binary(DirtyVm)), RustlerLoggerEncoded=base64:encode(term_to_binary(RustlerLogger)), io:format(\"PORTED_NIF=~s~nPORTED_NIF_SUBBINARY=~B/~B/~B~nPORTED_NIF_SUBBINARY_THRESHOLDS=~s~nPORTED_NIF_LOAD_LIFECYCLE=~s~nPORTED_NIF_INIT=~s~nPORTED_NIF_LEAF=~s~nPORTED_NIF_SCHEDULER_THREAD=~s~nPORTED_NIF_SERDE=~s~nPORTED_NIF_RESOURCE_GENERATION=~s~nPORTED_NIF_DIRTY_VM=~s~nPORTED_NIF_RUSTLER_LOGGER=~s~n\", [Encoded,Bytes,Referenced,Copied,ThresholdsEncoded,LifecycleEncoded,InitEncoded,LeafEncoded,SchedulerThreadEncoded,SerdeEncoded,ResourceGenerationEncoded,DirtyVmEncoded,RustlerLoggerEncoded]), halt(0).";
     let rustler_value_expected = format!("{expected}\n{stock_subbinary}");
     let rustler_expected = format!(
-        "{rustler_value_expected}\n{stock_subbinary_thresholds}\n{stock_lifecycle}\n{stock_init}\n{stock_leaf}\n{stock_scheduler_thread}\n{stock_serde}\n{stock_resource_generation}\n{stock_dirty_vm}"
+        "{rustler_value_expected}\n{stock_subbinary_thresholds}\n{stock_lifecycle}\n{stock_init}\n{stock_leaf}\n{stock_scheduler_thread}\n{stock_serde}\n{stock_resource_generation}\n{stock_dirty_vm}\n{stock_rustler_logger}"
     );
     check_source_free_erl_eval(
         &example,
@@ -3111,6 +3222,38 @@ fn check_same_layer_dag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_captures_completed_output() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf stdout; printf stderr >&2"]);
+
+        let output = run_command_bounded(&mut command, std::time::Duration::from_secs(1))
+            .expect("short child must finish before the deadline");
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"stdout");
+        assert_eq!(output.stderr, b"stderr");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_kills_reaps_and_captures_timed_out_output() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf stdout; printf stderr >&2; while :; do :; done",
+        ]);
+
+        match run_command_bounded(&mut command, std::time::Duration::from_millis(25)) {
+            Err(BoundedCommandError::TimedOut { stdout, stderr, .. }) => {
+                assert_eq!(stdout, b"stdout");
+                assert_eq!(stderr, b"stderr");
+            }
+            result => panic!("busy child must time out with captured output: {result:?}"),
+        }
+    }
 
     /// Verify the workspace has no same-layer cycles.
     ///

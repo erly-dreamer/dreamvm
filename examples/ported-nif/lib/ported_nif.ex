@@ -599,6 +599,43 @@ defmodule PortedNif do
   end
 
   @doc false
+  def rustler_logger_dependency_probe do
+    proxy = Process.whereis(:logger_proxy)
+    true = is_pid(proxy)
+    1 = :erlang.trace(proxy, true, [:receive, {:tracer, self()}])
+
+    try do
+      true = Native.rustler_logger_emit(41)
+      receive_rustler_logger_tuple(proxy, System.monotonic_time(:millisecond) + 1_000)
+    after
+      1 = :erlang.trace(proxy, false, [:receive])
+    end
+  end
+
+  defp receive_rustler_logger_tuple(proxy, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:trace, ^proxy, :receive, {:log, :info, "rustler_logger dependency ~p", [41], metadata}} ->
+        {
+          :info,
+          "rustler_logger dependency ~p",
+          [41],
+          Map.fetch!(metadata, :component),
+          metadata |> Map.keys() |> Enum.sort(),
+          is_binary(Map.fetch!(metadata, :file)),
+          is_integer(Map.fetch!(metadata, :line)),
+          is_integer(Map.fetch!(metadata, :column))
+        }
+
+      {:trace, ^proxy, :receive, _other} ->
+        receive_rustler_logger_tuple(proxy, deadline)
+    after
+      remaining -> raise "rustler_logger did not deliver its log tuple"
+    end
+  end
+
+  @doc false
   def rustler_dirty_vm_probe do
     external_fun = &Native.dirty_vm_values/4
 
