@@ -6677,11 +6677,11 @@ impl DynamicDistWorkers {
         self.set_phase(DynamicDistWorkerPhase::Dormant);
     }
 
-    fn activate(&self, runtime: &DistributionRuntime) -> Result<(), String> {
+    fn activate(&self, runtime: &DistributionRuntime, primary: &Scheduler) -> Result<(), String> {
         debug_assert_eq!(self.phase(), DynamicDistWorkerPhase::Activating);
         let transition = self
             .bridge
-            .activate(runtime)
+            .activate(runtime, primary)
             .map_err(|error| format!("distribution worker activation failed: {error}"))?;
         match transition
             .wait()
@@ -11409,7 +11409,7 @@ async fn bring_up_on_demand_dist(
     // The start reply is held until every worker installs the live capability
     // and wire alias. Any failure after publication is terminal.
     if let Some(workers) = dynamic_dist
-        && let Err(error) = workers.activate(&runtime)
+        && let Err(error) = workers.activate(&runtime, scheduler)
     {
         workers.fail_terminal();
         runtime.begin_shutdown().await;

@@ -2584,6 +2584,30 @@ impl Scheduler {
         self.kernel.host_op_bounded_sender()
     }
 
+    /// Clone the VM scope used to validate dormant dynamic-distribution wiring.
+    ///
+    /// Unlike [`Self::host_op_sender`] and [`Self::host_op_bounded_sender`],
+    /// this accessor does not activate either host-ingress lane. The optional
+    /// distribution bridge uses it while the VM is still dormant, then acquires
+    /// its bounded quiescence-fence sender only when activation actually starts.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dynamic_distribution_vm_scope(&self) -> dreamvm_node_substrate::ReplyScope {
+        self.kernel.reply_scope()
+    }
+
+    /// Whether any host-ingress capability has activated this scheduler's
+    /// external lane.
+    ///
+    /// This is a narrow assembly invariant probe for the dormant
+    /// dynamic-distribution bridge. Application code should obtain the
+    /// appropriate host handle instead of branching on this state.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dynamic_distribution_external_ingress_is_active(&self) -> bool {
+        self.kernel.external_ingress_is_active()
+    }
+
     /// A [`NativeCallbackHandle`] for the native-callback-into-BEAM primitive: a
     /// native Rust operation (a rustls TLS hook, the dist coordinator, a socket
     /// op) applies an Erlang fun/MFA on the VM and awaits the result.
@@ -8284,6 +8308,21 @@ mod tests {
     // -----------------------------------------------------------------------
     // Bounded external-ingress tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn dynamic_distribution_scope_lookup_does_not_activate_external_ingress() {
+        let sched = make_scheduler_with_atom_table(AtomTable::default());
+        assert!(!sched.dynamic_distribution_external_ingress_is_active());
+
+        let first = sched.dynamic_distribution_vm_scope();
+        let second = sched.dynamic_distribution_vm_scope();
+
+        assert!(first.same_vm(&second));
+        assert!(
+            !sched.dynamic_distribution_external_ingress_is_active(),
+            "VM-scope validation is not a host capability"
+        );
+    }
 
     /// Bounded external ingress executes through the ordinary scheduler pass.
     #[test]

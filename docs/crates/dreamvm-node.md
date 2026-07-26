@@ -150,6 +150,14 @@ touch a dormant endpoint: the distribution-owner gate reads only its shared
 phase before ordinary scheduler work continues. After activation begins, the
 CLI drives the endpoint at scheduler boundaries.
 
+Construction reads that VM scope through a purpose-specific non-latching
+accessor. It does not create a general host-operation capability or activate
+the bounded external-ingress lane. Activation validates the supplied primary
+against the recorded scope and scheduler ID before acquiring the bounded sender
+used only for the later VM-wide quiescence fence. The bridge retains that fence
+capability for the active generation and releases it after terminal
+quiescence.
+
 Activation is generation-tagged. A transition reserves both its operation and
 rollback generations before sending either, so exhaustion cannot leave a
 partially applied generation. Before an endpoint acknowledges activation, it

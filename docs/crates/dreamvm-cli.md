@@ -274,6 +274,11 @@ Once active, each endpoint publishes through a nonblocking 64-entry FIFO and
 retains at most one unsent batch under backpressure. It runs no ordinary
 scheduler slot until that batch is admitted.
 
+Bridge construction and dynamic-runtime binding likewise inspect only the
+scheduler set's non-latching VM scope. The primary bounded ingress used for the
+quiescence fence is acquired only after `net_kernel:start/1,2` begins worker
+activation.
+
 The primary checks active worker work every 64 scheduler slots and drains at
 most 64 batches per check. It always attempts one primary slot before another
 worker drain, and listener polling remains a separate network-owner step.

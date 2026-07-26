@@ -192,6 +192,11 @@ ordinary scheduler work continues independently. Active siblings publish
 through a nonblocking 64-entry FIFO and retain at most one unsent batch while
 backpressured; ordinary sibling slots stop until that batch is admitted.
 
+Bridge construction and dynamic-runtime binding validate their shared VM
+through a purpose-specific scope accessor which does not latch host ingress.
+The primary bounded sender used for the applied quiescence fence is acquired
+only when activation starts and is retained as part of that active capability.
+
 The primary checks the worker FIFO every 64 scheduler slots, drains at most 64
 batches, and always attempts a primary slot before another drain. Listener
 polling is separate from this cadence. Shutdown stops admission, crosses the

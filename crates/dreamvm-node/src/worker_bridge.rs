@@ -52,6 +52,13 @@ struct ActiveCapability {
     // The bridge, not any worker, keeps the primary-side receiver alive for
     // the complete active generation and its final quiescence publication.
     _coordinator: DistributionWorkerCoordinatorLease,
+    fence: PrimaryFenceCapability,
+}
+
+#[derive(Clone)]
+struct PrimaryFenceCapability {
+    ingress: tokio::sync::mpsc::Sender<HostOp>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone)]
@@ -130,8 +137,6 @@ pub struct DistributionWorkerBridge {
     endpoints: Arc<Vec<EndpointControl>>,
     vm_scope: ReplyScope,
     primary_scheduler: SchedulerId,
-    primary_ingress: tokio::sync::mpsc::Sender<HostOp>,
-    primary_notify: Arc<tokio::sync::Notify>,
     transition_timeout: Duration,
     state: Arc<Mutex<BridgeState>>,
 }
@@ -150,8 +155,7 @@ impl DistributionWorkerBridge {
         transition_timeout: Duration,
     ) -> (Self, Vec<DistributionWorkerEndpoint>) {
         let primary = set.primary();
-        let primary_host_ops = primary.host_op_sender();
-        let vm_scope = primary_host_ops.reply_scope().clone();
+        let vm_scope = primary.dynamic_distribution_vm_scope();
         let worker_count = set.len().saturating_sub(1);
         let mut controls = Vec::with_capacity(worker_count);
         let mut endpoints = Vec::with_capacity(worker_count);
@@ -177,11 +181,6 @@ impl DistributionWorkerBridge {
                 endpoints: Arc::new(controls),
                 vm_scope,
                 primary_scheduler: primary.scheduler_id(),
-                // This is the same FIFO used by the public `Node` handle in
-                // `SchedulerRuntime`, so a later fence cannot overtake work
-                // already accepted through that boundary.
-                primary_ingress: primary.host_op_bounded_sender(),
-                primary_notify: primary.scheduler_inbox_notify(),
                 transition_timeout,
                 state: Arc::new(Mutex::new(BridgeState {
                     next_generation: 0,
@@ -201,12 +200,19 @@ impl DistributionWorkerBridge {
     pub fn activate(
         &self,
         runtime: &DistributionRuntime,
+        primary: &Scheduler,
     ) -> Result<DistributionWorkerTransition, DistributionWorkerTransitionError> {
+        let primary_scope = primary.dynamic_distribution_vm_scope();
+        if primary.scheduler_id() != self.primary_scheduler
+            || !self.vm_scope.same_vm(&primary_scope)
+        {
+            return Err(DistributionWorkerTransitionError::ForeignPrimary);
+        }
         let (coordinator, capability_runtime) = runtime
             .dynamic_worker_runtime(
                 &self.vm_scope,
                 self.primary_scheduler,
-                Arc::clone(&self.primary_notify),
+                primary.scheduler_inbox_notify(),
             )
             .map_err(|error| match error {
                 DynamicWorkerAccessError::Unbound => {
@@ -216,6 +222,7 @@ impl DistributionWorkerBridge {
                     DistributionWorkerTransitionError::ForeignRuntime
                 }
             })?;
+        let generations = self.begin_transition(false)?;
         let capability = ActiveCapability {
             _coordinator: coordinator,
             worker: WorkerCapability {
@@ -223,8 +230,16 @@ impl DistributionWorkerBridge {
                 coordinator_notify: capability_runtime.coordinator_notify,
                 node_name: capability_runtime.node_name,
             },
+            // This is the same FIFO used by the public `Node` handle in
+            // `SchedulerRuntime`, so a later fence cannot overtake work
+            // already accepted through that boundary. Acquiring it here, after
+            // all dormant validation and transition reservation, keeps bridge
+            // construction from activating external ingress.
+            fence: PrimaryFenceCapability {
+                ingress: primary.host_op_bounded_sender(),
+                notify: primary.scheduler_inbox_notify(),
+            },
         };
-        let generations = self.begin_transition(false)?;
         let bridge = self.clone();
         Ok(DistributionWorkerTransition::spawn(move || {
             let outcome = bridge.run_activate(generations, capability.clone());
@@ -307,7 +322,7 @@ impl DistributionWorkerBridge {
             ) {
                 return Err(error);
             }
-            self.apply_fence().map_err(|rollback| {
+            self.apply_fence(&capability.fence).map_err(|rollback| {
                 DistributionWorkerTransitionError::RollbackFailed {
                     transition: Box::new(error.clone()),
                     rollback: Box::new(rollback),
@@ -332,7 +347,7 @@ impl DistributionWorkerBridge {
         generations: TransitionGenerations,
         capability: ActiveCapability,
     ) -> Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError> {
-        self.apply_fence()?;
+        self.apply_fence(&capability.fence)?;
         if let Err(error) = self.apply_quiesce(generations.transition, false) {
             self.apply_activate(generations.rollback, capability.worker, true)
                 .map_err(
@@ -348,9 +363,13 @@ impl DistributionWorkerBridge {
         ))
     }
 
-    fn apply_fence(&self) -> Result<(), DistributionWorkerTransitionError> {
+    fn apply_fence(
+        &self,
+        capability: &PrimaryFenceCapability,
+    ) -> Result<(), DistributionWorkerTransitionError> {
         let ack = QuiescenceAck::new();
-        self.primary_ingress
+        capability
+            .ingress
             .try_send(HostOp::QuiescenceFence { ack: ack.clone() })
             .map_err(|error| match error {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => {
@@ -360,7 +379,7 @@ impl DistributionWorkerBridge {
                     DistributionWorkerTransitionError::PrimaryClosed
                 }
             })?;
-        self.primary_notify.notify_one();
+        capability.notify.notify_one();
         match ack.wait_timeout(self.transition_timeout) {
             QuiescenceWaitOutcome::Applied => Ok(()),
             QuiescenceWaitOutcome::ParticipantDropped => {
@@ -544,10 +563,8 @@ impl DistributionWorkerEndpoint {
         &mut self,
         scheduler: &mut Scheduler,
     ) -> Result<DistributionWorkerEndpointDrive, DistributionWorkerEndpointError> {
-        let sender = scheduler.host_op_sender();
-        if scheduler.scheduler_id() != self.scheduler_id
-            || !self.vm_scope.same_vm(sender.reply_scope())
-        {
+        let vm_scope = scheduler.dynamic_distribution_vm_scope();
+        if scheduler.scheduler_id() != self.scheduler_id || !self.vm_scope.same_vm(&vm_scope) {
             return Err(DistributionWorkerEndpointError::ForeignScheduler {
                 expected: self.scheduler_id,
                 actual: scheduler.scheduler_id(),
@@ -781,6 +798,10 @@ pub enum DistributionWorkerTransitionError {
     /// The runtime is bound to another scheduler set or primary.
     #[error("distribution runtime belongs to another scheduler-set primary")]
     ForeignRuntime,
+    /// Activation did not receive the scheduler-set primary used at bridge
+    /// construction.
+    #[error("distribution-worker activation requires its scheduler-set primary")]
+    ForeignPrimary,
     /// Another activate or quiesce transition still owns the bridge.
     #[error("a distribution-worker transition is already in flight")]
     TransitionInFlight,
@@ -923,7 +944,15 @@ mod tests {
     #[tokio::test]
     async fn s2_activation_bounds_fifo_and_retains_one_unsent_batch() {
         let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
-        let transition = bridge.activate(&runtime).unwrap();
+        assert!(
+            !primary.dynamic_distribution_external_ingress_is_active(),
+            "bridge construction and runtime binding must keep host ingress dormant"
+        );
+        let transition = bridge.activate(&runtime, &primary).unwrap();
+        assert!(
+            primary.dynamic_distribution_external_ingress_is_active(),
+            "activation acquires the bounded primary fence sender"
+        );
         assert!(matches!(
             drive_transition(&mut primary, &mut worker, &mut endpoint, &transition),
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
@@ -1006,7 +1035,7 @@ mod tests {
     #[tokio::test]
     async fn s2_quiesce_publishes_final_ops_before_ack_and_primary_drain() {
         let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
-        let activate = bridge.activate(&runtime).unwrap();
+        let activate = bridge.activate(&runtime, &primary).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
 
         let quiesce = bridge.quiesce().unwrap();
@@ -1054,7 +1083,7 @@ mod tests {
     #[tokio::test]
     async fn s2_quiesce_waits_for_capacity_before_final_ack() {
         let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
-        let activate = bridge.activate(&runtime).unwrap();
+        let activate = bridge.activate(&runtime, &primary).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
 
         let local = Pid::new("dynamic@host".parse().unwrap(), 20, 0, 0);
@@ -1177,9 +1206,18 @@ mod tests {
     #[test]
     fn never_active_endpoint_drive_has_no_identity_or_capability_effect() {
         let set = SchedulerSet::build(scheduler(), 2);
+        assert!(
+            !set.primary()
+                .dynamic_distribution_external_ingress_is_active()
+        );
         let (bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        assert!(
+            !set.primary()
+                .dynamic_distribution_external_ingress_is_active(),
+            "bridge construction must not acquire either host ingress sender"
+        );
         let mut schedulers = set.into_schedulers();
-        let _primary = schedulers.remove(0);
+        let primary = schedulers.remove(0);
         let mut worker = schedulers.remove(0);
         let mut endpoint = endpoints.remove(0);
 
@@ -1191,13 +1229,17 @@ mod tests {
         assert!(endpoint.active.is_none());
         assert_eq!(endpoint.last_generation, 0);
         assert!(worker.process_table().wire_node_alias().is_none());
+        assert!(
+            !primary.dynamic_distribution_external_ingress_is_active(),
+            "a never-activated bridge remains inert"
+        );
     }
 
     #[test]
     fn dropped_s2_endpoint_fails_activation_without_partial_state() {
         let (primary, worker, bridge, endpoint, runtime) = two_scheduler_bridge();
-        drop((primary, worker, endpoint));
-        let transition = bridge.activate(&runtime).unwrap();
+        let transition = bridge.activate(&runtime, &primary).unwrap();
+        drop((worker, endpoint));
         assert!(matches!(
             transition.wait(),
             Err(DistributionWorkerTransitionError::EndpointClosed {
@@ -1218,7 +1260,7 @@ mod tests {
 
         let unbound = runtime(&primary);
         assert!(matches!(
-            bridge.activate(&unbound),
+            bridge.activate(&unbound, &primary),
             Err(DistributionWorkerTransitionError::UnboundRuntime)
         ));
 
@@ -1228,7 +1270,7 @@ mod tests {
         let mut foreign = runtime(&foreign_primary);
         foreign.bind_dynamic_workers(&foreign_primary).unwrap();
         assert!(matches!(
-            bridge.activate(&foreign),
+            bridge.activate(&foreign, &primary),
             Err(DistributionWorkerTransitionError::ForeignRuntime)
         ));
 
@@ -1243,10 +1285,27 @@ mod tests {
         assert!(worker.process_table().wire_node_alias().is_none());
     }
 
+    #[test]
+    fn activation_rejects_a_foreign_primary_before_latching_ingress() {
+        let (primary, _worker, bridge, _endpoint, runtime) = two_scheduler_bridge();
+        let foreign_set = SchedulerSet::build(scheduler(), 1);
+        let foreign_primary = foreign_set.primary();
+
+        assert!(matches!(
+            bridge.activate(&runtime, foreign_primary),
+            Err(DistributionWorkerTransitionError::ForeignPrimary)
+        ));
+        assert!(
+            !primary.dynamic_distribution_external_ingress_is_active()
+                && !foreign_primary.dynamic_distribution_external_ingress_is_active(),
+            "validation must precede bounded fence-sender acquisition"
+        );
+    }
+
     #[tokio::test]
     async fn active_dynamic_drain_rejects_foreign_primary_without_consuming() {
         let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
-        let activate = bridge.activate(&runtime).unwrap();
+        let activate = bridge.activate(&runtime, &primary).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
 
         let local = Pid::new("dynamic@host".parse().unwrap(), 31, 0, 0);
@@ -1276,7 +1335,7 @@ mod tests {
     #[test]
     fn bridge_lease_outlives_runtime_and_dead_lease_preserves_worker_ops() {
         let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
-        let transition = bridge.activate(&runtime).unwrap();
+        let transition = bridge.activate(&runtime, &primary).unwrap();
         drop(runtime);
         assert!(matches!(
             drive_transition(&mut primary, &mut worker, &mut endpoint, &transition),
@@ -1328,7 +1387,7 @@ mod tests {
         let mut foreign_schedulers = foreign_set.into_schedulers();
         let _foreign_primary = foreign_schedulers.remove(0);
         let mut foreign_worker = foreign_schedulers.remove(0);
-        let transition = bridge.activate(&runtime).unwrap();
+        let transition = bridge.activate(&runtime, &primary).unwrap();
 
         assert!(matches!(
             endpoint.drive(&mut foreign_worker),
@@ -1347,7 +1406,7 @@ mod tests {
     #[test]
     fn dropped_transition_handle_does_not_cancel_activation() {
         let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
-        drop(bridge.activate(&runtime).unwrap());
+        drop(bridge.activate(&runtime, &primary).unwrap());
 
         let mut quiesce = None;
         for _ in 0..10_000 {
@@ -1376,7 +1435,7 @@ mod tests {
     #[test]
     fn dropped_transition_handle_does_not_cancel_quiescence() {
         let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
-        let activate = bridge.activate(&runtime).unwrap();
+        let activate = bridge.activate(&runtime, &primary).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
         drop(bridge.quiesce().unwrap());
 
@@ -1407,7 +1466,7 @@ mod tests {
         let mut endpoint = endpoints.remove(0);
         let mut runtime = runtime(&primary);
         runtime.bind_dynamic_workers(&primary).unwrap();
-        let activate = bridge.activate(&runtime).unwrap();
+        let activate = bridge.activate(&runtime, &primary).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
         let active_generation = endpoint.last_generation;
 
@@ -1444,7 +1503,7 @@ mod tests {
             .next_generation = u64::MAX - 1;
 
         assert!(matches!(
-            bridge.activate(&runtime),
+            bridge.activate(&runtime, &primary),
             Err(DistributionWorkerTransitionError::GenerationExhausted)
         ));
         endpoint.drive(&mut worker).unwrap();
@@ -1474,7 +1533,7 @@ mod tests {
         let mut runtime = runtime(&primary);
         runtime.bind_dynamic_workers(&primary).unwrap();
 
-        let transition = bridge.activate(&runtime).unwrap();
+        let transition = bridge.activate(&runtime, &primary).unwrap();
         let mut result = None;
         for _ in 0..10_000 {
             let _ = primary.run_one_gated();
@@ -1525,7 +1584,7 @@ mod tests {
         let mut runtime = runtime(&primary);
         runtime.bind_dynamic_workers(&primary).unwrap();
 
-        let activate = bridge.activate(&runtime).unwrap();
+        let activate = bridge.activate(&runtime, &primary).unwrap();
         let mut activated = None;
         for _ in 0..10_000 {
             let _ = primary.run_one_gated();

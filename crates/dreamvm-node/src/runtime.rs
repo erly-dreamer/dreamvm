@@ -333,7 +333,7 @@ impl DistributionRuntime {
         if !self.node.shares_atom_table(&primary.arc_atom_table()) {
             return Err(DistributionWorkerRuntimeBindError::ForeignAtomTable);
         }
-        let vm_scope = primary.host_op_sender().reply_scope().clone();
+        let vm_scope = primary.dynamic_distribution_vm_scope();
         let primary_scheduler = primary.scheduler_id();
         if let Some(binding) = &self.dynamic_workers {
             return if binding.primary_scheduler == primary_scheduler
@@ -401,9 +401,9 @@ impl DistributionRuntime {
             .dynamic_workers
             .as_ref()
             .ok_or(DistributionWorkerDrainError::UnboundRuntime)?;
-        let sender = primary.host_op_sender();
+        let vm_scope = primary.dynamic_distribution_vm_scope();
         if binding.primary_scheduler != primary.scheduler_id()
-            || !binding.vm_scope.same_vm(sender.reply_scope())
+            || !binding.vm_scope.same_vm(&vm_scope)
         {
             return Err(DistributionWorkerDrainError::ForeignPrimary);
         }
@@ -432,9 +432,9 @@ impl DistributionRuntime {
             .dynamic_workers
             .as_ref()
             .ok_or(DistributionWorkerDrainError::UnboundRuntime)?;
-        let sender = primary.host_op_sender();
+        let vm_scope = primary.dynamic_distribution_vm_scope();
         if binding.primary_scheduler != primary.scheduler_id()
-            || !binding.vm_scope.same_vm(sender.reply_scope())
+            || !binding.vm_scope.same_vm(&vm_scope)
         {
             return Err(DistributionWorkerDrainError::ForeignPrimary);
         }
