@@ -285,9 +285,10 @@ struct Staged {
     migration_fn: Option<String>,
     kind: StagedKind,
     /// The coordinator node that sent the `prepare`. Retained so a participant
-    /// can fast-path self-abort when *that* node goes down (the bounded-prepare
-    /// timer remains the catch-all for losses it cannot attribute).
-    coordinator: Option<String>,
+    /// accepts decisions and fast-paths self-abort only for *that* node. The
+    /// bounded-prepare timer remains the catch-all for losses it cannot
+    /// attribute.
+    coordinator: String,
 }
 
 impl Staged {
@@ -474,9 +475,11 @@ impl ClusterReload {
 
     /// Handle an inbound decoded 2PC message.
     ///
-    /// `from_node` is the peer the message arrived from (for `prepare` it is the
-    /// coordinator we must reply to). `now` is the current monotonic time, used
-    /// to arm the participant's bounded-prepare deadline. `slot` is the driver's
+    /// `from_node` is the authenticated peer the message arrived from. For a
+    /// prepare it becomes the coordinator this participant will accept later
+    /// decisions from; for a prepared reply it must agree with the replier
+    /// carried in the message. `now` is the current monotonic time, used to arm
+    /// the participant's bounded-prepare deadline. `slot` is the driver's
     /// per-node code-slot status for the target module (see [`SlotStatus`]); it
     /// gates the prepare votes (forward + rollback) so that a `prepared` reply
     /// truly implies the per-node commit can succeed. For non-prepare messages
@@ -507,15 +510,26 @@ impl ClusterReload {
                 update_id,
                 from_node: replier,
                 result,
-            } => self.on_prepared(update_id, &replier, result),
-            ClusterReloadMsg::Commit { update_id } => self.on_commit(update_id),
-            ClusterReloadMsg::Abort { update_id } => self.on_abort(update_id),
+            } => {
+                // The transport sender is the authority for the vote's node
+                // identity. A peer cannot claim an expected participant's name
+                // in the message payload to manufacture membership.
+                if replier != from_node {
+                    Vec::new()
+                } else {
+                    self.on_prepared(update_id, from_node, result)
+                }
+            }
+            ClusterReloadMsg::Commit { update_id } => self.on_commit(update_id, from_node),
+            ClusterReloadMsg::Abort { update_id } => self.on_abort(update_id, from_node),
             ClusterReloadMsg::RollbackPrepare {
                 update_id,
                 module,
                 migration_fn,
             } => self.on_rollback_prepare(update_id, module, migration_fn, from_node, now, slot),
-            ClusterReloadMsg::RollbackCommit { update_id } => self.on_rollback_commit(update_id),
+            ClusterReloadMsg::RollbackCommit { update_id } => {
+                self.on_rollback_commit(update_id, from_node)
+            }
         }
     }
 
@@ -541,20 +555,30 @@ impl ClusterReload {
         now: Instant,
         slot: SlotStatus,
     ) -> Vec<ClusterReloadAction> {
-        // Serialise: if already busy with another update, reject this prepare so
-        // the coordinator aborts rather than half-preparing across the cluster.
-        if let Some(in_flight) = self.in_flight_id()
-            && in_flight != update_id
-        {
-            return vec![self.reply_error(update_id, coordinator_node, "busy_with_another_update")];
-        }
-
-        // Idempotent replay: a re-delivered prepare for the SAME id we already
-        // staged (a network duplicate) must re-ACK without re-staging or
-        // resetting the bounded-prepare deadline -- otherwise replays would
-        // extend the lease indefinitely and could swap the staged candidate.
-        if self.already_prepared(update_id, StagedKindTag::Forward) {
-            return vec![self.reply_prepared(update_id, coordinator_node)];
+        // Serialise one exact transaction at a time. An exact network replay
+        // re-ACKs without resetting its deadline. A same-id message from
+        // another coordinator, of another kind, or with changed metadata is
+        // neither a replay nor a new transaction: ignore it without revealing
+        // or replacing the staged state.
+        if let Some(in_flight) = self.in_flight_id() {
+            if in_flight != update_id {
+                return vec![self.reply_error(
+                    update_id,
+                    coordinator_node,
+                    "busy_with_another_update",
+                )];
+            }
+            return if self.is_exact_forward_replay(
+                update_id,
+                &module,
+                &bytecode,
+                migration_fn.as_deref(),
+                coordinator_node,
+            ) {
+                vec![self.reply_prepared(update_id, coordinator_node)]
+            } else {
+                Vec::new()
+            };
         }
 
         // Gate 2 (purge-state): a blocked slot cannot commit; reject before
@@ -581,7 +605,7 @@ impl ClusterReload {
                         repr: Arc::new(repr),
                         bytecode,
                     },
-                    coordinator: Some(coordinator_node.to_string()),
+                    coordinator: coordinator_node.to_string(),
                 };
                 self.phase = Phase::Prepared {
                     update_id,
@@ -613,16 +637,24 @@ impl ClusterReload {
         now: Instant,
         slot: SlotStatus,
     ) -> Vec<ClusterReloadAction> {
-        if let Some(in_flight) = self.in_flight_id()
-            && in_flight != update_id
-        {
-            return vec![self.reply_error(update_id, coordinator_node, "busy_with_another_update")];
-        }
-
-        // Idempotent replay: a re-delivered rollback-prepare for the SAME id we
-        // already staged re-ACKs without re-staging or resetting the deadline.
-        if self.already_prepared(update_id, StagedKindTag::Rollback) {
-            return vec![self.reply_prepared(update_id, coordinator_node)];
+        if let Some(in_flight) = self.in_flight_id() {
+            if in_flight != update_id {
+                return vec![self.reply_error(
+                    update_id,
+                    coordinator_node,
+                    "busy_with_another_update",
+                )];
+            }
+            return if self.is_exact_rollback_replay(
+                update_id,
+                &module,
+                migration_fn.as_deref(),
+                coordinator_node,
+            ) {
+                vec![self.reply_prepared(update_id, coordinator_node)]
+            } else {
+                Vec::new()
+            };
         }
 
         if slot == SlotStatus::Blocked {
@@ -642,7 +674,7 @@ impl ClusterReload {
             module,
             migration_fn,
             kind: StagedKind::Rollback,
-            coordinator: Some(coordinator_node.to_string()),
+            coordinator: coordinator_node.to_string(),
         };
         self.phase = Phase::Prepared {
             update_id,
@@ -673,6 +705,12 @@ impl ClusterReload {
         };
         if *coord_id != update_id {
             return Vec::new(); // stale reply for a previous update
+        }
+        if !expected.iter().any(|node| node == replier) {
+            // Only invited participants may affect the tally. This applies
+            // symmetrically to successful and error votes: an unrelated or
+            // stale peer can neither satisfy commit nor force an abort.
+            return Vec::new();
         }
         let kind = *kind;
 
@@ -712,14 +750,19 @@ impl ClusterReload {
 
     /// Participant: install the staged candidate and drive `code_change` (forward).
     ///
-    /// Only honours a forward-staged candidate. A `commit` that finds a
-    /// rollback-staged participant (a protocol mix-up) is ignored -- the matching
-    /// `rollback_commit` is the right trigger.
-    fn on_commit(&mut self, update_id: UpdateId) -> Vec<ClusterReloadAction> {
-        let staged = match self.take_prepared_for(update_id, StagedKindTag::Forward) {
-            Some(s) => s,
-            None => return Vec::new(),
-        };
+    /// Only honours a forward-staged candidate and the authenticated transport
+    /// sender that originally staged it. A `commit` from another sender, or one
+    /// that finds a rollback-staged participant (a protocol mix-up), is ignored.
+    fn on_commit(
+        &mut self,
+        update_id: UpdateId,
+        coordinator_node: &str,
+    ) -> Vec<ClusterReloadAction> {
+        let staged =
+            match self.take_prepared_for(update_id, StagedKindTag::Forward, coordinator_node) {
+                Some(s) => s,
+                None => return Vec::new(),
+            };
         let (repr, bytecode) = match staged.kind {
             StagedKind::Forward { repr, bytecode } => (repr, bytecode),
             StagedKind::Rollback => unreachable!("take_prepared_for(Forward) guarantees Forward"),
@@ -741,12 +784,18 @@ impl ClusterReload {
 
     /// Participant: re-promote the prior generation and drive the reverse
     /// `code_change` (rollback commit). Only honours a rollback-staged
-    /// participant.
-    fn on_rollback_commit(&mut self, update_id: UpdateId) -> Vec<ClusterReloadAction> {
-        let staged = match self.take_prepared_for(update_id, StagedKindTag::Rollback) {
-            Some(s) => s,
-            None => return Vec::new(),
-        };
+    /// participant and the authenticated transport sender that originally
+    /// staged it.
+    fn on_rollback_commit(
+        &mut self,
+        update_id: UpdateId,
+        coordinator_node: &str,
+    ) -> Vec<ClusterReloadAction> {
+        let staged =
+            match self.take_prepared_for(update_id, StagedKindTag::Rollback, coordinator_node) {
+                Some(s) => s,
+                None => return Vec::new(),
+            };
         vec![
             ClusterReloadAction::RollbackCommit {
                 module: staged.module.clone(),
@@ -761,13 +810,20 @@ impl ClusterReload {
     }
 
     /// Take the staged candidate iff this instance is `Prepared` for `update_id`
-    /// with a matching [`StagedKindTag`]; otherwise leave the phase untouched and
-    /// return `None` (a late/duplicate commit, or a forward/rollback mismatch).
-    fn take_prepared_for(&mut self, update_id: UpdateId, want: StagedKindTag) -> Option<Staged> {
+    /// with a matching [`StagedKindTag`] and coordinator transport sender;
+    /// otherwise leave the phase untouched and return `None`.
+    fn take_prepared_for(
+        &mut self,
+        update_id: UpdateId,
+        want: StagedKindTag,
+        coordinator_node: &str,
+    ) -> Option<Staged> {
         let matches = matches!(
             &self.phase,
             Phase::Prepared { update_id: id, staged, .. }
-                if *id == update_id && staged.kind_tag() == want
+                if *id == update_id
+                    && staged.kind_tag() == want
+                    && staged.coordinator == coordinator_node
         );
         if !matches {
             return None;
@@ -778,19 +834,32 @@ impl ClusterReload {
         }
     }
 
-    /// Participant: roll back the staged candidate.
-    fn on_abort(&mut self, update_id: UpdateId) -> Vec<ClusterReloadAction> {
+    /// Roll back a participant staging only when the abort came from its
+    /// authenticated coordinator. A coordinating instance accepts only its own
+    /// locally looped-back abort broadcast.
+    fn on_abort(
+        &mut self,
+        update_id: UpdateId,
+        coordinator_node: &str,
+    ) -> Vec<ClusterReloadAction> {
         match &self.phase {
-            Phase::Prepared { update_id: id, .. } if *id == update_id => {
+            Phase::Prepared {
+                update_id: id,
+                staged,
+                ..
+            } if *id == update_id && staged.coordinator == coordinator_node => {
                 self.phase = Phase::Idle;
                 vec![ClusterReloadAction::Rollback { update_id }]
             }
             // A coordinating instance that receives its own broadcast abort (the
             // transport may loop a broadcast back, or a driver may feed it) clears
-            // its tally state. It staged nothing of its own (no loopback), so the
-            // Rollback is a no-op for it, but emitting it keeps the action stream
-            // uniform and idempotent.
-            Phase::Coordinating { update_id: id, .. } if *id == update_id => {
+            // its tally state. Authenticate that local loopback against the
+            // coordinator's own node name. It staged nothing of its own (no
+            // loopback), so the Rollback is a no-op for it, but emitting it keeps
+            // the action stream uniform and idempotent.
+            Phase::Coordinating { update_id: id, .. }
+                if *id == update_id && self.local_node == coordinator_node =>
+            {
                 self.phase = Phase::Idle;
                 vec![ClusterReloadAction::Rollback { update_id }]
             }
@@ -852,11 +921,7 @@ impl ClusterReload {
                 // retain it). At D2 we conservatively self-abort on ANY peer loss
                 // while prepared if the lost peer could be our coordinator. To
                 // avoid over-aborting, retain the coordinator node and compare.
-                if staged
-                    .coordinator
-                    .as_deref()
-                    .is_some_and(|c| c == down_node)
-                {
+                if staged.coordinator == down_node {
                     let update_id = *update_id;
                     self.phase = Phase::Idle;
                     vec![ClusterReloadAction::Rollback { update_id }]
@@ -932,14 +997,65 @@ impl ClusterReload {
         }
     }
 
-    /// Whether this participant is already `Prepared` for `update_id` with the
-    /// matching staged kind -- i.e. a same-id prepare replay should be a no-op
-    /// re-ACK rather than a fresh staging.
-    fn already_prepared(&self, update_id: UpdateId, want: StagedKindTag) -> bool {
+    /// Whether a forward prepare is an exact retransmission of the transaction
+    /// this participant already staged.
+    fn is_exact_forward_replay(
+        &self,
+        update_id: UpdateId,
+        module: &str,
+        bytecode: &[u8],
+        migration_fn: Option<&str>,
+        coordinator_node: &str,
+    ) -> bool {
         matches!(
             &self.phase,
-            Phase::Prepared { update_id: id, staged, .. }
-                if *id == update_id && staged.kind_tag() == want
+            Phase::Prepared {
+                update_id: id,
+                staged:
+                    Staged {
+                        module: staged_module,
+                        migration_fn: staged_migration,
+                        kind:
+                            StagedKind::Forward {
+                                bytecode: staged_bytecode,
+                                ..
+                            },
+                        coordinator,
+                    },
+                ..
+            } if *id == update_id
+                && staged_module == module
+                && staged_migration.as_deref() == migration_fn
+                && staged_bytecode == bytecode
+                && coordinator == coordinator_node
+        )
+    }
+
+    /// Whether a rollback prepare is an exact retransmission of the
+    /// transaction this participant already staged.
+    fn is_exact_rollback_replay(
+        &self,
+        update_id: UpdateId,
+        module: &str,
+        migration_fn: Option<&str>,
+        coordinator_node: &str,
+    ) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Prepared {
+                update_id: id,
+                staged:
+                    Staged {
+                        module: staged_module,
+                        migration_fn: staged_migration,
+                        kind: StagedKind::Rollback,
+                        coordinator,
+                    },
+                ..
+            } if *id == update_id
+                && staged_module == module
+                && staged_migration.as_deref() == migration_fn
+                && coordinator == coordinator_node
         )
     }
 
@@ -979,12 +1095,19 @@ impl ClusterReload {
 mod tests {
     use super::*;
 
-    // A tiny but valid set of bytes is NOT a valid .beam; tests that need a
-    // real candidate pull the fixture (see tests/two_pc.rs). The unit tests
-    // here drive the coordinator state machine, which does not parse bytecode.
+    const FORWARD_MODULE: &str = "g3_code_change_test";
 
     fn coordinator(node: &str) -> ClusterReload {
         ClusterReload::new(node, ClusterReloadConfig::default())
+    }
+
+    fn forward_prepare(update_id: UpdateId, migration_fn: Option<&str>) -> ClusterReloadMsg {
+        ClusterReloadMsg::Prepare {
+            update_id,
+            module: FORWARD_MODULE.to_string(),
+            bytecode: dreamvm_test_fixtures::fixture_bytes(FORWARD_MODULE).to_vec(),
+            migration_fn: migration_fn.map(str::to_string),
+        }
     }
 
     #[test]
@@ -1089,6 +1212,96 @@ mod tests {
             ClusterReloadAction::Rollback { update_id: 1 }
         ));
         assert!(m.is_idle());
+    }
+
+    #[test]
+    fn coordinator_ignores_prepared_and_error_votes_from_unexpected_nodes() {
+        let mut m = coordinator("a@h");
+        m.submit(
+            1,
+            "mod",
+            vec![1],
+            None,
+            vec!["b@h".to_string(), "c@h".to_string()],
+        )
+        .unwrap();
+
+        assert!(
+            m.on_prepared(1, "foreign@h", PrepareResult::Prepared)
+                .is_empty(),
+            "an uninvited successful vote must not enter the tally"
+        );
+        assert!(
+            m.on_prepared(
+                1,
+                "foreign@h",
+                PrepareResult::Error("decode_failed".to_string())
+            )
+            .is_empty(),
+            "an uninvited error vote must not abort the transaction"
+        );
+        assert!(!m.is_idle());
+
+        assert!(m.on_prepared(1, "b@h", PrepareResult::Prepared).is_empty());
+        let actions = m.on_prepared(1, "c@h", PrepareResult::Prepared);
+        assert_eq!(
+            actions.len(),
+            1,
+            "foreign votes must not alter the expected-node tally"
+        );
+        assert!(matches!(
+            &actions[0],
+            ClusterReloadAction::Broadcast {
+                msg: ClusterReloadMsg::Commit { update_id: 1 }
+            }
+        ));
+    }
+
+    #[test]
+    fn prepared_payload_cannot_claim_an_expected_transport_identity() {
+        let now = Instant::now();
+        let mut m = coordinator("a@h");
+        m.submit(1, "mod", vec![1], None, vec!["b@h".to_string()])
+            .unwrap();
+
+        for result in [
+            PrepareResult::Prepared,
+            PrepareResult::Error("decode_failed".to_string()),
+        ] {
+            let actions = m.on_message(
+                ClusterReloadMsg::Prepared {
+                    update_id: 1,
+                    from_node: "b@h".to_string(),
+                    result,
+                },
+                "foreign@h",
+                now,
+                SlotStatus::Ready,
+            );
+            assert!(
+                actions.is_empty(),
+                "the transport sender must agree with the claimed participant"
+            );
+        }
+        assert!(!m.is_idle());
+
+        let actions = m.on_message(
+            ClusterReloadMsg::Prepared {
+                update_id: 1,
+                from_node: "b@h".to_string(),
+                result: PrepareResult::Prepared,
+            },
+            "b@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            ClusterReloadAction::Broadcast {
+                msg: ClusterReloadMsg::Commit { update_id: 1 }
+            }
+        ));
     }
 
     #[test]
@@ -1307,6 +1520,173 @@ mod tests {
     }
 
     #[test]
+    fn participant_forward_commit_requires_the_staged_coordinator() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        part.on_message(
+            forward_prepare(7, Some("migrate")),
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+
+        assert!(
+            part.on_message(
+                ClusterReloadMsg::Commit { update_id: 7 },
+                "foreign@h",
+                now,
+                SlotStatus::Ready,
+            )
+            .is_empty()
+        );
+        assert!(
+            !part.is_idle(),
+            "a foreign commit must preserve the staging"
+        );
+
+        let actions = part.on_message(
+            ClusterReloadMsg::Commit { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                ClusterReloadAction::Commit { module, .. },
+                ClusterReloadAction::DriveCodeChange {
+                    direction: CodeChangeDirection::Up,
+                    ..
+                }
+            ] if module == FORWARD_MODULE
+        ));
+        assert!(part.is_idle());
+    }
+
+    #[test]
+    fn participant_rollback_commit_requires_the_staged_coordinator() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: Some("migrate".to_string()),
+            },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+
+        assert!(
+            part.on_message(
+                ClusterReloadMsg::RollbackCommit { update_id: 7 },
+                "foreign@h",
+                now,
+                SlotStatus::Ready,
+            )
+            .is_empty()
+        );
+        assert!(
+            !part.is_idle(),
+            "a foreign rollback commit must preserve the staging"
+        );
+
+        let actions = part.on_message(
+            ClusterReloadMsg::RollbackCommit { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                ClusterReloadAction::RollbackCommit { module, .. },
+                ClusterReloadAction::DriveCodeChange {
+                    direction: CodeChangeDirection::Down,
+                    ..
+                }
+            ] if module == "mod"
+        ));
+        assert!(part.is_idle());
+    }
+
+    #[test]
+    fn participant_abort_requires_the_staged_coordinator() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: None,
+            },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+
+        assert!(
+            part.on_message(
+                ClusterReloadMsg::Abort { update_id: 7 },
+                "foreign@h",
+                now,
+                SlotStatus::Ready,
+            )
+            .is_empty()
+        );
+        assert!(!part.is_idle(), "a foreign abort must preserve the staging");
+
+        let actions = part.on_message(
+            ClusterReloadMsg::Abort { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::Rollback { update_id: 7 }]
+        ));
+        assert!(part.is_idle());
+    }
+
+    #[test]
+    fn coordinator_abort_accepts_only_local_broadcast_loopback() {
+        let now = Instant::now();
+        let mut coord = coordinator("a@h");
+        coord
+            .submit(7, "mod", vec![1], None, vec!["b@h".to_string()])
+            .unwrap();
+
+        assert!(
+            coord
+                .on_message(
+                    ClusterReloadMsg::Abort { update_id: 7 },
+                    "foreign@h",
+                    now,
+                    SlotStatus::Ready,
+                )
+                .is_empty()
+        );
+        assert!(
+            !coord.is_idle(),
+            "a foreign abort must preserve the coordinator tally"
+        );
+
+        let actions = coord.on_message(
+            ClusterReloadMsg::Abort { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::Rollback { update_id: 7 }]
+        ));
+        assert!(coord.is_idle());
+    }
+
+    #[test]
     fn rollback_prepare_blocked_fails_loud_and_votes_error() {
         let now = Instant::now();
         let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
@@ -1481,6 +1861,175 @@ mod tests {
             "the original deadline must not have been reset by the replay; got {timeout:?}"
         );
         assert!(part.is_idle(), "the bounded-prepare self-abort fired");
+    }
+
+    #[test]
+    fn forward_prepare_replay_requires_exact_coordinator_kind_and_metadata() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        let exact = forward_prepare(7, Some("migrate"));
+        let first = part.on_message(exact.clone(), "a@h", now, SlotStatus::Ready);
+        assert!(matches!(
+            first.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Prepared,
+                    ..
+                },
+                ..
+            }]
+        ));
+
+        let replay = part.on_message(
+            exact.clone(),
+            "a@h",
+            now + Duration::from_secs(1),
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            replay.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Prepared,
+                    ..
+                },
+                ..
+            }]
+        ));
+
+        let mut changed_bytes = dreamvm_test_fixtures::fixture_bytes(FORWARD_MODULE).to_vec();
+        changed_bytes.push(0);
+        for (message, sender) in [
+            (exact, "foreign@h"),
+            (
+                ClusterReloadMsg::Prepare {
+                    update_id: 7,
+                    module: "other".to_string(),
+                    bytecode: dreamvm_test_fixtures::fixture_bytes(FORWARD_MODULE).to_vec(),
+                    migration_fn: Some("migrate".to_string()),
+                },
+                "a@h",
+            ),
+            (
+                ClusterReloadMsg::Prepare {
+                    update_id: 7,
+                    module: FORWARD_MODULE.to_string(),
+                    bytecode: changed_bytes,
+                    migration_fn: Some("migrate".to_string()),
+                },
+                "a@h",
+            ),
+            (forward_prepare(7, Some("different")), "a@h"),
+            (
+                ClusterReloadMsg::RollbackPrepare {
+                    update_id: 7,
+                    module: FORWARD_MODULE.to_string(),
+                    migration_fn: Some("migrate".to_string()),
+                },
+                "a@h",
+            ),
+        ] {
+            assert!(
+                part.on_message(message, sender, now, SlotStatus::Ready)
+                    .is_empty(),
+                "a same-id conflict must not receive an ACK"
+            );
+            assert!(
+                !part.is_idle(),
+                "a same-id conflict must preserve the original staging"
+            );
+        }
+
+        let actions = part.on_message(
+            ClusterReloadMsg::Commit { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::Commit { module, .. }, _] if module == FORWARD_MODULE
+        ));
+    }
+
+    #[test]
+    fn rollback_prepare_replay_requires_exact_coordinator_kind_and_metadata() {
+        let now = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        let exact = ClusterReloadMsg::RollbackPrepare {
+            update_id: 7,
+            module: "mod".to_string(),
+            migration_fn: Some("migrate".to_string()),
+        };
+        let first = part.on_message(exact.clone(), "a@h", now, SlotStatus::Ready);
+        assert!(matches!(
+            first.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Prepared,
+                    ..
+                },
+                ..
+            }]
+        ));
+        let replay = part.on_message(
+            exact.clone(),
+            "a@h",
+            now + Duration::from_secs(1),
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            replay.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Prepared,
+                    ..
+                },
+                ..
+            }]
+        ));
+
+        for (message, sender) in [
+            (exact, "foreign@h"),
+            (
+                ClusterReloadMsg::RollbackPrepare {
+                    update_id: 7,
+                    module: "other".to_string(),
+                    migration_fn: Some("migrate".to_string()),
+                },
+                "a@h",
+            ),
+            (
+                ClusterReloadMsg::RollbackPrepare {
+                    update_id: 7,
+                    module: "mod".to_string(),
+                    migration_fn: Some("different".to_string()),
+                },
+                "a@h",
+            ),
+            (forward_prepare(7, Some("migrate")), "a@h"),
+        ] {
+            assert!(
+                part.on_message(message, sender, now, SlotStatus::Ready)
+                    .is_empty(),
+                "a same-id conflict must not receive an ACK"
+            );
+            assert!(
+                !part.is_idle(),
+                "a same-id conflict must preserve the original staging"
+            );
+        }
+
+        let actions = part.on_message(
+            ClusterReloadMsg::RollbackCommit { update_id: 7 },
+            "a@h",
+            now,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::RollbackCommit { module, .. }, _] if module == "mod"
+        ));
     }
 
     #[test]

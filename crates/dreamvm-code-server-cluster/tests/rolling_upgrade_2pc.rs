@@ -292,9 +292,12 @@ fn three_node_2pc_happy_path_all_nodes_commit_atomically() {
     // --- Commit phase: all three participants install v2.
     let commit_msg = wire_roundtrip(&commit_msg, &atoms);
 
+    // Every participant observes the coordinator as the broadcast sender.
+    // a@h is the local-loopback case; b@h and c@h receive the same coordinator
+    // identity over their distribution connections.
     let a_commit = part_a.on_message(commit_msg.clone(), "a@h", now, SlotStatus::Ready);
-    let b_commit = part_b.on_message(commit_msg.clone(), "b@h", now, SlotStatus::Ready);
-    let c_commit = part_c.on_message(commit_msg, "c@h", now, SlotStatus::Ready);
+    let b_commit = part_b.on_message(commit_msg.clone(), "a@h", now, SlotStatus::Ready);
+    let c_commit = part_c.on_message(commit_msg, "a@h", now, SlotStatus::Ready);
 
     // Each participant must emit [Commit, DriveCodeChange]; apply Commit to CodeServer.
     for (node, actions, cs) in [

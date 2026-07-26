@@ -43,9 +43,16 @@ the v0.5 critical path).
    `{system, From, {change_code, Mod, OldVsn, Extra}}` on affected gen_server /
    supervisor / gen_statem processes (the `code_change/3` chain, now driven
    cluster-wide).
-3. **Abort.** Any participant `{error, _}` on prepare, or a coordinator / peer
-   loss (the nodedown signal), gossips `{hot_reload_abort, UpdateId}` and
-   every node rolls back its staging.
+   The coordinator accepts a vote only when its node name is in the submitted
+   `expected` set and the name carried by the message agrees with the transport
+   sender. This applies equally to successful and error votes: an unrelated
+   peer can neither satisfy the commit tally nor force an abort.
+3. **Abort.** A participant that cannot prepare sends an `{error, _}` vote to
+   the coordinator. The coordinator then gossips
+   `{hot_reload_abort, UpdateId}`; losing an expected participant can trigger
+   the same broadcast. Every participant rolls back its staging. A participant
+   that loses its coordinator self-aborts locally rather than broadcasting as a
+   coordinator.
 4. **Bounded-prepare safety net.** A participant that reported `prepared` arms a
    deadline (`ClusterReloadConfig::prepare_timeout`, default 60 s). If neither a
    commit nor an abort arrives before it elapses, the participant *self-aborts*:
@@ -89,6 +96,16 @@ instance itself never self-stages -- it only tallies replies. Therefore:
   test models exactly this: `coord` (coordinating) + `part_a` (the coordinator
   node's own participant, whose node name is in `expected`) + `part_b` (the
   second node).
+- A participant records the coordinator named by the accepted prepare. Only
+  that transport sender may commit or abort the staged transaction. When the
+  coordinator node also runs a local participant, its broadcast loopback
+  carries the same node identity and follows the same rule. The coordinating
+  state-machine instance accepts an abort loopback only from its own local node.
+- A repeated prepare is idempotent only when the update ID, coordinator, forward
+  or rollback kind, module, migration metadata, and (for a forward update)
+  bytecode all match the staged transaction. A foreign or conflicting same-ID
+  message is ignored without replacing the staging, resetting its deadline, or
+  sending a reply.
 - An EMPTY `expected` (a degenerate update with no participants at all) has no
   reply to wait on, so `submit` / `submit_rollback` complete the 2PC immediately:
   they emit the commit alongside the prepare rather than parking in
@@ -314,7 +331,10 @@ touch downward.
   rolls back on `tick` past its deadline; a late commit after self-abort is a
   no-op).
 - **Coordinator state machine units.** Submit, all-prepared->commit, duplicate
-  prepared, stale-update replies, nodedown-of-expected-node abort, and
+  prepared, stale-update replies, symmetric rejection of successful and error
+  votes from unexpected nodes, rejection of a claimed participant name that
+  disagrees with the transport sender, coordinator-only participant decisions,
+  exact replay authentication, nodedown-of-expected-node abort, and
   nodedown-of-unrelated-node ignore.
 - **Canary / pin (the registry mechanic).**
   `in_flight_process_stays_on_old_generation_across_a_reload` drives a forward
