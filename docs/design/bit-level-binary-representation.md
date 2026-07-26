@@ -16,8 +16,9 @@ Three types divide the work:
 - `Boxed::Binary(BinaryData)` stores values whose bit length is divisible by
   eight as a private byte window over `Arc<[u8]>`, plus the original retained
   root only when a large unaligned view had to be repacked.
-- `BitBinary` stores a bit offset and bit length over shared `Arc<[u8]>`
-  backing for values with a partial final byte.
+- `BitBinary` stores a bit offset and bit length over `Arc<[u8]>` value
+  backing for values with a partial final byte, plus an earlier retained root
+  only when a large view came through an unaligned repack.
 - `BinaryMatchContext` stores shared backing, the current bit position, and
   the end position while bytecode executes a binary match.
 
@@ -41,8 +42,9 @@ The value's length, not its backing offset, decides whether it is a binary:
   repacks its significant bits into offset-zero value bytes. Through 64 bytes
   that releases the source; above 64 bytes the private representation also
   retains the original root for OTP-compatible ownership accounting.
-- Otherwise the result is `BitBinary`, retaining the shared backing and exact
-  bit window.
+- Otherwise the result is `BitBinary`. An extracted result through 512 bits
+  is repacked into independent, right-sized, offset-zero storage; a larger
+  result retains its exact window and original refcounted root.
 
 This distinction is observable. In Erlang, any bitstring whose length is a
 multiple of eight is a binary, even when it was extracted from the middle of a
@@ -113,11 +115,12 @@ references, ports, and node names is not involved.
 
 `Boxed::Binary` carries canonical value backing, a private byte offset and
 length, and, only for a large unaligned repack, an additional owner for the
-original root. `ReprView`, comparison, hashing, ETF, and codecs continue to see
-only the selected bytes. Match contexts preserve both the hidden offset and
-retained owner, so matching a large sub-binary starts at the right value byte
-and any later large extraction keeps the same root. Destination copies clone
-the immutable window and its `Arc` ownership.
+original root. `BitBinary` carries the analogous retained owner when a large
+partial-byte view is extracted from that repacked value. `ReprView`,
+comparison, hashing, ETF, and codecs continue to see only significant value
+bits. Match contexts preserve the hidden window and retained owner, so any
+later large extraction keeps the same root. Cloning, destination copying, and
+detaching clone the immutable window and applicable `Arc` ownership.
 
 `Term::binary_subrange` follows OTP's `erts_build_sub_bitstring`: a selected
 value through 64 bytes becomes independent small storage, while a larger value
@@ -125,10 +128,16 @@ retains the root refcounted allocation. `binary:referenced_byte_size/1` reports
 that allocation, making the retention rule observable. Nested subranges stay
 relative to the current value and keep the original root above the threshold.
 
-`binary:part` now uses the checked subrange API, with pinned-OTP differential
-coverage for the 64/65-byte ownership boundary. Remaining work is
-`split_binary` adoption, partial-byte retained-root parity, and measurement,
-not another whole-byte term representation. The performance follow-up must
-measure both avoided copies and the cost of a long-lived view retaining a large
-parent. The value-level rule remains: every bitstring with a whole-byte length
-is a binary.
+`Term::bitstring_subrange` applies the same rule at bit precision: through 512
+bits it releases the parent, and above 512 bits it retains the original root
+across nested extraction, unaligned whole-byte repacking, re-matching, clone,
+detach, and destination copy. The term-level referenced-size projection now
+has a separate bitstring-wide form, but the BEAM BIF still calls the
+whole-byte-only form until the separate BIF-parity slice lands.
+
+`binary:part` uses the checked byte subrange API, with pinned-OTP differential
+coverage for the 64/65-byte ownership boundary. Remaining work is routing
+partial `binary:referenced_byte_size/1` and `split_binary/2` through the
+bit-precise substrate, adding their differentials, and measuring both avoided
+copies and the cost of a long-lived view retaining a large parent. The
+value-level rule remains: every bitstring with a whole-byte length is a binary.

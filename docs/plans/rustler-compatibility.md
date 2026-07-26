@@ -74,6 +74,12 @@ own plans.
   cleanup as separate checkpoints; neither is an implicit part of a D2
   restart. Keep AOT and generated NIF-cost work as separate checkpoints
   governed by their own plans.
+  - [x] Reconstruct the checked term substrate: extracted partial bitstrings
+    through OTP's 512-bit threshold copy into independent right-sized backing,
+    while larger and nested results retain the original root through
+    unaligned extraction, rematching, cloning, and destination copies.
+  - [ ] Route the partial-bitstring BIFs and Rustler input differentials
+    through the substrate before claiming parity.
 
 ### R0 — macro and differential foundation
 

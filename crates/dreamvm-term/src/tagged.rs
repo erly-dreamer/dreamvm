@@ -1479,9 +1479,10 @@ pub(crate) fn deep_copy_word(w: u64) -> u64 {
     copy_tree_word(w)
 }
 
-// OTP uses `ERL_ONHEAP_BINARY_LIMIT` to copy small extracted binaries and
-// retain shared backing for larger sub-binaries. `BinaryData` records that
-// distinction; term copying clones its window and shared owner.
+// OTP uses `ERL_ONHEAP_BITS_LIMIT` to copy small extracted bitstrings and
+// retain shared backing for larger sub-bitstrings. `BinaryData` and
+// `BitBinary` record that distinction; term copying clones their windows and
+// shared owners.
 
 /// Deep-clone a boxed payload. Mirrors the pre-N3 per-variant `Clone`: the
 /// `Arc`-backed payloads (`Binary`, `BitBinary`, `Resource`) clone their `Arc` header

@@ -44,7 +44,7 @@ use num_traits::ToPrimitive;
 use smallvec::SmallVec;
 
 use crate::binary_data::{BinaryData, ON_HEAP_BINARY_LIMIT};
-use crate::bit_binary::{self, BitBinary};
+use crate::bit_binary::{self, BitBinary, ON_HEAP_BITS_LIMIT};
 use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
 use crate::tagged::{self, Boxed};
@@ -1238,21 +1238,32 @@ impl Term {
         bit_offset: u64,
         bit_len: u64,
     ) -> Result<Term, crate::BitstringBoundsError> {
-        Self::try_bitstring_with_retained_root(data, bit_offset, bit_len, None)
+        Self::try_bitstring_impl(data, bit_offset, bit_len, None, false)
     }
 
-    /// Construct a bitstring while carrying the original root of an earlier
-    /// unaligned whole-byte repack.
+    /// Construct an extracted bitstring while carrying the original root of an
+    /// earlier unaligned whole-byte repack.
     ///
-    /// Match contexts use this private path so a subsequent whole-byte field
-    /// larger than OTP's small-binary threshold keeps the same original
-    /// allocation. Partial-byte values still use `BitBinary`; their separate
-    /// retained-root parity work remains outside this whole-byte representation.
-    pub(crate) fn try_bitstring_with_retained_root(
+    /// Match contexts and checked bit subranges use this private path so a
+    /// subsequent extraction larger than OTP's small-bitstring threshold keeps
+    /// the same original allocation. Whole-byte results use `BinaryData`;
+    /// partial-byte results use `BitBinary`, and both preserve the earlier root
+    /// above 512 bits while releasing it at or below that threshold.
+    pub(crate) fn try_extracted_bitstring_with_retained_root(
         data: Arc<[u8]>,
         bit_offset: u64,
         bit_len: u64,
         retained_root: Option<Arc<[u8]>>,
+    ) -> Result<Term, crate::BitstringBoundsError> {
+        Self::try_bitstring_impl(data, bit_offset, bit_len, retained_root, true)
+    }
+
+    fn try_bitstring_impl(
+        data: Arc<[u8]>,
+        bit_offset: u64,
+        bit_len: u64,
+        retained_root: Option<Arc<[u8]>>,
+        copy_small_partial: bool,
     ) -> Result<Term, crate::BitstringBoundsError> {
         // u128 avoids overflow in both the requested end and backing bit size.
         let requested_end = u128::from(bit_offset) + u128::from(bit_len);
@@ -1284,10 +1295,32 @@ impl Term {
                 }
             };
             Ok(Term::from_boxed(Boxed::Binary(bytes)))
-        } else {
+        } else if bit_len <= ON_HEAP_BITS_LIMIT {
+            // OTP's `erts_build_sub_bitstring` copies every extracted value
+            // through 512 bits into ErlHeapBits, releasing a potentially huge
+            // parent. A fresh constructor may reuse an already offset-zero,
+            // right-sized allocation; extraction always produces an
+            // independent allocation, including for a whole-value subrange.
+            let value_bytes = bit_len.div_ceil(8) as usize;
+            let (data, bit_offset) = if !copy_small_partial
+                && bit_offset == 0
+                && data.len() == value_bytes
+                && retained_root.is_none()
+            {
+                (data, 0)
+            } else {
+                let canonical = BitBinary::new(data, bit_offset, bit_len)
+                    .to_canonical_bytes()
+                    .0;
+                (Arc::from(canonical), 0)
+            };
             Ok(Term::from_boxed(Boxed::BitBinary(BitBinary::new(
                 data, bit_offset, bit_len,
             ))))
+        } else {
+            Ok(Term::from_boxed(Boxed::BitBinary(
+                BitBinary::new_with_retained_root(data, bit_offset, bit_len, retained_root),
+            )))
         }
     }
 
@@ -1379,6 +1412,58 @@ impl Term {
         ))
     }
 
+    /// Return a checked bit subrange as another BEAM bitstring.
+    ///
+    /// The range is relative to this value, not its private backing offset.
+    /// Results through 512 bits receive independent right-sized storage;
+    /// larger results retain the original shared allocation. A whole-byte
+    /// result is canonicalized to a binary even when its source starts at an
+    /// unaligned bit offset. Returns `None` for a non-bitstring, integer
+    /// overflow, or an out-of-bounds range.
+    ///
+    /// This is DREAM's safe counterpart to OTP's
+    /// `erts_make_sub_bitstring`/`erts_build_sub_bitstring`; there is no
+    /// unchecked public constructor.
+    #[inline]
+    pub fn bitstring_subrange(&self, bit_offset: usize, bit_length: usize) -> Option<Term> {
+        let range_end = bit_offset.checked_add(bit_length)?;
+        match self.view() {
+            ReprView::Binary(_) => {
+                let binary = tagged::binary_data(self)?;
+                let (backing, byte_offset, byte_len, retained_root) = binary.match_parts();
+                let source_bits = byte_len.checked_mul(8)?;
+                if range_end > source_bits {
+                    return None;
+                }
+                let absolute_start = byte_offset.checked_mul(8)?.checked_add(bit_offset)?;
+                Self::try_extracted_bitstring_with_retained_root(
+                    backing,
+                    u64::try_from(absolute_start).ok()?,
+                    u64::try_from(bit_length).ok()?,
+                    retained_root,
+                )
+                .ok()
+            }
+            ReprView::BitBinary(bitstring) => {
+                let source_bits = usize::try_from(bitstring.bit_len()).ok()?;
+                if range_end > source_bits {
+                    return None;
+                }
+                let absolute_start = bitstring
+                    .bit_offset()
+                    .checked_add(u64::try_from(bit_offset).ok()?)?;
+                Self::try_extracted_bitstring_with_retained_root(
+                    Arc::clone(bitstring.data()),
+                    absolute_start,
+                    u64::try_from(bit_length).ok()?,
+                    bitstring.retained_root(),
+                )
+                .ok()
+            }
+            _ => None,
+        }
+    }
+
     /// Return a checked byte subrange as another BEAM binary.
     ///
     /// The range is relative to this binary value, including when it is
@@ -1404,6 +1489,22 @@ impl Term {
     #[inline]
     pub fn binary_referenced_byte_size(&self) -> Option<usize> {
         Some(tagged::binary_data(self)?.referenced_byte_size())
+    }
+
+    /// Return the bytes retained by any bitstring's backing storage.
+    ///
+    /// This extends [`Self::binary_referenced_byte_size`] to partial-byte
+    /// values for callers that already accept the bitstring superset. A small
+    /// partial value deliberately rounds its complete-byte count down,
+    /// matching OTP's `BYTE_SIZE`; a large sub-bitstring reports its retained
+    /// root allocation. Returns `None` for a non-bitstring.
+    #[inline]
+    pub fn bitstring_referenced_byte_size(&self) -> Option<usize> {
+        match self.view() {
+            ReprView::Binary(_) => Some(tagged::binary_data(self)?.referenced_byte_size()),
+            ReprView::BitBinary(bitstring) => Some(bitstring.referenced_byte_size()),
+            _ => None,
+        }
     }
 
     /// Borrow the inner [`BitBinary`] if this term has a partial final byte.
@@ -7254,7 +7355,8 @@ mod tests {
     //
     // The constructor represents every whole-byte-length value as Binary,
     // independent of its backing offset. Values with a partial final byte stay
-    // BitBinary and retain their offset and length.
+    // BitBinary; extracted values through 512 bits repack at offset zero, while
+    // larger values retain their source window.
     // -----------------------------------------------------------------------
 
     /// Borrow the discriminant of a Term's Repr for assertions.
@@ -7375,7 +7477,153 @@ mod tests {
         let partial = Term::bitstring(Arc::from([0b1010_1010].as_slice()), 0, 7);
         assert!(partial.binary_subrange(0, 0).is_none());
         assert_eq!(partial.binary_referenced_byte_size(), None);
+        assert_eq!(partial.bitstring_referenced_byte_size(), Some(0));
         assert!(partial.binary_match_context().is_none());
+    }
+
+    #[test]
+    fn bitstring_subrange_copies_at_511_and_512_bits_then_retains_at_513() {
+        let parent = Term::binary(vec![0xA5; 1024]);
+        let small = parent
+            .bitstring_subrange(5, 511)
+            .expect("valid 511-bit range");
+        let boundary = parent
+            .bitstring_subrange(5, 512)
+            .expect("valid 512-bit range");
+        let large = parent
+            .bitstring_subrange(5, 513)
+            .expect("valid 513-bit range");
+
+        assert_eq!(small.bit_size(), Some(511));
+        assert_eq!(boundary.bit_size(), Some(512));
+        assert_eq!(large.bit_size(), Some(513));
+        assert!(small.as_bit_binary().is_some());
+        assert!(boundary.is_binary());
+        assert!(large.as_bit_binary().is_some());
+
+        let small_bits = small.as_bit_binary().expect("partial value");
+        assert_eq!(small_bits.data().len(), 64);
+        assert_eq!(small_bits.bit_offset(), 0);
+        assert_eq!(small.bitstring_referenced_byte_size(), Some(63));
+        assert_eq!(boundary.bitstring_referenced_byte_size(), Some(64));
+        assert_eq!(large.bitstring_referenced_byte_size(), Some(1024));
+
+        assert_eq!(small.heap_word_size(), 10);
+        assert_eq!(boundary.heap_word_size(), 10);
+        assert_eq!(large.heap_word_size(), 8);
+
+        let exact_source = Term::bitstring(Arc::from(vec![0xA5; 64]), 0, 511);
+        let exact_copy = exact_source
+            .bitstring_subrange(0, 511)
+            .expect("whole-value small extraction");
+        assert!(
+            !Arc::ptr_eq(
+                exact_source.as_bit_binary().unwrap().data(),
+                exact_copy.as_bit_binary().unwrap().data()
+            ),
+            "even a whole-value small extraction must own independent heap-bit storage"
+        );
+    }
+
+    #[test]
+    fn partial_subrange_releases_a_large_source_through_the_copy_boundary() {
+        let backing: Arc<[u8]> = Arc::from(vec![0x5A; 1024]);
+        let small = Term::try_bitstring(Arc::clone(&backing), 3, 511).expect("valid small range");
+        assert_eq!(
+            Arc::strong_count(&backing),
+            1,
+            "a small partial result must not retain its large source"
+        );
+        assert_eq!(small.as_bit_binary().unwrap().data().len(), 64);
+
+        let large = Term::try_bitstring(Arc::clone(&backing), 3, 513).expect("valid large range");
+        assert_eq!(Arc::strong_count(&backing), 2);
+        drop(backing);
+
+        assert_eq!(large.bit_size(), Some(513));
+        assert_eq!(large.bitstring_referenced_byte_size(), Some(1024));
+        assert_eq!(
+            large.as_bit_binary().unwrap().to_canonical_bytes().0.len(),
+            65
+        );
+    }
+
+    #[test]
+    fn nested_unaligned_partial_subrange_keeps_the_original_root() {
+        let parent = Term::binary(vec![0xA5; 1024]);
+        let repacked = parent
+            .bitstring_subrange(5, 200 * 8)
+            .expect("large whole-byte unaligned range");
+        let nested = repacked
+            .bitstring_subrange(3, 513)
+            .expect("large nested partial range");
+        let copied = repacked
+            .bitstring_subrange(3, 511)
+            .expect("small nested partial range");
+
+        assert!(repacked.is_binary());
+        assert_eq!(repacked.binary_referenced_byte_size(), Some(1024));
+        assert_eq!(nested.bitstring_referenced_byte_size(), Some(1024));
+        assert_eq!(copied.bitstring_referenced_byte_size(), Some(63));
+        assert_eq!(copied.as_bit_binary().unwrap().bit_offset(), 0);
+    }
+
+    #[test]
+    fn rematching_a_large_partial_subrange_keeps_the_original_root() {
+        let parent = Term::binary(vec![0xA5; 1024]);
+        let repacked = parent
+            .bitstring_subrange(5, 200 * 8)
+            .expect("large whole-byte unaligned range");
+        let partial = repacked
+            .bitstring_subrange(3, 801)
+            .expect("large partial range");
+        let mut context =
+            BinaryMatchContext::from_bitstring(partial.as_bit_binary().expect("partial"));
+        context.skip(1).expect("one available bit");
+        let nested = context.get_binary(513).expect("large nested range");
+
+        assert_eq!(partial.bitstring_referenced_byte_size(), Some(1024));
+        assert_eq!(nested.bitstring_referenced_byte_size(), Some(1024));
+    }
+
+    #[test]
+    fn partial_subrange_owner_survives_clone_copy_detach_and_source_drop() {
+        let sub = {
+            let parent = Term::binary(vec![0xA5; 1024]);
+            parent
+                .bitstring_subrange(5, 513)
+                .expect("valid large partial range")
+        };
+        let cloned = sub.clone();
+        let copied = sub.copy_into(&mut crate::Arena::off_heap());
+        let detached = crate::OffHeapTerm::detach(&sub);
+        drop(sub);
+
+        for retained in [&cloned, &copied, detached.as_term()] {
+            assert_eq!(retained.bit_size(), Some(513));
+            assert_eq!(retained.bitstring_referenced_byte_size(), Some(1024));
+            assert_eq!(
+                retained.as_bit_binary().unwrap().to_canonical_bytes().0,
+                cloned.as_bit_binary().unwrap().to_canonical_bytes().0
+            );
+        }
+    }
+
+    #[test]
+    fn bitstring_subrange_checks_relative_bounds_overflow_and_subject_type() {
+        let parent = Term::binary(vec![0b1010_1010, 0b0101_0101]);
+        let byte = parent
+            .bitstring_subrange(4, 8)
+            .expect("valid unaligned byte range");
+        assert_eq!(byte.as_binary(), Some(&[0b1010_0101][..]));
+
+        let partial = parent
+            .bitstring_subrange(2, 11)
+            .expect("valid partial range");
+        assert!(partial.bitstring_subrange(10, 2).is_none());
+        assert!(parent.bitstring_subrange(15, 2).is_none());
+        assert!(parent.bitstring_subrange(usize::MAX, 1).is_none());
+        assert!(Term::int(1).bitstring_subrange(0, 0).is_none());
     }
 
     #[test]
@@ -7520,13 +7768,16 @@ mod tests {
     }
 
     #[test]
-    fn bitstring_sub_byte_with_offset_round_trips() {
-        // Non-byte offset AND non-byte length: a 5-bit field starting at bit 3.
+    fn small_unaligned_bitstring_repacks_to_independent_offset_zero_storage() {
+        // OTP represents an extracted 5-bit field as ErlHeapBits, so its value
+        // survives while the source offset and allocation do not.
         let data: Arc<[u8]> = Arc::from([0b0001_0110, 0b1000_0000].as_slice());
         let t = Term::bitstring(data, 3, 5);
         let bb = t.as_bit_binary().expect("is a BitBinary");
-        assert_eq!(bb.bit_offset(), 3);
+        assert_eq!(bb.bit_offset(), 0);
         assert_eq!(bb.bit_len(), 5);
+        assert_eq!(bb.data().len(), 1);
+        assert_eq!(bb.to_canonical_bytes(), (vec![0b1011_0000], 5));
     }
 
     #[test]

@@ -196,9 +196,10 @@ impl BinaryMatchContext {
     /// Re-matching a bitstring tail (`<<_:3, T/bitstring>>` then matching `T`)
     /// starts a fresh context whose cursor is seeded at the view's first
     /// significant bit and whose end is the view's last significant bit, both
-    /// measured absolutely against the shared backing bytes. The `Arc` base is
-    /// cloned (cheap, refcount-only) so the new context aliases the same
-    /// storage -- no byte copy.
+    /// measured absolutely against the shared backing bytes. The `Arc` base
+    /// and any earlier retained root are cloned, so later large extraction
+    /// preserves OTP-visible ownership. Small extracted results still copy
+    /// and release both owners at the constructor boundary.
     ///
     /// OTP analogue: `erts_bs_start_match_3` over an existing `ErlSubBits`:
     /// `start = src->start`, `end = src->end`.
@@ -207,7 +208,7 @@ impl BinaryMatchContext {
         let bit_end = bit_pos + source.bit_len() as usize;
         BinaryMatchContext {
             base: Arc::clone(source.data()),
-            retained_root: None,
+            retained_root: source.retained_root(),
             bit_pos,
             bit_end,
         }
@@ -947,17 +948,16 @@ impl BinaryMatchContext {
     /// Build a bitstring term viewing `[start_bit, start_bit + num_bits)` of
     /// the shared base.
     ///
-    /// The `Arc` base is cloned (refcount-only) so the result aliases the same
-    /// storage without copying. [`Term::bitstring`] then demotes a byte-aligned
-    /// whole-byte view to a binary, copying through OTP's 64-byte small-binary
-    /// threshold and retaining a larger shared window. A genuine sub-byte view
-    /// stays a bit binary.
+    /// The `Arc` base is cloned so [`Term::bitstring`] can apply OTP's
+    /// extraction rule: results through 512 bits copy into right-sized
+    /// storage, while larger results retain the original root. Whole-byte
+    /// results still canonicalize to binaries.
     ///
-    /// OTP analogue: `erts_bs_get_binary_2` (`erl_bits.c:401`) building an
-    /// `ErlSubBits` with `start = self.bit_pos`, `end = start + num_bits` over
-    /// the same backing `BinRef`.
+    /// OTP analogue: `erts_bs_get_binary_2` (`erl_bits.c:401`) passing the
+    /// current `BinRef` window to `erts_build_sub_bitstring`, which chooses
+    /// heap bits or retained sub-bits at the 512-bit boundary.
     fn slice_bits(&self, start_bit: usize, num_bits: usize) -> Term {
-        Term::try_bitstring_with_retained_root(
+        Term::try_extracted_bitstring_with_retained_root(
             Arc::clone(&self.base),
             start_bit as u64,
             num_bits as u64,

@@ -1,6 +1,6 @@
 //! Bit-granular bitstring representation (`Repr::BitBinary`).
 //!
-//! `BitBinary` is a bit-offset / bit-length view over shared backing bytes.
+//! `BitBinary` is a bit-offset / bit-length view over immutable backing bytes.
 //! It carries the OTP roles of `ErlSubBits` (a `start`/`end` bit view) and
 //! `BinRef` (the shared, refcounted backing store) fused into one Rust value.
 //!
@@ -14,6 +14,11 @@
 //! hidden backing layout.
 
 use std::sync::Arc;
+
+use crate::binary_data::ON_HEAP_BINARY_LIMIT;
+
+/// OTP's largest on-heap bitstring (`ERL_ONHEAP_BITS_LIMIT`), in bits.
+pub(crate) const ON_HEAP_BITS_LIMIT: u64 = (ON_HEAP_BINARY_LIMIT as u64) * 8;
 
 /// A requested bitstring view extends beyond its backing bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,9 +48,9 @@ impl std::error::Error for BitstringBoundsError {}
 ///
 /// Bits are numbered MSB-first within each byte (BEAM bit order;
 /// `erl_bits.c` always reads from the most significant bit down). The
-/// backing bytes are shared via [`Arc`], so sub-binaries and message sends
-/// can alias storage without copying. `Arc`'s atomic refcount is the
-/// refc-binary semantic.
+/// backing bytes use [`Arc`]. Small extracted values own right-sized storage;
+/// large extracted values and message sends can share their root without
+/// copying. `Arc`'s atomic refcount is the refc-binary semantic.
 ///
 /// Mirrors OTP's `ErlSubBits`: `bit_offset` is `start`, `bit_len` is
 /// `end - start`. `u64` (not `usize`) matches OTP's `Uint` fields and the
@@ -63,6 +68,13 @@ impl std::error::Error for BitstringBoundsError {}
 pub struct BitBinary {
     /// Shared backing bytes. Bits are MSB-first within each byte.
     data: Arc<[u8]>,
+    /// Original refcounted allocation retained after an unaligned whole-byte
+    /// value was repacked into `data`.
+    ///
+    /// Most large bitstrings use `data` itself as their root. This second
+    /// owner is needed when a large partial-byte slice is taken from a
+    /// repacked binary whose value bytes and retained allocation differ.
+    retained_root: Option<Arc<[u8]>>,
     /// First significant bit, measured from the MSB of `data[0]`.
     /// OTP's `ErlSubBits.start`.
     bit_offset: u64,
@@ -80,6 +92,27 @@ impl BitBinary {
     pub(crate) fn new(data: Arc<[u8]>, bit_offset: u64, bit_len: u64) -> Self {
         BitBinary {
             data,
+            retained_root: None,
+            bit_offset,
+            bit_len,
+        }
+    }
+
+    /// Construct a large view while preserving an earlier retained root.
+    ///
+    /// Callers apply OTP's 512-bit small-copy threshold before entering this
+    /// constructor. A small value must never retain this owner.
+    #[inline]
+    pub(crate) fn new_with_retained_root(
+        data: Arc<[u8]>,
+        bit_offset: u64,
+        bit_len: u64,
+        retained_root: Option<Arc<[u8]>>,
+    ) -> Self {
+        debug_assert!(bit_len > ON_HEAP_BITS_LIMIT);
+        BitBinary {
+            data,
+            retained_root,
             bit_offset,
             bit_len,
         }
@@ -89,6 +122,12 @@ impl BitBinary {
     #[inline]
     pub fn data(&self) -> &Arc<[u8]> {
         &self.data
+    }
+
+    /// The earlier root retained by a repacked large binary, if any.
+    #[inline]
+    pub(crate) fn retained_root(&self) -> Option<Arc<[u8]>> {
+        self.retained_root.clone()
     }
 
     /// First significant bit, measured from the MSB of `data[0]`.
@@ -101,6 +140,21 @@ impl BitBinary {
     #[inline]
     pub fn bit_len(&self) -> u64 {
         self.bit_len
+    }
+
+    /// Bytes retained by this bitstring for
+    /// `binary:referenced_byte_size/1`.
+    ///
+    /// OTP copies an extracted value through 512 bits into `ErlHeapBits`; the
+    /// BIF reports `BYTE_SIZE`, which floors a partial final byte. Larger
+    /// values retain their `BinRef` and report its allocation.
+    #[inline]
+    pub(crate) fn referenced_byte_size(&self) -> usize {
+        if self.bit_len <= ON_HEAP_BITS_LIMIT {
+            (self.bit_len / 8) as usize
+        } else {
+            self.retained_root.as_ref().unwrap_or(&self.data).len()
+        }
     }
 
     /// Read one bit at significant-bit index `idx` (0-based from the start of

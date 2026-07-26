@@ -49,13 +49,16 @@ typed accessors.
 Whole-byte binaries keep their backing window private. `as_binary()` and the
 `ReprView` projections expose only value bytes; even `ReprViewMut::Binary` is a
 read-only slice because binaries and their offsets are immutable. Use
-`Term::binary_subrange` for a checked view. It copies values through OTP's
-64-byte on-heap threshold and shares larger backing allocations;
-`binary_referenced_byte_size` reports the retained allocation without exposing
-its owner or offset. A large whole-byte value beginning at an unaligned bit
-offset keeps canonical byte storage plus the original retained root; small
-values release that root. Clone, destination copy, matching, ETF, comparison,
-and hashing preserve the window while continuing to observe only its value.
+`Term::binary_subrange` for a checked byte view or
+`Term::bitstring_subrange` for a checked bit view. Both copy extracted values
+through OTP's 512-bit/64-byte on-heap threshold and share larger backing
+allocations. `binary_referenced_byte_size` reports the retained allocation
+for whole-byte values; `bitstring_referenced_byte_size` supplies the same
+term-level projection when a caller already accepts partial bitstrings. Neither
+exposes the owner or offset. A large value beginning at an unaligned bit offset
+keeps canonical value storage plus the original retained root; small values
+release that root. Clone, destination copy, detach, matching, ETF, comparison,
+and hashing preserve the value and applicable root ownership.
 
 Small integers in `[-2^60, 2^60 - 1]`, atoms, nil, and the non-value sentinel
 are immediate words. Integers outside the immediate range become bignums.
@@ -185,6 +188,8 @@ public term primitives still preserve their own representation invariants:
 - `Term::try_bitstring` reports views outside their backing bytes;
   `Term::bitstring` is the convenience form for already-validated bounds and
   documents its panic contract;
+- `Term::bitstring_subrange` rejects a non-bitstring, integer overflow, or a
+  range beyond the source value before constructing the result; and
 - `BinaryMatchContext::set_bit_pos` rejects positions past the context end and
   leaves the cursor unchanged; and
 - `OffHeapTerm::set_tuple_element` reports non-tuples and invalid one-based
@@ -220,8 +225,10 @@ flag through compound terms, mirroring `erts_cmp_compound`.
 
 Maps use a sorted flat representation through 32 entries and a HAMT above that
 threshold. Constructors sort and deduplicate keys with later values winning,
-matching `maps:from_list/1`. Bitstrings preserve bit offset and length;
-whole-byte binaries use shared immutable byte storage.
+matching `maps:from_list/1`. Large partial bitstrings preserve their bit
+window and shared root; small extracted bitstrings use independent,
+offset-zero storage. Whole-byte binaries use their canonical private byte
+window.
 
 The representation threshold is not part of value identity: a HAMT that
 shrinks below 33 entries can equal a freshly constructed flat map, so both
