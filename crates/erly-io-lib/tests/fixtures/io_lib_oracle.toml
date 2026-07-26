@@ -408,6 +408,41 @@ output_hex = "237B61203D3E20312C2E2E2E7D"
 args_etf_hex = "836C000000027400000001770161610161026A"
 
 [[entry]]
+description = "W: numeric binary depth 1 truncates before components"
+kind = "format"
+format = "~W"
+output_hex = "3C3C2E2E2E3E3E"
+args_etf_hex = "836C000000026D00000005006263646561016A"
+
+[[entry]]
+description = "W: numeric binary depth 2 keeps comma before ellipsis"
+kind = "format"
+format = "~W"
+output_hex = "3C3C302C2E2E2E3E3E"
+args_etf_hex = "836C000000026D00000005006263646561026A"
+
+[[entry]]
+description = "W: bit-binary depth 1 truncates before components"
+kind = "format"
+format = "~W"
+output_hex = "3C3C2E2E2E3E3E"
+args_etf_hex = "836C000000024D0000000204001061016A"
+
+[[entry]]
+description = "W: bit-binary depth 2 truncates partial component with comma"
+kind = "format"
+format = "~W"
+output_hex = "3C3C302C2E2E2E3E3E"
+args_etf_hex = "836C000000024D0000000204001061026A"
+
+[[entry]]
+description = "W: partial-only bit-binary is complete at depth 2"
+kind = "format"
+format = "~W"
+output_hex = "3C3C313A343E3E"
+args_etf_hex = "836C000000024D00000001041061026A"
+
+[[entry]]
 description = "p: char list as string"
 kind = "format"
 format = "~p"
@@ -602,6 +637,41 @@ kind = "format"
 format = "~P"
 output_hex = "3C3C39372C302C2E2E2E3E3E"
 args_etf_hex = "836C000000026D0000000961006364656667686961036A"
+
+[[entry]]
+description = "P: numeric binary depth 1 truncates before components"
+kind = "format"
+format = "~P"
+output_hex = "3C3C2E2E2E3E3E"
+args_etf_hex = "836C000000026D00000005006263646561016A"
+
+[[entry]]
+description = "P: numeric binary depth 2 keeps comma before ellipsis"
+kind = "format"
+format = "~P"
+output_hex = "3C3C302C2E2E2E3E3E"
+args_etf_hex = "836C000000026D00000005006263646561026A"
+
+[[entry]]
+description = "P: bit-binary depth 1 truncates before components"
+kind = "format"
+format = "~P"
+output_hex = "3C3C2E2E2E3E3E"
+args_etf_hex = "836C000000024D0000000204001061016A"
+
+[[entry]]
+description = "P: bit-binary depth 2 truncates partial component with comma"
+kind = "format"
+format = "~P"
+output_hex = "3C3C302C2E2E2E3E3E"
+args_etf_hex = "836C000000024D0000000204001061026A"
+
+[[entry]]
+description = "P: partial-only bit-binary is complete at depth 2"
+kind = "format"
+format = "~P"
+output_hex = "3C3C313A343E3E"
+args_etf_hex = "836C000000024D00000001041061026A"
 
 [[entry]]
 description = "P: one-pair map depth 1 truncates the map"

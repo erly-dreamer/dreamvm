@@ -100,7 +100,8 @@ printable list/binary probes scan in place. Explicit non-negative
 depth retains the distinct OTP semantics: pretty printable content
 truncates at depth 1, printable binaries then expose four bytes per
 remaining depth with prefix-aware fallback at a nonprintable byte,
-pretty maps check exhaustion before depth, and write maps retain their
+numeric binary exhaustion retains its component separator, pretty
+maps check exhaustion before depth, and write maps retain their
 trailing-ellipsis rule. Small-stack deep
 terms, million-element flat width, exact continuation order, and
 pinned OTP differential boundaries are covered. Focused tests,

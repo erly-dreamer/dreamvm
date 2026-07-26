@@ -1,4 +1,4 @@
-use erly_etf::{EtfFloat, Term};
+use erly_etf::{BitBinary, EtfFloat, Term};
 use erly_io_lib::{format, write};
 
 fn f(v: f64) -> Term {
@@ -337,6 +337,34 @@ fn depth_limited_write_and_print() {
         format("~P", &[Term::Binary(b"a\0cdefghi".to_vec()), i(3)]).unwrap(),
         "<<97,0,...>>"
     );
+
+    // Numeric whole- and partial-binary rendering retains the separator
+    // preceding an exhaustion ellipsis in both write and pretty modes.
+    let whole = Term::Binary(vec![0, 98, 99, 100, 101]);
+    for control in ["~W", "~P"] {
+        assert_eq!(format(control, &[whole.clone(), i(1)]).unwrap(), "<<...>>");
+        assert_eq!(
+            format(control, &[whole.clone(), i(2)]).unwrap(),
+            "<<0,...>>"
+        );
+    }
+    let whole_and_partial = Term::BitBinary(BitBinary::new(vec![0, 0b0001_0000], 4).unwrap());
+    for control in ["~W", "~P"] {
+        assert_eq!(
+            format(control, &[whole_and_partial.clone(), i(1)]).unwrap(),
+            "<<...>>"
+        );
+        assert_eq!(
+            format(control, &[whole_and_partial.clone(), i(2)]).unwrap(),
+            "<<0,...>>"
+        );
+    }
+    let partial_only = Term::BitBinary(BitBinary::new(vec![0b0001_0000], 4).unwrap());
+    assert_eq!(
+        format("~W", &[partial_only.clone(), i(2)]).unwrap(),
+        "<<1:4>>"
+    );
+    assert_eq!(format("~P", &[partial_only, i(2)]).unwrap(), "<<1:4>>");
 
     // io_lib_pretty checks map exhaustion before the next depth check.
     let one_pair = Term::Map(vec![(atom("a"), i(1))]);

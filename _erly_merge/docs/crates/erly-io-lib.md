@@ -134,6 +134,11 @@ Only that visible window is inspected. If it contains a nonprintable
 byte, OTP still quotes the printable prefix when the prefix is at
 least one byte per remaining depth level; otherwise rendering falls
 back to the numeric binary form without quoting the bad byte.
+For numeric whole- and bit-binaries, exhausting depth after at least
+one component preserves the separator before `...` (`<<0,...>>`);
+depth 1 truncates before components (`<<...>>`). A trailing partial
+component consumes a depth slot, while a partial-only bit-binary is
+complete at depth 2.
 Pretty maps check iterator exhaustion before applying the next depth
 step, so a one-pair map is complete at `~P` depth 2; `~W` deliberately
 retains `io_lib:write`'s different behavior and appends `,...` there.
@@ -245,7 +250,7 @@ because the whole risk in that pair is drawing the line one case
 wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (135 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (145 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte
 equality with the OTP-produced reference output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
@@ -261,6 +266,7 @@ subnormal and finite extremes. Generated nested-tuples pin unlimited
 depth-boundary rows distinguish printable list/binary truncation and
 pin the printable-binary four-bytes-per-depth boundary alongside the
 prefix-versus-numeric decision at every bad-byte threshold and the
+numeric whole-/partial-binary separator boundaries, alongside the
 intentionally different `~P`/`~W` map exhaustion rules. Regenerate
 with `cargo xtask gen-io-lib-oracle`.
 

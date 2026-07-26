@@ -721,7 +721,7 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
     let mut d = depth;
     for (i, b) in bytes.iter().enumerate() {
         if d == 1 {
-            if i != 0 && matches!(mode, Mode::Print { .. }) {
+            if i != 0 {
                 out.push(',');
             }
             out.push_str("...");
@@ -756,6 +756,9 @@ fn write_bit_binary(out: &mut String, bb: &erly_etf::BitBinary, depth: i32) {
     let mut d = depth;
     for b in whole {
         if d == 1 {
+            if !first {
+                out.push(',');
+            }
             out.push_str("...>>");
             return;
         }
@@ -767,6 +770,13 @@ fn write_bit_binary(out: &mut String, bb: &erly_etf::BitBinary, depth: i32) {
         d -= 1;
     }
     if let Some(byte) = last {
+        if d == 1 {
+            if !first {
+                out.push(',');
+            }
+            out.push_str("...>>");
+            return;
+        }
         if !first {
             out.push(',');
         }

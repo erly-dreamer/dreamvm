@@ -388,6 +388,36 @@ kind = "format"
 format = "~W"
 args_source = "[#{a => 1}, 2]"
 
+[[input]]
+description = "W: numeric binary depth 1 truncates before components"
+kind = "format"
+format = "~W"
+args_source = "[<<0, 98, 99, 100, 101>>, 1]"
+
+[[input]]
+description = "W: numeric binary depth 2 keeps comma before ellipsis"
+kind = "format"
+format = "~W"
+args_source = "[<<0, 98, 99, 100, 101>>, 2]"
+
+[[input]]
+description = "W: bit-binary depth 1 truncates before components"
+kind = "format"
+format = "~W"
+args_source = "[<<0, 1:4>>, 1]"
+
+[[input]]
+description = "W: bit-binary depth 2 truncates partial component with comma"
+kind = "format"
+format = "~W"
+args_source = "[<<0, 1:4>>, 2]"
+
+[[input]]
+description = "W: partial-only bit-binary is complete at depth 2"
+kind = "format"
+format = "~W"
+args_source = "[<<1:4>>, 2]"
+
 # ---------------------------------------------------------------------------
 # ~p / ~P pretty (single-line) printable detection
 # ---------------------------------------------------------------------------
@@ -565,6 +595,36 @@ description = "P: depth 3 falls back below two-byte printable prefix"
 kind = "format"
 format = "~P"
 args_source = "[<<\"a\", 0, \"cdefghi\">>, 3]"
+
+[[input]]
+description = "P: numeric binary depth 1 truncates before components"
+kind = "format"
+format = "~P"
+args_source = "[<<0, 98, 99, 100, 101>>, 1]"
+
+[[input]]
+description = "P: numeric binary depth 2 keeps comma before ellipsis"
+kind = "format"
+format = "~P"
+args_source = "[<<0, 98, 99, 100, 101>>, 2]"
+
+[[input]]
+description = "P: bit-binary depth 1 truncates before components"
+kind = "format"
+format = "~P"
+args_source = "[<<0, 1:4>>, 1]"
+
+[[input]]
+description = "P: bit-binary depth 2 truncates partial component with comma"
+kind = "format"
+format = "~P"
+args_source = "[<<0, 1:4>>, 2]"
+
+[[input]]
+description = "P: partial-only bit-binary is complete at depth 2"
+kind = "format"
+format = "~P"
+args_source = "[<<1:4>>, 2]"
 
 [[input]]
 description = "P: one-pair map depth 1 truncates the map"
