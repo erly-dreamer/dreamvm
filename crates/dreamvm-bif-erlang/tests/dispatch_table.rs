@@ -311,6 +311,9 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // enforced at the BifTable/VmRegistries capability layer, not
                     // by this metadata list.
                     | "dreamvm_test"
+                    // EEP-54 formatter for typed DREAM-native conversion
+                    // failures; generated stack metadata names this module.
+                    | "dreamvm_native_errors"
                     // v0.5 Phase 5 iter 6: telemetry no-op intercepts (the
                     // handler chain is observably empty until DREAM consumes
                     // it; see `crate::telemetry`).
