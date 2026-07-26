@@ -350,13 +350,21 @@ separate adapter concern. This closes the symbol-graph prerequisite for an
 object adapter, but no object backend, manifest, runtime registry, or AOT
 product is present yet.
 
-The first object adapter may admit an explicitly narrow ordinary-leaf recipe.
-Before SCC, fused, tail-body, or wrapper definitions become object-eligible,
-the artifact plan must carry their complete value-only emission recipe,
-including canonical member order and selected entry/body relationships. An
-object adapter must not rerun SCC discovery or infer that recipe from a role:
-doing so would create a second definition-graph authority that can drift from
-planning.
+Every planned definition carries a complete value-only emission recipe. The
+recipe distinguishes ordinary lowering, the list-filter specialization chosen
+before SCC analysis, recursion bodies with canonical member order and calling
+convention, fused bodies with their selected entry, and wrapper-to-body
+relationships. Root-order tests prove the recipes are canonical, and focused
+shared-CLIF captures confirm that the planned recipe graph and live compiler
+produce the same definition count for the initial graph shapes. Those tests do
+not establish recipe-to-lowering semantic parity; that belongs to the object
+consumer projection and its tests. An object adapter must consume these recipes
+rather than rerun SCC discovery or infer a recipe from a role; doing so would
+create a second definition-graph authority that can drift from planning.
+
+The next AOT slice defines the minimum object-consumer projection and validates
+every local or runtime import before emitting one deterministic baseline object.
+There is still no object backend, manifest, runtime registry, or AOT product.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

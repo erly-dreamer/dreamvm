@@ -3,19 +3,19 @@
 - **Lever**: use a completed deterministic AOT object and manifest as an
   offline view of shared lowering and backend output, then add a live JIT view
   only when a named optimization question requires it.
-- **Status**: design note; blocked by the intentional AOT pause.
+- **Status**: design note; blocked until deterministic object emission exists.
 - **Current state**: the canonical per-module artifact plan and the shared
-  completed-CLIF definition seam exist, but DREAM has no object emitter,
-  manifest product, static-link consumer, runtime AOT registry, or AOT user
-  workflow.
+  completed-CLIF definition seam now include explicit value-only recipes for
+  every admitted definition shape, but DREAM has no object emitter, manifest
+  product, static-link consumer, runtime AOT registry, or AOT user workflow.
 - **Safe/unsafe**: object and metadata inspection is safe and offline. Reading
   finalized JIT bytes and executing them remain inside the existing
   `dreamvm-jit-cranelift/unsafe-jit` boundary.
 
-This note does not reopen the [AOT program](../../plans/aot.md). AOT remains
-paused and unavailable. It records one bounded diagnostic opportunity for
-after object emission is complete; it promises neither that tooling nor a
-delivery date.
+This note does not widen the [AOT program](../../plans/aot.md). AOT remains
+unavailable while the internal object path is built. This records one bounded
+diagnostic opportunity for after object emission is complete; it promises
+neither that tooling nor a delivery date.
 
 ## Outcome and opportunity
 
@@ -48,15 +48,18 @@ The landed seam is enough to define an honest future comparison:
   entry label plus `NativeFunctionRole`;
 - `ArtifactFunctionSymbol` namespaces that identity with the complete artifact
   digest, yielding a deterministic linker name;
+- every definition carries an explicit value-only recipe for its ordinary,
+  specialized, SCC, fused, tail, or wrapper lowering shape;
 - every current JIT body and wrapper submits completed CLIF through the same
   backend-neutral definition function; and
-- focused tests already prove repeatable CLIF for the initial graph shapes.
+- focused tests prove canonical recipe topology and matching live-compiler
+  definition counts for the initial graph shapes.
 
-It is not enough to run the comparison today. The plan does not yet carry a
-complete emission recipe for every SCC, fused, tail-body, and wrapper shape,
-and there is no persistent object or manifest to inspect. The first comparison
-must stay within whatever definition family a future emitter actually supports;
-it must not infer missing recipes from JIT compilation order.
+It is not enough to run the comparison today. There is no persistent object or
+manifest to inspect. The first comparison must stay within whatever definition
+family the initial emitter actually supports and must consume the canonical
+recipe rather than infer lowering shape from JIT compilation order. Exact
+recipe-to-lowering parity remains an object-consumer acceptance requirement.
 
 ## Exact reproducible comparison contract
 
@@ -235,8 +238,8 @@ Stop and record a negative or indeterminate result when any of these holds:
   dashboard, always-on collector, or public diagnostics contract;
 - static inspection has no plausible dynamic consumer or cannot identify a
   specific implementation lever; or
-- the work would reopen object emission solely to build introspection tooling
-  while the AOT program remains paused.
+- the work would widen object emission solely to build introspection tooling
+  beyond the active delivery slice.
 
 The artifact is a convenient diagnostic surface only after it exists for the
 AOT product's own correctness and startup goals. Observability is not an

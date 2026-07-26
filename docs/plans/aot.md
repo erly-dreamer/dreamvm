@@ -17,11 +17,12 @@ assembly, binding, and an executable workflow exist.
 
 ## Workflow
 
-Checked items are prerequisites already on main. AOT remains paused and
-unavailable: no checked prerequisite implies that DREAM can emit, link, bind,
-or execute an AOT object. Remaining AOT work resumes only after the Rustler
-compatibility and non-AOT boot performance plans have both reached their
-completion gates.
+Checked items are prerequisites already on main. AOT implementation has resumed
+at the internal artifact-emission boundary, but AOT remains unavailable: no
+checked prerequisite implies that DREAM can emit, link, bind, or execute an AOT
+object. Work proceeds in bounded reviewed slices from canonical recipes to the
+minimum object consumer; it does not implicitly reopen AOT packaging, runtime
+registration, or a user-facing workflow.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -58,14 +59,19 @@ completion gates.
   confusing catalog visibility with internal-body retention.
 - [x] Validate complete persistent source identity and use a fixed artifact
   policy rather than JIT benchmark controls.
-- [ ] Define canonical value-only emission recipes for every admitted SCC,
+- [x] Define canonical value-only emission recipes for every admitted SCC,
   fused, tail-body, wrapper, and ordinary definition shape. The object adapter
-  may consume these recipes but may not rediscover the graph from roles.
+  must consume these recipes and may not rediscover the graph from roles. The
+  recipes name canonical SCC member order, selected entries and bodies, calling
+  convention, wrapper targets, and the list-filter specialization selected
+  before SCC analysis. Focused tests prove root-order determinism and that the
+  recipe graph has the same definition count as shared CLIF lowering.
 
-### A3 — paused object and assembly path
+### A3 — object and assembly path
 
-> **Paused.** These packages remain open after the completed symbol-graph seam.
-> The offline introspection note below does not reopen them.
+> **Active boundary.** Begin with the minimum object-consumer projection and
+> exact import validation, then one deterministic baseline object. Static
+> assembly and runtime registration remain separate later slices.
 
 - [ ] Add a `cranelift-object` emitter for baseline x86_64 Linux ELF/PIC and the
   accepted ISA profile, beginning with an explicitly narrow ordinary-leaf
@@ -113,14 +119,18 @@ mismatched raw sources, and uses a fixed artifact policy rather than JIT
 benchmark controls. Completed CLIF definitions pass through one backend-neutral
 definition seam.
 
-This closes the planned symbol-graph prerequisite. Broad object emission still
-requires explicit canonical value-only definition recipes for SCC, fused,
-tail-body, and wrapper shapes; an adapter may not rediscover those relationships
-or infer them from a role. There is no object backend, manifest, static-link
+Every definition now carries an explicit canonical value-only emission recipe.
+Recipes distinguish ordinary and specialized bodies, canonical SCC members and
+selected entries, standard versus tail calling convention, fused bodies, and
+wrapper-to-body relationships. This closes the definition-recipe prerequisite:
+an adapter consumes the recipe and must not rediscover those relationships or
+infer them from a role. There is still no object backend, manifest, static-link
 consumer, runtime AOT registry, or AOT product.
 
-The AOT program is paused at this boundary. The phases below remain open and
-deferred; the pause does not mark them complete.
+The next bounded slice is the minimum object-consumer projection and import
+validation, followed by one deterministic baseline object. Assembly,
+registration, execution, and product work remain open and do not become
+available merely because recipe planning is complete.
 
 If object emission later resumes and completes, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

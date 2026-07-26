@@ -307,13 +307,17 @@ registry is added by this step.
 The next object-emission slice consumes this closed plan rather than
 rediscovering definitions from JIT compilation order.
 
-An initial object adapter can deliberately accept only an ordinary leaf whose
-plan needs no additional recipe data. SCC, fused, tail-body, and wrapper object
-emission remains blocked until each definition carries an explicit value-only
-emission recipe with canonical member order and entry/body relationships. The
-object adapter must not rerun recursion analysis or reconstruct that recipe
-from the role discriminant; the artifact plan remains the single definition-
-graph authority.
+Each planned definition now carries an explicit value-only emission recipe.
+The recipe records ordinary or list-filter-specialized lowering, canonical SCC
+member order and selected entry, standard or tail calling convention, fused
+body shape, and wrapper-to-body relationships. Root-order and shared-CLIF tests
+prove canonical recipe topology and confirm matching live-compiler definition
+counts for the initial graph shapes. They do not yet prove recipe-to-lowering
+semantic parity. The object adapter must consume the recipe rather than rerun
+recursion analysis or reconstruct a lowering shape from the role discriminant;
+the artifact plan remains the single definition-graph authority. The next
+implementation slice is the minimum object-consumer projection and exact
+import validation before one deterministic baseline object.
 
 ## Consequences
 

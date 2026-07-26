@@ -1436,6 +1436,55 @@ type RecursionCallOutPlan = (JitNativeCalleePlan, Vec<CompiledFunction>);
 /// live JIT bindings. Catalog classification is deliberately separate from the
 /// definition role: internal bodies and callable entries can share the same
 /// symbol vocabulary without sharing link-retention policy.
+///
+/// `recipe` is the graph authority for later object emission. It records the
+/// selected emission family and canonical SCC member/body relationships so an
+/// object adapter never has to recover them from a role or rerun recursion
+/// analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+enum ArtifactCallConvention {
+    /// Use the target ISA's default calling convention (`main_sig(..., None)`).
+    Standard,
+    /// Use Cranelift's tail-call ABI (`main_sig(..., Some(CallConv::Tail))`).
+    Tail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+enum ArtifactEmissionRecipe {
+    Ordinary {
+        entry_label: u32,
+    },
+    ListFilterRemNeZero {
+        entry_label: u32,
+        cost_pack: u64,
+    },
+    RecursionBody {
+        members: Vec<u32>,
+        selected_entry: u32,
+        calling_convention: ArtifactCallConvention,
+    },
+    TailEntryWrapper {
+        body: NativeFunctionIdentity,
+    },
+    FusedCall {
+        members: Vec<u32>,
+        selected_entry: u32,
+    },
+    FusedSharedBody {
+        members: Vec<u32>,
+    },
+    FusedEntryWrapper {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
+    FusedTail {
+        members: Vec<u32>,
+        selected_entry: u32,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
 struct ArtifactDefinitionPlan {
@@ -1443,6 +1492,7 @@ struct ArtifactDefinitionPlan {
     symbol: String,
     catalog_entry: bool,
     local_contexts: Vec<NativeFunctionIdentity>,
+    recipe: ArtifactEmissionRecipe,
 }
 
 /// Exact persistent identity retained by a production artifact plan.
@@ -1600,7 +1650,21 @@ impl ArtifactModulePlanner<'_> {
             return None;
         };
 
-        if let Some(mut members) = recursion_scc(self.module, &function, self.bif_table) {
+        let (start, end) = function_instruction_range(self.module, &function);
+        let instrs = &self.module.instructions[start..end];
+        if let Some(plan) = list_filter_rem_ne_zero_plan(&function, instrs, self.bif_table) {
+            let identity = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
+            self.insert_definition(
+                identity,
+                true,
+                Vec::new(),
+                ArtifactEmissionRecipe::ListFilterRemNeZero {
+                    entry_label: function.entry.0,
+                    cost_pack: plan.cost_pack,
+                },
+            );
+            self.catalog_identities.insert(function.entry.0, identity);
+        } else if let Some(mut members) = recursion_scc(self.module, &function, self.bif_table) {
             members.sort_by_key(|member| member.func_ir.entry.0);
             self.plan_scc(&members);
         } else {
@@ -1703,11 +1767,26 @@ impl ArtifactModulePlanner<'_> {
             local_contexts.push(identity);
         }
         let identity = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
-        self.insert_definition(identity, true, local_contexts);
+        self.insert_definition(
+            identity,
+            true,
+            local_contexts,
+            ArtifactEmissionRecipe::Ordinary {
+                entry_label: function.entry.0,
+            },
+        );
         self.catalog_identities.insert(function.entry.0, identity);
     }
 
     fn plan_scc(&mut self, members: &[SccMember]) {
+        let member_entries: Vec<u32> = members
+            .iter()
+            .map(|member| member.func_ir.entry.0)
+            .collect();
+        debug_assert!(
+            member_entries.windows(2).all(|pair| pair[0] < pair[1]),
+            "artifact SCC recipes require canonical member order"
+        );
         let member_labels: BTreeSet<u32> = members
             .iter()
             .map(|member| member.func_ir.entry.0)
@@ -1769,7 +1848,15 @@ impl ArtifactModulePlanner<'_> {
                 // Fused-tail member jumps select another label inside the
                 // same emitted definition context. Only nonmember call-outs
                 // consume local-context ordinals.
-                self.insert_definition(identity, true, callouts.clone());
+                self.insert_definition(
+                    identity,
+                    true,
+                    callouts.clone(),
+                    ArtifactEmissionRecipe::FusedTail {
+                        members: member_entries.clone(),
+                        selected_entry: member.func_ir.entry.0,
+                    },
+                );
                 self.catalog_identities
                     .insert(identity.entry_label(), identity);
             }
@@ -1779,18 +1866,41 @@ impl ArtifactModulePlanner<'_> {
                     members[0].func_ir.entry.0,
                     NativeFunctionRole::FusedCall,
                 );
-                self.insert_definition(identity, true, callouts);
+                self.insert_definition(
+                    identity,
+                    true,
+                    callouts,
+                    ArtifactEmissionRecipe::FusedCall {
+                        members: member_entries,
+                        selected_entry: members[0].func_ir.entry.0,
+                    },
+                );
                 self.catalog_identities
                     .insert(identity.entry_label(), identity);
             } else {
                 let body = canonical_fused_body_identity(members);
-                self.insert_definition(body, false, callouts);
+                self.insert_definition(
+                    body,
+                    false,
+                    callouts,
+                    ArtifactEmissionRecipe::FusedSharedBody {
+                        members: member_entries,
+                    },
+                );
                 for member in members {
                     let entry = NativeFunctionIdentity::new(
                         member.func_ir.entry.0,
                         NativeFunctionRole::FusedEntry,
                     );
-                    self.insert_definition(entry, true, vec![body]);
+                    self.insert_definition(
+                        entry,
+                        true,
+                        vec![body],
+                        ArtifactEmissionRecipe::FusedEntryWrapper {
+                            entry_label: member.func_ir.entry.0,
+                            body,
+                        },
+                    );
                     self.catalog_identities.insert(entry.entry_label(), entry);
                 }
             }
@@ -1807,7 +1917,20 @@ impl ArtifactModulePlanner<'_> {
             let mut contexts = callouts;
             contexts.extend(member_bodies.iter().copied());
             for body in &member_bodies {
-                self.insert_definition(*body, !tail_return_calls, contexts.clone());
+                self.insert_definition(
+                    *body,
+                    !tail_return_calls,
+                    contexts.clone(),
+                    ArtifactEmissionRecipe::RecursionBody {
+                        members: member_entries.clone(),
+                        selected_entry: body.entry_label(),
+                        calling_convention: if tail_return_calls {
+                            ArtifactCallConvention::Tail
+                        } else {
+                            ArtifactCallConvention::Standard
+                        },
+                    },
+                );
                 if !tail_return_calls {
                     self.catalog_identities.insert(body.entry_label(), *body);
                 }
@@ -1818,7 +1941,12 @@ impl ArtifactModulePlanner<'_> {
                         member.func_ir.entry.0,
                         NativeFunctionRole::TailEntry,
                     );
-                    self.insert_definition(entry, true, vec![body]);
+                    self.insert_definition(
+                        entry,
+                        true,
+                        vec![body],
+                        ArtifactEmissionRecipe::TailEntryWrapper { body },
+                    );
                     self.catalog_identities.insert(entry.entry_label(), entry);
                 }
             }
@@ -1856,12 +1984,14 @@ impl ArtifactModulePlanner<'_> {
         identity: NativeFunctionIdentity,
         catalog_entry: bool,
         local_contexts: Vec<NativeFunctionIdentity>,
+        recipe: ArtifactEmissionRecipe,
     ) {
         let definition = ArtifactDefinitionPlan {
             identity,
             symbol: NativeSymbolNamespace::Artifact(self.artifact).function_name(identity),
             catalog_entry,
             local_contexts,
+            recipe,
         };
         if let Some(existing) = self.definitions.get(&identity) {
             assert_eq!(
@@ -15431,6 +15561,64 @@ mod tests {
         )
     }
 
+    fn tail_cycle_module(name: &str, entries: &[u32]) -> DreamModule {
+        let function_names = ["member_a", "member_b", "member_c"];
+        assert!(!entries.is_empty());
+        assert!(entries.len() <= function_names.len());
+        let functions = entries
+            .iter()
+            .enumerate()
+            .map(|(index, &entry)| {
+                let next = entries[(index + 1) % entries.len()];
+                (
+                    function_names[index],
+                    1,
+                    entry,
+                    vec![Instruction::CallOnly {
+                        arity: 1,
+                        label: Label(next),
+                    }],
+                )
+            })
+            .collect();
+        synthetic_module(name, functions)
+    }
+
+    fn non_fused_non_tail_cycle_module() -> DreamModule {
+        synthetic_module(
+            "artifact_non_fused_non_tail",
+            vec![
+                (
+                    "left",
+                    0,
+                    2,
+                    vec![
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(4),
+                        },
+                        Instruction::CallOnly {
+                            arity: 0,
+                            label: Label(4),
+                        },
+                    ],
+                ),
+                (
+                    "right",
+                    0,
+                    4,
+                    vec![
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(2),
+                        },
+                        Instruction::Return,
+                    ],
+                ),
+            ],
+        )
+    }
+
     fn capture_compile(module: &DreamModule, entry_label: u32) -> Vec<String> {
         let function = module
             .functions
@@ -15560,6 +15748,14 @@ mod tests {
         assert_eq!(complete.definitions[&head].local_contexts, [callee]);
         assert!(complete.definitions[&head].catalog_entry);
         assert!(complete.definitions[&callee].catalog_entry);
+        assert_eq!(
+            complete.definitions[&head].recipe,
+            ArtifactEmissionRecipe::Ordinary { entry_label: 2 }
+        );
+        assert_eq!(
+            complete.definitions[&callee].recipe,
+            ArtifactEmissionRecipe::Ordinary { entry_label: 4 }
+        );
         assert!(complete.definitions.values().all(|definition| {
             definition.symbol
                 == ArtifactFunctionSymbol::new(artifact, definition.identity).linker_name()
@@ -15589,6 +15785,17 @@ mod tests {
             "the nonmember callout is one closed per-module definition"
         );
         assert!(plan.definitions[&callout].catalog_entry);
+        assert_eq!(
+            plan.definitions[&callout].recipe,
+            ArtifactEmissionRecipe::Ordinary { entry_label: 4 }
+        );
+        assert_eq!(
+            loop_entry.recipe,
+            ArtifactEmissionRecipe::FusedCall {
+                members: vec![2],
+                selected_entry: 2,
+            }
+        );
     }
 
     #[test]
@@ -15621,9 +15828,22 @@ mod tests {
         assert!(left_first.rejected_entries.is_empty());
         let body = NativeFunctionIdentity::new(2, NativeFunctionRole::FusedBody);
         assert!(!left_first.definitions[&body].catalog_entry);
+        assert_eq!(
+            left_first.definitions[&body].recipe,
+            ArtifactEmissionRecipe::FusedSharedBody {
+                members: vec![2, 4],
+            }
+        );
         for entry in [2, 4] {
             let identity = NativeFunctionIdentity::new(entry, NativeFunctionRole::FusedEntry);
             assert_eq!(left_first.definitions[&identity].local_contexts, [body]);
+            assert_eq!(
+                left_first.definitions[&identity].recipe,
+                ArtifactEmissionRecipe::FusedEntryWrapper {
+                    entry_label: entry,
+                    body,
+                }
+            );
         }
 
         let left_clif = capture_compile(&module, 2);
@@ -15633,8 +15853,114 @@ mod tests {
     }
 
     #[test]
-    fn shared_clif_capture_is_deterministic_for_initial_artifact_shapes() {
-        let shapes = [
+    fn artifact_recipes_cover_non_fused_and_fused_tail_cycles() {
+        let artifact = ArtifactKeyDigest::new([0x67; 32]);
+        let bif_table = BifTable::new();
+
+        let fused_tail = ArtifactModulePlan::from_roots(
+            &tail_cycle_module("artifact_fused_tail", &[2, 4]),
+            artifact,
+            &bif_table,
+            [4, 2],
+        );
+        assert!(fused_tail.rejected_entries.is_empty());
+        assert_eq!(fused_tail.definitions.len(), 2);
+        for entry in [2, 4] {
+            let identity = NativeFunctionIdentity::new(entry, NativeFunctionRole::FusedTail);
+            assert_eq!(
+                fused_tail.definitions[&identity].recipe,
+                ArtifactEmissionRecipe::FusedTail {
+                    members: vec![2, 4],
+                    selected_entry: entry,
+                }
+            );
+        }
+
+        let tail = ArtifactModulePlan::from_roots(
+            &tail_cycle_module("artifact_tail_wrappers", &[2, 4, 6]),
+            artifact,
+            &bif_table,
+            [6, 2, 4],
+        );
+        assert!(tail.rejected_entries.is_empty());
+        assert_eq!(tail.definitions.len(), 6);
+        for entry in [2, 4, 6] {
+            let body = NativeFunctionIdentity::new(entry, NativeFunctionRole::TailBody);
+            let wrapper = NativeFunctionIdentity::new(entry, NativeFunctionRole::TailEntry);
+            assert_eq!(
+                tail.definitions[&body].recipe,
+                ArtifactEmissionRecipe::RecursionBody {
+                    members: vec![2, 4, 6],
+                    selected_entry: entry,
+                    calling_convention: ArtifactCallConvention::Tail,
+                }
+            );
+            assert_eq!(
+                tail.definitions[&wrapper].recipe,
+                ArtifactEmissionRecipe::TailEntryWrapper { body }
+            );
+        }
+
+        let non_fused = ArtifactModulePlan::from_roots(
+            &non_fused_non_tail_cycle_module(),
+            artifact,
+            &bif_table,
+            [4, 2],
+        );
+        assert!(non_fused.rejected_entries.is_empty());
+        assert_eq!(non_fused.definitions.len(), 2);
+        for entry in [2, 4] {
+            let identity = NativeFunctionIdentity::new(entry, NativeFunctionRole::Entry);
+            assert_eq!(
+                non_fused.definitions[&identity].recipe,
+                ArtifactEmissionRecipe::RecursionBody {
+                    members: vec![2, 4],
+                    selected_entry: entry,
+                    calling_convention: ArtifactCallConvention::Standard,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_plan_records_the_list_filter_specialization_before_scc_analysis() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("sieve", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let plan =
+            ArtifactModulePlan::new(&module, &key, &bif_table).expect("sieve must plan exactly");
+
+        let specialized = plan
+            .definitions
+            .values()
+            .find(|definition| {
+                matches!(
+                    definition.recipe,
+                    ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
+                )
+            })
+            .expect("sieve must retain the same list-filter specialization as the live JIT");
+        let ArtifactEmissionRecipe::ListFilterRemNeZero {
+            entry_label,
+            cost_pack,
+        } = specialized.recipe
+        else {
+            unreachable!("matched specialization above");
+        };
+        assert_eq!(specialized.identity.entry_label(), entry_label);
+        assert_ne!(cost_pack, 0);
+
+        let definitions = capture_compile(&module, entry_label);
+        assert_eq!(
+            definitions.len(),
+            1,
+            "the recipe and live JIT must both select one specialized definition"
+        );
+    }
+
+    #[test]
+    fn shared_clif_definition_counts_match_recipe_graphs_for_initial_shapes() {
+        let shapes = vec![
             ("S3d closed graph", s3d_graph_module(), 2, 2usize),
             (
                 "SCC nonmember callout",
@@ -15642,8 +15968,41 @@ mod tests {
                 2,
                 2usize,
             ),
+            ("shared fused SCC", fused_pair_module(), 2, 3usize),
+            (
+                "non-fused non-tail SCC",
+                non_fused_non_tail_cycle_module(),
+                2,
+                2usize,
+            ),
         ];
+
+        let tail_module = lowered_fixture_module("jit_tailchain", &BifTable::new());
+        let tail_plan = ArtifactModulePlan::from_roots(
+            &tail_module,
+            ArtifactKeyDigest::new([0x69; 32]),
+            &BifTable::new(),
+            tail_module
+                .functions
+                .iter()
+                .map(|function| function.entry.0),
+        );
+        let tail_entry = tail_plan
+            .definitions
+            .values()
+            .find_map(|definition| match definition.recipe {
+                ArtifactEmissionRecipe::FusedTail { selected_entry, .. } => Some(selected_entry),
+                _ => None,
+            })
+            .expect("the committed tailchain fixture must retain a fused-tail recipe");
         for (name, module, entry, expected_definitions) in shapes {
+            let plan = ArtifactModulePlan::from_roots(
+                &module,
+                ArtifactKeyDigest::new([0x68; 32]),
+                &BifTable::new(),
+                [entry],
+            );
+            assert!(plan.rejected_entries.is_empty(), "{name} recipe graph");
             let first = capture_compile(&module, entry);
             let second = capture_compile(&module, entry);
             assert_eq!(
@@ -15651,8 +16010,32 @@ mod tests {
                 "{name} CLIF changed across identical lowering"
             );
             assert_eq!(first.len(), expected_definitions, "{name} definition graph");
+            assert_eq!(
+                first.len(),
+                plan.definitions.len(),
+                "{name} recipe graph and shared CLIF must have the same definition count"
+            );
             assert!(first.iter().all(|definition| !definition.is_empty()));
         }
+
+        let tail_plan = ArtifactModulePlan::from_roots(
+            &tail_module,
+            ArtifactKeyDigest::new([0x6a; 32]),
+            &BifTable::new(),
+            [tail_entry],
+        );
+        assert!(
+            tail_plan.rejected_entries.is_empty(),
+            "real fused-tail SCC recipe graph"
+        );
+        let tail_clif = capture_compile(&tail_module, tail_entry);
+        assert_eq!(tail_clif.len(), 2, "real fused-tail SCC definition graph");
+        assert_eq!(
+            tail_clif.len(),
+            tail_plan.definitions.len(),
+            "real fused-tail SCC recipe graph and shared CLIF must have the same definition count"
+        );
+        assert!(tail_clif.iter().all(|definition| !definition.is_empty()));
     }
 
     #[cfg(feature = "unsafe-jit")]

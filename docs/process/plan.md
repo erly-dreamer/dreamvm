@@ -64,15 +64,17 @@ not an active completion bar. See the
 [boot performance plan](../plans/boot-performance.md) and
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
-### Build-time AOT — paused after the artifact-plan seam
+### Build-time AOT — resumed at the object-consumer boundary
 
 The canonical per-module artifact plan now closes the earlier-batch S3d and
 recursion-SCC non-member local edges as definitions, validates exact persistent
 source identity, and hands completed definitions to a backend-neutral seam.
-Pause before definition-recipe expansion, object emission, static linking,
-runtime registration, or a user-facing AOT workflow. Those phases stay open
-rather than being marked complete. See the [AOT plan](../plans/aot.md) and ADR
-0038.
+Each definition now carries a canonical value-only emission recipe for its
+ordinary, specialized, SCC, fused, tail, or wrapper shape. The next bounded
+slice defines the minimum object-consumer projection and validates imports
+before emitting one deterministic baseline object. Static linking, runtime
+registration, and a user-facing AOT workflow remain later open phases. See the
+[AOT plan](../plans/aot.md) and ADR 0038.
 
 ## Parallel obligations
 
