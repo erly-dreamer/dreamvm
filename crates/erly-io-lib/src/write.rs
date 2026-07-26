@@ -688,6 +688,10 @@ fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i3
     out.push('}');
 }
 
+/// OTP `io_lib_pretty`'s `?CHARS`: printable binary bytes made visible by
+/// each remaining depth level.
+const PRINTABLE_BINARY_BYTES_PER_DEPTH: usize = 4;
+
 /// `io_lib:write_binary/3` (write mode) and the printable-binary `~p` path.
 fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
     out.push_str("<<");
@@ -702,8 +706,23 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
         // each byte is a latin1 codepoint
         // (`io_lib_pretty::printable_bin/5` -> `printable_latin1_bin`).
         if binary_is_printable(bytes) {
-            write_quoted_codepoints(out, bytes.iter().map(|byte| u32::from(*byte)));
-            out.push_str(">>");
+            let printable_len = if depth > 0 {
+                usize::try_from(depth - 1)
+                    .expect("positive depth has a non-negative remainder")
+                    .saturating_mul(PRINTABLE_BINARY_BYTES_PER_DEPTH)
+                    .min(bytes.len())
+            } else {
+                bytes.len()
+            };
+            write_quoted_codepoints(
+                out,
+                bytes[..printable_len].iter().map(|byte| u32::from(*byte)),
+            );
+            if printable_len == bytes.len() {
+                out.push_str(">>");
+            } else {
+                out.push_str("...>>");
+            }
             return;
         }
     }

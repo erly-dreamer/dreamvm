@@ -501,6 +501,30 @@ format = "~P"
 args_source = "[<<\"hi\">>, 2]"
 
 [[input]]
+description = "P: printable binary depth 2 renders exactly four bytes"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abcd\">>, 2]"
+
+[[input]]
+description = "P: printable binary depth 2 truncates after four bytes"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abcde\">>, 2]"
+
+[[input]]
+description = "P: printable binary depth 3 renders exactly eight bytes"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abcdefgh\">>, 3]"
+
+[[input]]
+description = "P: printable binary depth 3 truncates after eight bytes"
+kind = "format"
+format = "~P"
+args_source = "[<<\"abcdefghi\">>, 3]"
+
+[[input]]
 description = "P: one-pair map depth 1 truncates the map"
 kind = "format"
 format = "~P"

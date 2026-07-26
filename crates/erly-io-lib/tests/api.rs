@@ -293,6 +293,22 @@ fn depth_limited_write_and_print() {
         format("~P", &[Term::Binary(b"hi".to_vec()), i(2)]).unwrap(),
         "<<\"hi\">>"
     );
+    assert_eq!(
+        format("~P", &[Term::Binary(b"abcd".to_vec()), i(2)]).unwrap(),
+        "<<\"abcd\">>"
+    );
+    assert_eq!(
+        format("~P", &[Term::Binary(b"abcde".to_vec()), i(2)]).unwrap(),
+        "<<\"abcd\"...>>"
+    );
+    assert_eq!(
+        format("~P", &[Term::Binary(b"abcdefgh".to_vec()), i(3)]).unwrap(),
+        "<<\"abcdefgh\">>"
+    );
+    assert_eq!(
+        format("~P", &[Term::Binary(b"abcdefghi".to_vec()), i(3)]).unwrap(),
+        "<<\"abcdefgh\"...>>"
+    );
 
     // io_lib_pretty checks map exhaustion before the next depth check.
     let one_pair = Term::Map(vec![(atom("a"), i(1))]);

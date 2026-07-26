@@ -98,8 +98,9 @@ and improper lists, maps, and native records. Flat traversal does
 not allocate by width except for explicitly requested map sorting;
 printable list/binary probes scan in place. Explicit non-negative
 depth retains the distinct OTP semantics: pretty printable content
-truncates at depth 1, pretty maps check exhaustion before depth, and
-write maps retain their trailing-ellipsis rule. Small-stack deep
+truncates at depth 1, printable binaries then expose four bytes per
+remaining depth, pretty maps check exhaustion before depth, and write
+maps retain their trailing-ellipsis rule. Small-stack deep
 terms, million-element flat width, exact continuation order, and
 pinned OTP differential boundaries are covered. Focused tests,
 doctests, the fresh-review findings, and `just gate` are green.
