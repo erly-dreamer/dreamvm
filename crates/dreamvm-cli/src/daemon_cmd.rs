@@ -67,7 +67,6 @@ use dreamvm_node::{
     InboundListenerEvent,
 };
 use dreamvm_sched::Scheduler;
-use dreamvm_term::VmWireIdentity;
 use erly_symbols::NodeName;
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
@@ -3742,15 +3741,6 @@ fn seed_epmd_port_init_arg(scheduler: &mut Scheduler, epmd_addr: SocketAddr) {
     scheduler.set_init_args(updated);
 }
 
-/// Publish one complete CLI-owned distribution activation snapshot.
-///
-/// Static configured nodes, on-demand `net_kernel:start`, and dynamic remote
-/// clients reach the same boundary after their respective transport has
-/// selected its exact node name and creation.
-fn publish_distribution_identity(scheduler: &Scheduler, node: NodeName, creation: u32) {
-    scheduler.assign_live_identity(VmWireIdentity::new(node, creation));
-}
-
 /// Start the configured native transport for a statically named node.
 ///
 /// Ordinary named launches call this after the OTP boot, preserving their
@@ -3785,12 +3775,13 @@ async fn start_static_configured_distribution(
         .unwrap_or(configured_epmd_addr);
     seed_epmd_port_init_arg(scheduler, epmd_addr);
 
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name)
             .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?,
         &cookie,
         scheduler.arc_atom_table(),
         epmd_addr,
+        scheduler.vm_identity_domain().clone(),
     )
     .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?
     .with_io_accounting(scheduler.io_accounting())
@@ -3822,7 +3813,6 @@ async fn start_static_configured_distribution(
         listen_result.map_err(|error| DaemonError::load(format!("dist listen failed: {error}")))?;
     let creation = node.node_creation();
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-    publish_distribution_identity(scheduler, node.local_name().clone(), creation);
 
     if config.dist.erl_dist_port.is_some() {
         daemon_note!(
@@ -4699,11 +4689,12 @@ async fn run_node(
             .epmd
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
         seed_epmd_port_init_arg(&mut scheduler, configured_epmd_addr);
-        let mut node = DreamNode::dynamic_with_epmd(
+        let mut node = DreamNode::dynamic_with_epmd_in_domain(
             host,
             &cookie,
             scheduler.arc_atom_table(),
             configured_epmd_addr,
+            scheduler.vm_identity_domain().clone(),
         )
         .map_err(|error| {
             DaemonError::usage(format!("invalid dynamic node configuration: {error}"))
@@ -4732,10 +4723,9 @@ async fn run_node(
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-        // Connection, assigned-name validation, and registry seeding are
-        // complete. The remaining alias write and optional host install are
-        // infallible, so this is the single dynamic-client domain commit point.
-        publish_distribution_identity(&scheduler, canonical_name, creation);
+        // The node coordinator committed the immutable handshake result before
+        // pooling the connection. Assigned-name validation and registry seeding
+        // are now complete; publish the remaining BEAM-side alias and host.
         scheduler.process_table_mut().set_wire_node_alias(wire_node);
         install_native_net_kernel_host(&mut scheduler, &node_name, false);
         daemon_note!(
@@ -11467,11 +11457,6 @@ fn stop_on_demand_dist(
     }
 
     dreamvm_bif_erlang::lifecycle::reset_distribution_incarnation(&vm_regs);
-    scheduler.assign_live_identity(dreamvm_term::VmWireIdentity::new(
-        erly_symbols::NodeName::parse("nonode@nohost").expect("default node identity is valid"),
-        0,
-    ));
-
     handle.block_on(distribution.runtime.finish_shutdown());
     if let Some(workers) = &distribution.workers {
         workers.finish_stop();
@@ -11562,11 +11547,12 @@ async fn bring_up_on_demand_dist(
         .map_err(|e| format!("epmd bring-up failed: {e:?}"))?;
     let epmd_addr = epmd.address();
 
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(&node_name).map_err(|e| format!("invalid node configuration: {e}"))?,
         &cookie,
         scheduler.arc_atom_table(),
         epmd_addr,
+        scheduler.vm_identity_domain().clone(),
     )
     .map_err(|e| format!("invalid node configuration: {e}"))?
     .with_io_accounting(scheduler.io_accounting())
@@ -11583,7 +11569,6 @@ async fn bring_up_on_demand_dist(
         .await
         .map_err(|e| format!("dist listen failed: {e}"))?;
 
-    let canonical_name = node.local_name().clone();
     let creation = node.node_creation();
     let mut runtime = DistributionRuntime::new(node, Some(epmd));
     if dynamic_dist.is_some()
@@ -11623,15 +11608,14 @@ async fn bring_up_on_demand_dist(
         }
     };
 
-    // Host installation succeeded. Publish all primary identity surfaces before
-    // applying its queued registration, so no runnable observer can see a
-    // registered host paired with `nonode@nohost`.
+    // Host installation succeeded. The listener already committed the exact
+    // shared identity before it became accept-capable; publish the remaining
+    // BEAM-visible surfaces before applying the queued registration.
     let vm_regs = scheduler.vm_registries();
     dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-    publish_distribution_identity(scheduler, canonical_name, creation);
     scheduler.process_table_mut().set_wire_node_alias(name_atom);
     let _ = scheduler.run_one();
 
@@ -14852,6 +14836,22 @@ mod tests {
         );
 
         distribution.finish_shutdown().await;
+        assert_eq!(
+            before_activation
+                .vm_identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            "nonode@nohost",
+            "full static shutdown returns the still-running scheduler domain to dormant"
+        );
+        assert_eq!(
+            before_activation
+                .vm_identity_domain()
+                .wire_identity()
+                .creation(),
+            0
+        );
     }
 
     #[tokio::test]

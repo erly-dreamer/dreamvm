@@ -117,15 +117,32 @@ clones compare by shared allocation identity. Its `VmWireIdentity` projection
 publishes node and creation together as one atomic snapshot; reads are
 lock-free, so a reader cannot combine two distribution incarnations. Process
 tables, port tables, schedulers, reply capabilities, and host handles share
-this handle at construction. Every current distribution activation owner
-publishes the complete registered node and creation through that shared
-domain; no production path may update the name while retaining an unrelated
-creation. The unnamed CLI's on-demand owner also resets that snapshot to
-`nonode@nohost`/creation `0` on `net_kernel:stop/0`, and a later start publishes
-the next complete incarnation. Pid/port/ref provenance, classification,
-routing, codec normalization, lifecycle collision policy, and terminal state
-remain later ADR 0040 slices; this nucleus does not change `Term` or
-boxed-payload layout.
+this handle at construction.
+
+The private domain state is typed as non-distributed, distributed, or
+terminal, with a private pre-activation reservation. A coordinator reserves a
+non-forgeable, non-cloneable incarnation token before transport acquisition.
+Activation commits one complete registered node and creation; an exact repeat
+is harmless only with that same token, and only consuming that token can reset
+the exact active generation. Dropping a reservation before publication rolls
+it back. Dropping active authority fails closed and leaves the published
+incarnation in place. Closing or detaching only a listener does not reset it.
+The unnamed CLI's on-demand owner returns it to
+`nonode@nohost`/creation `0` on `net_kernel:stop/0`, and a later start reserves
+and publishes the next complete incarnation.
+
+Schedulers jointly retain a small runtime-owner token.
+All acquisitions for one domain join the same runtime-owner group, so an
+independently requested handle cannot terminalize the VM ahead of another.
+Dropping an ordinary domain handle has no lifecycle effect; dropping the final
+runtime owner terminalizes the domain and leaves its last complete snapshot
+readable through retained handles. A standalone node owns the same kind of
+token when it is not attached to a scheduler-backed VM. The canonical
+non-distributed projection is cached, so the lock-free read path does not parse
+or allocate `nonode@nohost` per observation. Pid/port/ref
+provenance, exact-current classification, routing, codec normalization, and
+live-creation collision leases remain later ADR 0040 slices; this lifecycle
+cut does not change `Term` or boxed-payload layout.
 
 Both ordinary and magic references project through the reference variant.
 Legacy `ResourceRef` values keep a separate representation because they have

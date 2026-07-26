@@ -4,6 +4,7 @@ use dreamvm_distribution::PeerConnection;
 use erly_symbols::NodeName;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::node::InboundAcceptorSource;
 use crate::{DreamNode, InboundAcceptor, NodeCoordError};
 
 type AcceptResult = Result<(NodeName, PeerConnection), NodeCoordError>;
@@ -42,6 +43,7 @@ pub enum InboundListenerEvent {
 pub struct InboundListenerTask {
     task: Option<JoinHandle<(InboundAcceptor, AcceptResult)>>,
     completed: Option<AcceptJoin>,
+    source: Option<InboundAcceptorSource>,
 }
 
 impl InboundListenerTask {
@@ -50,6 +52,7 @@ impl InboundListenerTask {
         Self {
             task: None,
             completed: None,
+            source: None,
         }
     }
 
@@ -70,6 +73,7 @@ impl InboundListenerTask {
         let Some(acceptor) = node.detach_acceptor() else {
             return false;
         };
+        self.source = Some(acceptor.source());
         self.task = Some(tokio::spawn(acceptor.accept()));
         true
     }
@@ -112,6 +116,11 @@ impl InboundListenerTask {
     /// Returns `None` when no result is ready and the node is still listening.
     /// Handshake and registration errors are ordinary rejected peer events;
     /// the listener is restored first so later peers can connect.
+    /// Settling against a coordinator other than the one passed to
+    /// [`start`](Self::start) returns
+    /// `Rejected(NodeCoordError::ForeignInboundAcceptor)` without changing
+    /// either node or releasing the source admission fence. The caller may
+    /// then settle the same completed task against its source.
     /// If the node stopped listening while the task was active, this operation
     /// aborts and joins the task, drops its acceptor, and returns
     /// [`InboundListenerEvent::Stopped`].
@@ -123,6 +132,16 @@ impl InboundListenerTask {
     /// can leave the peer in the pool without completing that flush. Runtime
     /// loops should call this outside `select!`, as shown in the type contract.
     pub async fn settle_ready(&mut self, node: &mut DreamNode) -> Option<InboundListenerEvent> {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| !node.owns_acceptor_source(source))
+        {
+            return Some(InboundListenerEvent::Rejected(
+                NodeCoordError::ForeignInboundAcceptor,
+            ));
+        }
+
         if !node.should_restore_listener() && (self.task.is_some() || self.completed.is_some()) {
             self.cancel_active().await;
             return Some(InboundListenerEvent::Stopped);
@@ -131,9 +150,17 @@ impl InboundListenerTask {
         let joined = self.completed.take()?;
         let (acceptor, result) = match joined {
             Ok(output) => output,
-            Err(error) => return Some(InboundListenerEvent::TaskFailed(error)),
+            Err(error) => {
+                self.source = None;
+                return Some(InboundListenerEvent::TaskFailed(error));
+            }
         };
-        node.reattach_acceptor(acceptor);
+        if let Err(error) = node.reattach_acceptor(acceptor) {
+            let (reason, acceptor) = error.into_parts();
+            self.completed = Some(Ok((acceptor, result)));
+            return Some(InboundListenerEvent::Rejected(reason));
+        }
+        self.source = None;
 
         let (peer, connection) = match result {
             Ok(accepted) => accepted,
@@ -167,6 +194,7 @@ impl InboundListenerTask {
             task.abort();
             let _ = task.await;
         }
+        self.source = None;
     }
 
     /// Abort an active handshake without waiting for task teardown.
@@ -175,7 +203,7 @@ impl InboundListenerTask {
     /// [`shutdown`](Self::shutdown) for normal lifecycle cleanup.
     pub fn abort(&mut self) {
         self.completed = None;
-        if let Some(task) = self.task.take() {
+        if let Some(task) = self.task.as_ref() {
             task.abort();
         }
     }

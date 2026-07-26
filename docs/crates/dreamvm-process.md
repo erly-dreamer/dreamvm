@@ -66,7 +66,11 @@ local state in another merely because both VMs live in the same host process.
 
 Runtime assembly obtains the identity capability through the canonical hidden
 `identity_domain` accessor. The older `local_pid_domain` name remains only as
-Rustler compatibility vocabulary and returns the exact same handle.
+Rustler compatibility vocabulary and returns the exact same handle. A newly
+constructed table's domain begins non-distributed even when its shared pid
+generator was configured with a prospective node name. The distribution
+owner, rather than process-table construction, commits the exact registered
+name and creation later.
 
 PID, reference, port, and atom identity comes from `erly-symbols`.
 `dreamvm-term` supplies the in-VM packed representation; this crate does not

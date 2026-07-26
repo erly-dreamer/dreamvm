@@ -66,6 +66,10 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
         .await
         .expect("listen must succeed");
     assert!(node.is_listening(), "node is listening after listen()");
+    let retained_identity = node.identity_domain().clone();
+    let live_identity = retained_identity.wire_identity();
+    assert_eq!(live_identity.node().as_str(), node_name);
+    assert_ne!(live_identity.creation(), 0);
 
     // -----------------------------------------------------------------------
     // Establish one peer BEFORE the drain step.
@@ -88,7 +92,8 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
 
     // Drive the acceptor to completion (returns the acceptor + result).
     let (acceptor, accept_result) = acceptor.accept().await;
-    node.reattach_acceptor(acceptor);
+    node.reattach_acceptor(acceptor)
+        .expect("acceptor returns to its source node");
 
     let (peer_name, peer_conn) = accept_result.expect("pre-drain accept must succeed");
     assert_eq!(peer_name.as_str(), "peer_pre_drain@127.0.0.1");
@@ -121,6 +126,11 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
     assert!(
         !node.is_listening(),
         "is_listening() must be false after close_dist_listener()"
+    );
+    assert_eq!(
+        retained_identity.wire_identity(),
+        live_identity,
+        "listener-only close must not reset the active incarnation"
     );
 
     // 2. EPMD deregisters the node within ~1 s.
@@ -163,4 +173,25 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
             .contains(&NodeName::parse("peer_pre_drain@127.0.0.1").unwrap()),
         "pre-drain peer must remain in nodes_connected() after close_dist_listener()"
     );
+    assert!(matches!(
+        node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .await,
+        Err(dreamvm_node::NodeCoordError::ListenerRebindWithActivePeers { connected_peers: 1 })
+    ));
+    assert_eq!(
+        retained_identity.wire_identity(),
+        live_identity,
+        "a rejected re-listen cannot rebind the live peer incarnation"
+    );
+
+    drop(node);
+    assert_eq!(
+        retained_identity.wire_identity(),
+        live_identity,
+        "abrupt standalone teardown freezes the final distributed snapshot"
+    );
+    assert!(matches!(
+        retained_identity.begin_distribution_incarnation(),
+        Err(dreamvm_term::VmIdentityLifecycleError::Terminal)
+    ));
 }

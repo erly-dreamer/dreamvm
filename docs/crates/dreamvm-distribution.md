@@ -26,7 +26,9 @@ to the rest of the runtime.
 - `DistClient` resolves peers through EPMD or a caller-supplied address and
   performs the initiator side of the distribution handshake.
 - `DistClient::dynamic` requests OTP's peer-assigned NameMe identity and adopts
-  the node name and creation returned by the first peer.
+  the node name and creation returned by the first peer. That returned pair is
+  already on the wire and is therefore immutable; `dreamvm-node` commits it to
+  VM state before pooling the connection.
 - `DistServer` binds an acceptor, optionally registers it with EPMD, and
   performs the receiver side of the handshake.
 - `DistClient::with_net_ticktime` and `DistServer::with_net_ticktime` apply the

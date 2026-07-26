@@ -96,7 +96,9 @@ use dreamvm_port::PortTable;
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable, RegName};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
-use dreamvm_term::{AtomIndex, ReprView, Term, VmWireIdentity};
+use dreamvm_term::{AtomIndex, ReprView, Term};
+#[cfg(test)]
+use dreamvm_term::VmWireIdentity;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
@@ -924,6 +926,13 @@ pub struct Scheduler {
     /// because attribution records which host type ran in this slot. Read via
     /// [`Self::drive_ledger`] and exposed through `dreamvm:native_info`.
     drive_ledger: crate::drive_ledger::DriveLedger,
+
+    /// Shared active-runtime ownership for the VM identity domain.
+    ///
+    /// Declared last so the last scheduler drops its process, I/O,
+    /// environment, and native-resource state before retained identity
+    /// projections freeze at Terminal.
+    _identity_runtime_owner: dreamvm_term::VmIdentityRuntimeOwner,
 }
 
 // SAFETY: `Scheduler` is the narrow ownership boundary that can be certified
@@ -1264,6 +1273,8 @@ impl Scheduler {
         );
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
+        let identity_runtime_owner =
+            dreamvm_term::VmIdentityRuntimeOwner::new(kernel.table.identity_domain().clone());
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
@@ -1325,6 +1336,7 @@ impl Scheduler {
             defer_fiber_polls: false,
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
+            _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
         // Install the synthetic fiber module now that the atom table and module
@@ -1421,6 +1433,7 @@ impl Scheduler {
         let native_resource_domain = Arc::clone(&self.native_resource_domain);
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(false, Arc::clone(&io.sched_inbox_notify));
+        let identity_runtime_owner = self._identity_runtime_owner.clone();
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
             id,
             Arc::clone(&env.code_operations),
@@ -1483,6 +1496,7 @@ impl Scheduler {
             defer_fiber_polls: false,
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
+            _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
         sched
@@ -2344,10 +2358,10 @@ impl Scheduler {
         &self.kernel.table
     }
 
-    /// Publish the complete wire identity selected by this VM's distribution layer.
+    /// Borrow the identity domain shared by every component of this VM.
     #[doc(hidden)]
-    pub fn assign_live_identity(&self, wire: VmWireIdentity) {
-        self.kernel.assign_live_identity(wire);
+    pub fn vm_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+        self.kernel.table.identity_domain()
     }
 
     /// Capture a VM-scoped resource owner for a live process homed on this
@@ -7006,7 +7020,14 @@ mod tests {
             41,
         );
 
-        primary.assign_live_identity(wire.clone());
+        let incarnation = primary
+            .vm_identity_domain()
+            .begin_distribution_incarnation()
+            .unwrap();
+        primary
+            .vm_identity_domain()
+            .activate_distribution(&incarnation, wire.clone())
+            .unwrap();
 
         for (label, domain) in [
             ("primary retained handle", primary_handle.vm_identity_domain()),
@@ -7042,6 +7063,41 @@ mod tests {
                 && sibling.process_table().wire_node_alias().is_none(),
             "domain publication does not mutate per-table routing aliases"
         );
+    }
+
+    #[test]
+    fn only_the_last_scheduler_drop_terminalizes_the_shared_domain() {
+        let primary = make_scheduler_with_atom_table(AtomTable::default());
+        let sibling = primary.new_sibling(SchedulerId(2));
+        let retained = primary.vm_identity_domain().clone();
+        let first = VmWireIdentity::new(
+            erly_symbols::NodeName::parse("first@host").expect("valid node name"),
+            41,
+        );
+        let second = VmWireIdentity::new(
+            erly_symbols::NodeName::parse("second@host").expect("valid node name"),
+            42,
+        );
+
+        let first_incarnation = retained.begin_distribution_incarnation().unwrap();
+        retained
+            .activate_distribution(&first_incarnation, first)
+            .unwrap();
+        drop(primary);
+        retained
+            .finish_distribution_stop(first_incarnation)
+            .unwrap();
+        let second_incarnation = retained.begin_distribution_incarnation().unwrap();
+        retained
+            .activate_distribution(&second_incarnation, second.clone())
+            .unwrap();
+
+        drop(sibling);
+        assert_eq!(retained.wire_identity(), second);
+        assert!(matches!(
+            retained.finish_distribution_stop(second_incarnation),
+            Err(dreamvm_term::VmIdentityLifecycleError::Terminal)
+        ));
     }
 
     #[test]

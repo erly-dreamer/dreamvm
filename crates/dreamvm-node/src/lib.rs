@@ -87,7 +87,9 @@ pub use embed::{BeamBootErrorNodeExt, NamedNodeBootError, NamedNodeConfig, VmCon
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;
 pub use listener::{InboundListenerEvent, InboundListenerTask};
-pub use node::{DreamNode, InboundAcceptor, PeerDirection, SeedDialOutcome};
+pub use node::{
+    DreamNode, InboundAcceptor, InboundAcceptorReattachError, PeerDirection, SeedDialOutcome,
+};
 pub use runtime::{
     DistributionRuntime, DistributionWorkerDrainError, DistributionWorkerRuntimeBindError,
 };

@@ -931,7 +931,6 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::PendingDistRelationshipNoproc;
     use dreamvm_sched::{Scheduler, SchedulerSet};
-    use dreamvm_term::VmWireIdentity;
     use erly_symbols::{Atom, NodeName, Pid, Ref};
 
     use super::*;
@@ -943,20 +942,17 @@ mod tests {
     }
 
     fn runtime(primary: &Scheduler) -> DistributionRuntime {
-        let runtime = DistributionRuntime::new(
-            DreamNode::start(
-                NodeName::parse("dynamic@host").unwrap(),
-                "cookie",
-                primary.arc_atom_table(),
-            )
-            .unwrap(),
-            None,
-        );
-        primary.assign_live_identity(VmWireIdentity::new(
-            runtime.node().local_name().clone(),
-            runtime.node().node_creation(),
-        ));
-        runtime
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("dynamic@host").unwrap(),
+            "cookie",
+            primary.arc_atom_table(),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
+            primary.vm_identity_domain().clone(),
+        )
+        .unwrap();
+        node.complete_transport_activation_for_test()
+            .expect("fixture models an identity finalized by transport");
+        DistributionRuntime::new(node, None)
     }
 
     fn two_scheduler_bridge() -> (

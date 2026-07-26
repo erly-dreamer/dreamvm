@@ -83,7 +83,8 @@ async fn accept_one_initiator(
     });
 
     let (acceptor, accept_result) = acceptor.accept().await;
-    node.reattach_acceptor(acceptor);
+    node.reattach_acceptor(acceptor)
+        .expect("acceptor returns to its source node");
     let (peer_name, peer_conn) = accept_result.expect("accept must succeed");
     node.register_inbound_peer(peer_name, peer_conn)
         .await

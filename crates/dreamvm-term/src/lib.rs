@@ -147,4 +147,7 @@ pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
 pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term};
 #[doc(hidden)]
-pub use vm_identity::{VmIdentityDomain, VmWireIdentity};
+pub use vm_identity::{
+    VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError, VmIdentityRuntimeOwner,
+    VmWireIdentity,
+};

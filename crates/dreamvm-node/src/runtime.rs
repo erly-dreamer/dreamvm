@@ -527,9 +527,6 @@ impl DistributionRuntime {
     /// registered identity remain available until
     /// [`finish_shutdown`](Self::finish_shutdown). Repeated calls are harmless.
     pub async fn begin_shutdown(&mut self) {
-        if !self.accepting {
-            return;
-        }
         self.accepting = false;
         self.listener.shutdown(&mut self.node).await;
     }
@@ -548,14 +545,16 @@ impl DistributionRuntime {
     ///
     /// If [`begin_shutdown`](Self::begin_shutdown) was not called, this method
     /// performs that phase first. It then clears the node's registered identity,
-    /// disconnects every peer, and finally stops an owned EPMD task. Consuming
-    /// the runtime prevents later work from accidentally restarting its listener.
+    /// disconnects every peer, resets the VM domain to non-distributed, and
+    /// finally stops an owned EPMD task. Consuming the runtime prevents later
+    /// work from accidentally restarting its listener.
     pub async fn finish_shutdown(mut self) {
         self.begin_shutdown().await;
         self.node.stop_listening();
         for peer in self.node.nodes_connected() {
             self.node.disconnect(&peer).await;
         }
+        self.node.finish_distribution_stop();
         if let Some(epmd) = self.epmd.take() {
             epmd.shutdown().await;
         }

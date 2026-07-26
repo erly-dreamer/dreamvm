@@ -146,7 +146,9 @@ impl MeshNode {
         // Spawn it, exactly like the daemon (the handshake runs on its own task).
         let handle = tokio::spawn(acceptor.accept());
         let (acceptor, result) = handle.await.expect("accept task joins");
-        self.node.reattach_acceptor(acceptor);
+        self.node
+            .reattach_acceptor(acceptor)
+            .expect("acceptor returns to its source node");
         if let Ok((peer, conn)) = result {
             self.node
                 .register_inbound_peer(peer, conn)
@@ -411,12 +413,16 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
 
     // Reattach + fold the accepted peers in (the tiebreak fires here).
     let (a1, r1) = accept1.await.expect("accept1 joins");
-    n1.node.reattach_acceptor(a1);
+    n1.node
+        .reattach_acceptor(a1)
+        .expect("acceptor returns to n1");
     if let Ok((peer, conn)) = r1 {
         n1.node.register_inbound_peer(peer, conn).await.unwrap();
     }
     let (a2, r2) = accept2.await.expect("accept2 joins");
-    n2.node.reattach_acceptor(a2);
+    n2.node
+        .reattach_acceptor(a2)
+        .expect("acceptor returns to n2");
     if let Ok((peer, conn)) = r2 {
         n2.node.register_inbound_peer(peer, conn).await.unwrap();
     }

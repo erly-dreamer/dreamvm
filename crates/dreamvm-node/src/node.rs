@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
@@ -30,7 +30,10 @@ use dreamvm_process::{
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term};
+use dreamvm_term::{
+    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, VmIdentityDomain,
+    VmIdentityIncarnationToken, VmIdentityRuntimeOwner, VmWireIdentity,
+};
 use erly_erldist_tokio::MonitorTarget;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use futures_util::future::join_all;
@@ -285,9 +288,29 @@ struct PooledPeer {
 pub struct InboundAcceptor {
     acceptor: DistServer,
     listener: DistListenerHandle,
+    detached_admission: DetachedAdmission,
+}
+
+/// Opaque pointer identity for the coordinator which detached an acceptor.
+///
+/// Only this module can construct one. Listener-task ownership may clone it,
+/// but neither callers nor sibling modules can forge a value match.
+#[derive(Clone)]
+pub(crate) struct InboundAcceptorSource(Arc<AtomicBool>);
+
+struct DetachedAdmission(InboundAcceptorSource);
+
+impl Drop for DetachedAdmission {
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::Release);
+    }
 }
 
 impl InboundAcceptor {
+    pub(crate) fn source(&self) -> InboundAcceptorSource {
+        self.detached_admission.0.clone()
+    }
+
     /// Accept and fully handshake the next inbound peer, returning `self` so the
     /// caller can reattach it to the node.
     ///
@@ -305,6 +328,50 @@ impl InboundAcceptor {
             .await
             .map_err(Into::into);
         (self, result)
+    }
+}
+
+/// A recoverable failure to restore a detached inbound acceptor.
+///
+/// The error retains the acceptor so a caller can return it to its source
+/// coordinator without dropping the live listener or releasing the source's
+/// detached-admission fence.
+#[must_use = "recover the acceptor and return it to its source coordinator"]
+pub struct InboundAcceptorReattachError {
+    reason: NodeCoordError,
+    acceptor: Box<InboundAcceptor>,
+}
+
+impl InboundAcceptorReattachError {
+    /// Why the destination coordinator rejected the acceptor.
+    pub fn reason(&self) -> &NodeCoordError {
+        &self.reason
+    }
+
+    /// Recover both the typed reason and the still-live acceptor.
+    pub fn into_parts(self) -> (NodeCoordError, InboundAcceptor) {
+        (self.reason, *self.acceptor)
+    }
+}
+
+impl std::fmt::Debug for InboundAcceptorReattachError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InboundAcceptorReattachError")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for InboundAcceptorReattachError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.reason.fmt(formatter)
+    }
+}
+
+impl std::error::Error for InboundAcceptorReattachError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.reason)
     }
 }
 
@@ -348,6 +415,9 @@ impl InboundAcceptor {
 pub struct DreamNode {
     /// The local node name.
     local_name: NodeName,
+    /// VM identity shared with the scheduler, process table, and native
+    /// boundaries for this node.
+    identity_domain: VmIdentityDomain,
     /// Whether the first outbound peer assigns this node's identity.
     ///
     /// Dynamic nodes are hidden, do not listen, and do not register with EPMD.
@@ -613,6 +683,23 @@ pub struct DreamNode {
     /// nodedown (the TCP connection drops first) already delivers the subscriber
     /// notification via the normal `nodedown_fanout` path.
     pending_restart_fanouts: std::collections::VecDeque<PendingRestartFanout>,
+
+    /// This coordinator's non-forgeable authority for the active incarnation.
+    ///
+    /// Listener-only stop and detached accepts retain it. Only complete
+    /// distribution teardown consumes it to reset the shared VM domain.
+    identity_incarnation: Option<VmIdentityIncarnationToken>,
+
+    /// Whether listener admission is owned by an off-coordinator accept task.
+    detached_admission: Arc<AtomicBool>,
+
+    /// Active-runtime ownership for a standalone coordinator.
+    ///
+    /// Scheduler-backed assembly replaces the fresh construction domain and
+    /// drops this token; the scheduler set then owns terminalization. Declared
+    /// last so a standalone node releases transport state before freezing its
+    /// retained identity projections.
+    _identity_runtime_owner: Option<VmIdentityRuntimeOwner>,
 }
 
 impl DreamNode {
@@ -650,6 +737,48 @@ impl DreamNode {
         atom_table: Arc<AtomTable>,
         epmd_addr: SocketAddr,
     ) -> Result<Self, NodeCoordError> {
+        let identity_domain = VmIdentityDomain::new();
+        let identity_runtime_owner = VmIdentityRuntimeOwner::new(identity_domain.clone());
+        Self::with_epmd_and_identity(
+            local_name,
+            cookie,
+            atom_table,
+            epmd_addr,
+            identity_domain,
+            Some(identity_runtime_owner),
+        )
+    }
+
+    /// Start directly in an existing VM identity domain.
+    ///
+    /// Runtime assembly uses this constructor so it never creates and then
+    /// prematurely terminalizes a throwaway standalone domain.
+    #[doc(hidden)]
+    pub fn with_epmd_in_domain(
+        local_name: NodeName,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+        epmd_addr: SocketAddr,
+        identity_domain: VmIdentityDomain,
+    ) -> Result<Self, NodeCoordError> {
+        Self::with_epmd_and_identity(
+            local_name,
+            cookie,
+            atom_table,
+            epmd_addr,
+            identity_domain,
+            None,
+        )
+    }
+
+    fn with_epmd_and_identity(
+        local_name: NodeName,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+        epmd_addr: SocketAddr,
+        identity_domain: VmIdentityDomain,
+        identity_runtime_owner: Option<VmIdentityRuntimeOwner>,
+    ) -> Result<Self, NodeCoordError> {
         // The dialer carries the local identity for outbound `connect`; building
         // it also validates the cookie/name (a syntactically bad name is caught
         // here, not at first connect).
@@ -668,6 +797,7 @@ impl DreamNode {
 
         Ok(Self {
             local_name,
+            identity_domain,
             dynamic_name: false,
             cookie: cookie.to_owned(),
             atom_table,
@@ -693,6 +823,9 @@ impl DreamNode {
             epmd_module_creation: None,
             peer_creations: HashMap::new(),
             pending_restart_fanouts: std::collections::VecDeque::new(),
+            identity_incarnation: None,
+            detached_admission: Arc::new(AtomicBool::new(false)),
+            _identity_runtime_owner: identity_runtime_owner,
         })
     }
 
@@ -734,6 +867,43 @@ impl DreamNode {
         node.dynamic_name = true;
         node.published = false;
         Ok(node)
+    }
+
+    /// Start a dynamic-name client directly in an existing VM identity domain.
+    #[doc(hidden)]
+    pub fn dynamic_with_epmd_in_domain(
+        host: &str,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+        epmd_addr: SocketAddr,
+        identity_domain: VmIdentityDomain,
+    ) -> Result<Self, NodeCoordError> {
+        let local_name = format!("undefined@{host}");
+        let canonical_name = parse_node_name(&local_name)?;
+        let mut node = Self::with_epmd_in_domain(
+            canonical_name,
+            cookie,
+            Arc::clone(&atom_table),
+            epmd_addr,
+            identity_domain,
+        )?;
+        node.dialer = DistClient::dynamic_with_epmd(host, cookie, atom_table, epmd_addr)
+            .map_err(|e| NodeCoordError::InvalidNodeName {
+                name: local_name,
+                reason: e.to_string(),
+            })?
+            .with_io_accounting(Arc::clone(&node.io_accounting))
+            .with_net_ticktime(node.net_ticktime);
+        node.dynamic_name = true;
+        node.published = false;
+        Ok(node)
+    }
+
+    /// Borrow the exact VM identity domain owned by this coordinator.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
     }
 
     /// Attach the VM-owned socket-wire accounting used by distribution.
@@ -1122,10 +1292,12 @@ impl DreamNode {
     ///
     /// Returns the actual port registered with EPMD.
     ///
-    /// Calling `listen` again replaces any existing listener: the old
-    /// `DistListener` (and its EPMD registration) is dropped *before* the new
-    /// bind, so the previous registration is torn down first rather than racing
-    /// the new one.
+    /// Calling `listen` again replaces an existing listener only when the old
+    /// incarnation has no connected peers. The old `DistListener` (and its EPMD
+    /// registration) is dropped *before* the new bind. When peers remain,
+    /// re-listening returns
+    /// [`NodeCoordError::ListenerRebindWithActivePeers`] instead of assigning
+    /// those peers a different local creation.
     ///
     /// # OTP citation
     ///
@@ -1135,6 +1307,11 @@ impl DreamNode {
         if self.dynamic_name {
             return Err(NodeCoordError::DynamicNodeCannotListen);
         }
+        // Fence and release an incarnation this coordinator already owns, then
+        // reserve the next one before any bind or registrar side effect. A
+        // second coordinator sharing the VM domain therefore fails here
+        // without disturbing the incumbent listener or identity.
+        let incarnation = self.prepare_listener_replacement()?;
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_listen` picks the listen
         // port via `EpmdMod:listen_port_please/2`, binds, then registers via
         // `EpmdMod:register_node(Name, Port, Family)` instead of contacting
@@ -1144,13 +1321,8 @@ impl DreamNode {
         // EPMD-less bypass and takes precedence (it never contacts `epmd`, so no
         // epmd_module callback applies).
         if self.uses_custom_epmd_module() && self.erl_dist_port.is_none() {
-            return self.listen_via_epmd_module(listen_addr).await;
+            return self.listen_via_epmd_module(listen_addr, incarnation).await;
         }
-
-        // Tear down any prior listener + its EPMD registration before binding the
-        // new one, so we never momentarily hold two registrations for the same
-        // name. Dropping the old `DistListener` closes its registration socket.
-        self.stop_listening();
 
         let mut server = DistServer::with_epmd(
             self.local_name.as_str(),
@@ -1180,7 +1352,7 @@ impl DreamNode {
         };
 
         let creation = listener.creation();
-        Ok(self.install_bound_listener(server, listener, creation))
+        self.install_bound_listener(server, listener, creation, incarnation)
     }
 
     /// Publish one fully finalized listener identity to the node coordinator.
@@ -1193,15 +1365,45 @@ impl DreamNode {
         server: DistServer,
         mut listener: DistListenerHandle,
         final_creation: u32,
-    ) -> u16 {
+        incarnation: VmIdentityIncarnationToken,
+    ) -> Result<u16, NodeCoordError> {
+        // This is the static activation commit point. The complete domain
+        // snapshot becomes visible before the finalized listener can be
+        // detached or accept a peer, and every operation after the transition
+        // is an infallible field publication.
+        self.identity_domain.activate_distribution(
+            &incarnation,
+            VmWireIdentity::new(self.local_name.clone(), final_creation),
+        )?;
         listener.set_creation(final_creation);
         self.dialer.set_creation(final_creation);
         self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, final_creation));
+        self.identity_incarnation = Some(incarnation);
 
         let port = listener.epmd_registered_port();
         self.acceptor = Some(server);
         self.listener = Some(listener);
-        port
+        Ok(port)
+    }
+
+    /// Complete a test fixture whose transport has already finalized identity.
+    ///
+    /// This deliberately exercises the real domain reservation and exact-token
+    /// activation path, then retains that token beside the matching coordinator
+    /// identity. It does not manufacture scheduler authority or model listener
+    /// ownership; production activation remains owned by the completed
+    /// transport paths.
+    #[cfg(test)]
+    pub(crate) fn complete_transport_activation_for_test(&mut self) -> Result<(), NodeCoordError> {
+        let incarnation = self.identity_domain.begin_distribution_incarnation()?;
+        let final_creation = self.dialer.local_creation();
+        self.identity_domain.activate_distribution(
+            &incarnation,
+            VmWireIdentity::new(self.local_name.clone(), final_creation),
+        )?;
+        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, final_creation));
+        self.identity_incarnation = Some(incarnation);
+        Ok(())
     }
 
     /// Apply one `epmd_module` BEAM callback across the native-callback boundary,
@@ -1256,6 +1458,7 @@ impl DreamNode {
     async fn listen_via_epmd_module(
         &mut self,
         listen_addr: SocketAddr,
+        incarnation: VmIdentityIncarnationToken,
     ) -> Result<u16, NodeCoordError> {
         let module = self.effective_epmd_module().to_owned();
         let handle = self.native_callback.clone().ok_or_else(|| {
@@ -1302,9 +1505,6 @@ impl DreamNode {
             ListenPort::Ephemeral => 0,
         };
 
-        // Tear down any prior listener before binding the new one.
-        self.stop_listening();
-
         let mut server = DistServer::with_epmd(
             self.local_name.as_str(),
             &self.cookie,
@@ -1349,8 +1549,9 @@ impl DreamNode {
         // Preserve the custom registrar's assigned value for `node_creation`,
         // then publish it through the same pre-accept finalization path used by
         // the default EPMD and fixed-port modes.
+        let port = self.install_bound_listener(server, listener, creation, incarnation)?;
         self.epmd_module_creation = Some(creation);
-        Ok(self.install_bound_listener(server, listener, creation))
+        Ok(port)
     }
 
     /// The custom-`epmd_module` connect path: apply the module's BEAM callbacks
@@ -1363,6 +1564,7 @@ impl DreamNode {
     async fn connect_via_epmd_module(
         &mut self,
         peer_node: &NodeName,
+        incarnation: Option<VmIdentityIncarnationToken>,
     ) -> Result<(), NodeCoordError> {
         let module = self.effective_epmd_module().to_owned();
         let handle = self.native_callback.clone().ok_or_else(|| {
@@ -1421,7 +1623,7 @@ impl DreamNode {
                 reason: e.to_string(),
             })?;
 
-        self.adopt_dynamic_identity(&conn)?;
+        self.adopt_dynamic_identity(&conn, incarnation)?;
 
         if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
@@ -1648,11 +1850,49 @@ impl DreamNode {
         self.listener = None;
         self.acceptor = None;
         self.registered_identity = None;
-        // A re-listen re-runs the custom epmd_module's register_node/3, which
-        // re-assigns the creation; drop the stale adopted value so a node between
-        // listens reports creation 0 (a non-distributed node), matching the
-        // registered_identity reset above.
+        // A re-listen re-runs the custom epmd_module's register_node/3. Drop
+        // only that listener-local cache here; the VM identity domain remains
+        // on the old incarnation until the complete distribution owner has
+        // fenced peers and calls finish_distribution_stop.
         self.epmd_module_creation = None;
+    }
+
+    /// Prepare a fresh listener incarnation without rebinding live peers.
+    fn prepare_listener_replacement(
+        &mut self,
+    ) -> Result<VmIdentityIncarnationToken, NodeCoordError> {
+        if self.detached_admission.load(Ordering::Acquire) {
+            return Err(NodeCoordError::ListenerRebindWithDetachedAdmission);
+        }
+        if !self.pool.is_empty() {
+            return Err(NodeCoordError::ListenerRebindWithActivePeers {
+                connected_peers: self.pool.len(),
+            });
+        }
+        self.stop_listening();
+        if let Some(incarnation) = self.identity_incarnation.take() {
+            self.identity_domain.finish_distribution_stop(incarnation)?;
+        }
+        self.identity_domain
+            .begin_distribution_incarnation()
+            .map_err(Into::into)
+    }
+
+    /// Reset the shared domain after listener and peer ownership is fully down.
+    pub(crate) fn finish_distribution_stop(&mut self) {
+        assert!(
+            !self.detached_admission.load(Ordering::Acquire),
+            "distribution runtime must join detached admission before identity reset"
+        );
+        assert!(
+            self.pool.is_empty(),
+            "distribution runtime must close peers before identity reset"
+        );
+        if let Some(incarnation) = self.identity_incarnation.take() {
+            self.identity_domain
+                .finish_distribution_stop(incarnation)
+                .expect("distribution runtime must stop before VM terminalization");
+        }
     }
 
     /// Close the dist listener for drain: stop accepting new inbound
@@ -1723,7 +1963,19 @@ impl DreamNode {
     /// task and folds the established connection back into the coordinator.
     pub fn detach_acceptor(&mut self) -> Option<InboundAcceptor> {
         match (self.acceptor.take(), self.listener.take()) {
-            (Some(acceptor), Some(listener)) => Some(InboundAcceptor { acceptor, listener }),
+            (Some(acceptor), Some(listener)) => {
+                assert!(
+                    !self.detached_admission.swap(true, Ordering::AcqRel),
+                    "only one acceptor can own detached listener admission"
+                );
+                Some(InboundAcceptor {
+                    acceptor,
+                    listener,
+                    detached_admission: DetachedAdmission(InboundAcceptorSource(Arc::clone(
+                        &self.detached_admission,
+                    ))),
+                })
+            }
             // Not both present: put back whatever we took so state is unchanged.
             (acceptor, listener) => {
                 self.acceptor = acceptor;
@@ -1736,12 +1988,38 @@ impl DreamNode {
     /// Restore the acceptor + listener detached by [`detach_acceptor`](Self::detach_acceptor).
     ///
     /// Returns the parts to the node so the next iteration can accept again.
+    /// An acceptor is bound to the exact coordinator which detached it.
+    /// Offering it to another node returns a recoverable
+    /// [`InboundAcceptorReattachError`](crate::InboundAcceptorReattachError):
+    /// the destination is unchanged and the error retains the live acceptor,
+    /// including its source admission fence.
+    ///
     /// The caller must not restore a listener after it has independently called
     /// [`stop_listening`](Self::stop_listening). [`crate::InboundListenerTask`]
     /// enforces that ordering for the standard runtime path.
-    pub fn reattach_acceptor(&mut self, acceptor: InboundAcceptor) {
-        self.acceptor = Some(acceptor.acceptor);
-        self.listener = Some(acceptor.listener);
+    pub fn reattach_acceptor(
+        &mut self,
+        acceptor: InboundAcceptor,
+    ) -> Result<(), InboundAcceptorReattachError> {
+        if !self.owns_acceptor_source(&acceptor.source()) {
+            return Err(InboundAcceptorReattachError {
+                reason: NodeCoordError::ForeignInboundAcceptor,
+                acceptor: Box::new(acceptor),
+            });
+        }
+        let InboundAcceptor {
+            acceptor,
+            listener,
+            detached_admission,
+        } = acceptor;
+        self.acceptor = Some(acceptor);
+        self.listener = Some(listener);
+        drop(detached_admission);
+        Ok(())
+    }
+
+    pub(crate) fn owns_acceptor_source(&self, source: &InboundAcceptorSource) -> bool {
+        Arc::ptr_eq(&self.detached_admission, &source.0)
     }
 
     /// Whether a detached listener still belongs to this node incarnation.
@@ -1993,6 +2271,11 @@ impl DreamNode {
     /// `dist_util`'s `handshake_we_started/1`: initiator side of the dist
     /// handshake.
     pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), NodeCoordError> {
+        let incarnation = if self.dynamic_name && self.registered_identity.is_none() {
+            Some(self.identity_domain.begin_distribution_incarnation()?)
+        } else {
+            None
+        };
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_setup` resolves the
         // peer's address + port via `EpmdMod:address_please/3` + `port_please/2`
         // instead of contacting `epmd`. DREAM applies those BEAM callbacks
@@ -2000,7 +2283,7 @@ impl DreamNode {
         // `epmd` `port_please`. `ERL_DIST_PORT` bypasses `epmd` entirely and
         // takes precedence.
         if self.uses_custom_epmd_module() && self.erl_dist_port.is_none() {
-            return self.connect_via_epmd_module(peer_node).await;
+            return self.connect_via_epmd_module(peer_node, incarnation).await;
         }
 
         // ERL_DIST_PORT mode: skip EPMD and connect directly to peer_host:port.
@@ -2035,7 +2318,7 @@ impl DreamNode {
             reason: e.to_string(),
         })?;
 
-        self.adopt_dynamic_identity(&conn)?;
+        self.adopt_dynamic_identity(&conn, incarnation)?;
 
         if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
@@ -2048,10 +2331,16 @@ impl DreamNode {
     }
 
     /// Adopt the local identity returned by the naming peer.
-    fn adopt_dynamic_identity(&mut self, conn: &PeerConnection) -> Result<(), NodeCoordError> {
+    fn adopt_dynamic_identity(
+        &mut self,
+        conn: &PeerConnection,
+        incarnation: Option<VmIdentityIncarnationToken>,
+    ) -> Result<(), NodeCoordError> {
         if !self.dynamic_name || self.registered_identity.is_some() {
             return Ok(());
         }
+        let incarnation = incarnation
+            .expect("an unassigned dynamic coordinator reserves its incarnation before dialing");
         let local_atom = conn
             .local_node
             .as_ref()
@@ -2064,10 +2353,21 @@ impl DreamNode {
                 name: local_atom.as_str().to_owned(),
                 reason: e.to_string(),
             })?;
+        // The erly NameMe handshake is the irreversible assignment in A0. It
+        // has already sent this exact name/creation to the peer; adopt that
+        // immutable result before the connection enters the pool, can route,
+        // or becomes visible to BEAM-side observers. ADR 0040's later
+        // collision slice will add the pre-challenge selection seam rather
+        // than mutating this value after the handshake.
+        self.identity_domain.activate_distribution(
+            &incarnation,
+            VmWireIdentity::new(assigned.clone(), conn.local_creation),
+        )?;
         self.local_name = assigned.clone();
         self.registered_identity = Some(LocalNodeIdentity::new(&assigned, conn.local_creation));
         self.dialer
             .adopt_dynamic_identity(assigned, conn.local_creation);
+        self.identity_incarnation = Some(incarnation);
         Ok(())
     }
 
@@ -3979,7 +4279,7 @@ mod tests {
     use dreamvm_process::{
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
-    use dreamvm_term::ReprView;
+    use dreamvm_term::{ReprView, VmIdentityDomain, VmIdentityLifecycleError};
     use erly_etf::Term as EtfTerm;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
@@ -4041,6 +4341,15 @@ mod tests {
         };
         assert_eq!(resolved.creation(), creation);
         assert!(node.acceptor.is_some());
+        assert_eq!(
+            node.identity_domain.wire_identity().node(),
+            &node.local_name
+        );
+        assert_eq!(
+            node.identity_domain.wire_identity().creation(),
+            creation,
+            "the domain commits before the finalized listener is observable"
+        );
     }
 
     fn spawn_pid(table: &mut ProcessTable) -> ErlPid {
@@ -4206,6 +4515,117 @@ mod tests {
             .await
             .expect("EPMD-registered listener");
 
+        assert_bound_identity_alignment(&node);
+    }
+
+    #[tokio::test]
+    async fn relisten_without_peers_completes_the_old_incarnation_first() {
+        let daemon = EpmdGuard::start();
+        let at = atom_table();
+        let mut node = DreamNode::with_epmd(
+            node_name("dream_relisten@127.0.0.1"),
+            "testcookie",
+            at,
+            daemon.addr(),
+        )
+        .expect("valid node");
+        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("first listener");
+
+        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("peer-free re-listen performs a complete identity reset");
+        assert_bound_identity_alignment(&node);
+
+        node.stop_listening();
+        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("explicit listener stop retains enough lifecycle state to reset");
+        assert_bound_identity_alignment(&node);
+    }
+
+    #[tokio::test]
+    async fn second_coordinator_cannot_reset_an_incumbent_shared_domain() {
+        let at = atom_table();
+        let domain = VmIdentityDomain::new();
+        let reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve incumbent port");
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+
+        let mut incumbent = DreamNode::with_epmd_in_domain(
+            node_name("incumbent@127.0.0.1"),
+            "testcookie",
+            Arc::clone(&at),
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            domain.clone(),
+        )
+        .unwrap()
+        .with_erl_dist_port(Some(port));
+        incumbent
+            .listen(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .expect("incumbent listens");
+        let active = domain.wire_identity();
+        let active_port = incumbent.listen_port();
+
+        let mut challenger = DreamNode::with_epmd_in_domain(
+            node_name("challenger@127.0.0.1"),
+            "testcookie",
+            at,
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            domain.clone(),
+        )
+        .unwrap()
+        .with_erl_dist_port(Some(0));
+        assert!(matches!(
+            challenger
+                .listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await,
+            Err(NodeCoordError::IdentityLifecycle(
+                VmIdentityLifecycleError::DistributionIncarnationOwned { .. }
+            ))
+        ));
+        assert_eq!(domain.wire_identity(), active);
+        assert_eq!(incumbent.listen_port(), active_port);
+        let detached = incumbent
+            .detach_acceptor()
+            .expect("incumbent admission remains intact");
+        incumbent
+            .reattach_acceptor(detached)
+            .expect("acceptor returns to the incumbent coordinator");
+    }
+
+    #[tokio::test]
+    async fn failed_bind_releases_the_unpublished_incarnation_reservation() {
+        let at = atom_table();
+        let domain = VmIdentityDomain::new();
+        let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve occupied port");
+        let port = occupied.local_addr().unwrap().port();
+        let mut node = DreamNode::with_epmd_in_domain(
+            node_name("bind_retry@127.0.0.1"),
+            "testcookie",
+            at,
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            domain.clone(),
+        )
+        .unwrap()
+        .with_erl_dist_port(Some(port));
+
+        assert!(
+            node.listen(SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .is_err()
+        );
+        assert_eq!(domain.wire_identity().node().as_str(), "nonode@nohost");
+        assert_eq!(domain.wire_identity().creation(), 0);
+
+        drop(occupied);
+        node.listen(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .expect("failed bind rolls its reservation back for retry");
         assert_bound_identity_alignment(&node);
     }
 

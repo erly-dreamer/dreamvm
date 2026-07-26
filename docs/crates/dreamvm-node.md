@@ -110,12 +110,14 @@ Empty cookies and unsupported tick times are rejected before the service opens
 a listener or installs `net_kernel`. Invalid text cannot enter the config until
 the caller successfully constructs a `NodeName`.
 
-The service factory validates configuration, acquires EPMD, listens, seeds the
-VM-local name/cookie/creation registries, installs `net_kernel`, and then
-atomically publishes the registered node/creation through the VM identity
-domain before the queued registration can run. This matches static OTP
-distribution startup: application callbacks and host handles retained before
-service activation observe the same complete final node identity. If
+The service factory constructs the coordinator directly in the scheduler's VM
+identity domain, validates configuration, acquires EPMD, and listens. Listener
+finalization atomically publishes the registered node/creation before the
+listener can accept or the factory installs `net_kernel`; the remaining
+VM-local registries are seeded before its queued registration can run. This
+matches static OTP distribution startup: application callbacks and host
+handles retained before service activation observe the same complete final
+node identity. If
 application boot subsequently fails, host-runtime invokes the service abort
 path and waits for listener and owned-EPMD release before returning the boot
 error.
@@ -259,7 +261,11 @@ address, primarily for a private EPMD instance or test environment.
 `DreamNode::start_dynamic` constructs a hidden, outbound-only node whose first
 peer assigns its name and creation through OTP's NameMe handshake. Dynamic
 nodes cannot listen or register with EPMD. The mode is primarily the building
-block for an unnamed `erl -remsh` client.
+block for an unnamed `erl -remsh` client. The handshake result is irreversible:
+the coordinator commits that exact returned name and creation to the VM domain
+before inserting the connection into its pool or making it routable. The later
+ADR 0040 collision slice must therefore select any replacement creation before
+the handshake challenge, not mutate an established connection afterward.
 
 Configure the node before listening or connecting:
 
@@ -298,7 +304,27 @@ process or memory isolation.
 
 `listen` binds the configured transport and establishes the node's registered
 identity. The default path registers the port with EPMD. Fixed-port mode skips
-EPMD. A custom `epmd_module` supplies registration and port-selection callbacks.
+EPMD. A custom `epmd_module` supplies registration and port-selection
+callbacks. Static activation commits the exact registered identity to the
+shared VM domain before the finalized listener can be detached or accept its
+first peer. Re-listening first tears down the old listener and resets that
+incarnation only when no peers remain; with a live peer it returns
+`ListenerRebindWithActivePeers`.
+
+Each coordinator retains a non-cloneable incarnation token from reservation
+through complete stop. A fresh coordinator sharing an already-distributed VM
+domain cannot reset or claim the incumbent even when it presents the same
+wire identity. A detached accept task also owns admission for the incumbent;
+re-listening returns `ListenerRebindWithDetachedAdmission` until that task is
+cancelled or settled. The detached acceptor and its task carry an opaque
+pointer identity for the exact coordinator which detached them. Restoring or
+settling against another `DreamNode` returns a typed
+`ForeignInboundAcceptor` rejection without changing the destination or
+releasing the source fence; low-level callers recover the still-live acceptor
+from `InboundAcceptorReattachError` and return it to its source. Peer-free
+re-listen first closes and fences admission, consumes the old token, and only
+then reserves and binds the next incarnation. A failed pre-publication bind
+drops its reservation, allowing a clean retry.
 
 Inbound connections can be handled in four ways:
 
@@ -318,7 +344,9 @@ cached identity available for a graceful scheduler drain.
 
 `close_dist_listener` stops new inbound connections while retaining the
 registered identity for existing peers during drain. `stop_listening` also
-clears that identity.
+clears the coordinator's listener-local identity cache, but it does not reset
+the VM domain. Only complete runtime shutdown resets the domain, after peers
+and their old-incarnation work are down.
 
 ### Runtime composition and teardown
 
@@ -338,7 +366,11 @@ Shutdown is split at the scheduler boundary. `begin_shutdown` cancels and
 joins the listener task while preserving existing peers and the registered
 identity. The surrounding runtime then drains applications and scheduler work.
 `finish_shutdown` clears the identity, disconnects peers, and shuts down EPMD
-last. Separate compositions do not share task, peer, listener, or EPMD
+last. It consumes the coordinator's incarnation token only after detached
+admission has been joined and the peer pool is empty. Abrupt coordinator drop
+does not use token destruction as an implicit reset; it leaves the identity
+fail-closed for the VM owner to terminalize. Separate compositions do not share
+task, peer, listener, or EPMD
 ownership unless the caller deliberately supplies a shared external service.
 
 ### Peers and reconnects

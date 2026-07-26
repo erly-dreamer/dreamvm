@@ -222,7 +222,8 @@ impl TargetNode {
                     return Err("acceptor timed out waiting for the initiator dial".to_string());
                 }
             };
-        node.reattach_acceptor(acceptor);
+        node.reattach_acceptor(acceptor)
+            .expect("acceptor returns to its source node");
 
         // A transient dial/handshake `Err` on either side is the retryable case;
         // a task *panic* is a genuine invariant violation and still propagates.

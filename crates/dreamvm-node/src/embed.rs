@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::SyncSender;
 
 use dreamvm_host_runtime::{VmConfig, install_net_kernel_host, runtime_assembly};
-use dreamvm_term::{AtomIndex, VmWireIdentity};
+use dreamvm_term::AtomIndex;
 use erly_symbols::{Atom, NodeName};
 
 use crate::runtime::DistributionControl;
@@ -231,11 +231,12 @@ fn build_named_node(
     runtime.block_on(async move {
         let epmd = EpmdLease::start(config.epmd_strategy, config.epmd_address).await?;
         let epmd_address = epmd.address();
-        let mut node = match DreamNode::with_epmd(
+        let mut node = match DreamNode::with_epmd_in_domain(
             config.name.clone(),
             &config.cookie,
             scheduler.arc_atom_table(),
             epmd_address,
+            scheduler.vm_identity_domain().clone(),
         ) {
             Ok(node) => node
                 .with_io_accounting(scheduler.io_accounting())
@@ -271,17 +272,18 @@ fn build_named_node(
             .process_table_mut()
             .set_wire_node_alias(node_name.clone());
 
-        install_net_kernel_host(
+        if let Err(error) = install_net_kernel_host(
             scheduler,
             node_name.clone(),
             net_ticktime,
             config.longnames,
             runtime,
-        )?;
-        // Host installation is the last recoverable activation step. Publish
-        // the complete domain snapshot only after it succeeds, before run_one
-        // makes the queued registration observable.
-        scheduler.assign_live_identity(VmWireIdentity::new(canonical_name.clone(), creation));
+        ) {
+            node.stop_listening();
+            node.finish_distribution_stop();
+            epmd.shutdown().await;
+            return Err(NamedNodeBootError::ProcessLimit(error));
+        }
         // Settle the host's registration before an application callback can
         // resolve `whereis(net_kernel)`.
         let _ = scheduler.run_one();

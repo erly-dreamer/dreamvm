@@ -66,7 +66,10 @@ the domain's atomic node/creation snapshot, while the reply view uses its
 opaque same-VM identity. These are two views of one capability rather than
 parallel registries or allocation tokens. Distribution owners can publish only
 a complete `VmWireIdentity`; the substrate exposes no name-only domain
-mutation that could retain a creation from another incarnation.
+mutation that could retain a creation from another incarnation. Its typed
+transition rejects rebinding while an old incarnation remains active, and only
+the complete distribution-stop owner may return it to the non-distributed
+snapshot.
 
 The `HostOp` surface covers:
 

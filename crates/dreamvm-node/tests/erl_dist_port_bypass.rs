@@ -308,7 +308,8 @@ async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
         .detach_acceptor()
         .expect("node is listening, so the acceptor detaches");
     let (acceptor, accepted) = acceptor.accept().await;
-    node.reattach_acceptor(acceptor);
+    node.reattach_acceptor(acceptor)
+        .expect("acceptor returns to its source node");
     let (peer_node, conn) =
         accepted.expect("serve-loop accept must complete the epmd-less handshake");
     assert_eq!(

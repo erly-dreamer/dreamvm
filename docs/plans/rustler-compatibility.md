@@ -315,14 +315,26 @@ whose status is owned by their own plans.
         owner. Pre-existing primary and sibling handles observe that shared
         snapshot, and production exposes no name-only domain mutation. This
         substep certifies start-time publication; the following substep closes
-        the on-demand stop/restart owner. Collision leases, terminal state, and
-        wrapper provenance remain open.
+        the on-demand stop/restart owner. Collision leases and wrapper
+        provenance remain open.
       - [x] Reset the complete wire snapshot to
         `nonode@nohost`/creation `0` after the on-demand owner has closed
         ingress, quiesced workers, reported peer node-down, and cleared every
         scheduler-local wire alias. Same-name restart publishes a fresh
-        snapshot before reactivating those workers. Collision leases, terminal
-        state, and wrapper provenance remain open.
+        snapshot before reactivating those workers. Collision leases and
+        wrapper provenance remain open.
+      - [x] Replace unrestricted snapshot mutation with typed
+        non-distributed/distributed/terminal transitions. Static listeners
+        commit before accept, a dynamic NameMe client adopts the exact
+        irreversible handshake result before pool/routing visibility,
+        and a non-forgeable non-cloneable coordinator token is the only reset
+        authority for that exact incarnation. Listener-only close preserves the
+        domain; re-listen rejects live peers and detached admission; a second
+        coordinator cannot reset an incumbent shared domain; failed
+        pre-publication binds release their reservation. All runtime-owner
+        acquisitions for one domain share one last-drop group, and the last
+        scheduler owner terminalizes retained projections. This does not claim
+        the still-open collision registry/lease or wrapper provenance work.
     - [ ] Avoid every live external node/creation collision during activation
       and retain a terminal collision lease while outliving values remain
       encodable.

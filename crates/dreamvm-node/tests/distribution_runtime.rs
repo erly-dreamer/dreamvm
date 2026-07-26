@@ -29,6 +29,10 @@ async fn shutdown_keeps_peers_for_the_drain_then_closes_peers_before_epmd() {
         .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
         .expect("listen and register runtime owner");
+    let retained_identity = node.identity_domain().clone();
+    let live_identity = retained_identity.wire_identity();
+    assert_eq!(live_identity.node().as_str(), "runtime_owner@127.0.0.1");
+    assert_ne!(live_identity.creation(), 0);
     let mut runtime = DistributionRuntime::new(node, Some(epmd));
 
     assert!(runtime.service_listener().await.is_none());
@@ -67,6 +71,19 @@ async fn shutdown_keeps_peers_for_the_drain_then_closes_peers_before_epmd() {
     );
 
     runtime.finish_shutdown().await;
+    assert_eq!(
+        retained_identity.wire_identity().node().as_str(),
+        "nonode@nohost",
+        "full runtime stop resets the domain after peer teardown"
+    );
+    assert_eq!(retained_identity.wire_identity().creation(), 0);
+    assert!(
+        matches!(
+            retained_identity.begin_distribution_incarnation(),
+            Err(dreamvm_term::VmIdentityLifecycleError::Terminal)
+        ),
+        "dropping the standalone runtime owner freezes the stopped snapshot"
+    );
 
     let peer_closed = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -163,6 +180,33 @@ async fn shutting_down_one_runtime_does_not_disturb_an_isolated_sibling() {
     ));
     let _peer = peer.await.expect("peer task does not panic");
     runtime_b.finish_shutdown().await;
+}
+
+#[tokio::test]
+async fn full_stop_joins_an_aborted_detached_listener_before_identity_reset() {
+    let epmd = EpmdLease::start(
+        EpmdStrategy::Embedded,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    )
+    .await
+    .expect("start private EPMD");
+    let mut node = configured_node("aborted_listener@127.0.0.1", epmd.address());
+    node.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("listen and register runtime owner");
+    let retained_identity = node.identity_domain().clone();
+    let mut runtime = DistributionRuntime::new(node, Some(epmd));
+    assert!(runtime.service_listener().await.is_none());
+    assert!(runtime.listener_is_running());
+
+    runtime.abort_listener();
+    runtime.finish_shutdown().await;
+
+    assert_eq!(
+        retained_identity.wire_identity().node().as_str(),
+        "nonode@nohost"
+    );
+    assert_eq!(retained_identity.wire_identity().creation(), 0);
 }
 
 fn configured_node(name: &str, epmd_address: SocketAddr) -> DreamNode {

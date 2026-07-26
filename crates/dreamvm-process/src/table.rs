@@ -97,7 +97,7 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
     )
 }
 use dreamvm_term::{
-    AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term, VmIdentityDomain, VmWireIdentity,
+    AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term, VmIdentityDomain,
 };
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -2432,10 +2432,12 @@ impl ProcessTable {
         }
     }
 
-    fn domain_for_pid_generator(pid_gen: &PidGenerator) -> VmIdentityDomain {
-        let node = erly_symbols::NodeName::parse(pid_gen.node().as_str())
-            .expect("a pid generator's node atom is always a validated node name");
-        VmIdentityDomain::with_wire_identity(VmWireIdentity::new(node, pid_gen.creation()))
+    fn domain_for_pid_generator(_pid_gen: &PidGenerator) -> VmIdentityDomain {
+        // The pid generator's canonical storage node remains independent until
+        // ADR 0040's Internal wrapper cut. The VM identity domain itself always
+        // begins in the non-distributed state and is activated only by the
+        // transport lifecycle owner.
+        VmIdentityDomain::new()
     }
 
     /// Set the maximum process count (from `+P` / `configure_vm_flags`).

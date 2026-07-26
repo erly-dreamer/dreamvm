@@ -304,12 +304,18 @@ VM-visible name and creation, releases EPMD, and returns the worker owner to
 `ok`; a later start creates a fresh runtime and host. A statically named live
 node returns `{error, not_allowed}`, while a dormant owner returns
 `{error, not_found}`. At `+S 1:1` no worker bridge exists; the primary performs
-the same lifecycle directly.
+the same lifecycle directly. Static configured boot, embedded named boot, and
+on-demand boot all inject the scheduler set's identity domain into
+`DreamNode`; no CLI-side publication step can race the node coordinator's
+listener commit.
 
 Listener shutdown is the stop transaction's irreversible commit point. A
 later bridge or ownership failure fails the VM closed rather than resuming
 BEAM code with a partial identity. Final process shutdown uses the same
-quiescence and drain but returns workers to `Terminal`, not `Dormant`.
+quiescence and drain but returns workers to `Terminal`, not `Dormant`. The
+shared VM identity becomes terminal only when the final scheduler owner is
+released. Retained identity projections keep the last complete snapshot, but
+cannot reactivate distribution.
 
 Locally minted identities retain their internal `nonode@nohost` stamp for
 process routing; `node/1`, ETF serialization, and the distribution encoder

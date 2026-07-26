@@ -84,7 +84,12 @@ their helper process; no table allocates a private token and replaces it after
 construction. Distribution activation publishes one complete node/creation
 snapshot through that shared domain, so handles retained from every scheduler
 observe the same incarnation without per-scheduler mutation. The handle
-retains identity state, not a scheduler or registry.
+retains identity state, not a scheduler or registry. A separate shared
+runtime-owner token follows scheduler-set lifetime: dropping one sibling does
+not freeze the domain, while dropping the final scheduler terminalizes it
+after scheduler-owned state is released. Retained projections can still read
+that final complete identity, but no later distribution transition can mutate
+it.
 
 Environment construction takes the immutable cost overlay retained by the
 stateless BIF table and uses that same value to build the process and

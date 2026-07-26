@@ -4299,8 +4299,8 @@ mod detached_reply_tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_messaging::{Delivery, KernelMask, ReplyScope, classify_scoped};
-    use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, QueryHandle};
-    use dreamvm_term::VmWireIdentity;
+    use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, LiveNodeIdentity, QueryHandle};
+    use dreamvm_term::{VmIdentityDomain, VmWireIdentity};
 
     fn fixture() -> (
         Node,
@@ -4312,18 +4312,19 @@ mod detached_reply_tests {
         let node_name = Atom::known("reply_test@localhost");
         let caller = Pid::new(node_name.clone(), 1, 0, 0);
         let target = Pid::new(node_name.clone(), 2, 0, 0);
-        let scope = ReplyScope::new();
         let wire = VmWireIdentity::new(
             erly_symbols::NodeName::parse(node_name.as_str()).expect("valid node name"),
             caller.creation(),
         );
+        let domain = VmIdentityDomain::with_wire_identity(wire);
+        let scope = ReplyScope::from_domain(domain.clone());
         let (ingress, ingress_rx) = tokio::sync::mpsc::channel(1);
         let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();
-        let eval = EvalHandle::new(
+        let eval = EvalHandle::with_live_node(
             ingress.clone(),
             cleanup,
             EvalPending::default(),
-            wire,
+            LiveNodeIdentity::from_domain(domain),
             caller,
             Arc::new(tokio::sync::Notify::new()),
             scope.clone(),

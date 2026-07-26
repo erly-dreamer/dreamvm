@@ -53,6 +53,30 @@ pub enum NodeCoordError {
     #[error("a dynamic-name node cannot listen for inbound connections")]
     DynamicNodeCannotListen,
 
+    /// A listener replacement was attempted while the old distribution
+    /// incarnation still has connected peers.
+    #[error(
+        "cannot replace the distribution listener while {connected_peers} peer connection(s) \
+         still belong to the active incarnation"
+    )]
+    ListenerRebindWithActivePeers {
+        /// Number of peer connections which must be torn down first.
+        connected_peers: usize,
+    },
+
+    /// A listener replacement was attempted while admission for the old
+    /// incarnation was detached into an accept task.
+    #[error(
+        "cannot replace the distribution listener while an accept task still owns \
+         admission for the active incarnation"
+    )]
+    ListenerRebindWithDetachedAdmission,
+
+    /// A detached inbound acceptor was offered to a coordinator other than
+    /// the one which detached it.
+    #[error("the inbound acceptor belongs to a different node coordinator")]
+    ForeignInboundAcceptor,
+
     /// A custom `epmd_module` was configured without the callback handle needed
     /// to execute its BEAM callbacks.
     ///
@@ -102,6 +126,10 @@ pub enum NodeCoordError {
         /// A rendering of the offending result term (or failure reason).
         reason: String,
     },
+
+    /// The VM identity domain rejected a distribution lifecycle transition.
+    #[error("distribution identity lifecycle rejected the operation: {0}")]
+    IdentityLifecycle(#[from] dreamvm_term::VmIdentityLifecycleError),
 
     /// A distribution transport error propagated up from `DistClient`.
     #[error("distribution transport error: {0}")]

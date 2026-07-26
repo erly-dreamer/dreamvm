@@ -29,7 +29,7 @@ use dreamvm_process::{
     ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
-#[cfg(any(feature = "beam", test))]
+#[cfg(test)]
 use dreamvm_term::VmWireIdentity;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
@@ -230,13 +230,6 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
         }
-    }
-
-    /// Publish the complete wire identity selected by this VM's distribution layer.
-    #[doc(hidden)]
-    #[cfg(any(feature = "beam", test))]
-    pub(crate) fn assign_live_identity(&self, wire: VmWireIdentity) {
-        self.live_node.assign(wire);
     }
 
     /// Install the collection accounting shared by every scheduler in this VM.
@@ -2951,7 +2944,19 @@ mod tests {
                 .vm_identity_domain()
                 .same_vm(kernel.reply_scope().domain())
         );
-        kernel.assign_live_identity(VmWireIdentity::new(assigned.clone(), creation));
+        let incarnation = kernel
+            .table
+            .identity_domain()
+            .begin_distribution_incarnation()
+            .unwrap();
+        kernel
+            .table
+            .identity_domain()
+            .activate_distribution(
+                &incarnation,
+                VmWireIdentity::new(assigned.clone(), creation),
+            )
+            .unwrap();
         let after = kernel.eval_handle();
 
         assert!(

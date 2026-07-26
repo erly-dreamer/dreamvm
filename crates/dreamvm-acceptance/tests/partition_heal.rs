@@ -113,7 +113,9 @@ impl MeshNode {
         };
         let handle = tokio::spawn(acceptor.accept());
         let (acceptor, result) = handle.await.expect("accept task joins");
-        self.node.reattach_acceptor(acceptor);
+        self.node
+            .reattach_acceptor(acceptor)
+            .expect("acceptor returns to its source node");
         if let Ok((peer, conn)) = result {
             self.node
                 .register_inbound_peer(peer, conn)

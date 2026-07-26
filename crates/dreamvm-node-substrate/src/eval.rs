@@ -82,11 +82,6 @@ impl LiveNodeIdentity {
         self.0.wire_identity().node().clone()
     }
 
-    /// Publish the complete identity selected by the VM's distribution service.
-    pub fn assign(&self, wire: VmWireIdentity) {
-        self.0.assign_wire_identity(wire);
-    }
-
     /// Borrow the canonical VM identity behind this live-node view.
     #[doc(hidden)]
     #[must_use]
@@ -148,40 +143,6 @@ impl EvalHandle {
     #[must_use]
     pub fn vm_identity_domain(&self) -> &VmIdentityDomain {
         self.live_node.domain()
-    }
-
-    /// Build a handle from the scheduler's eval wiring. Called by
-    /// `Scheduler::eval_handle`; not constructed directly by consumers.
-    ///
-    /// `caller` is the synthetic off-VM origin pid (one per handle, minted from
-    /// the scheduler's pid generator): the `from` of a [`Self::send`] and the
-    /// inner `From` pid of a [`Self::request_call`] envelope. The alias carries
-    /// the reply route, so this pid is only the send origin, never a reply
-    /// target. It records that the send originated outside the VM.
-    ///
-    /// `notify` is the scheduler's idle-wake signal: the handle pokes it after
-    /// every push so an idle-parked scheduler drains the op within one loop trip
-    /// instead of waiting out the park backstop.
-    pub fn new(
-        ingress: tokio::sync::mpsc::Sender<HostOp>,
-        cleanup: std::sync::mpsc::Sender<HostOp>,
-        pending: EvalPending,
-        wire: VmWireIdentity,
-        caller: Pid,
-        notify: Arc<tokio::sync::Notify>,
-        reply_scope: ReplyScope,
-    ) -> Self {
-        let live_node = LiveNodeIdentity::from_domain(reply_scope.domain().clone());
-        live_node.assign(wire);
-        Self::with_live_node(
-            ingress,
-            cleanup,
-            pending,
-            live_node,
-            caller,
-            notify,
-            reply_scope,
-        )
     }
 
     /// Build a handle which shares a VM's live node identity.
@@ -657,15 +618,17 @@ mod cancellation_guard_tests {
             NodeName::parse(node.as_str()).expect("valid node name"),
             caller.creation(),
         );
+        let domain = VmIdentityDomain::with_wire_identity(wire);
+        let reply_scope = ReplyScope::from_domain(domain.clone());
         (
-            EvalHandle::new(
+            EvalHandle::with_live_node(
                 ingress,
                 cleanup,
                 EvalPending::default(),
-                wire,
+                LiveNodeIdentity::from_domain(domain),
                 caller,
                 Arc::new(tokio::sync::Notify::new()),
-                ReplyScope::new(),
+                reply_scope,
             ),
             cleanup_rx,
         )
