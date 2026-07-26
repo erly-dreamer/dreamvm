@@ -106,8 +106,8 @@ fn get_state(
     };
     let monitor = monitor.inner().clone();
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-    let alias = erly_symbols::Ref::new(table.local_node().clone(), 0, &[lo, hi, 0])
+    let words = dreamvm_term::ref_counter_words(counter);
+    let alias = erly_symbols::Ref::new(table.local_node().clone(), 0, &words)
         .expect("a three-word alias ref is valid");
     table.insert_alias(alias.clone(), caller.inner().clone());
 

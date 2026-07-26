@@ -1844,15 +1844,16 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 /// `erlang:make_ref/0` -- create a globally unique reference.
 ///
 /// Returns a `Ref` with the node atom (live name or `nonode@nohost`),
-/// creation=0, and a monotonically increasing 64-bit counter split across
-/// two 32-bit ID words.
+/// creation=0, and a monotonically increasing 64-bit counter mapped across
+/// OTP's three ID words.
 ///
 /// The counter is the single node-wide ref source in `dreamvm-term`
 /// ([`dreamvm_term::next_ref_counter`]) shared with process monitor refs and
 /// timer refs, so a `make_ref/0` call tag can never be byte-identical to a
 /// live monitor or timer ref. The three-word ref format (`{id0, id1, id2}`)
 /// is required by OTP's `NEWER_REFERENCE_EXT` wire format (REF_MAX_IDS = 5
-/// since OTP 24; we use 3 words and zero-pad).
+/// since OTP 24). OTP limits the first word to 18 bits, keeps counter bits
+/// 18..31 in word one, and puts the high 32 bits in word two.
 ///
 /// The node atom is `LIVE_NODE_ATOM` when distribution is up (seeded by
 /// `dreamvm-cli::daemon_cmd` via `seed_live_node`), otherwise the
@@ -1875,11 +1876,11 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
 /// Shared with `erlang:prepare_loading/2`, whose OTP handle is likewise a
 /// reference (`-opaque prepared_code() :: reference()`).
 pub(crate) fn mint_local_ref() -> erly_symbols::Ref {
-    // One atomic increment yields a globally unique 64-bit value. Split it into
-    // two 32-bit ID words for the wire shape; this is a pure presentation split
-    // of an already-unique number, so there is no carry race.
+    // One atomic increment yields a globally unique 64-bit value. Map it into
+    // OTP's three ID words; this is a pure presentation transform of an
+    // already-unique number, so there is no carry race.
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let ids = dreamvm_term::ref_counter_words(counter);
 
     // Use the live node atom when distribution is up; fall back to the
     // nonode@nohost boot sentinel for a non-distributed node.
@@ -1893,9 +1894,8 @@ pub(crate) fn mint_local_ref() -> erly_symbols::Ref {
             .clone()
     });
 
-    // 3-word ref: [lo, hi, 0]. OTP's `NEWER_REFERENCE_EXT` uses 3 words
-    // for regular refs since OTP 24 (5 words are for alias-pid-refs only).
-    let ids = [lo, hi, 0u32];
+    // OTP's `NEWER_REFERENCE_EXT` uses three words for ordinary refs since OTP
+    // 24 (five words are for alias-pid-refs only).
     erly_symbols::Ref::new(node, 0, &ids)
         .expect("3-element ids array is valid ref (1 <= 3 <= REF_MAX_IDS)")
 }

@@ -14,17 +14,17 @@
 //! `#Ref<0....>` for these node-local magic refs; they never legitimately cross
 //! the wire as usable handles.
 
-use dreamvm_term::{MagicPayload, Ref, Term, next_ref_counter, ref_counter_words};
+use dreamvm_term::{MagicPayload, Ref, Term, magic_ref_counter_words, next_ref_counter};
 
 /// Mint a fresh node-local MAGIC reference carrying `program`.
 pub(crate) fn mint_magic_ref(program: MagicPayload) -> Term {
     let counter = next_ref_counter();
-    let (lo, hi) = ref_counter_words(counter);
+    let words = magic_ref_counter_words(counter);
     let node =
         erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom");
-    // 3-word ref `[lo, hi, 0]`: OTP's `NEWER_REFERENCE_EXT` uses 3 words for
-    // regular refs since OTP 24 (5 words are reserved for alias-pid-refs).
+    // OTP magic refs use the ordinary three counter words plus the magic
+    // marker in word one. Five words remain reserved for alias-pid-refs.
     let inner =
-        erly_symbols::Ref::new(node, 0, &[lo, hi, 0]).expect("3-element ids array is a valid ref");
+        erly_symbols::Ref::new(node, 0, &words).expect("3-element ids array is a valid magic ref");
     Term::magic_reference(Ref::new(inner), program)
 }

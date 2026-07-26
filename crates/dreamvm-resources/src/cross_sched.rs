@@ -424,7 +424,7 @@ pub enum CrossSchedSignal {
     /// A timer lives in the wheel of the scheduler it was armed on; that wheel is
     /// single-owner (`&mut ProcessTable`), so a caller on a different scheduler
     /// (its process migrated after arming) cannot consult it. The timer ref
-    /// carries the arming scheduler's home (its third id word; see
+    /// carries the arming scheduler's home (OTP's word-one thread-id field; see
     /// `dreamvm_timer::arming_home_of_ref`), so the BIF routes the request to
     /// that home. The owner consults its wheel under `&mut` using the same
     /// `TimerWheel::cancel` / `read` operations as the local path and replies:

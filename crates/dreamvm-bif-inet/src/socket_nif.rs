@@ -213,9 +213,11 @@ fn select_handle(arg: &Term) -> Option<Term> {
 // Reference minting / keying
 // ---------------------------------------------------------------------------
 
-/// The identity key for a socket: the low + high words of a node-local
-/// reference's id, matching how the ref was minted.
-type RefKey = (u32, u32);
+/// The identity key for a socket: all three words of its node-local reference.
+///
+/// Word two carries the counter's high 32 bits in OTP's reference layout, so
+/// omitting it would allow key reuse after `2^32` issued references.
+type RefKey = [u32; 3];
 
 /// Mint a fresh node-local reference, returning the term and its table key.
 ///
@@ -224,11 +226,10 @@ type RefKey = (u32, u32);
 /// with a live `make_ref/0` / monitor / timer reference.
 fn mint_ref() -> (Term, RefKey) {
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let words = dreamvm_term::ref_counter_words(counter);
     let node: Atom = "nonode@nohost".parse().expect("valid atom");
-    let erl_ref =
-        erly_symbols::Ref::new(node, 0, &[lo, hi, 0]).expect("3-word ref is always valid");
-    (Term::reference(dreamvm_term::Ref::new(erl_ref)), (lo, hi))
+    let erl_ref = erly_symbols::Ref::new(node, 0, &words).expect("3-word ref is always valid");
+    (Term::reference(dreamvm_term::Ref::new(erl_ref)), words)
 }
 
 /// Recover the table key from a socket reference term.
@@ -236,8 +237,8 @@ fn ref_key(t: &Term) -> Option<RefKey> {
     match t.view() {
         ReprView::Ref(r) => {
             let ids = r.inner().ids();
-            if ids.len() >= 2 {
-                Some((ids[0], ids[1]))
+            if ids.len() >= 3 {
+                Some([ids[0], ids[1], ids[2]])
             } else {
                 None
             }
@@ -5212,6 +5213,22 @@ mod tests {
     fn ref_key_roundtrips_through_mint() {
         let (t, key) = mint_ref();
         assert_eq!(ref_key(&t), Some(key));
+    }
+
+    #[test]
+    fn ref_key_keeps_the_counter_high_word() {
+        let node = Atom::known("nonode@nohost");
+        let term_for = |counter| {
+            let words = dreamvm_term::ref_counter_words(counter);
+            let reference =
+                erly_symbols::Ref::new(node.clone(), 0, &words).expect("valid socket ref");
+            Term::reference(dreamvm_term::Ref::new(reference))
+        };
+
+        let low = term_for(0);
+        let high = term_for(1_u64 << 32);
+        assert_ne!(ref_key(&low), ref_key(&high));
+        assert_eq!(ref_key(&high), Some([0, 0, 1]));
     }
 
     /// `recv_terminal` mirrors `socket.erl` `recv_error/2`: the bare

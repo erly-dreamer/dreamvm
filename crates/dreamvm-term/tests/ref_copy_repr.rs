@@ -18,14 +18,14 @@ use std::cmp::Ordering;
 
 /// Mint a fresh node-local reference exactly as production does
 /// (`erlang:make_ref/0` / `monitor` alias / timer refs all share this shape:
-/// node `nonode@nohost`, creation 0, 3-word id `[lo, hi, 0]` drawn from the
+/// node `nonode@nohost`, creation 0, three OTP-packed id words drawn from the
 /// node-wide counter -- see `dreamvm-bif-erlang::magic_ref::mint_magic_ref` and
 /// `identity.rs`).
 fn mint_local_ref() -> Ref {
     let counter = next_ref_counter();
-    let (lo, hi) = ref_counter_words(counter);
+    let words = ref_counter_words(counter);
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
-    let inner = erly_symbols::Ref::new(node, 0, &[lo, hi, 0]).expect("valid 3-word ref");
+    let inner = erly_symbols::Ref::new(node, 0, &words).expect("valid 3-word ref");
     Ref::new(inner)
 }
 

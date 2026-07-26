@@ -141,10 +141,10 @@ impl TableId {
 /// uses.
 fn mint_local_ref() -> ErlRef {
     let counter = next_ref_counter();
-    let (lo, hi) = ref_counter_words(counter);
+    let words = ref_counter_words(counter);
     let node =
         erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom");
-    ErlRef::new(node, 0, &[lo, hi, 0]).expect("mint_local_ref: valid ref inputs")
+    ErlRef::new(node, 0, &words).expect("mint_local_ref: valid ref inputs")
 }
 
 // ---------------------------------------------------------------------------

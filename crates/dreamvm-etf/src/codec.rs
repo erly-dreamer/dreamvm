@@ -1468,6 +1468,40 @@ mod tests {
         assert_eq!(decoded, term, "Reference round-trip via term_to_binary");
     }
 
+    /// The shared DREAM counter uses OTP 29's `erts_set_ref_numbers` bit
+    /// shuffle before the ordinary three-word ETF encoding.
+    ///
+    /// The `2^18` boundary is the first value the old `[low32, high32, 0]`
+    /// split represented with an invalid internal word zero. OTP instead emits
+    /// `[0, 0x0004_0000, 0]`, retaining all three words on the wire.
+    #[test]
+    fn counter_reference_keeps_otp_words_and_encoded_length() {
+        use dreamvm_term::{Ref as DreamRef, ref_counter_words};
+        use erly_symbols::{Atom as ErlAtom, Ref as ErlRef};
+
+        let ids = ref_counter_words(1 << 18);
+        assert_eq!(ids, [0, 0x0004_0000, 0]);
+        assert!(ids[0] < (1 << 18), "OTP internal ref word zero is 18-bit");
+
+        let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
+        let term = Term::reference(DreamRef::new(ErlRef::new(node, 0, &ids).unwrap()));
+        let bytes = term_to_binary(&term).unwrap();
+
+        let mut expected: Vec<u8> = vec![131, 90, 0, 3, 119, 13];
+        expected.extend_from_slice(b"nonode@nohost");
+        expected.extend_from_slice(&0u32.to_be_bytes());
+        for id in ids {
+            expected.extend_from_slice(&id.to_be_bytes());
+        }
+        assert_eq!(bytes, expected);
+
+        let decoded = binary_to_term(&bytes).unwrap();
+        let ReprView::Ref(reference) = decoded.view() else {
+            panic!("counter reference must decode as a reference");
+        };
+        assert_eq!(reference.inner().ids(), &ids);
+    }
+
     /// External `fun M:F/A` round-trips through the full codec, emitting
     /// EXPORT_EXT (tag 113).
     ///

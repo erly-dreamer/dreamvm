@@ -104,9 +104,9 @@ fn nonode_atom() -> &'static Atom {
 /// ([`dreamvm_term::next_ref_counter`]) shared with `make_ref/0` and timer
 /// refs, so a monitor ref can never be byte-identical to a `make_ref/0` call
 /// tag flowing through the same mailbox -- the silent-corruption hazard on
-/// the `gen_server` path. The 64-bit counter is split into low/high id words
-/// (`[lo, hi, 0]`), matching `make_ref/0`'s wire shape, so distinct counters
-/// stay distinct across the `u32::MAX` boundary.
+/// the `gen_server` path. The 64-bit counter is mapped into OTP's three id
+/// words, so distinct counters stay distinct across both the 18-bit first-word
+/// limit and the `u32::MAX` boundary.
 ///
 /// OTP uses a per-scheduler counter (`erl_process.h` `make_ref_` macro);
 /// DREAM uses one global atomic since the node-drive loop is single-threaded.
@@ -120,14 +120,13 @@ fn nonode_atom() -> &'static Atom {
 /// monitor, alias, timer, and device registries.
 fn fresh_ref() -> ErlRef {
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let words = dreamvm_term::ref_counter_words(counter);
     let node = if crate::lifecycle::dynamic_node_name() {
         nonode_atom().clone()
     } else {
         crate::lifecycle::live_node_atom().unwrap_or_else(|| nonode_atom().clone())
     };
-    ErlRef::new(node, 0, &[lo, hi, 0])
-        .expect("fresh_ref: ErlRef::new must succeed with valid inputs")
+    ErlRef::new(node, 0, &words).expect("fresh_ref: ErlRef::new must succeed with valid inputs")
 }
 
 // ---------------------------------------------------------------------------

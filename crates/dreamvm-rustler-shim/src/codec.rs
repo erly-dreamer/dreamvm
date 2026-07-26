@@ -675,8 +675,8 @@ mod tests {
         fn make_ref(&self) -> erly_symbols::Ref {
             static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[lo, hi, 0])
+            let words = dreamvm_term::ref_counter_words(counter);
+            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &words)
                 .expect("test reference")
         }
     }

@@ -316,8 +316,12 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   service from its admitted VM.
   All take the canonical node from the live process table and draw from
   DREAM's node-wide counter shared with monitors and timers; the shim
-  synthesizes neither. Rustler requires an `Env` for reference creation, not a
-  caller pid. Ordinary, admitted dirty, and initialization
+  synthesizes neither. Ordinary Rustler references use OTP's three-word
+  counter mapping, while `ResourceArc` references add OTP's magic marker
+  without introducing a second counter. This is a current packing/parity
+  guarantee, not ADR 0040's still-pending per-domain ownership or
+  Internal/External provenance. Rustler requires an `Env` for reference
+  creation, not a caller pid. Ordinary, admitted dirty, and initialization
   `Env::whereis_pid` reuse the
   existing node-global process registry, canonical-local-pid check, and live
   process observation. Direct local pids are returned without a liveness

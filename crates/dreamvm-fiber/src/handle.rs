@@ -574,8 +574,8 @@ impl<'y> Fiber<'y> {
     ) -> Result<Ref, ProcessEffectError> {
         let own = self.self_pid();
         let dest = self.timer_dest_to_term(dest.into_dest())?;
-        let (low, high) = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-        let reference = Ref::new(own.node().clone(), 0, &[low, high, 0])
+        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+        let reference = Ref::new(own.node().clone(), 0, &words)
             .expect("fresh process timer ref uses valid words");
         channel::record_desire(Desire::ArmTimer {
             ref_: reference.clone(),
@@ -674,8 +674,8 @@ impl<'y> Fiber<'y> {
     /// produces `noconnection` through the distribution driver.
     pub fn monitor(&mut self, target: Pid) -> Result<ProcessMonitor, ProcessEffectError> {
         let own = self.self_pid();
-        let (low, high) = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-        let reference = Ref::new(own.node().clone(), 0, &[low, high, 0])
+        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+        let reference = Ref::new(own.node().clone(), 0, &words)
             .expect("fresh process monitor ref uses valid words");
         channel::record_desire(Desire::Monitor {
             target,

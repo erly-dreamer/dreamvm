@@ -303,7 +303,7 @@ fn regex_registry() -> &'static Mutex<HashMap<Vec<u32>, Weak<CompiledRegex>>> {
 
 /// The registry key for a magic ref: its id-words with trailing zeros trimmed.
 ///
-/// [`crate::magic_ref::mint_magic_ref`] mints a 3-word id `[lo, hi, 0]`; a
+/// [`crate::magic_ref::mint_magic_ref`] mints a three-word OTP magic-ref id; a
 /// `term_to_binary`/`binary_to_term` round-trip preserves the significant words
 /// but may drop a trailing zero, so the register and lookup sides normalise
 /// identically. These refs always use the `nonode@nohost` sentinel node, so the

@@ -223,8 +223,8 @@ impl<'a> Context<'a> {
         ) {
             return Err(EffectError::RemoteUnsupported);
         }
-        let (low, high) = ref_counter_words(next_ref_counter());
-        let reference = Ref::new(self.service_pid.node().clone(), 0, &[low, high, 0])
+        let words = ref_counter_words(next_ref_counter());
+        let reference = Ref::new(self.service_pid.node().clone(), 0, &words)
             .expect("fresh callback monitor ref uses valid words");
         self.queue(HostOp::Monitor {
             from: self.service_pid.clone(),
@@ -262,8 +262,8 @@ impl<'a> Context<'a> {
             .ok_or_else(|| EffectError::InvalidTimerDestination(destination.clone()))?;
         let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
             .map_err(|error| EffectError::TermConversion(error.into()))?;
-        let (low, high) = ref_counter_words(next_ref_counter());
-        let reference = Ref::new(self.service_pid.node().clone(), 0, &[low, high, 0])
+        let words = ref_counter_words(next_ref_counter());
+        let reference = Ref::new(self.service_pid.node().clone(), 0, &words)
             .expect("fresh callback timer ref uses valid words");
         self.queue(HostOp::ArmNativeTimer {
             ref_: reference.clone(),

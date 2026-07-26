@@ -136,7 +136,10 @@ pub use bif_ref::{BifRef, BifResolver, BifSymbolizer};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 pub use bit_binary::{BitBinary, BitstringBoundsError};
 pub use float_fmt::{format_float, format_float_scientific};
-pub use identity::{NodeName, Pid, Port, Ref, next_ref_counter, ref_counter_words};
+pub use identity::{
+    NodeName, Pid, Port, Ref, magic_ref_counter_words, next_ref_counter, ref_counter_words,
+    ref_counter_words_with_thread_id,
+};
 pub use magic::MagicPayload;
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
 pub use off_heap::{OffHeapTerm, TupleElementError};

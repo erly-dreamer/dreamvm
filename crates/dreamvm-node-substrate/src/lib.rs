@@ -572,10 +572,10 @@ impl NodeSubstrate for DreamSubstrateTx {
 
     fn local_ref(&mut self) -> Ref {
         let counter = next_ref_counter();
-        let (lo, hi) = ref_counter_words(counter);
+        let words = ref_counter_words(counter);
         // Creation 0 matches the local-node refs the table mints (it carries
         // the live node name on the same node the pid generator stamps).
-        Ref::new(self.pid_gen.node().clone(), 0, &[lo, hi, 0])
+        Ref::new(self.pid_gen.node().clone(), 0, &words)
             .expect("3-word local ref is always constructible")
     }
 
@@ -655,8 +655,8 @@ impl NodeSubstrate for DreamSubstrateTx {
         // Mint the monitor ref here so the host has it synchronously; the
         // table-side bookkeeping is queued.
         let counter = next_ref_counter();
-        let (lo, hi) = ref_counter_words(counter);
-        let ref_ = Ref::new(self.pid_gen.node().clone(), 0, &[lo, hi, 0])
+        let words = ref_counter_words(counter);
+        let ref_ = Ref::new(self.pid_gen.node().clone(), 0, &words)
             .expect("3-word monitor ref is always constructible");
         let host_target = match target {
             MonitorTarget::Pid(pid) => HostMonitorTarget::Pid(pid),

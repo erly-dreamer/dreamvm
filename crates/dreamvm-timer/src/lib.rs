@@ -183,7 +183,7 @@ pub struct TimerWheel {
     /// Named VMs supply their node atom when constructing the wheel.
     node_atom: Atom,
     /// `0`-based home index stamped into freshly minted timer references.
-    arming_home: Option<u32>,
+    arming_home: Option<u16>,
 }
 
 impl Default for TimerWheel {
@@ -200,12 +200,15 @@ impl Default for TimerWheel {
 
 /// Returns the scheduler that armed a timer reference.
 ///
-/// Timer references store a one-based scheduler number in their third id word;
-/// zero means no routing stamp, as used by a single-scheduler VM. Other reference
-/// kinds also use zero and therefore return `None`.
+/// OTP stores a one-based scheduler/thread number in the low 16 bits of the
+/// second id word. Zero means no routing stamp, as used by a single-scheduler
+/// VM. Other DREAM reference sources currently use zero and therefore return
+/// `None`.
 pub fn arming_home_of_ref(r: &ErlRef) -> Option<usize> {
-    match r.ids().get(2).copied() {
-        Some(word) if word != 0 => Some((word - 1) as usize),
+    const THREAD_ID_MASK: u32 = (1 << 16) - 1;
+
+    match r.ids().get(1).copied().map(|word| word & THREAD_ID_MASK) {
+        Some(thread_id) if thread_id != 0 => Some((thread_id - 1) as usize),
         _ => None,
     }
 }
@@ -245,13 +248,13 @@ impl TimerWheel {
     ///
     /// # Panics
     ///
-    /// Panics if `home + 1` cannot be represented in the reference's `u32`
-    /// scheduler word.
+    /// Panics if `home + 1` cannot be represented in OTP's 16-bit reference
+    /// thread-id field.
     pub fn set_arming_home(&mut self, home: usize) {
-        let home = u32::try_from(home)
+        let home = u16::try_from(home)
             .ok()
-            .filter(|home| *home < u32::MAX)
-            .expect("scheduler home must fit in a one-based u32 reference word");
+            .filter(|home| *home < u16::MAX)
+            .expect("scheduler home must fit in a one-based u16 reference field");
         self.arming_home = Some(home);
     }
 
@@ -456,9 +459,9 @@ impl TimerWheel {
     /// Mint a fresh timer ref using the wheel's configured node and scheduler.
     fn fresh_timer_ref(&self) -> ErlRef {
         let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-        let home_word = self.arming_home.map(|home| home + 1).unwrap_or(0);
-        ErlRef::new(self.node_atom.clone(), 0, &[lo, hi, home_word])
+        let thread_id = self.arming_home.map(|home| home + 1).unwrap_or(0);
+        let words = dreamvm_term::ref_counter_words_with_thread_id(counter, thread_id);
+        ErlRef::new(self.node_atom.clone(), 0, &words)
             .expect("fresh_timer_ref: ErlRef::new must succeed with valid inputs")
     }
 }
@@ -839,27 +842,27 @@ mod tests {
 
     #[test]
     fn arming_home_round_trips_through_the_minted_ref() {
-        // Default (N=1) wheel: no home stamp -> the third id word is 0 and
+        // Default (N=1) wheel: no home stamp -> the word-one thread field is 0 and
         // `arming_home_of_ref` reads "no home" (byte-identical mint shape).
         let mut w = TimerWheel::new();
         assert_eq!(w.arming_home(), None);
         let r0 = start_wrapped(&mut w, 0, 100, pid(1), int_msg(9));
         assert_eq!(
-            r0.ids().get(2).copied(),
+            r0.ids().get(1).copied().map(|word| word & 0xffff),
             Some(0),
-            "N=1 mint stamps word 3 = 0"
+            "N=1 mint stamps thread id 0"
         );
         assert_eq!(arming_home_of_ref(&r0), None);
 
-        // N>1 wheel homed on scheduler 3: the mint stamps `home + 1` (1-based, per
-        // OTP's scheduler-id-in-the-ref), and `arming_home_of_ref` recovers 3.
+        // N>1 wheel homed on scheduler 3: the mint stamps `home + 1` in OTP's
+        // one-based thread-id field, and `arming_home_of_ref` recovers 3.
         let mut w3 = TimerWheel::new();
         w3.set_arming_home(3);
         let r3 = start_wrapped(&mut w3, 0, 100, pid(1), int_msg(9));
         assert_eq!(
-            r3.ids().get(2).copied(),
+            r3.ids().get(1).copied().map(|word| word & 0xffff),
             Some(4),
-            "home 3 stamps word 3 = 4"
+            "home 3 stamps thread id 4"
         );
         assert_eq!(arming_home_of_ref(&r3), Some(3));
 
@@ -870,7 +873,7 @@ mod tests {
         assert_eq!(arming_home_of_ref(&r), Some(0));
 
         // The wheel still finds its own homed timer by the exact minted ref (the
-        // local fast path keys on the same word-3-tagged ref).
+        // local fast path keys on the same thread-id-tagged ref).
         assert_eq!(w3.read(&r3, 0), Some(100));
         assert_eq!(w3.cancel(&r3, 0), Some(100));
         assert!(w3.read(&r3, 0).is_none());
@@ -879,7 +882,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "scheduler home must fit")]
     fn arming_home_rejects_an_unrepresentable_reference_word() {
-        TimerWheel::new().set_arming_home(u32::MAX as usize);
+        TimerWheel::new().set_arming_home(u16::MAX as usize);
     }
 
     #[test]

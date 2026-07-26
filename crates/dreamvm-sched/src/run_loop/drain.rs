@@ -1729,7 +1729,7 @@ impl Scheduler {
             // For cross-scheduler `cancel_timer` and `read_timer`, the caller's
             // process migrated away from the scheduler that armed the timer, so it
             // routed the access to us (the arming home, resolved from the ref's
-            // third id word). Consult that scheduler's wheel using the same
+            // word-one thread-id field). Consult that scheduler's wheel using the same
             // `TimerWheel::cancel` or `read` operation as the local BIF path.
             CrossSchedSignal::AccessTimer {
                 arming_home: _,
@@ -6698,9 +6698,9 @@ impl Scheduler {
         req: Term,
     ) -> Option<ErlRef> {
         let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let words = dreamvm_term::ref_counter_words(counter);
         let node = self.kernel.table.local_node().clone();
-        let mref = ErlRef::new(node, 0, &[lo, hi, 0]).expect("fresh monitor ref: valid words");
+        let mref = ErlRef::new(node, 0, &words).expect("fresh monitor ref: valid words");
         let remote = !self.kernel.table.is_local_node(server.node());
         match server {
             FiberCallTarget::Pid(server_pid) if remote => {

@@ -177,8 +177,8 @@ impl<'call> RustlerDirtyVm<'call> {
     #[doc(hidden)]
     pub fn make_ref(self) -> Ref {
         let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-        Ref::new(self.vm.local_allocator_node.clone(), 0, &[lo, hi, 0])
+        let words = dreamvm_term::ref_counter_words(counter);
+        Ref::new(self.vm.local_allocator_node.clone(), 0, &words)
             .expect("fresh dirty Rustler ref uses valid allocator fields")
     }
 

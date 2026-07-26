@@ -293,6 +293,12 @@ whose status is owned by their own plans.
       `u64::MAX` once and then fails loudly before reuse. This closes the
       allocator-wrap prerequisite without claiming that the still-open
       VM-domain lifecycle and provenance gates have landed.
+    - [x] Map that shared `u64` through OTP 29's three-word reference layout:
+      low 18 bits in word zero, remaining low-32 counter bits in word one, and
+      high 32 bits in word two. Timer thread ids and magic/resource markers use
+      OTP's reserved word-one fields, with boundary and concurrent-nonreuse
+      tests. This is numeric/wire parity only; per-domain ownership remains in
+      the unchecked lifecycle and provenance work below.
     - [ ] Keep source ownership stable while the atomically observed current
       wire name/creation follows OTP's non-distributed -> distributed ->
       stopped -> restarted -> terminal lifecycle; listener-only shutdown must

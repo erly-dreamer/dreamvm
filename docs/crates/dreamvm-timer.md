@@ -67,11 +67,17 @@ one wheel.
 Fresh timer refs use the process-wide reference counter from `dreamvm-term`,
 shared with other reference-producing runtime operations and VM instances. In
 a multi-scheduler VM,
-`set_arming_home` stores the owning scheduler as a one-based `u32` value in the
-ref's third id word. `arming_home_of_ref` recovers the zero-based scheduler
+`set_arming_home` stores the owning scheduler as a one-based value in the low
+16-bit thread-id field of the ref's second id word, matching OTP's
+`erts_set_ref_numbers`. `arming_home_of_ref` recovers the zero-based scheduler
 index so a read or cancellation issued after process migration can be routed
-back to the wheel that owns the timer. A single-scheduler VM leaves the word at
-zero.
+back to the wheel that owns the timer. A single-scheduler VM leaves the field
+at zero. The third id word remains available for the counter's high 32 bits.
+The current runtime configuration caps scheduler count at 1024, safely below
+this 16-bit field's 65,535 usable one-based values. If that runtime bound is
+ever raised past the field, startup must reject the topology or redesign the
+routing stamp rather than truncate it; that future policy is not part of the
+reference-packing correction.
 
 The wheel's node atom is fixed at construction. `TimerWheel::new` uses
 `nonode@nohost`; `TimerWheel::with_node` accepts a node identity already known

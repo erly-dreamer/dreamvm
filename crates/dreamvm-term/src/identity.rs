@@ -91,15 +91,55 @@ pub fn next_ref_counter() -> u64 {
         .expect("DREAM reference identity space exhausted before counter reuse")
 }
 
-/// Split a unique 64-bit ref counter into the two 32-bit id words OTP's
-/// `NEWER_REFERENCE_EXT` wire format expects (`ids[0]` = low, `ids[1]` =
-/// high).
+const REF0_COUNTER_MASK: u32 = (1 << 18) - 1;
+const REF1_THREAD_ID_MASK: u32 = (1 << 16) - 1;
+const REF1_PID_MARKER: u32 = 1 << 16;
+const REF1_MAGIC_MARKER: u32 = 1 << 17;
+const REF1_COUNTER_MASK: u32 = !(REF1_THREAD_ID_MASK | REF1_PID_MARKER | REF1_MAGIC_MARKER);
+
+/// Map a unique 64-bit counter to OTP's three ordinary-reference id words.
 ///
-/// Distinct counters map to distinct `(lo, hi)` pairs, including across the
-/// `u32::MAX` boundary. The third id word is zero; regular references use three
-/// words since OTP 24, while alias-pid-refs reserve five.
-pub fn ref_counter_words(counter: u64) -> (u32, u32) {
-    (counter as u32, (counter >> 32) as u32)
+/// OTP 29's `erts_set_ref_numbers` shuffles the counter so the first word
+/// contains only the low 18 bits, the second word contains counter bits 18
+/// through 31, and the third word contains bits 32 through 63. The unused low
+/// bits in word one are reserved for a scheduler/thread id and the two marker
+/// bits distinguish pid and magic references.
+///
+/// DREAM's process-wide counter does not need a scheduler id for uniqueness,
+/// so ordinary callers use zero in that field. The mapping remains injective
+/// across the complete `u64` range.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_unique.h::erts_set_ref_numbers`
+/// and `erts/emulator/beam/erl_term.h::{REF_MASK,ERTS_REF_NUMBERS}`.
+pub fn ref_counter_words(counter: u64) -> [u32; 3] {
+    let low = counter as u32;
+    [
+        low & REF0_COUNTER_MASK,
+        low & REF1_COUNTER_MASK,
+        (counter >> 32) as u32,
+    ]
+}
+
+/// Map a counter to OTP reference words and add its one-based thread id.
+///
+/// This is used by scheduler-owned timer references. OTP reserves the low 16
+/// bits of word one for `ErtsSchedulerData::thr_id`; zero means no scheduler
+/// stamp. The counter mapping remains unchanged and therefore remains unique.
+pub fn ref_counter_words_with_thread_id(counter: u64, thread_id: u16) -> [u32; 3] {
+    let mut words = ref_counter_words(counter);
+    words[1] |= u32::from(thread_id);
+    words
+}
+
+/// Map a counter to OTP magic-reference words.
+///
+/// Magic references use the ordinary counter mapping plus OTP's magic marker
+/// in word one. DREAM uses this shape for compiled-object and Rustler resource
+/// references while the opaque payload remains attached to the in-memory term.
+pub fn magic_ref_counter_words(counter: u64) -> [u32; 3] {
+    let mut words = ref_counter_words(counter);
+    words[1] |= REF1_MAGIC_MARKER;
+    words
 }
 
 /// In-VM wrapper around `erly_symbols::Ref`.
@@ -180,26 +220,81 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    /// The lo/hi split of the ref counter must be injective across the
-    /// `u32::MAX` boundary -- the exact place a per-word two-counter scheme
-    /// could mint a duplicate or skip via a non-atomic carry. A single 64-bit
-    /// counter split this way never collides: distinct counters -> distinct
-    /// `(lo, hi)`.
+    fn counter_from_words(words: [u32; 3]) -> u64 {
+        (u64::from(words[2]) << 32)
+            | u64::from(words[1] & REF1_COUNTER_MASK)
+            | u64::from(words[0] & REF0_COUNTER_MASK)
+    }
+
+    /// Pin OTP 29's exact bit shuffle at every meaningful boundary.
     #[test]
-    fn ref_counter_words_are_distinct_across_u32_boundary() {
-        let around = u32::MAX as u64;
+    fn ref_counter_words_match_otp_29_layout() {
+        assert_eq!(ref_counter_words(0), [0, 0, 0]);
+        assert_eq!(ref_counter_words(1), [1, 0, 0]);
+        assert_eq!(ref_counter_words((1 << 18) - 1), [REF0_COUNTER_MASK, 0, 0]);
+        assert_eq!(ref_counter_words(1 << 18), [0, 1 << 18, 0]);
+        assert_eq!(
+            ref_counter_words(u32::MAX as u64),
+            [REF0_COUNTER_MASK, REF1_COUNTER_MASK, 0]
+        );
+        assert_eq!(ref_counter_words(1_u64 << 32), [0, 0, 1]);
+        assert_eq!(
+            ref_counter_words(u64::MAX),
+            [REF0_COUNTER_MASK, REF1_COUNTER_MASK, u32::MAX]
+        );
+    }
+
+    /// The OTP bit shuffle must preserve every counter bit and never collide.
+    #[test]
+    fn ref_counter_words_round_trip_boundaries() {
+        let counters = [
+            0,
+            1,
+            (1 << 18) - 1,
+            1 << 18,
+            (1 << 18) + 1,
+            u32::MAX as u64,
+            1_u64 << 32,
+            (1_u64 << 32) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
         let mut seen = HashSet::new();
-        for c in (around - 3)..=(around + 3) {
-            let words = ref_counter_words(c);
+        for counter in counters {
+            let words = ref_counter_words(counter);
             assert!(
                 seen.insert(words),
-                "ref_counter_words collided at counter={c}: {words:?}"
+                "duplicate words for {counter}: {words:?}"
             );
+            assert_eq!(counter_from_words(words), counter);
         }
-        // Spot-check the exact boundary values.
-        assert_eq!(ref_counter_words(u32::MAX as u64), (u32::MAX, 0));
-        assert_eq!(ref_counter_words(u32::MAX as u64 + 1), (0, 1));
-        assert_eq!(ref_counter_words(u32::MAX as u64 + 2), (1, 1));
+    }
+
+    #[test]
+    fn timer_thread_and_magic_markers_do_not_replace_counter_bits() {
+        let counter = u64::MAX;
+        let timer = ref_counter_words_with_thread_id(counter, u16::MAX);
+        assert_eq!(timer[1] & REF1_THREAD_ID_MASK, u32::from(u16::MAX));
+        assert_eq!(counter_from_words(timer), counter);
+
+        let magic = magic_ref_counter_words(counter);
+        assert_ne!(magic[1] & REF1_MAGIC_MARKER, 0);
+        assert_eq!(counter_from_words(magic), counter);
+    }
+
+    #[test]
+    fn first_ref_is_one_and_exhaustion_never_reuses_zero() {
+        use core::sync::atomic::AtomicU64;
+
+        let counter = AtomicU64::new(0);
+        assert_eq!(try_next_ref_counter(&counter), Some(1));
+
+        let exhausted = AtomicU64::new(u64::MAX);
+        assert_eq!(try_next_ref_counter(&exhausted), None);
+        assert_eq!(
+            exhausted.load(core::sync::atomic::Ordering::Relaxed),
+            u64::MAX
+        );
     }
 
     /// `next_ref_counter` is the single node-wide source: successive draws are
@@ -217,6 +312,43 @@ mod tests {
             assert!(seen.insert(n), "next_ref_counter repeated value {n}");
             prev = n;
         }
+    }
+
+    #[test]
+    fn concurrent_ref_counter_draws_are_unique_and_nonreusing() {
+        use core::sync::atomic::AtomicU64;
+
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 4_096;
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let drawers = (0..THREADS)
+            .map(|_| {
+                let counter = Arc::clone(&counter);
+                std::thread::spawn(move || {
+                    (0..PER_THREAD)
+                        .map(|_| {
+                            try_next_ref_counter(&counter)
+                                .expect("the bounded test counter cannot exhaust")
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut issued = drawers
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("reference-counter drawer"))
+            .collect::<Vec<_>>();
+        issued.sort_unstable();
+
+        assert_eq!(issued.len(), THREADS * PER_THREAD);
+        assert_eq!(issued.first(), Some(&1));
+        assert_eq!(issued.last(), Some(&((THREADS * PER_THREAD) as u64)));
+        assert!(
+            issued.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+            "concurrent draws must cover one gap-free, nonreusing sequence"
+        );
     }
 
     #[test]

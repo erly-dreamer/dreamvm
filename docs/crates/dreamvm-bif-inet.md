@@ -48,7 +48,9 @@ deliveries have no unbounded cons spine and keep the direct delivery path.
 
 Modern `socket` handles use the shape expected by `socket.erl`:
 `{'$socket', Reference}`. The reference identifies an entry in the current
-VM's `PrimSocketRegistry`.
+VM's `PrimSocketRegistry`. The registry key retains all three OTP reference
+words; word two contains the shared counter's high 32 bits and cannot be
+discarded without permitting handle-key reuse after `2^32` allocations.
 
 ## Invariants
 

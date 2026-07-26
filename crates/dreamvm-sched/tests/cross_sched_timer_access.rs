@@ -160,7 +160,7 @@ fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
 
 /// Arm a timer (large delay so it never fires during the test) directly into
 /// scheduler B's wheel and return the minted ref. The ref carries arming-home B
-/// (its third id word) once B's outbox is installed.
+/// (OTP's word-one thread-id field) once B's outbox is installed.
 fn arm_on_b(scheds: &mut [Scheduler], delay_ms: u64) -> ErlRef {
     let now = dreamvm_timer::now_ms();
     // A self-addressed timer is fine: we only exercise cancel/read routing, not

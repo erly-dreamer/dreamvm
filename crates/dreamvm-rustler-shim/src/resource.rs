@@ -75,8 +75,8 @@ where
             )
         });
         let counter = dreamvm_term::next_ref_counter();
-        let (low, high) = dreamvm_term::ref_counter_words(counter);
-        let reference = erly_symbols::Ref::new(capability.local_node().clone(), 0, &[low, high, 0])
+        let words = dreamvm_term::magic_ref_counter_words(counter);
+        let reference = erly_symbols::Ref::new(capability.local_node().clone(), 0, &words)
             .expect("three reference words are always valid");
         let reference = dreamvm_term::Ref::new(reference);
         let allocation = if let Some(callback_gate) = capability.callback_allocation_gate() {
@@ -761,6 +761,13 @@ mod tests {
                 value: AtomicUsize::new(11),
             })
         });
+        let resource_ids = resource.allocation.reference().inner().ids();
+        assert_eq!(resource_ids.len(), 3);
+        assert_ne!(
+            resource_ids[1] & (1 << 17),
+            0,
+            "Rustler resources use OTP's magic-reference marker"
+        );
 
         let first = encode(&call, &resource);
         let second = encode(&call, &resource.clone());

@@ -109,8 +109,8 @@ struct SchedulerResourceCallbackEnv<'a> {
 impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_> {
     fn make_ref(&mut self) -> erly_symbols::Ref {
         let counter = dreamvm_term::next_ref_counter();
-        let (low, high) = dreamvm_term::ref_counter_words(counter);
-        erly_symbols::Ref::new(self.table.local_node().clone(), 0, &[low, high, 0])
+        let words = dreamvm_term::ref_counter_words(counter);
+        erly_symbols::Ref::new(self.table.local_node().clone(), 0, &words)
             .expect("fresh resource callback ref has valid words")
     }
 }

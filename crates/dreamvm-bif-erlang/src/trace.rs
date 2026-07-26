@@ -2547,7 +2547,7 @@ pub fn bif_trace_delivered(
     use erly_symbols::Ref as ErlRef;
 
     let counter = next_ref_counter();
-    let (lo, hi) = ref_counter_words(counter);
+    let ids = ref_counter_words(counter);
     // Use the live node atom when distribution is up, else the nonode@nohost
     // boot sentinel -- same convention as `make_ref/0` and `fresh_ref`.
     let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| {
@@ -2559,7 +2559,6 @@ pub fn bif_trace_delivered(
             })
             .clone()
     });
-    let ids = [lo, hi, 0u32];
     let er = ErlRef::new(node, 0, &ids).expect("valid ref");
     let ref_term = Term::reference(Ref::new(er));
 

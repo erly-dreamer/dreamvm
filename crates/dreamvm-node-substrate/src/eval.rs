@@ -266,9 +266,8 @@ impl EvalHandle {
     /// wire alias as existing pids and refs.
     pub fn mint_alias(&self) -> Ref {
         let counter = next_ref_counter();
-        let (lo, hi) = ref_counter_words(counter);
-        Ref::new(self.node().clone(), 0, &[lo, hi, 0])
-            .expect("3-word local ref is always constructible")
+        let words = ref_counter_words(counter);
+        Ref::new(self.node().clone(), 0, &words).expect("3-word local ref is always constructible")
     }
 
     /// Deposit `reply` under `alias`, then queue the eval, waiting for channel

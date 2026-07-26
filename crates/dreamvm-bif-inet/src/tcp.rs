@@ -5081,9 +5081,8 @@ pub(crate) fn socket_monitor_reason(name: &str) -> Term {
 /// references.
 fn fresh_socket_monitor_ref() -> Term {
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let ids = dreamvm_term::ref_counter_words(counter);
     let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
-    let ids = [lo, hi, 0u32];
     let erl_ref = erly_symbols::Ref::new(node, 0, &ids).expect("3-word ref is always valid");
     Term::reference(dreamvm_term::Ref::new(erl_ref))
 }

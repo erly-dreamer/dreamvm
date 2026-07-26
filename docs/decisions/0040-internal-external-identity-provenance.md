@@ -220,6 +220,15 @@ Local minting constructs `Internal` values directly. This includes:
 - magic/resource references; and
 - creator pids stored in local fun values.
 
+Before this decision moves the allocator into `VmIdentityDomain`, the existing
+process-wide source must already preserve OTP's numeric representation:
+counter bits 0 through 17 occupy reference word zero, bits 18 through 31
+occupy word one outside its thread and marker fields, and bits 32 through 63
+occupy word two. Timer scheduler ids and magic/resource markers use OTP's
+reserved word-one fields without replacing counter bits. This preparatory
+parity fix does not classify a reference as Internal, grant a source domain,
+or satisfy the lifecycle, collision-lease, or Terminal-state stages below.
+
 Artifact literals, generic canonical conversions, and raw format decoding have
 no owning VM and therefore construct `External` values unless the caller
 supplies an explicit VM-bound classifier.

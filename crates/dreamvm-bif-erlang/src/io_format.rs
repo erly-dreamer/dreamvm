@@ -794,9 +794,8 @@ fn conv_reason_exception(reason: &Term) -> Exception {
 /// make_ref()` then `{io_request, self(), MRef, Request}`.
 fn fresh_reply_ref(table: &ProcessTable) -> (erly_symbols::Ref, Term) {
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let ids = dreamvm_term::ref_counter_words(counter);
     let node = table.local_node().clone();
-    let ids = [lo, hi, 0u32];
     let erl_ref = erly_symbols::Ref::new(node, 0, &ids).expect("3-word ref is always valid");
     let term = Term::reference(DreamRef::new(erl_ref.clone()));
     (erl_ref, term)

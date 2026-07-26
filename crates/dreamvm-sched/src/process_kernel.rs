@@ -2770,8 +2770,8 @@ impl ProcessKernel {
         request: Term,
     ) -> Option<ErlRef> {
         let counter = dreamvm_term::next_ref_counter();
-        let (low, high) = dreamvm_term::ref_counter_words(counter);
-        let reply_ref = ErlRef::new(self.table.local_node().clone(), 0, &[low, high, 0])
+        let words = dreamvm_term::ref_counter_words(counter);
+        let reply_ref = ErlRef::new(self.table.local_node().clone(), 0, &words)
             .expect("fresh monitor ref uses valid words");
         self.table.monitor(caller, server, reply_ref.clone())?;
         let from = Term::tuple2(

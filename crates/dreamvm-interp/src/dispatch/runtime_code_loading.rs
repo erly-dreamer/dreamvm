@@ -31,8 +31,8 @@ struct RuntimeNifLoadProcess<'env, 'ctx> {
 
 fn mint_nif_reference(local_node: &erly_symbols::Atom) -> erly_symbols::Ref {
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-    erly_symbols::Ref::new(local_node.clone(), 0, &[lo, hi, 0])
+    let words = dreamvm_term::ref_counter_words(counter);
+    erly_symbols::Ref::new(local_node.clone(), 0, &words)
         .expect("fresh initialization ref: valid node + counter words")
 }
 

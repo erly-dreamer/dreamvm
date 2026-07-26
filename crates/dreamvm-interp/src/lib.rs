@@ -9176,8 +9176,8 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
 
     fn make_ref(&mut self, ctx: &mut ProcessBifCtx<'_>) -> erly_symbols::Ref {
         let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-        erly_symbols::Ref::new(ctx.table.local_node().clone(), 0, &[lo, hi, 0])
+        let words = dreamvm_term::ref_counter_words(counter);
+        erly_symbols::Ref::new(ctx.table.local_node().clone(), 0, &words)
             .expect("fresh process ref: valid node + counter words")
     }
 
@@ -9284,9 +9284,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // Mint a fresh monitor ref on the local node -- the same counter
         // `make_ref/0` and the hand-written `bif_monitor_2` draw from.
         let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let words = dreamvm_term::ref_counter_words(counter);
         let node = ctx.table.local_node().clone();
-        let mref = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+        let mref = erly_symbols::Ref::new(node, 0, &words)
             .expect("fresh monitor ref: valid node + counter words");
         ctx.table
             .monitor(self.pid.inner(), target, mref)
@@ -9322,9 +9322,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // Mint the correlation ref the same way `monitor` does, then route to the
         // shared `monitor/2` remote-arm setup (queue + bookkeeping + auto-connect).
         let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let words = dreamvm_term::ref_counter_words(counter);
         let node = ctx.table.local_node().clone();
-        let mref = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+        let mref = erly_symbols::Ref::new(node, 0, &words)
             .expect("fresh monitor ref: valid node + counter words");
         dreamvm_bif_erlang::process::setup_remote_name_monitor(
             ctx.table,
@@ -18930,9 +18930,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Mint the monitor ref (same counter as `make_ref/0` / `bif_monitor_2`).
         let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let words = dreamvm_term::ref_counter_words(counter);
         let node_atom = ctx.table.local_node().clone();
-        let mref = erly_symbols::Ref::new(node_atom.clone(), 0, &[lo, hi, 0])
+        let mref = erly_symbols::Ref::new(node_atom.clone(), 0, &words)
             .expect("fresh port-monitor ref: valid node + counter words");
         let ref_term = Term::reference(dreamvm_term::Ref::new(mref.clone()));
 
@@ -31463,9 +31463,9 @@ fn serve_introspect_items(
 /// `req_ref` and the requester-side `introspect_reply_waiters` slot key.
 fn mint_introspect_ref(self_pid: &Pid) -> dreamvm_term::Ref {
     let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let words = dreamvm_term::ref_counter_words(counter);
     let node = self_pid.inner().node().clone();
-    let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0]).expect("3-word ids array is a valid ref");
+    let r = erly_symbols::Ref::new(node, 0, &words).expect("3-word ids array is a valid ref");
     dreamvm_term::Ref::new(r)
 }
 

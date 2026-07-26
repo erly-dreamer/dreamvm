@@ -230,9 +230,8 @@ impl RustProcess for TaskBridge {
 }
 
 pub(crate) fn fresh_process_ref(node: &Atom) -> ErlRef {
-    let (low, high) = ref_counter_words(next_ref_counter());
-    ErlRef::new(node.clone(), 0, &[low, high, 0])
-        .expect("fresh process monitor ref uses valid words")
+    let words = ref_counter_words(next_ref_counter());
+    ErlRef::new(node.clone(), 0, &words).expect("fresh process monitor ref uses valid words")
 }
 
 pub(crate) fn timer_dest_to_term(
