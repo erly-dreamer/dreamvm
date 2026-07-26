@@ -114,6 +114,8 @@ async fn visible_node_is_discoverable_via_port_please() {
 /// completes the handshake. This is the `net_adm:ping`-shaped path.
 #[tokio::test]
 async fn peer_discovers_via_epmd_then_connects() {
+    const FINAL_CREATION: u32 = 0x0BAD_CAFE;
+
     let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
@@ -139,6 +141,8 @@ async fn peer_discovers_via_epmd_then_connects() {
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("bind + EPMD registration must succeed");
+    listener.set_creation(FINAL_CREATION);
+    assert_eq!(listener.creation(), FINAL_CREATION);
 
     // The initiator resolves DREAM via EPMD (the discovery half), then dials.
     let initiator_epmd = daemon.addr();
@@ -163,5 +167,10 @@ async fn peer_discovers_via_epmd_then_connects() {
     assert!(server.is_connected(&node_key));
 
     let peer_conn = initiator.await.expect("initiator task must not panic");
+    assert_eq!(
+        peer_conn.peer().creation,
+        FINAL_CREATION,
+        "the registered plaintext listener must advertise the pre-accept final creation"
+    );
     let _ = peer_conn.close().await;
 }

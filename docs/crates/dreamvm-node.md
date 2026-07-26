@@ -485,6 +485,9 @@ resolve the current transparent-wrapper terms against the cached local node
 name and assigned creation before encoding them. This matches the observable
 role of OTP's `erts_this_node` without forking canonical identity types; the
 explicit term-wrapper provenance migration remains a later ADR 0040 slice.
+The node coordinator finalizes the inbound listener, outbound dialer, and
+detachable cached identity from one creation before it stores or exposes the
+listener to an accept loop.
 
 Visible peers are those that negotiated `DFLAG_PUBLISHED`. `nodes()` returns
 visible peers, `nodes_hidden()` returns hidden peers, and `nodes_connected()`

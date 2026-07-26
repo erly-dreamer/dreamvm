@@ -33,7 +33,8 @@ to the rest of the runtime.
   same maximum-silence interval to future outbound and inbound connections.
   Both default to OTP's 60-second interval.
 - `DistTransport` and `DistListenerHandle` present the same interface for plain
-  TCP and TLS distribution.
+  TCP and TLS distribution. A coordinator can finalize the listener creation
+  uniformly before the first accept, including after an EPMD registration.
 - `DistTlsConfig` and `PeerVerifyMode` build the rustls configuration for
   server-authenticated or mutually authenticated distribution.
 - The handshake advertises the flags DREAM actually implements, including

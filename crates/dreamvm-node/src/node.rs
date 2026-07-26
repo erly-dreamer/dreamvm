@@ -1179,20 +1179,29 @@ impl DreamNode {
             server.bind(listen_addr).await?
         };
 
-        let port = listener.epmd_registered_port();
         let creation = listener.creation();
-        // Cache the registered identity (node name + creation) so it survives a
-        // detach/reattach of the listener while a handshake runs off-thread.
-        // `local_identity` reads this, not the listener directly.
-        // For EPMD-registered nodes: the EPMD-assigned creation.
-        // For ERL_DIST_PORT nodes: creation=1 (fixed; no EPMD to assign one).
-        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, creation));
-        // Propagate the creation to the dialer so outbound `PeerConnection`s
-        // carry the correct `local_creation` for stale-pid detection.
-        self.dialer.set_creation(creation);
+        Ok(self.install_bound_listener(server, listener, creation))
+    }
+
+    /// Publish one fully finalized listener identity to the node coordinator.
+    ///
+    /// The listener is stamped before any owner can detach or accept from it.
+    /// The outbound dialer and cached wire identity receive that same snapshot
+    /// before the listener becomes visible through `self.listener`.
+    fn install_bound_listener(
+        &mut self,
+        server: DistServer,
+        mut listener: DistListenerHandle,
+        final_creation: u32,
+    ) -> u16 {
+        listener.set_creation(final_creation);
+        self.dialer.set_creation(final_creation);
+        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, final_creation));
+
+        let port = listener.epmd_registered_port();
         self.acceptor = Some(server);
         self.listener = Some(listener);
-        Ok(port)
+        port
     }
 
     /// Apply one `epmd_module` BEAM callback across the native-callback boundary,
@@ -1315,7 +1324,7 @@ impl DreamNode {
         // 3. Bind WITHOUT contacting epmd: the custom module owns discovery. The
         //    resolved port (0 = OS-ephemeral) is what register_node then records.
         let bind_addr = SocketAddr::new(listen_addr.ip(), bind_port);
-        let mut listener = server.bind_without_epmd(bind_addr).await?;
+        let listener = server.bind_without_epmd(bind_addr).await?;
         let port = listener.epmd_registered_port();
 
         // 4. register_node(Name, Port, Family) (REQUIRED): {ok, Creation}. A
@@ -1337,22 +1346,11 @@ impl DreamNode {
             }
         })?;
 
-        // Adopt the module-assigned creation as this incarnation's own -- OTP's
-        // `net_kernel:set_node(Node, Creation)`. Stamp the listener FIRST, before
-        // it is stored / before anything can be accepted: `accept` clones the
-        // listener's local identity into each handshake, so every inbound peer
-        // from this point on advertises the registered creation instead of
-        // `bind_without_epmd`'s bind-time placeholder. Then propagate the same
-        // value to the rest of the DREAM-side surface (`node_creation`,
-        // local-pid encode via `registered_identity`, the dialer's outbound
-        // `local_creation`).
-        listener.set_creation(creation);
+        // Preserve the custom registrar's assigned value for `node_creation`,
+        // then publish it through the same pre-accept finalization path used by
+        // the default EPMD and fixed-port modes.
         self.epmd_module_creation = Some(creation);
-        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, creation));
-        self.dialer.set_creation(creation);
-        self.acceptor = Some(server);
-        self.listener = Some(listener);
-        Ok(port)
+        Ok(self.install_bound_listener(server, listener, creation))
     }
 
     /// The custom-`epmd_module` connect path: apply the module's BEAM callbacks
@@ -3982,9 +3980,11 @@ mod tests {
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
     use dreamvm_term::ReprView;
+    use erly_etf::Term as EtfTerm;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
     use dreamvm_distribution::NodeDownCause;
+    use dreamvm_test_epmd::EpmdGuard;
 
     use super::{
         DreamNode, PeerDirection, PendingRestartFanout, RECONNECT_BACKOFF_BASE,
@@ -4021,6 +4021,26 @@ mod tests {
 
     fn process_table(at: &Arc<AtomTable>) -> ProcessTable {
         ProcessTable::new(Arc::clone(at))
+    }
+
+    fn assert_bound_identity_alignment(node: &DreamNode) {
+        let creation = node.node_creation();
+        assert_eq!(
+            node.listener.as_ref().map(|listener| listener.creation()),
+            Some(creation)
+        );
+        assert_eq!(node.dialer.local_creation(), creation);
+        let local = ErlPid::new(Atom::known("nonode@nohost"), 1, 0, 0);
+        let resolved = node
+            .registered_identity
+            .as_ref()
+            .expect("cached identity")
+            .resolve(EtfTerm::Pid(local));
+        let EtfTerm::Pid(ref resolved) = resolved else {
+            panic!("pid identity resolution changed the term kind");
+        };
+        assert_eq!(resolved.creation(), creation);
+        assert!(node.acceptor.is_some());
     }
 
     fn spawn_pid(table: &mut ProcessTable) -> ErlPid {
@@ -4158,6 +4178,35 @@ mod tests {
             !matches!(res, Err(NodeCoordError::CustomEpmdModuleUnsupported { .. })),
             "ERL_DIST_PORT must bypass the custom-epmd_module gate, got {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn fixed_port_listen_finalizes_every_identity_owner_together() {
+        let at = atom_table();
+        let mut node = dream_node(&at).with_erl_dist_port(Some(0));
+        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("fixed-port listener");
+
+        assert_bound_identity_alignment(&node);
+    }
+
+    #[tokio::test]
+    async fn epmd_listen_finalizes_every_identity_owner_together() {
+        let daemon = EpmdGuard::start();
+        let at = atom_table();
+        let mut node = DreamNode::with_epmd(
+            node_name("dream_registered@127.0.0.1"),
+            "testcookie",
+            at,
+            daemon.addr(),
+        )
+        .expect("valid node");
+        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("EPMD-registered listener");
+
+        assert_bound_identity_alignment(&node);
     }
 
     // -----------------------------------------------------------------------

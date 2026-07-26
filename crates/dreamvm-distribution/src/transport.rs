@@ -396,13 +396,13 @@ impl From<TlsDistConnection> for DistTransport {
 /// (`PlainNoEpmd`/`TlsNoEpmd`) hold only the bound TCP socket; EPMD is not
 /// contacted at all.
 ///
-/// The `creation` accessor returns the EPMD-assigned creation for the
-/// EPMD-registered arms, and for the no-EPMD arms a fixed placeholder (`1`,
-/// correct for a single-incarnation k8s container: creation distinguishes node
-/// restarts, and a fixed-port container is replaced, not restarted in place)
-/// UNLESS a custom `-epmd_module`'s `register_node/3` assigned a real one via
-/// [`set_creation`](Self::set_creation), in which case that value reads
-/// through.
+/// The `creation` accessor returns the listener's current handshake creation.
+/// EPMD-registered arms start with the value EPMD assigned, while no-EPMD arms
+/// start with a fixed placeholder (`1`, correct for a single-incarnation k8s
+/// container: creation distinguishes node restarts, and a fixed-port container
+/// is replaced, not restarted in place). The coordinator can finalize any arm
+/// before accepting through [`set_creation`](Self::set_creation), after which
+/// that value reads through.
 pub enum DistListenerHandle {
     /// An EPMD-registered plaintext TCP listener.
     Plain(Box<DistListener>),
@@ -430,9 +430,10 @@ impl DistListenerHandle {
 
     /// The node creation for this listener.
     ///
-    /// For EPMD-registered listeners this is the creation value EPMD assigned in
-    /// the `ALIVE2_X_RESP`. `bind` adopts that value into the acceptor's handshake
-    /// identity so accepted connections advertise it; it is the creation a peer
+    /// For EPMD-registered listeners, `bind` initializes this from the
+    /// `ALIVE2_X_RESP`. The node coordinator may finalize it through
+    /// [`set_creation`](Self::set_creation) before accepting. Accepted
+    /// connections advertise the current value; it is the creation a peer
     /// embeds in pids/ports/refs minted for this node.
     ///
     /// For no-EPMD listeners (`ERL_DIST_PORT` mode) there is no external service
@@ -458,27 +459,29 @@ impl DistListenerHandle {
         }
     }
 
-    /// Adopt a registrar-assigned creation on the no-EPMD listener arms.
+    /// Finalize the creation every listener arm advertises.
     ///
     /// The `-epmd_module` listen path uses this: after `Mod:register_node/3`
     /// returns `{ok, Creation}`, the coordinator stamps it here so every
     /// subsequently accepted inbound handshake advertises the registered
     /// creation instead of `bind_without_epmd`'s bind-time placeholder,
-    /// matching what the EPMD-registered arms get for free at `bind` time.
-    /// Must be called before the first `accept`/`accept_with_timeout`: both
-    /// underlying no-EPMD listener types clone their local identity into each
-    /// accepted handshake, so a change after the first accept only affects
-    /// later connections.
+    /// matching the initial value the EPMD-registered arms receive at `bind`
+    /// time. Must be called before the first `accept`/`accept_with_timeout`:
+    /// all four underlying listener types clone their current local identity
+    /// into each accepted handshake, so a change after the first accept only
+    /// affects later connections.
     ///
-    /// No-op on the EPMD-registered arms (`Plain`/`Tls`): `bind` already
-    /// adopted the EPMD `ALIVE2_X_RESP` creation into the acceptor identity,
-    /// so there is nothing left to stamp.
+    /// EPMD-registered listeners already start with the `ALIVE2_X_RESP`
+    /// creation. They remain mutable here because the node coordinator owns
+    /// the final incarnation decision and may adjust that value before the
+    /// listener is exposed to an accept loop.
     ///
     /// Mirrors OTP's `net_kernel:set_node(Node, Creation)`, which adopts the
     /// creation the EPMD callback (or the `-epmd_module` replacement) returned.
     pub fn set_creation(&mut self, creation: u32) {
         match self {
-            DistListenerHandle::Plain(_) | DistListenerHandle::Tls(_) => {}
+            DistListenerHandle::Plain(l) => l.set_creation(creation),
+            DistListenerHandle::Tls(l) => l.set_creation(creation),
             DistListenerHandle::PlainNoEpmd(l) => l.set_creation(creation),
             DistListenerHandle::TlsNoEpmd(l) => l.set_creation(creation),
         }

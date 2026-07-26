@@ -81,6 +81,8 @@ fn start_epmd() -> (EpmdGuard, SocketAddr) {
 /// DREAM scheduler runs distribution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_mutual_auth_roundtrip() {
+    const FINAL_CREATION: u32 = 0x0BAD_CAFE;
+
     let (_daemon, epmd_addr) = start_epmd();
 
     // One CA + node cert/key, shared by both ends (each is configured MutualAuth
@@ -110,6 +112,8 @@ async fn tls_mutual_auth_roundtrip() {
         listener.is_tls(),
         "the bound listener must be a TLS listener"
     );
+    listener.set_creation(FINAL_CREATION);
+    assert_eq!(listener.creation(), FINAL_CREATION);
 
     // Initiator: TLS, same epmd so `port_please` resolves the acceptor's port.
     let client = DistClient::with_epmd(
@@ -144,6 +148,10 @@ async fn tls_mutual_auth_roundtrip() {
     );
 
     let (_client, mut peer) = dialer.await.expect("dialer task must not panic");
+    assert_eq!(
+        peer.peer_creation, FINAL_CREATION,
+        "the registered TLS listener must advertise the pre-accept final creation"
+    );
     assert!(
         peer.conn.is_tls(),
         "the initiator's established connection must be TLS-protected"
