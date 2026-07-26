@@ -16,9 +16,9 @@ use crate::term::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sig
 // ETF version prefix byte.
 const VERSION_BYTE: u8 = 131;
 
-// Depth cap: defensive against deeply-nested inputs that would
-// otherwise overflow the stack. 1024 levels is well in excess of
-// any real-world ETF payload.
+// Fixed input-nesting cap retained as a bounded-work correctness policy.
+// Materialization itself uses explicit build frames and does not rely on
+// this cap for Rust call-stack safety.
 const DEPTH_CAP: usize = 1024;
 
 // Maximum decompressed size for COMPRESSED terms, matching OTP's
@@ -125,8 +125,22 @@ pub fn decode_term_resolving_cache_refs<'a>(
 // Internal decoder
 // ---------------------------------------------------------------------------
 
-struct Decoder<'a, 'b> {
-    buf: &'a [u8],
+enum Input<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl Input<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+struct InputCursor<'a, 'b> {
+    input: Input<'a>,
     pos: usize,
     /// When present, `ATOM_CACHE_REF` (tag 82) is resolved inline using
     /// this per-message atom translation table.
@@ -134,33 +148,124 @@ struct Decoder<'a, 'b> {
     attab: Option<&'b [erly_symbols::Atom]>,
 }
 
+struct Decoder<'a, 'b> {
+    inputs: Vec<InputCursor<'a, 'b>>,
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Term { depth: usize },
+    Tagged { tag: u8, depth: usize },
+}
+
+enum DecodeStep {
+    Complete(Term),
+    Descend { frame: BuildFrame, request: Request },
+}
+
+enum FrameStep {
+    Complete(Term),
+    CompleteCompressed(Term),
+    Descend(Request),
+}
+
+enum BuildFrame {
+    Tuple {
+        elements: Vec<Term>,
+        remaining: usize,
+        child_depth: usize,
+    },
+    List {
+        elements: Vec<Term>,
+        remaining_elements: usize,
+        child_depth: usize,
+    },
+    Map {
+        pairs: Vec<(Term, Term)>,
+        seen_keys: HashSet<Term>,
+        pending_key: Option<Term>,
+        remaining_pairs: usize,
+        child_depth: usize,
+    },
+    NativeRecord {
+        module: Option<erly_symbols::Atom>,
+        name: Option<erly_symbols::Atom>,
+        is_exported: bool,
+        field_names: std::vec::IntoIter<erly_symbols::Atom>,
+        fields: Vec<(erly_symbols::Atom, Term)>,
+        child_depth: usize,
+    },
+    NewFun {
+        size: u32,
+        arity: u8,
+        uniq: [u8; 16],
+        index: u32,
+        module: Option<erly_symbols::Atom>,
+        old_index: i32,
+        old_uniq: i32,
+        creator_tag: u8,
+        pid: Option<Pid>,
+        free_vars: Vec<Term>,
+        remaining_free_vars: usize,
+        child_depth: usize,
+    },
+    Compressed,
+}
+
 impl<'a, 'b> Decoder<'a, 'b> {
     fn new(buf: &'a [u8]) -> Self {
         Self {
-            buf,
-            pos: 0,
-            attab: None,
+            inputs: vec![InputCursor {
+                input: Input::Borrowed(buf),
+                pos: 0,
+                attab: None,
+            }],
         }
     }
 
     fn new_resolving_cache_refs(buf: &'a [u8], attab: &'b [erly_symbols::Atom]) -> Self {
         Self {
-            buf,
-            pos: 0,
-            attab: Some(attab),
+            inputs: vec![InputCursor {
+                input: Input::Borrowed(buf),
+                pos: 0,
+                attab: Some(attab),
+            }],
         }
     }
 
     fn remaining(&self) -> &'a [u8] {
-        &self.buf[self.pos..]
+        debug_assert_eq!(self.inputs.len(), 1);
+        let root = &self.inputs[0];
+        match &root.input {
+            Input::Borrowed(bytes) => &bytes[root.pos..],
+            Input::Owned(_) => unreachable!("the root decoder input is always borrowed"),
+        }
+    }
+
+    fn current(&self) -> &InputCursor<'a, 'b> {
+        self.inputs
+            .last()
+            .expect("a decoder always has an input cursor")
+    }
+
+    fn current_mut(&mut self) -> &mut InputCursor<'a, 'b> {
+        self.inputs
+            .last_mut()
+            .expect("a decoder always has an input cursor")
+    }
+
+    fn current_remaining(&self) -> &[u8] {
+        let current = self.current();
+        &current.input.as_slice()[current.pos..]
     }
 
     fn read_u8(&mut self) -> Result<u8, DecodeError> {
-        if self.pos >= self.buf.len() {
+        let current = self.current_mut();
+        if current.pos >= current.input.as_slice().len() {
             return Err(DecodeError::Truncated);
         }
-        let b = self.buf[self.pos];
-        self.pos += 1;
+        let b = current.input.as_slice()[current.pos];
+        current.pos += 1;
         Ok(b)
     }
 
@@ -193,13 +298,15 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(f64::from_bits(bits))
     }
 
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        let end = self.pos.checked_add(n).ok_or(DecodeError::Truncated)?;
-        if end > self.buf.len() {
+    fn read_bytes(&mut self, n: usize) -> Result<&[u8], DecodeError> {
+        let current = self.current_mut();
+        let end = current.pos.checked_add(n).ok_or(DecodeError::Truncated)?;
+        if end > current.input.as_slice().len() {
             return Err(DecodeError::Truncated);
         }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
+        let start = current.pos;
+        current.pos = end;
+        let slice = &current.input.as_slice()[start..end];
         Ok(slice)
     }
 
@@ -228,7 +335,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 // AtomCacheRef so callers see the same error from any ATOM_CACHE_REF
                 // path (top-level in decode_for_tag or nested here).
                 let tix = self.read_u8()? as usize;
-                if let Some(attab) = self.attab {
+                if let Some(attab) = self.current().attab {
                     attab
                         .get(tix)
                         .cloned()
@@ -261,27 +368,80 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
     }
 
-    /// Central dispatch. `depth` tracks remaining nesting budget.
+    /// Decode one term without putting compound children on the Rust stack.
+    ///
+    /// `depth` remains the fixed input-nesting budget. Build frames retain
+    /// partially materialized parents while `Request` identifies the next
+    /// child in wire order.
     fn read_term(&mut self, depth: usize) -> Result<Term, DecodeError> {
-        if depth == 0 {
-            return Err(DecodeError::DepthExceeded);
+        let mut frames = Vec::new();
+        let mut request = Request::Term { depth };
+
+        'decode: loop {
+            let mut term = match self.decode_request(request)? {
+                DecodeStep::Complete(term) => term,
+                DecodeStep::Descend {
+                    frame,
+                    request: next,
+                } => {
+                    frames.push(frame);
+                    request = next;
+                    continue;
+                }
+            };
+
+            loop {
+                let Some(frame) = frames.last_mut() else {
+                    debug_assert_eq!(self.inputs.len(), 1);
+                    return Ok(term);
+                };
+                match frame.accept(term)? {
+                    FrameStep::Complete(parent) => {
+                        frames.pop();
+                        term = parent;
+                    }
+                    FrameStep::CompleteCompressed(parent) => {
+                        frames.pop();
+                        self.inputs
+                            .pop()
+                            .expect("a compressed child has an owned input cursor");
+                        debug_assert!(!self.inputs.is_empty());
+                        term = parent;
+                    }
+                    FrameStep::Descend(next) => {
+                        request = next;
+                        continue 'decode;
+                    }
+                }
+            }
         }
-        let t = self.read_u8()?;
+    }
+
+    fn decode_request(&mut self, request: Request) -> Result<DecodeStep, DecodeError> {
+        let (t, depth) = match request {
+            Request::Term { depth } => {
+                if depth == 0 {
+                    return Err(DecodeError::DepthExceeded);
+                }
+                (self.read_u8()?, depth)
+            }
+            Request::Tagged { tag, depth } => (tag, depth),
+        };
         self.decode_for_tag(t, depth)
     }
 
-    fn decode_for_tag(&mut self, t: u8, depth: usize) -> Result<Term, DecodeError> {
+    fn decode_for_tag(&mut self, t: u8, depth: usize) -> Result<DecodeStep, DecodeError> {
         match t {
             // ----- rejected / out-of-scope tags -----
             tag::ATOM_CACHE_REF => {
-                if let Some(attab) = self.attab {
+                if let Some(attab) = self.current().attab {
                     // Resolving mode: return the concrete atom term.
                     let tix = self.read_u8()? as usize;
                     let atom = attab
                         .get(tix)
                         .cloned()
                         .ok_or(DecodeError::InvalidAtomCacheRef { tix: tix as u8 })?;
-                    Ok(Term::Atom(atom))
+                    Ok(DecodeStep::Complete(Term::Atom(atom)))
                 } else {
                     Err(DecodeError::AtomCacheRef)
                 }
@@ -295,15 +455,15 @@ impl<'a, 'b> Decoder<'a, 'b> {
             // ----- integers -----
             tag::SMALL_INTEGER_EXT => {
                 let v = self.read_u8()?;
-                Ok(Term::SmallInteger(v))
+                Ok(DecodeStep::Complete(Term::SmallInteger(v)))
             }
             tag::INTEGER_EXT => {
                 let v = self.read_i32()?;
-                Ok(Term::Integer(v))
+                Ok(DecodeStep::Complete(Term::Integer(v)))
             }
             tag::SMALL_BIG_EXT => {
                 let n = self.read_u8()? as usize;
-                self.decode_bigint(n)
+                self.decode_bigint(n).map(DecodeStep::Complete)
             }
             tag::LARGE_BIG_EXT => {
                 let n = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
@@ -313,7 +473,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                         cap: LARGE_BIG_DIGIT_BYTE_CAP,
                     });
                 }
-                self.decode_bigint(n)
+                self.decode_bigint(n).map(DecodeStep::Complete)
             }
 
             // ----- floats -----
@@ -323,14 +483,14 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     return Err(DecodeError::NonFiniteFloat);
                 }
                 // Safety: we just checked is_finite.
-                Ok(Term::Float(EtfFloat(f)))
+                Ok(DecodeStep::Complete(Term::Float(EtfFloat(f))))
             }
-            tag::FLOAT_EXT => self.decode_legacy_float(),
+            tag::FLOAT_EXT => self.decode_legacy_float().map(DecodeStep::Complete),
 
             // ----- atoms -----
             tag::ATOM_UTF8_EXT | tag::SMALL_ATOM_UTF8_EXT | tag::ATOM_EXT | tag::SMALL_ATOM_EXT => {
                 let atom = self.decode_atom_for_tag(t)?;
-                Ok(Term::Atom(atom))
+                Ok(DecodeStep::Complete(Term::Atom(atom)))
             }
 
             // ----- tuples -----
@@ -345,15 +505,15 @@ impl<'a, 'b> Decoder<'a, 'b> {
             }
 
             // ----- lists -----
-            tag::NIL_EXT => Ok(Term::Nil),
+            tag::NIL_EXT => Ok(DecodeStep::Complete(Term::Nil)),
             tag::LIST_EXT => self.decode_list(depth),
-            tag::STRING_EXT => self.decode_string_ext(),
+            tag::STRING_EXT => self.decode_string_ext().map(DecodeStep::Complete),
 
             // ----- binary / bit-string -----
             tag::BINARY_EXT => {
                 let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
                 let bytes = self.read_bytes_owned(len)?;
-                Ok(Term::Binary(bytes))
+                Ok(DecodeStep::Complete(Term::Binary(bytes)))
             }
             tag::BIT_BINARY_EXT => {
                 let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
@@ -369,9 +529,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     return Err(DecodeError::InvalidBitCount(bits));
                 }
                 let bytes = self.read_bytes_owned(len)?;
-                Ok(Term::BitBinary(
+                Ok(DecodeStep::Complete(Term::BitBinary(
                     BitBinary::new(bytes, bits).map_err(|e| DecodeError::InvalidBitCount(e.0))?,
-                ))
+                )))
             }
 
             // ----- map -----
@@ -381,17 +541,17 @@ impl<'a, 'b> Decoder<'a, 'b> {
             tag::RECORD_EXT => self.decode_native_record(depth),
 
             // ----- identity terms -----
-            tag::NEW_PID_EXT => self.decode_new_pid(),
-            tag::PID_EXT => self.decode_pid_ext(),
-            tag::V4_PORT_EXT => self.decode_v4_port(),
-            tag::NEW_PORT_EXT => self.decode_new_port_ext(),
-            tag::PORT_EXT => self.decode_port_ext(),
-            tag::NEWER_REFERENCE_EXT => self.decode_newer_reference(),
-            tag::NEW_REFERENCE_EXT => self.decode_new_reference_ext(),
-            tag::REFERENCE_EXT => self.decode_reference_ext(),
+            tag::NEW_PID_EXT => self.decode_new_pid().map(DecodeStep::Complete),
+            tag::PID_EXT => self.decode_pid_ext().map(DecodeStep::Complete),
+            tag::V4_PORT_EXT => self.decode_v4_port().map(DecodeStep::Complete),
+            tag::NEW_PORT_EXT => self.decode_new_port_ext().map(DecodeStep::Complete),
+            tag::PORT_EXT => self.decode_port_ext().map(DecodeStep::Complete),
+            tag::NEWER_REFERENCE_EXT => self.decode_newer_reference().map(DecodeStep::Complete),
+            tag::NEW_REFERENCE_EXT => self.decode_new_reference_ext().map(DecodeStep::Complete),
+            tag::REFERENCE_EXT => self.decode_reference_ext().map(DecodeStep::Complete),
 
             // ----- functions / exports -----
-            tag::EXPORT_EXT => self.decode_export(),
+            tag::EXPORT_EXT => self.decode_export().map(DecodeStep::Complete),
             tag::NEW_FUN_EXT => self.decode_new_fun(depth),
 
             other => Err(DecodeError::UnknownTag(other)),
@@ -400,7 +560,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     // ----- compressed -----
 
-    fn decode_compressed(&mut self, depth: usize) -> Result<Term, DecodeError> {
+    fn decode_compressed(&mut self, depth: usize) -> Result<DecodeStep, DecodeError> {
         let declared_size = self.read_u32()?;
         let uncompressed_size =
             usize::try_from(declared_size).map_err(|_| DecodeError::CompressedTooLarge)?;
@@ -410,22 +570,33 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if uncompressed_size > MAX_COMPRESSED_DECODED {
             return Err(DecodeError::CompressedTooLarge);
         }
-        let remaining = self.remaining();
         let mut inflated = Vec::with_capacity(uncompressed_size);
-        {
+        let consumed = {
+            let remaining = self.current_remaining();
             let mut decoder = flate2::read::ZlibDecoder::new(remaining);
             decoder
                 .read_to_end(&mut inflated)
                 .map_err(|e| DecodeError::Decompress(e.to_string()))?;
-            let consumed = decoder.total_in() as usize;
-            self.pos += consumed;
-        }
+            decoder.total_in() as usize
+        };
+        self.current_mut().pos += consumed;
         if inflated.len() != uncompressed_size {
             return Err(DecodeError::Truncated);
         }
         // The inflated bytes start with a tag byte (no version prefix).
-        let mut inner = Decoder::new(&inflated);
-        inner.read_term(depth)
+        // A fresh decoder historically did not inherit the distribution
+        // atom table, and it accepted unread bytes after the inner term.
+        // Keep both properties while putting nested compressed inputs on the
+        // same explicit source stack as ordinary compound build frames.
+        self.inputs.push(InputCursor {
+            input: Input::Owned(inflated),
+            pos: 0,
+            attab: None,
+        });
+        Ok(DecodeStep::Descend {
+            frame: BuildFrame::Compressed,
+            request: Request::Term { depth },
+        })
     }
 
     // ----- bigint -----
@@ -463,28 +634,33 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     // ----- tuples -----
 
-    fn decode_tuple(&mut self, arity: usize, depth: usize) -> Result<Term, DecodeError> {
+    fn decode_tuple(&mut self, arity: usize, depth: usize) -> Result<DecodeStep, DecodeError> {
         let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
-        let mut elements = Vec::with_capacity(arity.min(64));
-        for _ in 0..arity {
-            elements.push(self.read_term(next_depth)?);
+        if arity == 0 {
+            return Ok(DecodeStep::Complete(Term::Tuple(Vec::new())));
         }
-        Ok(Term::Tuple(elements))
+        Ok(DecodeStep::Descend {
+            frame: BuildFrame::Tuple {
+                elements: Vec::with_capacity(arity.min(64)),
+                remaining: arity,
+                child_depth: next_depth,
+            },
+            request: Request::Term { depth: next_depth },
+        })
     }
 
     // ----- lists -----
 
-    fn decode_list(&mut self, depth: usize) -> Result<Term, DecodeError> {
+    fn decode_list(&mut self, depth: usize) -> Result<DecodeStep, DecodeError> {
         let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
         let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
-        let mut elements = Vec::with_capacity(len.min(64));
-        for _ in 0..len {
-            elements.push(self.read_term(next_depth)?);
-        }
-        let tail = self.read_term(next_depth)?;
-        Ok(Term::List {
-            elements,
-            tail: Box::new(tail),
+        Ok(DecodeStep::Descend {
+            frame: BuildFrame::List {
+                elements: Vec::with_capacity(len.min(64)),
+                remaining_elements: len,
+                child_depth: next_depth,
+            },
+            request: Request::Term { depth: next_depth },
         })
     }
 
@@ -507,25 +683,27 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     // ----- map -----
 
-    fn decode_map(&mut self, depth: usize) -> Result<Term, DecodeError> {
+    fn decode_map(&mut self, depth: usize) -> Result<DecodeStep, DecodeError> {
         let arity = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
         let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
-        let mut pairs = Vec::with_capacity(arity.min(16));
-        let mut seen_keys: HashSet<Term> = HashSet::with_capacity(arity.min(16));
-        for _ in 0..arity {
-            let k = self.read_term(next_depth)?;
-            if !seen_keys.insert(k.clone()) {
-                return Err(DecodeError::DuplicateMapKey);
-            }
-            let v = self.read_term(next_depth)?;
-            pairs.push((k, v));
+        if arity == 0 {
+            return Ok(DecodeStep::Complete(Term::Map(Vec::new())));
         }
-        Ok(Term::Map(pairs))
+        Ok(DecodeStep::Descend {
+            frame: BuildFrame::Map {
+                pairs: Vec::with_capacity(arity.min(16)),
+                seen_keys: HashSet::with_capacity(arity.min(16)),
+                pending_key: None,
+                remaining_pairs: arity,
+                child_depth: next_depth,
+            },
+            request: Request::Term { depth: next_depth },
+        })
     }
 
     // ----- native record -----
 
-    fn decode_native_record(&mut self, depth: usize) -> Result<Term, DecodeError> {
+    fn decode_native_record(&mut self, depth: usize) -> Result<DecodeStep, DecodeError> {
         let field_count = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
         let flags = self.read_u8()?;
         let is_exported = match flags {
@@ -542,18 +720,26 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
 
         let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
-        let mut fields = Vec::with_capacity(field_count.min(64));
-        for field_name in field_names {
-            let value = self.read_term(next_depth)?;
-            fields.push((field_name, value));
+        if field_count == 0 {
+            return Ok(DecodeStep::Complete(Term::NativeRecord(NativeRecord {
+                module,
+                name,
+                is_exported,
+                fields: Vec::new(),
+            })));
         }
 
-        Ok(Term::NativeRecord(NativeRecord {
-            module,
-            name,
-            is_exported,
-            fields,
-        }))
+        Ok(DecodeStep::Descend {
+            frame: BuildFrame::NativeRecord {
+                module: Some(module),
+                name: Some(name),
+                is_exported,
+                field_names: field_names.into_iter(),
+                fields: Vec::with_capacity(field_count.min(64)),
+                child_depth: next_depth,
+            },
+            request: Request::Term { depth: next_depth },
+        })
     }
 
     // ----- identity: Pid -----
@@ -697,7 +883,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }))
     }
 
-    fn decode_new_fun(&mut self, depth: usize) -> Result<Term, DecodeError> {
+    fn decode_new_fun(&mut self, depth: usize) -> Result<DecodeStep, DecodeError> {
         let size = self.read_u32()?;
         let arity = self.read_u8()?;
         let uniq: [u8; 16] = self
@@ -714,32 +900,29 @@ impl<'a, 'b> Decoder<'a, 'b> {
         // that depth == 1 here does not silently wrap to usize::MAX.
         let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
         let pid_tag = self.read_u8()?;
-        let pid_term = self.decode_for_tag(pid_tag, next_depth)?;
-        let pid = match &pid_term {
-            Term::Pid(p) => p.clone(),
-            _ => {
-                return Err(DecodeError::NewFunPidExpected {
-                    observed_tag: pid_tag,
-                });
-            }
-        };
-        let mut free_vars = Vec::with_capacity(num_free as usize);
-        for _ in 0..num_free {
-            free_vars.push(self.read_term(next_depth)?);
-        }
-        // num_free is derived from free_vars.len() in the NewFun struct; the
-        // wire value is dropped here because free_vars.len() is authoritative.
-        Ok(Term::NewFun(NewFun {
-            size,
-            arity,
-            uniq,
-            index,
-            module,
-            old_index,
-            old_uniq,
-            pid,
-            free_vars,
-        }))
+        Ok(DecodeStep::Descend {
+            frame: BuildFrame::NewFun {
+                size,
+                arity,
+                uniq,
+                index,
+                module: Some(module),
+                old_index,
+                old_uniq,
+                creator_tag: pid_tag,
+                pid: None,
+                free_vars: Vec::with_capacity(num_free as usize),
+                remaining_free_vars: num_free as usize,
+                child_depth: next_depth,
+            },
+            // Preserve the historical pre-read creator tag path: unlike an
+            // ordinary child request, depth zero does not fail until the
+            // selected tag's own decoder needs to descend.
+            request: Request::Tagged {
+                tag: pid_tag,
+                depth: next_depth,
+            },
+        })
     }
 
     /// Read an integer term as i32 from any fixnum-producing tag.
@@ -818,6 +1001,160 @@ impl<'a, 'b> Decoder<'a, 'b> {
     }
 }
 
+impl BuildFrame {
+    fn accept(&mut self, term: Term) -> Result<FrameStep, DecodeError> {
+        match self {
+            Self::Tuple {
+                elements,
+                remaining,
+                child_depth,
+            } => {
+                elements.push(term);
+                *remaining -= 1;
+                if *remaining == 0 {
+                    Ok(FrameStep::Complete(Term::Tuple(std::mem::take(elements))))
+                } else {
+                    Ok(FrameStep::Descend(Request::Term {
+                        depth: *child_depth,
+                    }))
+                }
+            }
+            Self::List {
+                elements,
+                remaining_elements,
+                child_depth,
+            } => {
+                if *remaining_elements == 0 {
+                    Ok(FrameStep::Complete(Term::List {
+                        elements: std::mem::take(elements),
+                        tail: Box::new(term),
+                    }))
+                } else {
+                    elements.push(term);
+                    *remaining_elements -= 1;
+                    Ok(FrameStep::Descend(Request::Term {
+                        depth: *child_depth,
+                    }))
+                }
+            }
+            Self::Map {
+                pairs,
+                seen_keys,
+                pending_key,
+                remaining_pairs,
+                child_depth,
+            } => {
+                if let Some(key) = pending_key.take() {
+                    pairs.push((key, term));
+                    *remaining_pairs -= 1;
+                    if *remaining_pairs == 0 {
+                        Ok(FrameStep::Complete(Term::Map(std::mem::take(pairs))))
+                    } else {
+                        Ok(FrameStep::Descend(Request::Term {
+                            depth: *child_depth,
+                        }))
+                    }
+                } else {
+                    if !seen_keys.insert(term.clone()) {
+                        return Err(DecodeError::DuplicateMapKey);
+                    }
+                    *pending_key = Some(term);
+                    Ok(FrameStep::Descend(Request::Term {
+                        depth: *child_depth,
+                    }))
+                }
+            }
+            Self::NativeRecord {
+                module,
+                name,
+                is_exported,
+                field_names,
+                fields,
+                child_depth,
+            } => {
+                let field_name = field_names
+                    .next()
+                    .expect("native-record frames retain one name per value");
+                fields.push((field_name, term));
+                if field_names.len() == 0 {
+                    Ok(FrameStep::Complete(Term::NativeRecord(NativeRecord {
+                        module: module
+                            .take()
+                            .expect("a native-record frame retains its module"),
+                        name: name.take().expect("a native-record frame retains its name"),
+                        is_exported: *is_exported,
+                        fields: std::mem::take(fields),
+                    })))
+                } else {
+                    Ok(FrameStep::Descend(Request::Term {
+                        depth: *child_depth,
+                    }))
+                }
+            }
+            Self::NewFun {
+                size,
+                arity,
+                uniq,
+                index,
+                module,
+                old_index,
+                old_uniq,
+                creator_tag,
+                pid,
+                free_vars,
+                remaining_free_vars,
+                child_depth,
+            } => {
+                if pid.is_some() {
+                    free_vars.push(term);
+                    *remaining_free_vars -= 1;
+                    if *remaining_free_vars == 0 {
+                        Ok(FrameStep::Complete(Term::NewFun(NewFun {
+                            size: *size,
+                            arity: *arity,
+                            uniq: *uniq,
+                            index: *index,
+                            module: module.take().expect("a new-fun frame retains its module"),
+                            old_index: *old_index,
+                            old_uniq: *old_uniq,
+                            pid: pid.take().expect("a new-fun frame has decoded its creator"),
+                            free_vars: std::mem::take(free_vars),
+                        })))
+                    } else {
+                        Ok(FrameStep::Descend(Request::Term {
+                            depth: *child_depth,
+                        }))
+                    }
+                } else {
+                    let Term::Pid(creator) = &term else {
+                        return Err(DecodeError::NewFunPidExpected {
+                            observed_tag: *creator_tag,
+                        });
+                    };
+                    *pid = Some(creator.clone());
+                    if *remaining_free_vars == 0 {
+                        return Ok(FrameStep::Complete(Term::NewFun(NewFun {
+                            size: *size,
+                            arity: *arity,
+                            uniq: *uniq,
+                            index: *index,
+                            module: module.take().expect("a new-fun frame retains its module"),
+                            old_index: *old_index,
+                            old_uniq: *old_uniq,
+                            pid: pid.take().expect("a new-fun frame has decoded its creator"),
+                            free_vars: std::mem::take(free_vars),
+                        })));
+                    }
+                    Ok(FrameStep::Descend(Request::Term {
+                        depth: *child_depth,
+                    }))
+                }
+            }
+            Self::Compressed => Ok(FrameStep::CompleteCompressed(term)),
+        }
+    }
+}
+
 // Map ConstructionError from erly-symbols to DecodeError. Only
 // `Ref::new` can fail (`InvalidRefLen`); `Pid::new` and
 // `Port::new` are total per ADR 0012.
@@ -825,4 +1162,26 @@ fn map_construction<T>(r: Result<T, ConstructionError>) -> Result<T, DecodeError
     r.map_err(|e| match e {
         ConstructionError::InvalidRefLen => DecodeError::RefTooManyIds,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEPTH_CAP, DecodeError, Decoder};
+
+    #[test]
+    fn depth_error_does_not_consume_the_blocked_child_tag() {
+        let mut bytes = Vec::with_capacity(DEPTH_CAP * 2 + 1);
+        for _ in 0..DEPTH_CAP {
+            bytes.extend_from_slice(&[104, 1]); // one-element SMALL_TUPLE_EXT
+        }
+        bytes.push(0); // malformed child that the exhausted budget must not read
+
+        let mut decoder = Decoder::new(&bytes);
+        assert_eq!(
+            decoder.read_term(DEPTH_CAP).unwrap_err(),
+            DecodeError::DepthExceeded
+        );
+        assert_eq!(decoder.inputs[0].pos, DEPTH_CAP * 2);
+        assert_eq!(decoder.remaining(), &[0]);
+    }
 }

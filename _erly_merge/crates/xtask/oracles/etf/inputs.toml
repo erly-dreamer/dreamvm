@@ -260,5 +260,9 @@ description = "mixed: {[1, 2], #{a => b}, <<\"binary\">>}"
 source = "{[1, 2], #{a => b}, <<\"binary\">>}"
 
 [[input]]
+description = "deep tuple: 1023 unary levels (decoder boundary)"
+source = "lists:foldl(fun(_, Acc) -> {Acc} end, ok, lists:seq(1, 1023))"
+
+[[input]]
 description = "mixed: [{ok, 1}, {error, 2}]"
 source = "[{ok, 1}, {error, 2}]"

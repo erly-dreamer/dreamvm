@@ -27,6 +27,22 @@ fn with_prefix(mut v: Vec<u8>) -> Vec<u8> {
     out
 }
 
+fn compress_raw_term(inner: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut compressed = Vec::new();
+    {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+        encoder.write_all(inner).unwrap();
+        encoder.finish().unwrap();
+    }
+    let mut wrapper = vec![80];
+    wrapper.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+    wrapper.extend_from_slice(&compressed);
+    wrapper
+}
+
 // ---------------------------------------------------------------------------
 // Primitive scalars
 // ---------------------------------------------------------------------------
@@ -859,29 +875,54 @@ fn pid_ext_node_atom_cache_ref_without_attab_returns_atom_cache_ref_error() {
 
 #[test]
 fn compressed_wrapper() {
-    // Build a small ETF term (atom "hello"), deflate it, then wrap in tag 80.
-    use std::io::Write as _;
-
     // The inner payload is just the tag + data for SMALL_ATOM_UTF8_EXT "hello"
     // (no version prefix -- the compressed wrapper contains a raw term).
     let inner: Vec<u8> = vec![119, 5, b'h', b'e', b'l', b'l', b'o'];
-    let uncompressed_size = inner.len() as u32;
-
-    let mut compressed: Vec<u8> = Vec::new();
-    {
-        let mut enc =
-            flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
-        enc.write_all(&inner).unwrap();
-        enc.finish().unwrap();
-    }
-
-    let mut v = vec![80]; // COMPRESSED tag
-    v.extend_from_slice(&uncompressed_size.to_be_bytes());
-    v.extend_from_slice(&compressed);
 
     assert_eq!(
-        decode_with_prefix(&with_prefix(v)).unwrap(),
+        decode_with_prefix(&with_prefix(compress_raw_term(&inner))).unwrap(),
         Term::Atom(Atom::known("hello"))
+    );
+}
+
+#[test]
+fn deeply_nested_compressed_wrappers_are_stack_safe() {
+    let mut bytes = vec![97, 42];
+    for _ in 0..2048 {
+        bytes = compress_raw_term(&bytes);
+    }
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            assert_eq!(
+                decode_with_prefix(&with_prefix(bytes)).unwrap(),
+                Term::SmallInteger(42)
+            );
+        })
+        .unwrap()
+        .join()
+        .expect("compressed input cursors must not consume the Rust call stack");
+}
+
+#[test]
+fn compressed_inner_trailing_bytes_remain_accepted() {
+    // The historical compressed path decodes one inner term and does not
+    // require the inflated buffer to end there. Preserve that behavior even
+    // though decode_with_prefix still rejects bytes after the outer zlib
+    // stream.
+    let bytes = compress_raw_term(&[97, 1, 97, 2]);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(bytes)).unwrap(),
+        Term::SmallInteger(1)
+    );
+}
+
+#[test]
+fn compressed_inner_term_does_not_inherit_the_atom_translation_table() {
+    let bytes = compress_raw_term(&[82, 0]);
+    assert_eq!(
+        decode_term_resolving_cache_refs(&bytes, &[Atom::known("resolved")]).unwrap_err(),
+        DecodeError::AtomCacheRef
     );
 }
 
@@ -1032,33 +1073,66 @@ fn decode_term_empty() {
 // Depth cap
 // ---------------------------------------------------------------------------
 
+fn unary_tuple_bytes(depth: usize, leaf: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+        bytes.extend_from_slice(&[104, 1]);
+    }
+    bytes.push(leaf);
+    bytes
+}
+
 #[test]
-fn depth_exceeded() {
-    // Build a deeply nested tuple that exceeds DEPTH_CAP (1024).
-    // Each nesting level adds: SMALL_TUPLE_EXT(104) arity=1.
-    // We build 1030 levels deep, which exceeds the cap of 1024.
-    //
-    // The test is run in a thread with a 32 MB stack so that the debug-build
-    // frame overhead doesn't cause a real stack overflow before our depth cap
-    // fires. (In release builds the cap fires well before any real overflow;
-    // in debug builds each frame is larger due to lack of optimization.)
-    let result = std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
+fn depth_boundary_is_stack_safe_on_a_128_kib_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
         .spawn(|| {
-            let depth = 1030usize;
-            let mut v: Vec<u8> = Vec::new();
-            for _ in 0..depth {
-                v.push(104); // SMALL_TUPLE_EXT
-                v.push(1); // arity=1
-            }
-            // Innermost element: NIL
-            v.push(106);
-            decode_with_prefix(&with_prefix(v))
+            let deepest_valid =
+                decode_with_prefix(&with_prefix(unary_tuple_bytes(1023, 106))).unwrap();
+            drop(deepest_valid);
+
+            assert_eq!(
+                decode_with_prefix(&with_prefix(unary_tuple_bytes(1024, 106))).unwrap_err(),
+                DecodeError::DepthExceeded
+            );
         })
         .unwrap()
         .join()
-        .unwrap();
-    assert_eq!(result.unwrap_err(), DecodeError::DepthExceeded);
+        .expect("iterative decoding and cleanup must fit on a 128 KiB stack");
+}
+
+#[test]
+fn deep_malformed_leaf_keeps_its_error_inside_the_depth_budget() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            assert_eq!(
+                decode_with_prefix(&with_prefix(unary_tuple_bytes(1023, 0))).unwrap_err(),
+                DecodeError::UnknownTag(0)
+            );
+
+            let mut invalid_bits = unary_tuple_bytes(1023, 77);
+            invalid_bits.extend_from_slice(&1u32.to_be_bytes());
+            invalid_bits.extend_from_slice(&[0, 0xAB]);
+            assert_eq!(
+                decode_with_prefix(&with_prefix(invalid_bits)).unwrap_err(),
+                DecodeError::InvalidBitCount(0)
+            );
+
+            // The outer frame owns a fully materialized deep first sibling
+            // when the second sibling fails. Error unwinding must drop that
+            // partial result without recursing through the Rust call stack.
+            let mut partial = vec![104, 2];
+            partial.extend_from_slice(&unary_tuple_bytes(1022, 106));
+            partial.push(0);
+            assert_eq!(
+                decode_with_prefix(&with_prefix(partial)).unwrap_err(),
+                DecodeError::UnknownTag(0)
+            );
+        })
+        .unwrap()
+        .join()
+        .expect("malformed deep-term cleanup must fit on a 128 KiB stack");
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,5 +1618,95 @@ fn decode_term_resolving_cache_refs_empty_attab() {
     assert_eq!(
         decode_term_resolving_cache_refs(&[82, 0], &attab).unwrap_err(),
         DecodeError::InvalidAtomCacheRef { tix: 0 }
+    );
+}
+
+#[test]
+fn compound_children_resolve_cache_refs_in_wire_order() {
+    let attab = [Atom::known("available")];
+
+    // LIST_EXT reads its element before its tail.
+    let mut list = vec![108];
+    list.extend_from_slice(&1u32.to_be_bytes());
+    list.extend_from_slice(&[82, 1]);
+    list.extend_from_slice(&[82, 2]);
+    assert_eq!(
+        decode_term_resolving_cache_refs(&list, &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 1 }
+    );
+
+    // MAP_EXT reads a key before its value.
+    let mut map = vec![116];
+    map.extend_from_slice(&1u32.to_be_bytes());
+    map.extend_from_slice(&[82, 1]);
+    map.extend_from_slice(&[82, 2]);
+    assert_eq!(
+        decode_term_resolving_cache_refs(&map, &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 1 }
+    );
+
+    // RECORD_EXT reads every field-name atom before its first value.
+    let mut record = vec![67];
+    record.extend_from_slice(&2u32.to_be_bytes());
+    record.extend_from_slice(&[0, 82, 0, 82, 0]); // flags, module, name
+    record.extend_from_slice(&[82, 0, 82, 1]); // field names
+    record.extend_from_slice(&[82, 2, 82, 3]); // values
+    assert_eq!(
+        decode_term_resolving_cache_refs(&record, &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 1 }
+    );
+}
+
+#[test]
+fn duplicate_map_key_precedes_its_malformed_value() {
+    let mut map = vec![116];
+    map.extend_from_slice(&2u32.to_be_bytes());
+    map.extend_from_slice(&[97, 1, 97, 10]);
+    map.extend_from_slice(&[97, 1, 0]);
+    assert_eq!(decode_term(&map).unwrap_err(), DecodeError::DuplicateMapKey);
+}
+
+#[test]
+fn export_and_identity_atoms_precede_later_payloads() {
+    let attab = [Atom::known("available")];
+
+    // EXPORT_EXT reads module then function before asking for its arity.
+    let export = [113, 82, 0, 82, 1, 0];
+    assert_eq!(
+        decode_term_resolving_cache_refs(&export, &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 1 }
+    );
+
+    // PID_EXT reads its node atom before its truncated numeric payload.
+    let pid = [103, 82, 1];
+    assert_eq!(
+        decode_term_resolving_cache_refs(&pid, &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 1 }
+    );
+}
+
+#[test]
+fn new_fun_creator_node_precedes_free_variables() {
+    let attab = [Atom::known("module")];
+    let mut payload = Vec::new();
+    payload.push(0); // arity
+    payload.extend_from_slice(&[0; 16]); // uniq
+    payload.extend_from_slice(&0u32.to_be_bytes()); // index
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_free
+    payload.extend_from_slice(&[82, 0]); // module
+    payload.extend_from_slice(&[97, 0, 97, 0]); // old index, old uniq
+    payload.push(88); // NEW_PID_EXT creator
+    payload.extend_from_slice(&[82, 1]); // creator node
+    payload.extend_from_slice(&0u32.to_be_bytes()); // id
+    payload.extend_from_slice(&0u32.to_be_bytes()); // serial
+    payload.extend_from_slice(&0u32.to_be_bytes()); // creation
+    payload.extend_from_slice(&[82, 2]); // free variable
+
+    let mut new_fun = vec![112];
+    new_fun.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    new_fun.extend_from_slice(&payload);
+    assert_eq!(
+        decode_term_resolving_cache_refs(&new_fun, &attab).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 1 }
     );
 }

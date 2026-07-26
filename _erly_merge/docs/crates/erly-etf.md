@@ -149,6 +149,15 @@ second work buffer. Cloning copies the compound structure into the
 eventual output containers, while atoms and identity values retain their
 shared backing where applicable.
 
+The decoder materializes compound terms with an explicit build-frame
+stack as well. Tuple elements, list elements and tail, map keys and
+values, native-record values, and new-fun environment values are read in
+wire order without recursive Rust calls. Nested `COMPRESSED` wrappers use
+an owned-input cursor stack, including the historical behavior that an
+inner compressed term neither inherits a distribution atom table nor
+requires EOF in its inflated buffer. The fixed 1024-level input cap
+remains a bounded-work policy; decoder stack safety does not depend on it.
+
 Two cross-cutting helpers live alongside the codec because every
 caller of `Term` needs them and duplicating each across N crates
 introduced silent divergence (some local copies mis-described
@@ -282,9 +291,10 @@ sites `.map_err` to their own error type. Helpers:
   error. Reading bytes from pre-OTP-23 systems is not on the
   supported range.
 - **DoS hardening.** Per stewardship trust model, this crate trusts
-  user-supplied bytes from the user's own toolchain. We cap nested-
-  term depth to a reasonable default to prevent stack overflow on
-  malformed input; we do not harden against attacker-tuned inputs.
+  user-supplied bytes from the user's own toolchain. We retain a fixed
+  1024-level nested-term cap as a bounded-work policy; iterative
+  materialization independently prevents Rust call-stack overflow. We
+  do not harden against attacker-tuned inputs.
 - **Salsa and async.** Per ADRs 0002 and 0003, a `erly-etf-salsa`
   adapter crate has clear shape and purpose (sync/salsa wrapper
   around this sans-io foundation) and is governed by the scope-doc
@@ -395,7 +405,12 @@ higher since it skips atom allocation entirely.
   reject cases (AtomCacheRef, LocalExt, RemovedFunExt, truncated
   inputs, bad version byte, depth cap, non-finite floats, invalid
   bigint sign byte, compressed size cap, corrupt zlib, empty
-  bitstring, depth-underflow regression on NEW_FUN_EXT).
+  bitstring, depth-underflow regression on NEW_FUN_EXT). Boundary
+  decoding and malformed cleanup run on a 128 KiB thread stack;
+  ordering cases pin list-element-before-tail, map-key-before-value
+  and duplicate-before-value precedence, record names before values,
+  and export/new-fun/identity atom positions. A 2,048-wrapper compressed
+  term pins stack-safe owned-input cursor traversal.
 - **Round-trip property tests.** `tests/roundtrip.rs`. Per-variant
   proptest generators (leaves + bounded recursive compound terms,
   depth <= 3). Top-level invariant: encode -> decode == original
@@ -418,8 +433,9 @@ higher since it skips atom allocation entirely.
   `term_to_binary/1` via `cargo xtask gen-etf-oracle`; oracle
   committed at `tests/fixtures/etf_oracle.toml`. Test asserts:
   decode oracle bytes -> re-encode == oracle bytes, byte-for-byte.
-  Native records use OTP's `records:create/4` expression path in
-  the oracle inputs. Pid/Port/Ref/NewFun/Compressed omitted from
+  The corpus includes a 1,023-level unary tuple at the fixed decoder
+  boundary. Native records use OTP's `records:create/4` expression
+  path in the oracle inputs. Pid/Port/Ref/NewFun/Compressed omitted from
   oracle (runtime state or non-expressible in stable source;
   covered by decode unit tests and round-trip property tests).
 - **Term-order oracle (ADR 0008).** `tests/order_oracle.rs`. A

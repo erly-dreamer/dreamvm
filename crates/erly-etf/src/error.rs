@@ -41,9 +41,10 @@ pub enum DecodeError {
     /// A `NEWER_REFERENCE_EXT` payload declared more than 5 ID words
     /// (the OTP-26 cap under `DFLAG_V4_NC`).
     RefTooManyIds,
-    /// Nested-term depth exceeded the configured cap. Defensive
-    /// against malformed inputs that would otherwise overflow the
-    /// stack.
+    /// Nested-term depth exceeded the decoder's fixed input cap.
+    ///
+    /// Materialization is iterative; this is a bounded-work correctness
+    /// policy, not a Rust call-stack guard.
     DepthExceeded,
     /// `BIT_BINARY_EXT` carried a trailing-bits count outside the
     /// valid range. Valid values are 1..=8 for non-empty bitstrings

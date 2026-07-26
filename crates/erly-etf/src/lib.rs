@@ -111,6 +111,10 @@
 //! nested terms without consuming the Rust call stack. Their traversal
 //! continuations scale with nesting depth rather than the number of
 //! siblings in a tuple, list, map, record, or fun.
+//! Decoding uses the same heap-continuation posture: compound parents and
+//! nested compressed inputs are retained in explicit stacks while children
+//! are read in wire order. A fixed 1024-level input cap remains as a
+//! bounded-work policy; it is no longer what prevents native stack overflow.
 //!
 //! `flate2` is a default dependency for compressed-term decoding (tag
 //! 80). The `serde` feature (off by default) adds `Serialize` and
