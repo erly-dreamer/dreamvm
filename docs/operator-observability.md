@@ -112,8 +112,10 @@ through the `erly-crashdump` parser. That proves parser compatibility; it does
 not imply that every OTP diagnostic tool supports every DREAM-specific field.
 
 The CBOR format carries versioned process, module, ETS, port, scheduler,
-memory, distribution, recent-log, and build-information data. Render it as
-JSON:
+memory, distribution, recent-log, and build-information data. Native build
+entries retain their source and explicit `rustler_shim` choice, so a
+post-mortem can distinguish a compatibility-shim crate from a DREAM-native
+crate. Render it as JSON:
 
 ```console
 $ dreamvm crashdump erl_crash.dump.cbor | jq '{slogan, created}'

@@ -290,7 +290,8 @@ Independent or recreated VMs receive independent instances:
   supported Rust SDK contract;
 - `vm_services`: the single type-erased logging bridge attached by the
   scheduler layer; and
-- `build_info`: immutable assembled-executable provenance.
+- `build_info`: immutable assembled-executable provenance, including each
+  native manifest entry's source spelling and explicit `rustler_shim` choice.
 
 The shared outbound-connect queue stores validated `NodeName` values. BEAM
 atoms and configuration text are parsed by their producers before entering the

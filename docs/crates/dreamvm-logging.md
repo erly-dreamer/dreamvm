@@ -122,7 +122,8 @@ The crate owns the serializable `CrashDump` model and two encodings:
 
 Composition roots populate the model using snapshots from the scheduler,
 process table, code server, ETS, ports, distribution, memory counters, build
-information, and recent-event ring. Missing information remains absent or
+information (including each native entry's Rustler-shim choice), and
+recent-event ring. Missing information remains absent or
 empty; it is never invented. The text format follows OTP section syntax, but
 DREAM-specific CBOR fields are not promised to work in every OTP diagnostic
 tool. `Calling Thread` reports the scheduler that initiated capture when that

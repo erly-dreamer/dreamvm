@@ -2,8 +2,9 @@
 
 Reference pages describe the commands, configuration, compatibility, and
 operational contracts of the current source tree. Most of these pages live at
-the `docs/` root rather than under `reference/`; this directory holds one local
-page, the [native cost declaration census](native-cost-census.md). Start with a
+the `docs/` root rather than under `reference/`; this directory holds two local
+pages, the [native cost declaration census](native-cost-census.md) and the
+[Rustler compatibility report](rustler-compatibility-report.md). Start with a
 [guide](../guides/README.md) if you want a worked path instead.
 
 ## Commands and configuration
@@ -12,6 +13,7 @@ page, the [native cost declaration census](native-cost-census.md). Start with a
 - [`dream.toml` schema](../dream-toml-schema.md)
 - [VM tuning](../vm-tuning-guide.md)
 - [Native cost declaration census](native-cost-census.md)
+- [Rustler compatibility report](rustler-compatibility-report.md)
 
 ## Compatibility and support
 

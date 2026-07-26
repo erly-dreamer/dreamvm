@@ -75,6 +75,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod native_costs;
+mod rustler_compatibility;
 
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
@@ -1366,7 +1367,7 @@ enum Command {
         #[arg(long = "log-level", value_name = "LEVEL")]
         log_level: Option<String>,
     },
-    /// Inspect a .beam file (chunks, atoms, IR).
+    /// Inspect BEAM structure or metadata linked into this executable.
     Inspect {
         #[command(subcommand)]
         what: InspectWhat,
@@ -1461,6 +1462,12 @@ enum Command {
 enum InspectWhat {
     /// Report the native cost declarations linked into this executable.
     NativeCosts {
+        /// Emit the versioned JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report the Rustler source-shim surface linked into this executable.
+    RustlerCompatibility {
         /// Emit the versioned JSON document.
         #[arg(long)]
         json: bool,
@@ -2445,6 +2452,15 @@ fn cmd_inspect(what: InspectWhat) -> ExitCode {
                 ExitCode::from(EXIT_INTERNAL)
             }
         },
+        InspectWhat::RustlerCompatibility { json } => {
+            match rustler_compatibility::write_report(json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::from(EXIT_INTERNAL)
+                }
+            }
+        }
         InspectWhat::Chunks { beam_file } => cmd_inspect_chunks(beam_file),
         InspectWhat::Atoms { beam_file } => cmd_inspect_atoms(beam_file),
         InspectWhat::Ir { beam_file, mfa } => cmd_inspect_ir(beam_file, &mfa),

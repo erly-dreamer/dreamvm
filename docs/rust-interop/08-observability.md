@@ -151,7 +151,11 @@ Info = dreamvm:build_info(),
 An assembled executable reports `generated => true` and uses binaries for
 profiles, names, versions, and hashes. A normal workspace binary reports
 `generated => false`, `undefined` for unavailable provenance fields, and empty
-application and native lists. See [Building mixed-language
+application and native lists. Each native entry also carries the exact
+`rustler_shim` boolean selected by the assembly manifest. Use
+`dreamvm inspect rustler-compatibility` when you want that choice correlated
+with the Rustler modules, NIFs, and resources linked into the executable. See
+[Building mixed-language
 applications](07-assembly.md) for the manifest and bundle formats.
 
 ## Expose typed service state

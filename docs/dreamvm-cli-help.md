@@ -337,6 +337,22 @@ not run bodies, measure them, calibrate costs, or change a cost table. See the
 [native cost declaration census reference](reference/native-cost-census.md)
 for the JSON schema, dispositions, hashes, and coverage limits.
 
+### Inspect linked Rustler compatibility
+
+```console
+$ dreamvm inspect rustler-compatibility
+$ dreamvm inspect rustler-compatibility --json
+```
+
+Run this read-only command on an assembled application to correlate its
+`rustler_shim = true` manifest entries with the Rustler modules, NIF MFAs,
+schedules, fixed report-only costs, and automatic resource callback flags
+linked into that exact executable. It also carries the supported profile
+summary, current caveats, permanent declines, and coverage gaps. It does not
+call NIFs or certify an arbitrary dependency. See the
+[Rustler compatibility report reference](reference/rustler-compatibility-report.md)
+for the JSON schema and how to read the limits.
+
 ### Check an installation
 
 ```console

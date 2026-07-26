@@ -2410,6 +2410,97 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         );
     }
 
+    let compatibility = Command::new(example.join(&rustler_output))
+        .args(["inspect", "rustler-compatibility", "--json"])
+        .output()
+        .map_err(|error| format!("cannot run assembled Rustler compatibility report: {error}"))?;
+    if !compatibility.status.success() {
+        return Err(format!(
+            "assembled Rustler compatibility report failed (exit {}):\n{}",
+            compatibility.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&compatibility.stderr)
+        ));
+    }
+    let compatibility: serde_json::Value = serde_json::from_slice(&compatibility.stdout)
+        .map_err(|error| format!("assembled Rustler compatibility report is not JSON: {error}"))?;
+    if compatibility["schema_version"] != 1
+        || compatibility["profile"] != "rustler-0.37.4-high-level-source-shim"
+        || !compatibility["build"].is_object()
+    {
+        return Err(
+            "assembled Rustler compatibility report omitted its v1 profile/build identity"
+                .to_owned(),
+        );
+    }
+    let rustler_crate = compatibility["crates"]
+        .as_array()
+        .and_then(|crates| {
+            crates
+                .iter()
+                .find(|krate| krate["native_impl"] == "ported-nif-rustler")
+        })
+        .ok_or_else(|| {
+            "assembled Rustler compatibility report omitted ported-nif-rustler".to_owned()
+        })?;
+    if rustler_crate["manifest"]["rustler_shim"] != true
+        || rustler_crate["linked_rustler_surface"] != true
+    {
+        return Err(
+            "assembled Rustler compatibility report did not correlate the manifest shim choice with linked inventory"
+                .to_owned(),
+        );
+    }
+    let rustler_module = rustler_crate["modules"]
+        .as_array()
+        .and_then(|modules| {
+            modules
+                .iter()
+                .find(|module| module["module"] == "Elixir.PortedNif.Native")
+        })
+        .ok_or_else(|| {
+            "assembled Rustler compatibility report omitted Elixir.PortedNif.Native".to_owned()
+        })?;
+    if rustler_module["interception"]["load_callback"] != true {
+        return Err(
+            "assembled Rustler compatibility report omitted the linked load callback".to_owned(),
+        );
+    }
+    let reported_nifs = rustler_module["nifs"]
+        .as_array()
+        .ok_or_else(|| "assembled Rustler compatibility report omitted NIF rows".to_owned())?;
+    if reported_nifs.is_empty()
+        || !reported_nifs.iter().all(|nif| {
+            nif["evaluated_shape"] == "constant"
+                && nif["evaluated_constant"] == 1
+                && nif["disposition"] == "rustler-report-only"
+        })
+        || !reported_nifs
+            .iter()
+            .any(|nif| nif["schedule"] == "dirty-cpu")
+        || !reported_nifs
+            .iter()
+            .any(|nif| nif["schedule"] == "dirty-io")
+    {
+        return Err(
+            "assembled Rustler compatibility report did not preserve the linked NIF schedule/fixed report-only cost state"
+                .to_owned(),
+        );
+    }
+    let reported_resources = rustler_module["resources"]
+        .as_array()
+        .ok_or_else(|| "assembled Rustler compatibility report omitted resource rows".to_owned())?;
+    if !reported_resources
+        .iter()
+        .any(|resource| resource["custom_destructor"] == true)
+        || !reported_resources
+            .iter()
+            .any(|resource| resource["down_callback"] == true)
+    {
+        return Err(
+            "assembled Rustler compatibility report omitted resource callback flags".to_owned(),
+        );
+    }
+
     let rustler_eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), {Bytes,Referenced,Copied}='Elixir.PortedNif':subbinary_representation_probe(), Thresholds='Elixir.PortedNif':subbinary_threshold_probe(), Lifecycle='Elixir.PortedNif':load_nif_lifecycle_probe(), InitReport='Elixir.PortedNif':rustler_init_report_probe(), Leaf='Elixir.PortedNif':rustler_leaf_probe(), SchedulerThread='Elixir.PortedNif':rustler_scheduler_thread_probe(), Serde='Elixir.PortedNif':rustler_serde_probe(), ResourceGeneration={'Elixir.PortedNif':rustler_resource_binary_probe(),'Elixir.PortedNif':rustler_resource_generation_probe()}, DirtyVm='Elixir.PortedNif':rustler_dirty_vm_probe(), ok=logger:remove_handler(default), RustlerLogger='Elixir.PortedNif':rustler_logger_dependency_probe(), Encoded=base64:encode(term_to_binary(Corpus)), ThresholdsEncoded=base64:encode(term_to_binary(Thresholds)), LifecycleEncoded=base64:encode(term_to_binary(Lifecycle)), InitEncoded=base64:encode(term_to_binary(InitReport)), LeafEncoded=base64:encode(term_to_binary(Leaf)), SchedulerThreadEncoded=base64:encode(term_to_binary(SchedulerThread)), SerdeEncoded=base64:encode(term_to_binary(Serde)), ResourceGenerationEncoded=base64:encode(term_to_binary(ResourceGeneration)), DirtyVmEncoded=base64:encode(term_to_binary(DirtyVm)), RustlerLoggerEncoded=base64:encode(term_to_binary(RustlerLogger)), io:format(\"PORTED_NIF=~s~nPORTED_NIF_SUBBINARY=~B/~B/~B~nPORTED_NIF_SUBBINARY_THRESHOLDS=~s~nPORTED_NIF_LOAD_LIFECYCLE=~s~nPORTED_NIF_INIT=~s~nPORTED_NIF_LEAF=~s~nPORTED_NIF_SCHEDULER_THREAD=~s~nPORTED_NIF_SERDE=~s~nPORTED_NIF_RESOURCE_GENERATION=~s~nPORTED_NIF_DIRTY_VM=~s~nPORTED_NIF_RUSTLER_LOGGER=~s~n\", [Encoded,Bytes,Referenced,Copied,ThresholdsEncoded,LifecycleEncoded,InitEncoded,LeafEncoded,SchedulerThreadEncoded,SerdeEncoded,ResourceGenerationEncoded,DirtyVmEncoded,RustlerLoggerEncoded]), halt(0).";
     let rustler_value_expected = format!("{expected}\n{stock_subbinary}");
     let rustler_expected = format!(

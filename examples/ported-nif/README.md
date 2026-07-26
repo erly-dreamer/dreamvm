@@ -15,8 +15,11 @@ just ported-nif
 The check builds and runs the Rustler library with the pinned OTP and Elixir
 toolchain, records its corpus, removes the shared library, then assembles two
 DREAM executables (the hand-written port and the unmodified Rustler crate
-through the shim), copies each alone to a clean directory, and runs the same
-corpus. The check finishes with:
+through the shim), checks the Rustler executable's compatibility report, copies
+each executable alone to a clean directory, and runs the same corpus. The
+report proof correlates `rustler_shim = true` with the linked module, NIF
+schedules and fixed report-only cost, and resource callback flags. The check
+finishes with:
 
 ```text
 check-ported-nif: ok

@@ -1075,9 +1075,10 @@ pub fn generate_main_rs(
     let mut natives = String::new();
     for entry in &manifest.native.crates {
         natives.push_str(&format!(
-            "        dreamvm_cli::NativeCrate {{ name: {:?}.to_string(), source: {:?}.to_string() }},\n",
+            "        dreamvm_cli::NativeCrate {{ name: {:?}.to_string(), source: {:?}.to_string(), rustler_shim: {} }},\n",
             entry.name,
-            entry.source_label()
+            entry.source_label(),
+            entry.rustler_shim,
         ));
     }
 
@@ -2986,6 +2987,19 @@ mod tests {
         // dreamvm-native facade, so no facade patch is emitted for it alone.
         assert!(!toml.contains("dreamvm-native = {"));
         assert!(toml.contains("ported-nif-rustler = { path = \"../../native/rustler\" }"));
+
+        let main = generate_main_rs(
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "manifest",
+            "lock",
+            &MaterializedRuntimeArchives::default(),
+            &[],
+            None,
+        );
+        assert!(main.contains(
+            "dreamvm_cli::NativeCrate { name: \"ported-nif-rustler\".to_string(), source: \"path:native/rustler\".to_string(), rustler_shim: true }"
+        ));
     }
 
     #[test]
@@ -3553,7 +3567,7 @@ mod tests {
         assert!(main.contains("applications: vec!["));
         assert!(main.contains("application_bundle_sha256: None"));
         assert!(main.contains(
-            "dreamvm_cli::NativeCrate { name: \"ex_tokenize_native\".to_string(), source: \"1.3.0\".to_string() }"
+            "dreamvm_cli::NativeCrate { name: \"ex_tokenize_native\".to_string(), source: \"1.3.0\".to_string(), rustler_shim: false }"
         ));
         // Delegation to the shared entry point closes the generated main.
         assert!(main.contains("RuntimeProfile::Elixir"));

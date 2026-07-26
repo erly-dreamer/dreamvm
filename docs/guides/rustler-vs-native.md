@@ -424,7 +424,12 @@ universal winner.
 
 For deployment, add the selected crate to `[native].crates` in
 `dream.build.toml`. A Rustler entry adds `rustler_shim = true`; a DREAM-native
-entry does not. The [assembly guide](../rust-interop/07-assembly.md#link-native-rust-crates)
+entry does not. After assembly, run
+`my-app inspect rustler-compatibility` to see the manifest choice, NIFs,
+resources, caveats, and permanent boundaries in that exact executable; the
+[report reference](../reference/rustler-compatibility-report.md) explains the
+output. The
+[assembly guide](../rust-interop/07-assembly.md#link-native-rust-crates)
 documents locked registry, Git, and path sources. The
 [native extension](../../examples/native-extension/) is the smallest complete
 DREAM-native deployment, while the [ported NIF](../../examples/ported-nif/)

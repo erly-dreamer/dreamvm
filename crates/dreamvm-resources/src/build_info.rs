@@ -23,6 +23,13 @@ pub struct NativeCrate {
     pub name: String,
     /// Human-readable provenance: a semver requirement or a `git:` pin.
     pub source: String,
+    /// Whether the assembly manifest selected DREAM's Rustler source shim for
+    /// this crate.
+    ///
+    /// This records an explicit build choice. It does not claim that every
+    /// linked symbol uses Rustler or that the crate conforms to the complete
+    /// upstream Rustler API.
+    pub rustler_shim: bool,
 }
 
 /// One already-built OTP application carried by an assembled binary.
@@ -111,6 +118,7 @@ mod tests {
             natives: vec![NativeCrate {
                 name: "ex_tokenize_native".into(),
                 source: "1.3.0".into(),
+                rustler_shim: true,
             }],
         });
 
@@ -128,6 +136,7 @@ mod tests {
             vec![NativeCrate {
                 name: "ex_tokenize_native".into(),
                 source: "1.3.0".into(),
+                rustler_shim: true,
             }]
         );
 

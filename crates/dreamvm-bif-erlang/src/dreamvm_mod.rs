@@ -180,7 +180,9 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 ///   lockfile_sha256 => <<"...">>,
 ///   application_bundle_sha256 => <<"...">> | undefined,
 ///   applications => [#{name => <<"my_app">>, version => <<"1.2.3">>, sha256 => <<"...">>}],
-///   natives => [#{name => <<"ex_tokenize_native">>, source => <<"1.3.0">>}]}
+///   natives => [#{name => <<"ex_tokenize_native">>,
+///                 source => <<"1.3.0">>,
+///                 rustler_shim => false}]}
 /// ```
 ///
 /// A plain distribution binary reports `generated => false`, `undefined`
@@ -484,15 +486,20 @@ fn error_tuple(reason: Term) -> Term {
     Term::tuple2(atom("error"), reason)
 }
 
-/// Build the `natives` list: a proper list of `#{name => B, source => B}` maps
-/// in manifest order. Folded from the tail so the emitted list preserves the
-/// declared order.
+/// Build the `natives` list: a proper list of
+/// `#{name => B, source => B, rustler_shim => boolean()}` maps in manifest
+/// order. Folded from the tail so the emitted list preserves the declared
+/// order.
 fn native_list(natives: &[NativeCrate]) -> Term {
     let mut list = Term::nil();
     for nc in natives.iter().rev() {
         let entry = Term::map_from_pairs(vec![
             (atom("name"), binary(&nc.name)),
             (atom("source"), binary(&nc.source)),
+            (
+                atom("rustler_shim"),
+                atom(if nc.rustler_shim { "true" } else { "false" }),
+            ),
         ]);
         list = Term::cons(entry, list);
     }
@@ -669,5 +676,32 @@ mod tests {
             map_get(&info, "natives") == Term::nil(),
             "nothing third-party is compiled in"
         );
+    }
+
+    #[test]
+    fn native_build_info_preserves_the_rustler_shim_choice() {
+        let entries = native_list(&[
+            NativeCrate {
+                name: "ported".into(),
+                source: "path:native/ported".into(),
+                rustler_shim: true,
+            },
+            NativeCrate {
+                name: "native".into(),
+                source: "1.0.0".into(),
+                rustler_shim: false,
+            },
+        ]);
+        let values = match entries.view() {
+            ReprView::Cons(first, tail) => match tail.view() {
+                ReprView::Cons(second, tail) if tail.is_nil() => {
+                    vec![first.clone(), second.clone()]
+                }
+                other => panic!("expected two native entries, got tail {other:?}"),
+            },
+            other => panic!("expected native list, got {other:?}"),
+        };
+        assert_eq!(map_get(&values[0], "rustler_shim"), atom("true"));
+        assert_eq!(map_get(&values[1], "rustler_shim"), atom("false"));
     }
 }

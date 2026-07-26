@@ -306,7 +306,7 @@ pub struct ModuleInfo {
     pub old_size_bytes: Option<u64>,
 }
 
-/// A single native crate compiled into the binary (name + source version).
+/// A single native crate compiled into the binary.
 ///
 /// Serializable form of `dreamvm_resources::NativeCrate` stored in a dump.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -315,6 +315,14 @@ pub struct NativeCrateEntry {
     pub name: String,
     /// The dependency source spec (a version or path).
     pub source: String,
+    /// Whether the assembly manifest selected DREAM's Rustler source shim for
+    /// this crate.
+    ///
+    /// The default keeps schema-v1 dumps written before this additive field
+    /// readable; those dumps had no way to distinguish the choice and
+    /// therefore decode it as `false`.
+    #[serde(default)]
+    pub rustler_shim: bool,
 }
 
 /// One application archive carried by an assembled binary.
@@ -1056,6 +1064,7 @@ mod tests {
             natives: vec![NativeCrateEntry {
                 name: "ex_tokenize_native".to_string(),
                 source: "1.3.0".to_string(),
+                rustler_shim: true,
             }],
         });
 
@@ -1074,6 +1083,30 @@ mod tests {
         assert!(json.contains("bundlefeed"), "{json}");
         assert!(json.contains("otpfeed"), "{json}");
         assert!(json.contains("elixirfeed"), "{json}");
+        assert!(json.contains("\"rustler_shim\": true"), "{json}");
+    }
+
+    #[test]
+    fn older_schema_v1_native_entry_defaults_the_missing_shim_flag() {
+        #[derive(Serialize)]
+        struct OlderNativeCrateEntry<'a> {
+            name: &'a str,
+            source: &'a str,
+        }
+
+        let mut bytes = Vec::new();
+        ciborium::into_writer(
+            &OlderNativeCrateEntry {
+                name: "older-native",
+                source: "1.0.0",
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        let decoded: NativeCrateEntry = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.name, "older-native");
+        assert_eq!(decoded.source, "1.0.0");
+        assert!(!decoded.rustler_shim);
     }
 
     #[test]

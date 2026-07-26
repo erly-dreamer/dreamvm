@@ -695,6 +695,7 @@ mod tests {
             natives: vec![dreamvm_resources::NativeCrate {
                 name: "myapp-native".into(),
                 source: "1.0.0".into(),
+                rustler_shim: false,
             }],
         };
 

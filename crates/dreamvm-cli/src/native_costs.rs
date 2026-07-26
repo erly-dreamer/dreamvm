@@ -53,11 +53,11 @@ struct Report {
     coverage_gaps: Vec<CoverageGap>,
 }
 
-#[derive(Serialize)]
-struct ExecutableSubject {
-    path: String,
-    sha256: String,
-    size_bytes: u64,
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct ExecutableSubject {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+    pub(crate) size_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -84,6 +84,7 @@ struct ApplicationProvenance {
 struct NativeProvenance {
     name: String,
     source: String,
+    rustler_shim: bool,
 }
 
 #[derive(Serialize)]
@@ -115,6 +116,31 @@ struct Entry {
     capability: Option<&'static str>,
     disposition: &'static str,
     disposition_reason: &'static str,
+}
+
+/// The Rustler-relevant subset of one canonical native-cost inventory row.
+///
+/// This is intentionally produced from the native-cost census's already
+/// validated and sorted inventory. The Rustler compatibility report does not
+/// maintain a second BIF registry walk or reinterpret cost metadata.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct RustlerCostEntry {
+    pub(crate) identity: String,
+    pub(crate) pole: &'static str,
+    pub(crate) module: &'static str,
+    pub(crate) function: &'static str,
+    pub(crate) arity: u32,
+    pub(crate) native_impl: &'static str,
+    pub(crate) origin: &'static str,
+    pub(crate) declared_cost_kind: &'static str,
+    pub(crate) declared_cost: Option<&'static str>,
+    pub(crate) evaluated_shape: &'static str,
+    pub(crate) evaluated_constant: Option<u32>,
+    pub(crate) cost_origin: &'static str,
+    pub(crate) schedule: &'static str,
+    pub(crate) charge_owner: &'static str,
+    pub(crate) disposition: &'static str,
+    pub(crate) disposition_reason: &'static str,
 }
 
 #[derive(Serialize)]
@@ -369,22 +395,14 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
 }
 
 fn collect_report() -> Result<Report, String> {
-    let executable = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(|error| format!("cannot resolve the running executable: {error}"))?;
-    let bytes = fs::read(&executable)
-        .map_err(|error| format!("cannot read {}: {error}", executable.display()))?;
+    let executable = executable_subject()?;
 
     let inventory = canonical_inventory(registration_sources())?;
     let entries: Vec<_> = inventory.into_iter().map(|item| item.report).collect();
     let semantic_inventory_sha256 = semantic_inventory_sha256(&entries)?;
     Ok(Report {
         schema_version: SCHEMA_VERSION,
-        executable: ExecutableSubject {
-            path: executable.display().to_string(),
-            sha256: sha256(&bytes),
-            size_bytes: bytes.len() as u64,
-        },
+        executable,
         build: dreamvm_resources::build_info().map(build_provenance),
         semantic_hash_basis: SEMANTIC_HASH_BASIS,
         semantic_inventory_sha256,
@@ -401,6 +419,49 @@ fn collect_report() -> Result<Report, String> {
                 reason: "bytecode instructions and non-registration helpers have no standalone linked native declaration and are intentionally excluded from descriptor advice",
             },
         ],
+    })
+}
+
+pub(crate) fn executable_subject() -> Result<ExecutableSubject, String> {
+    let executable = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|error| format!("cannot resolve the running executable: {error}"))?;
+    let bytes = fs::read(&executable)
+        .map_err(|error| format!("cannot read {}: {error}", executable.display()))?;
+    Ok(ExecutableSubject {
+        path: executable.display().to_string(),
+        sha256: sha256(&bytes),
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+pub(crate) fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
+    canonical_inventory(registration_sources()).map(|inventory| {
+        inventory
+            .into_iter()
+            .filter(|item| item.report.authoring_surface == "rustler")
+            .map(|item| {
+                let report = item.report;
+                RustlerCostEntry {
+                    identity: report.identity,
+                    pole: report.pole,
+                    module: report.module,
+                    function: report.function,
+                    arity: report.arity,
+                    native_impl: report.native_impl,
+                    origin: report.origin,
+                    declared_cost_kind: report.declared_cost_kind,
+                    declared_cost: report.declared_cost,
+                    evaluated_shape: report.evaluated_shape,
+                    evaluated_constant: report.evaluated_constant,
+                    cost_origin: report.cost_origin,
+                    schedule: report.schedule,
+                    charge_owner: report.charge_owner,
+                    disposition: report.disposition,
+                    disposition_reason: report.disposition_reason,
+                }
+            })
+            .collect()
     })
 }
 
@@ -680,6 +741,7 @@ fn build_provenance(info: &dreamvm_resources::BuildInfo) -> BuildProvenance {
             .map(|native| NativeProvenance {
                 name: native.name.clone(),
                 source: native.source.clone(),
+                rustler_shim: native.rustler_shim,
             })
             .collect(),
     }

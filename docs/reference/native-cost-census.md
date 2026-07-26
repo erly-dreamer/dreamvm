@@ -12,7 +12,8 @@ Run it on the assembled application executable. Link-time inventories are
 executable-specific, so that binary includes the DREAM-native and
 Rustler-compatible crates named by its build manifest. When available, the
 report carries generated `BuildInfo` beside the resolved executable path,
-SHA-256, and size.
+SHA-256, and size. Each native build entry includes the manifest's exact
+`rustler_shim` boolean as well as its name and source.
 
 An abbreviated JSON row looks like this:
 

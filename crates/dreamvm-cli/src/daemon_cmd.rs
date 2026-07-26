@@ -12428,6 +12428,7 @@ pub fn write_crashdump_now(
                 .map(|nc| dreamvm_logging::crashdump::NativeCrateEntry {
                     name: nc.name.clone(),
                     source: nc.source.clone(),
+                    rustler_shim: nc.rustler_shim,
                 })
                 .collect(),
         },

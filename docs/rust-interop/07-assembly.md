@@ -627,13 +627,21 @@ through `dreamvm:build_info/0`:
 ```
 
 The map reports the runtime profile, Rust target, manifest and Cargo lock
-hashes, native crate source labels, ordered applications and their archive
-hashes, and the aggregate application-bundle hash. It also reports SHA-256
+hashes, native crate source labels and each entry's `rustler_shim` boolean,
+ordered applications and their archive hashes, and the aggregate
+application-bundle hash. It also reports SHA-256
 digests for the exact compressed OTP and Elixir archives carried by the
 selected profile. `minimal` reports neither archive, `otp` reports only OTP,
 and `elixir` reports both. `doctor` hashes the embedded bytes again and rejects
 a provenance mismatch. Plain distribution binaries report an unstamped build
 instead.
+
+For a Rustler assembly, `./build/bin/my_app inspect
+rustler-compatibility` correlates that manifest choice with the generated
+Rustler module, NIF, scheduling, cost, and automatic resource inventory linked
+into the exact executable. The
+[report reference](../reference/rustler-compatibility-report.md) explains its
+limits.
 
 ## Current limitations
 

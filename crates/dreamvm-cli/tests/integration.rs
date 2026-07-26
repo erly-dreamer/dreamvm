@@ -656,7 +656,8 @@ fn inspect_help_exits_0() {
         .args(["inspect", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("native-costs"));
+        .stdout(predicate::str::contains("native-costs"))
+        .stdout(predicate::str::contains("rustler-compatibility"));
 }
 
 #[test]

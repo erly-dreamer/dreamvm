@@ -142,7 +142,10 @@ features and carries an empty application bundle. An executable produced by
 - links each declared native crate so its BIF registrations enter the
   inventory;
 - records the runtime profile, target, lockfile, exact runtime archive digests,
-  applications, and native crates in `dreamvm:build_info/0`;
+  applications, and native crates with their explicit `rustler_shim` choices
+  in `dreamvm:build_info/0`;
+- exposes linked Rustler module, NIF schedule/cost, and automatic resource
+  metadata through `inspect rustler-compatibility`;
 - constructs an immutable application bundle from embedded archives; and
 - calls `run_with_bundle()` with that payload.
 
