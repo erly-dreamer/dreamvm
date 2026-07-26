@@ -272,8 +272,8 @@ state.
 This query does not grant an `Env`, atom admission, process access, or another
 dirty capability. Rustler's `thread::spawn`, `JobSpawner`, and `ThreadSpawner`
 remain unavailable because they depend on the declined handleless `OwnedEnv`
-send model. Resource destructor and `down` callback contexts are intentionally
-not promised until those callbacks themselves are implemented.
+send model. Resource destructors also return `true`: DREAM runs them as
+scheduler auxiliary work. Resource `down` callbacks remain unsupported.
 
 ### Register resource types during module load
 

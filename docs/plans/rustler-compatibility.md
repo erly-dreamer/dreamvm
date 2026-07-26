@@ -61,8 +61,10 @@ whose status is owned by their own plans.
   2. [x] D2-process query operations.
   3. [x] D2-process send/effect operations.
   4. [x] D2-resource generation handoff.
-  5. [ ] Resource destructor and down callbacks, monitoring/demonitoring, and
-     resource-backed binaries.
+  5. [ ] Resource callbacks and extended ownership:
+     - [x] scheduler-owned custom destructors and ordinary `Drop`;
+     - [ ] `down` callbacks and monitoring/demonitoring; and
+     - [ ] resource-backed binaries.
   6. [ ] Validate and integrate dynamic distribution, then implement ADR
      0040's identity-provenance program.
   7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
@@ -366,12 +368,13 @@ whose status is owned by their own plans.
   paths for the implemented surface, the empty `derive` feature spelling,
   external-facade compile coverage, and a same-source scheduler-flags oracle.
 - [x] Ship standalone `thread::is_scheduler_thread` with exact normal,
-  DirtyCpu, DirtyIo, module-load callback, and unmanaged/off-slot observations.
+  DirtyCpu, DirtyIo, module-load callback, resource-destructor, and
+  unmanaged/off-slot observations.
   Keep it independent of the permanently declined worker-spawn family and do
-  not classify resource destructor/down callbacks before they are executable.
+  not classify resource `down` callbacks before they are executable.
 - [ ] Close the remaining capability-bearing resource and callback topology
-  that cannot be represented by an empty path alone: destructors, down
-  callbacks and monitors, resource-backed binaries, and the other itemized
+  that cannot be represented by an empty path alone: `down` callbacks and
+  monitors, resource-backed binaries, and the other itemized
   resource APIs. Normal/dirty `ResourceArc`, `serde`,
   `types::elixir_struct`, and the standalone scheduler-thread query are shipped with their checked
   construction, conversion, and callback-context behavior. NIF-version
@@ -453,8 +456,12 @@ whose status is owned by their own plans.
   `aborted_resource_registration_does_not_leak_a_searchable_type`. Use source
   anchors plus the focused DREAM test; do not execute assertion-protected
   upstream behavior as a stock oracle.
-- [ ] Add the common `#[resource_impl]` destructor/down callback profile after
-  defining its scheduler-owned Env and monitor lifecycle.
+- [x] Add scheduler-owned finalization for `#[resource_impl]` custom
+  destructors and ordinary Rust `Drop`, with a fresh no-process callback Env,
+  exact-generation allocation gating, bounded per-VM admission/drain, panic
+  containment, and shutdown fallback.
+- [ ] Add the `#[resource_impl]` process-`down` callback profile after defining
+  its monitor lifecycle.
 - [ ] Add independent process monitoring and demonitoring for resources with
   exact callback context and panic handling.
 - [ ] Add resource-backed binary aliasing only after the backing allocation is

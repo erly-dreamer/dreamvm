@@ -742,6 +742,12 @@ impl CodeServer {
         }
     }
 
+    /// VM-local Rustler resource domain driven by scheduler auxiliary work.
+    #[doc(hidden)]
+    pub fn native_resource_domain(&self) -> Arc<dreamvm_resources::NativeResourceDomain> {
+        Arc::clone(&self.native_resource_domain)
+    }
+
     // -----------------------------------------------------------------------
     // Module loading
     // -----------------------------------------------------------------------

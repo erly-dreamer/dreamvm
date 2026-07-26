@@ -121,9 +121,9 @@ doesn't need to reach into `dreamvm-interp`.
 `scheduler_thread` supports Rustler's standalone context query without
 turning scheduler identity into global mutable runtime state. The Rustler
 macro enters it for an attributed normal NIF and inside each dirty worker; the
-shim enters it around the optional load callback. Direct/off-slot calls remain
-false. Resource destructor and `down` callbacks are not executable yet, so
-this seam deliberately does not classify them.
+shim enters it around the optional load callback and each scheduler-owned
+resource destructor. Direct/off-slot calls remain false. Resource `down`
+callbacks are not executable yet.
 
 `EnvBifRegistration` is the link-time inventory row for a
 `#[bif(wants_env = true)]` declaration. Its function pointer and executable
@@ -204,6 +204,13 @@ local-pid NIF send, and portable ETF decoding. The `NifReferenceMint` and
 operations on that same exact-VM capability. The adapter exposes neither
 `EnvOps`, the process table, nor an ambient current VM, and cannot outlive the
 load callback.
+
+Rustler destruction uses the separate object-safe
+`NifResourceCallbackEnv`. It has no caller or timeslice and exposes only the
+exact-VM atom/reference/ETF operations, local pid domain/liveness/name lookup,
+and a no-sender local NIF send. The scheduler constructs it for one bounded
+finalizer job; the facade cannot retain it or recover `EnvOps`, a process
+table, or an ambient VM from it.
 
 The interpreter supplies the VM's canonical local node and the same global
 counter/three-word reference shape as ordinary `EnvOps::make_ref`.

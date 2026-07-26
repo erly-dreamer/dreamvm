@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use erly_symbols::Atom;
 
-use crate::NativeResourceSet;
+use crate::{NativeResourceSet, NativeResourceTypeLease};
 
 thread_local! {
     static CALL_FRAMES: RefCell<Vec<Option<LoadedResourceCallCapability>>> =
@@ -46,6 +46,7 @@ pub struct LoadedResourceCallCapability {
     module: &'static str,
     resources: Arc<NativeResourceSet>,
     local_node: Atom,
+    callback_allocation_gate: Option<NativeResourceTypeLease>,
 }
 
 impl LoadedResourceCallCapability {
@@ -59,6 +60,25 @@ impl LoadedResourceCallCapability {
             module,
             resources,
             local_node,
+            callback_allocation_gate: None,
+        }
+    }
+
+    /// Build a destructor callback capability whose every resource allocation
+    /// must revalidate one retained exact-generation lease.
+    #[doc(hidden)]
+    pub fn for_resource_callback(
+        module: &'static str,
+        resources: Arc<NativeResourceSet>,
+        local_node: Atom,
+        allocation_gate: NativeResourceTypeLease,
+    ) -> Self {
+        debug_assert!(Arc::ptr_eq(allocation_gate.resource_set(), &resources));
+        Self {
+            module,
+            resources,
+            local_node,
+            callback_allocation_gate: Some(allocation_gate),
         }
     }
 
@@ -75,6 +95,12 @@ impl LoadedResourceCallCapability {
     /// Local-node identity owned by the call's VM.
     pub fn local_node(&self) -> &Atom {
         &self.local_node
+    }
+
+    /// Exact destructor generation that must admit each callback allocation.
+    #[doc(hidden)]
+    pub fn callback_allocation_gate(&self) -> Option<&NativeResourceTypeLease> {
+        self.callback_allocation_gate.as_ref()
     }
 }
 

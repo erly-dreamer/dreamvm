@@ -27,6 +27,9 @@ dreamvm-term = { path = "../dreamvm-term" }
 # crates. native_trap owns the shared NativeOutcome/Exception boundary so
 # layer-6 BIF crates do not own one another's scheduling substrate.
 dreamvm-error = { path = "../dreamvm-error" }
+# Narrow process-independent environment consumed by Rustler resource
+# destructor jobs. Same-layer DAG: bif-traits does not depend on resources.
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # Canonical identity types live once in erly-symbols (ADR 0004).
 erly-symbols = { workspace = true }
 # `#[resource]` and hand-written implementations submit `ResourceTypeInfo`

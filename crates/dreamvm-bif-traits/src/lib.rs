@@ -345,6 +345,39 @@ pub trait NifLoadProcessEnv: NifReferenceMint + NifExternalTermDecoder {
     fn nif_send(&mut self, target: &Pid, msg: Term) -> bool;
 }
 
+/// Process-independent environment for a Rustler resource destructor.
+///
+/// OTP runs resource destructors as scheduler auxiliary work with a fresh
+/// no-process NIF environment. This deliberately separate capability exposes
+/// only operations that are meaningful without a caller. In particular it has
+/// no self pid, timeslice budget, process table, or general [`EnvOps`] access.
+///
+/// This is Rustler compatibility plumbing, not a DREAM-native callback API.
+#[doc(hidden)]
+pub trait NifResourceCallbackEnv: NifReferenceMint + NifExternalTermDecoder {
+    /// Canonical local node used by callback-created resource references.
+    fn local_node(&self) -> Atom;
+    /// Return the VM identity that binds retained Rustler local pids.
+    fn local_pid_domain(&mut self) -> LocalPidDomain;
+    /// Admit one UTF-8 atom name into this VM.
+    fn intern_atom(&mut self, name: &str) -> Result<Term, Exception>;
+    /// Admit one Latin-1 atom name into this VM.
+    fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<Atom, Exception>;
+    /// Look up a Latin-1 atom without admitting it.
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom>;
+    /// Normalize a pid owned by this VM and reject a foreign or remote pid.
+    fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid>;
+    /// Observe whether a local process is alive.
+    fn is_process_alive(&mut self, pid: &Pid) -> bool;
+    /// Resolve a process-only local registered name.
+    fn whereis(&mut self, name: &Atom) -> Option<Pid>;
+    /// Deliver with OTP's no-process destructor-send semantics.
+    ///
+    /// A successful send uses an undefined sender and sequence token and does
+    /// not emit a sender trace event.
+    fn nif_send(&mut self, target: &Pid, msg: Term) -> bool;
+}
+
 /// Hooks process-aware and higher-order native code invokes on per-process
 /// state.
 pub trait BifProcess {

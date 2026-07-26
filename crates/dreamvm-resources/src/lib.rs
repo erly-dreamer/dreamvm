@@ -174,9 +174,10 @@ pub use native_panic::{
 /// [`ResourceTypeInfo`].
 #[doc(hidden)]
 pub use native_registration::{
-    MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, NativeLoadTimeslice, NativeResourceDeclaration,
-    NativeResourceDomain, NativeResourceOpenError, NativeResourceOpenMode,
-    NativeResourceRegistration, NativeResourceRegistrationError, NativeResourceSet,
+    MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, MAX_PENDING_NATIVE_RESOURCE_FINALIZERS,
+    NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceDestructor, NativeResourceDomain,
+    NativeResourceOpenError, NativeResourceOpenMode, NativeResourceRegistration,
+    NativeResourceRegistrationError, NativeResourceSchedulerLease, NativeResourceSet,
     NativeResourceTransaction, NativeResourceTypeLease,
 };
 /// Rustler `ResourceArc` compatibility handles.
@@ -184,7 +185,10 @@ pub use native_registration::{
 /// DREAM-native code should use [`Resource<T>`] and [`ResourceRef`], whose
 /// lifecycle is the canonical DREAM resource contract.
 #[doc(hidden)]
-pub use native_resource::{ErasedNativeResource, NativeResourceArc, NativeResourceTypeMismatch};
+pub use native_resource::{
+    ErasedNativeResource, NativeResourceAllocationError, NativeResourceArc,
+    NativeResourceTypeMismatch,
+};
 #[doc(hidden)]
 pub use nif_resource::load_count;
 pub use nif_resource::{

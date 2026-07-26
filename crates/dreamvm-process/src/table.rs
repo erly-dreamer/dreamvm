@@ -3714,6 +3714,51 @@ impl ProcessTable {
         })
     }
 
+    /// Reserve a send from a process-independent native callback.
+    ///
+    /// OTP resource destructors run in a no-process NIF environment. Their
+    /// `enif_send` therefore has no caller-liveness check and no sender trace,
+    /// while retaining the same exact target-liveness admission as a normal
+    /// NIF send. The later [`Self::commit_nif_send`] supplies the undefined
+    /// sequence token used by both paths.
+    ///
+    /// Rustler compatibility seam. This is intentionally distinct from both
+    /// BEAM send and process-bound [`Self::prepare_nif_send`].
+    #[doc(hidden)]
+    pub fn prepare_nif_callback_send(&mut self, target: &ErlPid) -> Option<PreparedNifSend> {
+        if !self.is_local_node(target.node()) {
+            return None;
+        }
+
+        let target = self.localize_pid_for_lookup(target).into_owned();
+        if self.processes.contains_key(&target) {
+            if matches!(
+                self.processes.get(&target).map(|process| &process.status),
+                Some(ProcessStatus::Exiting(_) | ProcessStatus::Exited)
+            ) {
+                return None;
+            }
+            if self.inbox_directory.is_some() {
+                self.ingest(&target);
+            }
+            return Some(PreparedNifSend {
+                target,
+                route: PreparedNifSendRoute::Resident,
+            });
+        }
+
+        let (home, producer) = self
+            .inbox_directory
+            .as_ref()
+            .and_then(|directory| directory.get(&target))?;
+        self.cross_sched.as_ref()?;
+        let reservation = producer.reserve_nif_send()?;
+        Some(PreparedNifSend {
+            target,
+            route: PreparedNifSendRoute::Sibling { home, reservation },
+        })
+    }
+
     /// Stage a prepared NIF send's process-trace event when its sibling target
     /// is also the process tracer.
     ///
@@ -10389,6 +10434,36 @@ mod tests {
             Some(receiver_token),
             "am_undefined preserves the receiver's active token"
         );
+    }
+
+    #[test]
+    fn nif_callback_send_needs_no_live_caller_and_uses_undefined_token() {
+        let mut t = table();
+        let target = t.spawn(SpawnOpts::default());
+        let receiver_token = SeqTraceToken {
+            serial_prev: 11,
+            serial_curr: 12,
+            ..SeqTraceToken::default()
+        };
+        t.get_mut(&target).unwrap().flags.seq_trace_token = Some(receiver_token.clone());
+        t.get_mut(&target).unwrap().status = ProcessStatus::Waiting;
+
+        let prepared = t
+            .prepare_nif_callback_send(&target)
+            .expect("a no-process callback can reserve a live local target");
+        t.commit_nif_send(prepared, &Term::from(77_i64));
+
+        assert_eq!(t.take_pending_wakeups(), vec![target.clone()]);
+        let target_process = t.get_mut(&target).unwrap();
+        assert_eq!(
+            target_process.inbox.peek_current(),
+            Some(&Term::from(77_i64))
+        );
+        assert_eq!(
+            target_process.consume_current_msg_token(),
+            MsgToken::Undefined
+        );
+        assert_eq!(target_process.flags.seq_trace_token, Some(receiver_token));
     }
 
     #[test]

@@ -115,23 +115,31 @@ name or by a process-global `TypeId` table.
 
 This lifecycle is deliberately distinct from `Resource<T>`. It has no mutex,
 force-close operation, or tombstone. Dropping any typed or erased handle only
-releases that owner's `Arc`; ordinary Rust `Drop` runs exactly once after the
-final mixed owner disappears. A panicking `Drop` is contained inside the quiet
-native panic boundary so it cannot unwind through term GC or `Arc` machinery.
+releases that owner's `Arc`. The final owner transfers custom-destructor or
+ordinary-Rust-`Drop` work to the VM-local bounded finalizer queue; trivial
+callback-free payloads deallocate directly. An allocation reserves its queue
+permit before becoming observable, so final release cannot fail or allocate
+queue capacity. A scheduler drains bounded batches, and pending state remains
+visible to scheduler resume, park, idle, drained, and shutdown decisions.
+A panicking callback or `Drop` is contained inside the quiet native panic
+boundary so it cannot unwind through term GC or `Arc` machinery.
 This is the GC last-term semantic split: a Rustler magic-reference term owns an
 erased handle and releases it normally, while existing `ResourceRef` terms keep
 their explicit-close contract.
 
-A `NativeResourceRegistration` marked as requesting an env-taking destructor
-or process-down callback is rejected with `UnsupportedCustomDestructor` or
-`UnsupportedDownCallback`. The veto happens before transaction mutation, so a
-later callback-free registration may reuse the same name. Compatibility
-facades must propagate both markers from their resource trait. Ordinary Rust
-`Drop` is not a custom callback and remains valid allocation metadata.
-Supporting `destructor(self, env)` requires a scheduler-owned finalizer queue,
-callback environment, shutdown policy, and panic boundary. Supporting `down`
-also requires VM-owned resource-monitor identity and target-exit race handling;
-silently borrowing ordinary call context for either callback is not allowed.
+`NativeResourceRegistration` carries an optional type-erased destructor plus
+Rust's `needs_drop::<T>()` answer. The Rustler shim invokes a custom destructor
+with a fresh process-independent callback environment before ordinary `Drop`.
+Callback-time allocation uses only the job's retained exact generation and is
+rejected after purge or while stopping. The environment exposes exact-VM
+atom/ref/ETF, local liveness/name lookup, and a no-sender NIF send; it does not
+expose `ProcessTable`, general `EnvOps`, caller pid, or timeslice authority.
+
+A registration marked as requesting a process-down callback is still rejected
+with `UnsupportedDownCallback`. The veto happens before transaction mutation,
+so a later callback-free registration may reuse the same name. Supporting
+`down` requires VM-owned resource-monitor identity and target-exit race
+handling; silently borrowing ordinary call context is not allowed.
 
 This layer registers types and owns the immutable erased allocation substrate.
 The Rustler shim exposes `ResourceArc` and normal/dirty resource codecs over
@@ -139,9 +147,9 @@ that substrate: a magic-reference term owns an erased allocation clone and
 reuses the allocation's stable reference identity. Owned decode reconstructs a
 typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
 generation/type leases govern decode, while same-domain later generations may
-re-encode an old allocation. Executing env-taking destructor/down callbacks,
-resource monitors, and resource-backed binary ownership remain
-separate work and must reuse this identity rather than adding close semantics.
+re-encode an old allocation. Resource `down` callbacks, monitors, and
+resource-backed binary ownership remain separate work and must reuse this
+identity rather than adding close semantics.
 Resource allocation during NIF initialization is not future work: ERTS has an internal
 checked-build assertion that it is not allowed in load/upgrade contexts and
 defines no supported result. DREAM's Rustler load callback records a sticky
@@ -369,13 +377,14 @@ and allocation are unsafe in that state.
 ## Layer boundaries
 
 This crate depends on `dreamvm-term` for the canonical in-VM resource reference,
-`dreamvm-error` for the common trap outcome, and `erly-symbols` for identity
-types. The layer-5 dependency on `dreamvm-error` is acyclic: the error crate
-depends only on lower layers. It uses `inventory` for NIF resource type
-registration and Tokio only to launch a caller-supplied future or blocking
-closure when the embedding runtime is entered. The standard-worker fallback
-remains runtime-independent. This crate must stay free of higher DREAM runtime
-crates and direct I/O implementations.
+`dreamvm-error` for the common trap outcome, `dreamvm-bif-traits` for the
+narrow process-independent Rustler destructor environment, and `erly-symbols`
+for identity types. The same-layer dependencies are acyclic: neither the error
+nor BIF-traits crate depends on resources. It uses `inventory` for NIF resource type
+registration and Tokio's runtime-neutral `Notify` for scheduler wakeups, plus
+entered-runtime launch of caller-supplied futures or blocking closures. The
+standard-worker fallback remains runtime-independent. This crate must stay free
+of higher DREAM runtime crates and direct I/O implementations.
 
 Concrete sockets, files, TLS sessions, HTTP clients, distribution connections,
 and logging backends live in their owning crates. Process-heap allocation and

@@ -17,19 +17,29 @@ use crate::{Decoder, Encoder, Env, Error, NifResult, Resource, Term};
 /// not clone `T`, and [`Deref`] lends `&T`. Put a `Mutex`, `RwLock`, or atomic
 /// inside `T` when the resource needs mutation.
 ///
-/// Construction is available only while a normal or admitted dirty NIF call
-/// from the resource's registered module generation is running. ERTS defines no supported resource
+/// Construction is available while a normal or admitted dirty NIF call from
+/// the resource's registered module generation is running. A resource
+/// destructor may also construct a resource while its retained exact generation
+/// remains searchable and the VM is running. ERTS defines no supported resource
 /// allocation behavior in its load/upgrade contexts; DREAM vetoes an attempted
 /// allocation in its Rustler load callback. Encoding may occur from any later
-/// loaded-resource call in the same DREAM VM. Decoding is stricter: the current module
-/// generation must own the exact registered resource type.
+/// loaded-resource call in the same DREAM VM. Decoding is stricter: the current
+/// module generation must own the exact registered resource type.
+///
+/// After the final Rust or BEAM owner releases the allocation, DREAM queues a
+/// custom destructor or non-trivial ordinary Rust `Drop` as scheduler
+/// auxiliary work. A custom destructor receives a fresh no-caller [`Env`]
+/// immediately before ordinary `Drop`.
 ///
 /// # Panics
 ///
-/// [`new`](Self::new) panics outside a scoped loaded-resource NIF call (including
-/// during DREAM's Rustler module-load callback), or when `T` was not registered
-/// by that exact module generation. Encoding panics outside such a scoped
-/// call or when the destination belongs to another DREAM VM.
+/// [`new`](Self::new) panics outside a scoped loaded-resource NIF call or
+/// destructor (including during DREAM's Rustler module-load callback), or when
+/// `T` was not registered by that exact module generation. Destructor-time
+/// construction also panics after that callback's generation is unlinked. It
+/// panics when the VM is stopping or its finalizer admission/storage bound is
+/// exhausted. Encoding panics outside such a scoped call or when the
+/// destination belongs to another DREAM VM.
 pub struct ResourceArc<T>
 where
     T: Resource,
@@ -50,6 +60,10 @@ where
 {
     /// Store `data` in a new resource allocation owned by the current module
     /// generation.
+    ///
+    /// Types with a custom destructor or ordinary Rust drop glue reserve one
+    /// of this VM's 1,048,576 finalizer permits. Exhaustion or VM shutdown panics,
+    /// matching this high-level constructor's existing fail-loud contract.
     pub fn new(data: T) -> Self {
         if crate::init_resource_allocation::mark_attempt() {
             panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");
@@ -64,8 +78,13 @@ where
         let (low, high) = dreamvm_term::ref_counter_words(counter);
         let reference = erly_symbols::Ref::new(capability.local_node().clone(), 0, &[low, high, 0])
             .expect("three reference words are always valid");
-        let allocation = NativeResourceArc::new(data, lease, dreamvm_term::Ref::new(reference))
-            .expect("the exact typed resource lease must match its allocation");
+        let reference = dreamvm_term::Ref::new(reference);
+        let allocation = if let Some(callback_gate) = capability.callback_allocation_gate() {
+            NativeResourceArc::new_from_callback(data, lease, callback_gate, reference)
+        } else {
+            NativeResourceArc::new(data, lease, reference)
+        }
+        .unwrap_or_else(|error| panic!("rustler::ResourceArc allocation failed: {error}"));
         Self { allocation }
     }
 

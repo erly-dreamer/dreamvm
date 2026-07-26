@@ -16,8 +16,9 @@
 //! registration and introspection use [`crate::NifResource`] and
 //! [`crate::ResourceTypeInfo`].
 
-use std::any::TypeId;
-use std::collections::HashMap;
+use std::any::{Any, TypeId};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Hard correctness bound for resource types owned by one module generation.
@@ -27,6 +28,27 @@ use std::sync::{Arc, Mutex, Weak};
 /// unbounded transaction while leaving several orders of magnitude of headroom.
 /// Rustler compatibility plumbing; native resources use [`crate::Resource<T>`].
 pub const MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION: usize = 1_024;
+
+/// Maximum finalizable Rustler allocations admitted by one VM at once.
+///
+/// Each non-trivial allocation reserves one permit before it becomes
+/// observable. The reservation guarantees its final owner can enqueue without
+/// allocation or failure from `Drop`; the scheduler releases it after running
+/// or safely discarding the finalizer.
+pub const MAX_PENDING_NATIVE_RESOURCE_FINALIZERS: usize = 1_048_576;
+
+const RETAINED_NATIVE_RESOURCE_FINALIZER_CAPACITY: usize = 1_024;
+
+/// Type-erased Rustler destructor installed by the compatibility facade.
+///
+/// The function owns the payload exactly once and receives the retained exact
+/// generation lease so callback-time allocation can be gated against purge.
+#[doc(hidden)]
+pub type NativeResourceDestructor = fn(
+    Box<dyn Any + Send>,
+    &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+    NativeResourceTypeLease,
+);
 
 /// Live scheduling capability available while a native load callback runs.
 ///
@@ -51,7 +73,8 @@ pub struct NativeResourceRegistration {
     get_type_id: fn() -> TypeId,
     get_type_name: fn() -> &'static str,
     registered_name: Option<&'static str>,
-    custom_destructor: bool,
+    destructor: Option<NativeResourceDestructor>,
+    needs_drop: bool,
     down_callback: bool,
 }
 
@@ -62,6 +85,7 @@ impl std::fmt::Debug for NativeResourceRegistration {
             .field("type_name", &self.type_name())
             .field("registered_name", &self.name())
             .field("custom_destructor", &self.has_custom_destructor())
+            .field("needs_drop", &self.needs_drop())
             .field("down_callback", &self.has_down_callback())
             .finish()
     }
@@ -74,7 +98,8 @@ impl NativeResourceRegistration {
             get_type_id: TypeId::of::<T>,
             get_type_name: std::any::type_name::<T>,
             registered_name: None,
-            custom_destructor: false,
+            destructor: None,
+            needs_drop: std::mem::needs_drop::<T>(),
             down_callback: false,
         }
     }
@@ -87,19 +112,16 @@ impl NativeResourceRegistration {
         }
     }
 
-    /// Record whether the compatibility facade supplies an env-taking destructor.
+    /// Install the compatibility facade's env-taking destructor.
     ///
     /// Plain Rust [`Drop`] does not set this flag. It is supported by the
-    /// allocation layer without a callback environment. A facade sets this
-    /// flag only for an explicit callback such as Rustler's
-    /// `Resource::destructor(self, env)`; registration rejects that callback
-    /// until DREAM has a scheduler-owned resource-finalizer environment.
+    /// allocation layer without a callback environment. A facade supplies a
+    /// function only for an explicit callback such as Rustler's
+    /// `Resource::destructor(self, env)`; the VM runs it through the
+    /// scheduler-owned resource-finalizer environment.
     #[doc(hidden)]
-    pub const fn with_custom_destructor(self, custom_destructor: bool) -> Self {
-        Self {
-            custom_destructor,
-            ..self
-        }
+    pub const fn with_destructor(self, destructor: Option<NativeResourceDestructor>) -> Self {
+        Self { destructor, ..self }
     }
 
     /// Record whether the compatibility facade supplies a process-down callback.
@@ -133,7 +155,18 @@ impl NativeResourceRegistration {
 
     /// Whether this type requested an env-taking destructor callback.
     pub const fn has_custom_destructor(self) -> bool {
-        self.custom_destructor
+        self.destructor.is_some()
+    }
+
+    /// Whether ordinary Rust destruction makes this type non-trivial.
+    pub const fn needs_drop(self) -> bool {
+        self.needs_drop
+    }
+
+    /// Type-erased callback installed for this registration, when any.
+    #[doc(hidden)]
+    pub const fn destructor(self) -> Option<NativeResourceDestructor> {
+        self.destructor
     }
 
     /// Whether this type requested a process-down callback.
@@ -178,11 +211,6 @@ pub enum NativeResourceRegistrationError {
         /// Maximum distinct registration names accepted in one generation.
         limit: usize,
     },
-    /// The facade requested a callback environment DREAM cannot yet supply.
-    UnsupportedCustomDestructor {
-        /// Resource registration name whose callback cannot be installed.
-        name: &'static str,
-    },
     /// The facade requested a process-down callback DREAM cannot yet dispatch.
     UnsupportedDownCallback {
         /// Resource registration name whose callback cannot be installed.
@@ -200,10 +228,6 @@ impl std::fmt::Display for NativeResourceRegistrationError {
             Self::TooManyTypes { limit } => write!(
                 formatter,
                 "native module generation cannot register more than {limit} resource types"
-            ),
-            Self::UnsupportedCustomDestructor { name } => write!(
-                formatter,
-                "native resource type {name:?} requests an env-taking destructor, which is not supported"
             ),
             Self::UnsupportedDownCallback { name } => write!(
                 formatter,
@@ -226,9 +250,10 @@ impl std::error::Error for NativeResourceRegistrationError {}
 /// and introspection use [`crate::NifResource`] and
 /// [`crate::ResourceTypeInfo`].
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct NativeResourceDomain {
     searchable: Mutex<HashMap<(&'static str, &'static str), Weak<NativeResourceSet>>>,
+    finalizers: Mutex<NativeResourceFinalizerState>,
+    finalizers_pending: AtomicBool,
 }
 
 impl NativeResourceDomain {
@@ -237,7 +262,414 @@ impl NativeResourceDomain {
     pub fn new() -> Self {
         Self {
             searchable: Mutex::new(HashMap::new()),
+            finalizers: Mutex::new(NativeResourceFinalizerState::default()),
+            finalizers_pending: AtomicBool::new(false),
         }
+    }
+
+    /// Attach one scheduler capable of running destructor auxiliary work.
+    ///
+    /// The first attachment starts admission. The primary attachment owns the
+    /// transition to stopping; sibling detachments acknowledge shutdown.
+    #[doc(hidden)]
+    pub fn attach_scheduler(
+        self: &Arc<Self>,
+        primary: bool,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> NativeResourceSchedulerLease {
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            matches!(
+                state.lifecycle,
+                NativeResourceDomainLifecycle::Unattached | NativeResourceDomainLifecycle::Running
+            ),
+            "native resource scheduler cannot attach after shutdown begins"
+        );
+        state.lifecycle = NativeResourceDomainLifecycle::Running;
+        state.schedulers = state
+            .schedulers
+            .checked_add(1)
+            .expect("native resource scheduler count exhausted");
+        if primary {
+            assert!(
+                !state.primary_attached,
+                "native resource domain can have only one primary scheduler"
+            );
+            state.primary_attached = true;
+        }
+        let attachment = state.next_attachment;
+        state.next_attachment = state
+            .next_attachment
+            .checked_add(1)
+            .expect("native resource scheduler attachment identity exhausted");
+        state.notifiers.push((attachment, Arc::downgrade(&notify)));
+        NativeResourceSchedulerLease {
+            domain: Arc::clone(self),
+            primary,
+            attachment,
+        }
+    }
+
+    /// Reject new allocations while continuing to accept already-reserved
+    /// final releases.
+    #[doc(hidden)]
+    pub fn begin_stopping(&self) {
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.lifecycle == NativeResourceDomainLifecycle::Running {
+            state.lifecycle = NativeResourceDomainLifecycle::Stopping;
+        }
+        notify_one(&mut state);
+    }
+
+    /// Whether scheduler auxiliary work remains pending for this VM.
+    #[doc(hidden)]
+    pub fn has_pending_finalizers(&self) -> bool {
+        self.finalizers_pending.load(Ordering::Acquire)
+    }
+
+    /// Run at most `limit` finalizers on the calling scheduler.
+    ///
+    /// Returns the number run. A remaining backlog preserves the pending bit
+    /// and posts another wake; the last drain clears it under the queue lock.
+    #[doc(hidden)]
+    pub fn drain_finalizers(
+        &self,
+        env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        limit: usize,
+    ) -> usize {
+        let mut drained = 0;
+        while drained < limit {
+            let job = {
+                let mut state = self
+                    .finalizers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(job) = state.queue.pop_front() else {
+                    self.finalizers_pending.store(false, Ordering::Release);
+                    finish_stopped_if_ready(&mut state);
+                    break;
+                };
+                job
+            };
+            job.run(env);
+            drained += 1;
+            let mut state = self
+                .finalizers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reservations = state
+                .reservations
+                .checked_sub(1)
+                .expect("drained native resource finalizer must own a reservation");
+            release_idle_queue_storage(&mut state);
+            finish_stopped_if_ready(&mut state);
+        }
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.queue.is_empty() {
+            self.finalizers_pending.store(false, Ordering::Release);
+        } else {
+            self.finalizers_pending.store(true, Ordering::Release);
+            notify_one(&mut state);
+        }
+        finish_stopped_if_ready(&mut state);
+        drained
+    }
+
+    pub(crate) fn reserve_finalizer(
+        &self,
+        has_custom_destructor: bool,
+    ) -> Result<NativeResourceFinalizerPermit, NativeResourceFinalizerAdmissionError> {
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unattached_drop_fallback = state.lifecycle == NativeResourceDomainLifecycle::Unattached
+            && state.schedulers == 0
+            && !has_custom_destructor;
+        if !unattached_drop_fallback
+            && (state.lifecycle != NativeResourceDomainLifecycle::Running || state.schedulers == 0)
+        {
+            return Err(NativeResourceFinalizerAdmissionError::NotRunning);
+        }
+        reserve_finalizer_locked(&mut state)?;
+        Ok(NativeResourceFinalizerPermit)
+    }
+
+    pub(crate) fn reserve_callback_finalizer(
+        &self,
+        callback_gate: &NativeResourceTypeLease,
+        allocation: &NativeResourceTypeLease,
+    ) -> Result<Option<NativeResourceFinalizerPermit>, NativeResourceFinalizerAdmissionError> {
+        assert!(
+            std::ptr::eq(self, callback_gate.domain().as_ref())
+                && Arc::ptr_eq(callback_gate.domain(), allocation.domain()),
+            "callback resource allocation must stay inside one VM domain"
+        );
+        let searchable = self
+            .searchable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let exact_generation_is_searchable = searchable
+            .get(&(callback_gate.module(), callback_gate.name()))
+            .is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(&callback_gate.owner)));
+        if !exact_generation_is_searchable {
+            return Err(NativeResourceFinalizerAdmissionError::GenerationNotSearchable);
+        }
+
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.lifecycle != NativeResourceDomainLifecycle::Running || state.schedulers == 0 {
+            return Err(NativeResourceFinalizerAdmissionError::NotRunning);
+        }
+        if !allocation.requires_finalization() {
+            return Ok(None);
+        }
+        reserve_finalizer_locked(&mut state)?;
+        Ok(Some(NativeResourceFinalizerPermit))
+    }
+
+    pub(crate) fn enqueue_finalizer(&self, job: NativeResourceFinalizer) {
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.schedulers == 0
+            || matches!(
+                state.lifecycle,
+                NativeResourceDomainLifecycle::Unattached | NativeResourceDomainLifecycle::Stopped
+            )
+        {
+            state.reservations = state
+                .reservations
+                .checked_sub(1)
+                .expect("fallback native resource finalizer must own a reservation");
+            release_idle_queue_storage(&mut state);
+            drop(state);
+            job.fallback_drop();
+            return;
+        }
+        state.queue.push_back(job);
+        self.finalizers_pending.store(true, Ordering::Release);
+        notify_one(&mut state);
+    }
+}
+
+impl std::fmt::Debug for NativeResourceDomain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        formatter
+            .debug_struct("NativeResourceDomain")
+            .field("lifecycle", &state.lifecycle)
+            .field("schedulers", &state.schedulers)
+            .field("queued_finalizers", &state.queue.len())
+            .field("finalizer_reservations", &state.reservations)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeResourceDomainLifecycle {
+    Unattached,
+    Running,
+    Stopping,
+    Stopped,
+}
+
+struct NativeResourceFinalizerState {
+    lifecycle: NativeResourceDomainLifecycle,
+    schedulers: usize,
+    primary_attached: bool,
+    reservations: usize,
+    queue: VecDeque<NativeResourceFinalizer>,
+    notifiers: Vec<(u64, Weak<tokio::sync::Notify>)>,
+    next_notifier: usize,
+    next_attachment: u64,
+}
+
+impl Default for NativeResourceFinalizerState {
+    fn default() -> Self {
+        Self {
+            lifecycle: NativeResourceDomainLifecycle::Unattached,
+            schedulers: 0,
+            primary_attached: false,
+            reservations: 0,
+            queue: VecDeque::new(),
+            notifiers: Vec::new(),
+            next_notifier: 0,
+            next_attachment: 1,
+        }
+    }
+}
+
+fn notify_one(state: &mut NativeResourceFinalizerState) {
+    state
+        .notifiers
+        .retain(|(_, notify)| notify.strong_count() != 0);
+    if state.notifiers.is_empty() {
+        return;
+    }
+    let index = state.next_notifier % state.notifiers.len();
+    state.next_notifier = state.next_notifier.wrapping_add(1);
+    if let Some(notify) = state.notifiers[index].1.upgrade() {
+        notify.notify_one();
+    }
+}
+
+fn reserve_finalizer_locked(
+    state: &mut NativeResourceFinalizerState,
+) -> Result<(), NativeResourceFinalizerAdmissionError> {
+    if state.reservations == MAX_PENDING_NATIVE_RESOURCE_FINALIZERS {
+        return Err(NativeResourceFinalizerAdmissionError::Capacity);
+    }
+    let next_reservations = state.reservations + 1;
+    if state.queue.capacity() < next_reservations {
+        // Grow geometrically while retaining `try_reserve_exact`'s typed
+        // failure. Reserving one slot at a time would make a long-lived
+        // resource population repeatedly resize an otherwise-empty queue.
+        let target_capacity = next_reservations
+            .next_power_of_two()
+            .min(MAX_PENDING_NATIVE_RESOURCE_FINALIZERS);
+        state
+            .queue
+            .try_reserve_exact(target_capacity - state.queue.len())
+            .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)?;
+    }
+    state.reservations = next_reservations;
+    Ok(())
+}
+
+fn finish_stopped_if_ready(state: &mut NativeResourceFinalizerState) {
+    if state.lifecycle == NativeResourceDomainLifecycle::Stopping
+        && state.schedulers == 0
+        && state.queue.is_empty()
+    {
+        state.lifecycle = NativeResourceDomainLifecycle::Stopped;
+    }
+}
+
+fn release_idle_queue_storage(state: &mut NativeResourceFinalizerState) {
+    if state.reservations == 0
+        && state.queue.is_empty()
+        && state.queue.capacity() > RETAINED_NATIVE_RESOURCE_FINALIZER_CAPACITY
+    {
+        state.queue = VecDeque::new();
+    }
+}
+
+/// Scheduler attachment acknowledgement for one VM finalizer queue.
+#[doc(hidden)]
+pub struct NativeResourceSchedulerLease {
+    domain: Arc<NativeResourceDomain>,
+    primary: bool,
+    attachment: u64,
+}
+
+impl Drop for NativeResourceSchedulerLease {
+    fn drop(&mut self) {
+        let mut fallback = VecDeque::new();
+        {
+            let mut state = self
+                .domain
+                .finalizers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.primary && state.lifecycle == NativeResourceDomainLifecycle::Running {
+                state.lifecycle = NativeResourceDomainLifecycle::Stopping;
+            }
+            if self.primary {
+                state.primary_attached = false;
+            }
+            state
+                .notifiers
+                .retain(|(attachment, _)| *attachment != self.attachment);
+            if !state.notifiers.is_empty() {
+                state.next_notifier %= state.notifiers.len();
+            } else {
+                state.next_notifier = 0;
+            }
+            state.schedulers = state
+                .schedulers
+                .checked_sub(1)
+                .expect("native resource scheduler lease must be attached");
+            if state.schedulers == 0 {
+                std::mem::swap(&mut fallback, &mut state.queue);
+                self.domain
+                    .finalizers_pending
+                    .store(false, Ordering::Release);
+            }
+            finish_stopped_if_ready(&mut state);
+        }
+        for job in fallback {
+            job.fallback_drop();
+            let mut state = self
+                .domain
+                .finalizers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reservations = state
+                .reservations
+                .checked_sub(1)
+                .expect("fallback native resource finalizer must own a reservation");
+            release_idle_queue_storage(&mut state);
+            finish_stopped_if_ready(&mut state);
+        }
+    }
+}
+
+pub(crate) struct NativeResourceFinalizerPermit;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeResourceFinalizerAdmissionError {
+    NotRunning,
+    GenerationNotSearchable,
+    Capacity,
+    Storage,
+}
+
+pub(crate) struct NativeResourceFinalizer {
+    pub(crate) value: Box<dyn Any + Send>,
+    pub(crate) lease: NativeResourceTypeLease,
+}
+
+impl NativeResourceFinalizer {
+    fn run(self, env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv) {
+        if let Some(destructor) = self.lease.registration.destructor() {
+            let _caught_dispatch = crate::native_panic::CaughtDispatch::new();
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                destructor(self.value, env, self.lease);
+            })) {
+                std::mem::forget(payload);
+            }
+        } else {
+            drop_native_value(self.value);
+        }
+    }
+
+    fn fallback_drop(self) {
+        drop_native_value(self.value);
+    }
+}
+
+pub(crate) fn drop_native_value(value: Box<dyn Any + Send>) {
+    let _caught_dispatch = crate::native_panic::CaughtDispatch::new();
+    if let Err(payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value)))
+    {
+        std::mem::forget(payload);
     }
 }
 
@@ -565,6 +997,36 @@ impl NativeResourceTypeLease {
     pub fn belongs_to_domain(&self, set: &NativeResourceSet) -> bool {
         self.owner.same_domain(set)
     }
+
+    /// VM domain that owns this exact generation.
+    pub(crate) fn domain(&self) -> &Arc<NativeResourceDomain> {
+        self.owner
+            .domain
+            .as_ref()
+            .expect("a resource lease always retains a committed VM domain")
+    }
+
+    /// Exact generation retained by this lease.
+    #[doc(hidden)]
+    pub fn resource_set(&self) -> &Arc<NativeResourceSet> {
+        &self.owner
+    }
+
+    /// BEAM module owning the retained exact generation.
+    #[doc(hidden)]
+    pub fn module(&self) -> &'static str {
+        self.owner
+            .module
+            .expect("a resource lease always retains a committed module")
+    }
+
+    pub(crate) fn requires_finalization(&self) -> bool {
+        self.registration.has_custom_destructor() || self.registration.needs_drop()
+    }
+
+    pub(crate) fn has_custom_destructor(&self) -> bool {
+        self.registration.has_custom_destructor()
+    }
 }
 
 impl std::fmt::Debug for NativeResourceTypeLease {
@@ -617,9 +1079,6 @@ impl NativeResourceTransaction {
         registration: NativeResourceRegistration,
     ) -> Result<(), NativeResourceRegistrationError> {
         let name = registration.name();
-        if registration.has_custom_destructor() {
-            return Err(NativeResourceRegistrationError::UnsupportedCustomDestructor { name });
-        }
         if registration.has_down_callback() {
             return Err(NativeResourceRegistrationError::UnsupportedDownCallback { name });
         }
@@ -768,26 +1227,26 @@ mod tests {
     }
 
     #[test]
-    fn callback_registration_vetoes_are_typed_and_do_not_poison_retry() {
+    fn callback_registration_is_admitted_while_down_remains_a_typed_veto() {
+        fn destructor(
+            value: Box<dyn Any + Send>,
+            _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+            _lease: NativeResourceTypeLease,
+        ) {
+            drop(value);
+        }
+
         let mut transaction = NativeResourceTransaction::new("module", "crate");
-        assert_eq!(
-            transaction.register(
+        transaction
+            .register(
                 NativeResourceRegistration::new::<First>()
                     .with_name("callback-resource")
-                    .with_custom_destructor(true)
-            ),
-            Err(
-                NativeResourceRegistrationError::UnsupportedCustomDestructor {
-                    name: "callback-resource"
-                }
+                    .with_destructor(Some(destructor)),
             )
-        );
-        transaction
-            .register(NativeResourceRegistration::new::<Second>().with_name("callback-resource"))
-            .expect("a rejected destructor declaration must not reserve its name");
+            .expect("scheduler-owned custom destructors are supported");
         assert_eq!(
             transaction.finish().type_id_for_name("callback-resource"),
-            Some(TypeId::of::<Second>())
+            Some(TypeId::of::<First>())
         );
 
         let mut transaction = NativeResourceTransaction::new("module", "crate");
@@ -1010,5 +1469,21 @@ mod tests {
                 limit: MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION,
             })
         );
+    }
+
+    #[test]
+    fn finalizer_capacity_is_reserved_before_allocation_becomes_observable() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let _scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+        domain.finalizers.lock().unwrap().reservations = MAX_PENDING_NATIVE_RESOURCE_FINALIZERS;
+        assert!(matches!(
+            domain.reserve_finalizer(false),
+            Err(NativeResourceFinalizerAdmissionError::Capacity)
+        ));
+
+        // Private permits normally travel into allocations and are released
+        // only after their jobs run. This unit test exercises admission
+        // directly, so restore the count before teardown.
+        domain.finalizers.lock().unwrap().reservations = 0;
     }
 }

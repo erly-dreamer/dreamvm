@@ -185,6 +185,12 @@ Loading or interning on any worker consumes the same VM allowance, and
 Separate scheduler sets receive separate tables; their packed atom identities
 still use the process-wide canonical registry described by ADR 0004.
 
+Sibling schedulers attach to one `NativeResourceDomain` owned by the shared
+code server. The domain queues Rustler custom destructors and non-trivial
+ordinary `Drop` work; each scheduler drains a bounded auxiliary batch. Pending
+finalizers block inline fast resume and drained/park decisions, and enqueue
+wakes one attached scheduler.
+
 Sibling process tables share the configured distributed-spawn cleanup
 registry too. A requester may migrate or exit before its peer replies. The
 primary
@@ -602,6 +608,10 @@ links and monitors, unregisters names, clears migration state, cancels traps and
 timers, and closes owned ports, sockets, ETS tables, and native resources.
 Fiber destruction must occur on its pinned thread; a runtime owner must not
 drop a live scheduler with polled fibers from an arbitrary shutdown thread.
+Rustler finalizer admission enters `Stopping` with shutdown, rejects new
+allocations, and drains already-reserved payloads before idle. If abnormal
+teardown leaves no scheduler, the final attachment performs ordinary Rust
+`Drop` under containment without invoking a custom callback off-scheduler.
 
 ## Observability
 

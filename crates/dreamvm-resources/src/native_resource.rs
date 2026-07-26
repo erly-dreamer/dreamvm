@@ -4,7 +4,8 @@
 //! resources expose stable shared `&T` access and have no explicit-close or
 //! tombstone state. Typed and erased handles below therefore own the same
 //! immutable `Arc` allocation. The payload leaves that allocation only from
-//! its final `Drop`, after every kind of handle has gone away.
+//! its final `Drop`, after every kind of handle has gone away, and non-trivial
+//! destruction is then transferred to the owning VM's scheduler queue.
 //!
 //! # Rustler compatibility only
 //!
@@ -20,7 +21,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::native_panic::CaughtDispatch;
-use crate::native_registration::NativeResourceTypeLease;
+use crate::native_registration::{
+    NativeResourceFinalizer, NativeResourceFinalizerAdmissionError, NativeResourceFinalizerPermit,
+    NativeResourceTypeLease,
+};
 
 trait ErasedNativeResourceAllocation: Send + Sync {
     fn lease(&self) -> &NativeResourceTypeLease;
@@ -30,11 +34,13 @@ trait ErasedNativeResourceAllocation: Send + Sync {
 }
 
 struct NativeResourceAllocation<T: Send + Sync + 'static> {
-    // `Option` exists only so `Drop` can move the value into a catch boundary.
+    // `Option` exists only so `Drop` can move the pre-boxed value into a
+    // scheduler job without allocating.
     // It is always `Some` while any handle can observe this allocation.
-    value: Option<T>,
+    value: Option<Box<T>>,
     lease: NativeResourceTypeLease,
     reference: dreamvm_term::Ref,
+    finalizer_permit: Option<NativeResourceFinalizerPermit>,
 }
 
 impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResourceAllocation<T> {
@@ -47,7 +53,8 @@ impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResource
     }
 
     fn value(&self) -> &dyn std::any::Any {
-        self.value
+        &**self
+            .value
             .as_ref()
             .expect("live native resource allocation must retain its value")
     }
@@ -64,20 +71,57 @@ impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
             .take()
             .expect("native resource allocation value can only be dropped once");
 
-        // A resource can become unreachable while term GC is running. Keep a
-        // user `Drop` panic inside the same quiet native boundary used for
-        // synchronous native dispatch, so it cannot unwind through `Arc` or GC
-        // ownership machinery and does not trigger the daemon crash path.
-        let _caught_dispatch = CaughtDispatch::new();
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
-            // Dropping a caught `panic_any` payload can itself run user `Drop`
-            // code and panic outside the catch boundary. This allocation is
-            // already terminal, so leak that exceptional payload rather than
-            // permit a second unwind through `Arc` or term GC.
-            std::mem::forget(payload);
+        if self.finalizer_permit.take().is_some() {
+            let lease = self.lease.clone();
+            let domain = Arc::clone(lease.domain());
+            domain.enqueue_finalizer(NativeResourceFinalizer { value, lease });
+        } else {
+            // Trivial callback-free values require no scheduler work. The
+            // generic catch remains defensive for direct fallback paths.
+            let _caught_dispatch = CaughtDispatch::new();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+                std::mem::forget(payload);
+            }
         }
     }
 }
+
+/// Allocation failure for a Rustler-compatible resource.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeResourceAllocationError {
+    /// The requested Rust type does not match the exact registered lease.
+    TypeMismatch(NativeResourceTypeMismatch),
+    /// The VM is not accepting new finalizable allocations.
+    FinalizerDomainNotRunning,
+    /// The destructor's retained exact generation is no longer searchable.
+    CallbackGenerationNotSearchable,
+    /// The VM's hard finalizable-allocation correctness bound was reached.
+    FinalizerCapacity,
+    /// Queue storage could not be reserved before exposing the allocation.
+    FinalizerReservation,
+}
+
+impl std::fmt::Display for NativeResourceAllocationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TypeMismatch(mismatch) => mismatch.fmt(formatter),
+            Self::FinalizerDomainNotRunning => {
+                formatter.write_str("native resource finalizer domain is not running")
+            }
+            Self::CallbackGenerationNotSearchable => {
+                formatter.write_str("native resource destructor generation is no longer searchable")
+            }
+            Self::FinalizerCapacity => formatter
+                .write_str("native resource finalizable-allocation correctness bound was reached"),
+            Self::FinalizerReservation => {
+                formatter.write_str("native resource finalizer queue storage reservation failed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NativeResourceAllocationError {}
 
 /// Type mismatch between a Rustler-compatible resource lease and a requested
 /// Rust type.
@@ -146,15 +190,93 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
         value: T,
         lease: NativeResourceTypeLease,
         reference: dreamvm_term::Ref,
-    ) -> Result<Self, NativeResourceTypeMismatch> {
+    ) -> Result<Self, NativeResourceAllocationError> {
         if lease.type_id() != TypeId::of::<T>() {
-            return Err(NativeResourceTypeMismatch::new::<T>(lease.type_id()));
+            let mismatch = NativeResourceTypeMismatch::new::<T>(lease.type_id());
+            crate::native_registration::drop_native_value(Box::new(value));
+            return Err(NativeResourceAllocationError::TypeMismatch(mismatch));
         }
+        let finalizer_permit = if lease.requires_finalization() {
+            match lease
+                .domain()
+                .reserve_finalizer(lease.has_custom_destructor())
+            {
+                Ok(permit) => Some(permit),
+                Err(error) => {
+                    crate::native_registration::drop_native_value(Box::new(value));
+                    return Err(match error {
+                        NativeResourceFinalizerAdmissionError::NotRunning => {
+                            NativeResourceAllocationError::FinalizerDomainNotRunning
+                        }
+                        NativeResourceFinalizerAdmissionError::GenerationNotSearchable => {
+                            NativeResourceAllocationError::CallbackGenerationNotSearchable
+                        }
+                        NativeResourceFinalizerAdmissionError::Capacity => {
+                            NativeResourceAllocationError::FinalizerCapacity
+                        }
+                        NativeResourceFinalizerAdmissionError::Storage => {
+                            NativeResourceAllocationError::FinalizerReservation
+                        }
+                    });
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             allocation: Arc::new(NativeResourceAllocation {
-                value: Some(value),
+                value: Some(Box::new(value)),
                 lease,
                 reference,
+                finalizer_permit,
+            }),
+            _type: PhantomData,
+        })
+    }
+
+    /// Allocate from a destructor callback after atomically revalidating its
+    /// retained exact generation and the VM lifecycle.
+    #[doc(hidden)]
+    pub fn new_from_callback(
+        value: T,
+        lease: NativeResourceTypeLease,
+        callback_gate: &NativeResourceTypeLease,
+        reference: dreamvm_term::Ref,
+    ) -> Result<Self, NativeResourceAllocationError> {
+        if lease.type_id() != TypeId::of::<T>() {
+            let mismatch = NativeResourceTypeMismatch::new::<T>(lease.type_id());
+            crate::native_registration::drop_native_value(Box::new(value));
+            return Err(NativeResourceAllocationError::TypeMismatch(mismatch));
+        }
+        let finalizer_permit = match callback_gate
+            .domain()
+            .reserve_callback_finalizer(callback_gate, &lease)
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                crate::native_registration::drop_native_value(Box::new(value));
+                return Err(match error {
+                    NativeResourceFinalizerAdmissionError::NotRunning => {
+                        NativeResourceAllocationError::FinalizerDomainNotRunning
+                    }
+                    NativeResourceFinalizerAdmissionError::GenerationNotSearchable => {
+                        NativeResourceAllocationError::CallbackGenerationNotSearchable
+                    }
+                    NativeResourceFinalizerAdmissionError::Capacity => {
+                        NativeResourceAllocationError::FinalizerCapacity
+                    }
+                    NativeResourceFinalizerAdmissionError::Storage => {
+                        NativeResourceAllocationError::FinalizerReservation
+                    }
+                });
+            }
+        };
+        Ok(Self {
+            allocation: Arc::new(NativeResourceAllocation {
+                value: Some(Box::new(value)),
+                lease,
+                reference,
+                finalizer_permit,
             }),
             _type: PhantomData,
         })
@@ -440,6 +562,9 @@ mod tests {
         let set = committed_set::<u64>();
         let mismatch = NativeResourceArc::new(3_u32, set.lease_for::<u64>().unwrap(), reference(3))
             .unwrap_err();
+        let NativeResourceAllocationError::TypeMismatch(mismatch) = mismatch else {
+            panic!("wrong allocation failure: {mismatch:?}");
+        };
 
         assert_eq!(mismatch.expected(), TypeId::of::<u32>());
         assert_eq!(mismatch.actual(), TypeId::of::<u64>());

@@ -99,6 +99,92 @@ use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
+const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
+
+struct SchedulerResourceCallbackEnv<'a> {
+    atom_table: &'a AtomTable,
+    table: &'a mut ProcessTable,
+}
+
+impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_> {
+    fn make_ref(&mut self) -> erly_symbols::Ref {
+        let counter = dreamvm_term::next_ref_counter();
+        let (low, high) = dreamvm_term::ref_counter_words(counter);
+        erly_symbols::Ref::new(self.table.local_node().clone(), 0, &[low, high, 0])
+            .expect("fresh resource callback ref has valid words")
+    }
+}
+
+impl dreamvm_bif_traits::NifExternalTermDecoder for SchedulerResourceCallbackEnv<'_> {
+    fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
+        dreamvm_bif_erlang::decode_nif_external_term(
+            data,
+            safe,
+            self.atom_table,
+            self.table.export_lookup().map(Arc::as_ref),
+        )
+    }
+}
+
+impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv<'_> {
+    fn local_node(&self) -> erly_symbols::Atom {
+        self.table.local_node().clone()
+    }
+
+    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.table.local_pid_domain()
+    }
+
+    fn intern_atom(&mut self, name: &str) -> Result<Term, dreamvm_error::Exception> {
+        self.atom_table
+            .intern(name)
+            .map(Term::atom_indexed)
+            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+    }
+
+    fn intern_atom_latin1(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+        self.atom_table
+            .intern_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+    }
+
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.atom_table
+            .existing_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+    }
+
+    fn canonical_local_pid(&mut self, pid: &ErlPid) -> Option<ErlPid> {
+        self.table
+            .canonical_local_pid(pid)
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    fn is_process_alive(&mut self, pid: &ErlPid) -> bool {
+        self.table.is_alive_observed(pid)
+    }
+
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<ErlPid> {
+        let name = self.atom_table.existing(name.as_str())?;
+        match self.table.whereis_name(&name) {
+            Some(RegName::Pid(pid)) => Some(pid),
+            Some(RegName::Port(_)) | None => None,
+        }
+    }
+
+    fn nif_send(&mut self, target: &ErlPid, msg: Term) -> bool {
+        let Some(prepared) = self.table.prepare_nif_callback_send(target) else {
+            return false;
+        };
+        self.table.commit_nif_send(prepared, &msg);
+        true
+    }
+}
+
 struct SchedulerRustlerDirtyProcessQueries {
     tx: std::sync::mpsc::Sender<SubstrateQuery>,
     wake: Arc<tokio::sync::Notify>,
@@ -569,6 +655,10 @@ pub struct Scheduler {
     /// Sibling schedulers share this state. Mutable process state remains in
     /// each scheduler's process kernel.
     env: Arc<Environment>,
+    /// Per-VM Rustler finalizer queue and this scheduler's lifecycle
+    /// acknowledgement.
+    native_resource_domain: Arc<dreamvm_resources::NativeResourceDomain>,
+    _native_resource_scheduler: dreamvm_resources::NativeResourceSchedulerLease,
     /// Per-scheduler cache for slot-local context snapshots.
     ///
     /// The authoritative state remains in `Environment`; this only avoids
@@ -1166,6 +1256,9 @@ impl Scheduler {
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
         ));
         let slot_context_cache = SlotContextCache::new(&env);
+        let native_resource_domain = env.code_server.lock().unwrap().native_resource_domain();
+        let native_resource_scheduler =
+            native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
@@ -1184,6 +1277,8 @@ impl Scheduler {
             pool: Pool::new(),
             kernel,
             env,
+            native_resource_domain,
+            _native_resource_scheduler: native_resource_scheduler,
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
@@ -1317,6 +1412,9 @@ impl Scheduler {
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let io = SchedulerIo::new(io_accounting, environment, port_id_generator);
+        let native_resource_domain = Arc::clone(&self.native_resource_domain);
+        let native_resource_scheduler =
+            native_resource_domain.attach_scheduler(false, Arc::clone(&io.sched_inbox_notify));
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
             id,
             Arc::clone(&env.code_operations),
@@ -1332,6 +1430,8 @@ impl Scheduler {
             pool: Pool::new(),
             kernel,
             env,
+            native_resource_domain,
+            _native_resource_scheduler: native_resource_scheduler,
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
@@ -1796,6 +1896,21 @@ impl Scheduler {
     /// Read-only access to the runtime code-server registry.
     pub fn code_server(&self) -> MutexGuard<'_, CodeServer> {
         self.env.code_server.lock().unwrap()
+    }
+
+    /// VM-local Rustler resource-finalizer domain.
+    #[doc(hidden)]
+    pub fn native_resource_domain(&self) -> Arc<dreamvm_resources::NativeResourceDomain> {
+        Arc::clone(&self.native_resource_domain)
+    }
+
+    fn drain_native_resource_finalizers(&mut self) -> usize {
+        let mut callback_env = SchedulerResourceCallbackEnv {
+            atom_table: &self.env.atom_table,
+            table: &mut self.kernel.table,
+        };
+        self.native_resource_domain
+            .drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
     }
 
     /// Register one ERTS preloaded module's loaded-state and export metadata.
@@ -3818,6 +3933,7 @@ impl Scheduler {
     /// running master; and `init.erl:shutdown_pids/4` which drives the drain
     /// loop bounded by the `-shutdown_time` flag.
     pub fn begin_shutdown_drain(&mut self) {
+        self.native_resource_domain.begin_stopping();
         self.deliver_node_teardown();
     }
 
@@ -3851,6 +3967,78 @@ mod tests {
     use dreamvm_term::{AtomIndex, Term};
 
     static LIVE_PORT_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+    struct SchedulerFinalizerProbe {
+        callbacks: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for SchedulerFinalizerProbe {
+        fn drop(&mut self) {
+            self.drops
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn scheduler_finalizer_probe(
+        value: Box<dyn std::any::Any + Send>,
+        _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        _lease: dreamvm_resources::NativeResourceTypeLease,
+    ) {
+        let value = *value.downcast::<SchedulerFinalizerProbe>().unwrap();
+        value
+            .callbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(value);
+    }
+
+    #[test]
+    fn idle_scheduler_drains_resource_finalizers_before_reporting_drained() {
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let domain = scheduler.native_resource_domain();
+        let mut transaction =
+            dreamvm_resources::NativeResourceTransaction::new("finalizer_module", "test");
+        transaction
+            .register(
+                dreamvm_resources::NativeResourceRegistration::new::<SchedulerFinalizerProbe>()
+                    .with_name("scheduler-finalizer-probe")
+                    .with_destructor(Some(scheduler_finalizer_probe)),
+            )
+            .unwrap();
+        let set = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::clone(&domain), "finalizer_module"),
+        );
+        set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+            .unwrap();
+
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reference = erly_symbols::Ref::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            0,
+            &[1, 0, 0],
+        )
+        .unwrap();
+        let resource = dreamvm_resources::NativeResourceArc::new(
+            SchedulerFinalizerProbe {
+                callbacks: Arc::clone(&callbacks),
+                drops: Arc::clone(&drops),
+            },
+            set.lease_for::<SchedulerFinalizerProbe>().unwrap(),
+            dreamvm_term::Ref::new(reference),
+        )
+        .unwrap();
+
+        std::thread::spawn(move || drop(resource)).join().unwrap();
+        assert!(domain.has_pending_finalizers());
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(matches!(scheduler.run_one(), RunResult::Drained));
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!domain.has_pending_finalizers());
+    }
 
     #[tokio::test]
     async fn dirty_process_queries_wake_for_every_synchronous_query() {
@@ -8852,6 +9040,86 @@ mod tests {
              poke must wake the timer-parked scheduler promptly, NOT sleep toward the \
              5000 ms timer"
         );
+    }
+
+    /// A final owner can disappear on any host thread after the scheduler has
+    /// observed an empty finalizer queue. The resulting enqueue must wake a
+    /// scheduler that is already parked toward a long receive deadline.
+    ///
+    /// This test deliberately retains a finalizable allocation while entering
+    /// the park with an empty queue. Dropping it only after the park starts
+    /// exercises the check-then-sleep race that a momentary
+    /// `has_pending_finalizers()` gate cannot close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn park_until_next_timer_wakes_for_late_resource_finalizer() {
+        use dreamvm_process::SpawnOpts;
+        use std::time::{Duration, Instant};
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let deadline = dreamvm_timer::now_ms() + 5000;
+        sched
+            .process_table_mut()
+            .arm_receive_timer(&pid, deadline, 0);
+
+        let domain = sched.native_resource_domain();
+        let mut transaction =
+            dreamvm_resources::NativeResourceTransaction::new("finalizer_module", "park-test");
+        transaction
+            .register(
+                dreamvm_resources::NativeResourceRegistration::new::<SchedulerFinalizerProbe>()
+                    .with_name("scheduler-finalizer-park-probe")
+                    .with_destructor(Some(scheduler_finalizer_probe)),
+            )
+            .unwrap();
+        let set = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::clone(&domain), "finalizer_module"),
+        );
+        set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+            .unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reference = erly_symbols::Ref::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            0,
+            &[2, 0, 0],
+        )
+        .unwrap();
+        let resource = dreamvm_resources::NativeResourceArc::new(
+            SchedulerFinalizerProbe {
+                callbacks: Arc::clone(&callbacks),
+                drops: Arc::clone(&drops),
+            },
+            set.lease_for::<SchedulerFinalizerProbe>().unwrap(),
+            dreamvm_term::Ref::new(reference),
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        let park = tokio::task::spawn_blocking(move || {
+            sched.park_until_next_timer();
+            sched
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(resource);
+
+        let mut sched = park
+            .await
+            .expect("park_until_next_timer task must not panic");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "park_until_next_timer returned after {elapsed:?}; a late resource finalizer \
+             must wake the timer-parked scheduler promptly"
+        );
+        assert!(domain.has_pending_finalizers());
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// Port output drains through `drain_port_messages` after `park_for_io`

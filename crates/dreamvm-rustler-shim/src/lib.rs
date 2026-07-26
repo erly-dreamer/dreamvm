@@ -76,9 +76,9 @@
 //! The optional module-load callback runs in a private term arena bound to the
 //! real process which called `load_nif/2`, matching OTP's `erts_pre_nif`
 //! setup. It can use caller/local-pid inspection, atoms, references, portable
-//! ETF, registered-process lookup, and local-pid send. Destructor and resource
-//! `down` callbacks use a different process-independent environment and are
-//! not implied by this load-only support.
+//! ETF, registered-process lookup, and local-pid send. Destructors use a
+//! different process-independent environment; resource `down` remains
+//! unsupported.
 //!
 //! With the `serde` Cargo feature, `SerdeTerm` and the `serde` module provide
 //! Rustler 0.37.4's high-level conversion table; the `big_integer` feature
@@ -86,8 +86,8 @@
 //! [`resource_impl`], register through [`Env::register`], and run an optional
 //! `init!(..., load = callback)` in the module-load transaction.
 //! [`thread::is_scheduler_thread`] reports `true` inside normal NIF bodies,
-//! dirty CPU/I/O worker bodies, and the module-load callback, and `false`
-//! elsewhere.
+//! dirty CPU/I/O worker bodies, the module-load callback, and resource
+//! destructors, and `false` elsewhere.
 //!
 //! Permanently declined, by design: the general C `erl_nif` ABI, dynamic
 //! shared-library loading, the raw `sys`, `wrapper`, and `codegen_runtime`
@@ -439,7 +439,10 @@ impl<'call> Term<'call> {
 /// Fresh reference creation, caller identity, local-pid codecs/liveness,
 /// registered-process lookup, and same-VM [`LocalPid`] delivery through
 /// [`Env::send`] are supported in ordinary process calls, admitted dirty
-/// calls, and module-load callbacks.
+/// calls, and module-load callbacks. A resource destructor receives a
+/// no-caller environment that supports references, ETF decoding, local-pid
+/// liveness and lookup, and same-VM delivery, but not [`Env::pid`] or timeslice
+/// accounting.
 /// General send targets, arbitrary term construction, and the remaining
 /// Rustler `Env` verbs are not supported.
 #[derive(Clone, Copy)]
@@ -591,9 +594,9 @@ impl<'call> Env<'call> {
     ///
     /// The live VM supplies the canonical local node identity and the counter
     /// shared by all of its reference sources. Ordinary calls and module-load
-    /// callbacks carry this narrow capability; no caller pid is required. An
-    /// admitted dirty call mints through its exact VM. A direct generated shim
-    /// has no selected VM and fails loudly.
+    /// callbacks and resource destructors carry this narrow capability; no
+    /// caller pid is required. An admitted dirty call mints through its exact
+    /// VM. A direct generated shim has no selected VM and fails loudly.
     #[inline]
     pub fn make_ref(self) -> Reference<'call> {
         let reference = self.mint_reference();
@@ -610,7 +613,8 @@ impl<'call> Env<'call> {
     /// first term but excludes arbitrary trailing bytes. Malformed input and
     /// `COMPRESSED_EXT` return `None`, matching Rustler 0.37.4's
     /// `enif_binary_to_term` wrapper. This operation is available in ordinary
-    /// NIF calls, module-load callbacks, and admitted dirty calls.
+    /// NIF calls, module-load callbacks, resource destructors, and admitted
+    /// dirty calls.
     #[inline]
     pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
         let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
@@ -623,7 +627,7 @@ impl<'call> Env<'call> {
     /// Malformed input and `COMPRESSED_EXT` still return `None`; trailing bytes
     /// are accepted and excluded from the returned consumed count. This
     /// operation is available in ordinary NIF calls, module-load callbacks,
-    /// and admitted dirty calls.
+    /// resource destructors, and admitted dirty calls.
     ///
     /// # Safety
     ///
@@ -644,8 +648,9 @@ impl<'call> Env<'call> {
     /// an atom is resolved through the VM's process-only name registry and is
     /// returned only while the selected local process is live. Missing/dead
     /// names, names registered to ports, and other term shapes return `None`.
-    /// This operation requires a scheduled normal, admitted dirty, or
-    /// module-load process Env.
+    /// This operation requires a normal, admitted dirty, module-load, or
+    /// resource-destructor Env. Destructor lookup is still local to the VM but
+    /// has no current caller.
     ///
     /// # Panics
     ///
@@ -672,14 +677,15 @@ impl<'call> Env<'call> {
             .then(|| LocalPid::bound(pid, process.local_pid_domain()))
     }
 
-    /// Send a message to a local process from this normal, dirty, or
-    /// module-load NIF environment.
+    /// Send a message to a local process from this normal, dirty, module-load,
+    /// or resource-destructor NIF environment.
     ///
     /// The message is encoded in this call's environment. `Err(SendError)` is
     /// returned when the retained pid belongs to another DREAM VM, when the
-    /// destination has exited before delivery admission, or when the current
-    /// sender is exiting. This is Rustler/ERTS `enif_send` behavior, not BEAM
-    /// `!`'s success-on-dead-pid contract.
+    /// destination has exited before delivery admission, or when a process-call
+    /// sender is exiting. A resource destructor sends without a current sender.
+    /// This is Rustler/ERTS `enif_send` behavior, not BEAM `!`'s
+    /// success-on-dead-pid contract.
     #[inline]
     pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), crate::env::SendError> {
         // D2-process queries do not grant D2-process effects. Gate before
@@ -709,10 +715,10 @@ impl<'call> Env<'call> {
     ///
     /// Like Rustler, registration is valid only in the initialization
     /// environment. Calling it from an ordinary or dirty NIF returns
-    /// [`ResourceInitError`]. A type that requests a custom `destructor` or
-    /// `down` callback also returns [`ResourceInitError`]; DREAM does not
-    /// execute those callbacks. Ordinary Rust [`Drop`] implementations do not
-    /// request a callback and register normally.
+    /// [`ResourceInitError`]. A type that requests a resource `down` callback
+    /// returns [`ResourceInitError`] because resource monitors are not
+    /// supported. Custom destructors and ordinary Rust [`Drop`] are
+    /// scheduler-finalized after the last Rust or BEAM owner releases them.
     ///
     /// This method registers type metadata only. ERTS defines no supported
     /// resource-allocation behavior in load/upgrade contexts, so
@@ -968,6 +974,78 @@ impl SendCapability for DirtyTimeslice<'_> {
 struct InitTimeslice<'capability> {
     capability: RefCell<&'capability mut dyn dreamvm_resources::NativeLoadTimeslice>,
     process: RefCell<&'capability mut dyn dreamvm_bif_traits::NifLoadProcessEnv>,
+}
+
+struct ResourceCallbackCapabilities<'capability> {
+    capability: RefCell<&'capability mut dyn dreamvm_bif_traits::NifResourceCallbackEnv>,
+}
+
+impl TimesliceCapability for ResourceCallbackCapabilities<'_> {
+    fn consume_timeslice(&self, _percent: i32) -> bool {
+        panic!("Rustler resource destructor environments have no caller timeslice")
+    }
+
+    fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
+        self.capability
+            .borrow_mut()
+            .decode_nif_external_term(data, safe)
+    }
+}
+
+impl ReferenceCapability for ResourceCallbackCapabilities<'_> {
+    fn make_ref(&self) -> erly_symbols::Ref {
+        self.capability.borrow_mut().make_ref()
+    }
+}
+
+impl ProcessCapability for ResourceCallbackCapabilities<'_> {
+    fn pid(&self) -> erly_symbols::Pid {
+        panic!("Rustler resource destructor environments have no caller pid")
+    }
+
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.capability.borrow_mut().local_pid_domain()
+    }
+
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        self.capability.borrow_mut().whereis(name)
+    }
+
+    fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+        self.capability
+            .borrow_mut()
+            .intern_atom(name)
+            .map_err(|_| ())
+    }
+
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+        self.capability
+            .borrow_mut()
+            .intern_atom_latin1(bytes)
+            .map_err(|_| ())
+    }
+
+    fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.capability.borrow_mut().existing_atom_latin1(bytes)
+    }
+
+    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        self.capability.borrow_mut().canonical_local_pid(pid)
+    }
+
+    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+        self.capability.borrow_mut().is_process_alive(pid)
+    }
+}
+
+impl SendCapability for ResourceCallbackCapabilities<'_> {
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.capability.borrow_mut().local_pid_domain()
+    }
+
+    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+        self.capability.borrow_mut().nif_send(target, msg)
+    }
 }
 
 impl TimesliceCapability for InitTimeslice<'_> {
@@ -1291,10 +1369,10 @@ pub struct ResourceInitError;
 /// A Rust type that may be registered as a Rustler resource.
 ///
 /// DREAM supports normal-call allocation and term codecs through
-/// [`ResourceArc`]. A declaration whose callback-presence constants are true
-/// fails registration; DREAM never silently accepts and ignores those
-/// callbacks. An ordinary Rust [`Drop`] implementation is independent of these
-/// constants and is supported.
+/// [`ResourceArc`]. Custom destructors and ordinary Rust [`Drop`] run as
+/// scheduler auxiliary work after the last owner releases the allocation.
+/// Resource `down` callbacks remain unsupported and fail registration rather
+/// than being silently ignored.
 pub trait Resource: Sized + Send + Sync + 'static {
     /// Whether this implementation supplies [`destructor`](Self::destructor).
     const IMPLEMENTS_DESTRUCTOR: bool = false;
@@ -2065,7 +2143,8 @@ pub mod __private {
     #[doc(hidden)]
     pub mod bif_traits {
         pub use dreamvm_bif_traits::{
-            EnvBifRegistration, EnvOps, NifExternalTermDecoder, NifLoadProcessEnv, NifReferenceMint,
+            EnvBifRegistration, EnvOps, NifExternalTermDecoder, NifLoadProcessEnv,
+            NifReferenceMint, NifResourceCallbackEnv,
         };
 
         /// Scheduler marker installed around Rustler-authored calls.
@@ -2175,8 +2254,58 @@ pub mod __private {
     pub const fn resource_registration<T: super::Resource>()
     -> dreamvm_resources::NativeResourceRegistration {
         dreamvm_resources::NativeResourceRegistration::new::<T>()
-            .with_custom_destructor(T::IMPLEMENTS_DESTRUCTOR)
+            .with_destructor(if T::IMPLEMENTS_DESTRUCTOR {
+                Some(run_resource_destructor::<T>)
+            } else {
+                None
+            })
             .with_down_callback(T::IMPLEMENTS_DOWN)
+    }
+
+    fn run_resource_destructor<T: super::Resource>(
+        value: Box<dyn std::any::Any + Send>,
+        callback: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        lease: dreamvm_resources::NativeResourceTypeLease,
+    ) {
+        let value = *value
+            .downcast::<T>()
+            .expect("registered Rustler destructor received the wrong resource type");
+        let local_node = callback.local_node();
+        let allocation = dreamvm_resources::LoadedResourceCallCapability::for_resource_callback(
+            lease.module(),
+            std::sync::Arc::clone(lease.resource_set()),
+            local_node,
+            lease,
+        );
+        let callback_capabilities = super::ResourceCallbackCapabilities {
+            capability: std::cell::RefCell::new(callback),
+        };
+        let env_capabilities: (
+            &dyn super::TimesliceCapability,
+            &dyn super::ReferenceCapability,
+        ) = (&callback_capabilities, &callback_capabilities);
+
+        dreamvm_resources::with_loaded_resource_call(Some(allocation), || {
+            dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                    &env_capabilities,
+                    |capabilities, scope, _| {
+                        let env = super::Env {
+                            timeslice: capabilities.0,
+                            registration: None,
+                            reference: Some(capabilities.1),
+                            vm: None,
+                            process: Some(&callback_capabilities),
+                            send: Some(&callback_capabilities),
+                            scope: Some(scope),
+                            call_id: std::marker::PhantomData,
+                        };
+                        value.destructor(env);
+                    },
+                )
+                .body
+            })
+        });
     }
 
     /// Run a Rustler `init!` load callback against one private resource

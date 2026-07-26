@@ -67,10 +67,12 @@ or callback panic rolls it back.
 Automatic `#[resource_impl]` declarations and manual `Env::register::<T>()`
 share one descriptor constructor. It propagates the final
 `IMPLEMENTS_DESTRUCTOR` and `IMPLEMENTS_DOWN` constants, including an explicit
-`false` override of a method. A requested automatic callback aborts before the
-optional load callback; manual registration returns `ResourceInitError` without
+`false` override of a method. Destructors are staged for scheduler-owned
+execution. A requested automatic `down` callback aborts before the optional
+load callback; manual `down` registration returns `ResourceInitError` without
 staging the type, leaving callback code to choose its eventual load result. No
-callback is accepted and ignored. Ordinary Rust `Drop` remains supported.
+unsupported callback is accepted and ignored. Ordinary Rust `Drop` uses the
+same finalizer lane.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
 
@@ -299,7 +301,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   is installed only around Rustler dispatch, nests safely, and unwinds through
   an RAII guard; DREAM does not add a scheduler-loop flag or infer dirty VM
   capabilities from it. Resource destructor and `down` callback contexts remain
-  unclassified until those callbacks are executable.
+  separate: destructors install the scheduler marker, while `down` remains
+  unsupported.
 - `Env<'call>` for bounded scheduling and call-scoped capabilities.
   `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
@@ -363,7 +366,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   setup. Caller/local-pid codecs and liveness, atom admission/existing lookup,
   `whereis_pid`, `error_tuple`, `make_ref`, portable ETF, and local-pid send
   work there without exposing `EnvOps`, a process table, or an ambient VM.
-  Destructor and resource-`down` pseudo-process environments are a distinct
+  Destructors use a fresh process-independent arena with those exact-VM
+  operations except caller identity/timeslice; resource `down` is a distinct
   future surface. Dirty `make_ref` and atom operations use D2-VM. Dirty
   `whereis_pid`, caller identity, and pid liveness use the query-only
   D2-process capability. Dirty `send` uses a distinct synchronous effect
@@ -417,15 +421,21 @@ proof, not a forced mapping):
   fresh reference creation in ordinary, dirty, and initialization environments,
   process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
   ETF decoding in ordinary, dirty, and initialization environments.
-  Initialization is bound to the real load caller; destructor/down callback
-  environments remain separate. VM-local ETF identities remain itemized
+  Initialization is bound to the real load caller. Destructor environments are
+  fresh, process-independent, and limited to exact-VM atom/ref/ETF,
+  liveness/name lookup, and no-sender local delivery; `down` remains separate.
+  VM-local ETF identities remain itemized
   separately; exact-generation dirty resource construction and codecs are
   shipped.
-- Resource callbacks and extended ownership. Registration, normal/dirty
+- Resource monitors and extended ownership. Registration, normal/dirty
   `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
-  codecs, exact generation/type rejection, and ordinary final `Drop` are
-  shipped. Dirty workers retain the exact generation through completion and
-  preserve the magic payload across detached transport. Resource allocation
+  codecs, exact generation/type rejection, scheduler-owned custom destructors,
+  and ordinary final `Drop` are shipped. Dirty workers retain the exact
+  generation through completion and preserve the magic payload across detached
+  transport. The final owner queues non-trivial payloads into a bounded per-VM
+  auxiliary lane; the callback receives no caller pid or timeslice, and
+  callback-time allocation is admitted only against its still-searchable exact
+  generation while the VM is running. Resource allocation
   in initialization is not a remaining
   compatibility feature: ERTS has an internal checked-build assertion that it
   is not allowed in load/upgrade contexts and defines no supported result.
@@ -433,11 +443,9 @@ proof, not a forced mapping):
   masks normal-call authority and records a sticky initialization violation so
   an attempted `ResourceArc::new` safely vetoes the load even if callback code
   catches its panic. `Monitor` remains an opaque callback-signature
-  placeholder; callbackful declarations fail registration until env-taking
-  destructor/down execution, independent
-  monitor/demonitor, and resource-backed binaries require scheduler-owned
-  designs. Destructors need a finalizer queue and defined shutdown policy;
-  target death must invoke `down` without closing the resource, so
+  placeholder; declarations requesting `down` fail registration. Independent
+  monitor/demonitor, `down`, and resource-backed binaries require
+  scheduler-owned designs. Target death must invoke `down` without closing the resource, so
   DREAM's single-owner force-close facility remains deliberately separate.
 
 A design gate is an interim state, not a completion classification. At

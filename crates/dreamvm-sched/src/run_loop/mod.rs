@@ -567,6 +567,7 @@ impl Scheduler {
             self.drain_crashdump_requests();
             self.drain_scheduler_inbox();
             self.drain_substrate_queries();
+            self.drain_native_resource_finalizers();
             self.drain_table_signal_wakeups();
         }
         self.evacuate_offline_to_online(online);
@@ -575,7 +576,10 @@ impl Scheduler {
         // an offline scheduler; it is set only when another scheduler sends a
         // quiescence marker. A pending local fence keeps driving until the
         // ordinary Drained path completes its applied-quiescence round.
-        if self.pool.has_runnable() || self.kernel.needs_quiescence_drive() {
+        if self.pool.has_runnable()
+            || self.kernel.needs_quiescence_drive()
+            || self.native_resource_domain.has_pending_finalizers()
+        {
             self.run_one()
         } else {
             RunResult::Drained
@@ -642,6 +646,7 @@ impl Scheduler {
         if self.io.halt_drain.is_some()
             || self.io.pending_halt.is_some()
             || self.env.halt_cell.get().is_some()
+            || self.native_resource_domain.has_pending_finalizers()
         {
             return false;
         }
@@ -887,6 +892,7 @@ impl Scheduler {
                 // drops the fiber; reclaim the runner and its result route at
                 // the next slot boundary.
                 self.drain_fiber_apply_cancels();
+                self.drain_native_resource_finalizers();
 
                 // Poll the VM-wide halt cell. If another worker published a halt
                 // and this scheduler has no local halt activity, arm its drain so
@@ -1103,6 +1109,9 @@ impl Scheduler {
 
             let (erl_pid, task) = if let Some(pid) = continuation_pid.take() {
                 let Some(task) = self.pool.get_task_mut(&pid) else {
+                    if self.native_resource_domain.has_pending_finalizers() {
+                        continue;
+                    }
                     self.kernel.finish_quiescence_fences();
                     return RunResult::Drained;
                 };
@@ -1177,6 +1186,9 @@ impl Scheduler {
                             // Applied fences are part of reaching that quiescent
                             // boundary and must settle before the owner sees halt.
                             self.kernel.finish_quiescence_fences();
+                            if self.native_resource_domain.has_pending_finalizers() {
+                                continue;
+                            }
                             if let Some(drain) = self.io.halt_drain.take() {
                                 return RunResult::HaltRequested(drain.code);
                             }
@@ -4248,11 +4260,10 @@ impl Scheduler {
             // `receive ... after StateTimeout`) must still wake promptly when a
             // socket message lands -- otherwise the kex packet waits out the
             // full timer deadline and the ssh handshake stalls. Mirror the
-            // `do_park_for_io` socket-notify arm here, gated on an armed socket
-            // registration, so a socket delivery wakes the timer-parked
-            // scheduler within one loop trip. The timer deadline stays in the
-            // select: whichever fires first wins, so the timer is never
-            // delayed past its deadline.
+            // `do_park_for_io` socket-notify arm here so a socket delivery wakes
+            // the timer-parked scheduler within one loop trip. The timer
+            // deadline stays in the select: whichever fires first wins, so the
+            // timer is never delayed past its deadline.
             //
             // Only a multithreaded runtime can advance the Tokio timer while
             // this scheduler thread blocks on the select. `Vm::run_scheduled`
@@ -4263,12 +4274,10 @@ impl Scheduler {
             // Trap-completion extension: a process parked `TrapWaiting` on an
             // async-I/O BIF (`ssl:transport_accept`/`recv`, `gen_tcp:connect`)
             // owns no port and may own no active-mode socket registration (a
-            // passive acceptor never arms `{active, _}`), so neither gate above
-            // fires and the park would blind-`thread::sleep` to the timer
-            // deadline, never noticing the trap resolve. `trap_io` pokes
-            // `socket_delivery_notify` the instant its future resolves, so also
-            // enter the async select (and listen on that notify) whenever a trap
-            // is in flight -- this is the persistent-TLS-acceptor liveness fix.
+            // passive acceptor never arms `{active, _}`). `trap_io` pokes
+            // `socket_delivery_notify` the instant its future resolves, so the
+            // unconditional async select notices the completion -- this is the
+            // persistent-TLS-acceptor liveness fix.
             //
             // A sibling that routes a `CrossSchedSignal` to this scheduler
             // (a `Send` to a locally-resident pid, a migration `MigrateRequest` /
@@ -4280,27 +4289,14 @@ impl Scheduler {
             // slept toward the timer deadline -- the run() / run_entry() Drained arm
             // prefers `park_until_next_timer` whenever a timer is pending, so a
             // cross-scheduler send/handoff aimed at a timer-parked scheduler was
-            // stranded until the (up to 60 s) deadline fired. Take the async-select
-            // path (and listen on the inbox notify) whenever an outbox is installed,
-            // exactly as `do_park_for_io` does. The timer deadline stays in
-            // the select, so a timer is never delayed past its own deadline; this
-            // only adds a wake source. Without an outbox this arm is inert.
-            let multi_sched = self.kernel.table.has_cross_sched_outbox();
-            let has_autoload = self
-                .env
-                .autoload
-                .lock()
-                .unwrap()
-                .has_active_flights();
-            let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
-            let has_traps = self.has_pollable_traps();
-            let has_external_wake = !self.io.port_table.is_empty()
-                || multi_sched
-                || has_sockets
-                || has_traps
-                || has_autoload;
-            if has_external_wake
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            // stranded until the (up to 60 s) deadline fired. Take the
+            // async-select path and always listen on the scheduler inbox
+            // notify. Keeping that notify armed unconditionally closes the
+            // check-then-sleep race for a resource finalizer (or another wake
+            // source) published immediately after a momentary "no pending
+            // work" observation. The timer deadline stays in the select, so a
+            // timer is never delayed past its own deadline.
+            if let Ok(handle) = tokio::runtime::Handle::try_current()
                 && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             {
                 let port_notify = Arc::clone(self.io.port_table.data_notify());
@@ -4321,14 +4317,11 @@ impl Scheduler {
                 return true;
             }
 
-            // Without a concurrently driven Tokio runtime, poll external
-            // completions at the same bounded cadence as the no-timer idle
-            // path. A timer-only scheduler can sleep to its actual deadline.
-            let sleep_ms = if has_external_wake {
-                wait_ms.min(10)
-            } else {
-                wait_ms
-            };
+            // Without a concurrently driven Tokio runtime there is no notify
+            // primitive that can interrupt `thread::sleep`. Poll at the same
+            // bounded cadence as the no-timer idle path so an arbitrary-thread
+            // final owner cannot strand work until a long receive deadline.
+            let sleep_ms = wait_ms.min(10);
             std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
         }
         // Whether the deadline was already past or we just slept up to it, there
@@ -4344,10 +4337,10 @@ impl Scheduler {
     /// wakeup). Without this, the scheduler would busy-poll every 1 ms even when
     /// all processes are blocked on port I/O and no data has arrived yet.
     ///
-    /// On a multithreaded Tokio runtime with an external wake source, this
-    /// awaits a notification or the bounded sleep. A current-thread runtime
-    /// entered by a synchronous VM drive cannot advance that Tokio timer, so it
-    /// uses `thread::sleep(max_wait_ms)`, as do bare unit tests with no runtime.
+    /// On a multithreaded Tokio runtime this awaits notifications or the
+    /// bounded sleep. A current-thread runtime entered by a synchronous VM
+    /// drive cannot advance that Tokio timer, so it uses
+    /// `thread::sleep(max_wait_ms)`, as do bare unit tests with no runtime.
     ///
     /// OTP: a scheduler with an empty run queue and no pending timers blocks in
     /// `scheduler_wait` (`erl_process.c`) until a pollset event wakes it --
@@ -4393,20 +4386,12 @@ impl Scheduler {
         // `max_wait_ms` cap remains the correctness backstop: even with no poke,
         // an idle sibling re-checks its inbox every park interval, so a missed
         // poke costs at most one interval of latency rather than hanging.
-        let multi_sched = self.kernel.table.has_cross_sched_outbox();
-        let has_autoload = self
-            .env
-            .autoload
-            .lock()
-            .unwrap()
-            .has_active_flights();
         // Active-mode socket delivery wakeup seam: when this scheduler owns any
         // armed socket registration, a reader task may push a `SocketMessage`
         // while we are parked. Wake on `socket_delivery_notify` so the delivery
         // drains within one loop trip instead of waiting out `max_wait_ms` --
         // the unit-level fix for the idle-scheduler `{active, once}` stall that
         // blocks ssh handshakes.
-        let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
         // Trap-completion wakeup: a process parked `TrapWaiting` on an async-I/O
         // BIF may own neither a port nor an active-mode socket registration (a
         // passive TLS acceptor never arms `{active, _}`). `trap_io` pokes
@@ -4414,19 +4399,11 @@ impl Scheduler {
         // async-select path -- and listen on that notify -- whenever a trap is
         // in flight, instead of blind-`thread::sleep`ing out `max_wait_ms` (the
         // persistent-TLS-acceptor liveness fix).
-        let has_traps = self.has_pollable_traps();
         // Host-op ingress wakeup: trusted host callbacks and bounded off-VM
         // callers can both queue work after this scheduler parks. Their senders
         // poke one shared notify so replies and incoming requests drain within
         // one loop trip instead of waiting out `max_wait_ms`.
-        let has_host_ingress = self.kernel.external_ingress_is_active();
-        if (!self.io.port_table.is_empty()
-            || multi_sched
-            || has_sockets
-            || has_traps
-            || has_host_ingress
-            || has_autoload)
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
             let port_notify = Arc::clone(self.io.port_table.data_notify());

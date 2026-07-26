@@ -68,10 +68,13 @@ There are two kinds of owner, but one allocation:
 | Local BEAM resource term | Adds a shared owner when the term is copied or sent | Decode it in a matching normal or dirty NIF |
 
 The value remains alive while either kind of owner exists. Its ordinary Rust
-`Drop` runs once after the final mixed owner disappears. There is no explicit
-close operation and no tombstone state in the Rustler-compatible resource
-path. That is intentionally different from DREAM-native `Resource<T>`, whose
-API supports explicit close and owner cleanup.
+`Drop` runs once after the final mixed owner disappears. DREAM transfers
+non-trivial finalization to a VM scheduler; it does not run application
+destruction code inline from process garbage collection, a dirty worker, or an
+arbitrary host thread. There is no explicit close operation and no tombstone
+state in the Rustler-compatible resource path. That is intentionally different
+from DREAM-native `Resource<T>`, whose API supports explicit close and owner
+cleanup.
 
 BEAM observes the resource as a reference. Repeated encodings of one
 `ResourceArc` retain one stable reference identity, so exact equality, map-key
@@ -152,17 +155,40 @@ inside that callback. Allocation in an ordinary or dirty NIF succeeds only when 
 current module generation registered `T`; an unregistered allocation panics,
 matching Rustler's high-level behavior.
 
-Today a resource declaration that requests Rustler's environment-taking
-`destructor` or process-monitor `down` callback fails loudly. An automatic
-declaration aborts the load attempt before its optional callback runs. Manual
-`Env::register` returns `ResourceInitError` without staging that type; the load
-callback may handle the error, register callback-free types, and choose its
-eventual `true`/`false` result. DREAM never registers a callbackful type and
-then ignores its callback. Plain Rust `Drop` is different: it needs no callback
-environment, registers normally, and runs once when the final Rust/BEAM owner
-releases the resource. Rustler's generated callback-presence constants are the
-authority, so an explicit `IMPLEMENTS_DESTRUCTOR = false` or
-`IMPLEMENTS_DOWN = false` overrides a method exactly as it does upstream.
+Rustler's environment-taking `destructor` callback is supported. It runs once
+on a scheduler after the final Rust/BEAM owner releases the resource, immediately
+before ordinary Rust `Drop`:
+
+```rust
+struct Session {
+    owner: rustler::LocalPid,
+}
+
+#[rustler::resource_impl(name = "my-session")]
+impl rustler::Resource for Session {
+    fn destructor(self, env: rustler::Env<'_>) {
+        // This is a fresh no-process environment. Atom/ref/ETF helpers,
+        // local liveness/name lookup, and local Env::send are available.
+        let closed = rustler::Atom::from_str(env, "closed").unwrap();
+        let _ = env.make_ref();
+        let _ = env.send(&self.owner, closed);
+    }
+}
+```
+
+The callback environment has no caller pid or timeslice. `Env::pid()` and
+timeslice consumption are therefore invalid there. A callback send has no
+sender process or sender trace event; it preserves the receiver's sequence
+token, matching OTP's no-process destructor environment.
+
+Process-monitor `down` callbacks remain unsupported. An automatic declaration
+requesting `down` aborts the load attempt before its optional callback runs.
+Manual `Env::register` returns `ResourceInitError` without staging that type;
+the load callback may handle the error, register other types, and choose its
+eventual `true`/`false` result. DREAM never registers a `down` callback and then
+ignores it. Rustler's generated callback-presence constants are the authority,
+so an explicit `IMPLEMENTS_DESTRUCTOR = false` or `IMPLEMENTS_DOWN = false`
+overrides a method exactly as it does upstream.
 
 Code replacement gives the new module generation a distinct resource-type
 identity. An old allocation may remain alive and may still be encoded inside
@@ -171,6 +197,12 @@ Old code or an admitted dirty worker running under its retained generation can
 still decode its old value.
 This avoids silently treating two generations' callback code and type
 contracts as interchangeable.
+
+An old allocation still invokes its retained old-generation destructor after
+purge. The callback may allocate another resource only when that exact
+generation is still searchable and the VM is still running. Purged,
+replaced, or shutting-down generations reject callback-time allocation rather
+than silently selecting newer code.
 
 Resources are VM-local handles. They may move between processes in one DREAM
 VM, but encoding one into another DREAM VM is rejected. They also do not have a
@@ -184,6 +216,14 @@ owned and borrowed arguments, and resource returns. Dirty support does not add
 new resource operations: it carries the same allocation and codec contract
 onto the selected worker.
 
+One VM admits at most 1,048,576 simultaneously live Rustler allocations that need
+ordinary Rust `Drop` or a custom destructor. Admission reserves finalizer
+capacity before returning the handle, so the final owner can always transfer
+the payload without a fallible allocation inside `Drop`. Reaching the bound
+makes `ResourceArc::new` panic with a finalizer-capacity error, as other
+Rustler high-level allocation failures do. Callback-free types for which Rust
+reports no drop glue do not consume this capacity.
+
 Do not allocate a `ResourceArc` in the module load callback. Rustler's
 constructor calls `enif_alloc_resource`; ERTS has an internal checked-build
 assertion that this is "not allowed in load/upgrade" and defines no supported
@@ -196,8 +236,7 @@ stock-runtime oracle here.
 
 The following remain separate work:
 
-- executing environment-taking `destructor` and process-monitor `down`
-  callbacks (declarations requesting either are rejected today);
+- process-monitor `down` callbacks;
 - `ResourceArc::monitor`, demonitoring, and operational `Monitor` values;
 - resource-backed binaries; and
 - recovering a live resource payload after ordinary ETF encoding and decoding.
@@ -222,12 +261,17 @@ Until DREAM implements and differentially checks those semantics, do not use
 ETF as a local resource cache. Pass the original term between local processes
 instead.
 
-Callback execution needs more than a function pointer. Destructors need a
-scheduler-owned finalizer queue, callback environment, shutdown policy, and
-panic containment. `down` additionally needs VM-owned monitor identity and
-race handling because a target exit invokes the callback without destroying
-the resource. Current registration does not promise an execution thread or
-borrow an ordinary NIF call's `Env`.
+`down` needs VM-owned monitor identity and race handling because target exit
+invokes the callback without destroying the resource. It cannot borrow an
+ordinary NIF call's `Env`.
+
+During graceful shutdown, the scheduler drains admitted finalizers before it
+reports the VM idle. If abnormal teardown leaves no scheduler capable of
+running callbacks, DREAM skips the custom callback and performs ordinary Rust
+`Drop` under panic containment. A callback panic and an ordinary `Drop` panic
+are each contained. As in safe Rust generally, DREAM cannot promise recovery
+when a callback panics and the same value's `Drop` also panics during that
+unwind.
 
 Raw `erl_nif` resource APIs and dynamically loaded NIF libraries are outside
 the shim by design. If a crate needs those APIs or one of the limits above,
@@ -244,4 +288,6 @@ sharing a misleading facade.
 
 See [Writing native functions](19-native-functions.md) for choosing between
 the Rustler and DREAM-native authoring doors, and [Terms and codecs](02-terms-and-codec.md)
-for the wider boundary model.
+for the wider boundary model. Maintainers extending the callback substrate
+should also read the
+[resource-finalization design](../design/rustler-resource-finalization.md).
