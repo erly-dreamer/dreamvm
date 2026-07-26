@@ -71,8 +71,9 @@ fn kb_to_bytes(kb: u64) -> i64 {
 }
 
 /// Build a `{Key, Bytes}` proplist pair term.
-fn mem_pair(key: &'static str, kb: u64) -> Term {
-    Term::tuple(vec![atom(key), Term::int(kb_to_bytes(kb))])
+fn mem_pair(key: &'static str, kb: u128) -> Term {
+    let bytes = BigInt::from(kb) * BigInt::from(1024_u16);
+    Term::tuple(vec![atom(key), Term::bigint_or_int(bytes)])
 }
 
 /// Build a proper list term from a vector of element terms.
@@ -301,35 +302,35 @@ pub fn memsup_system_memory_data() -> Term {
     };
     let mut pairs = Vec::with_capacity(8);
     if let Some(v) = mi.total {
-        pairs.push(mem_pair("total_memory", v));
+        pairs.push(mem_pair("total_memory", u128::from(v)));
     }
     if let Some(v) = mi.free {
-        pairs.push(mem_pair("free_memory", v));
+        pairs.push(mem_pair("free_memory", u128::from(v)));
     }
     if let Some(v) = mi.available {
-        pairs.push(mem_pair("available_memory", v));
+        pairs.push(mem_pair("available_memory", u128::from(v)));
     }
     if let Some(v) = mi.buffers {
-        pairs.push(mem_pair("buffered_memory", v));
+        pairs.push(mem_pair("buffered_memory", u128::from(v)));
     }
     // cached_memory = Cached + SReclaimable (both tags fold to one atom). If
     // only one is present, emit that one; OTP sums equal keys.
     match (mi.cached, mi.sreclaimable) {
-        (Some(c), Some(s)) => pairs.push(mem_pair("cached_memory", c + s)),
-        (Some(c), None) => pairs.push(mem_pair("cached_memory", c)),
-        (None, Some(s)) => pairs.push(mem_pair("cached_memory", s)),
+        (Some(c), Some(s)) => pairs.push(mem_pair("cached_memory", u128::from(c) + u128::from(s))),
+        (Some(c), None) => pairs.push(mem_pair("cached_memory", u128::from(c))),
+        (None, Some(s)) => pairs.push(mem_pair("cached_memory", u128::from(s))),
         (None, None) => {}
     }
     if let Some(v) = mi.swap_total {
-        pairs.push(mem_pair("total_swap", v));
+        pairs.push(mem_pair("total_swap", u128::from(v)));
     }
     if let Some(v) = mi.swap_free {
-        pairs.push(mem_pair("free_swap", v));
+        pairs.push(mem_pair("free_swap", u128::from(v)));
     }
     // system_total_memory repeats MemTotal on Linux (memsup.c emits
     // MEM_SYSTEM_TOTAL = me.total).
     if let Some(v) = mi.total {
-        pairs.push(mem_pair("system_total_memory", v));
+        pairs.push(mem_pair("system_total_memory", u128::from(v)));
     }
     list_of(pairs)
 }
@@ -711,7 +712,7 @@ pub fn bif_cpu_sup_util_1(opts: Term) -> Result<Term, Exception> {
 fn disk_data_tuple(u: &DiskUsage) -> Term {
     Term::tuple(vec![
         string_term(&u.id),
-        Term::int(u.total_kib as i64),
+        Term::bigint_or_int(BigInt::from(u.total_kib)),
         Term::int(u.capacity as i64),
     ])
 }
@@ -721,8 +722,8 @@ fn disk_data_tuple(u: &DiskUsage) -> Term {
 fn disk_info_tuple(u: &DiskUsage) -> Term {
     Term::tuple(vec![
         string_term(&u.id),
-        Term::int(u.total_kib as i64),
-        Term::int(u.available_kib as i64),
+        Term::bigint_or_int(BigInt::from(u.total_kib)),
+        Term::bigint_or_int(BigInt::from(u.available_kib)),
         Term::int(u.capacity as i64),
     ])
 }
@@ -860,6 +861,14 @@ mod tests {
 
     // --- term-shape helpers driven by the proplist builders -----------------
 
+    fn integer_value(term: &Term) -> BigInt {
+        match term.view() {
+            ReprView::Int(value) => BigInt::from(value),
+            ReprView::BigInt(value) => value.clone(),
+            other => panic!("expected integer, got {other:?}"),
+        }
+    }
+
     fn proplist_pairs(t: &Term) -> Vec<(String, i64)> {
         let mut out = Vec::new();
         let mut cur = t.clone();
@@ -943,6 +952,37 @@ mod tests {
         assert!(total >= free, "total_memory >= free_memory");
         // system_total_memory repeats total_memory on Linux.
         assert_eq!(get("system_total_memory"), Some(total));
+    }
+
+    #[test]
+    fn host_size_terms_preserve_values_beyond_i64() {
+        // OTP parses the helper's hexadecimal memory counter into an
+        // arbitrary-precision Erlang integer, then adds duplicate cached tags
+        // as Erlang integers (`memsup.erl:get_ext_memory_usage/4`).
+        let cached_kib = u128::from(u64::MAX) * 2;
+        let cached = mem_pair("cached_memory", cached_kib);
+        let ReprView::Tuple(cached_fields) = cached.view() else {
+            panic!("memory pair must be a tuple")
+        };
+        assert_eq!(
+            integer_value(&cached_fields[1]),
+            BigInt::from(cached_kib) * BigInt::from(1024_u16)
+        );
+
+        // `disksup` reads decimal KiB fields into Erlang integers. Keep the
+        // exact statvfs product when shaping the same public tuple.
+        let disk = DiskUsage {
+            id: "/huge".to_string(),
+            total_kib: u128::from(u64::MAX) * 2,
+            available_kib: u128::from(u64::MAX) + 1,
+            capacity: 50,
+        };
+        let data = disk_info_tuple(&disk);
+        let ReprView::Tuple(fields) = data.view() else {
+            panic!("disk info must be a tuple")
+        };
+        assert_eq!(integer_value(&fields[1]), BigInt::from(disk.total_kib));
+        assert_eq!(integer_value(&fields[2]), BigInt::from(disk.available_kib));
     }
 
     #[test]

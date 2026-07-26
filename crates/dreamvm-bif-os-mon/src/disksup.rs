@@ -76,9 +76,11 @@ pub struct Mount {
 /// Parse `/proc/mounts`, returning the local mounts to `statvfs`.
 ///
 /// `/proc/mounts` line format (`man 5 proc`, fstab(5) layout):
-/// `device mountpoint fstype options dump pass`. The mountpoint is octal-escaped
-/// for spaces/tabs (`\040`, `\011`); we unescape it so a path with a space
-/// matches what `df` prints. Network + pseudo filesystems are filtered.
+/// `device mountpoint fstype options dump pass`. The kernel octal-escapes
+/// spaces, tabs, newlines, and backslashes as `\040`, `\011`, `\012`, and
+/// `\134`; we decode those four forms so paths match what `df` prints. Network
+/// filesystems are filtered here. Pseudo filesystems remain until
+/// [`enumerate_local_disks`] drops rows whose `statvfs` block count is zero.
 pub fn parse_mounts(contents: &str) -> Vec<Mount> {
     contents
         .lines()
@@ -105,21 +107,29 @@ fn unescape_mount(raw: &str) -> String {
         return raw.to_string();
     }
     let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let oct = &raw[i + 1..i + 4];
-            if let Ok(code) = u8::from_str_radix(oct, 8) {
-                out.push(code as char);
+        if i + 4 <= bytes.len() {
+            let decoded = match &bytes[i..i + 4] {
+                b"\\040" => Some(b' '),
+                b"\\011" => Some(b'\t'),
+                b"\\012" => Some(b'\n'),
+                b"\\134" => Some(b'\\'),
+                _ => None,
+            };
+            if let Some(decoded) = decoded {
+                out.push(decoded);
                 i += 4;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    // `raw` was valid UTF-8 and the four documented kernel escapes decode to
+    // ASCII bytes, so the result remains valid UTF-8.
+    String::from_utf8(out).expect("documented mount escapes preserve UTF-8")
 }
 
 /// A disk usage row, mirroring disksup's `get_disk_info` 4-tuple. `get_disk_data`
@@ -128,10 +138,11 @@ fn unescape_mount(raw: &str) -> String {
 pub struct DiskUsage {
     /// Mount point (`Id`).
     pub id: String,
-    /// Total size in KiB (`f_blocks * f_frsize / 1024`).
-    pub total_kib: u64,
-    /// Available-to-unprivileged size in KiB (`f_bavail * f_frsize / 1024`).
-    pub available_kib: u64,
+    /// Total size in KiB (`ceil(f_blocks * f_frsize / 1024)`).
+    pub total_kib: u128,
+    /// Available-to-unprivileged size in KiB
+    /// (`ceil(f_bavail * f_frsize / 1024)`).
+    pub available_kib: u128,
     /// Integer percent used, computed like GNU `df`.
     pub capacity: u64,
 }
@@ -142,22 +153,24 @@ pub struct DiskUsage {
 /// `used = f_blocks - f_bfree`, `available = f_bavail`. A filesystem with zero
 /// total blocks reports 0 (df prints `-`/`0%` there). Saturates at 100.
 pub fn df_capacity(blocks: u64, bfree: u64, bavail: u64) -> u64 {
-    let used = blocks.saturating_sub(bfree);
-    let denom = used + bavail;
+    let used = u128::from(blocks.saturating_sub(bfree));
+    let denom = used + u128::from(bavail);
     if denom == 0 {
         return 0;
     }
     // ceil(100 * used / denom) via integer arithmetic.
-    let pct = used.saturating_mul(100).div_ceil(denom);
-    pct.min(100)
+    let pct = (used * 100).div_ceil(denom);
+    u64::try_from(pct.min(100)).expect("capacity is bounded to 100")
 }
 
 /// Convert statvfs block counts (`f_blocks`/`f_bavail`, in `f_frsize` units) to
-/// KiB, matching `df -k`'s 1024-byte blocks: `count * frsize / 1024`.
-fn blocks_to_kib(count: u64, frsize: u64) -> u64 {
-    // count * frsize is bytes; / 1024 is KiB. Use u128 to avoid overflow on a
-    // very large filesystem before the divide.
-    ((count as u128 * frsize as u128) / 1024) as u64
+/// KiB, matching GNU `df -k`'s 1024-byte blocks:
+/// `ceil(count * frsize / 1024)`.
+fn blocks_to_kib(count: u64, frsize: u64) -> u128 {
+    // count * frsize is bytes; GNU df rounds a partial 1024-byte reporting
+    // block upward. Use u128 to avoid overflow on a very large filesystem
+    // before the divide.
+    (u128::from(count) * u128::from(frsize)).div_ceil(1024)
 }
 
 /// Build a [`DiskUsage`] from a mount point and a raw statvfs result.
@@ -272,6 +285,20 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
     }
 
     #[test]
+    fn mount_unescape_preserves_utf8_and_leaves_malformed_escapes_literal() {
+        assert_eq!(
+            unescape_mount("/mnt/café\\040disk"),
+            "/mnt/café disk",
+            "unescaped UTF-8 bytes must retain their original spelling"
+        );
+        assert_eq!(
+            unescape_mount("/mnt/\\12ö"),
+            "/mnt/\\12ö",
+            "a short octal-looking sequence must remain literal"
+        );
+    }
+
+    #[test]
     fn df_capacity_matches_coreutils_ceil_used_over_used_plus_avail() {
         // 1000 total blocks, 250 free, 200 available-to-unprivileged.
         // used = 1000 - 250 = 750; denom = 750 + 200 = 950.
@@ -283,6 +310,10 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
         assert_eq!(df_capacity(1000, 1000, 950), 0);
         // Zero-block pseudo mount -> 0, no divide-by-zero.
         assert_eq!(df_capacity(0, 0, 0), 0);
+        // OTP performs these additions as arbitrary-precision Erlang integer
+        // arithmetic after parsing `df`; the Rust transform must likewise
+        // keep the mathematical ratio rather than overflow.
+        assert_eq!(df_capacity(u64::MAX, 0, u64::MAX), 50);
     }
 
     #[test]
@@ -293,5 +324,20 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
         // available 90_000 blocks * 4096 / 1024 = 360_000 KiB.
         assert_eq!(u.available_kib, 360_000);
         assert_eq!(u.id, "/");
+    }
+
+    #[test]
+    fn kib_conversion_retains_the_exact_statvfs_product() {
+        let expected = u128::from(u64::MAX) * 2;
+        let usage = usage_from_statvfs("/huge".into(), u64::MAX, 0, u64::MAX, 2 * 1024);
+        assert_eq!(usage.total_kib, expected);
+        assert_eq!(usage.available_kib, expected);
+    }
+
+    #[test]
+    fn kib_conversion_rounds_fractional_reporting_units_up_like_gnu_df() {
+        let usage = usage_from_statvfs("/small".into(), 1, 0, 3, 512);
+        assert_eq!(usage.total_kib, 1);
+        assert_eq!(usage.available_kib, 2);
     }
 }

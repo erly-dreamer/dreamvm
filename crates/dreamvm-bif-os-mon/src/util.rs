@@ -86,8 +86,11 @@ pub fn diff(new: &[CpuStat], old: &[CpuStat]) -> Vec<CpuDelta> {
         .collect()
 }
 
-fn state_sum(states: &[(&'static str, u64)]) -> u64 {
-    states.iter().map(|(_, v)| *v).sum()
+fn state_sum<T>(states: &[(&'static str, T)]) -> u128
+where
+    T: Copy + Into<u128>,
+{
+    states.iter().map(|(_, v)| (*v).into()).sum()
 }
 
 #[cfg(test)]
@@ -144,7 +147,7 @@ pub enum UtilCpus {
 /// `cpu_util_diff`'s `{user, 0} -> {user, 1}` clause); we mirror the spirit by
 /// treating a zero total as 0% busy / 100% non-busy, which is what the dash-
 /// board renders for an idle window and avoids a NaN.
-fn safe_pct(part: u64, total: u64) -> f64 {
+fn safe_pct(part: u128, total: u128) -> f64 {
     if total == 0 {
         0.0
     } else {
@@ -152,12 +155,15 @@ fn safe_pct(part: u64, total: u64) -> f64 {
     }
 }
 
-fn detailed_shares(states: &[(&'static str, u64)], total: u64) -> Vec<StateShare> {
+fn detailed_shares<T>(states: &[(&'static str, T)], total: u128) -> Vec<StateShare>
+where
+    T: Copy + Into<u128>,
+{
     states
         .iter()
         .map(|(state, v)| StateShare {
             state,
-            share: safe_pct(*v, total),
+            share: safe_pct((*v).into(), total),
         })
         .collect()
 }
@@ -166,8 +172,8 @@ fn detailed_shares(states: &[(&'static str, u64)], total: u64) -> Vec<StateShare
 /// Sums busy and total jiffies across all CPUs and returns `{all, BRel,
 /// 100-BRel, []}`.
 fn rel_aggregate(deltas: &[CpuDelta]) -> UtilDesc {
-    let mut busy = 0u64;
-    let mut total = 0u64;
+    let mut busy = 0u128;
+    let mut total = 0u128;
     for d in deltas {
         let b = state_sum(&d.busy);
         let nb = state_sum(&d.non_busy);
@@ -195,11 +201,11 @@ fn rel_aggregate_detailed(deltas: &[CpuDelta]) -> UtilDesc {
         order
             .iter()
             .map(|&name| {
-                let v: u64 = deltas
+                let v: u128 = deltas
                     .iter()
                     .flat_map(|d| pick(d).iter())
                     .filter(|(s, _)| *s == name)
-                    .map(|(_, v)| *v)
+                    .map(|(_, v)| u128::from(*v))
                     .sum();
                 (name, v)
             })
@@ -492,6 +498,23 @@ mod tests {
             panic!("summed");
         };
         assert_eq!(b, 0.0, "zero window yields 0% busy, not NaN");
+    }
+
+    #[test]
+    fn aggregate_uses_exact_wide_intermediates_for_host_counters() {
+        // OTP folds jiffy counters with arbitrary-precision Erlang integers
+        // before converting the ratio to a float. Two maximal per-CPU values
+        // therefore remain a 50/50 split instead of overflowing a u64 sum.
+        let old = vec![cpu(0, 0, 0, 0), cpu(1, 0, 0, 0)];
+        let new = vec![cpu(0, u64::MAX, 0, u64::MAX), cpu(1, u64::MAX, 0, u64::MAX)];
+        let UtilResult::One(d) = util_rel(&new, &old, false, false) else {
+            panic!("bare")
+        };
+        let (UtilValue::Summed(busy), UtilValue::Summed(non_busy)) = (d.busy, d.non_busy) else {
+            panic!("summed")
+        };
+        assert!((busy - 50.0).abs() < 1e-9);
+        assert!((non_busy - 50.0).abs() < 1e-9);
     }
 
     #[test]

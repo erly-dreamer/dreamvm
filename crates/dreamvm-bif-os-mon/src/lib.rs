@@ -42,13 +42,16 @@
 //!   the `read_*` helpers do the live host read.
 //! - [`disksup`] enumerates `/proc/mounts` and reports each local mount's
 //!   KiB total, KiB available, and `df`-style capacity percent via
-//!   `statvfs(2)`.
+//!   `statvfs(2)`. Mount decoding preserves UTF-8 names while translating the
+//!   four escapes documented by `/proc/mounts`.
 //! - [`util`] computes `cpu_sup:util/0,1` as a delta over `/proc/stat`
 //!   jiffy counters, in the four OTP shapes (aggregate, detailed,
 //!   `per_cpu`, and combined).
 //! - [`nif`] shapes reader output into the terms OTP's gen_servers return
 //!   (proplists, `{Total, Allocated, Worst}`, etc.) and supplies the
 //!   `os_mon:init/1` and `os_mon:stop/1` application callbacks.
+//!   Counter arithmetic uses wide intermediates and promotes visible disk and
+//!   extended-memory sizes to bignums when they exceed an immediate integer.
 //!
 //! ## Related crates
 //!

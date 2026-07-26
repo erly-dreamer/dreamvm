@@ -71,7 +71,9 @@ capacity = ceil(100 * used / (used + available))
 ```
 
 Known network filesystems and `squashfs` are skipped. Local filesystems with a
-non-zero block count are retained.
+non-zero block count are retained. The mount parser preserves UTF-8 path bytes
+while decoding the four escapes emitted by `/proc/mounts` for spaces, tabs,
+newlines, and backslashes.
 
 ### Metric shaping
 
@@ -85,6 +87,12 @@ workers:
   as OTP proplists or `{Total, Allocated, Worst}`;
 - disk data uses OTP's string, KiB, and integer-percentage shapes; and
 - configuration parsing preserves OTP units and validation.
+
+The host counters are unsigned machine words, but OTP folds disk and extended
+memory sizes as arbitrary-precision Erlang integers. DREAM therefore uses wide
+exact intermediates for disk sizes, memory-tag aggregation, and CPU-jiffy
+totals, then emits a BEAM bignum when a visible disk or extended-memory size
+exceeds the immediate range.
 
 The first utilization sample is measured since boot, matching OTP's documented
 priming behavior. Runtime caller ownership does not live here: the native
