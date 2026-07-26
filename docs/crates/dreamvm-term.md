@@ -316,6 +316,15 @@ representation oracle lives in `tests/golden_vectors.rs`; property tests cover
 ordering, maps, and bit matching. Criterion benches under `benches/` measure
 allocation, copying, maps, bit fields, and closure construction.
 
+All DREAM reference sources currently share one process-wide 64-bit atomic
+sequence. Allocation is lock-free on the ordinary path and fails loudly after
+issuing the final value instead of wrapping and reusing a reference identity.
+Pinned OTP 29.0.1's 64-bit source cycles only at mathematical exhaustion;
+DREAM deliberately refuses that final reuse because retained terms and weak
+magic-resource recovery require an identity never to alias a prior allocation.
+ADR 0040 will move source ownership into each VM domain when references gain
+explicit Internal provenance; the non-reuse contract remains unchanged.
+
 Miri checks the unsafe allocation kernels:
 
 ```bash

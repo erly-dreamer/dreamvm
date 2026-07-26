@@ -54,12 +54,32 @@ impl From<Pid> for erly_symbols::Pid {
 /// this same space. Separate counters can mint byte-identical references when
 /// node and creation fields are equal, so uniqueness is a node-level contract.
 ///
-/// OTP mints refs from per-scheduler state (`erl_node_tables.c` /
-/// `erl_process.h` `erts_make_ref_in_array`). DREAM currently uses one global
-/// atomic. `Relaxed` ordering is sufficient: each `fetch_add` returns a
-/// distinct value regardless of inter-thread visibility, which is all the
-/// uniqueness contract requires.
-static REF_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+/// OTP mints refs from per-scheduler state (`erl_bif_unique.h`
+/// `erts_sched_make_ref_in_array`). DREAM currently uses one process-wide
+/// atomic so independently driven scheduler and native paths cannot collide.
+/// `Relaxed` ordering is sufficient: uniqueness depends only on the atomic
+/// modification order, not on publishing any accompanying memory.
+///
+/// Pinned OTP 29.0.1 increments the underlying 64-bit source without a
+/// separate exhaustion branch, so it cycles only at mathematical exhaustion.
+/// The stored value is the last issued counter, rather than the next counter.
+/// That leaves `u64::MAX` available as the final identity while allowing the
+/// next request to fail before wrapping back to zero. Reusing a live reference
+/// identity would be unsound once magic-resource recovery keys allocations by
+/// reference, so exhausting this effectively unreachable space is a fatal VM
+/// invariant instead of a wrapping operation.
+static REF_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn try_next_ref_counter(counter: &core::sync::atomic::AtomicU64) -> Option<u64> {
+    counter
+        .fetch_update(
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+            |last| last.checked_add(1),
+        )
+        .ok()
+        .map(|last| last + 1)
+}
 
 /// Draw the next node-wide reference counter value.
 ///
@@ -67,7 +87,8 @@ static REF_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// that need the OTP wire shape split it into id words with
 /// [`ref_counter_words`].
 pub fn next_ref_counter() -> u64 {
-    REF_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    try_next_ref_counter(&REF_COUNTER)
+        .expect("DREAM reference identity space exhausted before counter reuse")
 }
 
 /// Split a unique 64-bit ref counter into the two 32-bit id words OTP's
@@ -157,6 +178,7 @@ impl From<Port> for erly_symbols::Port {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     /// The lo/hi split of the ref counter must be injective across the
     /// `u32::MAX` boundary -- the exact place a per-word two-counter scheme
@@ -195,5 +217,41 @@ mod tests {
             assert!(seen.insert(n), "next_ref_counter repeated value {n}");
             prev = n;
         }
+    }
+
+    #[test]
+    fn ref_counter_fails_before_reusing_an_identity() {
+        use core::sync::atomic::AtomicU64;
+
+        let counter = Arc::new(AtomicU64::new(u64::MAX - 1));
+        let contenders = (0..8)
+            .map(|_| {
+                let counter = Arc::clone(&counter);
+                std::thread::spawn(move || try_next_ref_counter(&counter))
+            })
+            .collect::<Vec<_>>();
+        let outcomes = contenders
+            .into_iter()
+            .map(|thread| thread.join().expect("reference-counter contender"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == Some(u64::MAX))
+                .count(),
+            1,
+            "exactly one contender may issue the final identity"
+        );
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_none()).count(),
+            7,
+            "all later contenders must observe exhaustion"
+        );
+        assert_eq!(
+            counter.load(core::sync::atomic::Ordering::Relaxed),
+            u64::MAX,
+            "exhaustion must leave the final issued identity installed"
+        );
     }
 }

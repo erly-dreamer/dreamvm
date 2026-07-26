@@ -275,6 +275,10 @@ whose status is owned by their own plans.
   - [ ] Complete VM-domain runtime and lifecycle integration.
     - [x] Inject one domain into every scheduler/process/port table and node
       service at construction; remove allocate-then-replace assembly seams.
+    - [x] Harden the current shared reference sequence so it issues
+      `u64::MAX` once and then fails loudly before reuse. This closes the
+      allocator-wrap prerequisite without claiming that the still-open
+      VM-domain lifecycle and provenance gates have landed.
     - [ ] Keep source ownership stable while the atomically observed current
       wire name/creation follows OTP's non-distributed -> distributed ->
       stopped -> restarted -> terminal lifecycle; listener-only shutdown must
