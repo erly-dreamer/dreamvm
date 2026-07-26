@@ -208,6 +208,7 @@ pub async fn bind_without_epmd(
 ) -> Result<DistListenerNoEpmd, DistTokioError>;
 
 impl DistListener {
+    pub fn set_creation(&mut self, creation: u32);
     pub async fn accept(&mut self) -> Result<DistConnection<TcpStream>, DistTokioError>;
     pub async fn accept_handshake(&mut self)
         -> Result<AcceptedDistHandshake, DistTokioError>;
@@ -291,6 +292,9 @@ pub enum DistTokioError {
   `net_kernel:set_node(Node, Creation)` -> `erlang:setnode(Node, Creation)`
   (`lib/kernel/src/net_kernel.erl`), where the `erl_epmd:register_node/3`
   creation becomes the node's own.
+- Registered and externally managed listeners expose `set_creation` so a
+  node coordinator can finalize the local incarnation after registration and
+  before any accept clones the handshake identity.
 - Acceptor policy parity with the blocking sibling for normal accept,
   `ok_simultaneous`, `not_allowed`, `nok`, and `up_pending`.
 - Inbound dynamic-name assignment through `dynamic_name_assigner`;

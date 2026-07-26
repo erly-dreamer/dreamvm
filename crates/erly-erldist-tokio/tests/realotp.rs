@@ -291,6 +291,13 @@ async fn bind_adopts_epmd_assigned_creation() {
     );
     assert_ne!(assigned, 0, "EPMD assigns a non-zero creation");
 
+    // The node coordinator owns the final incarnation decision. It must be
+    // able to restamp a registered listener before the first accept, after a
+    // collision check that runs later than EPMD registration.
+    const FINAL_CREATION: u32 = 0x0BAD_CAFE;
+    listener.set_creation(FINAL_CREATION);
+    assert_eq!(listener.creation(), FINAL_CREATION);
+
     // An accepted connection must carry the adopted creation as its
     // local_creation (the value embedded in pids/ports/refs minted for this
     // node over the wire -- external.c NEW_PID_EXT etc.).
@@ -322,8 +329,8 @@ async fn bind_adopts_epmd_assigned_creation() {
 
     assert_eq!(
         server_conn.local_creation(),
-        assigned,
-        "accepted connection must advertise the EPMD-assigned creation"
+        FINAL_CREATION,
+        "accepted connection must advertise the pre-accept final creation"
     );
 }
 

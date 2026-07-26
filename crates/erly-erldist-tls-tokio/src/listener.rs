@@ -188,6 +188,17 @@ impl TlsDistListener {
         self.local.creation()
     }
 
+    /// Finalize the creation every subsequently accepted connection advertises.
+    ///
+    /// [`bind`] initially adopts EPMD's registration response. A node
+    /// coordinator may need to choose a different final creation before the
+    /// accept loop starts, for example after resolving a same-name
+    /// incarnation collision. Call this before the first `accept*`; each
+    /// accepted handshake reads the listener's current local identity.
+    pub fn set_creation(&mut self, creation: u32) {
+        self.local.set_creation(creation);
+    }
+
     /// Accept the next incoming TLS distribution connection, waiting indefinitely.
     ///
     /// Completes the TLS handshake (server side), then runs the dist acceptor

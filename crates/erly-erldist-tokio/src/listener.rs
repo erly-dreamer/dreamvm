@@ -93,6 +93,17 @@ impl DistListener {
         self.local.creation()
     }
 
+    /// Finalize the creation every subsequently accepted connection advertises.
+    ///
+    /// [`bind`] initially adopts EPMD's registration response. A node
+    /// coordinator may need to choose a different final creation before the
+    /// accept loop starts, for example after resolving a same-name
+    /// incarnation collision. Call this before the first `accept*`; each
+    /// accepted handshake clones the listener's current local identity.
+    pub fn set_creation(&mut self, creation: u32) {
+        self.local.set_creation(creation);
+    }
+
     /// Set the accept predicate.
     ///
     /// The predicate is called with the peer's `NodeName` (parsed from the

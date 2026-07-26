@@ -175,6 +175,7 @@ impl TlsDistListener {
     pub fn local_addr(&self) -> SocketAddr;
     pub fn epmd_registered_port(&self) -> u16;
     pub fn creation(&self) -> u32;
+    pub fn set_creation(&mut self, creation: u32);
     pub async fn accept(&mut self) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError>;
     pub async fn accept_with_timeout(
         &mut self, timeout: Duration,
@@ -284,6 +285,9 @@ pub enum TlsDistTokioError {
   connections advertise the current incarnation's creation and
   `TlsDistListener::creation()` exposes it. Mirrors OTP's
   `net_kernel:set_node(Node, Creation)`.
+- Registered and externally managed listeners expose `set_creation` so a
+  node coordinator can finalize the local incarnation after registration and
+  before any accept reads the handshake identity.
 - Pipelined bytes after the final handshake frame are preserved
   and surfaced as the first inbound events (no data loss).
 

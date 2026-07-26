@@ -508,6 +508,43 @@ async fn peer_info_is_correct() {
     assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
 }
 
+#[tokio::test]
+async fn listener_advertises_pre_accept_final_creation() {
+    const FINAL_CREATION: u32 = 0x0BAD_CAFE;
+
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        accept_opts(insecure_server_config(&certs))
+    })
+    .await;
+    listener.set_creation(FINAL_CREATION);
+    assert_eq!(listener.creation(), FINAL_CREATION);
+
+    let server_handle = tokio::spawn(async move { listener.accept().await.expect("accept") });
+    let local_id = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_erldist_tls_tokio::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_tls_config(),
+        alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+    };
+    let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .await
+        .expect("connect_at");
+    let server_conn = server_handle.await.expect("server task panicked");
+
+    assert_eq!(server_conn.local_creation(), FINAL_CREATION);
+    assert_eq!(client_conn.peer().creation, FINAL_CREATION);
+}
+
 // ---------------------------------------------------------------------------
 // F-0002: enqueue_tick respects write-buffer cap
 // ---------------------------------------------------------------------------
