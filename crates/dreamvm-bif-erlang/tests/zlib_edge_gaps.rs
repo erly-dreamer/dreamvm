@@ -75,7 +75,7 @@
 //! See `tests/oracles/zlib_edge_gaps.txt` for the committed OTP byte streams.
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::NativeOutcome;
+use dreamvm_error::{NativeOutcome, YieldingBifStep};
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -103,6 +103,41 @@ fn ok_term(r: NativeOutcome) -> Term {
             e.value
         ),
         other => panic!("expected a plain Term return, got {other:?}"),
+    }
+}
+
+fn ok_checksum_term(r: NativeOutcome) -> Term {
+    let NativeOutcome::Yielding(mut continuation) = r else {
+        return ok_term(r);
+    };
+
+    loop {
+        assert_eq!(
+            continuation.term_roots_mut().count(),
+            continuation.term_root_count(),
+            "checksum continuation must expose every retained term"
+        );
+        match continuation.resume() {
+            YieldingBifStep::Yielded { reductions } => {
+                assert_eq!(
+                    reductions, 4_000,
+                    "an unfinished CRC32 slice must consume its full bounded turn"
+                );
+            }
+            YieldingBifStep::Complete { result, reductions } => {
+                assert!(
+                    reductions <= 4_000,
+                    "a completing CRC32 slice must stay within one bounded turn"
+                );
+                return result.unwrap_or_else(|e| {
+                    panic!(
+                        "expected Ok but got exception class={} reason={:?}",
+                        e.class.as_str(),
+                        e.value
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -288,13 +323,13 @@ fn checksum_continuation_forms_match_otp_exactly() {
     let crc1_ref = bif.lookup("erlang", "crc32", 1).expect("erlang:crc32/1");
     let crc2_ref = bif.lookup("erlang", "crc32", 2).expect("erlang:crc32/2");
 
-    let crc_oneshot = as_int(&ok_term(
+    let crc_oneshot = as_int(&ok_checksum_term(
         bif.dispatch(crc1_ref, &[Term::binary(orig.clone())]),
     ));
     assert_eq!(crc_oneshot, 2563239793, "crc32 one-shot != OTP golden");
 
-    let crc_a = ok_term(bif.dispatch(crc1_ref, &[Term::binary(a.to_vec())]));
-    let crc_cont = as_int(&ok_term(
+    let crc_a = ok_checksum_term(bif.dispatch(crc1_ref, &[Term::binary(a.to_vec())]));
+    let crc_cont = as_int(&ok_checksum_term(
         bif.dispatch(crc2_ref, &[crc_a, Term::binary(b.to_vec())]),
     ));
     assert_eq!(
