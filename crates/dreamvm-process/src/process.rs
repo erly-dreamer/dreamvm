@@ -2426,8 +2426,10 @@ pub enum AliasMonitorMode {
 /// ## What stays on `Process` (the hot path)
 ///
 /// Identity (`pid`), the heap, the inbox, `flags`, `status`, `reductions`,
-/// the trap/apply-fun slots and the receive-after timer state -- all touched
-/// on the per-slot hot path and kept inline. The pdict/introspect bridge queues
+/// the trap slot, and the receive-after timer state -- all touched on the
+/// per-slot hot path and kept inline. Higher-order callback continuations are
+/// interpreter execution state and therefore live on `ProcessImpl`, not this
+/// lifecycle record. The pdict/introspect bridge queues
 /// do not stay inline; they live on this cold state because they are almost
 /// always empty, and their hot checks use non-materialising helpers so a process
 /// that never uses them still pays nothing. The monitor/link machinery lives
@@ -4510,20 +4512,22 @@ mod tests {
         // 1224 (default) / 1240 (unsafe-arena). The monitor/link cluster hoist
         // brought this to 864 (default) / 880 (unsafe-arena) -- a further
         // ~360-byte cut. Hoisting the two rare bridge Vecs (`pending_pdict_writes`
-        // and `pending_introspect`) cuts the default build to 848 bytes and the
-        // unsafe-arena build to 856 bytes. Pin the measured footprints exactly:
-        // additive hot fields need an intentional update to this guard, while
-        // cold fields should land behind `rare`.
+        // and `pending_introspect`) cut the default build to 848 bytes and the
+        // unsafe-arena build to 856 bytes. Moving the higher-order callback
+        // continuation stack to its interpreter owner then removed one inline
+        // `Vec` (24 bytes), leaving 824 / 832 bytes. Pin the measured footprints
+        // exactly: additive hot fields need an intentional update to this guard,
+        // while cold fields should land behind `rare`.
         #[cfg(not(feature = "unsafe-arena"))]
         assert_eq!(
-            size, 848,
+            size, 824,
             "a field changed the default Process hot-record footprint; land \
              cold state on ProcessRareState (via Process::rare_mut) rather than \
              taxing every spawn, every Process::drop, and the hot cache lines"
         );
         #[cfg(feature = "unsafe-arena")]
         assert_eq!(
-            size, 856,
+            size, 832,
             "a field changed the unsafe-arena Process hot-record footprint; \
              land cold state on ProcessRareState (via Process::rare_mut) rather \
              than taxing every spawn, every Process::drop, and the hot cache lines"
