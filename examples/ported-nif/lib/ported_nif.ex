@@ -824,6 +824,142 @@ defmodule PortedNif do
   end
 
   @doc false
+  def rustler_stateful_resource_probe do
+    caller = self()
+
+    {holder, holder_monitor} =
+      spawn_monitor(fn ->
+        watched_buffer_holder(caller)
+      end)
+
+    {target, initial} =
+      receive do
+        {:watched_buffer_ready, ^holder, target, initial} -> {target, initial}
+      after
+        5_000 -> raise "watched buffer did not start"
+      end
+
+    target_monitor = Process.monitor(target)
+    send(target, :stop)
+
+    true =
+      receive do
+        {:DOWN, ^target_monitor, :process, ^target, :normal} -> true
+      after
+        5_000 -> raise "watched buffer target did not stop"
+      end
+
+    down =
+      receive do
+        {:watched_buffer_down, reported_pid, matched, value, count, scheduler_thread} ->
+          {reported_pid == target, matched, value, count, scheduler_thread}
+      after
+        5_000 -> raise "watched buffer down callback did not complete"
+      end
+
+    send(holder, :down_observed)
+
+    report =
+      receive do
+        {:watched_buffer_report, ^holder, report} -> report
+      after
+        5_000 -> raise "watched buffer holder did not report"
+      end
+
+    holder_down =
+      receive do
+        {:DOWN, ^holder_monitor, :process, ^holder, :normal} -> true
+      after
+        5_000 -> raise "watched buffer holder did not stop"
+      end
+
+    closed =
+      receive do
+        {:watched_buffer_closed, value, count, scheduler_thread} ->
+          {value, count, scheduler_thread}
+      after
+        5_000 -> raise "watched buffer destructor did not complete"
+      end
+
+    outcome = {initial, down, report, holder_down, closed}
+
+    {
+      {{15, 0, true}, true, 120, true},
+      {true, true, 15, 1, true},
+      {{15, 1, false}, {true, true, false}, {15, 1, false}},
+      true,
+      {15, 1, true}
+    } = outcome
+
+    outcome
+  end
+
+  defp watched_buffer_holder(caller) do
+    target =
+      spawn_link(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    {binary, initial} = open_watched_buffer(caller, target)
+
+    send(caller, {:watched_buffer_ready, self(), target, initial})
+
+    receive do
+      :down_observed -> :ok
+    after
+      5_000 -> raise "watched buffer down callback was not acknowledged"
+    end
+
+    after_down = Native.watched_buffer_snapshot(binary)
+
+    cancelled_target =
+      spawn_link(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    cancelled_monitor = Process.monitor(cancelled_target)
+    watched = Native.watched_buffer_watch(binary, cancelled_target)
+    cancelled = Native.watched_buffer_cancel(binary)
+    cancelled_again = Native.watched_buffer_cancel(binary)
+    send(cancelled_target, :stop)
+
+    receive do
+      {:DOWN, ^cancelled_monitor, :process, ^cancelled_target, :normal} -> :ok
+    after
+      5_000 -> raise "cancelled watched-buffer target did not stop"
+    end
+
+    report = {
+      after_down,
+      {watched, cancelled, cancelled_again},
+      Native.watched_buffer_snapshot(binary)
+    }
+
+    send(caller, {:watched_buffer_report, self(), report})
+  end
+
+  defp open_watched_buffer(receiver, target) do
+    payload = :binary.copy("watched-buffer:", 8)
+    resource = Native.watched_buffer_open(receiver, target, 10, payload)
+    15 = Native.watched_buffer_add(resource, 5)
+    binary = Native.watched_buffer_bytes(resource)
+
+    {
+      binary,
+      {
+        Native.watched_buffer_snapshot(binary),
+        binary == payload,
+        byte_size(binary),
+        :binary.referenced_byte_size(binary) > 0
+      }
+    }
+  end
+
+  @doc false
   def rustler_dirty_vm_probe do
     external_fun = &Native.dirty_vm_values/4
 

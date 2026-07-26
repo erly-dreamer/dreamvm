@@ -31,10 +31,12 @@ are complete. D2-resource's exact-generation normal and dirty `ResourceArc`
 construction and codecs are likewise certified by focused isolation tests plus
 the same-source stock-Rustler/DREAM corpus. The process-bound initialization
 `Env`, scheduler-owned resource destruction, monitor/down behavior, and safe
-resource-backed binaries are also complete. The next bounded Rustler slices
-are weak same-VM resource ETF recovery, identity provenance, remaining
-default-unbounded codec work, realistic ports, and terminal certification in
-the detailed Rustler plan. The general C NIF ABI, handleless environments,
+resource-backed binaries are also complete. One realistic stateful resource
+now composes those lifecycle capabilities under the stock-Rustler/DREAM
+same-source oracle. The next bounded Rustler slices are weak same-VM resource
+ETF recovery, identity provenance, remaining default-unbounded codec work,
+other realistic ports, and terminal certification in the detailed Rustler
+plan. The general C NIF ABI, handleless environments,
 arbitrary-thread send, and retrofitted cancellation into unmodified dirty
 bodies remain
 permanently declined. See the

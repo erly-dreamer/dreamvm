@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ rustler::atoms! {
     ready,
     custom_status = "custom.status",
     resource_destructor,
+    watched_buffer_closed,
+    watched_buffer_down,
     untagged_signed,
     untagged_unsigned,
     untagged_text,
@@ -108,6 +111,56 @@ impl rustler::Resource for DestructorResource {
                 direct_lookup,
                 name_lookup,
                 etf_ok,
+            ),
+        );
+    }
+}
+
+struct WatchedBuffer {
+    value: AtomicI64,
+    bytes: Box<[u8]>,
+    receiver: LocalPid,
+    active: Mutex<Option<rustler::Monitor>>,
+    down_count: AtomicUsize,
+}
+
+#[rustler::resource_impl(name = "ported-nif-watched-buffer")]
+impl rustler::Resource for WatchedBuffer {
+    fn destructor(self, env: rustler::Env<'_>) {
+        let _ = env.send(
+            &self.receiver,
+            (
+                watched_buffer_closed(),
+                self.value.load(Ordering::SeqCst),
+                self.down_count.load(Ordering::SeqCst),
+                rustler::thread::is_scheduler_thread(),
+            ),
+        );
+    }
+
+    fn down<'a>(&'a self, env: rustler::Env<'a>, pid: LocalPid, monitor: rustler::Monitor) {
+        let matched = {
+            let mut active = self.active.lock().expect("watched-buffer monitor");
+            let matched = active.as_ref() == Some(&monitor);
+            if matched {
+                *active = None;
+            }
+            matched
+        };
+        let down_count = if matched {
+            self.down_count.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.down_count.load(Ordering::SeqCst)
+        };
+        let _ = env.send(
+            &self.receiver,
+            (
+                watched_buffer_down(),
+                pid,
+                matched,
+                self.value.load(Ordering::SeqCst),
+                down_count,
+                rustler::thread::is_scheduler_thread(),
             ),
         );
     }
@@ -270,6 +323,90 @@ fn rustler_logger_emit(value: i64) -> bool {
 #[rustler::nif]
 fn resource_destructor_new(receiver: LocalPid) -> rustler::ResourceArc<DestructorResource> {
     rustler::ResourceArc::new(DestructorResource { receiver })
+}
+
+#[rustler::nif]
+fn watched_buffer_open<'a>(
+    env: rustler::Env<'a>,
+    receiver: LocalPid,
+    target: LocalPid,
+    initial: i64,
+    bytes: Binary<'a>,
+) -> rustler::NifResult<rustler::ResourceArc<WatchedBuffer>> {
+    let resource = rustler::ResourceArc::new(WatchedBuffer {
+        value: AtomicI64::new(initial),
+        bytes: bytes.as_slice().into(),
+        receiver,
+        active: Mutex::new(None),
+        down_count: AtomicUsize::new(0),
+    });
+    let mut active = resource.active.lock().expect("watched-buffer monitor");
+    let monitor = env
+        .monitor(&resource, &target)
+        .ok_or(rustler::Error::BadArg)?;
+    *active = Some(monitor);
+    drop(active);
+    Ok(resource)
+}
+
+#[rustler::nif]
+fn watched_buffer_add(resource: &WatchedBuffer, amount: i64) -> i64 {
+    resource.value.fetch_add(amount, Ordering::SeqCst) + amount
+}
+
+#[rustler::nif]
+fn watched_buffer_snapshot(resource: &WatchedBuffer) -> (i64, usize, bool) {
+    (
+        resource.value.load(Ordering::SeqCst),
+        resource.down_count.load(Ordering::SeqCst),
+        resource
+            .active
+            .lock()
+            .expect("watched-buffer monitor")
+            .is_some(),
+    )
+}
+
+#[rustler::nif]
+fn watched_buffer_bytes<'a>(
+    env: rustler::Env<'a>,
+    resource: rustler::ResourceArc<WatchedBuffer>,
+) -> Binary<'a> {
+    resource.make_binary(env, |resource| &resource.bytes)
+}
+
+#[rustler::nif]
+fn watched_buffer_watch(
+    env: rustler::Env<'_>,
+    resource: rustler::ResourceArc<WatchedBuffer>,
+    target: LocalPid,
+) -> bool {
+    let mut active = resource.active.lock().expect("watched-buffer monitor");
+    if active.is_some() {
+        return false;
+    }
+    let Some(monitor) = env.monitor(&resource, &target) else {
+        return false;
+    };
+    *active = Some(monitor);
+    true
+}
+
+#[rustler::nif]
+fn watched_buffer_cancel(
+    env: rustler::Env<'_>,
+    resource: rustler::ResourceArc<WatchedBuffer>,
+) -> bool {
+    let mut active = resource.active.lock().expect("watched-buffer monitor");
+    let Some(monitor) = active.as_ref().copied() else {
+        return false;
+    };
+    if env.demonitor(&resource, &monitor) {
+        *active = None;
+        true
+    } else {
+        false
+    }
 }
 
 #[rustler::nif]

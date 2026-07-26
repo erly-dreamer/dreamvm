@@ -268,10 +268,14 @@ fn watch(
     watcher: rustler::ResourceArc<Watcher>,
     target: rustler::LocalPid,
 ) -> bool {
+    let mut active = watcher.active.lock().unwrap();
+    if active.is_some() {
+        return false; // this example permits one active monitor
+    }
     let Some(monitor) = env.monitor(&watcher, &target) else {
         return false; // target already exited, belongs to another VM, or VM is stopping
     };
-    *watcher.active.lock().unwrap() = Some(monitor);
+    *active = Some(monitor);
     true
 }
 
@@ -280,10 +284,16 @@ fn stop_watching(
     env: rustler::Env<'_>,
     watcher: rustler::ResourceArc<Watcher>,
 ) -> bool {
-    let Some(monitor) = watcher.active.lock().unwrap().take() else {
+    let mut active = watcher.active.lock().unwrap();
+    let Some(monitor) = active.as_ref().copied() else {
         return false;
     };
-    env.demonitor(&watcher, &monitor)
+    if env.demonitor(&watcher, &monitor) {
+        *active = None;
+        true
+    } else {
+        false
+    }
 }
 ```
 
@@ -292,6 +302,11 @@ same resource and target. Copying or dropping the token does not remove the
 monitor. `demonitor` succeeds at most once and only for the resource and DREAM
 VM that created that exact token. A resource may keep independent monitors for
 multiple processes.
+
+Keep the state lock held while installing or removing a token. A target can
+exit immediately after `monitor` succeeds, and a failed `demonitor` can mean
+that the callback has already been claimed. The lock lets `down` observe the
+installed token and leaves a failed cancellation for that callback to clear.
 
 Target exit queues the callback on DREAM's scheduler-owned resource auxiliary
 lane. The callback receives a fresh no-caller `Env`, the exact dead
@@ -311,6 +326,39 @@ owner-down/explicit-close resources.
 Rustler's generated callback-presence constants remain authoritative: an
 explicit `IMPLEMENTS_DOWN = false` overrides a method and makes `monitor`
 return `None`, exactly as upstream does.
+
+## Put the pieces together
+
+A stateful resource can combine these contracts without adding another
+coordination layer. The checked ported-NIF example includes a watched buffer
+that owns:
+
+- an atomic counter updated by ordinary NIF calls;
+- immutable bytes exposed through `make_binary`;
+- one active process-monitor token behind a mutex;
+- a count of delivered `down` notifications; and
+- a local receiver for lifecycle messages.
+
+Its end-to-end probe creates the resource at `10`, adds `5`, and keeps only
+the retained resource binary. Later NIF calls decode that binary back into the
+same resource and read `15`. The probe then observes one target exit through
+`down`, cancels a second monitor before its target exits, and finally releases
+the retained binary so the destructor reports a final value of `15` and
+exactly one down notification.
+
+See
+[`WatchedBuffer`](../../examples/ported-nif/native/rustler/src/lib.rs) for the
+Rust callbacks and NIFs, and
+[`rustler_stateful_resource_probe/0`](../../examples/ported-nif/lib/ported_nif.ex)
+for the BEAM-side ownership barriers. `just ported-nif` runs this source on
+stock Rustler and unchanged through DREAM's shim.
+
+There is deliberately no hand-written DREAM lifecycle twin for this probe.
+DREAM-native resources have explicit close and owner-down semantics, while a
+Rustler resource is released by the final mixed Rust/BEAM owner. A native port
+should express the application's lifecycle with the native resource API
+instead of recreating Rustler's last-owner callbacks and binary-backed
+resource decoder.
 
 Code replacement gives the new module generation a distinct resource-type
 identity. An old allocation may remain alive and may still be encoded inside

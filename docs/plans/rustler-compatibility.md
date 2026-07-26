@@ -515,8 +515,14 @@ whose status is owned by their own plans.
 
 ### R4 — certification and ports
 
-- [ ] Expand the same-source corpus across feature-gated codecs, dirty paths,
-  generation transitions, resource down callbacks/monitors, and binaries.
+- [ ] Expand the same-source corpus across the remaining feature-gated codecs,
+  dirty paths, generation transitions, and terminal ledger rows.
+- [x] Add one realistic stateful resource port to the same-source corpus. The
+  watched-buffer flow composes synchronized mutation, retained resource-binary
+  ownership and decode, monitor/down delivery, successful and repeated
+  demonitoring, and scheduler-owned final destruction. Compare the exact
+  application outcome on stock Rustler and the unchanged DREAM shim; do not
+  force the hand-DREAM port to imitate Rustler's last-owner lifecycle.
 - [ ] Port nontrivial unchanged dependencies, including derive-heavy, dirty,
   and stateful resource-style crates, through the supported assembly workflow.
   - [x] Compile and run `rustler_logger` 0.4.3 unchanged as the first bounded

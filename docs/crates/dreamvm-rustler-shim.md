@@ -429,10 +429,13 @@ proof, not a forced mapping):
 - Local ETF recovery of an encoded resource reference. The safe high-level
   resource profile is shipped: registration, normal/dirty construction and
   codecs, safe resource binaries, exact generation checks, scheduler-owned
-  destruction, and process monitoring/down. Ordinary ETF encoding of an opaque
-  resource reference still does not recover its weak VM-local payload
-  association after decode. Resource-binary ETF materialization deliberately
-  loses its owner and is not part of this remaining identity task.
+  destruction, and process monitoring/down. The checked stateful-resource port
+  composes mutation, retained-binary decoding, monitor/down, demonitor, and
+  final destruction in one stock-Rustler/DREAM same-source workflow. Ordinary
+  ETF encoding of an opaque resource reference still does not recover its weak
+  VM-local payload association after decode. Resource-binary ETF
+  materialization deliberately loses its owner and is not part of this
+  remaining identity task.
 
 A design gate is an interim state, not a completion classification. At
 completion every public Rustler 0.37.4 item is either supported under the

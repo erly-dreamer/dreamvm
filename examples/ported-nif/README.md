@@ -133,6 +133,13 @@ process and compares the resulting custom destructor on stock BEAM and DREAM.
 The unchanged callback must run on a scheduler, create a fresh reference,
 decode portable ETF, confirm direct and registered-name liveness for a local
 receiver, and send that receiver a message from its no-caller environment.
+Another lifecycle result uses one stateful watched-buffer resource as an
+application-shaped flow. It updates shared state, retains the allocation only
+through a safe resource binary, decodes that binary in later calls, observes
+one target through `down`, cancels a second monitor, and checks the final
+destructor report. Raw pids, opaque monitor tokens, callback timing, and
+allocator-specific referenced sizes are projected to stable predicates before
+the stock Rustler and unchanged DREAM-shim results are compared.
 It also checks one real unchanged dependency graph through `rustler_logger`
 0.4.3 and its proc-macro crate. This is evidence for the exercised logging
 path, not a blanket promise that arbitrary Rustler ecosystem crates work.
@@ -161,6 +168,7 @@ The shim path and the hand-written port are different migration choices:
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, live init timeslice accounting, and fresh reference minting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal- and dirty-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, a handle sent to another local process, and dirty CPU/I/O construction and codecs | The comparison port uses an example-local magic reference with the same opaque shared-state behavior. Its constructor stays a short normal Env-aware BIF to mint the canonical VM-local reference; its owned read, borrowed read, and echo twins use dirty CPU/I/O. The unchanged Rustler source on stock BEAM and through the shim is the dirty-construction proof. New DREAM-native code normally uses `dreamvm_native::resources` |
 | `ResourceArc::make_binary` | Return a field or slice as an ordinary BEAM binary while the binary retains the resource owner. Matching resource decoders accept the retained binary; small derived views, `binary:copy`, and ETF materialization keep the bytes but lose resource identity. DREAM strengthens the safe selector lifetime and omits the unchecked helper | Choose a DREAM-native byte owner whose lifecycle matches the application instead of depending on the Rustler compatibility allocation |
+| Stateful resource lifecycle | Keep the synchronized state, `Monitor` token, `down` callback, safe resource binary, and final destructor source together. The stock/shim-only watched-buffer probe checks one complete ownership flow | Use DREAM-native resource ownership, explicit close, and owner-down behavior. Recreating Rustler's last-owner callback or binary-backed resource decoder would hide the native lifecycle rather than port it |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
 | Built-in atoms, Elixir-struct helpers, ETF, and term hashes | Keep the exact accessors, `atoms!` expressions, `types::elixir_struct`, `Term::to_binary`, VM-local `hash_internal`, and portable `hash_phash2`; the stock/shim-only probe normalizes their documented portability boundaries | Use DREAM's native atom/map/ETF/hash APIs according to the port's actual protocol rather than emulating Rustler's internal hash |
