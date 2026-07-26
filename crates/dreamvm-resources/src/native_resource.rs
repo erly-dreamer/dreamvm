@@ -20,6 +20,8 @@ use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use yoke::Yoke;
+
 use crate::native_panic::CaughtDispatch;
 use crate::native_registration::{
     NativeResourceFinalizer, NativeResourceFinalizerAdmissionError, NativeResourceFinalizerPermit,
@@ -184,6 +186,22 @@ impl std::fmt::Display for NativeResourceAllocationError {
 }
 
 impl std::error::Error for NativeResourceAllocationError {}
+
+/// Failure to construct a binary view over a Rustler-compatible resource.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeResourceBinaryError {
+    /// The byte selector panicked before a binary could be exposed.
+    SelectorPanicked,
+}
+
+impl std::fmt::Display for NativeResourceBinaryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("native resource binary selector panicked")
+    }
+}
+
+impl std::error::Error for NativeResourceBinaryError {}
 
 /// Type mismatch between a Rustler-compatible resource lease and a requested
 /// Rust type.
@@ -371,6 +389,52 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
         Arc::ptr_eq(&self.allocation, &other.allocation)
     }
 
+    /// Construct a binary whose bytes are selected from this allocation.
+    ///
+    /// The selector must return bytes borrowed from `T` (or static bytes), so
+    /// the type system rejects unrelated captured storage. The selected
+    /// window and this exact allocation are then yoked together without
+    /// `unsafe` in DREAM. `retained_byte_size` is carried unchanged into the
+    /// term substrate; the compatibility shim owns its policy.
+    ///
+    /// ```compile_fail
+    /// # use dreamvm_resources::NativeResourceArc;
+    /// # fn rejected(resource: &NativeResourceArc<Vec<u8>>) {
+    /// let unrelated = vec![1, 2, 3];
+    /// let _ = resource.compat_binary_from_selector(3, move |_| unrelated.as_slice());
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn compat_binary_from_selector<F>(
+        &self,
+        retained_byte_size: usize,
+        selector: F,
+    ) -> Result<dreamvm_term::Term, NativeResourceBinaryError>
+    where
+        F: for<'a> FnOnce(&'a T) -> &'a [u8],
+    {
+        let allocation = Arc::clone(&self.allocation);
+        let owner = catch_unwind(AssertUnwindSafe(|| NativeResourceBinaryOwner {
+            selected: Yoke::attach_to_cart(allocation, move |allocation| {
+                let value = allocation
+                    .value()
+                    .downcast_ref::<T>()
+                    .expect("typed native resource handle must retain its allocation type");
+                selector(value)
+            }),
+        }))
+        .map_err(|payload| {
+            // Panic payload destruction is untrusted native code too.
+            std::mem::forget(payload);
+            NativeResourceBinaryError::SelectorPanicked
+        })?;
+
+        Ok(dreamvm_term::Term::compat_binary_from_owner(
+            Arc::new(owner),
+            retained_byte_size,
+        ))
+    }
+
     /// Monitor one live local process from this resource allocation.
     #[doc(hidden)]
     pub fn monitor_process(
@@ -486,6 +550,18 @@ impl ErasedNativeResource {
     pub fn same_allocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.allocation, &other.allocation)
     }
+
+    /// Recover the exact allocation retained by a compatibility binary root.
+    ///
+    /// Copied binary subranges and unrelated binaries have no resource owner
+    /// and return `None`.
+    #[doc(hidden)]
+    pub fn from_compat_binary(term: &dreamvm_term::Term) -> Option<Self> {
+        let owner = term.compat_binary_owner::<NativeResourceBinaryOwner>()?;
+        Some(Self {
+            allocation: Arc::clone(owner.selected.backing_cart()),
+        })
+    }
 }
 
 impl Clone for ErasedNativeResource {
@@ -506,8 +582,19 @@ impl std::fmt::Debug for ErasedNativeResource {
     }
 }
 
+struct NativeResourceBinaryOwner {
+    selected: Yoke<&'static [u8], Arc<dyn ErasedNativeResourceAllocation>>,
+}
+
+impl AsRef<[u8]> for NativeResourceBinaryOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.selected.get()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -538,6 +625,279 @@ mod tests {
     fn allocation<T: Send + Sync + 'static>(value: T) -> NativeResourceArc<T> {
         let set = committed_set::<T>();
         NativeResourceArc::new(value, set.lease_for::<T>().unwrap(), reference(1)).unwrap()
+    }
+
+    #[derive(Debug)]
+    struct BinaryFields {
+        prefix: [u8; 2],
+        nested: Vec<u8>,
+        suffix: [u8; 2],
+    }
+
+    #[test]
+    fn selected_binary_supports_field_interior_static_and_empty_windows() {
+        let resource = allocation(BinaryFields {
+            prefix: [1, 2],
+            nested: vec![10, 20, 30, 40, 50],
+            suffix: [8, 9],
+        });
+
+        let field = resource
+            .compat_binary_from_selector(12, |value| &value.prefix)
+            .unwrap();
+        let interior = resource
+            .compat_binary_from_selector(34, |value| &value.nested[1..4])
+            .unwrap();
+        let static_bytes = resource
+            .compat_binary_from_selector(56, |_| b"static")
+            .unwrap();
+        let empty = resource
+            .compat_binary_from_selector(78, |value| &value.suffix[..0])
+            .unwrap();
+
+        assert_eq!(field.as_binary(), Some(&[1, 2][..]));
+        assert_eq!(interior.as_binary(), Some(&[20, 30, 40][..]));
+        assert_eq!(static_bytes.as_binary(), Some(&b"static"[..]));
+        assert_eq!(empty.as_binary(), Some(&[][..]));
+        assert_eq!(field.bitstring_referenced_byte_size(), Some(12));
+        assert_eq!(interior.bitstring_referenced_byte_size(), Some(34));
+        assert_eq!(static_bytes.bitstring_referenced_byte_size(), Some(56));
+        assert_eq!(empty.bitstring_referenced_byte_size(), Some(78));
+
+        for binary in [&field, &interior, &static_bytes, &empty] {
+            let owner =
+                ErasedNativeResource::from_compat_binary(binary).expect("resource binary owner");
+            assert!(resource.same_erased_allocation(&owner));
+        }
+    }
+
+    #[test]
+    fn selected_binary_retains_exact_allocation_and_old_generation_lease() {
+        struct Value {
+            bytes: Vec<u8>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let generation = committed_set::<Value>();
+        let weak_generation = Arc::downgrade(&generation);
+        let resource = NativeResourceArc::new(
+            Value {
+                bytes: vec![3, 4, 5, 6],
+                drops: Arc::clone(&drops),
+            },
+            generation.lease_for::<Value>().unwrap(),
+            reference(21),
+        )
+        .unwrap();
+        let binary = resource
+            .compat_binary_from_selector(4, |value| &value.bytes[1..3])
+            .unwrap();
+        let owner = ErasedNativeResource::from_compat_binary(&binary).unwrap();
+
+        assert!(resource.same_erased_allocation(&owner));
+        assert_eq!(owner.reference(), &reference(21));
+        assert_eq!(owner.lease().name(), "resource");
+        drop(generation);
+        drop(resource);
+        assert!(weak_generation.upgrade().is_some());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(binary.as_binary(), Some(&[4, 5][..]));
+
+        drop(owner);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(binary);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(weak_generation.upgrade().is_none());
+    }
+
+    #[test]
+    fn panicking_selector_is_contained_and_releases_its_temporary_owner() {
+        struct Value(Arc<AtomicUsize>);
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = allocation(Value(Arc::clone(&drops)));
+        let result = resource.compat_binary_from_selector(0, |_| panic!("selector panic"));
+
+        assert_eq!(
+            result.unwrap_err(),
+            NativeResourceBinaryError::SelectorPanicked
+        );
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&drops), 2);
+        drop(resource);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(Arc::strong_count(&drops), 1);
+    }
+
+    #[test]
+    fn resource_binary_owner_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<NativeResourceBinaryOwner>();
+    }
+
+    struct EmptyCallbackEnv {
+        local_node: erly_symbols::Atom,
+        pid_domain: dreamvm_bif_traits::LocalPidDomain,
+    }
+
+    impl Default for EmptyCallbackEnv {
+        fn default() -> Self {
+            Self {
+                local_node: erly_symbols::Atom::known("resource-binary@localhost"),
+                pid_domain: dreamvm_bif_traits::LocalPidDomain::new(),
+            }
+        }
+    }
+
+    impl dreamvm_bif_traits::NifReferenceMint for EmptyCallbackEnv {
+        fn make_ref(&mut self) -> erly_symbols::Ref {
+            erly_symbols::Ref::new(self.local_node.clone(), 0, &[1, 0, 0]).unwrap()
+        }
+    }
+
+    impl dreamvm_bif_traits::NifExternalTermDecoder for EmptyCallbackEnv {
+        fn decode_nif_external_term(
+            &mut self,
+            _data: &[u8],
+            _safe: bool,
+        ) -> Option<(dreamvm_term::Term, usize)> {
+            None
+        }
+    }
+
+    impl dreamvm_bif_traits::NifResourceCallbackEnv for EmptyCallbackEnv {
+        fn local_node(&self) -> erly_symbols::Atom {
+            self.local_node.clone()
+        }
+
+        fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+            self.pid_domain.clone()
+        }
+
+        fn intern_atom(
+            &mut self,
+            _name: &str,
+        ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+            panic!("unused test callback operation")
+        }
+
+        fn intern_atom_latin1(
+            &mut self,
+            _bytes: &[u8],
+        ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+            panic!("unused test callback operation")
+        }
+
+        fn existing_atom_latin1(&mut self, _bytes: &[u8]) -> Option<erly_symbols::Atom> {
+            None
+        }
+
+        fn canonical_local_pid(&mut self, _pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+            None
+        }
+
+        fn is_process_alive(&mut self, _pid: &erly_symbols::Pid) -> bool {
+            false
+        }
+
+        fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+            None
+        }
+
+        fn nif_send(&mut self, _target: &erly_symbols::Pid, _msg: dreamvm_term::Term) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn binary_owner_does_not_duplicate_resource_destructor_or_drop() {
+        struct Value {
+            bytes: Vec<u8>,
+            callbacks: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn destructor(
+            value: Box<dyn Any + Send>,
+            _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+            _lease: NativeResourceTypeLease,
+        ) {
+            let value = value
+                .downcast::<Value>()
+                .expect("destructor allocation type");
+            value.callbacks.fetch_add(1, Ordering::Relaxed);
+            drop(value);
+        }
+
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Arc::new(NativeResourceDomain::new());
+        let _scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        transaction
+            .register(
+                NativeResourceRegistration::new::<Value>()
+                    .with_name("binary-owner")
+                    .with_destructor(Some(destructor)),
+            )
+            .unwrap();
+        let set = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::clone(&domain), "module"),
+        );
+        set.open_resource_types(crate::native_registration::NativeResourceOpenMode::Create)
+            .unwrap();
+        let resource = NativeResourceArc::new(
+            Value {
+                bytes: vec![1, 2, 3, 4],
+                callbacks: Arc::clone(&callbacks),
+                drops: Arc::clone(&drops),
+            },
+            set.lease_for::<Value>().unwrap(),
+            reference(22),
+        )
+        .unwrap();
+        let binary = resource
+            .compat_binary_from_selector(4, |value| &value.bytes)
+            .unwrap();
+
+        drop(resource);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert!(!domain.has_pending_finalizers());
+        drop(binary);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert!(domain.has_pending_finalizers());
+
+        assert_eq!(
+            domain.drain_finalizers(&mut EmptyCallbackEnv::default(), 8),
+            1
+        );
+        assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(!domain.has_pending_finalizers());
     }
 
     #[test]

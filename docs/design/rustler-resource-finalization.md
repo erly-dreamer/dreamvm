@@ -78,6 +78,34 @@ capability and reject allocation. A down callback retains the exact allocation
 lease that existed when its monitor was created; purge therefore does not
 retarget the callback to a replacement generation.
 
+## Resource-selected binary ownership
+
+A resource-backed binary is another owner of the existing immutable
+`NativeResourceArc` allocation, not a second resource allocation and not a
+borrowed pointer with an independently managed lifetime. The resource layer
+accepts a higher-ranked selector,
+`for<'a> FnOnce(&'a T) -> &'a [u8]`, and safely yokes its result to the exact
+erased allocation `Arc`. This contract permits a field, an interior window, an
+empty window, or static bytes. It rejects a closure that returns a slice from
+unrelated captured local storage.
+
+The private yoke owner implements the term layer's opaque external-binary
+contract. The initial term retains it even for zero-length and small windows;
+large derived windows continue to share it and small derived values follow the
+term layer's OTP copy threshold. Querying an owned binary recovers the exact
+erased allocation, including its stable reference and old generation lease.
+There is no second `Drop`, destructor callback, close state, or VM lookup:
+release of the final binary owner follows the ordinary resource finalizer path
+exactly once.
+
+Selector execution is a native boundary. A panic is caught before a binary
+term becomes observable, its panic payload is quarantined, and the temporary
+allocation clone is released. The resource substrate carries an explicit
+selected-window retained byte size into the term layer but does not choose the
+Rustler-facing `referenced_byte_size` policy. Nor does it grant an `Env`
+capability. Those are responsibilities of the compatibility shim that exposes
+the user-facing operation.
+
 ## Monitor race contract
 
 The VM's shared live-pid set and resource domain establish one registration

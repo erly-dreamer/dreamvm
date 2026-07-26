@@ -2306,6 +2306,7 @@ dependencies = [
  "num-bigint",
  "tokio",
  "tracing",
+ "yoke",
 ]
 
 [[package]]

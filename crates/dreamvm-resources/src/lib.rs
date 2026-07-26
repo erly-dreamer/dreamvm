@@ -188,7 +188,7 @@ pub use native_registration::{
 #[doc(hidden)]
 pub use native_resource::{
     ErasedNativeResource, NativeResourceAllocationError, NativeResourceArc,
-    NativeResourceTypeMismatch,
+    NativeResourceBinaryError, NativeResourceTypeMismatch,
 };
 #[doc(hidden)]
 pub use nif_resource::load_count;

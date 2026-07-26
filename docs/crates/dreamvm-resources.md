@@ -113,6 +113,20 @@ server purges the generation binding. Both erased access paths check the
 concrete Rust type and reject a mismatch rather than casting by registration
 name or by a process-global `TypeId` table.
 
+The same allocation can safely own a selected binary window. The internal
+constructor accepts a higher-ranked selector
+`for<'a> FnOnce(&'a T) -> &'a [u8]`; this admits fields, interior slices,
+zero-length slices, and static bytes while rejecting bytes borrowed from an
+unrelated captured local. A `yoke::Yoke` binds the selected window to an
+`Arc<dyn ErasedNativeResourceAllocation>`, and the term layer retains that
+private owner through its external-binary path. The initial binary therefore
+keeps the exact allocation and generation lease alive at every selected size.
+An internal query recovers that same erased allocation identity for the
+compatibility shim. Selector panics are contained before any term is exposed
+and release the temporary allocation clone. The constructor only carries an
+explicit retained-window byte size into the term substrate; policy for the
+Rustler-facing `referenced_byte_size` value is not defined at this layer.
+
 This lifecycle is deliberately distinct from `Resource<T>`. It has no mutex,
 force-close operation, or tombstone. Dropping any typed or erased handle only
 releases that owner's `Arc`. The final owner transfers custom-destructor or
@@ -164,8 +178,10 @@ that substrate: a magic-reference term owns an erased allocation clone and
 reuses the allocation's stable reference identity. Owned decode reconstructs a
 typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
 generation/type leases govern decode, while same-domain later generations may
-re-encode an old allocation. Resource-backed binary ownership remains separate
-work and must reuse this identity rather than adding close semantics.
+re-encode an old allocation. Resource-backed binary ownership uses this same
+allocation identity and exact lease; it does not add close semantics. The
+resource-layer owner substrate is complete, while the Rustler-facing
+constructor and environment authority remain shim work.
 Resource allocation during NIF initialization is not future work: ERTS has an internal
 checked-build assertion that it is not allowed in load/upgrade contexts and
 defines no supported result. DREAM's Rustler load callback records a sticky

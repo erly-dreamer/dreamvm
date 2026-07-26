@@ -192,6 +192,7 @@ arc-swap = "1"
 # crate keeps ordinary binaries on Arc and uses Bytes only for cold retained
 # or compatibility-owned roots.
 bytes = "1.11"
+yoke = "0.8"
 thiserror = "2.0"
 # rustc-hash: FxHash (fast non-crypto hash) for internal indexes whose keys are
 # trusted (atom table, etc.). Not a DoS-resistant hasher; the consuming crates
