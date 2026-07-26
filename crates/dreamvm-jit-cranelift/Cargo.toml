@@ -23,6 +23,7 @@ cranelift-codegen = { workspace = true }
 cranelift-frontend = { workspace = true }
 cranelift-module = { workspace = true }
 cranelift-jit = { workspace = true }
+cranelift-object = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
 thiserror = { workspace = true }
 # Native-stack headroom probe for the JIT re-entry guard (see

@@ -284,8 +284,9 @@ lowering are generic over `cranelift_module::Module`. The active adapter remains
 strictly JIT-only: it creates the `JITBuilder`, binds the process-lifetime
 runtime-helper table, owns arena memory, finalizes definitions behind the panic/poison
 boundary, extracts executable pointers, publishes dispatch entries, and (under
-`unsafe-jit`) invokes generated code. No object backend or AOT product is
-present.
+`unsafe-jit`) invokes generated code. A private, non-executing object adapter
+currently proves one narrow ordinary-leaf recipe; no complete AOT artifact or
+product is present.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
@@ -347,8 +348,8 @@ the definition graph; digest-only subset construction is test-only.
 Lowering hands every completed CLIF body to one backend-neutral definition
 seam with its already-declared `FuncId`; JIT binding ownership remains a
 separate adapter concern. This closes the symbol-graph prerequisite for an
-object adapter, but no object backend, manifest, runtime registry, or AOT
-product is present yet.
+object adapter. Only its narrow leaf proof is implemented; no complete
+per-module object, manifest, runtime registry, or AOT product is present.
 
 Every planned definition carries a complete value-only emission recipe. The
 recipe distinguishes ordinary lowering, the list-filter specialization chosen
@@ -375,13 +376,26 @@ zero may name only an explicitly bound local definition with its exact
 signature and relocation metadata. Runtime helpers remain indirect table
 calls. The initial libcall allowlist is empty, and foreign namespaces,
 libcalls, test names, and known symbols fail closed. This is the exact
-pre-emission CLIF check. A future object adapter must separately validate its
-final relocations and undefined symbols because machine lowering may introduce
-a libcall that completed CLIF did not contain.
+pre-emission CLIF check.
 
-The next AOT slice emits one deterministic baseline object and performs that
-product-side validation. There is still no object backend, manifest, runtime
-registry, or AOT product.
+The private ordinary-leaf adapter is intentionally smaller than a module
+artifact. It consumes an `Ordinary` recipe directly and rejects BEAM call
+instructions, local-context bindings, and runtime materials rather than
+inventing partial representations for them. The artifact key must name the
+exact raw module and accepted Cranelift version, baseline x86_64 Linux target,
+and initial static-object policy. The backend emits PIC with frame pointers,
+no unwind metadata, non-colocated libcalls, and a per-function text section.
+
+After code generation, the adapter parses the final bytes as a relocatable
+64-bit little-endian x86_64 ELF. The exact artifact symbol and catalog/internal
+linkage must match; unexpected text definitions, every nonempty undefined
+symbol, and every relocation fail closed. The first product has no relocation
+allowlist; later graph shapes add only the internal kinds they exercise and
+prove. Focused tests prove byte-for-byte repeated emission from a real
+`arith.beam` leaf and rejection of a real machine-code relocation to an
+imported symbol. This closes the narrow object and product-inspection proof.
+Complete graph emission, material serialization, manifests, static linking,
+runtime registration, and an AOT product remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

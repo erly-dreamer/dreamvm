@@ -63,12 +63,20 @@ use cranelift_codegen::ir::{
     Signature, UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+#[cfg(test)]
+use cranelift_object::object::RelocationTarget;
+use cranelift_object::object::{
+    self, Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind, SymbolScope,
+};
+use cranelift_object::{ObjectBuilder, ObjectModule};
 use dreamvm_native_code::{
-    ArtifactFunctionSymbol, ArtifactKeyDigest, NativeFunctionIdentity, NativeFunctionRole,
-    NativeHelper, PersistentArtifactKey, RuntimeHelperBinding,
+    ArtifactFunctionSymbol, ArtifactKeyDigest, CodegenPolicy, NativeFunctionIdentity,
+    NativeFunctionRole, NativeHelper, PersistentArtifactKey, RuntimeHelperBinding,
+    UnsupportedTarget,
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
@@ -2050,6 +2058,327 @@ impl ArtifactModuleBindingArena {
     }
 }
 
+/// One intentionally narrow object product proving the canonical plan can
+/// drive static Cranelift code generation without introducing a second graph
+/// planner. Runtime material serialization and multi-definition products are
+/// later A3 slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct OrdinaryLeafObject {
+    artifact: ArtifactKeyDigest,
+    definition: NativeFunctionIdentity,
+    symbol: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum ArtifactObjectError {
+    #[error("synthetic digest-only plans cannot emit persistent objects")]
+    NonPersistentPlan,
+    #[error("artifact key BEAM identity does not match the module's exact raw source")]
+    SourceMismatch,
+    #[error("artifact compiler identity is not the accepted Cranelift {expected} baseline")]
+    UnsupportedCompiler { expected: &'static str },
+    #[error("artifact code-generation policy is not the initial static-object policy")]
+    UnsupportedCodegenPolicy,
+    #[error(transparent)]
+    UnsupportedTarget(#[from] UnsupportedTarget),
+    #[error("artifact consumer does not contain definition {definition:?}")]
+    UnknownDefinition { definition: NativeFunctionIdentity },
+    #[error("artifact definition {definition:?} does not have a canonical linker symbol")]
+    NonCanonicalSymbol { definition: NativeFunctionIdentity },
+    #[error("artifact definition {definition:?} is not an ordinary entry recipe")]
+    NotOrdinaryEntry { definition: NativeFunctionIdentity },
+    #[error("ordinary object definition {definition:?} has local context bindings")]
+    LocalBindings { definition: NativeFunctionIdentity },
+    #[error("ordinary object definition {definition:?} contains BEAM call opcode {opcode}")]
+    NotLeaf {
+        definition: NativeFunctionIdentity,
+        opcode: &'static str,
+    },
+    #[error("ordinary object definition {definition:?} requires runtime material serialization")]
+    RuntimeMaterials { definition: NativeFunctionIdentity },
+    #[error("artifact object backend configuration failed: {0}")]
+    BackendConfiguration(String),
+    #[error("artifact target lookup failed: {0}")]
+    TargetLookup(#[from] cranelift_codegen::isa::LookupError),
+    #[error("artifact ISA construction failed: {0}")]
+    Isa(#[from] cranelift_codegen::CodegenError),
+    #[error("artifact consumer binding failed: {0}")]
+    Consumer(#[from] ArtifactConsumerError),
+    #[error("artifact lowering failed: {0}")]
+    Lowering(#[from] JitError),
+    #[error("artifact object module failed: {0}")]
+    Module(#[from] cranelift_module::ModuleError),
+    #[error("artifact object write failed: {0}")]
+    Write(#[from] object::write::Error),
+    #[error("artifact object inspection failed: {0}")]
+    Read(#[from] object::Error),
+    #[error("artifact object has incompatible normalized fields: {actual}")]
+    IncompatibleObject { actual: String },
+    #[error("artifact object does not define exact symbol {symbol}")]
+    MissingDefinition { symbol: String },
+    #[error("artifact object symbol {symbol} has incompatible definition or linkage")]
+    IncompatibleDefinition { symbol: String },
+    #[error("artifact object defines unexpected text symbol {symbol}")]
+    UnexpectedTextDefinition { symbol: String },
+    #[error("artifact object contains undefined symbol {symbol}")]
+    UndefinedSymbol { symbol: String },
+    #[error("artifact leaf object contains unexpected relocation in section {section}: {target}")]
+    UnexpectedRelocation { section: String, target: String },
+}
+
+fn artifact_leaf_call_opcode(instruction: &Instruction) -> Option<&'static str> {
+    match instruction {
+        Instruction::Call { .. } => Some("call"),
+        Instruction::CallOnly { .. } => Some("call_only"),
+        Instruction::CallExt { .. } => Some("call_ext"),
+        Instruction::CallExtOnly { .. } => Some("call_ext_only"),
+        Instruction::CallFun { .. } => Some("call_fun"),
+        Instruction::CallFun2 { .. } => Some("call_fun2"),
+        Instruction::CallFunLast { .. } => Some("call_fun_last"),
+        Instruction::CallFun2Last { .. } => Some("call_fun2_last"),
+        Instruction::Apply { .. } => Some("apply"),
+        Instruction::ApplyLast { .. } => Some("apply_last"),
+        _ => None,
+    }
+}
+
+fn baseline_object_module(
+    key: &PersistentArtifactKey,
+) -> Result<ObjectModule, ArtifactObjectError> {
+    let dimensions = key.dimensions();
+    dimensions.target.support()?;
+    if dimensions.compiler.backend != "cranelift"
+        || dimensions.compiler.version != cranelift_object::VERSION
+        || !dimensions.compiler.shared_flags.is_empty()
+    {
+        return Err(ArtifactObjectError::UnsupportedCompiler {
+            expected: cranelift_object::VERSION,
+        });
+    }
+    if dimensions.codegen != CodegenPolicy::initial_static_object() {
+        return Err(ArtifactObjectError::UnsupportedCodegenPolicy);
+    }
+
+    let mut flags = settings::builder();
+    for (name, value) in [
+        ("opt_level", "speed"),
+        ("is_pic", "true"),
+        ("use_colocated_libcalls", "false"),
+        ("preserve_frame_pointers", "true"),
+        ("unwind_info", "false"),
+    ] {
+        flags.set(name, value).map_err(|error| {
+            ArtifactObjectError::BackendConfiguration(format!("{name}={value}: {error}"))
+        })?;
+    }
+    let isa = cranelift_codegen::isa::lookup_by_name(&dimensions.target.triple)?
+        .finish(settings::Flags::new(flags))?;
+    if isa.default_call_conv() != CallConv::SystemV {
+        return Err(ArtifactObjectError::BackendConfiguration(format!(
+            "target default call convention is {:?}, expected system_v",
+            isa.default_call_conv()
+        )));
+    }
+
+    let object_name = format!("dreamvm-{}.o", key.digest());
+    let mut builder = ObjectBuilder::new(isa, object_name, default_libcall_names())?;
+    builder.per_function_section(true);
+    Ok(ObjectModule::new(builder))
+}
+
+fn validate_ordinary_leaf_object(
+    bytes: &[u8],
+    definition: &ArtifactConsumerDefinition,
+) -> Result<(), ArtifactObjectError> {
+    let file = object::File::parse(bytes)?;
+    if file.format() != object::BinaryFormat::Elf
+        || file.architecture() != object::Architecture::X86_64
+        || !file.is_little_endian()
+        || !file.is_64()
+        || file.kind() != object::ObjectKind::Relocatable
+    {
+        return Err(ArtifactObjectError::IncompatibleObject {
+            actual: format!(
+                "{:?}/{:?}/{:?}/{}-bit/{:?}",
+                file.format(),
+                file.architecture(),
+                file.endianness(),
+                if file.is_64() { 64 } else { 32 },
+                file.kind()
+            ),
+        });
+    }
+
+    for symbol in file.symbols() {
+        let name = symbol.name()?;
+        if symbol.is_undefined() && !name.is_empty() {
+            return Err(ArtifactObjectError::UndefinedSymbol {
+                symbol: name.to_owned(),
+            });
+        }
+        if symbol.kind() == SymbolKind::Text && symbol.is_definition() && name != definition.symbol
+        {
+            return Err(ArtifactObjectError::UnexpectedTextDefinition {
+                symbol: name.to_owned(),
+            });
+        }
+    }
+
+    let symbol = file.symbol_by_name(&definition.symbol).ok_or_else(|| {
+        ArtifactObjectError::MissingDefinition {
+            symbol: definition.symbol.clone(),
+        }
+    })?;
+    let expected_linkage = match definition.linkage {
+        ArtifactConsumerLinkage::CatalogEntry => {
+            symbol.scope() == SymbolScope::Dynamic && symbol.is_global()
+        }
+        ArtifactConsumerLinkage::InternalBody => {
+            symbol.scope() == SymbolScope::Compilation && symbol.is_local()
+        }
+    };
+    let text_section = symbol
+        .section_index()
+        .map(|index| file.section_by_index(index))
+        .transpose()?;
+    if !symbol.is_definition()
+        || symbol.kind() != SymbolKind::Text
+        || symbol.is_weak()
+        || symbol.size() == 0
+        || !expected_linkage
+        || text_section.is_none_or(|section| section.kind() != SectionKind::Text)
+    {
+        return Err(ArtifactObjectError::IncompatibleDefinition {
+            symbol: definition.symbol.clone(),
+        });
+    }
+
+    for section in file.sections() {
+        let section_name = section.name()?.to_owned();
+        if let Some((_, relocation)) = section.relocations().next() {
+            return Err(ArtifactObjectError::UnexpectedRelocation {
+                section: section_name,
+                target: format!("{:?}/{:?}", relocation.kind(), relocation.target()),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Emit one baseline object for an ordinary definition with no BEAM call edge
+/// and no runtime material. This consumes the canonical recipe and consumer
+/// binding projection; it does not rerun admission or construct a new graph.
+#[cfg_attr(not(test), allow(dead_code))]
+fn emit_ordinary_leaf_object(
+    plan: &ArtifactConsumerPlan,
+    definition_identity: NativeFunctionIdentity,
+    module: &DreamModule,
+    bif_table: &BifTable,
+) -> Result<OrdinaryLeafObject, ArtifactObjectError> {
+    #[cfg(not(test))]
+    let ArtifactPlanKey::Persistent(key) = &plan.artifact_key;
+    #[cfg(test)]
+    let key = match &plan.artifact_key {
+        ArtifactPlanKey::Persistent(key) => key,
+        ArtifactPlanKey::TestDigest(_) => {
+            return Err(ArtifactObjectError::NonPersistentPlan);
+        }
+    };
+    if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
+        return Err(ArtifactObjectError::SourceMismatch);
+    }
+    let definition = plan.definitions.get(&definition_identity).ok_or(
+        ArtifactObjectError::UnknownDefinition {
+            definition: definition_identity,
+        },
+    )?;
+    let canonical_symbol =
+        ArtifactFunctionSymbol::new(key.digest(), definition_identity).linker_name();
+    if definition.identity != definition_identity || definition.symbol != canonical_symbol {
+        return Err(ArtifactObjectError::NonCanonicalSymbol {
+            definition: definition_identity,
+        });
+    }
+    let ArtifactEmissionRecipe::Ordinary { entry_label } = definition.recipe else {
+        return Err(ArtifactObjectError::NotOrdinaryEntry {
+            definition: definition_identity,
+        });
+    };
+    if definition_identity != NativeFunctionIdentity::new(entry_label, NativeFunctionRole::Entry)
+        || definition.calling_convention != ArtifactCallConvention::Standard
+    {
+        return Err(ArtifactObjectError::NotOrdinaryEntry {
+            definition: definition_identity,
+        });
+    }
+    if !definition.local_bindings.is_empty() {
+        return Err(ArtifactObjectError::LocalBindings {
+            definition: definition_identity,
+        });
+    }
+
+    let function = module
+        .functions
+        .iter()
+        .find(|function| function.entry.0 == entry_label)
+        .ok_or(ArtifactObjectError::NotOrdinaryEntry {
+            definition: definition_identity,
+        })?;
+    let (start, end) = function_instruction_range(module, function);
+    let instructions = &module.instructions[start..end];
+    if let Some(opcode) = instructions.iter().find_map(artifact_leaf_call_opcode) {
+        return Err(ArtifactObjectError::NotLeaf {
+            definition: definition_identity,
+            opcode,
+        });
+    }
+
+    let y_depth =
+        leaf_y_depth(instructions).map_err(|name| JitError::UnsupportedOpcode { name })?;
+    let source_ips: Vec<usize> = (start..end).collect();
+    let mut object_module = baseline_object_module(key)?;
+    let leaf_plan = ArtifactConsumerPlan {
+        artifact_key: plan.artifact_key.clone(),
+        definitions: BTreeMap::from([(definition_identity, definition.clone())]),
+    };
+    let arena = ArtifactModuleBindingArena::declare(&mut object_module, &leaf_plan)?;
+    let func_id = arena.definitions[&definition_identity].func_id;
+    let (state, mut context) = lower_body(
+        &mut object_module,
+        module,
+        function,
+        instructions,
+        &NativeMap::new(),
+        &ExtCallCtx::default(),
+        None,
+        &y_depth,
+        func_id,
+        bif_table,
+        None,
+        Some(&source_ips),
+        false,
+    )?;
+    if !state.materials.is_empty() {
+        return Err(ArtifactObjectError::RuntimeMaterials {
+            definition: definition_identity,
+        });
+    }
+    arena.validate_completed_clif(definition_identity, &context.func)?;
+    define_shared_clif(&mut object_module, func_id, &mut context)?;
+
+    let bytes = object_module.finish().emit()?;
+    validate_ordinary_leaf_object(&bytes, definition)?;
+    Ok(OrdinaryLeafObject {
+        artifact: key.digest(),
+        definition: definition_identity,
+        symbol: canonical_symbol,
+        bytes,
+    })
+}
+
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 struct ArtifactModulePlanner<'a> {
     module: &'a DreamModule,
@@ -3797,19 +4126,11 @@ const STACK_WORDS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, sta
 const FAST_STACK_LIMIT_OFFSET: i32 =
     std::mem::offset_of!(crate::frame::JitFrame, fast_stack_limit) as i32;
 
-/// Emit and DEFINE one function body into a Cranelift [`Module`] under a
-/// PRE-DECLARED `func_id`, returning its `State` (the typed runtime materials
-/// that the exact code binding must own). Does NOT declare the function,
-/// finalize a backend, or fetch an executable pointer -- the JIT adapter owns
-/// that lifecycle, while a future object adapter can use the same
-/// declaration/definition path. A batch
-/// (a recursion SCC) can therefore declare every member's `FuncId` first,
-/// define each body (cross-member calls resolve because the callees are already
-/// declared), and finish the backend once. `rec` is `Some` for a recursion-mode
-/// member (its members map drives member-call lowering); `None` for a leaf /
-/// S3a / S3d region.
+/// Lower one function body under a pre-declared `func_id`, but do not submit
+/// it to the backend yet. The object adapter validates the completed CLIF at
+/// this boundary before definition; the JIT wrapper below defines it directly.
 #[allow(clippy::too_many_lines)]
-fn emit_body(
+fn lower_body(
     jit_module: &mut impl Module,
     module: &DreamModule,
     func_ir: &FunctionIr,
@@ -3823,7 +4144,7 @@ fn emit_body(
     call_conv: Option<CallConv>,
     source_ips: Option<&[usize]>,
     process_mode: bool,
-) -> Result<State, JitError> {
+) -> Result<(State, Context), JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
     // callee's instruction slice can be spliced into the head's native region.
@@ -3988,15 +4309,50 @@ fn emit_body(
     builder.seal_all_blocks();
     builder.finalize();
 
-    // Define the body into the module (finalize + code-ptr fetch are the
-    // caller's job so a batch finalizes once for the whole SCC).
     maybe_dump_clif(module, func_ir, func_id, &ctx.func);
     #[cfg(test)]
     assert_material_addresses_are_not_embedded(&ctx.func, &state.materials);
     #[cfg(test)]
     assert_helper_addresses_are_not_embedded(&ctx.func);
-    define_shared_clif(jit_module, func_id, &mut ctx)?;
 
+    Ok((state, ctx))
+}
+
+/// Lower and define one body without finalizing the backend or fetching an
+/// executable address. Batches declare every function first and call this for
+/// each body before one shared finalize.
+#[allow(clippy::too_many_arguments)]
+fn emit_body(
+    module_backend: &mut impl Module,
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    native_map: &NativeMap,
+    ext: &ExtCallCtx,
+    rec: Option<RecursionCtx>,
+    y_depth: &[usize],
+    func_id: FuncId,
+    bif_table: &BifTable,
+    call_conv: Option<CallConv>,
+    source_ips: Option<&[usize]>,
+    process_mode: bool,
+) -> Result<State, JitError> {
+    let (state, mut context) = lower_body(
+        module_backend,
+        module,
+        func_ir,
+        instrs,
+        native_map,
+        ext,
+        rec,
+        y_depth,
+        func_id,
+        bif_table,
+        call_conv,
+        source_ips,
+        process_mode,
+    )?;
+    define_shared_clif(module_backend, func_id, &mut context)?;
     Ok(state)
 }
 
@@ -16075,6 +16431,13 @@ mod tests {
     }
 
     fn persistent_test_key(source: dreamvm_ir::BeamSourceIdentity) -> PersistentArtifactKey {
+        persistent_test_key_for_target(source, TargetSpec::baseline_x86_64_linux())
+    }
+
+    fn persistent_test_key_for_target(
+        source: dreamvm_ir::BeamSourceIdentity,
+        target: TargetSpec,
+    ) -> PersistentArtifactKey {
         PersistentArtifactKey::try_new(
             source,
             ArtifactDimensions {
@@ -16091,10 +16454,10 @@ mod tests {
                 },
                 compiler: CompilerIdentity {
                     backend: "cranelift".to_owned(),
-                    version: "test".to_owned(),
+                    version: cranelift_object::VERSION.to_owned(),
                     shared_flags: BTreeMap::new(),
                 },
-                target: TargetSpec::baseline_x86_64_linux(),
+                target,
                 codegen: CodegenPolicy::initial_static_object(),
                 runtime: RuntimeIdentity {
                     otp_release: "test".to_owned(),
@@ -16402,6 +16765,157 @@ mod tests {
                 namespace: 7,
                 index: 11,
             }) if definition == leaf
+        ));
+    }
+
+    #[test]
+    fn ordinary_leaf_object_is_exact_pic_elf_and_byte_deterministic() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("arith", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph =
+            ArtifactModulePlan::new(&module, &key, &bif_table).expect("arith must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
+        let (&identity, definition) = plan
+            .definitions
+            .iter()
+            .find(|(_, definition)| {
+                matches!(definition.recipe, ArtifactEmissionRecipe::Ordinary { .. })
+                    && definition.local_bindings.is_empty()
+            })
+            .expect("arith must contain an ordinary leaf");
+
+        let backend = baseline_object_module(&key).expect("baseline object backend");
+        assert!(backend.isa().flags().is_pic());
+        assert!(backend.isa().flags().preserve_frame_pointers());
+        assert!(!backend.isa().flags().unwind_info());
+        assert!(!backend.isa().flags().use_colocated_libcalls());
+        assert_eq!(backend.isa().flags().opt_level(), settings::OptLevel::Speed);
+
+        let first = emit_ordinary_leaf_object(&plan, identity, &module, &bif_table)
+            .expect("ordinary arithmetic leaf must emit");
+        let second = emit_ordinary_leaf_object(&plan, identity, &module, &bif_table)
+            .expect("repeated ordinary arithmetic leaf must emit");
+        assert_eq!(first, second);
+        assert_eq!(first.artifact, key.digest());
+        assert_eq!(first.definition, identity);
+        assert_eq!(first.symbol, definition.symbol);
+
+        let file = object::File::parse(first.bytes.as_slice()).expect("emitted ELF must parse");
+        assert_eq!(file.format(), object::BinaryFormat::Elf);
+        assert_eq!(file.architecture(), object::Architecture::X86_64);
+        assert!(file.is_little_endian());
+        assert!(file.is_64());
+        assert_eq!(file.kind(), object::ObjectKind::Relocatable);
+        let symbol = file
+            .symbol_by_name(&first.symbol)
+            .expect("exact artifact symbol");
+        assert!(symbol.is_definition());
+        assert_eq!(symbol.kind(), SymbolKind::Text);
+        assert_eq!(symbol.scope(), SymbolScope::Dynamic);
+        assert!(
+            file.sections()
+                .filter(|section| section.kind() == SectionKind::Text)
+                .any(|section| section.name() == Ok(".text.subsection")),
+            "per-function object policy must retain a dedicated text subsection"
+        );
+    }
+
+    #[test]
+    fn ordinary_leaf_object_rejects_an_unaccepted_target_before_codegen() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("arith", &bif_table);
+        let mut target = TargetSpec::baseline_x86_64_linux();
+        target.triple = "aarch64-unknown-linux-gnu".to_owned();
+        let key = persistent_test_key_for_target(module.metadata.source_identity, target);
+        let graph =
+            ArtifactModulePlan::new(&module, &key, &bif_table).expect("arith must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
+        let identity = plan
+            .definitions
+            .values()
+            .find(|definition| {
+                matches!(definition.recipe, ArtifactEmissionRecipe::Ordinary { .. })
+                    && definition.local_bindings.is_empty()
+            })
+            .expect("arith must contain an ordinary leaf")
+            .identity;
+
+        assert!(matches!(
+            emit_ordinary_leaf_object(&plan, identity, &module, &bif_table),
+            Err(ArtifactObjectError::UnsupportedTarget(
+                UnsupportedTarget::Triple(triple)
+            )) if triple == "aarch64-unknown-linux-gnu"
+        ));
+    }
+
+    #[test]
+    fn final_object_inspection_rejects_machine_import_relocations() {
+        use cranelift_module::Linkage as ClLink;
+
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("arith", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph =
+            ArtifactModulePlan::new(&module, &key, &bif_table).expect("arith must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
+        let definition = plan
+            .definitions
+            .values()
+            .find(|definition| {
+                matches!(definition.recipe, ArtifactEmissionRecipe::Ordinary { .. })
+                    && definition.local_bindings.is_empty()
+            })
+            .expect("arith must contain an ordinary leaf");
+
+        let mut backend = baseline_object_module(&key).expect("baseline object backend");
+        let signature = main_sig(&backend, None);
+        let imported = backend
+            .declare_function("forbidden_machine_import", ClLink::Import, &signature)
+            .expect("test import");
+        let function_id = backend
+            .declare_function(&definition.symbol, Linkage::Export, &signature)
+            .expect("test definition");
+        let mut context = Context::new();
+        context.func =
+            Function::with_name_signature(UserFuncName::user(0, function_id.as_u32()), signature);
+        let imported_ref = backend.declare_func_in_func(imported, &mut context.func);
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let block = builder.create_block();
+        builder.append_block_params_for_function_params(block);
+        builder.switch_to_block(block);
+        builder.seal_block(block);
+        let arguments = builder.block_params(block).to_vec();
+        let call = builder.ins().call(imported_ref, &arguments);
+        let status = builder.inst_results(call)[0];
+        builder.ins().return_(&[status]);
+        builder.finalize();
+        backend
+            .define_function(function_id, &mut context)
+            .expect("test definition must compile");
+        let bytes = backend.finish().emit().expect("test object");
+
+        let file = object::File::parse(bytes.as_slice()).expect("test object must parse");
+        let import_index = file
+            .symbol_by_name("forbidden_machine_import")
+            .expect("test import symbol")
+            .index();
+        assert!(
+            file.sections().any(|section| {
+                section.relocations().any(|(_, relocation)| {
+                    relocation.target() == RelocationTarget::Symbol(import_index)
+                })
+            }),
+            "the final machine object must contain the import relocation under test"
+        );
+        assert!(matches!(
+            validate_ordinary_leaf_object(&bytes, definition),
+            Err(ArtifactObjectError::UndefinedSymbol { symbol })
+                if symbol == "forbidden_machine_import"
         ));
     }
 

@@ -328,10 +328,18 @@ explicitly bound namespace-zero local definition with the exact signature and
 relocation metadata. Runtime helpers remain indirect table calls. The initial
 libcall allowlist is empty; foreign namespaces, libcalls, test names, and known
 symbols fail closed. This validation is deliberately before object emission.
-The first object adapter must additionally reject unexpected final relocations
-and undefined symbols, since machine lowering can introduce libcalls after the
-completed-CLIF seam. That deterministic baseline object is the next
-implementation slice.
+The first deliberately narrow object adapter now consumes an ordinary entry
+recipe with no BEAM call edges, local contexts, or serialized runtime
+materials. It admits only the exact baseline compiler, target, and codegen
+policy, emits ELF/PIC through `cranelift-object`, then parses the finished
+relocatable bytes. Exact artifact symbol/linkage and normalized ELF fields must
+match; every nonempty undefined symbol and every relocation fails closed for
+this first leaf product. Repeated real-fixture emission proves byte-for-byte
+determinism, and a constructed machine import proves the post-codegen
+relocation check catches imports that can arise after completed CLIF. Complete
+per-module objects and manifests are the next implementation slice; any
+internal-relocation allowlist widens only with a definition shape that needs
+one and focused link evidence.
 
 ## Consequences
 

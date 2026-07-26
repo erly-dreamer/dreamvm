@@ -72,14 +72,23 @@ registration, or a user-facing workflow.
 
 ### A3 — object and assembly path
 
-> **Active boundary.** The private consumer projection and pre-emission CLIF
-> import validation are complete. The next slice is one deterministic baseline
-> object. Static assembly and runtime registration remain separate later
+> **Active boundary.** The private consumer projection, pre-emission CLIF
+> import validation, and narrow ordinary-leaf object proof are complete. The
+> next slice widens that proof to the complete per-module definition graph and
+> manifest. Static assembly and runtime registration remain separate later
 > slices.
 
-- [ ] Add a `cranelift-object` emitter for baseline x86_64 Linux ELF/PIC and the
-  accepted ISA profile, beginning with an explicitly narrow ordinary-leaf
-  recipe if necessary.
+- [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
+  ELF/PIC profile. The first deliberately narrow product consumes one ordinary
+  entry recipe with no BEAM call edges, local contexts, or serialized runtime
+  materials. It preserves frame pointers, disables unwind metadata and
+  colocated libcalls, uses per-function sections, validates completed CLIF
+  before definition, and then parses the finished relocatable object. Exact
+  symbol/linkage, normalized target fields, undefined symbols, and the
+  relocation inventory fail closed; the initial leaf product permits no
+  imports or relocations. A real `arith.beam` leaf is byte-identical across
+  repeated emissions, while a post-lowering machine import relocation is
+  rejected.
 - [ ] Emit one deterministic object and complete manifest per exact module
   artifact; reject unresolved, private, or incompatible imports.
 - [ ] Make generated `dreamvm build` projects compile or copy exact objects,
@@ -110,8 +119,9 @@ registration, or a user-facing workflow.
 The codebase has an exact raw-source identity, deterministic persistent key and
 artifact-local symbols, a versioned two-pointer native entry/context ABI,
 backend-neutral Cranelift declaration/definition/lowering, stable typed
-materialization stores, and an indirect validated runtime-helper catalog. JIT
-finalization and executable-memory ownership remain in the JIT adapter.
+materialization stores, an indirect validated runtime-helper catalog, and one
+private ordinary-leaf `cranelift-object` proof. JIT finalization and
+executable-memory ownership remain in the JIT adapter.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -128,8 +138,8 @@ Recipes distinguish ordinary and specialized bodies, canonical SCC members and
 selected entries, standard versus tail calling convention, fused bodies, and
 wrapper-to-body relationships. This closes the definition-recipe prerequisite:
 an adapter consumes the recipe and must not rediscover those relationships or
-infer them from a role. There is still no object backend, manifest, static-link
-consumer, runtime AOT registry, or AOT product.
+infer them from a role. There is still no complete per-module object, manifest,
+static-link consumer, runtime AOT registry, or AOT product.
 
 The private object-consumer projection now retains only those stable values plus
 catalog-versus-internal linkage and dense local-context ordinals. A
@@ -140,12 +150,16 @@ must resolve through namespace zero to an allowed local binding with the exact
 native signature and relocation metadata. Runtime helpers remain indirect
 table calls, while libcalls and every other external symbol class fail closed.
 
-This is the exact pre-emission check, not a claim about machine code that does
-not exist yet. The first object adapter must also inspect its final relocation
-and undefined-symbol inventory, because Cranelift machine lowering can
-introduce a libcall after completed CLIF. That product-side validation and one
-deterministic baseline object are the next bounded slice. Assembly,
-registration, execution, and product work remain open.
+The narrow ordinary-leaf adapter consumes that projection without rerunning
+graph admission. It accepts only the exact baseline target/compiler/codegen
+policy, defines one closed leaf through `ObjectModule`, and rejects runtime
+materials until a manifest can represent them. It then parses the finished
+ELF rather than trusting completed CLIF alone: the exact artifact symbol and
+linkage must be present, every nonempty undefined symbol fails, and the narrow
+leaf product's relocation inventory must be empty. This proves the
+product-side guard against machine-lowering-introduced libcalls. Complete graph
+emission, material serialization, manifests, assembly, registration,
+execution, and product work remain open.
 
 If object emission later resumes and completes, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

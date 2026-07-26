@@ -436,6 +436,7 @@ cranelift-frontend = "0.133"
 cranelift-module = "0.133"
 cranelift-jit = "0.133"
 cranelift-native = "0.133"
+cranelift-object = { version = "0.133", default-features = false }
 # v0.5 new crate dependencies (dreamvm-logging structured logging + CBOR
 # crashdump). `toml` (dream.toml parse) is already declared above.
 tracing = "0.1"

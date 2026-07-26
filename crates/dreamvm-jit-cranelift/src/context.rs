@@ -123,6 +123,10 @@ pub(crate) struct MaterializationStore {
 }
 
 impl MaterializationStore {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn pin_literal(&mut self, value: Term) -> MaterialRef {
         let value = Box::new(value);
         let index = self.literals.len();
