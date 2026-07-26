@@ -1,6 +1,9 @@
 // Criterion benchmarks for erly-etf encode and decode.
 //
-// Three workloads per the scope doc:
+// Four encode workloads and three decode workloads per the scope doc:
+//
+//   leaf   -- A single SmallInteger. Guards the direct encode path against
+//             continuation-machinery overhead.
 //
 //   small  -- A small term: `{ok, 42}`. Representative of the distribution
 //             decode hot path (PID, atom, small tuple).
@@ -111,15 +114,22 @@ fn large_term() -> Term {
 // ---------------------------------------------------------------------------
 
 fn bench_encode(c: &mut Criterion) {
+    let leaf = Term::SmallInteger(42);
     let small = small_term();
     let medium = medium_term();
     let large = large_term();
 
+    let leaf_encoded = encode_with_prefix(&leaf);
     let small_encoded = encode_with_prefix(&small);
     let medium_encoded = encode_with_prefix(&medium);
     let large_encoded = encode_with_prefix(&large);
 
     let mut group = c.benchmark_group("encode");
+
+    group.throughput(Throughput::Bytes(leaf_encoded.len() as u64));
+    group.bench_function(BenchmarkId::new("leaf", "small_integer_42"), |b| {
+        b.iter(|| encode_with_prefix(criterion::black_box(&leaf)));
+    });
 
     group.throughput(Throughput::Bytes(small_encoded.len() as u64));
     group.bench_function(BenchmarkId::new("small", "ok_42"), |b| {

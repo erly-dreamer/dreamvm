@@ -120,6 +120,9 @@
 //! nested compressed inputs are retained in explicit stacks while children
 //! are read in wire order. A fixed 1024-level input cap remains as a
 //! bounded-work policy; it is no longer what prevents native stack overflow.
+//! Encoding also retains compound parents in an explicit continuation stack,
+//! so manually constructed terms beyond that input cap can be serialized
+//! without recursive Rust calls.
 //!
 //! `flate2` is a default dependency for compressed-term decoding (tag
 //! 80). The `serde` feature (off by default) adds `Serialize` and

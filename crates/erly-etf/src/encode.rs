@@ -45,6 +45,15 @@
 //! including zero are accepted; the encoder writes whatever value
 //! the `Pid` / `Port` / `Ref` carries. No `Result` is needed
 //! because the invariants are enforced at construction time.
+//!
+//! Compound terms are encoded with an explicit continuation stack.
+//! Manually constructed terms can therefore exceed the decoder's
+//! input-depth cap without consuming the Rust call stack. Children
+//! retain their ETF wire order: tuple and list elements from left to
+//! right, list tail last, map key before value, record names before
+//! values, and a fun's environment after its creator. Flat terms take
+//! a direct path so ordinary encoding does not allocate a continuation
+//! stack.
 
 use erly_symbols::Atom;
 
@@ -148,6 +157,111 @@ struct Encoder<'a> {
     opts: EncodeOpts,
 }
 
+enum EncodeFrame<'a> {
+    Tuple {
+        elements: &'a [Term],
+        next: usize,
+    },
+    List {
+        elements: &'a [Term],
+        tail: &'a Term,
+        next: usize,
+        tail_written: bool,
+    },
+    Map {
+        pairs: &'a [(Term, Term)],
+        next: usize,
+        phase: EncodePairPhase,
+    },
+    NativeRecord {
+        fields: &'a [(Atom, Term)],
+        next: usize,
+    },
+    NewFun {
+        free_vars: &'a [Term],
+        next: usize,
+        body_start: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum EncodePairPhase {
+    Key,
+    Value,
+    Next,
+}
+
+#[inline]
+fn is_leaf(term: &Term) -> bool {
+    !matches!(
+        term,
+        Term::Tuple(_) | Term::List { .. } | Term::Map(_) | Term::NativeRecord(_) | Term::NewFun(_)
+    )
+}
+
+impl<'a> EncodeFrame<'a> {
+    fn next_child(&mut self, encoder: &mut Encoder<'_>) -> Option<&'a Term> {
+        match self {
+            Self::Tuple { elements, next } => {
+                let child = elements.get(*next)?;
+                *next += 1;
+                Some(child)
+            }
+            Self::List {
+                elements,
+                tail,
+                next,
+                tail_written,
+            } => {
+                if let Some(child) = elements.get(*next) {
+                    *next += 1;
+                    return Some(child);
+                }
+                if !*tail_written {
+                    *tail_written = true;
+                    return Some(*tail);
+                }
+                None
+            }
+            Self::Map { pairs, next, phase } => loop {
+                match phase {
+                    EncodePairPhase::Key => {
+                        let (key, _) = pairs.get(*next)?;
+                        *phase = EncodePairPhase::Value;
+                        return Some(key);
+                    }
+                    EncodePairPhase::Value => {
+                        *phase = EncodePairPhase::Next;
+                        return Some(&pairs[*next].1);
+                    }
+                    EncodePairPhase::Next => {
+                        *next += 1;
+                        *phase = EncodePairPhase::Key;
+                    }
+                }
+            },
+            Self::NativeRecord { fields, next } => {
+                let (_, value) = fields.get(*next)?;
+                *next += 1;
+                Some(value)
+            }
+            Self::NewFun {
+                free_vars,
+                next,
+                body_start,
+            } => {
+                if let Some(child) = free_vars.get(*next) {
+                    *next += 1;
+                    return Some(child);
+                }
+
+                encoder.patch_new_fun_size(*body_start);
+                None
+            }
+        }
+    }
+}
+
 impl Encoder<'_> {
     #[inline]
     fn push_u8(&mut self, v: u8) {
@@ -240,7 +354,35 @@ impl Encoder<'_> {
     /// - fits in i32   -> `INTEGER_EXT` (98), even for values in 256..=MAX_I32
     ///   and MIN_I32..=-1
     /// - big int       -> `SMALL_BIG_EXT` (110) / `LARGE_BIG_EXT` (111)
-    fn write_term(&mut self, term: &Term) {
+    #[inline]
+    fn write_term(&mut self, root: &Term) {
+        if self.write_leaf(root) {
+            return;
+        }
+
+        let Some(mut active) = self.begin_compound(root) else {
+            return;
+        };
+        let mut parents = Vec::new();
+
+        loop {
+            if let Some(child) = active.next_child(self) {
+                if !self.write_leaf(child)
+                    && let Some(child_frame) = self.begin_compound(child)
+                {
+                    parents.push(active);
+                    active = child_frame;
+                }
+            } else if let Some(parent) = parents.pop() {
+                active = parent;
+            } else {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn write_leaf(&mut self, term: &Term) -> bool {
         match term {
             Term::SmallInteger(v) => {
                 self.push_u8(TAG_SMALL_INTEGER_EXT);
@@ -250,7 +392,9 @@ impl Encoder<'_> {
                 self.push_u8(TAG_INTEGER_EXT);
                 self.push_i32_be(*v);
             }
-            Term::BigInt(b) => self.write_bigint(b),
+            Term::BigInt(b) => {
+                self.write_bigint(b);
+            }
             Term::Float(f) => {
                 if self.opts.minor_version == MinorVersion::V0 {
                     self.write_float_ext(f.0);
@@ -259,10 +403,12 @@ impl Encoder<'_> {
                     self.push_u64_be(f.0.to_bits());
                 }
             }
-            Term::Atom(a) => self.write_atom(a),
-            Term::Tuple(elements) => self.write_tuple(elements),
-            Term::Nil => self.push_u8(TAG_NIL_EXT),
-            Term::List { elements, tail } => self.write_list(elements, tail.as_ref()),
+            Term::Atom(a) => {
+                self.write_atom(a);
+            }
+            Term::Nil => {
+                self.push_u8(TAG_NIL_EXT);
+            }
             Term::Binary(bytes) => {
                 self.push_u8(TAG_BINARY_EXT);
                 self.push_u32_be(bytes.len() as u32);
@@ -274,8 +420,6 @@ impl Encoder<'_> {
                 self.push_u8(bb.bits_in_last_byte());
                 self.push_bytes(bb.bytes());
             }
-            Term::Map(pairs) => self.write_map(pairs),
-            Term::NativeRecord(record) => self.write_native_record(record),
             Term::Pid(pid) => {
                 self.push_u8(TAG_NEW_PID_EXT);
                 self.write_atom(pid.node());
@@ -299,8 +443,100 @@ impl Encoder<'_> {
                     self.push_u32_be(word);
                 }
             }
-            Term::Export(e) => self.write_export(e),
-            Term::NewFun(f) => self.write_new_fun(f),
+            Term::Export(e) => {
+                self.write_export(e);
+            }
+            Term::Tuple(_)
+            | Term::List { .. }
+            | Term::Map(_)
+            | Term::NativeRecord(_)
+            | Term::NewFun(_) => return false,
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn write_known_leaf(&mut self, term: &Term) {
+        let was_leaf = self.write_leaf(term);
+        debug_assert!(was_leaf);
+    }
+
+    fn begin_compound<'a>(&mut self, term: &'a Term) -> Option<EncodeFrame<'a>> {
+        match term {
+            Term::Tuple(elements) => {
+                self.write_tuple_header(elements.len());
+                if elements.iter().all(is_leaf) {
+                    for element in elements {
+                        self.write_known_leaf(element);
+                    }
+                    None
+                } else {
+                    Some(EncodeFrame::Tuple { elements, next: 0 })
+                }
+            }
+            Term::List { elements, tail } => self.begin_list(elements, tail.as_ref()),
+            Term::Map(pairs) => {
+                self.push_u8(TAG_MAP_EXT);
+                self.push_u32_be(pairs.len() as u32);
+                if pairs
+                    .iter()
+                    .all(|(key, value)| is_leaf(key) && is_leaf(value))
+                {
+                    for (key, value) in pairs {
+                        self.write_known_leaf(key);
+                        self.write_known_leaf(value);
+                    }
+                    None
+                } else {
+                    Some(EncodeFrame::Map {
+                        pairs,
+                        next: 0,
+                        phase: EncodePairPhase::Key,
+                    })
+                }
+            }
+            Term::NativeRecord(record) => {
+                self.write_native_record_header(record);
+                if record.fields.iter().all(|(_, value)| is_leaf(value)) {
+                    for (_, value) in &record.fields {
+                        self.write_known_leaf(value);
+                    }
+                    None
+                } else {
+                    Some(EncodeFrame::NativeRecord {
+                        fields: &record.fields,
+                        next: 0,
+                    })
+                }
+            }
+            Term::NewFun(fun) => {
+                let body_start = self.write_new_fun_header(fun);
+                if fun.free_vars.iter().all(is_leaf) {
+                    for free_var in &fun.free_vars {
+                        self.write_known_leaf(free_var);
+                    }
+                    self.patch_new_fun_size(body_start);
+                    None
+                } else {
+                    Some(EncodeFrame::NewFun {
+                        free_vars: &fun.free_vars,
+                        next: 0,
+                        body_start,
+                    })
+                }
+            }
+            Term::SmallInteger(_)
+            | Term::Integer(_)
+            | Term::BigInt(_)
+            | Term::Float(_)
+            | Term::Atom(_)
+            | Term::Nil
+            | Term::Binary(_)
+            | Term::BitBinary(_)
+            | Term::Pid(_)
+            | Term::Port(_)
+            | Term::Reference(_)
+            | Term::Export(_) => unreachable!("leaf terms are emitted before compound traversal"),
         }
     }
 
@@ -341,8 +577,7 @@ impl Encoder<'_> {
         self.push_bytes(&b.digits);
     }
 
-    fn write_tuple(&mut self, elements: &[Term]) {
-        let arity = elements.len();
+    fn write_tuple_header(&mut self, arity: usize) {
         if arity < 256 {
             self.push_u8(TAG_SMALL_TUPLE_EXT);
             self.push_u8(arity as u8);
@@ -350,12 +585,9 @@ impl Encoder<'_> {
             self.push_u8(TAG_LARGE_TUPLE_EXT);
             self.push_u32_be(arity as u32);
         }
-        for elem in elements {
-            self.write_term(elem);
-        }
     }
 
-    fn write_list(&mut self, elements: &[Term], tail: &Term) {
+    fn begin_list<'a>(&mut self, elements: &'a [Term], tail: &'a Term) -> Option<EncodeFrame<'a>> {
         // STRING_EXT heuristic: proper list (tail == Nil) of SmallIntegers
         // with length fitting in u16.
         let is_proper_nil = matches!(tail, Term::Nil);
@@ -364,7 +596,7 @@ impl Encoder<'_> {
 
         if elements.is_empty() && is_proper_nil {
             self.push_u8(TAG_NIL_EXT);
-            return;
+            return None;
         }
 
         if is_proper_nil && all_small_ints && len_fits_u16 {
@@ -380,27 +612,29 @@ impl Encoder<'_> {
                     _ => unreachable!(),
                 }
             }
+            None
         } else {
             // LIST_EXT: tag + u32 element count + elements + tail
             self.push_u8(TAG_LIST_EXT);
             self.push_u32_be(elements.len() as u32);
-            for e in elements {
-                self.write_term(e);
+            if elements.iter().all(is_leaf) && is_leaf(tail) {
+                for element in elements {
+                    self.write_known_leaf(element);
+                }
+                self.write_known_leaf(tail);
+                None
+            } else {
+                Some(EncodeFrame::List {
+                    elements,
+                    tail,
+                    next: 0,
+                    tail_written: false,
+                })
             }
-            self.write_term(tail);
         }
     }
 
-    fn write_map(&mut self, pairs: &[(Term, Term)]) {
-        self.push_u8(TAG_MAP_EXT);
-        self.push_u32_be(pairs.len() as u32);
-        for (k, v) in pairs {
-            self.write_term(k);
-            self.write_term(v);
-        }
-    }
-
-    fn write_native_record(&mut self, record: &crate::NativeRecord) {
+    fn write_native_record_header(&mut self, record: &crate::NativeRecord) {
         self.push_u8(TAG_RECORD_EXT);
         self.push_u32_be(
             u32::try_from(record.fields.len()).expect("RECORD_EXT field count exceeds u32"),
@@ -410,9 +644,6 @@ impl Encoder<'_> {
         self.write_atom(&record.name);
         for (field_name, _) in &record.fields {
             self.write_atom(field_name);
-        }
-        for (_, value) in &record.fields {
-            self.write_term(value);
         }
     }
 
@@ -425,7 +656,7 @@ impl Encoder<'_> {
         self.push_u8(e.arity);
     }
 
-    fn write_new_fun(&mut self, f: &NewFun) {
+    fn write_new_fun_header(&mut self, f: &NewFun) -> usize {
         // NEW_FUN_EXT layout:
         //   tag(1) Size(4) Arity(1) Uniq(16) Index(4) NumFree(4)
         //   Module(atom) OldIndex(int_term) OldUniq(int_term)
@@ -462,18 +693,16 @@ impl Encoder<'_> {
         self.push_u32_be(f.pid.id());
         self.push_u32_be(f.pid.serial());
         self.push_u32_be(f.pid.creation());
-        // Free variables.
-        for var in &f.free_vars {
-            self.write_term(var);
-        }
 
-        // Patch the Size field: total bytes from the start of Size field to
-        // the end of the fun, inclusive of the size field itself.
-        // The NEW_FUN_EXT Size field is u32, so the body is capped at 4 GiB.
+        body_start
+    }
+
+    fn patch_new_fun_size(&mut self, body_start: usize) {
+        // Total bytes from the start of the Size field to the end of the fun,
+        // inclusive of the Size field itself.
         let total = u32::try_from(self.out.len() - body_start)
             .expect("NEW_FUN_EXT body exceeds the 4 GiB u32 wire limit");
-        let size_bytes = total.to_be_bytes();
-        self.out[body_start..body_start + 4].copy_from_slice(&size_bytes);
+        self.out[body_start..body_start + 4].copy_from_slice(&total.to_be_bytes());
     }
 
     /// Emit a `NEW_FUN_EXT` integer field (OldIndex, OldUniq). Picks the

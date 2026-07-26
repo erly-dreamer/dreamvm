@@ -44,42 +44,19 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Actionable backlog cleared -- residue is infra-/
-trigger-gated.** The mutation-gap arc, the post-arc scope-doc-audit
-wave, and the follow-on tail-clearing wave are all complete and
-`just preflight`-green on `backlog-work` (branch not yet advanced
-toward `main` -- maintainer's call). Every remaining backlog item
-is now one of two kinds, neither appropriate to force autonomously:
+**DREAM R5 encoder handoff.** The ordinary `erly-etf` encoder is
+implementation-complete: tuples, lists and improper tails, maps,
+native records, and new-fun environments use explicit continuation
+frames while leaf and flat-compound paths remain direct. Exact bytes,
+list selection, append behavior, record metadata order, and nested-fun
+size patching are covered alongside deep small-stack execution.
 
-- **Infra needing iterative BEAM validation:** the `erly-test-epmd`
-  workspace-coordinator (latent EPMD leak). Decided direction is
-  in `backlog.md`; it rewrites the shared `SHARED_EPMD` harness
-  path, so it wants a hands-on preflight-validated session, not a
-  fire-and-forget subagent.
-- **Trigger-gated:** `erly-cluster-fanout` `fan_out_to`
-  (per-query peer filter -- needs the primitive design + dist
-  testing), the `erly-node-blocking` rex-handler hook (optional
-  consistency seam so consumers can answer additional rex MFAs;
-  `undef` stays the correct default -- see the crate scope doc's
-  "Unsupported MFAs" analysis, and ADR 0035 for the inbound-seam
-  precedent), `MockAdapter` modes 5/7/8, the per-crate deferrals
-  below, multi-OTP fixtures, and the `-live`-tier host fleet.
-
-The tail wave shipped: `erly-cprof` pause + scoped stop/restart,
-`erly-fprof` start/stop/cpu_time, `erly-cluster-tokio` parity trio,
-`erly-genserver` bridge continue-path + tokio trap_exit,
-`erly-erpc-host` cast + typed exit shapes, `erly-node-blocking`
-`DOP_PAYLOAD_EXIT2` (exit/2) and `DOP_SEND_SENDER` outbound
-framing, and `erly-erldist-tls-tokio` up_pending classification.
-See *Last completed*.
-
-Pool workflow (`scripts/agent-pool-*.sh`,
-`ERLY_POOL_BASE=backlog-work`): up to 3 sonnet subagents +
-main-session orchestrator; subagents do codec/clients/tests/
-scope-doc sync + oracle *code* (no BEAM); the orchestrator runs
-BEAM steps (oracle regen + realotp) serially at merge and
-cherry-picks each `agent-slot-N` onto `backlog-work`. Detail in
-the `agent-pool-orchestration` memory.
+Independent review and the focused oracle, minor-version, round-trip,
+and deep-stack suites are green. A serialized quiet-host Criterion
+comparison found no regression: every iterative median improved,
+from 5.8% on the 1 KB record to 32.1% on the 1 MB compound list. The
+exact amended tree is ready for linear integration once the required
+`just gate` and `just preflight` integration validation passes.
 
 ## Up next
 
@@ -88,6 +65,12 @@ there is presently trigger-gated (consumer-shape, OTP-version
 drift, write-BIF fixture orchestration, reap-timing rework,
 foreign-substrate emergence, etc.). Pick up items as their
 triggers fire.
+
+- **DREAM R5 handoff.** After the ordinary encoder integrates, DREAM owns
+  iterative DREAM-to-erly / erly-to-DREAM conversion plus fallible
+  atom-callback coverage. The separate erly distribution-output
+  walkers remain a later erly slice because atom-cache collection and
+  substitution are connection-state concerns.
 
 - **Periodic-audit continuation.** Axes 1-4 saturated. Axes 5-9
   swept fresh in the 2026-06 sweep: axis-2 closed 2 findings
@@ -119,53 +102,14 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Post-arc scope-doc-audit wave + first buildout, then the
-tail-clearing wave** (agent-slot pool, ~30 chunks across both,
-all merged to `backlog-work`; both waves `just preflight`-green).
-Together they cleared the entire actionable backlog. Wave one
-cleared the standing scope-doc-audit / code-issue backlog and
-shipped the two crates the mutation-gap arc surfaced:
-
-- **Typed-error preservation** (CLAUDE.md stringify pitfall):
-  relup/appup/app-resource `SourceParse` and beam-disasm
-  `ChunkDecode` now carry the typed source; beam-format gained
-  `IndexTableMalformed` for the misnamed index-table sites.
-- **Capability fills:** trace-tokio now enforces `Limits` (reuses
-  the blocking `LimitTracker`); childspec resolves multi-var
-  `c_let`; file-host `write_file_info`; dets `lookup`; erl-term
-  utf16/32 + signed + little/native + sub-byte segments;
-  erl-rewrite RenameModule / RenameFunction / ConstantFold.
-- **`erly-etf::compare_terms`** -- the workspace's canonical
-  Erlang term-order comparator (oracle-backed vs OTP 29); wired
-  into io-lib `~k` map sort and mnesia `ordered_set`.
-- mnesia `current_state` DCD/DCL fold; release sys_config/vm_args;
-  project-probe SCM URLs; cluster `code:which/1`. Scope-doc
-  reconciliation: node-blocking, cluster-family, crashdump, mnesia
-  (FALLBACK.BUP / secondary-index deferrals verified-stand).
-  Sweeps: ZeroCreation unit test x16; EprofMfa/CprofMfa alias
-  removal; with_adapter reframing; iter-guard (verified n/a).
-- **Buildout (2 new crates):** `erly-inet-opts` (sans-io typed
-  inet-option model, layer 3) and `erly-sys-tokio` (completes the
-  sys codec/blocking/tokio triple, layer 5); then
-  `net_kernel:setopts` wired via erly-inet-opts, closing the last
-  net-kernel mutation deferral.
-
-Wave two cleared the tail: `erly-cprof` pause + scoped
-stop/restart; `erly-fprof` start/stop/cpu_time; `erly-cluster-tokio`
-parity trio (code_which / ets_first_keys / nodes_connected);
-`erly-genserver` bridge init-continue + tokio trap_exit;
-`erly-erpc-host` cast + typed exit shapes; `erly-node-blocking`
-flag-conditional `DOP_PAYLOAD_EXIT2` (exit/2) and `DOP_SEND_SENDER`
-outbound framing; `erly-erldist-tls-tokio` up_pending
-classification; and the dormant charlist-helper truncation
-hardening. Several tasks returned honest no-ops (charlist
-wire-divergence was an inverted premise; iter-guard sweep n/a) or
-disciplined partials (erpc noconnection, genserver callback-continue
-deferred with real blockers).
-
-Each chunk: full tests + scope-doc sync; two carried regenerated
-OTP-29 oracles (compare_terms, erl-term). Pool workflow +
-gotchas in the `agent-pool-orchestration` memory.
+**DREAM R5 erly ETF substrate through Debug formatting.** Compound
+ETF decoding now materializes terms with explicit frames while
+retaining the configured 1024-level policy, exact malformed-input
+behavior, nested-compressed ownership, and atom callback order.
+`Term` destruction, cloning, equality, hashing, and compact Debug
+formatting are iterative as well. Deep mixed terms exercise the
+whole lifecycle on small native stacks; the completed slices passed
+their focused coverage and full preflight.
 
 ## Recent discoveries
 

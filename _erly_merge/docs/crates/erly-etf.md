@@ -162,6 +162,22 @@ inner compressed term neither inherits a distribution atom table nor
 requires EOF in its inflated buffer. The fixed 1024-level input cap
 remains a bounded-work policy; decoder stack safety does not depend on it.
 
+The ordinary encoder uses an explicit continuation stack too. Tuple
+elements, list elements and tail, map keys and values, native-record
+values, and new-fun environment values retain their established wire
+order without recursive Rust calls. A single frame stays inline and the
+parent stack is allocated only when nesting requires it; leaf and flat
+compound terms take a direct path. Encoding manually built terms beyond
+the decoder's input cap is therefore stack-safe without allocating
+continuation stacks for the common shallow shapes.
+
+The ordinary encoder remains infallible and does not observe atoms through a
+callback. Fallible atom admission belongs to the VM-to-ETF conversion that
+has the relevant VM policy; atom-cache substitution belongs to the
+distribution encoder that owns connection state. The traversal above keeps
+their required wire order, but this crate does not add a callback or error
+surface solely to anticipate those consumers.
+
 Two cross-cutting helpers live alongside the codec because every
 caller of `Term` needs them and duplicating each across N crates
 introduced silent divergence (some local copies mis-described
@@ -379,7 +395,8 @@ sites `.map_err` to their own error type. Helpers:
     map, binary). Atoms reuse `Arc<str>` from `erly-symbols`.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
   three input sizes (small term, 1 KB, 1 MB) for both decode and
-  encode.
+  encode, plus an encode-only leaf term that guards the direct path
+  against continuation-machinery overhead.
 
 Last measured on x86_64 (Linux 7.0.3-arch1-1, Rust 1.92.0, OTP 28):
 
@@ -397,6 +414,27 @@ element overhead of atom-interned terms is the correct accounting for
 this shape. The 1 KB and small-term numbers meet the budget
 comfortably. Bulk binary-blob decode throughput would be significantly
 higher since it skips atom allocation entirely.
+
+### Stack-safe encoder comparison
+
+The iterative encoder was compared immediately after the recursive baseline
+on an otherwise quiet Intel Core Ultra 9 285HX host (Linux 7.1.3, Rust
+1.94.0). Both runs used Criterion 0.5.1's optimized benchmark profile, a
+three-second warmup, 100 samples, and an approximately five-second target per
+workload. The recursive run completed before the iterative run began, and
+each used a separate on-disk Cargo target. Criterion extended the iterative
+1 MB measurement to approximately 8.3 seconds to retain all 100 samples.
+
+| Encode workload | Recursive median | Iterative median | Change |
+| --------------- | ---------------- | ---------------- | ------ |
+| leaf (`42`) | 11.810 ns | 11.007 ns | -6.80% |
+| small (`{ok, 42}`) | 21.456 ns | 19.098 ns | -10.99% |
+| 1 KB record | 168.672 ns | 158.836 ns | -5.83% |
+| 1 MB list of `{ok, 42}` tuples | 2.364 ms | 1.606 ms | -32.09% |
+
+These are adjacent comparison medians, not a new cross-platform performance
+contract. They show that removing recursive traversal did not trade stack
+safety for slower ordinary encoding on the covered workloads.
 
 ## Test strategy
 
@@ -429,6 +467,10 @@ higher since it skips atom allocation entirely.
   `Term` layout, compares iterative hashing with the previous derived field
   order, and pins compact Debug output across every variant. Formatter failure
   and alternate-compact behavior are covered explicitly.
+- **Deep-term encode tests.** `tests/encode_stack_safety.rs` pins exact
+  shallow bytes and list-form selection, nested `NEW_FUN_EXT` size
+  patching, 50,000 unary tuples, and 20,000 mixed tuple/list/map/record/fun
+  frames. Deep cases run on a 128 KiB thread stack.
 - **Wide-term continuation tests.** Unit coverage constructs a
   10,000-element tuple, verifies destruction keeps the original child
   allocation, and records that clone, equality, hashing, Debug, and
