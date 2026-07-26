@@ -134,3 +134,56 @@ access:
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
   scripts/test_native_cost_calibration.py
 ```
+
+## First policy review: CRC32 is not an affine-only migration
+
+The first concrete family reviewed for a growing cost model was
+`erlang:crc32/1,2`. It is a useful example of why measured work and scheduler
+policy must remain separate.
+
+At first glance it looks close to ideal: both functions run on a normal
+scheduler, declare an explicit cost of 10, and do work that grows with the
+total byte length of their iodata argument. Restricting evidence inputs to one
+flat binary would give the calibrator an unambiguous byte axis without
+inventing a size measure for nested lists. The public argument is still a raw
+`Term`, rather than a bounded typed codec argument, so the family does not meet
+that preferred admission shape.
+
+The pinned OTP source makes an affine descriptor insufficient:
+
+| Boundary | OTP 29 | DREAM today |
+| --- | --- | --- |
+| Work per reduction | 10 bytes (`BYTES_PER_REDUCTION`) | No byte-based charge |
+| Work per scheduler turn | At most `10 * CONTEXT_REDS` bytes | Flattens and hashes the complete iodata |
+| Remaining input | Traps to `crc32/2` after exhausting the turn | No continuation |
+| Current declared owner | Body and continuation cooperate | Descriptor is recorded as the whole owner |
+
+The exact OTP anchors are
+`erts/emulator/beam/erl_bif_chksum.c::{BYTES_PER_REDUCTION,
+CHUNK_PER_SCHEDULE,do_chksum,crc32_1,crc32_2}`: `do_chksum` returns the
+unprocessed tail, both entry points call `BUMP_REDS(res /
+BYTES_PER_REDUCTION)`, and remaining input causes `BUMP_ALL_REDS` followed by
+a trap to `crc32/2`. DREAM's exact anchors are
+`dreamvm-bif-erlang/src/checksum.rs::{flatten_iodata,bif_crc32_1,bif_crc32_2}`:
+the functions flatten the complete iodata into a `Vec<u8>` and then hash it
+synchronously.
+
+The source annotations omit `charge_owner`, so the macro records
+`DispatchDescriptor`; their explicit `cost = 10` remains authoritative.
+`dreamvm-interp::dispatch_bif` charges that descriptor before calling the body
+and collects any body-reported extra reductions afterward. These CRC32 bodies
+report no extra reductions and return no trap, confirming that the current
+descriptor is the only DREAM charge.
+
+Charging an affine cost before that synchronous DREAM body would improve the
+eventual reduction count but not fairness: one large checksum would still
+occupy the scheduler until flattening and hashing finish. It would also claim
+that the descriptor owns work which OTP assigns to bounded body slices and a
+continuation. The family is therefore rejected as the first affine row.
+
+Reconsider CRC32 only after DREAM has a bounded, resumable iodata traversal and
+checksum continuation. The acceptance oracle should run with one scheduler and
+prove that a continuously runnable heartbeat process makes progress during a
+large checksum, then compare the scheduling/interleaving behavior with the
+pinned OTP release. Result equality and an instruction-count slope are
+necessary supporting evidence, but neither demonstrates preemption.

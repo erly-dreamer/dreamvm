@@ -63,6 +63,13 @@ commitments nor completed work.
   without double-charging descriptor work.
 - [ ] Add digest and entry-level provenance for any future nonempty overlay so
   operators can identify the exact reviewed input that affected construction.
+- [x] Audit `erlang:crc32/1,2` as the first concrete growing family. OTP charges
+  ten bytes per reduction, bounds each scheduler turn, and traps over the
+  remaining iodata. DREAM currently flattens and hashes the whole input
+  synchronously, so an affine descriptor would change accounting without
+  restoring preemption and would assign continuation-owned work to the wrong
+  owner. Defer this family until bounded resumable checksum work and a
+  single-scheduler fairness differential exist.
 - [ ] Audit list, map, ETS, continuation, and other variable-work families
   before nominating the first replacement row.
 
