@@ -18,8 +18,12 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+use crate::native_resource::{
+    ErasedNativeResourceAllocation, NativeResourceAllocationKey, NativeResourceDownJob,
+};
 
 /// Hard correctness bound for resource types owned by one module generation.
 ///
@@ -29,12 +33,12 @@ use std::sync::{Arc, Mutex, Weak};
 /// Rustler compatibility plumbing; native resources use [`crate::Resource<T>`].
 pub const MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION: usize = 1_024;
 
-/// Maximum finalizable Rustler allocations admitted by one VM at once.
+/// Maximum Rustler resource auxiliary reservations admitted by one VM at once.
 ///
-/// Each non-trivial allocation reserves one permit before it becomes
-/// observable. The reservation guarantees its final owner can enqueue without
-/// allocation or failure from `Drop`; the scheduler releases it after running
-/// or safely discarding the finalizer.
+/// Each non-trivial allocation and active process monitor reserves one permit
+/// before it becomes observable. The reservation guarantees final release or
+/// target exit can enqueue without allocation or late failure; the scheduler
+/// releases it after running or safely discarding the callback work.
 pub const MAX_PENDING_NATIVE_RESOURCE_FINALIZERS: usize = 1_048_576;
 
 const RETAINED_NATIVE_RESOURCE_FINALIZER_CAPACITY: usize = 1_024;
@@ -49,6 +53,48 @@ pub type NativeResourceDestructor = fn(
     &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
     NativeResourceTypeLease,
 );
+
+/// Type-erased Rustler process-down callback installed by the compatibility facade.
+///
+/// The allocation remains strongly held by the scheduler job while this
+/// function borrows its value. The retained exact generation lease preserves
+/// callback-time allocation and purge behavior.
+#[doc(hidden)]
+pub type NativeResourceDown = fn(
+    &dyn Any,
+    &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+    NativeResourceTypeLease,
+    erly_symbols::Pid,
+    dreamvm_bif_traits::LocalPidDomain,
+    NativeResourceMonitor,
+);
+
+/// Opaque identity of one active Rustler resource monitor.
+///
+/// Tokens are unique inside one VM domain and retain that domain identity when
+/// copied outside it. Only the resource allocation that created a token can
+/// demonitor it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativeResourceMonitor {
+    domain: u64,
+    serial: u64,
+}
+
+/// VM-wide process-liveness view used by Rustler resource monitors.
+///
+/// The process crate implements this for its shared live-pid set. Binding also
+/// installs the resource domain as an exit listener so registration and target
+/// death share one race protocol without routing synchronous scheduler
+/// commands.
+#[doc(hidden)]
+pub trait NativeResourceProcessLiveness: Send + Sync {
+    /// Whether `pid` still names a live process in this VM.
+    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool;
+
+    /// Install the one resource domain that receives successful removals.
+    fn bind_native_resource_domain(&self, domain: Weak<NativeResourceDomain>);
+}
 
 /// Live scheduling capability available while a native load callback runs.
 ///
@@ -75,7 +121,7 @@ pub struct NativeResourceRegistration {
     registered_name: Option<&'static str>,
     destructor: Option<NativeResourceDestructor>,
     needs_drop: bool,
-    down_callback: bool,
+    down_callback: Option<NativeResourceDown>,
 }
 
 impl std::fmt::Debug for NativeResourceRegistration {
@@ -100,7 +146,7 @@ impl NativeResourceRegistration {
             registered_name: None,
             destructor: None,
             needs_drop: std::mem::needs_drop::<T>(),
-            down_callback: false,
+            down_callback: None,
         }
     }
 
@@ -124,14 +170,13 @@ impl NativeResourceRegistration {
         Self { destructor, ..self }
     }
 
-    /// Record whether the compatibility facade supplies a process-down callback.
+    /// Install the compatibility facade's process-down callback.
     ///
-    /// Registration rejects this callback until DREAM has VM-owned resource
-    /// monitor identity and a scheduler-owned callback environment. A facade
-    /// should set this from its resource trait's explicit callback-presence
-    /// constant rather than infer it from ordinary Rust methods.
+    /// A facade should select this from its resource trait's explicit
+    /// callback-presence constant rather than infer it from ordinary Rust
+    /// methods.
     #[doc(hidden)]
-    pub const fn with_down_callback(self, down_callback: bool) -> Self {
+    pub const fn with_down_callback(self, down_callback: Option<NativeResourceDown>) -> Self {
         Self {
             down_callback,
             ..self
@@ -171,6 +216,12 @@ impl NativeResourceRegistration {
 
     /// Whether this type requested a process-down callback.
     pub const fn has_down_callback(self) -> bool {
+        self.down_callback.is_some()
+    }
+
+    /// Type-erased callback installed for this registration, when any.
+    #[doc(hidden)]
+    pub const fn down_callback(self) -> Option<NativeResourceDown> {
         self.down_callback
     }
 }
@@ -211,11 +262,6 @@ pub enum NativeResourceRegistrationError {
         /// Maximum distinct registration names accepted in one generation.
         limit: usize,
     },
-    /// The facade requested a process-down callback DREAM cannot yet dispatch.
-    UnsupportedDownCallback {
-        /// Resource registration name whose callback cannot be installed.
-        name: &'static str,
-    },
 }
 
 impl std::fmt::Display for NativeResourceRegistrationError {
@@ -228,10 +274,6 @@ impl std::fmt::Display for NativeResourceRegistrationError {
             Self::TooManyTypes { limit } => write!(
                 formatter,
                 "native module generation cannot register more than {limit} resource types"
-            ),
-            Self::UnsupportedDownCallback { name } => write!(
-                formatter,
-                "native resource type {name:?} requests a process-down callback, which is not supported"
             ),
         }
     }
@@ -251,20 +293,70 @@ impl std::error::Error for NativeResourceRegistrationError {}
 /// [`crate::ResourceTypeInfo`].
 #[doc(hidden)]
 pub struct NativeResourceDomain {
+    identity: u64,
     searchable: Mutex<HashMap<(&'static str, &'static str), Weak<NativeResourceSet>>>,
     finalizers: Mutex<NativeResourceFinalizerState>,
     finalizers_pending: AtomicBool,
+    monitors_active: AtomicBool,
 }
+
+static NEXT_NATIVE_RESOURCE_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
 
 impl NativeResourceDomain {
     /// Mint one resource identity domain for a VM owner such as `CodeServer`.
     #[doc(hidden)]
     pub fn new() -> Self {
+        let identity = NEXT_NATIVE_RESOURCE_DOMAIN_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .expect("native resource VM identity exhausted");
         Self {
+            identity,
             searchable: Mutex::new(HashMap::new()),
             finalizers: Mutex::new(NativeResourceFinalizerState::default()),
             finalizers_pending: AtomicBool::new(false),
+            monitors_active: AtomicBool::new(false),
         }
+    }
+
+    /// Bind the VM's shared local-pid identity and liveness view.
+    ///
+    /// Called once during primary scheduler construction. Repeating the bind
+    /// with the same VM handles is harmless; attempting to move a resource
+    /// domain between independently constructed VMs is an invariant violation.
+    #[doc(hidden)]
+    pub fn bind_process_liveness<L>(
+        self: &Arc<Self>,
+        pid_domain: dreamvm_bif_traits::LocalPidDomain,
+        liveness: Arc<L>,
+    ) where
+        L: NativeResourceProcessLiveness + 'static,
+    {
+        let liveness: Arc<dyn NativeResourceProcessLiveness> = liveness;
+        {
+            let mut state = self
+                .finalizers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(bound) = &state.pid_domain {
+                assert!(
+                    bound.same_vm(&pid_domain),
+                    "native resource domain cannot move between local-pid domains"
+                );
+            } else {
+                state.pid_domain = Some(pid_domain);
+            }
+            if let Some(bound) = state.process_liveness.as_ref().and_then(Weak::upgrade) {
+                assert!(
+                    Arc::ptr_eq(&bound, &liveness),
+                    "native resource domain cannot replace its process-liveness view"
+                );
+            } else {
+                state.process_liveness = Some(Arc::downgrade(&liveness));
+            }
+        }
+        liveness.bind_native_resource_domain(Arc::downgrade(self));
     }
 
     /// Attach one scheduler capable of running destructor auxiliary work.
@@ -323,6 +415,8 @@ impl NativeResourceDomain {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.lifecycle == NativeResourceDomainLifecycle::Running {
             state.lifecycle = NativeResourceDomainLifecycle::Stopping;
+            cancel_all_monitors_locked(&mut state);
+            self.monitors_active.store(false, Ordering::Release);
         }
         notify_one(&mut state);
     }
@@ -459,9 +553,178 @@ impl NativeResourceDomain {
             job.fallback_drop();
             return;
         }
-        state.queue.push_back(job);
+        state.queue.push_back(NativeResourceAuxJob::Finalizer(job));
         self.finalizers_pending.store(true, Ordering::Release);
         notify_one(&mut state);
+    }
+
+    pub(crate) fn monitor_process(
+        &self,
+        allocation: &Arc<dyn ErasedNativeResourceAllocation>,
+        pid: erly_symbols::Pid,
+        pid_domain: &dreamvm_bif_traits::LocalPidDomain,
+    ) -> Option<NativeResourceMonitor> {
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.lifecycle != NativeResourceDomainLifecycle::Running || state.schedulers == 0 {
+            return None;
+        }
+        let bound_domain = state.pid_domain.as_ref()?;
+        if !bound_domain.same_vm(pid_domain) {
+            return None;
+        }
+        let liveness = state.process_liveness.as_ref()?.upgrade()?;
+        allocation.lease().registration.down_callback()?;
+
+        let serial = state.next_monitor;
+        let next_monitor = serial.checked_add(1)?;
+        let monitor = NativeResourceMonitor {
+            domain: self.identity,
+            serial,
+        };
+        if reserve_finalizer_locked(&mut state).is_err() {
+            return None;
+        }
+        if reserve_monitor_indexes_locked(&mut state, allocation.allocation_key(), &pid).is_err() {
+            release_reservation_locked(&mut state);
+            return None;
+        }
+        state.next_monitor = next_monitor;
+        state.monitors.insert(
+            monitor,
+            NativeResourceMonitorEntry {
+                allocation: Arc::downgrade(allocation),
+                allocation_key: allocation.allocation_key(),
+                target: pid.clone(),
+                pid_domain: pid_domain.clone(),
+            },
+        );
+        state
+            .by_target
+            .entry(pid.clone())
+            .or_default()
+            .push(monitor);
+        state
+            .by_allocation
+            .entry(allocation.allocation_key())
+            .or_default()
+            .push(monitor);
+        // Publish before the liveness read. If target exit removed the pid
+        // after this registration entered the domain, its fast path must wait
+        // for the domain lock and observe either this monitor or its rollback.
+        self.monitors_active.store(true, Ordering::Release);
+
+        // This read is the registration linearization point. Process exit
+        // removes the pid from the same shared live set before entering this
+        // domain. Holding the domain lock here means a dead-before-registration
+        // target rolls back and returns failure, while a successful observation
+        // guarantees a later exit finds the monitor.
+        if !liveness.is_process_alive(&pid) {
+            remove_monitor_locked(&mut state, monitor);
+            self.monitors_active
+                .store(!state.monitors.is_empty(), Ordering::Release);
+            return None;
+        }
+        Some(monitor)
+    }
+
+    pub(crate) fn demonitor_process(
+        &self,
+        allocation: NativeResourceAllocationKey,
+        monitor: NativeResourceMonitor,
+        caller_domain: Option<&dreamvm_bif_traits::LocalPidDomain>,
+    ) -> bool {
+        if monitor.domain != self.identity {
+            return false;
+        }
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if caller_domain.is_some_and(|caller| {
+            !state
+                .pid_domain
+                .as_ref()
+                .is_some_and(|bound| bound.same_vm(caller))
+        }) {
+            return false;
+        }
+        if !state
+            .monitors
+            .get(&monitor)
+            .is_some_and(|entry| entry.allocation_key == allocation)
+        {
+            return false;
+        }
+        remove_monitor_locked(&mut state, monitor);
+        self.monitors_active
+            .store(!state.monitors.is_empty(), Ordering::Release);
+        true
+    }
+
+    pub(crate) fn cancel_allocation_monitors(&self, allocation: NativeResourceAllocationKey) {
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let monitors = state.by_allocation.remove(&allocation).unwrap_or_default();
+        for monitor in monitors {
+            let Some(entry) = state.monitors.remove(&monitor) else {
+                continue;
+            };
+            remove_monitor_from_target_locked(&mut state, &entry.target, monitor);
+            release_reservation_locked(&mut state);
+        }
+        self.monitors_active
+            .store(!state.monitors.is_empty(), Ordering::Release);
+    }
+
+    /// Notify resource monitors that a local target has left the VM live set.
+    ///
+    /// The live-set hook calls this only after a successful removal. A weak
+    /// allocation that can still be upgraded becomes a strong borrowed callback
+    /// job; if final allocation drop already won, the monitor is silently
+    /// removed, matching ERTS's destructor-vs-exit race.
+    #[doc(hidden)]
+    pub fn process_exited(&self, pid: &erly_symbols::Pid) {
+        if !self.monitors_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self
+            .finalizers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let monitors = state.by_target.remove(pid).unwrap_or_default();
+        let mut queued = false;
+        for monitor in monitors {
+            let Some(entry) = state.monitors.remove(&monitor) else {
+                continue;
+            };
+            remove_monitor_from_allocation_locked(&mut state, entry.allocation_key, monitor);
+            if state.lifecycle == NativeResourceDomainLifecycle::Running
+                && let Some(allocation) = entry.allocation.upgrade()
+            {
+                state
+                    .queue
+                    .push_back(NativeResourceAuxJob::Down(NativeResourceDownJob::new(
+                        allocation,
+                        entry.target,
+                        entry.pid_domain,
+                        monitor,
+                    )));
+                queued = true;
+            } else {
+                release_reservation_locked(&mut state);
+            }
+        }
+        if queued {
+            self.finalizers_pending.store(true, Ordering::Release);
+            notify_one(&mut state);
+        }
+        self.monitors_active
+            .store(!state.monitors.is_empty(), Ordering::Release);
     }
 }
 
@@ -477,6 +740,7 @@ impl std::fmt::Debug for NativeResourceDomain {
             .field("schedulers", &state.schedulers)
             .field("queued_finalizers", &state.queue.len())
             .field("finalizer_reservations", &state.reservations)
+            .field("active_monitors", &state.monitors.len())
             .finish_non_exhaustive()
     }
 }
@@ -494,7 +758,13 @@ struct NativeResourceFinalizerState {
     schedulers: usize,
     primary_attached: bool,
     reservations: usize,
-    queue: VecDeque<NativeResourceFinalizer>,
+    queue: VecDeque<NativeResourceAuxJob>,
+    pid_domain: Option<dreamvm_bif_traits::LocalPidDomain>,
+    process_liveness: Option<Weak<dyn NativeResourceProcessLiveness>>,
+    monitors: HashMap<NativeResourceMonitor, NativeResourceMonitorEntry>,
+    by_target: HashMap<erly_symbols::Pid, Vec<NativeResourceMonitor>>,
+    by_allocation: HashMap<NativeResourceAllocationKey, Vec<NativeResourceMonitor>>,
+    next_monitor: u64,
     notifiers: Vec<(u64, Weak<tokio::sync::Notify>)>,
     next_notifier: usize,
     next_attachment: u64,
@@ -508,11 +778,142 @@ impl Default for NativeResourceFinalizerState {
             primary_attached: false,
             reservations: 0,
             queue: VecDeque::new(),
+            pid_domain: None,
+            process_liveness: None,
+            monitors: HashMap::new(),
+            by_target: HashMap::new(),
+            by_allocation: HashMap::new(),
+            next_monitor: 1,
             notifiers: Vec::new(),
             next_notifier: 0,
             next_attachment: 1,
         }
     }
+}
+
+struct NativeResourceMonitorEntry {
+    allocation: Weak<dyn ErasedNativeResourceAllocation>,
+    allocation_key: NativeResourceAllocationKey,
+    target: erly_symbols::Pid,
+    pid_domain: dreamvm_bif_traits::LocalPidDomain,
+}
+
+enum NativeResourceAuxJob {
+    Finalizer(NativeResourceFinalizer),
+    Down(NativeResourceDownJob),
+}
+
+impl NativeResourceAuxJob {
+    fn run(self, env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv) {
+        match self {
+            Self::Finalizer(job) => job.run(env),
+            Self::Down(job) => job.run(env),
+        }
+    }
+
+    fn fallback_drop(self) {
+        match self {
+            Self::Finalizer(job) => job.fallback_drop(),
+            Self::Down(job) => drop(job),
+        }
+    }
+}
+
+fn reserve_monitor_indexes_locked(
+    state: &mut NativeResourceFinalizerState,
+    allocation: NativeResourceAllocationKey,
+    target: &erly_symbols::Pid,
+) -> Result<(), NativeResourceFinalizerAdmissionError> {
+    state
+        .monitors
+        .try_reserve(1)
+        .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)?;
+    if !state.by_target.contains_key(target) {
+        state
+            .by_target
+            .try_reserve(1)
+            .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)?;
+    }
+    state
+        .by_target
+        .entry(target.clone())
+        .or_default()
+        .try_reserve(1)
+        .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)?;
+    if !state.by_allocation.contains_key(&allocation) {
+        state
+            .by_allocation
+            .try_reserve(1)
+            .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)?;
+    }
+    state
+        .by_allocation
+        .entry(allocation)
+        .or_default()
+        .try_reserve(1)
+        .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)
+}
+
+fn remove_monitor_locked(state: &mut NativeResourceFinalizerState, monitor: NativeResourceMonitor) {
+    let Some(entry) = state.monitors.remove(&monitor) else {
+        return;
+    };
+    remove_monitor_from_target_locked(state, &entry.target, monitor);
+    remove_monitor_from_allocation_locked(state, entry.allocation_key, monitor);
+    release_reservation_locked(state);
+}
+
+fn remove_monitor_from_target_locked(
+    state: &mut NativeResourceFinalizerState,
+    target: &erly_symbols::Pid,
+    monitor: NativeResourceMonitor,
+) {
+    let remove_key = if let Some(monitors) = state.by_target.get_mut(target) {
+        monitors.retain(|candidate| *candidate != monitor);
+        monitors.is_empty()
+    } else {
+        false
+    };
+    if remove_key {
+        state.by_target.remove(target);
+    }
+}
+
+fn remove_monitor_from_allocation_locked(
+    state: &mut NativeResourceFinalizerState,
+    allocation: NativeResourceAllocationKey,
+    monitor: NativeResourceMonitor,
+) {
+    let remove_key = if let Some(monitors) = state.by_allocation.get_mut(&allocation) {
+        monitors.retain(|candidate| *candidate != monitor);
+        monitors.is_empty()
+    } else {
+        false
+    };
+    if remove_key {
+        state.by_allocation.remove(&allocation);
+    }
+}
+
+fn release_reservation_locked(state: &mut NativeResourceFinalizerState) {
+    state.reservations = state
+        .reservations
+        .checked_sub(1)
+        .expect("native resource monitor must own a scheduler-queue reservation");
+    release_idle_queue_storage(state);
+    finish_stopped_if_ready(state);
+}
+
+fn cancel_all_monitors_locked(state: &mut NativeResourceFinalizerState) {
+    let count = state.monitors.len();
+    state.monitors.clear();
+    state.by_target.clear();
+    state.by_allocation.clear();
+    state.reservations = state
+        .reservations
+        .checked_sub(count)
+        .expect("active native resource monitors must own queue reservations");
+    release_idle_queue_storage(state);
 }
 
 fn notify_one(state: &mut NativeResourceFinalizerState) {
@@ -589,6 +990,8 @@ impl Drop for NativeResourceSchedulerLease {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.primary && state.lifecycle == NativeResourceDomainLifecycle::Running {
                 state.lifecycle = NativeResourceDomainLifecycle::Stopping;
+                cancel_all_monitors_locked(&mut state);
+                self.domain.monitors_active.store(false, Ordering::Release);
             }
             if self.primary {
                 state.primary_attached = false;
@@ -606,6 +1009,8 @@ impl Drop for NativeResourceSchedulerLease {
                 .checked_sub(1)
                 .expect("native resource scheduler lease must be attached");
             if state.schedulers == 0 {
+                cancel_all_monitors_locked(&mut state);
+                self.domain.monitors_active.store(false, Ordering::Release);
                 std::mem::swap(&mut fallback, &mut state.queue);
                 self.domain
                     .finalizers_pending
@@ -1027,6 +1432,10 @@ impl NativeResourceTypeLease {
     pub(crate) fn has_custom_destructor(&self) -> bool {
         self.registration.has_custom_destructor()
     }
+
+    pub(crate) fn down_callback(&self) -> Option<NativeResourceDown> {
+        self.registration.down_callback()
+    }
 }
 
 impl std::fmt::Debug for NativeResourceTypeLease {
@@ -1079,9 +1488,6 @@ impl NativeResourceTransaction {
         registration: NativeResourceRegistration,
     ) -> Result<(), NativeResourceRegistrationError> {
         let name = registration.name();
-        if registration.has_down_callback() {
-            return Err(NativeResourceRegistrationError::UnsupportedDownCallback { name });
-        }
         if let Some(existing) = self.staged.by_name.get(name).copied() {
             return if existing.type_id() == registration.type_id() {
                 // Repeating an earlier name after registering the same Rust
@@ -1227,13 +1633,22 @@ mod tests {
     }
 
     #[test]
-    fn callback_registration_is_admitted_while_down_remains_a_typed_veto() {
+    fn destructor_and_down_callback_registration_are_admitted() {
         fn destructor(
             value: Box<dyn Any + Send>,
             _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
             _lease: NativeResourceTypeLease,
         ) {
             drop(value);
+        }
+        fn down(
+            _value: &dyn Any,
+            _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+            _lease: NativeResourceTypeLease,
+            _pid: erly_symbols::Pid,
+            _pid_domain: dreamvm_bif_traits::LocalPidDomain,
+            _monitor: NativeResourceMonitor,
+        ) {
         }
 
         let mut transaction = NativeResourceTransaction::new("module", "crate");
@@ -1250,22 +1665,16 @@ mod tests {
         );
 
         let mut transaction = NativeResourceTransaction::new("module", "crate");
-        assert_eq!(
-            transaction.register(
+        transaction
+            .register(
                 NativeResourceRegistration::new::<First>()
                     .with_name("down-resource")
-                    .with_down_callback(true)
-            ),
-            Err(NativeResourceRegistrationError::UnsupportedDownCallback {
-                name: "down-resource"
-            })
-        );
-        transaction
-            .register(NativeResourceRegistration::new::<Second>().with_name("down-resource"))
-            .expect("a rejected down declaration must not reserve its name");
+                    .with_down_callback(Some(down)),
+            )
+            .expect("scheduler-owned process-down callbacks are supported");
         assert_eq!(
             transaction.finish().type_id_for_name("down-resource"),
-            Some(TypeId::of::<Second>())
+            Some(TypeId::of::<First>())
         );
     }
 

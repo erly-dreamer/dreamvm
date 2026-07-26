@@ -1258,6 +1258,10 @@ impl Scheduler {
         ));
         let slot_context_cache = SlotContextCache::new(&env);
         let native_resource_domain = env.code_server.lock().unwrap().native_resource_domain();
+        native_resource_domain.bind_process_liveness(
+            kernel.table.local_pid_domain(),
+            kernel.table.live_set_handle(),
+        );
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
@@ -3958,7 +3962,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
 
     use super::*;
     use dreamvm_atom_table::AtomTable;
@@ -3992,6 +3996,77 @@ mod tests {
             .callbacks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         drop(value);
+    }
+
+    struct SchedulerDownProbe {
+        callbacks: Arc<AtomicUsize>,
+        targets: Arc<Mutex<Vec<erly_symbols::Pid>>>,
+    }
+
+    fn scheduler_down_probe(
+        value: &dyn std::any::Any,
+        _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        _lease: dreamvm_resources::NativeResourceTypeLease,
+        pid: erly_symbols::Pid,
+        _pid_domain: dreamvm_bif_traits::LocalPidDomain,
+        _monitor: dreamvm_resources::NativeResourceMonitor,
+    ) {
+        let value = value.downcast_ref::<SchedulerDownProbe>().unwrap();
+        value
+            .callbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        value.targets.lock().unwrap().push(pid);
+    }
+
+    #[test]
+    fn sibling_process_exit_queues_resource_down_on_shared_vm_domain() {
+        let mut primary = make_scheduler_with_atom_table(AtomTable::default());
+        let mut sibling = primary.new_sibling(SchedulerId(2));
+        let target = sibling
+            .process_table_mut()
+            .spawn(dreamvm_process::SpawnOpts::default());
+        let domain = primary.native_resource_domain();
+        let mut transaction =
+            dreamvm_resources::NativeResourceTransaction::new("down_module", "test");
+        transaction
+            .register(
+                dreamvm_resources::NativeResourceRegistration::new::<SchedulerDownProbe>()
+                    .with_name("scheduler-down-probe")
+                    .with_down_callback(Some(scheduler_down_probe)),
+            )
+            .unwrap();
+        let set = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::clone(&domain), "down_module"),
+        );
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let resource = dreamvm_resources::NativeResourceArc::new(
+            SchedulerDownProbe {
+                callbacks: Arc::clone(&callbacks),
+                targets: Arc::clone(&targets),
+            },
+            set.lease_for::<SchedulerDownProbe>().unwrap(),
+            dreamvm_term::Ref::new(
+                erly_symbols::Ref::new(
+                    erly_symbols::Atom::known("nonode@nohost"),
+                    0,
+                    &[2, 0, 0],
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let _monitor = resource
+            .monitor_process(target.clone(), &primary.process_table().local_pid_domain())
+            .unwrap();
+
+        sibling.terminate_process(&target, dreamvm_process::ExitReason::Normal);
+        assert!(domain.has_pending_finalizers());
+        let _ = primary.run_one();
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(&*targets.lock().unwrap(), &[target]);
     }
 
     #[test]

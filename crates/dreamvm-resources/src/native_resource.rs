@@ -23,14 +23,18 @@ use std::sync::Arc;
 use crate::native_panic::CaughtDispatch;
 use crate::native_registration::{
     NativeResourceFinalizer, NativeResourceFinalizerAdmissionError, NativeResourceFinalizerPermit,
-    NativeResourceTypeLease,
+    NativeResourceMonitor, NativeResourceTypeLease,
 };
 
-trait ErasedNativeResourceAllocation: Send + Sync {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NativeResourceAllocationKey(usize);
+
+pub(crate) trait ErasedNativeResourceAllocation: Send + Sync {
     fn lease(&self) -> &NativeResourceTypeLease;
     fn reference(&self) -> &dreamvm_term::Ref;
     fn value(&self) -> &dyn std::any::Any;
     fn value_type_id(&self) -> TypeId;
+    fn allocation_key(&self) -> NativeResourceAllocationKey;
 }
 
 struct NativeResourceAllocation<T: Send + Sync + 'static> {
@@ -62,10 +66,23 @@ impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResource
     fn value_type_id(&self) -> TypeId {
         TypeId::of::<T>()
     }
+
+    fn allocation_key(&self) -> NativeResourceAllocationKey {
+        NativeResourceAllocationKey(self as *const Self as usize)
+    }
 }
 
 impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
     fn drop(&mut self) {
+        // Once Arc's strong count reaches zero, a racing target exit can no
+        // longer upgrade this allocation's monitor weak pointer. Remove every
+        // still-active monitor before transferring the payload to its
+        // destructor; an already-queued down job necessarily owns a strong Arc
+        // and therefore prevents this Drop from starting.
+        self.lease
+            .domain()
+            .cancel_allocation_monitors(NativeResourceAllocationKey(self as *const Self as usize));
+
         let value = self
             .value
             .take()
@@ -82,6 +99,51 @@ impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
                 std::mem::forget(payload);
             }
+        }
+    }
+}
+
+pub(crate) struct NativeResourceDownJob {
+    allocation: Arc<dyn ErasedNativeResourceAllocation>,
+    target: erly_symbols::Pid,
+    pid_domain: dreamvm_bif_traits::LocalPidDomain,
+    monitor: NativeResourceMonitor,
+}
+
+impl NativeResourceDownJob {
+    pub(crate) fn new(
+        allocation: Arc<dyn ErasedNativeResourceAllocation>,
+        target: erly_symbols::Pid,
+        pid_domain: dreamvm_bif_traits::LocalPidDomain,
+        monitor: NativeResourceMonitor,
+    ) -> Self {
+        Self {
+            allocation,
+            target,
+            pid_domain,
+            monitor,
+        }
+    }
+
+    pub(crate) fn run(self, env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv) {
+        let callback = self
+            .allocation
+            .lease()
+            .down_callback()
+            .expect("a queued native resource monitor must retain its down callback");
+        let lease = self.allocation.lease().clone();
+        let _caught_dispatch = CaughtDispatch::new();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            callback(
+                self.allocation.value(),
+                env,
+                lease,
+                self.target,
+                self.pid_domain,
+                self.monitor,
+            );
+        })) {
+            std::mem::forget(payload);
         }
     }
 }
@@ -307,6 +369,33 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     /// Whether this typed handle and an erased handle own the same allocation.
     pub fn same_erased_allocation(&self, other: &ErasedNativeResource) -> bool {
         Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+
+    /// Monitor one live local process from this resource allocation.
+    #[doc(hidden)]
+    pub fn monitor_process(
+        &self,
+        pid: erly_symbols::Pid,
+        pid_domain: &dreamvm_bif_traits::LocalPidDomain,
+    ) -> Option<NativeResourceMonitor> {
+        self.allocation
+            .lease()
+            .domain()
+            .monitor_process(&self.allocation, pid, pid_domain)
+    }
+
+    /// Remove one exact monitor created by this resource allocation.
+    #[doc(hidden)]
+    pub fn demonitor_process(
+        &self,
+        monitor: NativeResourceMonitor,
+        caller_domain: Option<&dreamvm_bif_traits::LocalPidDomain>,
+    ) -> bool {
+        self.allocation.lease().domain().demonitor_process(
+            self.allocation.allocation_key(),
+            monitor,
+            caller_domain,
+        )
     }
 }
 

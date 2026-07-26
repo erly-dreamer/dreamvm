@@ -8533,7 +8533,7 @@ impl ProcessTable {
             // See `exit_process`: this lock pairing closes the registration vs
             // exit race. Halt does not deliver DOWN, so dropping these senders
             // makes callers observe VM closure instead of a fabricated reason.
-            self.live_set.remove(pid);
+            self.live_set.remove_for_vm_halt(pid);
             callers
         };
         drop(abandoned_callers);

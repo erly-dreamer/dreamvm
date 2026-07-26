@@ -4,8 +4,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_resources::{
-    NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceRegistrationError,
-    NativeResourceTransaction,
+    NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceTransaction,
 };
 
 struct AutomaticDestructor(Arc<Mutex<Vec<&'static str>>>);
@@ -720,34 +719,24 @@ fn automatic_registration_propagates_callbacks_and_explicit_false_wins() {
     transaction
         .register(destructor)
         .expect("custom destructors use scheduler-owned finalization");
-    assert_eq!(
-        transaction.register(down),
-        Err(NativeResourceRegistrationError::UnsupportedDownCallback {
-            name: "automatic-down",
-        })
-    );
+    transaction
+        .register(down)
+        .expect("process-down callbacks use scheduler-owned auxiliary work");
     transaction
         .register(disabled)
         .expect("explicit false callback constants must permit registration");
 
     // `register_collected` is the exact automatic-registration seam used by
-    // runtime code loading. That composition branches on this `Err` before it
-    // reads or invokes the optional callback, then finalizes the attempt with
-    // no resource set. Keep the callback metadata proof here rather than
-    // duplicating the interpreter's load_nif harness in the facade crate.
+    // runtime code loading. The callback-bearing row must commit alongside
+    // callback-free types in the same generation.
     let mut collected =
         NativeResourceTransaction::new(__DREAM_RUSTLER_MODULE, env!("CARGO_PKG_NAME"));
-    assert!(matches!(
-        collected.register_collected(),
-        Err(NativeResourceRegistrationError::UnsupportedDownCallback {
-            name: "automatic-down",
-        })
-    ));
-
-    let mut retry = NativeResourceTransaction::new("module", "owner");
-    retry
-        .register(disabled)
-        .expect("a failed automatic collection must not poison a fresh callback-free attempt");
+    collected
+        .register_collected()
+        .expect("automatic down registration must commit");
+    let collected = collected.finish();
+    assert!(collected.contains_name("automatic-down"));
+    assert!(collected.contains_name("automatic-destructor"));
 }
 
 #[derive(Default)]
@@ -844,7 +833,7 @@ impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
 }
 
 #[test]
-fn manual_registration_accepts_destructor_but_rejects_down_without_poisoning_retry() {
+fn manual_registration_accepts_destructor_down_and_drop_only_types() {
     assert!(std::mem::needs_drop::<ManualPlain>());
     let callback_errors_seen = Cell::new(0);
     let mut transaction = NativeResourceTransaction::new("module", "owner");
@@ -864,10 +853,10 @@ fn manual_registration_accepts_destructor_but_rejects_down_without_poisoning_ret
         },
     );
 
-    assert_eq!(callback_errors_seen.get(), 1);
+    assert_eq!(callback_errors_seen.get(), 0);
     assert!(loaded);
     let registered = transaction.finish();
     assert!(registered.contains_name(std::any::type_name::<ManualDestructor>()));
-    assert!(!registered.contains_name(std::any::type_name::<ManualDown>()));
+    assert!(registered.contains_name(std::any::type_name::<ManualDown>()));
     assert!(registered.contains_name(std::any::type_name::<ManualPlain>()));
 }

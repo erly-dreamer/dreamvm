@@ -176,9 +176,10 @@ pub use native_panic::{
 pub use native_registration::{
     MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, MAX_PENDING_NATIVE_RESOURCE_FINALIZERS,
     NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceDestructor, NativeResourceDomain,
-    NativeResourceOpenError, NativeResourceOpenMode, NativeResourceRegistration,
-    NativeResourceRegistrationError, NativeResourceSchedulerLease, NativeResourceSet,
-    NativeResourceTransaction, NativeResourceTypeLease,
+    NativeResourceDown, NativeResourceMonitor, NativeResourceOpenError, NativeResourceOpenMode,
+    NativeResourceProcessLiveness, NativeResourceRegistration, NativeResourceRegistrationError,
+    NativeResourceSchedulerLease, NativeResourceSet, NativeResourceTransaction,
+    NativeResourceTypeLease,
 };
 /// Rustler `ResourceArc` compatibility handles.
 ///

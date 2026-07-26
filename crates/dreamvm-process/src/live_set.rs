@@ -14,7 +14,7 @@
 //! barrier.
 
 use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use erly_symbols::Pid as ErlPid;
 
@@ -55,6 +55,7 @@ pub fn new_shared() -> SharedLiveSet {
 #[derive(Debug)]
 pub struct LiveSet {
     shards: [RwLock<HashSet<ErlPid>>; NUM_SHARDS],
+    native_resource_domain: OnceLock<Arc<dreamvm_resources::NativeResourceDomain>>,
 }
 
 impl LiveSet {
@@ -62,6 +63,7 @@ impl LiveSet {
     pub fn new() -> Self {
         Self {
             shards: core::array::from_fn(|_| RwLock::new(HashSet::new())),
+            native_resource_domain: OnceLock::new(),
         }
     }
 
@@ -79,6 +81,22 @@ impl LiveSet {
     /// Returns whether the pid was present (test/introspection helper). Locks
     /// only `pid`'s shard.
     pub fn remove(&self, pid: &ErlPid) -> bool {
+        let removed = self.remove_membership(pid);
+        if removed && let Some(domain) = self.native_resource_domain.get() {
+            domain.process_exited(pid);
+        }
+        removed
+    }
+
+    /// Remove a pid during VM halt without dispatching resource callbacks.
+    ///
+    /// `erlang:halt` bypasses ordinary process-exit signaling. Resource-domain
+    /// shutdown subsequently cancels the still-active monitors.
+    pub(crate) fn remove_for_vm_halt(&self, pid: &ErlPid) -> bool {
+        self.remove_membership(pid)
+    }
+
+    fn remove_membership(&self, pid: &ErlPid) -> bool {
         let idx = shard_of(pid);
         self.shards[idx]
             .write()
@@ -138,6 +156,28 @@ impl LiveSet {
     #[doc(hidden)]
     /// The shard count (test/introspection helper for the sharding invariant).
     pub const NUM_SHARDS: usize = NUM_SHARDS;
+}
+
+impl dreamvm_resources::NativeResourceProcessLiveness for LiveSet {
+    fn is_process_alive(&self, pid: &ErlPid) -> bool {
+        self.contains(pid)
+    }
+
+    fn bind_native_resource_domain(&self, domain: Weak<dreamvm_resources::NativeResourceDomain>) {
+        let domain = domain
+            .upgrade()
+            .expect("a VM live set cannot bind a dropped native resource domain");
+        if let Err(candidate) = self.native_resource_domain.set(domain) {
+            let existing = self
+                .native_resource_domain
+                .get()
+                .expect("a successfully bound VM live set must retain its resource domain");
+            assert!(
+                Arc::ptr_eq(existing, &candidate),
+                "one VM live set cannot notify multiple native resource domains"
+            );
+        }
+    }
 }
 
 impl Default for LiveSet {

@@ -9,7 +9,7 @@ use dreamvm_resources::{
 };
 use dreamvm_term::{MagicPayload, Term as RawTerm};
 
-use crate::{Decoder, Encoder, Env, Error, NifResult, Resource, Term};
+use crate::{Decoder, Encoder, Env, Error, LocalPid, Monitor, NifResult, Resource, Term};
 
 /// A shared Rust resource that can also be owned by BEAM terms.
 ///
@@ -112,6 +112,58 @@ where
             ),
         )
     }
+
+    /// Monitor one live local process on behalf of this resource.
+    ///
+    /// Scheduler-thread calls require `Some(env)` and off-scheduler calls
+    /// require `None`, matching Rustler. A dead target, foreign-VM pid, missing
+    /// `Resource::down` callback, stopping VM, or exhausted monitor admission
+    /// returns `None`.
+    pub fn monitor(&self, caller_env: Option<Env<'_>>, pid: &LocalPid) -> Option<Monitor> {
+        if !T::IMPLEMENTS_DOWN {
+            return None;
+        }
+        if dreamvm_bif_traits::scheduler_thread::is_scheduler_thread() {
+            let env = caller_env
+                .expect("rustler::ResourceArc::monitor requires Some(env) on a scheduler thread");
+            if !env.pid().belongs_to(&pid.1) {
+                return None;
+            }
+        } else {
+            assert!(
+                caller_env.is_none(),
+                "rustler::ResourceArc::monitor requires None off scheduler threads"
+            );
+        }
+        self.allocation
+            .monitor_process(pid.0.clone(), &pid.1)
+            .map(Monitor::from_native)
+    }
+
+    /// Remove one exact monitor created by this resource.
+    ///
+    /// Returns `true` only once. Tokens from another resource or VM, tokens
+    /// already claimed by process exit, and repeated demonitor calls return
+    /// `false`.
+    pub fn demonitor(&self, caller_env: Option<Env<'_>>, monitor: &Monitor) -> bool {
+        if !T::IMPLEMENTS_DOWN {
+            return false;
+        }
+        let caller_domain = if dreamvm_bif_traits::scheduler_thread::is_scheduler_thread() {
+            let env = caller_env
+                .expect("rustler::ResourceArc::demonitor requires Some(env) on a scheduler thread");
+            let caller = env.pid();
+            Some(caller.1)
+        } else {
+            assert!(
+                caller_env.is_none(),
+                "rustler::ResourceArc::demonitor requires None off scheduler threads"
+            );
+            None
+        };
+        self.allocation
+            .demonitor_process(monitor.inner, caller_domain.as_ref())
+    }
 }
 
 impl<T> Deref for ResourceArc<T>
@@ -203,13 +255,15 @@ struct NativeResourceTermOwner(ErasedNativeResource);
 mod tests {
     use std::any::Any;
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, Weak};
 
     use dreamvm_resources::{
-        NativeResourceDomain, NativeResourceRegistration, NativeResourceSet,
-        NativeResourceTransaction, with_loaded_resource_call,
+        NativeResourceDomain, NativeResourceProcessLiveness, NativeResourceRegistration,
+        NativeResourceSet, NativeResourceTransaction, with_loaded_resource_call,
     };
 
     use super::*;
@@ -243,6 +297,216 @@ mod tests {
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct DownProbe {
+        calls: Arc<Mutex<Vec<(LocalPid, Monitor)>>>,
+        value: AtomicUsize,
+        panic: bool,
+    }
+
+    impl Resource for DownProbe {
+        const IMPLEMENTS_DOWN: bool = true;
+
+        fn down<'a>(&'a self, env: Env<'a>, pid: LocalPid, monitor: Monitor) {
+            assert!(dreamvm_bif_traits::scheduler_thread::is_scheduler_thread());
+            let _ = env.make_ref();
+            assert!(!pid.is_alive(env), "down target must already be dead");
+            self.value.fetch_add(1, Ordering::SeqCst);
+            self.calls.lock().unwrap().push((pid, monitor));
+            assert!(!self.panic, "down callback panic");
+        }
+    }
+
+    struct MonitorLiveness {
+        live: Mutex<HashSet<erly_symbols::Pid>>,
+        domain: Mutex<Option<Weak<NativeResourceDomain>>>,
+    }
+
+    impl MonitorLiveness {
+        fn new() -> Self {
+            Self {
+                live: Mutex::new(HashSet::new()),
+                domain: Mutex::new(None),
+            }
+        }
+
+        fn insert(&self, pid: erly_symbols::Pid) {
+            self.live.lock().unwrap().insert(pid);
+        }
+
+        fn exit(&self, pid: &erly_symbols::Pid) {
+            if !self.live.lock().unwrap().remove(pid) {
+                return;
+            }
+            let domain = self.domain.lock().unwrap().as_ref().and_then(Weak::upgrade);
+            if let Some(domain) = domain {
+                domain.process_exited(pid);
+            }
+        }
+    }
+
+    impl dreamvm_resources::NativeResourceProcessLiveness for MonitorLiveness {
+        fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+            self.live.lock().unwrap().contains(pid)
+        }
+
+        fn bind_native_resource_domain(&self, domain: Weak<NativeResourceDomain>) {
+            *self.domain.lock().unwrap() = Some(domain);
+        }
+    }
+
+    struct MonitorCallbackEnv {
+        atoms: dreamvm_atom_table::AtomTable,
+        pid_domain: dreamvm_bif_traits::LocalPidDomain,
+        node: erly_symbols::Atom,
+        liveness: Arc<MonitorLiveness>,
+    }
+
+    impl dreamvm_bif_traits::NifReferenceMint for MonitorCallbackEnv {
+        fn make_ref(&mut self) -> erly_symbols::Ref {
+            erly_symbols::Ref::new(self.node.clone(), 0, &[91, 0, 0]).unwrap()
+        }
+    }
+
+    impl dreamvm_bif_traits::NifExternalTermDecoder for MonitorCallbackEnv {
+        fn decode_nif_external_term(
+            &mut self,
+            _data: &[u8],
+            _safe: bool,
+        ) -> Option<(RawTerm, usize)> {
+            None
+        }
+    }
+
+    impl dreamvm_bif_traits::NifResourceCallbackEnv for MonitorCallbackEnv {
+        fn local_node(&self) -> erly_symbols::Atom {
+            self.node.clone()
+        }
+
+        fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+            self.pid_domain.clone()
+        }
+
+        fn intern_atom(&mut self, name: &str) -> Result<RawTerm, dreamvm_error::Exception> {
+            self.atoms
+                .intern(name)
+                .map(RawTerm::atom_indexed)
+                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+        }
+
+        fn intern_atom_latin1(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+            self.atoms
+                .intern_latin1(bytes)
+                .map(|atom| atom.atom().clone())
+                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+        }
+
+        fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+            self.atoms
+                .existing_latin1(bytes)
+                .map(|atom| atom.atom().clone())
+        }
+
+        fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+            (pid.node() == &self.node).then(|| pid.clone())
+        }
+
+        fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+            self.liveness.is_process_alive(pid)
+        }
+
+        fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+            None
+        }
+
+        fn nif_send(&mut self, _target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
+            false
+        }
+    }
+
+    struct MonitorHarness {
+        domain: Arc<NativeResourceDomain>,
+        _scheduler: dreamvm_resources::NativeResourceSchedulerLease,
+        liveness: Arc<MonitorLiveness>,
+        pid_domain: dreamvm_bif_traits::LocalPidDomain,
+        node: erly_symbols::Atom,
+        set: Arc<NativeResourceSet>,
+        call: LoadedResourceCallCapability,
+    }
+
+    impl MonitorHarness {
+        fn new(module: &'static str) -> Self {
+            let domain = Arc::new(NativeResourceDomain::new());
+            let liveness = Arc::new(MonitorLiveness::new());
+            let pid_domain = dreamvm_bif_traits::LocalPidDomain::new();
+            let node = erly_symbols::Atom::known("resource-monitors@localhost");
+            domain.bind_process_liveness(pid_domain.clone(), Arc::clone(&liveness));
+            let scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+            let mut transaction = NativeResourceTransaction::new(module, "resource-tests");
+            transaction
+                .register(
+                    crate::__private::resource_registration::<DownProbe>().with_name("down-probe"),
+                )
+                .unwrap();
+            let set = Arc::new(
+                transaction
+                    .finish()
+                    .bind_to_domain(Arc::clone(&domain), module),
+            );
+            set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+                .unwrap();
+            let call = LoadedResourceCallCapability::new(module, Arc::clone(&set), node.clone());
+            Self {
+                domain,
+                _scheduler: scheduler,
+                liveness,
+                pid_domain,
+                node,
+                set,
+                call,
+            }
+        }
+
+        fn pid(&self, id: u32) -> LocalPid {
+            LocalPid::bound(
+                erly_symbols::Pid::new(self.node.clone(), id, 0, 0),
+                self.pid_domain.clone(),
+            )
+        }
+
+        fn spawn(&self, pid: &LocalPid) {
+            self.liveness.insert(pid.0.clone());
+        }
+
+        fn resource(
+            &self,
+            calls: Arc<Mutex<Vec<(LocalPid, Monitor)>>>,
+            panic: bool,
+        ) -> ResourceArc<DownProbe> {
+            with_loaded_resource_call(Some(self.call.clone()), || {
+                ResourceArc::new(DownProbe {
+                    calls,
+                    value: AtomicUsize::new(0),
+                    panic,
+                })
+            })
+        }
+
+        fn drain(&self) -> usize {
+            self.domain.drain_finalizers(
+                &mut MonitorCallbackEnv {
+                    atoms: dreamvm_atom_table::AtomTable::new(64),
+                    pid_domain: self.pid_domain.clone(),
+                    node: self.node.clone(),
+                    liveness: Arc::clone(&self.liveness),
+                },
+                64,
+            )
         }
     }
 
@@ -601,5 +865,239 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn same_target_monitors_are_independent_and_down_receives_exact_identity() {
+        let harness = MonitorHarness::new("monitor_identity");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let target = harness.pid(41);
+        harness.spawn(&target);
+        let resource = harness.resource(Arc::clone(&calls), false);
+
+        let first = resource.monitor(None, &target).unwrap();
+        let second = resource.monitor(None, &target).unwrap();
+        assert!(first != second);
+        assert!(resource.demonitor(None, &first));
+        assert!(!resource.demonitor(None, &first));
+
+        harness.liveness.exit(&target.0);
+        assert!(harness.domain.has_pending_finalizers());
+        assert_eq!(harness.drain(), 1);
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, target);
+        assert!(recorded[0].1 == second);
+        assert_eq!(resource.value.load(Ordering::SeqCst), 1);
+        assert!(!resource.demonitor(None, &second));
+    }
+
+    #[test]
+    fn one_resource_monitors_multiple_targets_independently() {
+        let harness = MonitorHarness::new("monitor_multiple_targets");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first_target = harness.pid(40);
+        let second_target = harness.pid(41);
+        harness.spawn(&first_target);
+        harness.spawn(&second_target);
+        let resource = harness.resource(Arc::clone(&calls), false);
+
+        let first = resource.monitor(None, &first_target).unwrap();
+        let second = resource.monitor(None, &second_target).unwrap();
+        harness.liveness.exit(&second_target.0);
+        assert_eq!(harness.drain(), 1);
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, second_target);
+        assert!(recorded[0].1 == second);
+        drop(recorded);
+        assert!(resource.demonitor(None, &first));
+    }
+
+    #[test]
+    fn dead_and_foreign_targets_are_rejected_without_callbacks() {
+        let first = MonitorHarness::new("monitor_first_vm");
+        let second = MonitorHarness::new("monitor_second_vm");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let resource = first.resource(Arc::clone(&calls), false);
+        let dead = first.pid(42);
+        let foreign = second.pid(42);
+        second.spawn(&foreign);
+
+        assert!(resource.monitor(None, &dead).is_none());
+        assert!(resource.monitor(None, &foreign).is_none());
+        assert_eq!(first.drain(), 0);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn monitor_tokens_reject_another_resource_and_vm() {
+        let first = MonitorHarness::new("monitor_token_first");
+        let second = MonitorHarness::new("monitor_token_second");
+        let target = first.pid(43);
+        first.spawn(&target);
+        let first_resource = first.resource(Arc::new(Mutex::new(Vec::new())), false);
+        let same_vm_other = first.resource(Arc::new(Mutex::new(Vec::new())), false);
+        let foreign_resource = second.resource(Arc::new(Mutex::new(Vec::new())), false);
+        let monitor = first_resource.monitor(None, &target).unwrap();
+
+        assert!(!same_vm_other.demonitor(None, &monitor));
+        assert!(!foreign_resource.demonitor(None, &monitor));
+        assert!(first_resource.demonitor(None, &monitor));
+    }
+
+    #[test]
+    fn resource_destruction_silently_removes_active_monitors() {
+        let harness = MonitorHarness::new("monitor_resource_drop");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let target = harness.pid(44);
+        harness.spawn(&target);
+        let resource = harness.resource(Arc::clone(&calls), false);
+        let _monitor = resource.monitor(None, &target).unwrap();
+
+        drop(resource);
+        harness.liveness.exit(&target.0);
+        // DownProbe has ordinary drop glue, so only its scheduler-owned final
+        // drop remains after destruction canceled the monitor.
+        assert_eq!(harness.drain(), 1);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_down_survives_purge_and_vm_stopping() {
+        let harness = MonitorHarness::new("monitor_purge");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let target = harness.pid(45);
+        harness.spawn(&target);
+        let resource = harness.resource(Arc::clone(&calls), false);
+        let monitor = resource.monitor(None, &target).unwrap();
+
+        harness.set.unlink_resource_types();
+        harness.liveness.exit(&target.0);
+        harness.domain.begin_stopping();
+        assert_eq!(harness.drain(), 1);
+        assert!(calls.lock().unwrap()[0].1 == monitor);
+        assert_eq!(resource.value.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stopping_silently_cancels_monitors_not_claimed_by_exit() {
+        let harness = MonitorHarness::new("monitor_shutdown");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let target = harness.pid(46);
+        harness.spawn(&target);
+        let resource = harness.resource(Arc::clone(&calls), false);
+        let monitor = resource.monitor(None, &target).unwrap();
+
+        harness.domain.begin_stopping();
+        harness.liveness.exit(&target.0);
+        assert_eq!(harness.drain(), 0);
+        assert!(!resource.demonitor(None, &monitor));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn down_callback_panic_is_contained_and_resource_stays_usable() {
+        let harness = MonitorHarness::new("monitor_panic");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let target = harness.pid(47);
+        harness.spawn(&target);
+        let resource = harness.resource(Arc::clone(&calls), true);
+        let _monitor = resource.monitor(None, &target).unwrap();
+
+        harness.liveness.exit(&target.0);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| harness.drain()));
+        assert_eq!(outcome.unwrap(), 1);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(resource.value.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn exit_claim_keeps_self_held_resource_alive_through_down() {
+        let harness = MonitorHarness::new("monitor_self_release");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let target = harness.pid(48);
+        harness.spawn(&target);
+        let resource = harness.resource(Arc::clone(&calls), false);
+        let _monitor = resource.monitor(None, &target).unwrap();
+
+        // Target exit claims the monitor's strong callback job before the
+        // process releases its final resource owner. Dropping that owner cannot
+        // overtake the borrowed callback.
+        harness.liveness.exit(&target.0);
+        drop(resource);
+        assert_eq!(harness.drain(), 2);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn demonitor_vs_exit_race_has_one_winner() {
+        for id in 100..164 {
+            let harness = MonitorHarness::new("monitor_demonitor_race");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let target = harness.pid(id);
+            harness.spawn(&target);
+            let resource = harness.resource(Arc::clone(&calls), false);
+            let monitor = resource.monitor(None, &target).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+
+            let exit_liveness = Arc::clone(&harness.liveness);
+            let exit_target = target.0.clone();
+            let exit_barrier = Arc::clone(&barrier);
+            let exit = std::thread::spawn(move || {
+                exit_barrier.wait();
+                exit_liveness.exit(&exit_target);
+            });
+            let demonitor_resource = resource.clone();
+            let demonitor_barrier = Arc::clone(&barrier);
+            let demonitor = std::thread::spawn(move || {
+                demonitor_barrier.wait();
+                demonitor_resource.demonitor(None, &monitor)
+            });
+            barrier.wait();
+            exit.join().unwrap();
+            let demonitor_won = demonitor.join().unwrap();
+            let drained = harness.drain();
+            assert_eq!(drained, usize::from(!demonitor_won));
+            assert_eq!(calls.lock().unwrap().len(), usize::from(!demonitor_won));
+            assert_eq!(
+                resource.value.load(Ordering::SeqCst),
+                usize::from(!demonitor_won)
+            );
+        }
+    }
+
+    #[test]
+    fn final_release_vs_exit_race_never_runs_down_after_drop() {
+        for id in 200..264 {
+            let harness = MonitorHarness::new("monitor_drop_race");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let target = harness.pid(id);
+            harness.spawn(&target);
+            let resource = harness.resource(Arc::clone(&calls), false);
+            let _monitor = resource.monitor(None, &target).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+
+            let exit_liveness = Arc::clone(&harness.liveness);
+            let exit_target = target.0.clone();
+            let exit_barrier = Arc::clone(&barrier);
+            let exit = std::thread::spawn(move || {
+                exit_barrier.wait();
+                exit_liveness.exit(&exit_target);
+            });
+            let drop_barrier = Arc::clone(&barrier);
+            let release = std::thread::spawn(move || {
+                drop_barrier.wait();
+                drop(resource);
+            });
+            barrier.wait();
+            exit.join().unwrap();
+            release.join().unwrap();
+
+            let drained = harness.drain();
+            let down_calls = calls.lock().unwrap().len();
+            assert!(down_calls <= 1);
+            assert_eq!(drained, 1 + down_calls);
+        }
     }
 }

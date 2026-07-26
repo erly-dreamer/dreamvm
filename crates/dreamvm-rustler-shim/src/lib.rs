@@ -77,8 +77,8 @@
 //! real process which called `load_nif/2`, matching OTP's `erts_pre_nif`
 //! setup. It can use caller/local-pid inspection, atoms, references, portable
 //! ETF, registered-process lookup, and local-pid send. Destructors use a
-//! different process-independent environment; resource `down` remains
-//! unsupported.
+//! different process-independent environment. Resource process-down callbacks
+//! use the same bounded callback profile and operational monitor tokens.
 //!
 //! With the `serde` Cargo feature, `SerdeTerm` and the `serde` module provide
 //! Rustler 0.37.4's high-level conversion table; the `big_integer` feature
@@ -87,7 +87,7 @@
 //! `init!(..., load = callback)` in the module-load transaction.
 //! [`thread::is_scheduler_thread`] reports `true` inside normal NIF bodies,
 //! dirty CPU/I/O worker bodies, the module-load callback, and resource
-//! destructors, and `false` elsewhere.
+//! destructor/down callbacks, and `false` elsewhere.
 //!
 //! Permanently declined, by design: the general C `erl_nif` ABI, dynamic
 //! shared-library loading, the raw `sys`, `wrapper`, and `codegen_runtime`
@@ -439,7 +439,7 @@ impl<'call> Term<'call> {
 /// Fresh reference creation, caller identity, local-pid codecs/liveness,
 /// registered-process lookup, and same-VM [`LocalPid`] delivery through
 /// [`Env::send`] are supported in ordinary process calls, admitted dirty
-/// calls, and module-load callbacks. A resource destructor receives a
+/// calls, and module-load callbacks. A resource destructor/down callback receives a
 /// no-caller environment that supports references, ETF decoding, local-pid
 /// liveness and lookup, and same-VM delivery, but not [`Env::pid`] or timeslice
 /// accounting.
@@ -594,7 +594,8 @@ impl<'call> Env<'call> {
     ///
     /// The live VM supplies the canonical local node identity and the counter
     /// shared by all of its reference sources. Ordinary calls and module-load
-    /// callbacks and resource destructors carry this narrow capability; no
+    /// callbacks and resource destructor/down callbacks carry this narrow
+    /// capability; no
     /// caller pid is required. An admitted dirty call mints through its exact
     /// VM. A direct generated shim has no selected VM and fails loudly.
     #[inline]
@@ -613,8 +614,8 @@ impl<'call> Env<'call> {
     /// first term but excludes arbitrary trailing bytes. Malformed input and
     /// `COMPRESSED_EXT` return `None`, matching Rustler 0.37.4's
     /// `enif_binary_to_term` wrapper. This operation is available in ordinary
-    /// NIF calls, module-load callbacks, resource destructors, and admitted
-    /// dirty calls.
+    /// NIF calls, module-load callbacks, resource destructor/down callbacks,
+    /// and admitted dirty calls.
     #[inline]
     pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
         let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
@@ -627,7 +628,7 @@ impl<'call> Env<'call> {
     /// Malformed input and `COMPRESSED_EXT` still return `None`; trailing bytes
     /// are accepted and excluded from the returned consumed count. This
     /// operation is available in ordinary NIF calls, module-load callbacks,
-    /// resource destructors, and admitted dirty calls.
+    /// resource destructor/down callbacks, and admitted dirty calls.
     ///
     /// # Safety
     ///
@@ -649,8 +650,8 @@ impl<'call> Env<'call> {
     /// returned only while the selected local process is live. Missing/dead
     /// names, names registered to ports, and other term shapes return `None`.
     /// This operation requires a normal, admitted dirty, module-load, or
-    /// resource-destructor Env. Destructor lookup is still local to the VM but
-    /// has no current caller.
+    /// resource-callback Env. Callback lookup is still local to the VM but has
+    /// no current caller.
     ///
     /// # Panics
     ///
@@ -678,12 +679,12 @@ impl<'call> Env<'call> {
     }
 
     /// Send a message to a local process from this normal, dirty, module-load,
-    /// or resource-destructor NIF environment.
+    /// or resource-callback NIF environment.
     ///
     /// The message is encoded in this call's environment. `Err(SendError)` is
     /// returned when the retained pid belongs to another DREAM VM, when the
     /// destination has exited before delivery admission, or when a process-call
-    /// sender is exiting. A resource destructor sends without a current sender.
+    /// sender is exiting. A resource callback sends without a current sender.
     /// This is Rustler/ERTS `enif_send` behavior, not BEAM `!`'s
     /// success-on-dead-pid contract.
     #[inline]
@@ -715,10 +716,8 @@ impl<'call> Env<'call> {
     ///
     /// Like Rustler, registration is valid only in the initialization
     /// environment. Calling it from an ordinary or dirty NIF returns
-    /// [`ResourceInitError`]. A type that requests a resource `down` callback
-    /// returns [`ResourceInitError`] because resource monitors are not
-    /// supported. Custom destructors and ordinary Rust [`Drop`] are
-    /// scheduler-finalized after the last Rust or BEAM owner releases them.
+    /// [`ResourceInitError`]. Custom destructors, process-down callbacks, and
+    /// ordinary Rust [`Drop`] run as scheduler auxiliary work owned by this VM.
     ///
     /// This method registers type metadata only. ERTS defines no supported
     /// resource-allocation behavior in load/upgrade contexts, so
@@ -728,6 +727,22 @@ impl<'call> Env<'call> {
         capability
             .register(__private::resource_registration::<T>())
             .map_err(|_| ResourceInitError)
+    }
+
+    /// Monitor a live local process on behalf of `resource`.
+    #[inline]
+    pub fn monitor<T: Resource>(
+        &self,
+        resource: &ResourceArc<T>,
+        pid: &LocalPid,
+    ) -> Option<Monitor> {
+        resource.monitor(Some(*self), pid)
+    }
+
+    /// Remove one exact process monitor from `resource`.
+    #[inline]
+    pub fn demonitor<T: Resource>(&self, resource: &ResourceArc<T>, monitor: &Monitor) -> bool {
+        resource.demonitor(Some(*self), monitor)
     }
 }
 
@@ -982,7 +997,7 @@ struct ResourceCallbackCapabilities<'capability> {
 
 impl TimesliceCapability for ResourceCallbackCapabilities<'_> {
     fn consume_timeslice(&self, _percent: i32) -> bool {
-        panic!("Rustler resource destructor environments have no caller timeslice")
+        panic!("Rustler resource callback environments have no caller timeslice")
     }
 
     fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
@@ -1000,7 +1015,7 @@ impl ReferenceCapability for ResourceCallbackCapabilities<'_> {
 
 impl ProcessCapability for ResourceCallbackCapabilities<'_> {
     fn pid(&self) -> erly_symbols::Pid {
-        panic!("Rustler resource destructor environments have no caller pid")
+        panic!("Rustler resource callback environments have no caller pid")
     }
 
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
@@ -1354,12 +1369,24 @@ impl LocalPid {
 
 /// Opaque resource-monitor token used by Rustler resource callback signatures.
 ///
-/// DREAM does not construct this value. Defining the type lets unchanged
-/// registration-only `Resource` implementations retain their upstream method
-/// signatures.
-#[derive(Clone, Copy, Debug)]
+/// Tokens compare by their exact VM-local monitor identity. Copying or dropping
+/// the handle does not change the active monitor; use
+/// [`ResourceArc::demonitor`] or [`Env::demonitor`] to remove it.
+#[derive(Clone, Copy)]
 pub struct Monitor {
-    _private: (),
+    inner: dreamvm_resources::NativeResourceMonitor,
+}
+
+impl Monitor {
+    fn from_native(inner: dreamvm_resources::NativeResourceMonitor) -> Self {
+        Self { inner }
+    }
+}
+
+impl PartialEq for Monitor {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
 }
 
 /// Registration failed in a Rustler module load transaction.
@@ -1369,10 +1396,8 @@ pub struct ResourceInitError;
 /// A Rust type that may be registered as a Rustler resource.
 ///
 /// DREAM supports normal-call allocation and term codecs through
-/// [`ResourceArc`]. Custom destructors and ordinary Rust [`Drop`] run as
-/// scheduler auxiliary work after the last owner releases the allocation.
-/// Resource `down` callbacks remain unsupported and fail registration rather
-/// than being silently ignored.
+/// [`ResourceArc`]. Custom destructors, process-down callbacks, and ordinary
+/// Rust [`Drop`] run as scheduler auxiliary work owned by the allocation's VM.
 pub trait Resource: Sized + Send + Sync + 'static {
     /// Whether this implementation supplies [`destructor`](Self::destructor).
     const IMPLEMENTS_DESTRUCTOR: bool = false;
@@ -2259,7 +2284,11 @@ pub mod __private {
             } else {
                 None
             })
-            .with_down_callback(T::IMPLEMENTS_DOWN)
+            .with_down_callback(if T::IMPLEMENTS_DOWN {
+                Some(run_resource_down::<T>)
+            } else {
+                None
+            })
     }
 
     fn run_resource_destructor<T: super::Resource>(
@@ -2270,6 +2299,22 @@ pub mod __private {
         let value = *value
             .downcast::<T>()
             .expect("registered Rustler destructor received the wrong resource type");
+        with_resource_callback_env(callback, lease, |env| value.destructor(env));
+    }
+
+    fn run_resource_down<T: super::Resource>(
+        value: &dyn std::any::Any,
+        callback: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        lease: dreamvm_resources::NativeResourceTypeLease,
+        pid: erly_symbols::Pid,
+        pid_domain: dreamvm_bif_traits::LocalPidDomain,
+        monitor: dreamvm_resources::NativeResourceMonitor,
+    ) {
+        let value = value
+            .downcast_ref::<T>()
+            .expect("registered Rustler down callback received the wrong resource type");
+        let pid = super::LocalPid::bound(pid, pid_domain);
+        let monitor = super::Monitor::from_native(monitor);
         let local_node = callback.local_node();
         let allocation = dreamvm_resources::LoadedResourceCallCapability::for_resource_callback(
             lease.module(),
@@ -2300,7 +2345,50 @@ pub mod __private {
                             scope: Some(scope),
                             call_id: std::marker::PhantomData,
                         };
-                        value.destructor(env);
+                        value.down(env, pid, monitor);
+                    },
+                )
+                .body
+            })
+        });
+    }
+
+    fn with_resource_callback_env(
+        callback: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
+        lease: dreamvm_resources::NativeResourceTypeLease,
+        body: impl for<'call> FnOnce(super::Env<'call>),
+    ) {
+        let local_node = callback.local_node();
+        let allocation = dreamvm_resources::LoadedResourceCallCapability::for_resource_callback(
+            lease.module(),
+            std::sync::Arc::clone(lease.resource_set()),
+            local_node,
+            lease,
+        );
+        let callback_capabilities = super::ResourceCallbackCapabilities {
+            capability: std::cell::RefCell::new(callback),
+        };
+        let env_capabilities: (
+            &dyn super::TimesliceCapability,
+            &dyn super::ReferenceCapability,
+        ) = (&callback_capabilities, &callback_capabilities);
+
+        dreamvm_resources::with_loaded_resource_call(Some(allocation), || {
+            dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                    &env_capabilities,
+                    |capabilities, scope, _| {
+                        let env = super::Env {
+                            timeslice: capabilities.0,
+                            registration: None,
+                            reference: Some(capabilities.1),
+                            vm: None,
+                            process: Some(&callback_capabilities),
+                            send: Some(&callback_capabilities),
+                            scope: Some(scope),
+                            call_id: std::marker::PhantomData,
+                        };
+                        body(env);
                     },
                 )
                 .body

@@ -1,29 +1,5 @@
-error[E0599]: no method named `monitor` found for reference `&ResourceArc<T>` in the current scope
- --> tests/ui/surface/resource_operations.rs:9:22
-  |
-9 |     let _ = resource.monitor(Some(env), pid);
-  |                      ^^^^^^^ method not found in `&ResourceArc<T>`
-  |
-  = help: items from traits can only be used if the trait is implemented and in scope
-  = note: the following traits define an item `monitor`, perhaps you need to implement one of them:
-          candidate #1: `EnvOps`
-          candidate #2: `dreamvm_bif_traits::BifProcess`
-          candidate #3: `erly_node_substrate::substrate::NodeSubstrate`
-
-error[E0599]: no method named `demonitor` found for reference `&ResourceArc<T>` in the current scope
-  --> tests/ui/surface/resource_operations.rs:10:22
-   |
-10 |     let _ = resource.demonitor(Some(env), monitor);
-   |                      ^^^^^^^^^ method not found in `&ResourceArc<T>`
-   |
-   = help: items from traits can only be used if the trait is implemented and in scope
-   = note: the following traits define an item `demonitor`, perhaps you need to implement one of them:
-           candidate #1: `EnvOps`
-           candidate #2: `dreamvm_bif_traits::BifProcess`
-           candidate #3: `erly_node_substrate::substrate::NodeSubstrate`
-
 error[E0599]: no method named `make_binary` found for reference `&ResourceArc<T>` in the current scope
-  --> tests/ui/surface/resource_operations.rs:11:22
+  --> tests/ui/surface/resource_operations.rs:13:22
    |
-11 |     let _ = resource.make_binary(env, |_| &[]);
+13 |     let _ = resource.make_binary(env, |_| &[]);
    |                      ^^^^^^^^^^^ method not found in `&ResourceArc<T>`
