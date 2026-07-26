@@ -183,14 +183,83 @@ timeslice consumption are therefore invalid there. A callback send has no
 sender process or sender trace event; it preserves the receiver's sequence
 token, matching OTP's destructor environment, which has no current process.
 
-Process-monitor `down` callbacks remain unsupported. An automatic declaration
-requesting `down` aborts the load attempt before its optional callback runs.
-Manual `Env::register` returns `ResourceInitError` without staging that type;
-the load callback may handle the error, register other types, and choose its
-eventual `true`/`false` result. DREAM never registers a `down` callback and then
-ignores it. Rustler's generated callback-presence constants are the authority,
-so an explicit `IMPLEMENTS_DESTRUCTOR = false` or `IMPLEMENTS_DOWN = false`
-overrides a method exactly as it does upstream.
+## React when a process exits
+
+A resource can monitor any live local process and receive `Resource::down`
+after that process exits. The resource stays open and usable: a down callback
+is a notification, not an ownership transfer or close operation.
+
+```rust
+use std::sync::Mutex;
+
+struct Watcher {
+    active: Mutex<Option<rustler::Monitor>>,
+}
+
+#[rustler::resource_impl(name = "watcher")]
+impl rustler::Resource for Watcher {
+    fn down<'a>(
+        &'a self,
+        _env: rustler::Env<'a>,
+        _pid: rustler::LocalPid,
+        monitor: rustler::Monitor,
+    ) {
+        let mut active = self.active.lock().unwrap();
+        if active.as_ref() == Some(&monitor) {
+            *active = None;
+        }
+    }
+}
+
+#[rustler::nif]
+fn watch(
+    env: rustler::Env<'_>,
+    watcher: rustler::ResourceArc<Watcher>,
+    target: rustler::LocalPid,
+) -> bool {
+    let Some(monitor) = env.monitor(&watcher, &target) else {
+        return false; // target already exited, belongs to another VM, or VM is stopping
+    };
+    *watcher.active.lock().unwrap() = Some(monitor);
+    true
+}
+
+#[rustler::nif]
+fn stop_watching(
+    env: rustler::Env<'_>,
+    watcher: rustler::ResourceArc<Watcher>,
+) -> bool {
+    let Some(monitor) = watcher.active.lock().unwrap().take() else {
+        return false;
+    };
+    env.demonitor(&watcher, &monitor)
+}
+```
+
+Each successful `monitor` call returns a distinct, copyable token, even for the
+same resource and target. Copying or dropping the token does not remove the
+monitor. `demonitor` succeeds at most once and only for the resource and DREAM
+VM that created that exact token. A resource may keep independent monitors for
+multiple processes.
+
+Target exit queues the callback on DREAM's scheduler-owned resource auxiliary
+lane. The callback receives a fresh no-caller `Env`, the exact dead
+`LocalPid`, and the exact monitor token. It has the same atom, reference, ETF,
+local lookup, and no-sender `Env::send` capabilities as a destructor
+environment, but no caller pid or timeslice. Callback panics are contained at
+the native boundary.
+
+Resource destruction silently removes monitors that are still active. When
+target exit and final resource release race, either destruction removes the
+monitor first and no callback runs, or exit first acquires a strong callback
+job. In the latter case the resource remains alive until `down` returns, so its
+destructor cannot overtake the borrowed callback. This matches OTP's resource
+monitor lifecycle and is deliberately separate from DREAM-native
+owner-down/explicit-close resources.
+
+Rustler's generated callback-presence constants remain authoritative: an
+explicit `IMPLEMENTS_DOWN = false` overrides a method and makes `monitor`
+return `None`, exactly as upstream does.
 
 Code replacement gives the new module generation a distinct resource-type
 identity. An old allocation may remain alive and may still be encoded inside
@@ -218,13 +287,14 @@ owned and borrowed arguments, and resource returns. Dirty support does not add
 new resource operations: it carries the same allocation and codec contract
 onto the selected worker.
 
-One VM admits at most 1,048,576 simultaneously live Rustler allocations that need
-ordinary Rust `Drop` or a custom destructor. Admission reserves finalizer
-capacity before returning the handle, so the final owner can always transfer
-the payload without a fallible allocation inside `Drop`. Reaching the bound
-makes `ResourceArc::new` panic with a finalizer-capacity error, as other
-Rustler high-level allocation failures do. Callback-free types for which Rust
-reports no drop glue do not consume this capacity.
+One VM admits at most 1,048,576 combined scheduler-auxiliary reservations.
+Each live Rustler allocation that needs ordinary Rust `Drop` or a custom
+destructor holds one, as does each active resource monitor. Admission reserves
+queue capacity before returning the allocation or monitor, so process exit and
+final release can always transfer work without a fallible queue allocation.
+Reaching the bound makes `ResourceArc::new` panic for a finalizable allocation
+or makes `monitor` return `None`. Callback-free types for which Rust reports no
+drop glue do not consume an allocation reservation.
 
 Do not allocate a `ResourceArc` in the module load callback. Rustler's
 constructor calls `enif_alloc_resource`; ERTS has an internal checked-build
@@ -238,8 +308,6 @@ stock-runtime oracle here.
 
 The following remain separate work:
 
-- process-monitor `down` callbacks;
-- `ResourceArc::monitor`, demonitoring, and operational `Monitor` values;
 - resource-backed binaries; and
 - recovering a live resource payload after ordinary ETF encoding and decoding.
 
@@ -263,17 +331,14 @@ Until DREAM implements and differentially checks those semantics, do not use
 ETF as a local resource cache. Pass the original term between local processes
 instead.
 
-`down` needs VM-owned monitor identity and race handling because target exit
-invokes the callback without destroying the resource. It cannot borrow an
-ordinary NIF call's `Env`.
-
-During graceful shutdown, the scheduler drains admitted finalizers before it
-reports the VM idle. If abnormal teardown leaves no scheduler capable of
-running callbacks, DREAM skips the custom callback and performs ordinary Rust
-`Drop` under panic containment. A callback panic and an ordinary `Drop` panic
-are each contained. As in safe Rust generally, DREAM cannot promise recovery
-when a callback panics and the same value's `Drop` also panics during that
-unwind.
+During graceful shutdown, DREAM cancels active resource monitors that have not
+yet been claimed by target exit and drains already-queued callbacks and
+finalizers before it reports the VM idle. If abnormal teardown leaves no
+scheduler capable of running auxiliary work, DREAM skips custom callbacks and
+performs ordinary Rust `Drop` under panic containment. A callback panic and an
+ordinary `Drop` panic are each contained. As in safe Rust generally, DREAM
+cannot promise recovery when a callback panics and the same value's `Drop` also
+panics during that unwind.
 
 Raw `erl_nif` resource APIs and dynamically loaded NIF libraries are outside
 the shim by design. If a crate needs those APIs or one of the limits above,

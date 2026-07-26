@@ -67,12 +67,9 @@ or callback panic rolls it back.
 Automatic `#[resource_impl]` declarations and manual `Env::register::<T>()`
 share one descriptor constructor. It propagates the final
 `IMPLEMENTS_DESTRUCTOR` and `IMPLEMENTS_DOWN` constants, including an explicit
-`false` override of a method. Destructors are staged for scheduler-owned
-execution. A requested automatic `down` callback aborts before the optional
-load callback; manual `down` registration returns `ResourceInitError` without
-staging the type, leaving callback code to choose its eventual load result. No
-unsupported callback is accepted and ignored. Ordinary Rust `Drop` uses the
-same finalizer lane.
+`false` override of a method. Destructors and process-down callbacks are staged
+for scheduler-owned execution. Ordinary Rust `Drop` uses the same auxiliary
+lane.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
 
@@ -300,9 +297,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   and false on unmanaged host threads or direct off-slot shim calls. The marker
   is installed only around Rustler dispatch, nests safely, and unwinds through
   an RAII guard; DREAM does not add a scheduler-loop flag or infer dirty VM
-  capabilities from it. Resource destructor and `down` callback contexts remain
-  separate: destructors install the scheduler marker, while `down` remains
-  unsupported.
+  capabilities from it. Resource destructor and `down` callback contexts both
+  install the scheduler marker around their fresh no-caller environments.
 - `Env<'call>` for bounded scheduling and call-scoped capabilities.
   `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
@@ -366,9 +362,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   setup. Caller/local-pid codecs and liveness, atom admission/existing lookup,
   `whereis_pid`, `error_tuple`, `make_ref`, portable ETF, and local-pid send
   work there without exposing `EnvOps`, a process table, or an ambient VM.
-  Destructors use a fresh process-independent arena with those exact-VM
-  operations except caller identity/timeslice; resource `down` is a distinct
-  future surface. Dirty `make_ref` and atom operations use D2-VM. Dirty
+  Destructors and `down` callbacks use a fresh process-independent arena with
+  those exact-VM operations except caller identity/timeslice. Dirty `make_ref`
+  and atom operations use D2-VM. Dirty
   `whereis_pid`, caller identity, and pid liveness use the query-only
   D2-process capability. Dirty `send` uses a distinct synchronous effect
   capability routed to the caller's scheduler. The worker detaches its encoded
@@ -421,16 +417,17 @@ proof, not a forced mapping):
   fresh reference creation in ordinary, dirty, and initialization environments,
   process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
   ETF decoding in ordinary, dirty, and initialization environments.
-  Initialization is bound to the real load caller. Destructor environments are
-  fresh, process-independent, and limited to exact-VM atom/ref/ETF,
-  liveness/name lookup, and no-sender local delivery; `down` remains separate.
+  Initialization is bound to the real load caller. Resource callback
+  environments are fresh, process-independent, and limited to exact-VM
+  atom/ref/ETF, liveness/name lookup, and no-sender local delivery.
   VM-local ETF identities remain itemized
   separately; exact-generation dirty resource construction and codecs are
   shipped.
-- Resource monitors and extended ownership. Registration, normal/dirty
+- Resource extended ownership. Registration, normal/dirty
   `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
   codecs, exact generation/type rejection, scheduler-owned custom destructors,
-  and ordinary final `Drop` are shipped. Dirty workers retain the exact
+  ordinary final `Drop`, independent process monitoring/demonitoring, and
+  process-down callbacks are shipped. Dirty workers retain the exact
   generation through completion and preserve the magic payload across detached
   transport. The final owner queues non-trivial payloads into a bounded per-VM
   auxiliary lane; the callback receives no caller pid or timeslice, and
@@ -442,11 +439,13 @@ proof, not a forced mapping):
   Rustler 0.37 exposes no upgrade callback; in DREAM's load callback the shim
   masks normal-call authority and records a sticky initialization violation so
   an attempted `ResourceArc::new` safely vetoes the load even if callback code
-  catches its panic. `Monitor` remains an opaque callback-signature
-  placeholder; declarations requesting `down` fail registration. Independent
-  monitor/demonitor, `down`, and resource-backed binaries require
-  scheduler-owned designs. Target death must invoke `down` without closing the resource, so
-  DREAM's single-owner force-close facility remains deliberately separate.
+  catches its panic. `Monitor` is an operational, copyable, per-VM token;
+  dropping it has no effect. Each successful call is independent, repeated
+  demonitoring fails, target exit queues borrowed `down` before destruction can
+  overtake it, and resource destruction silently removes active monitors.
+  Resource-backed binaries remain a separate scheduler-owned design. Target
+  death invokes `down` without closing the resource, so DREAM's single-owner
+  force-close facility remains deliberately separate.
 
 A design gate is an interim state, not a completion classification. At
 completion every public Rustler 0.37.4 item is either supported under the
@@ -481,7 +480,7 @@ cancellation into an unmodified dirty body is likewise a non-goal; the shim
 preserves stock run-to-completion behavior. These surfaces must fail at compile
 time with migration guidance rather than disappear or misbehave silently.
 Compile-fail facade tests pin `OwnedEnv`/`SavedTerm`, the worker-spawn family,
-raw C modules, unfinished resource monitor/binary methods, and unrelated
+raw C modules, unfinished resource-binary methods, and unrelated
 `__private` implementation types as absent. The external-consumer check also
 asks Cargo to resolve the declined `allocator` feature and requires that
 resolution to fail.

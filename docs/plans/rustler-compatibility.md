@@ -22,10 +22,10 @@ roadmap ledger remains authoritative for the exact support classification and
 evidence attached to every Rustler row.
 
 D2-VM, both D2-process slices, D2-resource, and scheduler-owned custom resource
-destructors are integrated. The next bounded restart point is resource
-monitoring/down callbacks or resource-backed binaries; neither reopens
-implicitly. AOT and generated NIF-cost work are independent programs whose
-status is owned by their own plans.
+destructors are integrated. Resource monitoring/down callbacks are complete in
+the current R3 slice. The next bounded restart point is resource-backed
+binaries; it does not reopen implicitly. AOT and generated NIF-cost work are
+independent programs whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
 
@@ -64,7 +64,7 @@ status is owned by their own plans.
   4. [x] D2-resource generation handoff.
   5. [ ] Resource callbacks and extended ownership:
      - [x] scheduler-owned custom destructors and ordinary `Drop`;
-     - [ ] `down` callbacks and monitoring/demonitoring; and
+     - [x] `down` callbacks and monitoring/demonitoring; and
      - [ ] resource-backed binaries.
   6. [ ] Validate and integrate dynamic distribution, then implement ADR
      0040's identity-provenance program.
@@ -136,8 +136,8 @@ status is owned by their own plans.
   to the real load caller and supports atom-bearing Serde in its private arena.
   A destructor's no-caller environment also ships reference creation,
   portable ETF decoding, local liveness/name lookup, and local-pid send.
-  Resource-down environments, `LOCAL_EXT`, resource-payload recovery, and the
-  other itemized verbs remain.
+  Resource-down callbacks use that same bounded no-caller profile.
+  `LOCAL_EXT`, resource-payload recovery, and the other itemized verbs remain.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
   or exception. The unchanged-source differential covers `Term`, `Binary`,
@@ -197,8 +197,8 @@ status is owned by their own plans.
   decode/body/encode/detach, and drop it only after completion. Cover dirty
   `ResourceArc` new/owned/borrowed paths, wrong-type/two-VM rejection,
   old/current generations across reload/purge/caller death, and detached magic
-  payload lifetime. Custom destructor execution is shipped in R3; monitoring
-  and resource-binary lifecycle remain separate work.
+  payload lifetime. Custom destructor execution and process monitoring are
+  shipped in R3; resource-binary lifecycle remains separate work.
   - [x] Reuse the immutable `LoadedResourceCallCapability`; do not add a
     resource registry service, worker query/reply route, `ProcessTable`,
     `EnvOps`, or public resource verb. Ordinary stateless dispatch remains on
@@ -210,8 +210,8 @@ status is owned by their own plans.
     its result.
   - [x] Extend the same-source stock/DREAM corpus with DirtyCpu construction,
     owned decode/return, and DirtyIo borrowed decode. R3 adds a separate
-    same-source custom-destructor lifecycle result; monitors, resource binaries,
-    and local ETF payload recovery remain outside this slice.
+    same-source custom-destructor lifecycle result; resource binaries and local
+    ETF payload recovery remain outside this slice.
 - [x] Certify the safe high-level `Atom` contract for normal and dirty calls:
   codecs, exact built-ins, `Send + Sync`, one-way Term equality, truthiness,
   expression-complete `atoms!`, and exact-VM admission are shipped. Upstream
@@ -470,18 +470,26 @@ status is owned by their own plans.
   - [x] Differentially prove the unchanged custom destructor on stock Rustler
     and DREAM: scheduler context, reference creation, portable ETF, local
     liveness/name lookup, and no-sender local delivery.
-- [ ] Add the `#[resource_impl]` process-`down` callback profile after defining
+- [x] Add the `#[resource_impl]` process-`down` callback profile after defining
   its monitor lifecycle.
-- [ ] Add independent process monitoring and demonitoring for resources with
-  exact callback context and panic handling.
+- [x] Add independent process monitoring and demonitoring for resources with
+  exact callback context and panic handling. Each call mints an opaque,
+  copyable token scoped to the exact VM and allocation. Exit claims a strong
+  borrowed callback job before final destruction, while demonitor, resource
+  destruction, or shutdown silently cancel work they claim first. The shared
+  per-VM auxiliary bound is reserved before a monitor becomes observable.
+  Focused tests cover dead and foreign targets, multiple same-target tokens,
+  exact callback pid/token, repeated and cross-resource/VM demonitoring,
+  resource destruction, purge and stopping, callback panic, final-owner
+  ordering, concurrent demonitor/exit/final release, and sibling-scheduler
+  process exit.
 - [ ] Add resource-backed binary aliasing only after the backing allocation is
   proven to outlive every returned binary view.
 
 ### R4 — certification and ports
 
 - [ ] Expand the same-source corpus across feature-gated codecs, dirty paths,
-  generation transitions, remaining resource down callbacks/monitors, and
-  binaries.
+  generation transitions, resource down callbacks/monitors, and binaries.
 - [ ] Port nontrivial unchanged dependencies, including derive-heavy, dirty,
   and stateful resource-style crates, through the supported assembly workflow.
   - [x] Compile and run `rustler_logger` 0.4.3 unchanged as the first bounded

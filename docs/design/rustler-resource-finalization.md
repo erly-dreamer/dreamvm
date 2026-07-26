@@ -1,9 +1,10 @@
-# Rustler resource finalization
+# Rustler resource finalization and process-down callbacks
 
 This note fixes the ownership and scheduling model for Rustler-compatible
-resource destructors. It is an implementation boundary, not a second native
-resource API. DREAM-native code continues to use `dreamvm_resources::Resource`;
-the machinery below exists only for Rustler's `ResourceArc`.
+resource destructors and process-down callbacks. It is an implementation
+boundary, not a second native resource API. DREAM-native code continues to use
+`dreamvm_resources::Resource`; the machinery below exists only for Rustler's
+`ResourceArc`.
 
 ## Reference behaviour
 
@@ -24,16 +25,27 @@ DREAM follows those two observable rules:
 Callback-free payloads for which `needs_drop::<T>()` is false remain a direct
 `Arc` deallocation. They do not enter the queue.
 
+Rustler also lets one resource independently monitor any number of live local
+processes. Every successful `ResourceArc::monitor` call mints a distinct opaque
+token, even when another monitor already names the same process. Target exit
+runs borrowed `Resource::down(&self, env, pid, monitor)` callback work; it does
+not close or destroy the resource. `demonitor` removes only the exact token
+created by that allocation. Final resource destruction silently removes its
+remaining monitors.
+
 ## Ownership and queue bound
 
-`NativeResourceDomain` owns one queue for one VM. An allocation that will need
-scheduler finalization reserves one queue permit before it becomes observable.
-That permit travels with the allocation and guarantees that the final owner can
-always hand the payload to the queue without allocating capacity or reporting a
-late failure from `Drop`.
+`NativeResourceDomain` owns one auxiliary callback queue for one VM. An
+allocation that will need scheduler finalization reserves one queue permit
+before it becomes observable. That permit travels with the allocation and
+guarantees that the final owner can always hand the payload to the queue
+without allocating capacity or reporting a late failure from `Drop`. Every
+active resource monitor reserves one permit before its token becomes
+observable; target exit transfers that reservation to its down job.
 
-The bound is 1,048,576 and limits outstanding finalizable allocations, not
-merely the momentarily queued jobs. Allocation returns an explicit error when
+The shared bound is 1,048,576 and limits outstanding finalizable allocations
+plus active or queued monitors, not merely the momentarily queued jobs.
+Allocation or monitor registration returns its normal high-level failure when
 no permit or queue storage is available. The high ceiling makes the mechanism
 a correctness bound rather than an ordinary tuning quota, and the public
 resource guide names the exact limit and failure. It is not used for
@@ -62,7 +74,31 @@ ordinary NIF-call `enif_send` path.
 Resource allocation from a callback is allowed only through the callback job's
 retained exact module-generation lease while that generation remains searchable
 and the VM domain remains running. Purge, replacement, and shutdown mask that
-capability and reject allocation.
+capability and reject allocation. A down callback retains the exact allocation
+lease that existed when its monitor was created; purge therefore does not
+retarget the callback to a replacement generation.
+
+## Monitor race contract
+
+The VM's shared live-pid set and resource domain establish one registration
+linearization point. Exit removes a pid from the live set before claiming its
+resource monitors. Registration holds the resource-domain state while checking
+that same live set. It therefore either rejects a target already known dead or
+publishes a monitor that a later exit must find.
+
+Demonitor, target exit, and final allocation release race for the same monitor:
+
+- demonitor wins by removing the exact token, so no callback runs;
+- exit wins by upgrading the monitor's weak allocation owner into a strong
+  queued job, so final destruction cannot pass the borrowed callback; or
+- allocation release wins by canceling the weak monitor before destruction, so
+  no callback runs.
+
+Tokens contain a private VM-domain identity and serial. They are copyable and
+dropping a token is inert. A token from another VM or another allocation cannot
+demonitor this resource. This registry is intentionally independent of
+DREAM-native `ResourceOwner`, whose single transferable owner and
+cleanup-before-close contract do not model Rustler's many non-owning monitors.
 
 ## Lifecycle and failure policy
 
@@ -71,12 +107,14 @@ Admission and queue state share one mutex and move monotonically through:
 `Unattached -> Running -> Stopping -> Stopped`.
 
 Scheduler attachment starts the running state. Entering `Stopping` rejects new
-allocations but continues to accept final releases for allocations that already
-hold permits. The final scheduler detach waits for sibling acknowledgement and
-empties the queue before `Stopped`. An abnormal teardown that can no longer run
-callbacks performs the payload's ordinary Rust `Drop` under panic containment;
-it never invokes user callbacks on an arbitrary host thread. A release after
-`Stopped` follows the same ordinary-`Drop` fallback.
+allocations and monitors, cancels unclaimed monitors, but continues to accept
+final releases for allocations that already hold permits and drains down jobs
+already claimed by exit. The final scheduler detach waits for sibling
+acknowledgement and empties the queue before `Stopped`. An abnormal teardown
+that can no longer run callbacks performs the payload's ordinary Rust `Drop`
+under panic containment and discards queued down jobs; it never invokes user
+callbacks on an arbitrary host thread. A release after `Stopped` follows the
+same ordinary-`Drop` fallback.
 
 The explicit callback consumes `T` exactly once. Ordinary Rust `Drop` follows
 the callback, including when the callback panics. A callback panic and an
@@ -90,5 +128,10 @@ Coverage must demonstrate final-owner ordering through Rust and BEAM term
 owners, Drop-only scheduling, callback panic containment, exactly-once ordinary
 Drop, purged old generations, dirty or host-thread final releases, two isolated
 VMs, idle and parked scheduler wakeup, shutdown draining, callback send, and
-callback allocation admission. A stock-Rustler versus DREAM-shim example is the
-behavioural oracle for the user-visible callback contract.
+callback allocation admission. Monitor coverage must include live/dead and
+foreign targets, independent same-target tokens, exact callback pid/token,
+repeated and cross-resource/VM demonitor, resource destruction, purge,
+shutdown, sibling-scheduler exit, and demonitor/exit/final-release races. A
+stock-Rustler versus DREAM-shim example is the behavioural oracle for the
+custom-destructor contract; the monitor lifecycle is additionally bounded by
+focused DREAM tests until it joins that same-source corpus.

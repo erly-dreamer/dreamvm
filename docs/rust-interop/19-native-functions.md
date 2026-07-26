@@ -273,7 +273,8 @@ This query does not grant an `Env`, atom admission, process access, or another
 dirty capability. Rustler's `thread::spawn`, `JobSpawner`, and `ThreadSpawner`
 remain unavailable because they depend on the declined handleless `OwnedEnv`
 send model. Resource destructors also return `true`: DREAM runs them as
-scheduler auxiliary work. Resource `down` callbacks remain unsupported.
+scheduler auxiliary work. Resource `down` callbacks use the same marker and a
+fresh no-caller environment.
 
 ### Register resource types during module load
 
@@ -340,10 +341,10 @@ creation and lookup, `Env::whereis_pid`, `Env::send`, `Env::make_ref`,
 `Env::error_tuple`, portable ETF conversion, Serde conversion, and
 `schedule::consume_timeslice`. As on stock BEAM, side effects performed by
 callback code outside the registration transaction cannot be rolled back.
-Destructor/down execution, resource monitors, and resource-backed binary
-aliasing remain unavailable. Callback execution will
-require a scheduler-owned queue and, for `down`, independent monitor identity;
-registration does not guess an execution context in the meantime.
+Destructor/down execution and independent resource monitors use the
+scheduler-owned auxiliary lane described in
+[Using Rustler resources](20-rustler-resources.md). Resource-backed binary
+aliasing remains unavailable.
 
 Ordinary Rust values keep Rustler's BEAM shapes. `Option<T>` uses `nil`, while
 an ordinary `Result<T, E>` uses `{:ok, value}` or `{:error, reason}`. This is

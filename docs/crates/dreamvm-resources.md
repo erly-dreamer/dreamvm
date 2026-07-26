@@ -127,19 +127,35 @@ This is the GC last-term semantic split: a Rustler magic-reference term owns an
 erased handle and releases it normally, while existing `ResourceRef` terms keep
 their explicit-close contract.
 
-`NativeResourceRegistration` carries an optional type-erased destructor plus
-Rust's `needs_drop::<T>()` answer. The Rustler shim invokes a custom destructor
-with a fresh process-independent callback environment before ordinary `Drop`.
-Callback-time allocation uses only the job's retained exact generation and is
-rejected after purge or while stopping. The environment exposes exact-VM
-atom/ref/ETF, local liveness/name lookup, and a no-sender NIF send; it does not
-expose `ProcessTable`, general `EnvOps`, caller pid, or timeslice authority.
+`NativeResourceRegistration` carries an optional type-erased destructor,
+Rust's `needs_drop::<T>()` answer, and an optional type-erased process-down
+callback. The Rustler shim invokes custom callbacks with a fresh
+process-independent environment. Callback-time allocation uses only the job's
+retained exact generation and is rejected after purge or while stopping. The
+environment exposes exact-VM atom/ref/ETF, local liveness/name lookup, and a
+no-sender NIF send; it does not expose `ProcessTable`, general `EnvOps`, caller
+pid, or timeslice authority.
 
-A registration marked as requesting a process-down callback is still rejected
-with `UnsupportedDownCallback`. The veto happens before transaction mutation,
-so a later callback-free registration may reuse the same name. Supporting
-`down` requires VM-owned resource-monitor identity and target-exit race
-handling; silently borrowing ordinary call context is not allowed.
+`NativeResourceDomain` also owns per-allocation process monitors. One active
+monitor reserves one slot in the same bounded scheduler auxiliary queue as
+finalizers. It carries an opaque per-VM token, a weak allocation handle, the
+exact target pid/domain, and its retained callback registration. The process
+crate's shared live-pid set is the one liveness/exit seam: successful
+registration observes that set while holding the resource-domain state, and
+successful target removal enters the same domain. A dead-before-registration
+target rolls back and returns failure. Target exit upgrades the weak allocation
+before releasing the monitor; that strong queued job keeps borrowed `down`
+access alive until the callback returns. If final allocation drop wins first,
+weak upgrade fails and the monitor is silently removed. Demonitoring and
+resource destruction remove active entries without calling `down`.
+When no Rustler resource monitor exists, the process-exit hook stops at one
+atomic presence check and never locks the resource registry.
+
+This is independent monitoring, not `ResourceOwner` ownership. A resource may
+monitor multiple targets, multiple tokens may name one target, and target death
+does not close or destroy the resource. VM stopping cancels unclaimed active
+monitors while already-queued callback jobs retain their exact generation and
+drain through the ordinary scheduler lane.
 
 This layer registers types and owns the immutable erased allocation substrate.
 The Rustler shim exposes `ResourceArc` and normal/dirty resource codecs over
@@ -147,9 +163,8 @@ that substrate: a magic-reference term owns an erased allocation clone and
 reuses the allocation's stable reference identity. Owned decode reconstructs a
 typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
 generation/type leases govern decode, while same-domain later generations may
-re-encode an old allocation. Resource `down` callbacks, monitors, and
-resource-backed binary ownership remain separate work and must reuse this
-identity rather than adding close semantics.
+re-encode an old allocation. Resource-backed binary ownership remains separate
+work and must reuse this identity rather than adding close semantics.
 Resource allocation during NIF initialization is not future work: ERTS has an internal
 checked-build assertion that it is not allowed in load/upgrade contexts and
 defines no supported result. DREAM's Rustler load callback records a sticky
