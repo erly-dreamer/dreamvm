@@ -19,8 +19,8 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     tests.compile_fail("tests/ui/nif/invalid_default_name.rs");
     tests.pass("tests/ui/nif/dirty_atom.rs");
     tests.pass("tests/ui/nif/dirty_nested_atom.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_local_pid_arg.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_local_pid_result.rs");
+    tests.pass("tests/ui/nif/dirty_local_pid_arg.rs");
+    tests.pass("tests/ui/nif/dirty_local_pid_result.rs");
     #[cfg(not(feature = "serde"))]
     tests.compile_fail("tests/ui/nif/invalid_feature_absent_serde_term.rs");
     tests.pass("tests/ui/nif/dirty_result_atom.rs");

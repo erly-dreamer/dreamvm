@@ -1683,6 +1683,13 @@ impl ProcessKernel {
                     let _ = reply
                         .send(!self.table.is_local_node(pid.node()) || self.table.is_alive(&pid));
                 }
+                SubstrateQuery::CanonicalLocalPid { pid, reply } => {
+                    let _ = reply.send(
+                        self.table
+                            .canonical_local_pid(&pid)
+                            .map(std::borrow::Cow::into_owned),
+                    );
+                }
                 SubstrateQuery::Whereis { name, reply } => {
                     let pid = match self.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
                         Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),

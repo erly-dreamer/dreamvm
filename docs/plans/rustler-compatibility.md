@@ -21,10 +21,10 @@ larger work package or a partially supported upstream type is complete. The
 roadmap ledger remains authoritative for the exact support classification and
 evidence attached to every Rustler row.
 
-Active implementation is paused after D2-VM's exact-VM dirty capability and
-same-source corpus. The bounded restart point is D2-process query operations
-below. D2-process effects and D2-resource do not reopen implicitly, and AOT
-plus generated NIF-cost work remain independently paused.
+D2-VM and the read-only D2-process query slice are integrated. The next bounded
+restart point is D2-process send/effect operations below. D2-resource does not
+reopen implicitly. AOT and generated NIF-cost work are independent programs
+whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
 
@@ -58,7 +58,7 @@ plus generated NIF-cost work remain independently paused.
 - [ ] Resume the remaining Rustler program in this order, with a review and
   green integration boundary between capability families:
   1. [x] D2-VM.
-  2. [ ] D2-process query operations.
+  2. [x] D2-process query operations.
   3. [ ] D2-process send/effect operations.
   4. [ ] D2-resource generation handoff.
   5. [ ] Resource destructor and down callbacks, monitoring/demonitoring, and
@@ -72,7 +72,8 @@ plus generated NIF-cost work remain independently paused.
      performance-isolation, and security-surface audits.
 - [ ] Keep partial-bitstring parity and dormant BootImage producer/carriage
   cleanup as separate checkpoints; neither is an implicit part of a D2
-  restart. Keep AOT and generated NIF-cost work paused.
+  restart. Keep AOT and generated NIF-cost work as separate checkpoints
+  governed by their own plans.
 
 ### R0 — macro and differential foundation
 
@@ -112,8 +113,9 @@ plus generated NIF-cost work remain independently paused.
   atom text conversion, fresh reference creation, process-name lookup,
   `error_tuple`, and local-pid `send` are shipped for their documented ordinary
   or initialization contexts. D2-VM also ships dirty atom creation/existing
-  lookup, `make_ref`, and portable safe/trusted ETF decoding. Dirty process
-  queries/effects, dirty resources, `LOCAL_EXT`, resource-payload recovery, and
+  lookup, `make_ref`, and portable safe/trusted ETF decoding. D2-process ships
+  dirty caller identity, local-pid codecs/liveness, and `whereis_pid`. Dirty
+  process effects, dirty resources, `LOCAL_EXT`, resource-payload recovery, and
   the other itemized verbs remain.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
@@ -138,16 +140,23 @@ plus generated NIF-cost work remain independently paused.
     safe/trusted ETF, atom-dependent serde, and nested higher-order dirty
     callback coverage; add focused two-VM atom quota/isolation and
     queued/running completion-drop and fatal owner-exit proofs.
-- [ ] After D2-VM review, add D2-process as a separate per-invocation
-  capability: caller PID and VM domain plus narrow scheduler query/effect
-  channels for liveness, `whereis_pid`, and exact NIF send. Never move a
-  process `Env`, `EnvOps`, branded term, or `ProcessTable` borrow to the worker;
-  reuse the scheduler-owned query and NIF prepare/trace/commit paths, and make
-  every reply wait terminate when its route or runtime closes.
-  - [ ] Differentially cover PID codecs/liveness, cross-VM rejection,
-    direct/dead/name/port/remote-panic lookup, self/sibling/dead/exiting sends,
-    exit races, trace and sequence-token ordering, waiting wakeup,
-    multi-scheduler routing, and shutdown.
+- [x] Add read-only D2-process authority as a separate per-invocation
+  capability: caller PID and VM domain plus narrow scheduler queries for
+  liveness and `whereis_pid`. Never move a process `Env`, `EnvOps`, branded
+  term, or `ProcessTable` borrow to the worker. Every successful enqueue wakes
+  the scheduler, and both enqueue and reply closure release a waiting worker.
+  - [x] Differentially cover dirty PID codecs/liveness and
+    direct/dead/name/port/remote-panic lookup. Focused tests cover cross-VM
+    domain rejection, admitted query-only authority, cross-home
+    caller/liveness/name routing, scheduler wakeup for every synchronous query,
+    and shutdown closure.
+- [ ] Add D2-process send/effect authority as a capability distinct from the
+  query slice. Reuse the scheduler-owned exact NIF prepare/trace/commit path;
+  do not widen read authority into general process effects.
+  - [ ] Differentially cover self/sibling/dead/exiting sends, exit races, trace
+    and sequence-token ordering, waiting wakeup, multi-scheduler routing, and
+    shutdown. Until this lands, dirty `Env::send` rejects before invoking the
+    message encoder.
 - [ ] After the VM/process reviews, add D2-resource: resolve and retain the
   exact loaded-resource generation before handoff, install it through worker
   decode/body/encode/detach, and drop it only after completion. Cover dirty
@@ -160,12 +169,11 @@ plus generated NIF-cost work remain independently paused.
   expression-complete `atoms!`, and exact-VM admission are shipped. Upstream
   `Copy` and raw C conversion are explicit permanent representation
   boundaries, not unfinished work.
-- [x] Certify the ordinary-call `LocalPid` contract: local-only codecs, caller
-  pid, liveness, equality/hash/order, name lookup, and send are shipped with an
-  opaque VM-domain token that rejects foreign retained values. Upstream `Copy`
-  and raw C conversion are permanent boundaries. Dirty caller/process
-  operations belong to the separate D2-process capability, not this leaf-type
-  row.
+- [x] Certify the `LocalPid` contract: local-only codecs, caller pid, liveness,
+  equality/hash/order, and name lookup are shipped for normal and admitted
+  dirty calls with an opaque VM-domain token that rejects foreign retained
+  values. Send remains normal-only. Upstream `Copy` and raw C conversion are
+  permanent boundaries.
 - [x] Ship checked `Binary::make_subbinary` over rooted shared byte windows with
   exact overflow/bounds failure, OTP's through-64-byte copy threshold, larger
   and nested root retention (including unaligned whole-byte inputs),

@@ -1,4 +1,4 @@
-rustler::init!("Elixir.Nif.InvalidDirtyLocalPidArg");
+rustler::init!("Elixir.Nif.DirtyLocalPidArg");
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn dirty_pid(pids: Option<Vec<rustler::LocalPid>>) -> usize {

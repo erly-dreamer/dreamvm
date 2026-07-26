@@ -48,10 +48,12 @@ defmodule PortedNif do
     built_new_binaries: {"beam", "term", <<>>},
     pid_roundtrip: true,
     remote_pid_badarg: {:error, :badarg},
+    dirty_pid_queries: {true, true, false},
     env_atom_helpers: {{true, true}, {true, "é", true, true, true}, {:error, "reason"}},
     rustler_etf:
       {3, [true, true, true, true, true, true, true, true, true, true, true, true, true, true]},
     whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
+    dirty_whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
     env_send: {true, true, true, true, true},
     local_pid_serial_order: -1,
     ref_roundtrip: true,
@@ -212,9 +214,11 @@ defmodule PortedNif do
       built_new_binaries: Native.build_new_binaries(),
       pid_roundtrip: Native.echo_pid(self()) == self(),
       remote_pid_badarg: capture_error(fn -> Native.echo_pid(remote_pid()) end),
+      dirty_pid_queries: dirty_pid_query_report(),
       env_atom_helpers: Native.env_atom_helpers(self()),
       rustler_etf: Native.rustler_etf_probe(compressed),
       whereis_pid: whereis_pid_report(),
+      dirty_whereis_pid: whereis_pid_report(&Native.dirty_whereis_pid/1),
       env_send: env_send_report(),
       local_pid_serial_order:
         Native.local_pid_order(
@@ -388,7 +392,25 @@ defmodule PortedNif do
     end
   end
 
+  defp dirty_pid_query_report do
+    dead = spawn(fn -> :ok end)
+    monitor = Process.monitor(dead)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^dead, _reason} -> :ok
+    end
+
+    {reported_caller, caller_alive, dead_alive} =
+      Native.dirty_pid_queries(self(), dead)
+
+    {reported_caller == self(), caller_alive, dead_alive}
+  end
+
   defp whereis_pid_report do
+    whereis_pid_report(&Native.whereis_pid/1)
+  end
+
+  defp whereis_pid_report(lookup) do
     registered =
       spawn(fn ->
         receive do
@@ -398,7 +420,7 @@ defmodule PortedNif do
 
     try do
       true = Process.register(registered, :ported_nif_whereis_live)
-      whereis_pid_report_with_dead_process(registered)
+      whereis_pid_report_with_dead_process(lookup, registered)
     after
       unregister_if_owned(:ported_nif_whereis_live, registered)
       send(registered, :stop)
@@ -444,7 +466,7 @@ defmodule PortedNif do
     {live_result, live_delivered, dead_rejected, self_result, self_delivered}
   end
 
-  defp whereis_pid_report_with_dead_process(registered) do
+  defp whereis_pid_report_with_dead_process(lookup, registered) do
     dead =
       spawn(fn ->
         receive do
@@ -461,29 +483,29 @@ defmodule PortedNif do
         {:DOWN, ^monitor, :process, ^dead, _reason} -> :ok
       end
 
-      whereis_pid_report_with_port(registered, dead)
+      whereis_pid_report_with_port(lookup, registered, dead)
     after
       unregister_if_owned(:ported_nif_whereis_dead, dead)
       send(dead, :stop)
     end
   end
 
-  defp whereis_pid_report_with_port(registered, dead) do
+  defp whereis_pid_report_with_port(lookup, registered, dead) do
     port = Port.open({:spawn_executable, "/bin/cat"}, [:binary, :use_stdio])
 
     try do
       true = Process.register(port, :ported_nif_whereis_port)
 
       {
-        Native.whereis_pid(self()) == self(),
-        Native.whereis_pid(:ported_nif_whereis_live) == registered,
-        Native.whereis_pid(:ported_nif_whereis_missing) == nil,
-        Native.whereis_pid(:ported_nif_whereis_dead) == nil,
-        Native.whereis_pid(dead) == dead,
-        Native.whereis_pid({:not, :a_pid_or_atom}) == nil,
-        Native.whereis_pid(port) == nil,
-        Native.whereis_pid(:ported_nif_whereis_port) == nil,
-        capture_error(fn -> Native.whereis_pid(remote_pid()) end)
+        lookup.(self()) == self(),
+        lookup.(:ported_nif_whereis_live) == registered,
+        lookup.(:ported_nif_whereis_missing) == nil,
+        lookup.(:ported_nif_whereis_dead) == nil,
+        lookup.(dead) == dead,
+        lookup.({:not, :a_pid_or_atom}) == nil,
+        lookup.(port) == nil,
+        lookup.(:ported_nif_whereis_port) == nil,
+        capture_error(fn -> lookup.(remote_pid()) end)
       }
     after
       unregister_if_owned(:ported_nif_whereis_port, port)

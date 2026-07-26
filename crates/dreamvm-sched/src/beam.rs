@@ -83,6 +83,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
+use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError;
 use dreamvm_bif_erlang::{BifTable, ExportRegistry};
 use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
@@ -95,6 +96,62 @@ use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+
+struct SchedulerRustlerDirtyProcessQueries {
+    tx: std::sync::mpsc::Sender<SubstrateQuery>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl SchedulerRustlerDirtyProcessQueries {
+    fn submit_and_wait<T>(
+        &self,
+        query: impl FnOnce(std::sync::mpsc::Sender<T>) -> SubstrateQuery,
+    ) -> Result<T, RustlerDirtyProcessQueryError> {
+        let (reply, reply_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(query(reply))
+            .map_err(|_| RustlerDirtyProcessQueryError::route_closed())?;
+        // `notify_one` retains a permit when the scheduler has not parked yet.
+        // On shutdown, either this enqueue fails or the dropped query releases
+        // its reply sender, so `recv` also returns instead of stranding a dirty
+        // worker.
+        self.wake.notify_one();
+        reply_rx
+            .recv()
+            .map_err(|_| RustlerDirtyProcessQueryError::route_closed())
+    }
+}
+
+impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries
+    for SchedulerRustlerDirtyProcessQueries
+{
+    fn canonical_local_pid(
+        &self,
+        pid: &ErlPid,
+    ) -> Result<Option<ErlPid>, RustlerDirtyProcessQueryError> {
+        self.submit_and_wait(|reply| SubstrateQuery::CanonicalLocalPid {
+                pid: pid.clone(),
+                reply,
+            })
+    }
+
+    fn is_process_alive(&self, pid: &ErlPid) -> Result<bool, RustlerDirtyProcessQueryError> {
+        self.submit_and_wait(|reply| SubstrateQuery::IsProcessAlive {
+                pid: pid.clone(),
+                reply,
+            })
+    }
+
+    fn whereis_pid(
+        &self,
+        name: &erly_symbols::Atom,
+    ) -> Result<Option<ErlPid>, RustlerDirtyProcessQueryError> {
+        self.submit_and_wait(|reply| SubstrateQuery::Whereis {
+                name: name.clone(),
+                reply,
+            })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pillar-3 virtual time: the test-side clock verbs
@@ -995,6 +1052,7 @@ impl Scheduler {
 
         // Spawn a task-less local pid for runtime-owned ETS operations.
         let runtime_helper_pid = table.spawn(SpawnOpts::default());
+        let mut kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
 
         // Pre-register the DREAM-shipped support modules:
         //
@@ -1035,7 +1093,28 @@ impl Scheduler {
             spawn_defaults,
             environment,
         ));
-        table.set_os_signal_inbox(Arc::clone(&vm_registries.os_signal_inbox));
+        kernel
+            .table
+            .set_os_signal_inbox(Arc::clone(&vm_registries.os_signal_inbox));
+        let io = SchedulerIo::new(
+            Arc::clone(&vm_registries.io_accounting),
+            Arc::clone(&vm_registries.environment),
+            dreamvm_port::PortIdGenerator::new(kernel.table.local_node().clone()),
+        );
+        // Dirty workers submit read-only process queries through the scheduler
+        // owner rather than touching ProcessTable off-slot. Notify after every
+        // successful enqueue: the receiver may already be parked, and a worker
+        // synchronously waiting for its reply must not depend on the idle
+        // safety-net timeout. Dropping the scheduler receiver closes either
+        // channel and turns shutdown into a loud NIF failure instead of a
+        // stranded worker.
+        bif_table.bind_rustler_dirty_process_queries(
+            Arc::new(SchedulerRustlerDirtyProcessQueries {
+                tx: kernel.substrate_query_sender(),
+                wake: Arc::clone(&io.sched_inbox_notify),
+            }),
+            kernel.table.local_pid_domain(),
+        );
         let env = Arc::new(Environment::new(
             Arc::clone(&atom_table),
             bif_table,
@@ -1046,15 +1125,9 @@ impl Scheduler {
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
         ));
         let slot_context_cache = SlotContextCache::new(&env);
-        let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
-        let environment = Arc::clone(&env.vm_registries.environment);
-        let port_id_generator =
-            dreamvm_port::PortIdGenerator::new(table.local_node().clone());
-        let mut kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
-        let io = SchedulerIo::new(io_accounting, environment, port_id_generator);
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
             SchedulerId::FIRST,
             Arc::clone(&env.code_operations),
@@ -3737,6 +3810,121 @@ mod tests {
     use dreamvm_term::{AtomIndex, Term};
 
     static LIVE_PORT_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+    #[tokio::test]
+    async fn dirty_process_queries_wake_for_every_synchronous_query() {
+        use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries;
+
+        let pid = ErlPid::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            17,
+            0,
+            0,
+        );
+        let name = erly_symbols::Atom::known("dirty_query_name");
+
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let queries = Arc::new(SchedulerRustlerDirtyProcessQueries {
+            tx,
+            wake: Arc::clone(&wake),
+        });
+        let canonical_worker = {
+            let queries = Arc::clone(&queries);
+            let pid = pid.clone();
+            std::thread::spawn(move || queries.canonical_local_pid(&pid))
+        };
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("canonical-pid query wakes the scheduler");
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            SubstrateQuery::CanonicalLocalPid {
+                pid: queried,
+                reply,
+            } => {
+                assert_eq!(queried, pid);
+                reply.send(Some(pid.clone())).unwrap();
+            }
+            _ => panic!("canonical-pid adapter sent the wrong query"),
+        }
+        assert_eq!(canonical_worker.join().unwrap().unwrap(), Some(pid.clone()));
+
+        let alive_worker = {
+            let queries = Arc::clone(&queries);
+            let pid = pid.clone();
+            std::thread::spawn(move || queries.is_process_alive(&pid))
+        };
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("liveness query wakes the scheduler");
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            SubstrateQuery::IsProcessAlive {
+                pid: queried,
+                reply,
+            } => {
+                assert_eq!(queried, pid);
+                reply.send(true).unwrap();
+            }
+            _ => panic!("liveness adapter sent the wrong query"),
+        }
+        assert!(alive_worker.join().unwrap().unwrap());
+
+        let whereis_worker = {
+            let queries = Arc::clone(&queries);
+            let name = name.clone();
+            std::thread::spawn(move || queries.whereis_pid(&name))
+        };
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("whereis query wakes the scheduler");
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            SubstrateQuery::Whereis {
+                name: queried,
+                reply,
+            } => {
+                assert_eq!(queried, name);
+                reply.send(Some(pid.clone())).unwrap();
+            }
+            _ => panic!("whereis adapter sent the wrong query"),
+        }
+        assert_eq!(whereis_worker.join().unwrap().unwrap(), Some(pid));
+    }
+
+    #[test]
+    fn dirty_process_query_shutdown_releases_waiting_worker() {
+        use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries;
+
+        let (tx, rx) = mpsc::channel();
+        let queries = Arc::new(SchedulerRustlerDirtyProcessQueries {
+            tx,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        });
+        let worker = {
+            let queries = Arc::clone(&queries);
+            std::thread::spawn(move || {
+                queries.whereis_pid(&erly_symbols::Atom::known("shutdown_query"))
+            })
+        };
+
+        let pending = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(pending);
+        assert!(
+            worker.join().unwrap().is_err(),
+            "dropping a queued query must close its reply and release the worker"
+        );
+        drop(rx);
+        assert!(
+            queries
+                .is_process_alive(&ErlPid::new(
+                    erly_symbols::Atom::known("nonode@nohost"),
+                    1,
+                    0,
+                    0,
+                ))
+                .is_err(),
+            "a stopped scheduler must reject new synchronous queries"
+        );
+    }
 
     struct PortOwnerProbe(mpsc::Sender<ErlPid>);
 

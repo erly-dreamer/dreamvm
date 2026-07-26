@@ -210,6 +210,12 @@ alias as the routing boundary.
 - The initial standard-library query sender has no wake handle. An idle
   scheduler discovers a new local query through the run loop's bounded poll;
   forwarding then wakes the resident sibling immediately.
+- The scheduler's dirty-Rustler adapter wraps that same query sender with its
+  primary wake handle because a dirty worker waits synchronously for the
+  one-shot answer. Canonical-pid, liveness, and registered-name submissions all
+  use the common wake-and-wait path. A stopped route rejects the enqueue, and a
+  queued query dropped during shutdown closes its reply, so neither case
+  strands the worker.
 - No callback or query may block a scheduler thread. Genuine asynchronous work
   returns to a native task or a scheduled BEAM process.
 - Pids, references, atoms, and node names use the canonical `erly-symbols`

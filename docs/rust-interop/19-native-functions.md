@@ -663,7 +663,7 @@ versions and must not be persisted. Raw `Term::get_erl_type()` is not part of
 the shim because its result is a C `sys` enum. Use the safe
 `term.get_type() -> TermType` API instead.
 
-### Use the normal-process environment
+### Ask about processes from normal or dirty work
 
 A normal NIF runs as the BEAM process that called it. Its `Env` can report that
 process, ask whether a local pid is alive, and create or look up atoms through
@@ -708,17 +708,26 @@ or send to it. A call in another in-process DREAM VM treats it as foreign:
 liveness is false, send returns `SendError`, and encoding fails loudly instead
 of letting colliding `nonode@nohost` pid bits address the wrong process.
 
-Dirty signatures that directly or recursively name `LocalPid` are currently
-compile-gated because a worker-local arena does not supply the selected VM's
-local-pid domain. A type alias or application codec can hide that type from the
-attribute's syntax check; if its codec asks for the missing domain at runtime,
-the call fails loudly as `error:nif_panicked`. Schedule that NIF as `Normal`
-until the dirty worker receives the owned domain capability.
+Dirty NIFs can use the read-only part of that process view too. `LocalPid`
+arguments and returns, `Env::pid`, `LocalPid::is_alive`, and
+`Env::whereis_pid` use the calling VM's exact pid domain and scheduler-owned
+queries:
 
-These process operations require an ordinary NIF call. A dirty NIF and a
-module load callback have no ordinary caller capability; invoking `pid`, atom
-table operations, pid decoding/liveness, `send`, or similar process helpers
-there fails loudly.
+```rust
+#[rustler::nif(schedule = "DirtyCpu")]
+fn inspect_while_dirty(
+    env: rustler::Env<'_>,
+    target: rustler::LocalPid,
+) -> (rustler::LocalPid, bool) {
+    (env.pid(), target.is_alive(env))
+}
+```
+
+This grants observation, not general process authority. A dirty worker never
+borrows DREAM's process table or the normal call's mutable environment.
+`Env::send` remains normal-only and rejects a dirty call before it invokes the
+message encoder. Module-load callbacks have no caller or process-query
+capability.
 
 ### Send a message to a local process
 
@@ -747,8 +756,9 @@ ordinary process tracing, with the send trace published before the payload even
 when the receiver is itself the tracer. Because Rustler passes a null message
 environment, it does not advance or emit sequence tracing and the receiver
 preserves its existing sequence token. Initialization and dirty `Env::send`
-remain gated; they need separately owned capabilities rather than a fabricated
-caller.
+remain gated; they need separately owned effect capabilities rather than a
+fabricated caller. In particular, dirty caller/liveness/name-query support does
+not imply permission to send.
 
 ### Find a local process by name or pid
 
@@ -776,8 +786,8 @@ Rustler 0.37.4 has one surprising edge: it recognizes a remote pid as a pid,
 then unwraps decoding it as `LocalPid`. That panic reaches callers as
 `error:nif_panicked`; DREAM preserves the behavior for source compatibility
 rather than turning it into `nil`. Reject remote pids before this helper when
-they can come from untrusted input. DREAM currently supports this lookup only
-from an ordinary NIF Env; load and dirty environments remain unfinished.
+they can come from untrusted input. DREAM supports this lookup from normal and
+admitted dirty NIF Envs; module-load environments have no process view.
 
 ### Create a reference for a reply tag
 
@@ -822,11 +832,12 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
-This is a bounded call-scoped arena, scheduling, atom, ETF, process, and
-normal-resource capability, not general `Env` support. `NewBinary` and
-`MapIterator` work through normal and dirty call arenas; `whereis_pid` and
-`ResourceArc` remain normal-call capabilities. `make_ref` and portable
-`binary_to_term` work in dirty calls and the private initialization arena.
+This is a bounded call-scoped arena, scheduling, atom, ETF, process-query, and
+normal-resource capability, not general `Env` support. `NewBinary`,
+`MapIterator`, local-pid codecs/liveness, caller identity, and `whereis_pid`
+work through normal and dirty call arenas. `Env::send` and `ResourceArc` remain
+normal-call capabilities. `make_ref` and portable `binary_to_term` work in
+dirty calls and the private initialization arena.
 Resource
 callbacks, monitors, resource-backed binaries, dirty resource values, and the
 remaining `Env` verbs are unfinished compatibility work; a
@@ -858,9 +869,10 @@ at the same boundary as stock Rustler.
 
 Dirty calls use the same return fold for `BadArg`, atom-naming errors,
 `RaiseTerm`, and `Error::Term`. The exact VM is captured before scheduler
-handoff and exposed inside the worker only as a borrowed, call-bounded
-atom/reference/portable-ETF capability. This lets recursive `Atom`, all five
-`Error` variants, atom-bearing serde, and `Env::make_ref` match Rustler without
+handoff and exposed inside the worker only through borrowed, call-bounded
+atom/reference/portable-ETF and query-only process capabilities. This lets
+recursive `Atom`/`LocalPid`, all five `Error` variants, atom-bearing serde,
+caller/liveness/name queries, and `Env::make_ref` match Rustler without
 creating an ambient VM accessor. Dirty process effects and resources remain
 separate capability work.
 

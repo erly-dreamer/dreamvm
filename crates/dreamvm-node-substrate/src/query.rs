@@ -779,6 +779,18 @@ pub enum SubstrateQuery {
         reply: Sender<bool>,
     },
 
+    /// Convert a pid that names this VM to its canonical local identity.
+    ///
+    /// This is node-scoped rather than residency-scoped: a dead local pid must
+    /// still decode as a local pid, and every scheduler shard shares the VM's
+    /// local-node aliases.
+    CanonicalLocalPid {
+        /// The pid whose ownership is being classified.
+        pid: Pid,
+        /// `Some` with the canonical local value, or `None` for a remote pid.
+        reply: Sender<Option<Pid>>,
+    },
+
     /// What pid (if any) is `name` registered to in the authoritative table?
     ///
     /// The scheduler answers `ProcessTable::whereis_name(name)`, resolving the
@@ -938,7 +950,8 @@ impl SubstrateQuery {
             | Self::ProcessSummary { pid, .. }
             | Self::KillProcess { pid, .. }
             | Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
-            Self::Whereis { .. }
+            Self::CanonicalLocalPid { .. }
+            | Self::Whereis { .. }
             | Self::BreakInfo { .. }
             | Self::ProcessKillerList { .. }
             | Self::ProcessListPart { .. }

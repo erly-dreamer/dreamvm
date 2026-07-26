@@ -50,9 +50,11 @@ register_nif_interception! {
         BUILD_BYTES_BIF,
         BUILD_NEW_BINARIES_BIF,
         ECHO_PID_BIF,
+        DIRTY_PID_QUERIES_BIF,
         ENV_ATOM_HELPERS_BIF,
         RUSTLER_ETF_PROBE_BIF,
         WHEREIS_PID_BIF,
+        DIRTY_WHEREIS_PID_BIF,
         SEND_MESSAGE_BIF,
         LOCAL_PID_ORDER_BIF,
         ECHO_REF_BIF,
@@ -277,6 +279,25 @@ fn echo_pid(env: &mut dyn EnvOps, p: Pid) -> Result<Pid, Exception> {
 }
 
 #[bif(wants_env = true)]
+fn dirty_pid_queries(
+    env: &mut dyn EnvOps,
+    caller: Pid,
+    dead: Pid,
+) -> Result<(Pid, bool, bool), Exception> {
+    let caller = env
+        .canonical_local_pid(&caller)
+        .ok_or_else(Exception::badarg)?;
+    let dead = env
+        .canonical_local_pid(&dead)
+        .ok_or_else(Exception::badarg)?;
+    Ok((
+        env.self_pid(),
+        env.is_process_alive(&caller),
+        env.is_process_alive(&dead),
+    ))
+}
+
+#[bif(wants_env = true)]
 fn env_atom_helpers(env: &mut dyn EnvOps, caller: Pid) -> Result<Term, Exception> {
     let caller = env
         .canonical_local_pid(&caller)
@@ -386,6 +407,23 @@ fn whereis_pid(env: &mut dyn EnvOps, name_or_pid: Term) -> Result<Option<Pid>, E
         ReprView::Atom(name) => {
             // This is deliberately the process-only registry view: an atom
             // registered to a live local port therefore returns None.
+            let Some(pid) = env.whereis(name.atom()) else {
+                return Ok(None);
+            };
+            Ok(env.is_process_alive(&pid).then_some(pid))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[bif(wants_env = true)]
+fn dirty_whereis_pid(env: &mut dyn EnvOps, name_or_pid: Term) -> Result<Option<Pid>, Exception> {
+    match name_or_pid.view() {
+        ReprView::Pid(pid) => env
+            .canonical_local_pid(pid.inner())
+            .map(Some)
+            .ok_or_else(|| Exception::error(Term::atom(atom("nif_panicked")))),
+        ReprView::Atom(name) => {
             let Some(pid) = env.whereis(name.atom()) else {
                 return Ok(None);
             };

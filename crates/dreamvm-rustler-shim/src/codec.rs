@@ -652,6 +652,7 @@ mod tests {
                     reference: None,
                     vm: None,
                     process: None,
+                    send: None,
                     scope: Some(scope),
                     call_id: PhantomData,
                 })
@@ -686,10 +687,6 @@ mod tests {
 
         fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
             self.domain.clone()
-        }
-
-        fn nif_send(&self, target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
-            target.id() != 71
         }
 
         fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
@@ -729,6 +726,16 @@ mod tests {
         }
     }
 
+    impl crate::SendCapability for TestProcess {
+        fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+            self.domain.clone()
+        }
+
+        fn nif_send(&self, target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
+            target.id() != 71
+        }
+    }
+
     fn with_process_env<R>(body: impl for<'a> FnOnce(Env<'a>) -> R) -> R {
         crate::call_arena::with_call_scope_and::<_, RawTerm, _>(
             &TestTimeslice,
@@ -739,6 +746,7 @@ mod tests {
                     reference: None,
                     vm: None,
                     process: Some(&*TEST_PROCESS),
+                    send: Some(&*TEST_PROCESS),
                     scope: Some(scope),
                     call_id: PhantomData,
                 })

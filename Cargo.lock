@@ -4881,6 +4881,7 @@ dependencies = [
  "dreamvm-nif",
  "dreamvm-resources",
  "dreamvm-rustler-macros",
+ "dreamvm-sched",
  "dreamvm-term",
  "erly-symbols",
  "inventory",

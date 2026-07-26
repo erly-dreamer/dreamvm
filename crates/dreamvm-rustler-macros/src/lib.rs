@@ -355,7 +355,6 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
 
     let env_param = rustler_env_param(&user_fn)?;
     if schedule.is_dirty() {
-        validate_dirty_local_pid_shape(&user_fn)?;
         validate_dirty_resource_shape(&user_fn)?;
         lower_dirty_semantic_call(&mut user_fn, env_param.as_ref())?;
         // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
@@ -473,31 +472,6 @@ fn type_contains_named_path(ty: &Type, names: &[&str]) -> bool {
             .any(|ty| type_contains_named_path(ty, names)),
         _ => false,
     }
-}
-
-/// Reject `LocalPid` values on dirty call signatures. A dirty worker has no
-/// selected-VM local-pid domain, so visible pid bits alone cannot prove a
-/// retained pid belongs to this VM.
-fn validate_dirty_local_pid_shape(user_fn: &ItemFn) -> syn::Result<()> {
-    const DIAGNOSTIC: &str = "dirty Rustler LocalPid arguments and returns require DREAM's owned dirty VM local-pid-domain capability; use `schedule = \"Normal\"` for now";
-
-    for input in &user_fn.sig.inputs {
-        let FnArg::Typed(param) = input else {
-            continue;
-        };
-        if is_rustler_env_type(&param.ty) {
-            continue;
-        }
-        if type_contains_named_path(&param.ty, &["LocalPid"]) {
-            return Err(syn::Error::new_spanned(&param.ty, DIAGNOSTIC));
-        }
-    }
-
-    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_named_path(ty, &["LocalPid"]))
-    {
-        return Err(syn::Error::new_spanned(&user_fn.sig.output, DIAGNOSTIC));
-    }
-    Ok(())
 }
 
 /// Reject owned `ResourceArc` values on dirty call signatures. Resource terms

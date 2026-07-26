@@ -430,11 +430,12 @@ impl<'call> Term<'call> {
 /// live call arena used by the documented term helpers and the scheduling
 /// capability needed by [`schedule::consume_timeslice`]. The `#[nif]` macro
 /// constructs it for one call; application code cannot construct or retain one.
-/// Fresh reference creation is supported in ordinary process calls and
-/// module-load callbacks. Registered-process lookup and same-VM [`LocalPid`]
-/// delivery through [`Env::send`] are supported only for ordinary calls.
-/// General send targets, arbitrary term construction, and the remaining
-/// Rustler `Env` verbs are not supported.
+/// Fresh reference creation is supported in ordinary process calls,
+/// admitted dirty calls, and module-load callbacks. Caller identity, local-pid
+/// codecs/liveness, and registered-process lookup are available in ordinary
+/// and admitted dirty calls. Same-VM [`LocalPid`] delivery through
+/// [`Env::send`] remains ordinary-only. General send targets, arbitrary term
+/// construction, and the remaining Rustler `Env` verbs are not supported.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
@@ -442,6 +443,7 @@ pub struct Env<'call> {
     reference: Option<&'call dyn ReferenceCapability>,
     vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'call>>,
     process: Option<&'call dyn ProcessCapability>,
+    send: Option<&'call dyn SendCapability>,
     scope: Option<CallScope<'call, RawTerm>>,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
@@ -493,7 +495,7 @@ impl<'call> Env<'call> {
     #[inline]
     fn process_capability(self) -> &'call dyn ProcessCapability {
         self.process
-            .expect("Rustler process Env operation requires an ordinary process NIF call")
+            .expect("Rustler process Env operation requires a scheduled process NIF call")
     }
 
     #[inline]
@@ -553,15 +555,16 @@ impl<'call> Env<'call> {
         self.process_capability().local_pid_domain()
     }
 
-    /// Return the pid of the process executing this ordinary NIF call.
+    /// Return the pid of the process executing this NIF call.
     ///
-    /// This operation is unavailable in load and dirty environments, which do
-    /// not carry a calling process.
+    /// Normal calls read the live process environment. An admitted dirty call
+    /// carries the same caller identity into its worker-local environment.
+    /// Module-load and direct off-slot environments have no caller.
     ///
     /// # Panics
     ///
-    /// Panics at the shim boundary when called from a load or dirty
-    /// environment rather than fabricating an identity.
+    /// Panics at the shim boundary when called from a module-load or direct
+    /// off-slot environment rather than fabricating an identity.
     #[inline]
     pub fn pid(self) -> LocalPid {
         let process = self.process_capability();
@@ -634,7 +637,8 @@ impl<'call> Env<'call> {
     /// an atom is resolved through the VM's process-only name registry and is
     /// returned only while the selected local process is live. Missing/dead
     /// names, names registered to ports, and other term shapes return `None`.
-    /// This operation requires an ordinary process Env.
+    /// This operation requires a scheduled normal or admitted dirty process
+    /// Env.
     ///
     /// # Panics
     ///
@@ -645,8 +649,9 @@ impl<'call> Env<'call> {
     #[inline]
     pub fn whereis_pid(self, name_or_pid: impl Encoder) -> Option<LocalPid> {
         // Acquire this before inspecting the term so every input shape obeys
-        // the same ordinary-process Env boundary. In particular, load and
-        // dirty environments must not turn a non-atom into a silent `None`.
+        // the same scheduled-process Env boundary. In particular, load and
+        // direct off-slot environments must not turn a non-atom into a silent
+        // `None`.
         let process = self.process_capability();
         let name_or_pid = name_or_pid.encode(self);
         if name_or_pid.is_pid() {
@@ -670,16 +675,18 @@ impl<'call> Env<'call> {
     /// `!`'s success-on-dead-pid contract.
     #[inline]
     pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), crate::env::SendError> {
-        // Gate load/dirty environments before encoding, matching Rustler's
-        // normal-scheduler Env check.
-        let process = self.process_capability();
+        // D2-process queries do not grant D2-process effects. Gate before
+        // encoding so an unsupported dirty/load send cannot admit atoms,
+        // allocate resources, or run application encoder side effects.
+        let send = self
+            .send
+            .expect("DREAM supports Rustler Env::send only in ordinary process NIF calls");
         let message = message.encode(self);
-        let domain = process.local_pid_domain();
+        let domain = send.local_pid_domain();
         if !pid.belongs_to(&domain) {
             return Err(SendError);
         }
-        process
-            .nif_send(&pid.0, message.raw().clone())
+        send.nif_send(&pid.0, message.raw().clone())
             .then_some(())
             .ok_or(SendError)
     }
@@ -748,13 +755,17 @@ trait ReferenceCapability {
 trait ProcessCapability: ReferenceCapability {
     fn pid(&self) -> erly_symbols::Pid;
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
-    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool;
     fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid>;
     fn intern_atom(&self, name: &str) -> Result<RawTerm, ()>;
     fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
     fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
     fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid>;
     fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool;
+}
+
+trait SendCapability {
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
+    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool;
 }
 
 struct ProcessTimeslice<'ops> {
@@ -798,11 +809,6 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     }
 
     #[inline]
-    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
-        self.ops.borrow_mut().nif_send(target, msg)
-    }
-
-    #[inline]
     fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
         self.ops.borrow_mut().whereis(name)
     }
@@ -836,6 +842,18 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     }
 }
 
+impl SendCapability for ProcessTimeslice<'_> {
+    #[inline]
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.ops.borrow_mut().local_pid_domain()
+    }
+
+    #[inline]
+    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+        self.ops.borrow_mut().nif_send(target, msg)
+    }
+}
+
 struct DirtyTimeslice<'vm> {
     vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'vm>>,
 }
@@ -852,6 +870,75 @@ impl TimesliceCapability for DirtyTimeslice<'_> {
         self.vm
             .expect("Rustler dirty ETF decoding requires an admitted exact VM")
             .decode_external_term(data, safe)
+    }
+}
+
+impl ReferenceCapability for DirtyTimeslice<'_> {
+    #[inline]
+    fn make_ref(&self) -> erly_symbols::Ref {
+        self.vm
+            .expect("Rustler dirty reference creation requires an admitted exact VM")
+            .make_ref()
+    }
+}
+
+impl ProcessCapability for DirtyTimeslice<'_> {
+    #[inline]
+    fn pid(&self) -> erly_symbols::Pid {
+        self.vm
+            .expect("Rustler dirty caller pid requires an admitted process call")
+            .caller_pid()
+    }
+
+    #[inline]
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.vm
+            .expect("Rustler dirty local-pid domain requires an admitted process call")
+            .local_pid_domain()
+    }
+
+    #[inline]
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        self.vm
+            .expect("Rustler dirty whereis requires an admitted process call")
+            .whereis_pid(name)
+    }
+
+    #[inline]
+    fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+        self.vm
+            .expect("Rustler dirty atom admission requires an admitted exact VM")
+            .intern_atom(name)
+            .map_err(|_| ())
+    }
+
+    #[inline]
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+        self.vm
+            .expect("Rustler dirty atom admission requires an admitted exact VM")
+            .intern_atom_latin1(bytes)
+            .map_err(|_| ())
+    }
+
+    #[inline]
+    fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.vm
+            .expect("Rustler dirty atom lookup requires an admitted exact VM")
+            .existing_atom_latin1(bytes)
+    }
+
+    #[inline]
+    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        self.vm
+            .expect("Rustler dirty local-pid decode requires an admitted process call")
+            .canonical_local_pid(pid)
+    }
+
+    #[inline]
+    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+        self.vm
+            .expect("Rustler dirty liveness requires an admitted process call")
+            .is_process_alive(pid)
     }
 }
 
@@ -905,6 +992,7 @@ fn with_term_call_capabilities(
                 reference: None,
                 vm: None,
                 process: capabilities.1,
+                send: None,
                 scope: Some(scope),
                 call_id: PhantomData,
             };
@@ -930,26 +1018,28 @@ fn with_nif_call(
     capability: &dyn TimesliceCapability,
     body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
 ) -> Result<RawTerm, dreamvm_error::Exception> {
-    with_nif_call_capabilities(capability, None, body)
+    with_nif_call_capabilities(capability, None, None, body)
 }
 
 fn with_nif_call_capabilities(
     timeslice: &dyn TimesliceCapability,
     process: Option<&dyn ProcessCapability>,
+    send: Option<&dyn SendCapability>,
     body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
 ) -> Result<RawTerm, dreamvm_error::Exception> {
-    with_nif_call_vm_capabilities(timeslice, None, process, body)
+    with_nif_call_vm_capabilities(timeslice, None, process, send, body)
 }
 
 fn with_nif_call_vm_capabilities(
     timeslice: &dyn TimesliceCapability,
     vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'_>>,
     process: Option<&dyn ProcessCapability>,
+    send: Option<&dyn SendCapability>,
     body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
 ) -> Result<RawTerm, dreamvm_error::Exception> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         call_arena::with_call_scope_and::<_, RawTerm, _>(
-            &(timeslice, vm, process),
+            &(timeslice, vm, process, send),
             |capabilities, scope, completion| {
                 let env = Env {
                     timeslice: capabilities.0,
@@ -957,6 +1047,7 @@ fn with_nif_call_vm_capabilities(
                     reference: None,
                     vm: capabilities.1,
                     process: capabilities.2,
+                    send: capabilities.3,
                     scope: Some(scope),
                     call_id: PhantomData,
                 };
@@ -2055,6 +2146,7 @@ pub mod __private {
                                         reference: Some(capabilities.2),
                                         vm: None,
                                         process: None,
+                                        send: None,
                                         scope: Some(scope),
                                         call_id: std::marker::PhantomData,
                                     };
@@ -2172,7 +2264,7 @@ pub mod __private {
         let capability = super::ProcessTimeslice {
             ops: std::cell::RefCell::new(ops),
         };
-        super::with_nif_call_capabilities(&capability, Some(&capability), body)
+        super::with_nif_call_capabilities(&capability, Some(&capability), Some(&capability), body)
     }
 
     /// Run one dirty NIF's Rustler codec boundary in a fresh worker-local arena.
@@ -2189,7 +2281,8 @@ pub mod __private {
         body: impl for<'call> FnOnce(super::Env<'call>, &[super::Term<'call>]) -> NifReturned<'call>,
     ) -> Result<super::RawTerm, dreamvm_error::Exception> {
         let capability = super::DirtyTimeslice { vm };
-        super::with_nif_call_vm_capabilities(&capability, vm, None, move |env| {
+        let process = vm.map(|_| &capability as &dyn super::ProcessCapability);
+        super::with_nif_call_vm_capabilities(&capability, vm, process, None, move |env| {
             let args = args.map(|term| super::Term::from_raw(env, term.into_raw()));
             body(env, &args)
         })
@@ -2342,7 +2435,7 @@ mod tests {
         assert_eq!(returned, RawTerm::int(44));
 
         let process = AdmissionProcess::new(1);
-        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Return::Error(Error::Atom("returned_atom")).into_returned(env)
         })
         .unwrap();
@@ -2375,7 +2468,7 @@ mod tests {
         );
 
         let process = AdmissionProcess::new(4);
-        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             let _discarded = f32::NAN.encode(env);
             Error::RaiseAtom("after_nonfinite").into_returned(env)
         })
@@ -2389,31 +2482,31 @@ mod tests {
 
         let process = AdmissionProcess::new(16);
 
-        let badarg = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let badarg = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::BadArg.into_returned(env)
         })
         .unwrap_err();
         assert_eq!(badarg.value, atom("badarg"));
 
-        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::Atom("not_found").into_returned(env)
         })
         .unwrap();
         assert_eq!(returned, atom("not_found"));
 
-        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::RaiseAtom("boom").into_returned(env)
         })
         .unwrap_err();
         assert_eq!(raised.value, atom("boom"));
 
-        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::RaiseTerm(Box::new(45_i64)).into_returned(env)
         })
         .unwrap_err();
         assert_eq!(raised.value, RawTerm::int(45));
 
-        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::Term(Box::new(46_i64)).into_returned(env)
         })
         .unwrap();
@@ -2428,7 +2521,7 @@ mod tests {
         use __private::NifReturnable as _;
 
         let process = AdmissionProcess::new(2);
-        let latin1 = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+        let latin1 = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::Atom("ÿ").into_returned(env)
         })
         .unwrap();
@@ -2438,7 +2531,7 @@ mod tests {
 
         let max: &'static str = Box::leak("x".repeat(255).into_boxed_str());
         assert!(
-            with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+            with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
                 Error::Atom(max).into_returned(env)
             })
             .is_ok()
@@ -2448,7 +2541,7 @@ mod tests {
             "Ā",
             Box::leak("x".repeat(256).into_boxed_str()) as &'static str,
         ] {
-            let error = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+            let error = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
                 Error::Atom(invalid).into_returned(env)
             })
             .unwrap_err();
@@ -2587,10 +2680,6 @@ mod tests {
             self.domain.clone()
         }
 
-        fn nif_send(&self, _target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
-            panic!("atom-admission test does not send")
-        }
-
         fn whereis(&self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
             panic!("atom-admission test has no registry")
         }
@@ -2625,6 +2714,16 @@ mod tests {
         }
     }
 
+    impl SendCapability for AdmissionProcess {
+        fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+            self.domain.clone()
+        }
+
+        fn nif_send(&self, _target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
+            panic!("atom-admission test does not send")
+        }
+    }
+
     #[test]
     fn env_free_atom_accessors_admit_on_each_vm_and_obey_each_quota() {
         let first_vm = AdmissionProcess::new(1);
@@ -2655,7 +2754,7 @@ mod tests {
         assert_eq!(repeated, atom("per_vm.custom"));
 
         use __private::NifReturnable as _;
-        let exhausted = with_nif_call_capabilities(&TestTimeslice, Some(&first_vm), |env| {
+        let exhausted = with_nif_call_capabilities(&TestTimeslice, Some(&first_vm), None, |env| {
             Error::Atom("another.custom").into_returned(env)
         })
         .unwrap_err();
@@ -3569,7 +3668,7 @@ mod tests {
     }
 
     #[test]
-    fn whereis_pid_is_loudly_gated_in_current_dirty_and_init_environments() {
+    fn whereis_pid_is_loudly_gated_in_unadmitted_dirty_and_init_environments() {
         let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
             let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
             __private::NifReturned::BadArg
@@ -3612,19 +3711,36 @@ mod tests {
     }
 
     #[test]
-    fn send_is_loudly_gated_in_current_dirty_and_init_environments() {
+    fn send_is_loudly_gated_before_encoding_in_dirty_and_init_environments() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ObservedEncoder(Arc<AtomicBool>);
+
+        impl Encoder for ObservedEncoder {
+            fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+                self.0.store(true, Ordering::SeqCst);
+                1_i64.encode(env)
+            }
+        }
+
         let pid = LocalPid::bound(
             erly_symbols::Pid::new(erly_symbols::Atom::known("nonode@nohost"), 1, 0, 0),
             dreamvm_bif_traits::LocalPidDomain::new(),
         );
+        let dirty_encoded = Arc::new(AtomicBool::new(false));
         let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
-            let _ = env.send(&pid, 1_i64);
+            let _ = env.send(&pid, ObservedEncoder(Arc::clone(&dirty_encoded)));
             __private::NifReturned::BadArg
         })
-        .expect_err("dirty send needs the VM process capability");
+        .expect_err("dirty process queries do not grant the send effect");
         assert_eq!(
             dirty.value.as_atom().unwrap().atom().as_str(),
             "nif_panicked"
+        );
+        assert!(
+            !dirty_encoded.load(Ordering::SeqCst),
+            "dirty send must reject before application encoding side effects"
         );
 
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");

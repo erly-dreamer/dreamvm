@@ -1,5 +1,0 @@
-error: dirty Rustler LocalPid arguments and returns require DREAM's owned dirty VM local-pid-domain capability; use `schedule = "Normal"` for now
- --> tests/ui/nif/invalid_dirty_local_pid_arg.rs:4:20
-  |
-4 | fn dirty_pid(pids: Option<Vec<rustler::LocalPid>>) -> usize {
-  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

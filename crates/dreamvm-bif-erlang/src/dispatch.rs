@@ -581,6 +581,28 @@ impl BifTable {
         ));
     }
 
+    /// Bind scheduler-owned process queries for admitted Rustler dirty calls.
+    ///
+    /// Runtime assembly calls this after the scheduler query channel exists
+    /// but before the table is shared. It adds caller-domain and read-only
+    /// process authority without moving a process environment or process-table
+    /// borrow to a worker.
+    #[doc(hidden)]
+    pub fn bind_rustler_dirty_process_queries(
+        &mut self,
+        queries: std::sync::Arc<dyn crate::dirty_rustler_vm::RustlerDirtyProcessQueries>,
+        local_pid_domain: dreamvm_bif_traits::LocalPidDomain,
+    ) {
+        let Some(state) = self.rustler_dirty.as_mut() else {
+            return;
+        };
+        let vm = state
+            .vm
+            .as_mut()
+            .expect("dirty Rustler VM state must bind before process queries");
+        crate::dirty_rustler_vm::bind_process(vm, queries, local_pid_domain);
+    }
+
     /// Mark every currently registered BIF in `module` as wrapper-required.
     ///
     /// Call this only after all [`Self::extend_entries`] operations. The canonical
@@ -904,6 +926,29 @@ impl BifTable {
     /// `ProcessTable` access and must be dispatched via the
     /// `ProcessBifCtx` path, not the `BifFn` path.
     pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> dreamvm_error::NativeOutcome {
+        self.dispatch_with_caller(bif, args, None)
+    }
+
+    /// Dispatch from one scheduled BEAM process.
+    ///
+    /// The caller is consumed only by a marked Rustler dirty companion. Other
+    /// stateless BIFs retain the same dispatch path and do not clone it.
+    #[doc(hidden)]
+    pub fn dispatch_for_process(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+        caller: &erly_symbols::Pid,
+    ) -> dreamvm_error::NativeOutcome {
+        self.dispatch_with_caller(bif, args, Some(caller))
+    }
+
+    fn dispatch_with_caller(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+        caller: Option<&erly_symbols::Pid>,
+    ) -> dreamvm_error::NativeOutcome {
         let idx = bif.index() as usize;
         if bif.index() >= PROCESS_BIF_SENTINEL_BASE {
             panic!(
@@ -943,7 +988,7 @@ impl BifTable {
                 );
                 return dreamvm_error::NativeOutcome::Except(rust_panic_exception());
             };
-            return Self::dispatch_rustler_dirty_isolated(companion, vm, args);
+            return Self::dispatch_rustler_dirty_isolated(companion, vm, caller, args);
         }
         let func = entry.func;
         Self::dispatch_isolated(func, args)
@@ -952,10 +997,11 @@ impl BifTable {
     fn dispatch_rustler_dirty_isolated(
         func: RustlerDirtyBifFn,
         vm: &std::sync::Arc<DirtyRustlerVm>,
+        caller: Option<&erly_symbols::Pid>,
         args: &[Term],
     ) -> dreamvm_error::NativeOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            func(RustlerDirtyDispatch::new(vm), args)
+            func(RustlerDirtyDispatch::new(vm, caller), args)
         })) {
             Ok(outcome) => outcome,
             Err(_) => dreamvm_error::NativeOutcome::Except(rust_panic_exception()),

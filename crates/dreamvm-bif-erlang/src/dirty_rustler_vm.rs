@@ -4,8 +4,9 @@
 //! dispatch table mints a borrowed admission token only after the selected
 //! registration is known to be a Rustler dirty NIF. The admitted runner then
 //! owns the sole VM-state clone and worker launch. Generated code receives
-//! only a call-bounded view with the narrow atom, reference, and ETF verbs
-//! Rustler exposes from a dirty environment.
+//! only a call-bounded view with the narrow atom, reference, ETF, caller, and
+//! read-only process-query verbs Rustler exposes from a dirty environment.
+//! Process effects remain a separate capability.
 //!
 //! This public-but-hidden module is a trusted cross-crate ABI between DREAM's
 //! proc macros, Rustler shim, BIF table, and scheduler. It is not a hostile
@@ -20,9 +21,10 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
+use dreamvm_bif_traits::LocalPidDomain;
 use dreamvm_error::{Exception, NativeOutcome, OffHeapException};
 use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::{Atom, Ref};
+use erly_symbols::{Atom, Pid, Ref};
 
 use crate::ExportRegistry;
 
@@ -33,6 +35,45 @@ pub(crate) struct DirtyRustlerVm {
     /// source. ADR 0040 replaces this snapshot with `VmIdentityDomain`; do not
     /// treat it as the final per-VM provenance model.
     local_allocator_node: Atom,
+    process: Option<DirtyRustlerProcess>,
+}
+
+struct DirtyRustlerProcess {
+    queries: Arc<dyn RustlerDirtyProcessQueries>,
+    local_pid_domain: LocalPidDomain,
+}
+
+/// The scheduler query route closed before a dirty worker received its reply.
+///
+/// The field is private because callers may observe route closure but must not
+/// fabricate scheduler-specific failure details.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct RustlerDirtyProcessQueryError(());
+
+impl RustlerDirtyProcessQueryError {
+    /// Construct the opaque route-closure error at the scheduler adapter.
+    #[doc(hidden)]
+    pub const fn route_closed() -> Self {
+        Self(())
+    }
+}
+
+/// Scheduler-owned reads available to one admitted dirty Rustler call.
+///
+/// This is a runtime assembly seam, not an application capability. The
+/// scheduler implements it with its authoritative query channel, so a dirty
+/// worker never borrows a `ProcessTable` or a process `Env`.
+#[doc(hidden)]
+pub trait RustlerDirtyProcessQueries: Send + Sync {
+    /// Convert a pid naming this VM to its canonical local identity.
+    fn canonical_local_pid(&self, pid: &Pid) -> Result<Option<Pid>, RustlerDirtyProcessQueryError>;
+
+    /// Read liveness from the pid's authoritative scheduler.
+    fn is_process_alive(&self, pid: &Pid) -> Result<bool, RustlerDirtyProcessQueryError>;
+
+    /// Resolve a registered process name.
+    fn whereis_pid(&self, name: &Atom) -> Result<Option<Pid>, RustlerDirtyProcessQueryError>;
 }
 
 /// Borrowed proof that one marked dispatch was admitted by its exact VM.
@@ -42,11 +83,12 @@ pub(crate) struct DirtyRustlerVm {
 #[doc(hidden)]
 pub struct RustlerDirtyDispatch<'dispatch> {
     vm: &'dispatch Arc<DirtyRustlerVm>,
+    caller: Option<&'dispatch Pid>,
 }
 
 impl<'dispatch> RustlerDirtyDispatch<'dispatch> {
-    pub(crate) fn new(vm: &'dispatch Arc<DirtyRustlerVm>) -> Self {
-        Self { vm }
+    pub(crate) fn new(vm: &'dispatch Arc<DirtyRustlerVm>, caller: Option<&'dispatch Pid>) -> Self {
+        Self { vm, caller }
     }
 }
 
@@ -60,9 +102,10 @@ impl<'dispatch> RustlerDirtyDispatch<'dispatch> {
 #[doc(hidden)]
 pub struct RustlerDirtyVm<'call> {
     vm: &'call DirtyRustlerVm,
+    caller: Option<&'call Pid>,
 }
 
-impl RustlerDirtyVm<'_> {
+impl<'call> RustlerDirtyVm<'call> {
     /// Admit a UTF-8 atom name into this exact VM.
     #[doc(hidden)]
     pub fn intern_atom(self, name: &str) -> Result<Term, AtomTableError> {
@@ -106,6 +149,54 @@ impl RustlerDirtyVm<'_> {
             Some(self.vm.export_registry.as_ref()),
         )
     }
+
+    fn process(self) -> &'call DirtyRustlerProcess {
+        self.vm
+            .process
+            .as_ref()
+            .expect("dirty Rustler process operation requires a scheduler query binding")
+    }
+
+    /// Return the pid whose invocation admitted this dirty call.
+    #[doc(hidden)]
+    pub fn caller_pid(self) -> Pid {
+        self.caller
+            .expect("dirty Rustler process operation requires a scheduled process caller")
+            .clone()
+    }
+
+    /// Return the exact VM domain carried by local pid handles.
+    #[doc(hidden)]
+    pub fn local_pid_domain(self) -> LocalPidDomain {
+        self.process().local_pid_domain.clone()
+    }
+
+    /// Convert a pid naming this VM to its canonical local identity.
+    #[doc(hidden)]
+    pub fn canonical_local_pid(self, pid: &Pid) -> Option<Pid> {
+        self.process()
+            .queries
+            .canonical_local_pid(pid)
+            .expect("dirty Rustler local-pid query route stopped")
+    }
+
+    /// Read local-process liveness from the scheduler-owned process table.
+    #[doc(hidden)]
+    pub fn is_process_alive(self, pid: &Pid) -> bool {
+        self.process()
+            .queries
+            .is_process_alive(pid)
+            .expect("dirty Rustler liveness query route stopped")
+    }
+
+    /// Resolve a process-only registered name.
+    #[doc(hidden)]
+    pub fn whereis_pid(self, name: &Atom) -> Option<Pid> {
+        self.process()
+            .queries
+            .whereis_pid(name)
+            .expect("dirty Rustler name query route stopped")
+    }
 }
 
 /// Higher-ranked companion called only for a marked Rustler dirty registration.
@@ -144,7 +235,21 @@ pub(crate) fn bind(
         atom_table,
         export_registry,
         local_allocator_node,
+        process: None,
     })
+}
+
+pub(crate) fn bind_process(
+    vm: &mut Arc<DirtyRustlerVm>,
+    queries: Arc<dyn RustlerDirtyProcessQueries>,
+    local_pid_domain: LocalPidDomain,
+) {
+    let vm = Arc::get_mut(vm)
+        .expect("dirty Rustler process queries must bind before the BIF table is shared");
+    vm.process = Some(DirtyRustlerProcess {
+        queries,
+        local_pid_domain,
+    });
 }
 
 /// Run one admitted Rustler dirty body to completion.
@@ -164,10 +269,14 @@ where
         std::pin::Pin<Box<dyn std::future::Future<Output = WorkerCompletion> + Send + 'static>>;
 
     let vm = Arc::clone(dispatch.vm);
+    let caller = dispatch.caller.cloned();
     let blocking_pool = dreamvm_resources::blocking_pool::current();
     let worker = move || {
         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
-        let call_vm = RustlerDirtyVm { vm: &vm };
+        let call_vm = RustlerDirtyVm {
+            vm: &vm,
+            caller: caller.as_ref(),
+        };
         dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| work(call_vm))
             .map(|term| OffHeapTerm::detach(&term))
             .map_err(OffHeapException::detach)

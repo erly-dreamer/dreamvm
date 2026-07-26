@@ -293,20 +293,23 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   an RAII guard; DREAM does not add a scheduler-loop flag or infer dirty VM
   capabilities from it. Resource destructor and `down` callback contexts remain
   unclassified until those callbacks are executable.
-- `Env<'call>` for bounded scheduling and normal-process capabilities.
+- `Env<'call>` for bounded scheduling and call-scoped capabilities.
   `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
   compile error, matching Rustler 0.37.4 codegen. A normal call carries a fresh,
   invariant-lifetime arena identity and capability over the live `EnvOps`.
-  `Env::pid`, `Env::is_process_alive`, `LocalPid::is_alive`, local-only pid decoding,
-  `Env::error_tuple`, and the atom operations above use that process
-  capability. Ordinary `Env::make_ref` rides the `EnvOps` route for a narrower
+  `Env::pid`, `Env::is_process_alive`, `LocalPid::is_alive`, local-only pid
+  decoding, `Env::error_tuple`, and the atom operations above use that process
+  capability. An admitted dirty call receives the caller pid and exact
+  local-pid domain, while liveness and registered-name reads cross a narrow
+  synchronous scheduler-query channel; it never receives `EnvOps` or a process
+  table borrow. Ordinary `Env::make_ref` rides the `EnvOps` route for a narrower
   VM-level service; initialization uses a separate object-safe reference mint,
   and a dirty call borrows the same narrow service from its admitted VM.
   All take the canonical node from the live process table and draw from
   DREAM's node-wide counter shared with monitors and timers; the shim
   synthesizes neither. Rustler requires an `Env` for reference creation, not a
-  caller pid. Ordinary `Env::whereis_pid` also reuses the
+  caller pid. Ordinary and admitted dirty `Env::whereis_pid` reuse the
   existing node-global process registry, canonical-local-pid check, and live
   process observation. Direct local pids are returned without a liveness
   check; atoms resolve only live processes; missing/dead names, direct port
@@ -328,10 +331,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   follows OTP `enif_compare_pids`/`pid_common`: serial, process number, node
   atom, then creation. It is `Clone` rather than upstream's `Copy` because
   DREAM owns its canonical node atom and domain identity.
-  Dirty signatures that directly or recursively name `LocalPid` are
-  compile-gated until the worker owns that VM-domain capability. An alias or
-  application codec can hide the type from syntax validation; attempting its
-  codec path currently fails loudly as `nif_panicked`.
+  Dirty signatures may directly or recursively name `LocalPid`; worker decode
+  and encode use the admitted VM's same domain. A retained value from another
+  in-process VM is still rejected rather than being accepted from matching
+  visible pid bits.
   For `schedule::consume_timeslice`, release OTP's
   `1..=100` clamp is applied, `40 * percent` reductions are charged, and the
   post-charge yield state is returned. A dirty call constructs a no-op
@@ -340,8 +343,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   after the body returns. The documented term
   helpers consume this same arena. Initialization has a narrow canonical
   reference mint and private arena, so `make_ref` works there without process
-  identity. Dirty `make_ref` and atom operations use D2-VM; dirty
-  `whereis_pid` and `send` remain loudly gated and ordinary-only.
+  identity. Dirty `make_ref` and atom operations use D2-VM. Dirty
+  `whereis_pid`, caller identity, and pid liveness use the query-only
+  D2-process capability. Dirty `send` remains loudly gated and ordinary-only;
+  its separate capability check occurs before the message encoder, so query
+  authority cannot trigger encoder side effects or acquire send authority.
   Option-free ETF encoding is available
   directly on `Term`. Source-exact Rustler `Env::binary_to_term` and unsafe
   `Env::binary_to_term_trusted` are available in ordinary calls, dirty calls,

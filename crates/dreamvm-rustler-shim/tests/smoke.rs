@@ -129,6 +129,36 @@ fn dirty_vm_ops<'a>(
     ))
 }
 
+static DIRTY_SEND_ENCODER_RAN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct DirtySendObservedEncoder;
+
+impl rustler::Encoder for DirtySendObservedEncoder {
+    fn encode<'a>(&self, env: rustler::Env<'a>) -> rustler::Term<'a> {
+        DIRTY_SEND_ENCODER_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+        rustler::Encoder::encode(&1_i64, env)
+    }
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_send_rejected(env: rustler::Env<'_>, pid: rustler::LocalPid) -> bool {
+    env.send(&pid, DirtySendObservedEncoder).is_ok()
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_cross_home_queries(
+    env: rustler::Env<'_>,
+    target: rustler::LocalPid,
+) -> (rustler::LocalPid, bool, Option<rustler::LocalPid>) {
+    let registered = rustler::Atom::from_name("rustler_dirty_cross_home").unwrap();
+    (
+        env.pid(),
+        target.clone().is_alive(env),
+        env.whereis_pid(registered),
+    )
+}
+
 static DIRTY_RUN_TO_COMPLETION_RAN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static DIRTY_SATURATION_RAN: std::sync::atomic::AtomicBool =
@@ -644,6 +674,147 @@ async fn dirty_vm_admission_is_bound_exactly_and_direct_calls_stay_unbound() {
     assert!(closed_atoms.existing("d2_worker_atom").is_none());
     assert!(second_atoms.existing("d2_worker_atom").is_some());
     assert!(second_atoms.existing("d2_trusted_atom").is_some());
+}
+
+struct SmokeDirtyProcessQueries {
+    local_node: erly_symbols::Atom,
+}
+
+impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries for SmokeDirtyProcessQueries {
+    fn canonical_local_pid(
+        &self,
+        pid: &erly_symbols::Pid,
+    ) -> Result<
+        Option<erly_symbols::Pid>,
+        dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError,
+    > {
+        Ok((pid.node() == &self.local_node).then(|| pid.clone()))
+    }
+
+    fn is_process_alive(
+        &self,
+        _pid: &erly_symbols::Pid,
+    ) -> Result<bool, dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError> {
+        Ok(true)
+    }
+
+    fn whereis_pid(
+        &self,
+        _name: &erly_symbols::Atom,
+    ) -> Result<
+        Option<erly_symbols::Pid>,
+        dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError,
+    > {
+        Ok(None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_dirty_send_rejects_before_encoder_side_effects() {
+    use dreamvm_error::NativeOutcome;
+
+    DIRTY_SEND_ENCODER_RAN.store(false, std::sync::atomic::Ordering::SeqCst);
+    let local_node = erly_symbols::Atom::known("dirty-send@localhost");
+    let caller = erly_symbols::Pid::new(local_node.clone(), 7, 0, 0);
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+    let bif = table
+        .lookup("Elixir.Shim.Smoke", "dirty_send_rejected", 1)
+        .expect("generated dirty-send probe is registered");
+    table.bind_rustler_dirty_vm(
+        std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
+        std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
+        local_node.clone(),
+    );
+    table.bind_rustler_dirty_process_queries(
+        std::sync::Arc::new(SmokeDirtyProcessQueries { local_node }),
+        dreamvm_bif_traits::LocalPidDomain::new(),
+    );
+    let input = dreamvm_term::Term::pid(dreamvm_term::Pid::new(caller.clone()));
+
+    let NativeOutcome::Trap(completion) =
+        table.dispatch_for_process(bif, std::slice::from_ref(&input), &caller)
+    else {
+        panic!("an admitted dirty-send probe must trap to its worker");
+    };
+    let error = completion
+        .await
+        .expect_err("dirty process-query authority must not grant send");
+    assert_eq!(
+        error.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("nif_panicked")
+    );
+    assert!(
+        !DIRTY_SEND_ENCODER_RAN.load(std::sync::atomic::Ordering::SeqCst),
+        "dirty Env::send must reject before invoking the message encoder"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_dirty_queries_route_across_scheduler_homes() {
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_sched::{Scheduler, SchedulerSet, SpawnOpts};
+    use dreamvm_term::{AtomIndex, ReprView};
+
+    let primary = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    );
+    let mut schedulers = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        std::sync::Arc::new(|pid| (pid.id() as usize) % 2),
+    )
+    .into_schedulers();
+
+    let caller = schedulers[0]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let target = schedulers[1]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let residency = schedulers[0].migration_override();
+    residency.set(caller.clone(), 0);
+    residency.set(target.clone(), 1);
+    assert!(!schedulers[0].process_table().home_is_local(&target));
+    assert!(schedulers[1].process_table().home_is_local(&target));
+
+    let name = schedulers[0]
+        .atom_table()
+        .intern("rustler_dirty_cross_home")
+        .unwrap();
+    schedulers[1]
+        .process_table_mut()
+        .register_name(AtomIndex::pack(name.atom().clone(), 0, 0), target.clone())
+        .unwrap();
+
+    let bifs = schedulers[0].arc_environment().bifs.bif_table.clone();
+    let bif = bifs
+        .lookup("Elixir.Shim.Smoke", "dirty_cross_home_queries", 1)
+        .expect("generated dirty cross-home probe is registered");
+    let input = dreamvm_term::Term::pid(dreamvm_term::Pid::new(target.clone()));
+    let NativeOutcome::Trap(completion) =
+        bifs.dispatch_for_process(bif, std::slice::from_ref(&input), &caller)
+    else {
+        panic!("an admitted dirty process-query probe must trap");
+    };
+    tokio::pin!(completion);
+    let returned = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let _ = schedulers[0].run_one();
+            let _ = schedulers[1].run_one();
+            tokio::select! {
+                result = &mut completion => break result,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .expect("cross-home dirty query completes")
+    .expect("query succeeds");
+    let fields = returned.as_tuple().expect("query report tuple");
+    assert!(matches!(fields[0].view(), ReprView::Pid(pid) if pid.inner() == &caller));
+    assert!(matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
+    assert!(matches!(fields[2].view(), ReprView::Pid(pid) if pid.inner() == &target));
 }
 
 #[test]

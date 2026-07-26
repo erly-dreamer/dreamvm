@@ -454,6 +454,15 @@ fn echo_pid(p: LocalPid) -> LocalPid {
     p
 }
 
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_pid_queries(
+    env: rustler::Env<'_>,
+    caller: LocalPid,
+    dead: LocalPid,
+) -> (LocalPid, bool, bool) {
+    (env.pid(), caller.clone().is_alive(env), dead.is_alive(env))
+}
+
 // Normal-process Env operations: caller identity/liveness, Latin-1 atom
 // creation and existing-only lookup, atom term inspection, and the conventional
 // error tuple. Clones are explicit so this same source also respects DREAM's
@@ -598,6 +607,14 @@ fn rustler_etf_probe(env: rustler::Env<'_>, compressed: Binary<'_>) -> (usize, V
 // BEAM term shapes.
 #[rustler::nif]
 fn whereis_pid<'a>(env: rustler::Env<'a>, name_or_pid: rustler::Term<'a>) -> Option<LocalPid> {
+    env.whereis_pid(name_or_pid)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_whereis_pid<'a>(
+    env: rustler::Env<'a>,
+    name_or_pid: rustler::Term<'a>,
+) -> Option<LocalPid> {
     env.whereis_pid(name_or_pid)
 }
 

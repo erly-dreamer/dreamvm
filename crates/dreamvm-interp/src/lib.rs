@@ -8853,7 +8853,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         args: &[Term],
     ) -> NativeOutcome {
         self.charge_raw_reductions(bif_table.reduction_cost(bif, args));
-        let outcome = with_caught_dispatch(|| bif_table.dispatch(bif, args));
+        let outcome =
+            with_caught_dispatch(|| bif_table.dispatch_for_process(bif, args, self.pid.inner()));
         self.charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
         outcome
     }

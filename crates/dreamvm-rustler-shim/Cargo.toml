@@ -48,6 +48,7 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-sched = { path = "../dreamvm-sched" }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }

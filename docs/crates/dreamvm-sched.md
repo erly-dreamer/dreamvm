@@ -125,6 +125,16 @@ queries to its owner. The scheduler applies those effects under its own
 `&mut`, which keeps lifecycle state single-owned and makes cross-thread ordering
 explicit.
 
+Admitted dirty Rustler workers follow that rule for process reads. Their
+call-scoped capability carries the caller pid and opaque VM domain directly,
+then submits canonical-pid, liveness, and registered-name queries through the
+primary scheduler's authoritative query lane. Pid-scoped liveness follows the
+residency router to a sibling owner; name and canonical-local reads remain
+node-scoped. Every successful submission wakes the primary, forwarding wakes a
+resident sibling, and closing either the scheduler route or one-shot reply
+releases the waiting worker during shutdown. This is query-only authority:
+dirty NIF delivery remains a separate, unimplemented effect capability.
+
 Process removal follows the same boundary. Runtime adapters call the hidden
 `Scheduler::terminate_process` seam; they do not remove entries through
 `process_table_mut`. The BEAM scheduler closes owned ports, ETS tables, native

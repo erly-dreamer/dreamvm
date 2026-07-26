@@ -2646,6 +2646,14 @@ impl Scheduler {
                 // A dropped receiver means the host stopped waiting; ignore.
                 let _ = reply.send(alive);
             }
+            SubstrateQuery::CanonicalLocalPid { pid, reply } => {
+                let _ = reply.send(
+                    self.kernel
+                        .table
+                        .canonical_local_pid(&pid)
+                        .map(std::borrow::Cow::into_owned),
+                );
+            }
             SubstrateQuery::Whereis { name, reply } => {
                 let resolved = match self.kernel.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
                     Some(dreamvm_process::RegName::Pid(p)) => Some(p),
