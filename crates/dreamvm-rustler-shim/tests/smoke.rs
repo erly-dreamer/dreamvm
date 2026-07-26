@@ -11,6 +11,12 @@
 // A Rustler crate binds its BEAM module once at the crate root.
 rustler::init!("Elixir.Shim.Smoke");
 
+mod query_atoms {
+    rustler::atoms! {
+        rustler_dirty_cross_home,
+    }
+}
+
 // A borrowed binary argument (Rustler's `Binary<'a>`) with an unmodified body.
 #[rustler::nif]
 fn checksum(binary: rustler::Binary<'_>) -> u64 {
@@ -248,7 +254,7 @@ fn dirty_cross_home_queries(
     env: rustler::Env<'_>,
     target: rustler::LocalPid,
 ) -> (rustler::LocalPid, bool, Option<rustler::LocalPid>) {
-    let registered = rustler::Atom::from_name("rustler_dirty_cross_home").unwrap();
+    let registered = query_atoms::rustler_dirty_cross_home();
     (
         env.pid(),
         target.clone().is_alive(env),

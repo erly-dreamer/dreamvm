@@ -1,0 +1,35 @@
+error[E0432]: unresolved imports `rustler::EnifAllocator`, `rustler::Nif`
+ --> tests/ui/surface/declined_entry_points.rs:1:15
+  |
+1 | use rustler::{EnifAllocator, Nif};
+  |               ^^^^^^^^^^^^^  ^^^
+  |               |              |
+  |               |              no `Nif` in the root
+  |               |              help: a similar name exists in the module: `nif`
+  |               no `EnifAllocator` in the root
+
+error[E0438]: const `IMPLEMENTS_DYNCALL` is not a member of trait `rustler::Resource`
+ --> tests/ui/surface/declined_entry_points.rs:6:5
+  |
+6 |     const IMPLEMENTS_DYNCALL: bool = true;
+  |     ^^^^^^------------------^^^^^^^^^^^^^^
+  |     |     |
+  |     |     help: there is an associated constant with a similar name: `IMPLEMENTS_DOWN`
+  |     not a member of trait `rustler::Resource`
+
+error[E0407]: method `dyncall` is not a member of trait `rustler::Resource`
+  --> tests/ui/surface/declined_entry_points.rs:8:5
+   |
+ 8 | /     unsafe fn dyncall<'a>(
+ 9 | |         &'a self,
+10 | |         _env: rustler::Env<'a>,
+11 | |         _call_data: *mut core::ffi::c_void,
+12 | |     ) {
+13 | |     }
+   | |_____^ not a member of trait `rustler::Resource`
+
+error[E0599]: no method named `dynamic_resource_call` found for struct `Env<'call>` in the current scope
+  --> tests/ui/surface/declined_entry_points.rs:23:22
+   |
+23 |         unsafe { env.dynamic_resource_call(module, name, resource, core::ptr::null_mut()) };
+   |                      ^^^^^^^^^^^^^^^^^^^^^ method not found in `Env<'a>`

@@ -1713,6 +1713,15 @@ impl Eq for Binary<'_> {}
 /// is backed by an owned, growable buffer so the Rustler mutation surface
 /// (`new` + zeroed alloc, `as_mut_slice`, `realloc`) works; the bytes become a
 /// DREAM [`Bytes`](dreamvm_nif::Bytes) at encode time.
+///
+/// Construct a portable Rustler value with the upstream `new` plus mutable
+/// slice surface:
+///
+/// ```
+/// let bytes = b"beam";
+/// let mut binary = rustler::OwnedBinary::new(bytes.len()).unwrap();
+/// binary.as_mut_slice().copy_from_slice(bytes);
+/// ```
 pub struct OwnedBinary(Vec<u8>);
 
 impl OwnedBinary {
@@ -1723,18 +1732,6 @@ impl OwnedBinary {
     #[inline]
     pub fn new(size: usize) -> Option<Self> {
         Some(OwnedBinary(vec![0_u8; size]))
-    }
-
-    /// Take ownership of `bytes` as a BEAM binary.
-    #[inline]
-    pub fn from_vec(bytes: Vec<u8>) -> Self {
-        OwnedBinary(bytes)
-    }
-
-    /// Copy a slice into an owned BEAM binary.
-    #[inline]
-    pub fn from_slice(bytes: &[u8]) -> Self {
-        OwnedBinary(bytes.to_vec())
     }
 
     /// Copy a borrowed binary into independently owned mutable storage.
@@ -1877,18 +1874,13 @@ impl dreamvm_nif::Encode for OwnedBinary {
 pub struct Atom(erly_symbols::Atom);
 
 impl Atom {
-    /// Intern an atom from a name, env-free.
-    ///
-    /// This is the DREAM-native constructor the `atoms!` macro uses.
-    /// Fails for non-UTF-8 bytes or an atom past OTP's 255-char cap.
     #[inline]
-    pub fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
+    pub(crate) fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
         erly_symbols::Atom::from_utf8(name.as_bytes()).map(Atom)
     }
 
-    /// The atom's text.
     #[inline]
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 
@@ -1960,16 +1952,13 @@ impl fmt::Debug for Atom {
     }
 }
 
-impl PartialEq<RawTerm> for Atom {
-    fn eq(&self, other: &RawTerm) -> bool {
-        matches!(other.view(), dreamvm_term::ReprView::Atom(a) if a.atom() == &self.0)
-    }
-}
-
 impl PartialEq<Term<'_>> for Atom {
     #[inline]
     fn eq(&self, other: &Term<'_>) -> bool {
-        self == other.raw()
+        matches!(
+            other.raw().view(),
+            dreamvm_term::ReprView::Atom(atom) if atom.atom() == &self.0
+        )
     }
 }
 
@@ -2012,19 +2001,8 @@ macro_rules! atoms {
     };
     (@make $name:ident) => { $crate::atoms!(@make $name = ::core::stringify!($name)) };
     (@make $name:ident = $str:expr) => {{
-        // Rustler evaluates each expression once, then interns it through
-        // `Atom::from_str`, whose public contract is Latin-1 plus OTP's
-        // 255-codepoint atom-name limit. Keep DREAM's shared all-at-once cache
-        // while preserving that validation and panic/retry boundary.
         let name: &str = $str;
-        let mut codepoints = 0_usize;
-        for ch in name.chars() {
-            codepoints += 1;
-            if codepoints > 255 || u32::from(ch) > u32::from(u8::MAX) {
-                panic!("rustler::atoms!: bad atom string");
-            }
-        }
-        $crate::Atom::from_name(name).expect("rustler::atoms!: bad atom string")
+        $crate::__private::atom_from_name(name)
     }};
 }
 
@@ -2152,6 +2130,24 @@ impl From<Error> for dreamvm_error::Exception {
 #[doc(hidden)]
 pub mod __private {
     use super::Encoder as _;
+
+    /// Intern one validated atom name for code emitted by [`crate::atoms!`].
+    #[doc(hidden)]
+    pub fn atom_from_name(name: &str) -> super::Atom {
+        // Upstream atoms! evaluates each expression once, then interns it
+        // through Atom::from_str. Enforce that public Latin-1/255-codepoint
+        // boundary in the generated ABI itself, including when deliberately
+        // called without going through the macro arm.
+        let mut codepoints = 0_usize;
+        for ch in name.chars() {
+            codepoints += 1;
+            if codepoints > 255 || u32::from(ch) > u32::from(u8::MAX) {
+                panic!("rustler::atoms!: bad atom string");
+            }
+        }
+        super::Atom::from_name(name).expect("rustler::atoms!: bad atom string")
+    }
+
     /// Exact admission-aware dirty ABI names emitted by generated code.
     ///
     /// In particular, this is not a re-export of `dreamvm-bif-erlang`: its
@@ -2733,7 +2729,9 @@ mod tests {
         assert_eq!(value, RawTerm::int(43));
 
         let binary = with_nif_call(&TestTimeslice, |env| {
-            OwnedBinary::from_vec(vec![1, 2, 3]).into_returned(env)
+            let mut binary = OwnedBinary::new(3).unwrap();
+            binary.as_mut_slice().copy_from_slice(&[1, 2, 3]);
+            binary.into_returned(env)
         })
         .unwrap();
         assert!(
@@ -2899,14 +2897,29 @@ mod tests {
     #[test]
     fn atom_partial_eq_term() {
         let a = Atom::from_name("ready").unwrap();
-        assert!(a == atom("ready"));
-        assert!(a != atom("waiting"));
-        assert!(a != RawTerm::int(1));
+        with_term_call(&TestTimeslice, |env| {
+            let ready = __private::root_term(env, atom("ready"));
+            assert!(a == ready);
+            assert!(a != __private::root_term(env, atom("waiting")));
+            assert!(a != __private::root_term(env, RawTerm::int(1)));
+            ready
+        });
     }
 
     #[test]
     fn atom_rejects_invalid_names() {
         assert!(Atom::from_name(&"x".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn hidden_atoms_helper_keeps_the_public_macro_validation_boundary() {
+        assert_eq!(
+            __private::atom_from_name("ÿ"),
+            Atom::from_name("ÿ").unwrap()
+        );
+        for invalid in ["λ", &"x".repeat(256)] {
+            assert!(std::panic::catch_unwind(|| __private::atom_from_name(invalid)).is_err());
+        }
     }
 
     mod atoms_macro {

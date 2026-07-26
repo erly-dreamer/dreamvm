@@ -33,7 +33,9 @@ fn direct_error() -> rustler::Error {
 
 #[rustler::nif]
 fn owned_binary() -> rustler::OwnedBinary {
-    rustler::OwnedBinary::from_slice(b"owned")
+    let mut binary = rustler::OwnedBinary::new(5).unwrap();
+    binary.as_mut_slice().copy_from_slice(b"owned");
+    binary
 }
 
 #[rustler::nif]

@@ -1,0 +1,81 @@
+error[E0624]: associated function `from_name` is private
+ --> tests/ui/surface/dream_only_convenience.rs:4:19
+  |
+4 |     let _ = Atom::from_name("not_upstream");
+  |                   ^^^^^^^^^ private associated function
+  |
+ ::: src/lib.rs
+  |
+  |     pub(crate) fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
+  |     ---------------------------------------------------------------------------- private associated function defined here
+
+error[E0624]: method `as_str` is private
+ --> tests/ui/surface/dream_only_convenience.rs:5:18
+  |
+5 |     let _ = atom.as_str();
+  |                  ^^^^^^ private method
+  |
+ ::: src/lib.rs
+  |
+  |     pub(crate) fn as_str(&self) -> &str {
+  |     ----------------------------------- private method defined here
+
+error[E0277]: can't compare `rustler::Atom` with `dreamvm_term::Term`
+ --> tests/ui/surface/dream_only_convenience.rs:9:18
+  |
+9 |     let _ = atom == raw;
+  |                  ^^ no implementation for `rustler::Atom == dreamvm_term::Term`
+  |
+  = help: the trait `PartialEq<dreamvm_term::Term>` is not implemented for `rustler::Atom`
+help: the following other types implement trait `PartialEq<Rhs>`
+ --> src/lib.rs
+  |
+  | #[derive(Clone, PartialEq, Eq, Hash)]
+  |                 ^^^^^^^^^ `rustler::Atom` implements `PartialEq`
+...
+  | impl PartialEq<Term<'_>> for Atom {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `rustler::Atom` implements `PartialEq<rustler::Term<'_>>`
+
+error[E0599]: no function or associated item named `from_vec` found for struct `OwnedBinary` in the current scope
+  --> tests/ui/surface/dream_only_convenience.rs:13:26
+   |
+13 |     let _ = OwnedBinary::from_vec(vec![1, 2, 3]);
+   |                          ^^^^^^^^ function or associated item not found in `OwnedBinary`
+   |
+note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
+      OwnedBinary::new
+      OwnedBinary::from_unowned
+  --> src/lib.rs
+   |
+   |     pub fn new(size: usize) -> Option<Self> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn from_unowned(src: &Binary<'_>) -> Option<Self> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is an associated function `from` with a similar name
+   |
+13 -     let _ = OwnedBinary::from_vec(vec![1, 2, 3]);
+13 +     let _ = OwnedBinary::from(vec![1, 2, 3]);
+   |
+
+error[E0599]: no function or associated item named `from_slice` found for struct `OwnedBinary` in the current scope
+  --> tests/ui/surface/dream_only_convenience.rs:14:26
+   |
+14 |     let _ = OwnedBinary::from_slice(b"not upstream");
+   |                          ^^^^^^^^^^ function or associated item not found in `OwnedBinary`
+   |
+note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
+      OwnedBinary::new
+      OwnedBinary::from_unowned
+  --> src/lib.rs
+   |
+   |     pub fn new(size: usize) -> Option<Self> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn from_unowned(src: &Binary<'_>) -> Option<Self> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is a method `as_slice` with a similar name, but with different arguments
+  --> src/lib.rs
+   |
+   |     pub fn as_slice(&self) -> &[u8] {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

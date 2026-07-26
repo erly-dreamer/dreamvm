@@ -112,6 +112,22 @@ therefore raises `badarg` before its Rust body runs. DREAM-native `&[u8]` has
 the same whole-byte input contract. Use a raw term plus bitstring-aware APIs
 when the partial value itself is intentional.
 
+For an owned result, use Rustler's portable allocation-and-write shape:
+
+```rust
+fn owned_copy(bytes: &[u8]) -> rustler::OwnedBinary {
+    let mut output = rustler::OwnedBinary::new(bytes.len())
+        .expect("failed to allocate the NIF binary");
+    output.as_mut_slice().copy_from_slice(bytes);
+    output
+}
+```
+
+Define fixed atoms with `rustler::atoms!`. For names chosen during a call, use
+`Atom::from_str(env, name)` or the byte-oriented variants; inspect an atom term
+with `Term::atom_to_string()`. These spellings work with both stock Rustler and
+the DREAM shim.
+
 Run `just ported-nif` from the DREAM repository root to build the stock Rustler
 library, the unchanged shimmed source, and the hand-written DREAM-native port
 against one result corpus.

@@ -178,7 +178,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   marker with exact `BadArg` behavior. Creation and existing-only lookup route through the
   live VM atom table; more than 255 Latin-1 codepoints is `BadArg`, absence is
   `Ok(None)`, and table-capacity failure raises `system_limit`. The macro uses
-  the env-free `Atom::from_name`.
+  a doc-hidden env-free helper in its generated ABI; application source uses
+  upstream's `atoms!`, `Atom::{from_str,from_bytes,try_from_bytes}`, and
+  `Term::atom_to_string` surface rather than a DREAM-only constructor or text
+  accessor.
 - `Error`, `NifResult`, and `Return<'call>` -- normal NIFs and dirty codecs
   match Rustler's semantic `NifReturnable` outcomes. `BadArg` raises `error:badarg`; `Atom`
   returns the named atom; `RaiseAtom` raises it; `RaiseTerm(Box<dyn Encoder>)`

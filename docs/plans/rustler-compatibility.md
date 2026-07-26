@@ -613,7 +613,7 @@ behavior is supported.
   from adapter-only APIs; call out common wrong turns and migration paths; and
   link checked examples. Link the guide from the guides index and the detailed
   native-functions guide when it lands.
-- [ ] A final surface audit classifies every Rustler-motivated API: compatibility
+- [x] A final surface audit classifies every Rustler-motivated API: compatibility
   shapes are reachable only through the Rustler facade, DREAM-native users have
   one canonical safe path, low-level hooks and capability constructors are
   private or narrowly scoped, and duplicate adapters are consolidated.
@@ -622,10 +622,16 @@ behavior is supported.
   - [x] Label the current cross-crate compatibility seams in rustdoc, hide
     plumbing from ordinary generated documentation, and name the canonical
     DREAM-native alternative. Keep shared improvements such as iterative ETF,
-    ordinary resource ownership, and canonical BIF scheduling unmarked. This
-    inventory does not complete the final reachability/constructor audit:
-    generated Rustler code still requires public cross-crate hooks, and the
-    remaining capability work must make real authority unforgeable.
+    ordinary resource ownership, and canonical BIF scheduling unmarked.
+    Generated Rustler code still requires public cross-crate hooks; those
+    names remain a documented generated ABI and receive no runtime authority
+    without a DREAM-created dispatch call.
+  - [x] Compare the high-level facade item-by-item with locked Rustler and
+    Rustler Codegen 0.37.4. Remove non-upstream Atom/OwnedBinary conveniences
+    and raw-term equality, keep `atoms!` construction in the doc-hidden
+    generated ABI, and compile-reject the declined C-entry and NIF-2.16 dynamic
+    resource-call families. Distinct-Env tuple construction remains named with
+    the ADR 0040 provenance work rather than flattened into the supported row.
 - [ ] A final performance-isolation audit compares a pure-BEAM control, empty
   DREAM-native and Rustler-compatible calls, representative argument/result
   promotion, resource access, module load/reload, and NIF ETF decode.

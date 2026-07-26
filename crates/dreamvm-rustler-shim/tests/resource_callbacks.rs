@@ -7,6 +7,12 @@ use dreamvm_resources::{
     NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceTransaction,
 };
 
+mod callback_atoms {
+    rustler::atoms! {
+        resource_callback_receiver,
+    }
+}
+
 struct AutomaticDestructor(Arc<Mutex<Vec<&'static str>>>);
 
 #[rustler::resource_impl(name = "automatic-destructor")]
@@ -16,7 +22,7 @@ impl rustler::Resource for AutomaticDestructor {
         let _ = env.make_ref();
         let _ = rustler::Atom::from_str(env, "resource_finalized").unwrap();
         let target = env
-            .whereis_pid(rustler::Atom::from_name("resource_callback_receiver").unwrap())
+            .whereis_pid(callback_atoms::resource_callback_receiver())
             .expect("the callback test environment publishes its receiver");
         env.send(&target, "finalized").unwrap();
         self.0.lock().unwrap().push("callback");
