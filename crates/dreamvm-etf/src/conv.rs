@@ -577,7 +577,6 @@ enum DreamToEtfFrame<'a> {
         name: ErlAtom,
         is_exported: bool,
         fields: &'a [(AtomIndex, Term)],
-        field_names: std::vec::IntoIter<ErlAtom>,
         next: usize,
         pending_name: ErlAtom,
         converted: Vec<(ErlAtom, EtfTerm)>,
@@ -758,7 +757,6 @@ struct DreamRecordScan<'a> {
     name: ErlAtom,
     is_exported: bool,
     fields: &'a [(AtomIndex, Term)],
-    field_names: std::vec::IntoIter<ErlAtom>,
     next: usize,
     converted: Vec<(ErlAtom, EtfTerm)>,
 }
@@ -768,11 +766,8 @@ fn scan_native_record(
     policy: DreamToEtfPolicy,
 ) -> Result<DreamToEtfStep<'_>, EtfError> {
     while scan.next < scan.fields.len() {
-        let child = &scan.fields[scan.next].1;
-        let field_name = scan
-            .field_names
-            .next()
-            .expect("record metadata has one name per value");
+        let (field, child) = &scan.fields[scan.next];
+        let field_name = field.atom().clone();
         scan.next += 1;
         match dream_to_etf_leaf(child, policy)? {
             Some(value) => scan.converted.push((field_name, value)),
@@ -784,7 +779,6 @@ fn scan_native_record(
                         name: scan.name,
                         is_exported: scan.is_exported,
                         fields: scan.fields,
-                        field_names: scan.field_names,
                         next: scan.next,
                         pending_name: field_name,
                         converted: scan.converted,
@@ -840,27 +834,17 @@ fn start_compound(term: &Term, policy: DreamToEtfPolicy) -> Result<DreamToEtfSte
                 policy,
             )
         }
-        ReprView::NativeRecord(record) => {
-            // Clone all record metadata before observing the first field value.
-            let field_names = record
-                .fields
-                .iter()
-                .map(|(field, _)| field.atom().clone())
-                .collect::<Vec<_>>()
-                .into_iter();
-            scan_native_record(
-                DreamRecordScan {
-                    module: record.module.atom().clone(),
-                    name: record.name.atom().clone(),
-                    is_exported: record.is_exported,
-                    fields: &record.fields,
-                    field_names,
-                    next: 0,
-                    converted: Vec::with_capacity(record.fields.len()),
-                },
-                policy,
-            )
-        }
+        ReprView::NativeRecord(record) => scan_native_record(
+            DreamRecordScan {
+                module: record.module.atom().clone(),
+                name: record.name.atom().clone(),
+                is_exported: record.is_exported,
+                fields: &record.fields,
+                next: 0,
+                converted: Vec::with_capacity(record.fields.len()),
+            },
+            policy,
+        ),
         _ => unreachable!("leaf classifier returns None only for non-empty compounds"),
     }
 }
@@ -918,7 +902,6 @@ fn resume_frame<'a>(
             name,
             is_exported,
             fields,
-            field_names,
             next,
             pending_name,
             mut converted,
@@ -930,7 +913,6 @@ fn resume_frame<'a>(
                     name,
                     is_exported,
                     fields,
-                    field_names,
                     next,
                     converted,
                 },

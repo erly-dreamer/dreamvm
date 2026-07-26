@@ -202,9 +202,10 @@ walk immediately, so no later atom is observed or admitted.
   native-record-field coverage at the same depth and stack size, plus
   leaf-local resource and diagnostic substitution across small and HAMT maps.
   Strict and display width regressions cover a million-element flat tuple,
-  large proper and improper lists, and canonical small/HAMT map order. Mixed
-  50,000-level terms and late strict errors verify bounded continuations and
-  cleanup on the same small stack.
+  large proper and improper lists, canonical small/HAMT map order, and a
+  100,000-field native record in definition order. Mixed 50,000-level terms and
+  late strict errors, including a completed compound record field before the
+  error, verify bounded continuations and cleanup on the same small stack.
   Callback logs cover containers, exports, local funs, identity-node atoms, and
   native-record metadata, including exact stop-after-first-failure behavior.
 - Golden tests compare tag selection and deterministic bytes with the OTP

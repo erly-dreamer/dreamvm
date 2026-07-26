@@ -15,6 +15,7 @@ use erly_symbols::{Atom, Pid, Port, Ref};
 const DEEP_NESTING: usize = 50_000;
 const FLAT_WIDTH: usize = 1_000_000;
 const LARGE_LIST_WIDTH: usize = 100_000;
+const LARGE_RECORD_WIDTH: usize = 100_000;
 const SMALL_STACK: usize = 128 * 1024;
 
 fn atom(name: &str) -> Atom {
@@ -242,6 +243,44 @@ fn strict_and_display_conversion_preserve_wide_small_and_hamt_map_order() {
 }
 
 #[test]
+fn strict_and_display_conversion_preserve_a_large_native_record_in_definition_order() {
+    let dream = Term::native_record(DreamNativeRecord {
+        module: atom_index("conversion_test"),
+        name: atom_index("wide_record"),
+        is_exported: true,
+        fields: (0..LARGE_RECORD_WIDTH)
+            .map(|index| {
+                (
+                    atom_index(&format!("field_{index}")),
+                    Term::int((index % 251) as i64),
+                )
+            })
+            .collect(),
+    });
+
+    for converted in [
+        dream_to_etf(&dream).expect("strict wide-record conversion"),
+        dream_to_etf_for_format(&dream),
+    ] {
+        let EtfTerm::NativeRecord(record) = &converted else {
+            panic!("wide native record must retain its shape");
+        };
+        assert_eq!(record.module.as_str(), "conversion_test");
+        assert_eq!(record.name.as_str(), "wide_record");
+        assert!(record.is_exported);
+        assert_eq!(record.fields.len(), LARGE_RECORD_WIDTH);
+        for (index, (field, value)) in record.fields.iter().enumerate() {
+            assert_eq!(field.as_str(), format!("field_{index}"));
+            assert_eq!(
+                value,
+                &EtfTerm::SmallInteger((index % 251) as u8),
+                "field values must retain definition order"
+            );
+        }
+    }
+}
+
+#[test]
 fn display_conversion_is_stack_safe_across_every_compound_position() {
     assert_display_conversion("display-conversion-deep-tuple", || {
         let mut value = Term::int(0);
@@ -344,6 +383,35 @@ fn strict_errors_after_a_completed_deep_sibling_preserve_reason_and_cleanup() {
             ));
             drop(dream);
         }
+    });
+}
+
+#[test]
+fn strict_native_record_error_after_a_completed_compound_preserves_reason_and_cleanup() {
+    run_on_small_stack(|| {
+        let mut completed = Term::int(7);
+        for _ in 0..DEEP_NESTING {
+            completed = Term::tuple1(completed);
+        }
+        let dream = Term::native_record(DreamNativeRecord {
+            module: atom_index("conversion_test"),
+            name: atom_index("late_error"),
+            is_exported: false,
+            fields: vec![
+                (atom_index("completed"), completed),
+                (atom_index("invalid"), resource()),
+            ],
+        });
+
+        let error = dream_to_etf(&dream)
+            .expect_err("the later invalid record field must stop strict conversion");
+        assert!(matches!(
+            error,
+            EtfError::UnsupportedTermShape {
+                reason: "Resource terms are not ETF-serialisable (OTP: not distributable)"
+            }
+        ));
+        drop(dream);
     });
 }
 
