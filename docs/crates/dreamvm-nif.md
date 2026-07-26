@@ -33,7 +33,10 @@ cannot depend on the SDK facade.
 - `ConvError` retains the nested field or element path, while `ConvErrorKind`
   provides the structured expected and received shapes for callers that need
   to inspect a failure. `ConvErrorPathSegment` makes each field, index, map-key,
-  and map-value step matchable without parsing display text.
+  and map-value step matchable without parsing display text. A doc-hidden
+  generated-code seam combines that retained detail with the declared Rust
+  parameter type in the EEP-54 argument map used by application `#[bif]` shims,
+  without changing the `badarg` reason.
 - `Inspect` produces the developer-facing state view used by native process
   inspection.
 - `#[derive(Encode, Decode, DecodeRef, Inspect)]` implements those traits for

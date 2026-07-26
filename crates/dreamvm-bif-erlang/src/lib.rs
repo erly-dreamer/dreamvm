@@ -111,6 +111,7 @@ pub mod lifecycle;
 mod magic_ref;
 mod math_mod;
 pub mod msacc;
+mod native_errors;
 mod numeric;
 pub mod os_info;
 mod phash2;

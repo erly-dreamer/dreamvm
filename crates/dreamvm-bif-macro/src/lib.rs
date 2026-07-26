@@ -22,10 +22,14 @@
 //!
 //! At runtime the two BEAM arguments are decoded as `u64`, the body runs, and
 //! the return value is encoded back. A conversion failure raises
-//! `error:badarg` before the body runs. Synchronous arguments use `Decode` for
-//! owned values and `DecodeRef` for immutable borrows such as `&str` and
-//! `&[u8]`; owned returns use `Encode`. An omitted return type encodes Rust's
-//! unit value as the empty BEAM tuple `{}`.
+//! `error:badarg` before the body runs. When authored through the public
+//! `dreamvm-native` facade, the shim also attaches the public MFA, one-based
+//! argument position, declared Rust parameter type, and codec explanation as
+//! EEP-54 diagnostic metadata. Runtime-component and Rustler-authored shims
+//! retain their existing conversion formatting. Synchronous arguments use
+//! `Decode` for owned values and `DecodeRef` for immutable borrows such as
+//! `&str` and `&[u8]`; owned returns use `Encode`. An omitted return type
+//! encodes Rust's unit value as the empty BEAM tuple `{}`.
 //!
 //! # Background
 //!
@@ -40,7 +44,8 @@
 //! The dispatch table evaluates the generated cost callback from the raw BEAM
 //! arguments before invoking the shim, so malformed arguments still consume the
 //! declared cost and `len(argN)` observes the original term. A decode failure
-//! then becomes `error:badarg`; a panic caught in dispatch becomes
+//! then becomes `error:badarg` (with the SDK-authored EEP-54 detail described
+//! above when applicable); a panic caught in dispatch becomes
 //! `error:rust_panic`. The shims prepare arguments and normalize returns but do
 //! not charge reductions or isolate panics themselves; the dispatch table owns
 //! that accounting around the full call.
@@ -273,6 +278,15 @@ fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
     }
 
     stream
+}
+
+/// Whether this expansion is for the public `dreamvm-native` authoring path.
+///
+/// Runtime BIF crates depend on `dreamvm-bif-traits` directly and must retain
+/// OTP's own error-info formatting. A one-dependency application reaches the
+/// macro through `dreamvm-native`, including when Cargo renames that facade.
+fn uses_dreamvm_native_facade() -> bool {
+    crate_name("dreamvm-bif-traits").is_err() && crate_name("dreamvm-native").is_ok()
 }
 
 fn rewrite_runtime_paths(stream: TokenStream2, facade: &Ident) -> TokenStream2 {
@@ -1054,6 +1068,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             "a typed BIF return value must be owned and implement `Encode`; return `String` or `Bytes` instead of a borrowed value",
         ));
     }
+    let detailed_decode_diagnostics =
+        args.authoring_surface == AuthoringSurface::DreamBif && uses_dreamvm_native_facade();
     // Metadata constants for the MFA triple. Useful for introspection.
     let module_str = args.module.to_token();
     let bif_name_str = &resolved_name;
@@ -1117,6 +1133,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             is_native_outcome,
             typed_return,
             args.authoring_surface == AuthoringSurface::Rustler,
+            detailed_decode_diagnostics,
+            &module_str,
+            bif_name_str,
         )
     } else if args.schedule.is_dirty() {
         build_dirty_shim_fn(
@@ -1127,12 +1146,15 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             token_name.as_ref().expect("dirty guarantees a token param"),
             DirtyReturnMode::new(is_result, typed_return),
             args.authoring_surface == AuthoringSurface::Rustler,
+            detailed_decode_diagnostics,
             rustler_dirty.then(|| {
                 caller_name
                     .as_ref()
                     .expect("Rustler dirty form carries its VM parameter")
             }),
             &dirty_companion_name,
+            &module_str,
+            bif_name_str,
         )
     } else {
         build_shim_fn(
@@ -1149,6 +1171,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             is_result,
             is_native_outcome,
             typed_return,
+            detailed_decode_diagnostics,
+            &module_str,
+            bif_name_str,
         )
     };
 
@@ -1403,12 +1428,13 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
 ///
 /// A raw `Term` is cloned unchanged and `&Term` borrows the incoming value.
 /// Other borrowed types use `DecodeRef` and remain valid only for the inner
-/// call. Every other type uses `Decode`. `on_error` is emitted inside the
-/// conversion failure arm and may refer to `__e`.
+/// call. Every other type uses `Decode`. `on_error` receives the zero-based
+/// argument index plus its declared source type and is emitted inside the
+/// conversion failure arm, where it may refer to `__e`.
 fn build_sync_arg_decodes(
     param_names: &[Ident],
     param_types: &[&Type],
-    on_error: &TokenStream2,
+    on_error: impl Fn(usize, &Type) -> TokenStream2,
 ) -> Vec<TokenStream2> {
     param_names
         .iter()
@@ -1434,6 +1460,7 @@ fn build_sync_arg_decodes(
                     )
                 }
             };
+            let on_error = on_error(index, ty);
             quote! {
                 let #name: #ty = match #decode {
                     ::std::result::Result::Ok(__value) => __value,
@@ -1442,6 +1469,36 @@ fn build_sync_arg_decodes(
             }
         })
         .collect()
+}
+
+fn build_arg_decode_error(
+    index: usize,
+    rust_type: &Type,
+    detailed_decode_diagnostics: bool,
+    module: &TokenStream2,
+    function: &str,
+) -> TokenStream2 {
+    if detailed_decode_diagnostics {
+        let position = index + 1;
+        quote! {
+            return ::dreamvm_error::NativeOutcome::Except(
+                ::dreamvm_nif::native_argument_decode_exception(
+                    __e,
+                    #module,
+                    #function,
+                    #position,
+                    stringify!(#rust_type),
+                    args,
+                ),
+            );
+        }
+    } else {
+        quote! {
+            return ::dreamvm_error::NativeOutcome::Except(
+                ::core::convert::Into::into(__e),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1459,11 +1516,23 @@ fn build_shim_fn(
     is_result: bool,
     is_native_outcome: bool,
     typed_return: bool,
+    detailed_decode_diagnostics: bool,
+    module: &TokenStream2,
+    function: &str,
 ) -> TokenStream2 {
-    let decode_error = quote! {
-        return ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__e));
-    };
-    let arg_decodes = build_sync_arg_decodes(erlang_param_names, erlang_param_types, &decode_error);
+    let arg_decodes = build_sync_arg_decodes(
+        erlang_param_names,
+        erlang_param_types,
+        |index, rust_type| {
+            build_arg_decode_error(
+                index,
+                rust_type,
+                detailed_decode_diagnostics,
+                module,
+                function,
+            )
+        },
+    );
     let raw_call = if wants_process {
         let caller = caller_name.expect("wants_process implies caller_name");
         let table = table_name.expect("wants_process implies table_name");
@@ -1621,11 +1690,23 @@ fn build_env_shim_fn(
     is_native_outcome: bool,
     typed_return: bool,
     rustler_authored: bool,
+    detailed_decode_diagnostics: bool,
+    module: &TokenStream2,
+    function: &str,
 ) -> TokenStream2 {
-    let decode_error = quote! {
-        return ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__e));
-    };
-    let arg_decodes = build_sync_arg_decodes(erlang_param_names, erlang_param_types, &decode_error);
+    let arg_decodes = build_sync_arg_decodes(
+        erlang_param_names,
+        erlang_param_types,
+        |index, rust_type| {
+            build_arg_decode_error(
+                index,
+                rust_type,
+                detailed_decode_diagnostics,
+                module,
+                function,
+            )
+        },
+    );
     let raw_call = quote! {
         #inner_name(
             #env_name,
@@ -1786,8 +1867,11 @@ fn build_dirty_shim_fn(
     token_name: &Ident,
     return_mode: DirtyReturnMode,
     rustler_authored: bool,
+    detailed_decode_diagnostics: bool,
     rustler_vm_name: Option<&Ident>,
     dirty_companion_name: &Ident,
+    module: &TokenStream2,
+    function: &str,
 ) -> TokenStream2 {
     if let Some(rustler_vm_name) = rustler_vm_name {
         debug_assert!(rustler_authored);
@@ -1804,41 +1888,25 @@ fn build_dirty_shim_fn(
     }
     let arity = erlang_param_names.len();
     // Typed-arg decode, on the scheduler thread. The `#ty` annotation drives
-    // impl selection; `ConvError` folds to `error:badarg` via
-    // `From<ConvError> for Exception`. Trait dispatch follows the declared
-    // syntax: a reference type (`&[u8]`, `&str`) is the zero-copy borrowed set
-    // and decodes via
+    // impl selection; SDK-authored DREAM-native `ConvError` becomes the
+    // detailed EEP-54 `badarg`, while runtime and Rustler-authored shims keep
+    // their existing formatting.
+    // Trait dispatch follows the declared syntax: a reference type (`&[u8]`,
+    // `&str`) is the zero-copy borrowed set and decodes via
     // `DecodeRef`; every other type is owned and decodes via `Decode`.
-    let arg_decodes: Vec<TokenStream2> = erlang_param_names
-        .iter()
-        .zip(erlang_param_types.iter())
-        .enumerate()
-        .map(|(i, (name, ty))| {
-            let decode_call = if matches!(ty, Type::Reference(_)) {
-                quote! {
-                    ::dreamvm_nif::DecodeRef::decode_ref(
-                        ::dreamvm_nif::TermRef::new(&args[#i]),
-                    )
-                }
-            } else {
-                quote! {
-                    ::dreamvm_nif::Decode::decode(
-                        ::dreamvm_nif::TermRef::new(&args[#i]),
-                    )
-                }
-            };
-            quote! {
-                let #name: #ty = match #decode_call {
-                    ::std::result::Result::Ok(__v) => __v,
-                    ::std::result::Result::Err(__e) => {
-                        return ::dreamvm_error::NativeOutcome::Except(
-                            ::core::convert::Into::into(__e),
-                        );
-                    }
-                };
-            }
-        })
-        .collect();
+    let arg_decodes = build_sync_arg_decodes(
+        erlang_param_names,
+        erlang_param_types,
+        |index, rust_type| {
+            build_arg_decode_error(
+                index,
+                rust_type,
+                detailed_decode_diagnostics,
+                module,
+                function,
+            )
+        },
+    );
 
     // The inner call in the spawn_blocking closure, normalised to an owned,
     // transferable result. Raw `Term` and `Exception` are process-local and

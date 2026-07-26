@@ -32,9 +32,15 @@ commitments nor completed work.
   with deterministic duplicate precedence and an adversarial multi-pole test.
 - [x] Remove obsolete wrapper-only authoring paths while preserving the
   canonical `#[bif]` surface.
-- [ ] Improve argument and return conversion diagnostics so errors identify the
-  MFA, argument position or return phase, and expected source shape without
-  exposing internal registration machinery.
+- [x] Make application DREAM-native argument conversion failures retain
+      `badarg` while EEP-54 diagnostics identify the public MFA, one-based argument
+      position, declared Rust parameter type, and codec path plus
+      expected/received source shape. Runtime BIFs keep their OTP formatter path
+      and Rustler keeps its stock conversion semantics.
+- [ ] Add a return-phase conversion diagnostic only if the public codec gains a
+  fallible encoding contract. `Encode` is currently infallible, so there is no
+  return-conversion error to label; body or encoder panics remain the separate
+  contained `rust_panic` contract.
 - [ ] Modernize the smallest public examples when concrete authoring friction
   appears; preserve one substrate with a DREAM-native and Rustler-compatible
   entrance rather than adding another registration surface.

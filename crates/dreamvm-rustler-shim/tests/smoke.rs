@@ -293,6 +293,10 @@ fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot() {
         badarg.value.as_atom().map(|atom| atom.atom().as_str()),
         Some("badarg")
     );
+    assert!(
+        badarg.synthetic_top_frame.is_none() && badarg.top_frame_error_info.is_none(),
+        "Rustler decoder failures keep Rustler's stock bare-badarg semantics"
+    );
 
     let NativeOutcome::Except(raised) = dirty_semantic_raise_shim(&[dreamvm_term::Term::int(19)])
     else {

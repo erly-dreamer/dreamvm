@@ -103,8 +103,18 @@ Git crate entries.
 `#[bif]` decodes arguments and encodes the return value through DREAM's normal
 term codec. Scalars, strings, lists, tuples, maps, binaries, pids, references,
 and derived application types can appear directly in the signature. A decode
-failure raises `badarg` before the body runs. Return `Result<T, Exception>` when
-the body needs to raise a specific BEAM exception.
+failure raises `badarg` before the body runs. For application `#[bif]`
+functions authored through `dreamvm-native`, the top stack frame names the
+native MFA and its EEP-54 metadata identifies the one-based argument position
+and the declared Rust parameter type, followed by the codec's
+expected/received shape. Derived codecs retain nested field and collection
+paths. This is diagnostic metadata only: the exception reason remains
+`badarg`.
+
+Rustler-authored `#[nif]` functions retain Rustler's stock conversion-error
+semantics instead of receiving this DREAM-native diagnostic. Return
+`Result<T, Exception>` when a DREAM-native body needs to raise a specific BEAM
+exception.
 
 A Rust resource gives BEAM an opaque, reference-counted handle to Rust state.
 This shape is condensed from the checked native-extension example:

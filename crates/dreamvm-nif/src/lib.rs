@@ -495,8 +495,11 @@ impl<T: Encode + ?Sized> EncodeExt for T {}
 /// Derived decoders and the standard container implementations add field and
 /// element context as they descend. Use [`path`](Self::path) for the complete
 /// path and [`kind`](Self::kind) for a testable description of the failure.
-/// At the BIF boundary every conversion error still becomes `error:badarg` via
-/// [`From<ConvError>`] for [`dreamvm_error::Exception`].
+/// At a raw boundary, conversion errors become `error:badarg` via
+/// [`From<ConvError>`] for [`dreamvm_error::Exception`]. Application BIF shims
+/// generated through `dreamvm-native` preserve the same reason and also attach
+/// the argument position and this error's display text as EEP-54 diagnostic
+/// metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvError {
     path: Option<Box<ConvErrorPath>>,
@@ -766,6 +769,53 @@ impl From<ConvError> for dreamvm_error::Exception {
     fn from(_e: ConvError) -> Self {
         dreamvm_error::Exception::badarg_no_interner()
     }
+}
+
+/// Turn a typed DREAM-native argument failure into an EEP-54 `badarg`.
+///
+/// Application `#[bif]` shims generated through `dreamvm-native` call this
+/// after decoding fails. The exception keeps the ordinary BEAM `error:badarg`
+/// reason while its top stack frame records the public native MFA, the actual
+/// arguments, the declared Rust parameter type, and a user-facing explanation
+/// for the one-based argument position. `erl_error` renders that explanation
+/// through DREAM's linked `dreamvm_native_errors:format_error/2` callback.
+///
+/// This is a generated-code seam rather than an author-facing conversion API.
+/// Rustler-authored shims deliberately keep Rustler's stock bare-`badarg`
+/// behavior and do not call it.
+#[doc(hidden)]
+pub fn native_argument_decode_exception(
+    error: ConvError,
+    module: &'static str,
+    function: &'static str,
+    argument_position: usize,
+    rust_type: &'static str,
+    args: &[Term],
+) -> dreamvm_error::Exception {
+    debug_assert!(argument_position > 0);
+
+    let atom = |name: &str| {
+        Term::atom(
+            erly_symbols::Atom::from_utf8(name.as_bytes())
+                .expect("generated native diagnostic names are valid atoms"),
+        )
+    };
+    let mut argument_list = Term::nil();
+    for argument in args.iter().rev() {
+        argument_list = Term::cons(argument.clone(), argument_list);
+    }
+    let cause = Term::map_from_pairs(vec![(
+        Term::int(argument_position as i64),
+        Term::binary(format!("Rust type {rust_type}: {error}").into_bytes()),
+    )]);
+    let error_info = Term::map_from_pairs(vec![
+        (atom("cause"), cause),
+        (atom("module"), atom("dreamvm_native_errors")),
+    ]);
+
+    dreamvm_error::Exception::badarg_no_interner()
+        .with_synthetic_top_frame(atom(module), atom(function), argument_list)
+        .with_top_frame_error_info(error_info)
 }
 
 fn describe_term(term: &Term) -> String {

@@ -25,7 +25,12 @@ fn add(left: u64, right: u64) -> u64 {
 ```
 
 The macro decodes the two BEAM arguments as `u64` values and encodes the return
-value. A conversion failure raises `error:badarg` before `add` runs.
+value. A conversion failure raises `error:badarg` before `add` runs. Through
+the application-facing `dreamvm-native` facade, the generated exception also
+carries EEP-54 metadata for the public MFA, one-based argument position,
+declared Rust parameter type, and codec explanation. Direct runtime-component
+users keep their existing formatter path, and Rustler lowering keeps Rustler's
+conversion semantics.
 
 The module is supplied either at the site or once through `bif_module!`:
 

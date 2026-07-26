@@ -83,6 +83,11 @@ OTP's file layout exactly:
   this crate does not run EPMD or distribution sockets. The native-child BIF
   detaches its initialization term before handing it to host-runtime and turns
   the returned owned reason directly into `{error, Reason}`.
+- `native_errors` provides the internal EEP-54 `format_error/2` callback for
+  application DREAM-native typed-boundary failures. It returns only the
+  argument-position cause map, including its Rust parameter type and codec
+  explanation, already carried by the exception; runtime OTP BIFs continue
+  through their OTP formatter modules.
 - `trace`, `seq_trace`, `system_profile`, `scheduler_wall_time`, `msacc`,
   `erts_internal`, `erts_debug`, and debugger modules provide the runtime
   observability surface over `dreamvm-trace` and scheduler-owned state.

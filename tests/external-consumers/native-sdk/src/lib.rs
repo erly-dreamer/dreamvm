@@ -240,6 +240,23 @@ fn increment(value: u64) -> u64 {
     value + 1
 }
 
+#[derive(Decode)]
+struct NativeDiagnosticInput {
+    items: Vec<u64>,
+}
+
+/// A nested typed argument used to prove the SDK's BEAM-visible EEP-54
+/// conversion diagnostic through the real runtime.
+#[bif(
+    module = "native_sdk_diagnostics",
+    name = "sum",
+    arity = 1,
+    cost = 1
+)]
+fn diagnostic_sum(input: NativeDiagnosticInput) -> u64 {
+    input.items.into_iter().sum()
+}
+
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "self",
@@ -1462,7 +1479,7 @@ mod tests {
 
     use crate::{
         ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd,
-        binary_wrapper_contract, borrow_open_envelope, compare_borrowed_terms,
+        binary_wrapper_contract, borrow_open_envelope, compare_borrowed_terms, diagnostic_sum_shim,
         index_node_destinations, is_first_row_value, lookup_byte_wrappers, unique_borrowed_terms,
         unique_terms,
     };
@@ -1519,6 +1536,95 @@ mod tests {
         fn assert_error<E: std::error::Error>() {}
         assert_error::<dreamvm_test::TestVmError>();
         let _structured_eval: Option<dreamvm_test::EvalError> = None;
+    }
+
+    #[test]
+    fn sdk_bif_decode_failure_carries_public_mfa_and_nested_argument_detail() {
+        let invalid = Term::map_from_pairs(vec![(
+            Term::atom(Atom::from_utf8(b"items").expect("items atom")),
+            Term::cons(
+                Term::int(1),
+                Term::cons(
+                    Term::atom(Atom::from_utf8(b"nope").expect("nope atom")),
+                    Term::nil(),
+                ),
+            ),
+        )]);
+        let exception = diagnostic_sum_shim(std::slice::from_ref(&invalid))
+            .into_sync_result()
+            .expect_err("typed decode must fail before the body");
+
+        let (module, function, arguments) = exception
+            .synthetic_top_frame
+            .as_deref()
+            .expect("SDK-native conversion failure must name its public MFA");
+        assert_eq!(
+            module.as_atom().unwrap().atom().as_str(),
+            "native_sdk_diagnostics"
+        );
+        assert_eq!(function.as_atom().unwrap().atom().as_str(), "sum");
+        assert_eq!(
+            arguments.as_cons().map(|(head, _)| head),
+            Some(&invalid)
+        );
+
+        let cause = Term::map_from_pairs(vec![(
+            Term::int(1),
+            Term::binary(
+                b"Rust type NativeDiagnosticInput: at items[1]: expected integer, got atom \"nope\""
+                    .to_vec(),
+            ),
+        )]);
+        let expected = Term::map_from_pairs(vec![
+            (
+                Term::atom(Atom::from_utf8(b"cause").expect("cause atom")),
+                cause,
+            ),
+            (
+                Term::atom(Atom::from_utf8(b"module").expect("module atom")),
+                Term::atom(
+                    Atom::from_utf8(b"dreamvm_native_errors").expect("formatter module atom"),
+                ),
+            ),
+        ]);
+        assert_eq!(exception.top_frame_error_info.as_deref(), Some(&expected));
+    }
+
+    #[test]
+    fn erl_error_formats_sdk_native_nested_conversion_diagnostic() {
+        let mut vm = dreamvm_test::Vm::with_otp().expect("pinned OTP code path");
+        vm.load_erl(
+            r#"
+                -module(native_sdk_diagnostic_probe).
+                -export([run/0]).
+
+                run() ->
+                    try native_sdk_diagnostics:sum(#{items => [1, nope]})
+                    catch
+                        Class:Reason:Stacktrace ->
+                            unicode:characters_to_binary(
+                                erl_error:format_exception(Class, Reason, Stacktrace)
+                            )
+                    end.
+            "#,
+        )
+        .expect("compile and load real BEAM probe");
+
+        let formatted = vm
+            .call("native_sdk_diagnostic_probe", "run", &[])
+            .expect("probe returns formatted exception");
+        let formatted = String::from_utf8_lossy(
+            formatted
+                .as_binary()
+                .expect("unicode:characters_to_binary returns binary"),
+        );
+        assert!(formatted.contains("native_sdk_diagnostics:sum/1"), "{formatted}");
+        assert!(formatted.contains("*** argument 1:"), "{formatted}");
+        assert!(formatted.contains("Rust type NativeDiagnosticInput"), "{formatted}");
+        assert!(
+            formatted.contains("at items[1]: expected integer, got atom \"nope\""),
+            "{formatted}"
+        );
     }
 
     #[test]

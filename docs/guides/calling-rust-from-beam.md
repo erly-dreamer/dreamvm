@@ -58,6 +58,22 @@ the body never unpacks a raw term. Elixir modules use their prefixed atom name
 here too, so `bif_module!("Elixir.MyApp.Native")` is callable as
 `MyApp.Native.scale/2` from Elixir.
 
+If a caller passes the wrong shape, the body does not run. The call raises the
+ordinary `badarg` exception, and DREAM's exception formatter points back to the
+native function and argument that failed:
+
+```text
+in function native_math:scale/2
+   called as native_math:scale(not_a_list, 2)
+   *** argument 1: Rust type Vec<i64>: expected list, got atom "not_a_list"
+```
+
+The diagnostic first names the Rust parameter type from the source signature,
+then explains the incompatible BEAM shape. Derived structs and enums keep the
+path into a nested value too, so a message can identify a field or list element
+rather than only saying that the whole argument was invalid. The exception
+reason remains `badarg`, so ordinary BEAM error matching does not change.
+
 Because the function runs inside its caller, keep it short. It must not block,
 sleep, wait for a message, or perform long I/O; doing so stalls the BEAM
 process that called it and the scheduler running it. Work that needs to wait

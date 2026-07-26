@@ -133,7 +133,7 @@ fn shim_decodes_owned_and_borrowed_arguments_and_encodes_returns() {
 }
 
 #[test]
-fn decode_failure_becomes_badarg_before_the_body_runs() {
+fn direct_component_decode_failure_keeps_bare_badarg() {
     let outcome = typed_add_shim(&[Term::nil(), Term::int(1)]);
     let NativeOutcome::Except(exception) = outcome else {
         panic!("expected decode failure");
@@ -146,6 +146,11 @@ fn decode_failure_becomes_badarg_before_the_body_runs() {
             .atom()
             .as_str(),
         "badarg"
+    );
+
+    assert!(
+        exception.synthetic_top_frame.is_none() && exception.top_frame_error_info.is_none(),
+        "component/runtime BIFs retain their existing OTP formatter path"
     );
 }
 
