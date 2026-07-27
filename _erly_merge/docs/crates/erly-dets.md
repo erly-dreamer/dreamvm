@@ -556,8 +556,8 @@ bounds-checked against the slice length; declared collection
 and object sizes are bounds-checked against their containers.
 A maliciously crafted segment graph cannot induce unbounded
 recursion (the slot walk is `0..m` linear; collection decode
-is bounded by declared sizes; ETF decode inherits
-`erly-etf`'s depth cap).
+is bounded by declared sizes; ETF decoding uses explicit
+heap continuations rather than recursive descent).
 
 ## Performance budget
 

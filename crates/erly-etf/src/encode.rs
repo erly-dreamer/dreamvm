@@ -47,12 +47,11 @@
 //! because the invariants are enforced at construction time.
 //!
 //! Compound terms are encoded with an explicit continuation stack.
-//! Manually constructed terms can therefore exceed the decoder's
-//! input-depth cap without consuming the Rust call stack. Children
-//! retain their ETF wire order: tuple and list elements from left to
-//! right, list tail last, map key before value, record names before
-//! values, and a fun's environment after its creator. Flat terms take
-//! a direct path so ordinary encoding does not allocate a continuation
+//! Deeply nested manually constructed terms therefore do not consume the
+//! Rust call stack. Children retain their ETF wire order: tuple and list
+//! elements from left to right, list tail last, map key before value, record
+//! names before values, and a fun's environment after its creator. Flat terms
+//! take a direct path so ordinary encoding does not allocate a continuation
 //! stack.
 
 use erly_symbols::Atom;

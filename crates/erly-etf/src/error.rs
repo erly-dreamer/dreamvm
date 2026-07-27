@@ -41,11 +41,6 @@ pub enum DecodeError {
     /// A `NEWER_REFERENCE_EXT` payload declared more than 5 ID words
     /// (the OTP-26 cap under `DFLAG_V4_NC`).
     RefTooManyIds,
-    /// Nested-term depth exceeded the decoder's fixed input cap.
-    ///
-    /// Materialization is iterative; this is a bounded-work correctness
-    /// policy, not a Rust call-stack guard.
-    DepthExceeded,
     /// `BIT_BINARY_EXT` carried a trailing-bits count outside the
     /// valid range. Valid values are 1..=8 for non-empty bitstrings
     /// and 0 only when the byte count is also 0 (empty bitstring).
@@ -56,9 +51,13 @@ pub enum DecodeError {
     /// mistake or concatenated payload that the caller should
     /// handle via [`decode_term`](crate::decode_term) instead.
     TrailingBytes(usize),
-    /// A `COMPRESSED` term's decompressed byte count exceeded the
-    /// 32 MiB cap that OTP enforces.
+    /// A `COMPRESSED` term's declared decompressed byte count exceeded
+    /// erly's 32 MiB resource-policy cap.
     CompressedTooLarge,
+    /// `COMPRESSED` appeared anywhere other than directly after the
+    /// standalone ETF version byte. OTP does not accept compressed terms
+    /// nested in containers or through the no-version decode entry points.
+    CompressedNotOuter,
     /// A `COMPRESSED` term's zlib stream was corrupt or invalid.
     Decompress(String),
     /// An `ATOM_CACHE_REF` reference index was out of range for the
@@ -74,6 +73,12 @@ pub enum DecodeError {
         /// The tag byte observed at the Pid position.
         observed_tag: u8,
     },
+    /// A `NEW_FUN_EXT` declared more than OTP's `MAX_ARG` limit of 255
+    /// free variables.
+    NewFunTooManyFreeVars {
+        /// The out-of-range count declared on the wire.
+        declared: u32,
+    },
     /// A legacy identity term (`PID_EXT`, `PORT_EXT`, `REFERENCE_EXT`, or
     /// `NEW_REFERENCE_EXT`) carried a 1-byte creation value outside the
     /// tiny-creation range 0..=3. OTP rejects these via `is_tiny_creation`
@@ -84,6 +89,16 @@ pub enum DecodeError {
         tag: u8,
         /// The out-of-range creation byte value.
         value: u8,
+    },
+    /// A legacy reference encoding carried a first ID word outside the
+    /// 18-bit range OTP accepts for `REFERENCE_EXT` and
+    /// `NEW_REFERENCE_EXT`. `NEWER_REFERENCE_EXT` has distinct rules.
+    InvalidLegacyReferenceFirstWord {
+        /// The legacy reference tag (`REFERENCE_EXT` or
+        /// `NEW_REFERENCE_EXT`).
+        tag: u8,
+        /// The out-of-range first ID word.
+        value: u32,
     },
     /// An `EXPORT_EXT` arity field decoded to a non-integer term, a negative
     /// integer, or an integer exceeding 255 (OTP's `MAX_ARG` cap). OTP
@@ -131,7 +146,6 @@ impl fmt::Display for DecodeError {
             ),
             Self::DuplicateMapKey => f.write_str("MAP_EXT contained duplicate keys"),
             Self::RefTooManyIds => f.write_str("reference ID-word count exceeds 5"),
-            Self::DepthExceeded => f.write_str("term depth exceeded the decoder cap"),
             Self::InvalidBitCount(b) => {
                 write!(f, "BIT_BINARY_EXT trailing-bits count {b} is invalid")
             }
@@ -140,6 +154,9 @@ impl fmt::Display for DecodeError {
             }
             Self::CompressedTooLarge => {
                 f.write_str("COMPRESSED term declared uncompressed size exceeds 32 MiB cap")
+            }
+            Self::CompressedNotOuter => {
+                f.write_str("COMPRESSED is valid only directly after the ETF version byte")
             }
             Self::Decompress(msg) => {
                 write!(f, "COMPRESSED zlib decompression failed: {msg}")
@@ -153,11 +170,24 @@ impl fmt::Display for DecodeError {
                     "NEW_FUN_EXT Pid position contained a non-Pid term (tag {observed_tag})"
                 )
             }
+            Self::NewFunTooManyFreeVars { declared } => {
+                write!(
+                    f,
+                    "NEW_FUN_EXT declared {declared} free variables, exceeding the limit of 255"
+                )
+            }
             Self::InvalidCreation { tag, value } => {
                 write!(
                     f,
                     "legacy identity term (tag {tag}) has creation byte {value} outside the \
                      tiny-creation range 0..=3"
+                )
+            }
+            Self::InvalidLegacyReferenceFirstWord { tag, value } => {
+                write!(
+                    f,
+                    "legacy reference term (tag {tag}) has first ID word {value}, which exceeds \
+                     the 18-bit range"
                 )
             }
             Self::InvalidExportArity => {

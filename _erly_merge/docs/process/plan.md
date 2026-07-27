@@ -44,8 +44,8 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**DREAM R5 handoff.** The requested erly deep-term substrate is
-complete through unlimited IO formatting. No further erly
+**DREAM R5 handoff.** The requested erly deep-term substrate and
+ETF decoder parity follow-up are complete. No further erly
 implementation slice is active; DREAM owns the runtime-side
 erly-to-DREAM and DREAM-to-erly conversion work.
 
@@ -91,21 +91,17 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**DREAM R5 unlimited IO formatting stack safety.** Unlimited
-`io_lib:write/1`, `~w`, single-line `~p`, and negative-depth
-`~W`/`~P` use O(depth) continuation frames across tuples, proper
-and improper lists, maps, and native records. Flat traversal does
-not allocate by width except for explicitly requested map sorting;
-printable list/binary probes scan in place. Explicit non-negative
-depth retains the distinct OTP semantics: pretty printable content
-truncates at depth 1, printable binaries then expose four bytes per
-remaining depth with prefix-aware fallback at a nonprintable byte,
-numeric binary exhaustion retains its component separator, pretty
-maps check exhaustion before depth, and write maps retain their
-trailing-ellipsis rule. Small-stack deep
-terms, million-element flat width, exact continuation order, and
-pinned OTP differential boundaries are covered. Focused tests,
-doctests, the fresh-review findings, and `just gate` are green.
+**ETF decoder OTP-parity follow-up.** Iterative decode no longer
+imposes a 1,024-level nesting ceiling; valid, malformed, mixed,
+late-sibling, and atom-cache-resolution cases run 50,000 levels
+deep on a 128 KiB thread stack. `COMPRESSED` is outer-only, inflater
+output is bounded to `declared_size + 1`, and erly's 32 MiB policy
+is documented as stricter than OTP's slower large-output path.
+`NEW_FUN_EXT` rejects more than 255 free variables before allocation,
+legacy reference first words enforce OTP's 18-bit range, and the
+modern reference form remains distinct. Public rustdoc, the ETF
+scope contract, downstream trust notes, focused tests, doctests,
+clippy, and the full gate are current.
 
 ## Recent discoveries
 

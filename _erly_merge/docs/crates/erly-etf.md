@@ -92,20 +92,28 @@ covering the OTP-29 tag set we need:
   89, `REFERENCE_EXT` 101, `NEW_REFERENCE_EXT` 114) to canonical
   OTP-26 shapes before constructing. Encoder always emits
   `NEW_PID_EXT` (88), `V4_PORT_EXT` (120), `NEWER_REFERENCE_EXT`
-  (90).
+  (90). The legacy reference forms require their first ID word
+  to fit OTP's 18-bit range; `NEWER_REFERENCE_EXT` retains its
+  separate modern wire contract.
 - **Functions and exports.** `NEW_FUN_EXT` (112) with module, free
   variables, arity, uniq, index, oldindex, oldunique, pid.
   `num_free` is derived from `free_vars.len()` at encode time;
   there is no separate `num_free` field on the `NewFun` struct.
+  Decode rejects `num_free > 255`, matching OTP's `MAX_ARG`
+  validation before allocating the environment.
   `EXPORT_EXT` (113) for `fun M:F/A` references. Both as typed
   variants on `Term`. Removed `FUN_EXT` (117) is rejected on
   decode with a typed error (not seen in OTP 24+ output).
-- **Compressed wrapper.** Tag 80, zlib-deflated body. Decoder
-  inflates via `flate2` and decodes the inner payload. The
-  decompressed payload is capped at 32 MiB matching OTP's
-  `dest_len > 32*1024*1024` guard. Encoder emits only uncompressed
-  forms in v0.1; a compressed-encode opt-in is deferred (see
-  Out of scope).
+- **Compressed wrapper.** Tag 80, zlib-deflated body. As in OTP,
+  this wrapper is valid only directly after the standalone version
+  byte; nested wrappers and the no-version decode entry points reject
+  it. Decoder inflates through a `declared_size + 1` read bound before
+  checking the exact declared size, so a false small declaration cannot
+  drive unbounded output growth. Erly caps the declared payload at
+  32 MiB as a format-layer resource policy. That cap is intentionally
+  stricter than OTP, which can take a slower sizing path for larger
+  declarations. Encoder emits only uncompressed forms in v0.1; a
+  compressed-encode opt-in is deferred (see Out of scope).
 
 One format-identification entry point:
 
@@ -120,7 +128,8 @@ Two decode entry points:
 
 - `decode_with_prefix(&[u8]) -> Result<Term, DecodeError>` --
   validates the leading `131` version byte and decodes one term.
-  This is the standalone form that `term_to_binary/1` produces.
+  This is the standalone form that `term_to_binary/1` produces and
+  the only entry point that accepts the outer `COMPRESSED` wrapper.
 - `decode_term(&[u8]) -> Result<(Term, &[u8]), DecodeError>` --
   decodes one term with no prefix check, returns the tail. Used by
   the distribution layer when the version byte is implied by the
@@ -137,39 +146,41 @@ truncated input, invalid UTF-8 in atom, invalid float, non-finite
 float (NaN or Infinity), atom-cache reference encountered (see Out
 of scope), removed `FUN_EXT` encountered, duplicate map key, invalid
 big-integer sign byte, zlib decompression failure, compressed size
-exceeding the 32 MiB cap, and so on. No `panic!` on user input.
+exceeding erly's 32 MiB cap, misplaced compressed wrapper,
+`NEW_FUN_EXT` free-variable overflow, invalid legacy reference ID,
+and so on. No `panic!` on user input.
 
 `Term` owns compound children structurally. Its `Drop`, `Clone`, `Eq`,
 `Hash`, and `Debug` implementations use explicit work stacks, so manually
-built terms remain safe at depths beyond the decoder's input cap without
-consuming the Rust call stack. Traversal continuation state scales with
-nesting depth, not sibling count; destruction retains each compound node's
-original child allocation instead of copying a wide node into a second work
-buffer. Cloning copies the compound structure into the eventual output
-containers, while atoms and identity values retain their shared backing where
-applicable. Debug streams the established compact enum representation directly
-to the formatter. Alternate Debug (`{:#?}`) intentionally remains compact:
-pretty indentation is diagnostic presentation, not a stable text contract, and
-would reintroduce recursive formatter state when a `Term` is embedded inside
-another derived value.
+built terms remain safe at arbitrary input depths without consuming the Rust
+call stack. Traversal continuation state scales with nesting depth, not sibling
+count; destruction retains each compound node's original child allocation
+instead of copying a wide node into a second work buffer. Cloning copies the
+compound structure into the eventual output containers, while atoms and
+identity values retain their shared backing where applicable. Debug streams
+the established compact enum representation directly to the formatter.
+Alternate Debug (`{:#?}`) intentionally remains compact: pretty indentation is
+diagnostic presentation, not a stable text contract, and would reintroduce
+recursive formatter state when a `Term` is embedded inside another derived
+value.
 
 The decoder materializes compound terms with an explicit build-frame
 stack as well. Tuple elements, list elements and tail, map keys and
 values, native-record values, and new-fun environment values are read in
-wire order without recursive Rust calls. Nested `COMPRESSED` wrappers use
-an owned-input cursor stack, including the historical behavior that an
-inner compressed term neither inherits a distribution atom table nor
-requires EOF in its inflated buffer. The fixed 1024-level input cap
-remains a bounded-work policy; decoder stack safety does not depend on it.
+wire order without recursive Rust calls. There is no nesting-depth ceiling.
+An outer compressed wrapper is inflated under the 32 MiB declared-size
+policy and decoded with a fresh inner decoder, so distribution atom-table
+state does not leak into standalone compressed input. As in OTP, unread
+bytes after the first term in the inflated buffer are accepted.
 
 The ordinary encoder uses an explicit continuation stack too. Tuple
 elements, list elements and tail, map keys and values, native-record
 values, and new-fun environment values retain their established wire
 order without recursive Rust calls. A single frame stays inline and the
 parent stack is allocated only when nesting requires it; leaf and flat
-compound terms take a direct path. Encoding manually built terms beyond
-the decoder's input cap is therefore stack-safe without allocating
-continuation stacks for the common shallow shapes.
+compound terms take a direct path. Encoding deeply nested manually built
+terms is therefore stack-safe without allocating continuation stacks for
+the common shallow shapes.
 
 The ordinary encoder remains infallible and does not observe atoms through a
 callback. Fallible atom admission belongs to the VM-to-ETF conversion that
@@ -311,10 +322,11 @@ sites `.map_err` to their own error type. Helpers:
   error. Reading bytes from pre-OTP-23 systems is not on the
   supported range.
 - **DoS hardening.** Per stewardship trust model, this crate trusts
-  user-supplied bytes from the user's own toolchain. We retain a fixed
-  1024-level nested-term cap as a bounded-work policy; iterative
-  materialization independently prevents Rust call-stack overflow. We
-  do not harden against attacker-tuned inputs.
+  user-supplied bytes from the user's own toolchain. Iterative
+  materialization prevents Rust call-stack overflow without imposing a
+  nesting ceiling. Independent correctness/resource bounds remain on
+  declared compressed output, large-big digit bytes, and format-defined
+  counts. We do not harden against attacker-tuned inputs.
 - **Salsa and async.** Per ADRs 0002 and 0003, a `erly-etf-salsa`
   adapter crate has clear shape and purpose (sync/salsa wrapper
   around this sans-io foundation) and is governed by the scope-doc
@@ -445,14 +457,16 @@ safety for slower ordinary encoding on the covered workloads.
 - **Decode unit tests.** `tests/decode_unit.rs` covers every
   in-scope tag with hand-constructed canonical bytes, plus all
   reject cases (AtomCacheRef, LocalExt, RemovedFunExt, truncated
-  inputs, bad version byte, depth cap, non-finite floats, invalid
-  bigint sign byte, compressed size cap, corrupt zlib, empty
-  bitstring, depth-underflow regression on NEW_FUN_EXT). Boundary
-  decoding and malformed cleanup run on a 128 KiB thread stack;
+  inputs, bad version byte, non-finite floats, noncanonical nonzero
+  bigint sign-byte handling,
+  compressed placement/size/truncation/over-inflation, empty bitstring,
+  `NEW_FUN_EXT` free-variable bounds, and legacy/modern reference-word
+  boundaries). Valid, malformed, mixed-container, late-sibling, and
+  atom-cache-resolution cases decode 50,000 levels deep on a 128 KiB
+  thread stack;
   ordering cases pin list-element-before-tail, map-key-before-value
   and duplicate-before-value precedence, record names before values,
-  and export/new-fun/identity atom positions. A 2,048-wrapper compressed
-  term pins stack-safe owned-input cursor traversal.
+  and export/new-fun/identity atom positions.
 - **Round-trip property tests.** `tests/roundtrip.rs`. Per-variant
   proptest generators (leaves + bounded recursive compound terms,
   depth <= 3). Top-level invariant: encode -> decode == original
@@ -480,10 +494,11 @@ safety for slower ordinary encoding on the covered workloads.
   `term_to_binary/1` via `cargo xtask gen-etf-oracle`; oracle
   committed at `tests/fixtures/etf_oracle.toml`. Test asserts:
   decode oracle bytes -> re-encode == oracle bytes, byte-for-byte.
-  The corpus includes a 1,023-level unary tuple at the fixed decoder
-  boundary. Native records use OTP's `records:create/4` expression
-  path in the oracle inputs. Pid/Port/Ref/NewFun/Compressed omitted from
-  oracle (runtime state or non-expressible in stable source;
+  The corpus retains a 1,023-level unary tuple as deep historical
+  coverage; decoder acceptance is no longer capped at that depth.
+  Native records use OTP's `records:create/4` expression path in the
+  oracle inputs. Pid/Port/Ref/NewFun/Compressed omitted from oracle
+  (runtime state or non-expressible in stable source;
   covered by decode unit tests and round-trip property tests).
 - **Term-order oracle (ADR 0008).** `tests/order_oracle.rs`. A
   curated set of Erlang term *pairs* run through OTP's standard term

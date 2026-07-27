@@ -482,7 +482,7 @@ Same-access caveat applies. Parser is total; a malformed input
 returns `Err`, never panics. Frame magic, declared sizes, and
 slice indices are all bounds-checked; the bad-byte scanner
 caps work at the remaining-bytes count. ETF decode inherits
-`erly-etf`'s depth cap.
+`erly-etf`'s iterative stack safety and resource bounds.
 
 ## Performance budget
 

@@ -224,12 +224,12 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   and returns data rather than logging.
 - **DoS hardening.** Per stewardship trust model, this crate
   trusts user-supplied bytes from the user's own toolchain. We
-  cap ETF nested-term depth (via `erly-etf`) and LitT
-  decompression output (64 MiB hard cap) to avoid runaway
-  processing on malformed input, but do not harden against
-  attacker-tuned inputs. Chunk count is not capped: the chunk
-  walk is bounded by the declared form size, which is itself
-  validated against the buffer length.
+  inherit erly-etf's iterative, stack-safe decoding and its
+  declared-size/count bounds, and cap LitT decompression output
+  at 64 MiB to avoid runaway processing on malformed input, but
+  do not harden against attacker-tuned inputs. Chunk count is not
+  capped: the chunk walk is bounded by the declared form size,
+  which is itself validated against the buffer length.
 - **Structural decoder for the `Type` chunk.** A different
   crate's domain. The `Type` chunk (OTP 27+, persistent_term
   type info) has a typed shape whose decoder belongs in the spec

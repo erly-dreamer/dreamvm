@@ -116,18 +116,19 @@
 //! nested terms without consuming the Rust call stack. Their traversal
 //! continuations scale with nesting depth rather than the number of
 //! siblings in a tuple, list, map, record, or fun.
-//! Decoding uses the same heap-continuation posture: compound parents and
-//! nested compressed inputs are retained in explicit stacks while children
-//! are read in wire order. A fixed 1024-level input cap remains as a
-//! bounded-work policy; it is no longer what prevents native stack overflow.
-//! Encoding also retains compound parents in an explicit continuation stack,
-//! so manually constructed terms beyond that input cap can be serialized
-//! without recursive Rust calls.
+//! Decoding uses the same heap-continuation posture: compound parents are
+//! retained in an explicit stack while children are read in wire order. It
+//! has no nesting-depth ceiling and does not consume the native call stack in
+//! proportion to input depth. Encoding likewise retains compound parents in
+//! an explicit continuation stack.
 //!
 //! `flate2` is a default dependency for compressed-term decoding (tag
-//! 80). The `serde` feature (off by default) adds `Serialize` and
-//! `Deserialize` derives on public types; types with construction
-//! invariants deserialize through their validating constructors.
+//! 80). As in OTP, a compressed wrapper is accepted only directly after the
+//! standalone version byte, so use [`decode_with_prefix`] for compressed ETF.
+//! Erly applies a 32 MiB declared-output cap as a format-layer resource
+//! policy. The `serde` feature (off by default) adds `Serialize` and
+//! `Deserialize` derives on public types; types with construction invariants
+//! deserialize through their validating constructors.
 //!
 //! The decoder rejects distribution-only tags (`ATOM_CACHE_REF`,
 //! `LOCAL_EXT`, removed `FUN_EXT`) with typed errors rather than

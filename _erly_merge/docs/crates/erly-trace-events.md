@@ -838,9 +838,10 @@ they themselves captured. The parser fails clean on malformed
 input (returns `Err`, never panics) but does not defend against
 adversarial input designed to exhaust resources -- per the trust
 model, that is out of scope. Per format-crate convention the
-ETF layer's caps (max nesting depth, max collection length) are
-the relevant correctness bounds; this crate inherits them via
-`erly-etf` and adds none of its own.
+ETF layer's declared-size and count limits are the relevant
+correctness bounds; this crate inherits them via `erly-etf` and
+adds none of its own. ETF nesting is decoded iteratively without
+a fixed depth ceiling.
 
 A drop frame is *not* an error condition; it is a fact of
 real-world traces (the trace-port queue overflowed) and is

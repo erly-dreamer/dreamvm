@@ -594,6 +594,24 @@ fn newer_reference_ext() {
 }
 
 #[test]
+fn newer_reference_ext_preserves_a_wide_first_word() {
+    // NEWER_REFERENCE_EXT may carry an external reference whose first word
+    // exceeds the 18-bit local-reference range. Only a VM-aware decoder can
+    // reject the exact-current-node case; this source-erased decoder retains
+    // the external value.
+    let mut v = vec![90];
+    v.extend_from_slice(&1u16.to_be_bytes());
+    v.extend_from_slice(&make_node_utf8_atom("remote@host"));
+    v.extend_from_slice(&7u32.to_be_bytes());
+    v.extend_from_slice(&(1u32 << 18).to_be_bytes());
+    let r = Ref::new(Atom::known("remote@host"), 7, &[1u32 << 18]).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Reference(r)
+    );
+}
+
+#[test]
 fn newer_reference_ext_too_many_ids() {
     let mut v = vec![90];
     v.extend_from_slice(&6u16.to_be_bytes()); // len = 6 exceeds cap of 5
@@ -634,6 +652,48 @@ fn reference_ext_single_id() {
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Reference(r)
+    );
+}
+
+#[test]
+fn legacy_reference_first_word_must_fit_18_bits() {
+    let max = (1u32 << 18) - 1;
+    let mut accepted = vec![101];
+    accepted.extend_from_slice(&make_node_utf8_atom("remote@host"));
+    accepted.extend_from_slice(&max.to_be_bytes());
+    accepted.push(0);
+    let expected = Ref::new(Atom::known("remote@host"), 0, &[max]).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(accepted)).unwrap(),
+        Term::Reference(expected)
+    );
+
+    let mut rejected = vec![101];
+    rejected.extend_from_slice(&make_node_utf8_atom("remote@host"));
+    rejected.extend_from_slice(&(1u32 << 18).to_be_bytes());
+    rejected.push(0);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(rejected)).unwrap_err(),
+        DecodeError::InvalidLegacyReferenceFirstWord {
+            tag: 101,
+            value: 1u32 << 18,
+        }
+    );
+}
+
+#[test]
+fn legacy_new_reference_first_word_must_fit_18_bits() {
+    let mut rejected = vec![114];
+    rejected.extend_from_slice(&1u16.to_be_bytes());
+    rejected.extend_from_slice(&make_node_utf8_atom("remote@host"));
+    rejected.push(0);
+    rejected.extend_from_slice(&(1u32 << 18).to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(rejected)).unwrap_err(),
+        DecodeError::InvalidLegacyReferenceFirstWord {
+            tag: 114,
+            value: 1u32 << 18,
+        }
     );
 }
 
@@ -849,6 +909,48 @@ fn new_fun_ext_basic() {
     assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
 }
 
+fn new_fun_ext_with_free_vars(num_free: u32, include_vars: bool) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.push(0);
+    payload.extend_from_slice(&[0; 16]);
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&num_free.to_be_bytes());
+    if include_vars {
+        payload.extend_from_slice(&make_node_utf8_atom("m"));
+        payload.extend_from_slice(&[97, 0]);
+        payload.extend_from_slice(&[97, 0]);
+        payload.push(88);
+        payload.extend_from_slice(&make_node_utf8_atom("remote@host"));
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        for value in 0..num_free {
+            payload.extend_from_slice(&[97, value as u8]);
+        }
+    }
+    let mut bytes = vec![112];
+    bytes.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
+#[test]
+fn new_fun_ext_accepts_255_free_vars() {
+    let decoded = decode_with_prefix(&with_prefix(new_fun_ext_with_free_vars(255, true))).unwrap();
+    let Term::NewFun(ref fun) = decoded else {
+        panic!("expected a NEW_FUN_EXT");
+    };
+    assert_eq!(fun.free_vars.len(), 255);
+}
+
+#[test]
+fn new_fun_ext_rejects_256_free_vars_before_following_fields() {
+    assert_eq!(
+        decode_with_prefix(&with_prefix(new_fun_ext_with_free_vars(256, false))).unwrap_err(),
+        DecodeError::NewFunTooManyFreeVars { declared: 256 }
+    );
+}
+
 // ---------------------------------------------------------------------------
 // AtomCacheRef in node-atom position of an identity term (no attab)
 // ---------------------------------------------------------------------------
@@ -886,22 +988,46 @@ fn compressed_wrapper() {
 }
 
 #[test]
-fn deeply_nested_compressed_wrappers_are_stack_safe() {
-    let mut bytes = vec![97, 42];
-    for _ in 0..2048 {
-        bytes = compress_raw_term(&bytes);
-    }
-    std::thread::Builder::new()
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            assert_eq!(
-                decode_with_prefix(&with_prefix(bytes)).unwrap(),
-                Term::SmallInteger(42)
-            );
-        })
-        .unwrap()
-        .join()
-        .expect("compressed input cursors must not consume the Rust call stack");
+fn compressed_wrapper_preserves_outer_trailing_bytes_for_validation() {
+    let mut compressed = compress_raw_term(&[97, 42]);
+    compressed.extend_from_slice(&[97, 7]);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(compressed)).unwrap_err(),
+        DecodeError::TrailingBytes(2)
+    );
+}
+
+#[test]
+fn nested_compressed_wrapper_is_rejected() {
+    let inner = compress_raw_term(&[97, 42]);
+    let outer = compress_raw_term(&inner);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(outer)).unwrap_err(),
+        DecodeError::CompressedNotOuter
+    );
+}
+
+#[test]
+fn compressed_wrapper_inside_a_container_is_rejected() {
+    let mut tuple = vec![104, 1];
+    tuple.extend_from_slice(&compress_raw_term(&[97, 42]));
+    assert_eq!(
+        decode_with_prefix(&with_prefix(tuple)).unwrap_err(),
+        DecodeError::CompressedNotOuter
+    );
+}
+
+#[test]
+fn compressed_wrapper_requires_the_versioned_entry_point() {
+    let bytes = compress_raw_term(&[97, 42]);
+    assert_eq!(
+        decode_term(&bytes).unwrap_err(),
+        DecodeError::CompressedNotOuter
+    );
+    assert_eq!(
+        decode_term_resolving_cache_refs(&bytes, &[Atom::known("resolved")]).unwrap_err(),
+        DecodeError::CompressedNotOuter
+    );
 }
 
 #[test]
@@ -918,10 +1044,10 @@ fn compressed_inner_trailing_bytes_remain_accepted() {
 }
 
 #[test]
-fn compressed_inner_term_does_not_inherit_the_atom_translation_table() {
+fn compressed_inner_atom_cache_ref_is_not_resolved() {
     let bytes = compress_raw_term(&[82, 0]);
     assert_eq!(
-        decode_term_resolving_cache_refs(&bytes, &[Atom::known("resolved")]).unwrap_err(),
+        decode_with_prefix(&with_prefix(bytes)).unwrap_err(),
         DecodeError::AtomCacheRef
     );
 }
@@ -1070,7 +1196,7 @@ fn decode_term_empty() {
 }
 
 // ---------------------------------------------------------------------------
-// Depth cap
+// Default-unbounded depth and cleanup
 // ---------------------------------------------------------------------------
 
 fn unary_tuple_bytes(depth: usize, leaf: u8) -> Vec<u8> {
@@ -1083,18 +1209,12 @@ fn unary_tuple_bytes(depth: usize, leaf: u8) -> Vec<u8> {
 }
 
 #[test]
-fn depth_boundary_is_stack_safe_on_a_128_kib_stack() {
+fn fifty_thousand_nested_tuples_decode_on_a_128_kib_stack() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let deepest_valid =
-                decode_with_prefix(&with_prefix(unary_tuple_bytes(1023, 106))).unwrap();
-            drop(deepest_valid);
-
-            assert_eq!(
-                decode_with_prefix(&with_prefix(unary_tuple_bytes(1024, 106))).unwrap_err(),
-                DecodeError::DepthExceeded
-            );
+            let decoded = decode_with_prefix(&with_prefix(unary_tuple_bytes(50_000, 106))).unwrap();
+            drop(decoded);
         })
         .unwrap()
         .join()
@@ -1102,16 +1222,16 @@ fn depth_boundary_is_stack_safe_on_a_128_kib_stack() {
 }
 
 #[test]
-fn deep_malformed_leaf_keeps_its_error_inside_the_depth_budget() {
+fn fifty_thousand_deep_malformed_terms_clean_up_on_a_128_kib_stack() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
             assert_eq!(
-                decode_with_prefix(&with_prefix(unary_tuple_bytes(1023, 0))).unwrap_err(),
+                decode_with_prefix(&with_prefix(unary_tuple_bytes(50_000, 0))).unwrap_err(),
                 DecodeError::UnknownTag(0)
             );
 
-            let mut invalid_bits = unary_tuple_bytes(1023, 77);
+            let mut invalid_bits = unary_tuple_bytes(50_000, 77);
             invalid_bits.extend_from_slice(&1u32.to_be_bytes());
             invalid_bits.extend_from_slice(&[0, 0xAB]);
             assert_eq!(
@@ -1123,7 +1243,7 @@ fn deep_malformed_leaf_keeps_its_error_inside_the_depth_budget() {
             // when the second sibling fails. Error unwinding must drop that
             // partial result without recursing through the Rust call stack.
             let mut partial = vec![104, 2];
-            partial.extend_from_slice(&unary_tuple_bytes(1022, 106));
+            partial.extend_from_slice(&unary_tuple_bytes(50_000, 106));
             partial.push(0);
             assert_eq!(
                 decode_with_prefix(&with_prefix(partial)).unwrap_err(),
@@ -1133,6 +1253,82 @@ fn deep_malformed_leaf_keeps_its_error_inside_the_depth_budget() {
         .unwrap()
         .join()
         .expect("malformed deep-term cleanup must fit on a 128 KiB stack");
+}
+
+fn mixed_nested_bytes(depth: usize, leaf: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(depth * 16 + 1);
+    let mut list_tails = 0;
+    for index in 0..depth {
+        match index % 5 {
+            0 => bytes.extend_from_slice(&[104, 1]),
+            1 => {
+                bytes.extend_from_slice(&[108, 0, 0, 0, 1]);
+                list_tails += 1;
+            }
+            2 => {
+                bytes.extend_from_slice(&[116, 0, 0, 0, 1]);
+                bytes.extend_from_slice(&[97, (index % 256) as u8]);
+            }
+            3 => {
+                bytes.extend_from_slice(&[67, 0, 0, 0, 1, 0]);
+                bytes.extend_from_slice(&[119, 1, b'm']);
+                bytes.extend_from_slice(&[119, 1, b'r']);
+                bytes.extend_from_slice(&[119, 1, b'f']);
+            }
+            4 => {
+                bytes.push(112);
+                bytes.extend_from_slice(&0u32.to_be_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(&[0; 16]);
+                bytes.extend_from_slice(&0u32.to_be_bytes());
+                bytes.extend_from_slice(&1u32.to_be_bytes());
+                bytes.extend_from_slice(&[119, 1, b'm']);
+                bytes.extend_from_slice(&[97, 0, 97, 0]);
+                bytes.push(88);
+                bytes.extend_from_slice(&[119, 1, b'n']);
+                bytes.extend_from_slice(&0u32.to_be_bytes());
+                bytes.extend_from_slice(&0u32.to_be_bytes());
+                bytes.extend_from_slice(&0u32.to_be_bytes());
+            }
+            _ => unreachable!(),
+        }
+    }
+    bytes.push(leaf);
+    bytes.extend(std::iter::repeat_n(106, list_tails));
+    bytes
+}
+
+#[test]
+fn fifty_thousand_mixed_containers_decode_on_a_128_kib_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let decoded =
+                decode_with_prefix(&with_prefix(mixed_nested_bytes(50_000, 106))).unwrap();
+            drop(decoded);
+        })
+        .unwrap()
+        .join()
+        .expect("mixed iterative decoding and cleanup must fit on a 128 KiB stack");
+}
+
+#[test]
+fn deep_completed_sibling_and_cache_failure_clean_up_iteratively() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let mut bytes = vec![104, 2];
+            bytes.extend_from_slice(&unary_tuple_bytes(50_000, 82));
+            bytes.push(0);
+            bytes.extend_from_slice(&[82, 1]);
+            assert_eq!(
+                decode_term_resolving_cache_refs(&bytes, &[Atom::known("cached")]).unwrap_err(),
+                DecodeError::InvalidAtomCacheRef { tix: 1 }
+            );
+        })
+        .unwrap()
+        .join()
+        .expect("late cache failure must clean up a deep completed sibling iteratively");
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,6 +1474,17 @@ fn compressed_declared_size_larger_than_inflated() {
     );
 }
 
+#[test]
+fn compressed_declared_size_smaller_than_inflated_is_rejected() {
+    let bytes = compress_raw_term(&vec![97; 1024 * 1024]);
+    let mut undersized = bytes;
+    undersized[1..5].copy_from_slice(&1u32.to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(undersized)).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
 // ---------------------------------------------------------------------------
 // BIT_BINARY_EXT empty bitstring (bits==0, len==0 is valid)
 // ---------------------------------------------------------------------------
@@ -1296,19 +1503,11 @@ fn bit_binary_empty_bitstring() {
 }
 
 // ---------------------------------------------------------------------------
-// NEW_FUN_EXT depth cap regression (depth=1 must not underflow to usize::MAX)
+// NEW_FUN_EXT nested creator regression
 // ---------------------------------------------------------------------------
 
 #[test]
-fn new_fun_ext_depth_at_one_does_not_underflow() {
-    // Exercises the pid-decode path in decode_new_fun when depth would
-    // be exactly 1 before entering the pid sub-decoder. Prior to the
-    // checked_sub fix, depth-1 would produce usize::MAX and the decoder
-    // would successfully decode deeply-nested content.
-    //
-    // We build a NEW_FUN_EXT where the pid is a NEW_PID_EXT with
-    // creation=1 (valid). Decoding at depth=2 (leaves next_depth=1)
-    // should succeed; we just care it does not underflow.
+fn new_fun_ext_creator_decodes_without_recursive_descent() {
     let uniq = [1u8; 16];
     let mut payload: Vec<u8> = Vec::new();
     payload.push(2u8); // arity
