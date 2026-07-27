@@ -13,6 +13,11 @@ tasks touch the same crate, public API, generated file, or design decision.
 - Parallel Cargo builds use separate on-disk target directories. Follow the
   worktree setup in [AGENTS.md](../../AGENTS.md); never place full workspace
   targets on the RAM-backed `/tmp` filesystem.
+- An empty pool target may be reflink-seeded from the main checkout. Reset
+  uses a durable pending marker while invalidating path-sensitive workspace
+  packages after that copy, and retries interrupted invalidation before
+  accepting a populated target as warm. Do not bypass
+  `scripts/agent-pool-reset.sh` by copying a target directory manually.
 - Existing worktree changes belong to their author. Inspect and preserve them.
 - A merged result is not complete until the integrated tree passes the required
   checks.

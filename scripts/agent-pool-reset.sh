@@ -90,6 +90,18 @@ EOF
 
 bash "$repo_root/scripts/check-worktree-cargo-target.sh" "$slot_dir"
 
+pending_relocation="$slot_target/.dreamvm-relocated-cargo-invalidation-pending"
+
+# A prior reset may have been interrupted after copying a foreign target but
+# before its path-sensitive packages were invalidated. The marker is created
+# before copying starts and removed only after Cargo's package-scoped clean
+# succeeds, so servicing it here makes reset retry-safe.
+bash "$repo_root/scripts/invalidate-relocated-cargo-package.sh" \
+    "$slot_dir/Cargo.toml" \
+    "$slot_target" \
+    "$pending_relocation" \
+    dreamvm-test-fixtures
+
 # btrfs reflink seeding: a freshly-pruned slot target cold-builds 40-60G.
 # The host FS is btrfs, so seed an EMPTY slot target from the main
 # checkout's warm target via reflink -- metadata-only copy, near-instant,
@@ -105,8 +117,26 @@ slot_artifact="$(find "$slot_target" -mindepth 1 -maxdepth 1 \
     ! -name .rustc_info.json ! -name tmp -print -quit)"
 if [[ -z "$slot_artifact" && -d "$main_target/debug" ]]; then
     rm -f "$slot_target/.rustc_info.json"
+    : >"$pending_relocation"
     if cp --reflink=always -a "$main_target/." "$slot_target/" 2>/dev/null; then
         echo "slot $slot: target reflink-seeded from main's warm cache"
+        # `dreamvm-test-fixtures` embeds CARGO_MANIFEST_DIR in its ordinary
+        # library artifact so fixture_path() can locate committed files.
+        # Cargo's package fingerprint does not make that artifact miss after a
+        # target is copied to a different worktree (or restored from another
+        # host). A slot build can otherwise link the foreign path into freshly
+        # rebuilt test binaries.
+        #
+        # Clean only this path-sensitive package after a successful seed.
+        # Rebuilding it changes the dependency artifact timestamp, so Cargo
+        # relinks consumers while retaining the registry and unrelated
+        # workspace artifacts that make seeding worthwhile.
+        bash "$repo_root/scripts/invalidate-relocated-cargo-package.sh" \
+            "$slot_dir/Cargo.toml" \
+            "$slot_target" \
+            "$pending_relocation" \
+            dreamvm-test-fixtures
+        echo "slot $slot: invalidated relocated dreamvm-test-fixtures cache"
     else
         # Not btrfs / cross-device: skip loudly rather than fall back to a
         # full physical copy (that would be slower than the cold build it

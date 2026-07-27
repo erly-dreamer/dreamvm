@@ -2,7 +2,8 @@
 #
 # `just gate`      -- fast pre-commit check: formatting, clippy, architecture
 #                     and generated-surface checks, fixture provenance, trace
-#                     oracle, standalone Rust consumers, and native SDK lints.
+#                     oracle, agent-pool cache relocation, standalone Rust
+#                     consumers, and native SDK lints.
 # `just check`     -- gate + fast tests (lib + integration). Catches
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
@@ -53,8 +54,12 @@ default:
 _guard-cargo-target:
     bash scripts/check-worktree-cargo-target.sh
 
+[private]
+_agent-pool-cache-test:
+    bash scripts/test-agent-pool-relocated-cache.sh
+
 # Fast pre-commit gate. Keep this list in sync with xtask preflight.
-gate: _guard-cargo-target
+gate: _guard-cargo-target _agent-pool-cache-test
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p rustler --features serde --all-targets -- -D warnings
