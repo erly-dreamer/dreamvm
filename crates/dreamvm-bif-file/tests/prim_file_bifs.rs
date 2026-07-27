@@ -97,6 +97,18 @@ fn write_fixture(dir: &TempDir, name: &str, body: &[u8]) -> std::path::PathBuf {
     path
 }
 
+fn open_read_handle(path: &std::path::Path) -> Term {
+    let reply = expect_term((lookup("prim_file", "open", 2).func)(&[
+        binary_term(path.to_str().expect("temporary path is UTF-8").as_bytes()),
+        list([atom_term("read"), atom_term("binary")]),
+    ]));
+    let ReprView::Tuple(outer) = reply.view() else {
+        panic!("expected open to return a tuple, got {reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"), "open failed: {reply:?}");
+    outer[1].clone()
+}
+
 fn file_info_record(
     atime: Term,
     mtime: Term,
@@ -2423,6 +2435,107 @@ fn prim_file_read_handle_info_2_bogus_time_on_open_fd_is_badarg() {
         tuple([atom_term("error"), atom_term("badarg")]),
         "bogus time atom on open fd must yield {{error, badarg}}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn prim_file_read_handle_info_1_describes_an_open_unlinked_file() {
+    // OTP's efile_read_handle_info calls fstat(2), so the open file remains
+    // inspectable after unlink(2). Its directory link count has reached zero.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "open_then_unlinked.txt", b"still open");
+    let fd = open_read_handle(&path);
+    fs::remove_file(&path).expect("unlink while handle remains open");
+
+    let reply = expect_term((lookup("prim_file", "read_handle_info", 1).func)(&[fd]));
+    let ReprView::Tuple(outer) = reply.view() else {
+        panic!("expected outer ok tuple, got {reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+    let ReprView::Tuple(info) = outer[1].view() else {
+        panic!("expected #file_info{{}}, got {:?}", outer[1]);
+    };
+    assert_eq!(info[1], Term::from(10i64), "size");
+    assert_eq!(info[2], atom_term("regular"), "type");
+    assert_eq!(info[8], Term::from(0i64), "links after unlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn prim_file_read_handle_info_2_bad_time_after_unlinked_fstat_is_badarg() {
+    // The direct handle stat must succeed before OTP's unknown time format is
+    // translated to `{error,badarg}`. A path-based stat would incorrectly
+    // return `enoent` after this unlink.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "unlinked_bad_time.txt", b"x");
+    let fd = open_read_handle(&path);
+    fs::remove_file(&path).expect("unlink while handle remains open");
+
+    let reply = expect_term((lookup("prim_file", "read_handle_info", 2).func)(&[
+        fd,
+        list([tuple([atom_term("time"), atom_term("bogus")])]),
+    ]));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+#[test]
+fn prim_file_read_handle_info_closed_handle_is_einval_before_time_conversion() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "closed_handle.txt", b"x");
+    let fd = open_read_handle(&path);
+    let close_reply = expect_term((lookup("prim_file", "close", 1).func)(
+        std::slice::from_ref(&fd),
+    ));
+    assert_eq!(close_reply, atom_term("ok"));
+
+    let valid = expect_term((lookup("prim_file", "read_handle_info", 1).func)(
+        std::slice::from_ref(&fd),
+    ));
+    assert_eq!(valid, tuple([atom_term("error"), atom_term("einval")]));
+
+    let bad_time = expect_term((lookup("prim_file", "read_handle_info", 2).func)(&[
+        fd,
+        list([tuple([atom_term("time"), atom_term("bogus")])]),
+    ]));
+    assert_eq!(
+        bad_time,
+        tuple([atom_term("error"), atom_term("einval")]),
+        "closed handle error wins before bad time conversion"
+    );
+}
+
+#[test]
+fn prim_file_read_handle_info_malformed_fd_is_a_badarg_value() {
+    // `read_handle_info_1/2` wraps fd extraction in `try ... catch error:_`,
+    // so malformed descriptors return a value rather than raising.
+    let malformed = atom_term("not_a_file_descriptor");
+    let expected = tuple([atom_term("error"), atom_term("badarg")]);
+
+    let arity_one = expect_term((lookup("prim_file", "read_handle_info", 1).func)(
+        std::slice::from_ref(&malformed),
+    ));
+    assert_eq!(arity_one, expected);
+
+    let arity_two = expect_term((lookup("prim_file", "read_handle_info", 2).func)(&[
+        malformed,
+        Term::nil(),
+    ]));
+    assert_eq!(arity_two, expected);
+}
+
+#[test]
+fn prim_file_read_handle_info_2_non_list_opts_precede_malformed_fd() {
+    // `proplist_get_value/3` is evaluated before entering
+    // `read_handle_info_1/2`'s try/catch. A non-list therefore raises
+    // function_clause before the malformed handle can become `{error,badarg}`.
+    let outcome = (lookup("prim_file", "read_handle_info", 2).func)(&[
+        atom_term("not_a_file_descriptor"),
+        atom_term("not_a_list"),
+    ]);
+    let exc = outcome
+        .into_sync_result()
+        .expect_err("non-list opts must raise before inspecting the fd");
+    assert_eq!(exc.value, atom_term("function_clause"));
 }
 
 // ---------------------------------------------------------------------------

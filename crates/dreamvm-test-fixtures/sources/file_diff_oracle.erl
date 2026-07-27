@@ -56,6 +56,7 @@ run(Sandbox) ->
         {read_file_info_local, info_projection(File, local)},
         {read_file_info_universal, info_projection(File, universal)},
         {read_file_info_posix, info_projection(File, posix)},
+        {read_handle_info_unlinked, unlinked_handle_info_projection(Sandbox)},
         {list_dir, list_dir_sorted(Sandbox)},
         {get_cwd, cwd_shape()},
         {enoent, file:read_file(filename:join(Sandbox, "does_not_exist"))},
@@ -74,6 +75,43 @@ info_projection(File, TimeMode) ->
                 {type, FI#file_info.type},
                 {access, FI#file_info.access},
                 {mtime_shape, time_shape(FI#file_info.mtime)}
+            }};
+        {error, R} ->
+            {error, R}
+    end.
+
+%% `prim_file:read_handle_info/2` is an fstat operation, not a second path
+%% lookup. Keep the handle open while unlinking its directory entry and project
+%% only stable semantic fields: content size, file type, and the Unix link
+%% count. Inode numbers and timestamps intentionally stay outside the oracle.
+unlinked_handle_info_projection(Sandbox) ->
+    Path = filename:join(Sandbox, "open_unlinked_info"),
+    _ = prim_file:delete(Path),
+    ok = prim_file:write_file(Path, <<"open-unlinked">>),
+    case prim_file:open(Path, [read, raw, binary]) of
+        {ok, Fd} ->
+            Result =
+                case prim_file:delete(Path) of
+                    ok ->
+                        project_handle_info(Fd);
+                    DeleteError ->
+                        {unlink_failed, DeleteError}
+                end,
+            _ = prim_file:close(Fd),
+            _ = prim_file:delete(Path),
+            Result;
+        OpenError ->
+            _ = prim_file:delete(Path),
+            {open_failed, OpenError}
+    end.
+
+project_handle_info(Fd) ->
+    case prim_file:read_handle_info(Fd, [{time, posix}]) of
+        {ok, FI} ->
+            {ok, {
+                {size, FI#file_info.size},
+                {type, FI#file_info.type},
+                {links, FI#file_info.links}
             }};
         {error, R} ->
             {error, R}

@@ -38,18 +38,12 @@
 //!
 //! Rust's `std::fs::File::metadata()` calls `fstat(2)` on the open file
 //! descriptor, the same syscall the OTP NIF uses.  DREAM uses this to obtain
-//! the `std::fs::Metadata` for the handle, then re-uses the `fs_ops::read_file_info`
-//! path by resolving the open fd via `/proc/self/fd/{N}` (a Linux procfs symlink
-//! that `stat(2)` follows to the underlying file).  This gives access to the
-//! same time-rendering path in `erly_file_host_core::fs_ops`, including the
-//! `localtime_r` / `gmtime_r` calendar conversion, without duplicating or
-//! bypassing erly's private `metadata_to_file_info` helper.
-//!
-//! On the invariant that the `#[forbid(unsafe_code)]` crate attribute is
-//! respected: `AsRawFd` and `format!` for procfs path construction are both
-//! safe Rust.
-
-use std::os::unix::io::AsRawFd;
+//! the `std::fs::Metadata` for the handle through
+//! `erly_file_host_core::fs_ops::read_handle_info`.  That shared operation
+//! renders the same `FileInfo` and time formats as path metadata without
+//! resolving the path again.  An open handle therefore remains inspectable
+//! after its directory entry is unlinked, including the zero link count on
+//! Unix.
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::Term;
@@ -172,49 +166,50 @@ pub(crate) fn read_handle_info_2(fd_term: &Term, opts: &Term) -> Result<Term, Ex
 
 /// fstat the open handle and render `#file_info{}`, honouring `time_opt`.
 ///
-/// Uses `/proc/self/fd/{N}` to route through `erly_file_host_core::fs_ops::read_file_info`,
-/// which provides the `localtime_r` / `gmtime_r` calendar rendering and the
+/// Uses `erly_file_host_core::fs_ops::read_handle_info` directly on the
+/// borrowed `std::fs::File`, which provides the same calendar rendering and
 /// `clamp_to_otp_filetime` bound OTP's `read_handle_info_nif` applies.
 ///
 /// OTP stat-first + badarg ordering:
 /// - Stat (fstat) runs first.
 /// - A closed handle returns `{error, einval}` (like `read/2` on a closed fd).
+/// - A malformed fd returns `{error, badarg}` from the wrapper's `try`/`catch`.
 /// - An unrecognised `{time, _}` value returns `{error, badarg}` only after
 ///   the stat succeeds (`read_handle_info_1/2` `catch error:_` arm).
 fn read_handle_info_with_time_opt(fd_term: &Term, time_opt: TimeOpt) -> Result<Term, Exception> {
-    let handle = extract_handle(fd_term)?;
-
-    // Get the raw fd number from the locked File clone -- safe Rust.
-    let raw_fd: i32 = {
-        let guard = handle
-            .file_ref()
-            .lock()
-            .expect("PrimFileHandle mutex poisoned in read_handle_info");
-        match &*guard {
-            None => return Ok(error_einval()),
-            Some(f) => f.as_raw_fd(),
-        }
+    // OTP's read_handle_info_1/2 catches errors raised while extracting the
+    // file descriptor and returns the value `{error, badarg}`.
+    let handle = match extract_handle(fd_term) {
+        Ok(handle) => handle,
+        Err(_) => return Ok(error_named_reason("badarg")),
     };
 
-    // Build the procfs path and call read_file_info (stat follows the symlink).
-    // This gives the same result as fstat(fd) for all fields DREAM models:
-    // size, type, access, times, mode, links, dev/inode, uid/gid.
-    let proc_path = std::path::PathBuf::from(format!("/proc/self/fd/{raw_fd}"));
+    // Keep the guard through metadata conversion. `close/1` and force-close
+    // use the same mutex, so the handle cannot change from open to closed
+    // between validation and fstat.
+    let guard = handle
+        .file_ref()
+        .lock()
+        .expect("PrimFileHandle mutex poisoned in read_handle_info");
+    let Some(file) = &*guard else {
+        return Ok(error_einval());
+    };
 
-    let fmt = match time_opt {
-        TimeOpt::Known(f) => f,
+    let result = match time_opt {
+        TimeOpt::Known(format) => fs_ops::read_handle_info(file, format),
+        // Preserve OTP's stat-first ordering: prove the handle is readable
+        // before the unknown time format becomes `{error, badarg}`.
         TimeOpt::Badarg => {
-            // Stat first to check the fd is valid.
-            return match fs_ops::read_file_info(&proc_path, FileTimeFormat::Posix) {
-                Ok(_info) => Ok(error_named_reason("badarg")),
-                Err(p) => Ok(crate::reply::error_posix(p)),
+            return match fs_ops::read_handle_info(file, FileTimeFormat::Posix) {
+                Ok(_) => Ok(error_named_reason("badarg")),
+                Err(posix) => Ok(crate::reply::error_posix(posix)),
             };
         }
     };
 
-    match fs_ops::read_file_info(&proc_path, fmt) {
+    match result {
         Ok(info) => Ok(ok_file_info(info)),
-        Err(p) => Ok(crate::reply::error_posix(p)),
+        Err(posix) => Ok(crate::reply::error_posix(posix)),
     }
 }
 

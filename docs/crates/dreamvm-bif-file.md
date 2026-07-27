@@ -179,10 +179,12 @@ filesystem.
 
 ## Platform notes
 
-`read_handle_info/{1,2}` currently routes an open descriptor through
-`/proc/self/fd` so it can reuse erly's file-info and calendar conversion. This
-is a Linux-specific implementation detail. A portable implementation belongs
-in `erly-file-host-core` as an operation over an open `File`.
+`read_handle_info/{1,2}` borrows the open `File` and delegates to
+`erly-file-host-core`'s handle-metadata operation. The host asks the handle for
+metadata directly rather than resolving its path again, so an open file remains
+inspectable after unlink and reports a zero link count on Unix. The shared erly
+conversion keeps its `#file_info{}` and time rendering aligned with path
+metadata without depending on Linux procfs.
 
 Under `+fnuw`, the process-aware `prim_file:list_dir/1` sends the same
 five-element warning event as OTP's `prim_file:list_dir_convert/3`, including
@@ -196,9 +198,10 @@ targets use a functionally equivalent chunked `pread` and `write` fallback.
 
 The crate's integration tests exercise registered BIF entries against real
 temporary files. They cover reply shapes, error ordering, filename policies,
-raw handles, positioned I/O, copying, sendfile, and virtual metadata. The
-workspace differential test runs representative `file:*` behavior on DREAM and
-the `mise.toml`-pinned C BEAM:
+raw handles (including closed, malformed, and open-unlinked metadata),
+positioned I/O, copying, sendfile, and virtual metadata. The workspace
+differential test runs representative `file:*` and `prim_file:*` behavior on
+DREAM and the `mise.toml`-pinned C BEAM:
 
 ```console
 cargo test -p dreamvm-bif-file

@@ -16,6 +16,9 @@
 //!     renders a bare integer). The `{time, T}` shape is exactly what crosses
 //!     the `erly_etf::Term` <-> `dreamvm_term::Term` boundary, the conversion-
 //!     fidelity risk the design flags.
+//!   - `prim_file:read_handle_info/2` -- metadata for an open file after its
+//!     directory entry is unlinked, projected to stable size, type, and link
+//!     count fields (not host-specific inode numbers or timestamps).
 //!   - `file:list_dir/1`        -- the directory entry set (sorted both sides).
 //!   - `file:get_cwd/0`         -- the cwd shape (an `ok`-tagged charlist).
 //!   - the error path           -- `enoent` (well-typed, absent path) vs
@@ -37,9 +40,10 @@
 //! # Why through the full VM and not the BIF shim
 //!
 //! `crates/dreamvm-bif-file/tests/prim_file_bifs.rs` already covers the BIF
-//! shims in isolation. This test exercises the PUBLIC `file:*` API a real
-//! `.beam` calls, through the booted kernel + the interp's `file:*` dispatch,
-//! so it proves the end-to-end path a loaded module observes -- the C4 contract.
+//! shims in isolation. This test exercises the `file:*` and `prim_file:*`
+//! surfaces from a real `.beam`, through the booted kernel and interpreter
+//! dispatch, so it proves the end-to-end path a loaded module observes -- the
+//! C4 contract.
 //!
 //! # Skips when OTP is unavailable
 //!
@@ -305,8 +309,8 @@ fn charlist(s: &str) -> Term {
 /// DREAM's `file:*` results must be structurally identical to OTP 29.0.1's on
 /// the same on-disk inputs (ADR 0008). Any divergence in the boot-path-critical
 /// shapes (read_file bytes, the three read_file_info time modes, list_dir,
-/// get_cwd, the enoent-vs-badarg error ordering, write-side iodata grammar)
-/// fails loud.
+/// get_cwd, open-unlinked handle metadata, the enoent-vs-badarg error ordering,
+/// write-side iodata grammar) fails loud.
 #[test]
 fn dream_file_surface_matches_otp_29() {
     let Some(otp_root) = otp_root() else {
