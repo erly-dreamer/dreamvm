@@ -128,6 +128,15 @@ Two OTP linked-in drivers have native DREAM implementations:
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.
 
+`ram_file.erl` emits a complete four-byte size word for every read command.
+Raw `port_command/2` callers can bypass that wrapper. DREAM checks read
+permission first, then rejects a readable command whose size word is truncated
+with the raw driver reply `[1 | "einval"]`; it does not expose buffer data or
+move the cursor. Bytes after the first complete size word are ignored. This is
+a DREAM resilience contract for malformed raw bytes, not an OTP parity claim:
+OTP's C driver reads four bytes without first proving they were supplied, so
+the truncated case has no defined oracle result.
+
 ## Compatibility limits
 
 - Non-Unix targets do not yet have verified equivalents for `arg0`, descriptor

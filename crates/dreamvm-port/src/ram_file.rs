@@ -25,6 +25,13 @@
 //! of the open mode.
 //!
 //! Op codes and reply codes are the `RAM_FILE_*` defines in `ram_file.erl`.
+//! `ram_file.erl` always sends a four-byte size for `READ`. For a raw
+//! `port_command/2` with fewer size bytes, OTP's C driver reads past the
+//! supplied command buffer, so it has no defined result to use as a
+//! compatibility oracle. DREAM defines the safe boundary behavior instead:
+//! after checking read permission, a truncated size produces
+//! `[1 | "einval"]` without reading data or moving the cursor. Bytes after
+//! the first complete size word are ignored.
 
 /// Op code: open with initial data (`<<1, Mode:32, Data/binary>>`).
 const RAM_FILE_OPEN: u8 = 1;
@@ -217,10 +224,20 @@ impl RamFilePort {
         RamReply::number(0)
     }
 
-    /// `RAM_FILE_READ`: `<<Sz:32>>`. Reads up to `Sz` bytes from the cursor.
+    /// `RAM_FILE_READ`: `<<Sz:32, _Trailing/binary>>`. Reads up to `Sz` bytes
+    /// from the cursor.
+    ///
+    /// Read permission is checked before command shape. A readable port
+    /// rejects a truncated size word with `einval` and leaves the cursor
+    /// unchanged. This is DREAM's resilience contract for malformed raw
+    /// driver commands; OTP's C driver reads four bytes without first checking
+    /// the supplied length.
     fn op_read(&mut self, args: &[u8]) -> RamReply {
         if self.flags & RAM_FILE_MODE_READ == 0 {
             return RamReply::error("ebadf");
+        }
+        if args.len() < 4 {
+            return RamReply::error("einval");
         }
         let len = read_u32(args, 0) as usize;
         let bytes = self.read_at(self.cur, len);
@@ -460,6 +477,66 @@ mod tests {
         read.extend_from_slice(&4u32.to_be_bytes());
         f.command(&read);
         assert_eq!(f.take_pending(), vec![RamReply::error("ebadf")]);
+    }
+
+    #[test]
+    fn truncated_read_sizes_are_einval_without_moving_cursor() {
+        let mut f = RamFilePort::new(true);
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_READ.to_be_bytes());
+        open.extend_from_slice(b"secret");
+        f.command(&open);
+        f.take_pending();
+
+        let size = 2u32.to_be_bytes();
+        for supplied in 0..4 {
+            let mut read = vec![RAM_FILE_READ];
+            read.extend_from_slice(&size[..supplied]);
+            assert!(f.command(&read));
+            assert_eq!(f.take_pending(), vec![RamReply::error("einval")]);
+            assert_eq!(f.cur, 0, "payload length {supplied} moved the cursor");
+        }
+    }
+
+    #[test]
+    fn unreadable_read_rejects_truncated_size_as_ebadf() {
+        let mut unopened = RamFilePort::new(true);
+        assert!(unopened.command(&[RAM_FILE_READ]));
+        assert_eq!(unopened.take_pending(), vec![RamReply::error("ebadf")]);
+        assert_eq!(unopened.cur, 0);
+
+        let mut write_only = RamFilePort::new(true);
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_WRITE.to_be_bytes());
+        open.extend_from_slice(b"secret");
+        write_only.command(&open);
+        write_only.take_pending();
+        assert!(write_only.command(&[RAM_FILE_READ, 0, 0, 0]));
+        assert_eq!(write_only.take_pending(), vec![RamReply::error("ebadf")]);
+        assert_eq!(write_only.cur, 0);
+    }
+
+    #[test]
+    fn read_accepts_exact_size_word_and_ignores_trailing_bytes() {
+        let mut f = RamFilePort::new(true);
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_READ.to_be_bytes());
+        open.extend_from_slice(b"abcdef");
+        f.command(&open);
+        f.take_pending();
+
+        let mut exact = vec![RAM_FILE_READ];
+        exact.extend_from_slice(&2u32.to_be_bytes());
+        assert!(f.command(&exact));
+        assert_eq!(f.take_pending(), vec![RamReply::data(b"ab".to_vec())]);
+        assert_eq!(f.cur, 2);
+
+        let mut trailing = vec![RAM_FILE_READ];
+        trailing.extend_from_slice(&2u32.to_be_bytes());
+        trailing.extend_from_slice(b"ignored");
+        assert!(f.command(&trailing));
+        assert_eq!(f.take_pending(), vec![RamReply::data(b"cd".to_vec())]);
+        assert_eq!(f.cur, 4);
     }
 
     /// Write then GET round-trips the buffer, and SIZE tracks the high-water
