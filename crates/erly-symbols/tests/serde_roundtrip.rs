@@ -66,12 +66,13 @@ fn nodename_deserialize_rejects_invalid() {
 }
 
 #[test]
-fn ref_roundtrip_truncates_padding() {
+fn ref_roundtrip_preserves_encoded_words() {
     let node = Atom::from_str("nonode@nohost").unwrap();
-    let r = Ref::new(node, 1, &[10, 20, 30]).unwrap();
+    let r = Ref::new(node, 1, &[10, 20, 0, 0, 0]).unwrap();
     let json = serde_json::to_string(&r).unwrap();
     let back: Ref = serde_json::from_str(&json).unwrap();
     assert_eq!(r, back);
+    assert_eq!(back.ids(), &[10, 20, 0, 0, 0]);
 }
 
 #[test]

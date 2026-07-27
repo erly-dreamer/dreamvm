@@ -284,11 +284,9 @@ fn ref_too_many_ids_rejected() {
     assert_eq!(result, Err(ConstructionError::InvalidRefLen));
 }
 
-/// `Ref::new` preserves `ids.len()` exactly; refs constructed with different
-/// lengths are NOT equal even when the value-bearing prefix matches. This is
-/// load-bearing for OTP's alias-pid-refs where a 5-word ref with `refn[4] = 0`
-/// must NOT canonicalise to a 4-word ref (the wire word count is the type
-/// discriminator on OTP's side; see `docs/upstream-footguns.md`).
+/// `Ref::new` preserves `ids.len()` exactly for wire re-encoding, while value
+/// identity ignores trailing zero words. OTP uses the encoded word count to
+/// classify alias-pid-refs, but `=:=` normalizes a zero suffix.
 #[test]
 fn ref_length_preserved_not_stripped() {
     let node = Atom::known("foo@bar");
@@ -300,7 +298,7 @@ fn ref_length_preserved_not_stripped() {
 
     assert_eq!(r1.ids(), &[10, 20]);
     assert_eq!(r2.ids(), &[10, 20, 0, 0, 0]);
-    assert_ne!(r1, r2, "different lengths must not be equal");
+    assert_eq!(r1, r2, "a trailing zero suffix does not change identity");
 }
 
 proptest! {
@@ -319,10 +317,11 @@ proptest! {
     }
 }
 
-// Same data + same length compare equal; different lengths do not.
+// Padding with trailing zeros preserves value identity and ordering while the
+// encoded word count remains observable through ids().
 proptest! {
     #[test]
-    fn ref_equality_requires_same_length(
+    fn ref_trailing_zero_padding_preserves_identity(
         creation in arb_creation(),
         sig in proptest::collection::vec(any::<u32>(), 1..=REF_MAX_IDS),
     ) {
@@ -330,14 +329,57 @@ proptest! {
         let r1 = Ref::new(node.clone(), creation, &sig).expect("valid");
         let r2 = Ref::new(node.clone(), creation, &sig).expect("valid");
         prop_assert_eq!(&r1, &r2);
-        // A length-changing pad MUST NOT compare equal.
         if sig.len() < REF_MAX_IDS {
             let mut padded = sig.clone();
             padded.push(0);
             let r_padded = Ref::new(node.clone(), creation, &padded).expect("valid");
-            prop_assert_ne!(&r1, &r_padded);
+            prop_assert_eq!(r1.ids(), sig.as_slice());
+            prop_assert_eq!(r_padded.ids(), padded.as_slice());
+            prop_assert_eq!(&r1, &r_padded);
+            prop_assert_eq!(r1.cmp(&r_padded), std::cmp::Ordering::Equal);
         }
     }
+}
+
+/// Source-locked characterization of OTP 29 reference identity.
+///
+/// `erts/emulator/beam/utils.c` uses `ref_common` in exact equality to
+/// compare common words and accept only a zero suffix. Its compound-term
+/// comparator removes the same suffix before comparing words high-to-low.
+#[test]
+fn ref_otp29_value_identity_matrix() {
+    use std::collections::{BTreeSet, HashSet};
+
+    let node = Atom::known("foreign@node");
+    let r1 = Ref::new(node.clone(), 7, &[10]).expect("valid");
+    let r3 = Ref::new(node.clone(), 7, &[10, 0, 0]).expect("valid");
+    let r4_zero = Ref::new(node.clone(), 7, &[10, 0, 0, 0]).expect("valid");
+    let r5_zero = Ref::new(node.clone(), 7, &[10, 0, 0, 0, 0]).expect("valid");
+    let r4_nonzero = Ref::new(node.clone(), 7, &[10, 0, 0, 1]).expect("valid");
+    let r5_nonzero = Ref::new(node, 7, &[10, 0, 0, 1, 0]).expect("valid");
+
+    for padded in [&r3, &r4_zero, &r5_zero] {
+        assert_eq!(&r1, padded);
+        assert_eq!(r1.cmp(padded), std::cmp::Ordering::Equal);
+    }
+    assert_eq!(r4_nonzero, r5_nonzero);
+    assert_eq!(r4_nonzero.cmp(&r5_nonzero), std::cmp::Ordering::Equal);
+    assert!(r3 < r4_nonzero);
+
+    let hash_set = HashSet::from([r1.clone(), r3.clone(), r5_zero]);
+    assert_eq!(hash_set.len(), 1, "equal refs must share one hash key");
+
+    let tree_set = BTreeSet::from([r1, r3, r4_zero]);
+    assert_eq!(tree_set.len(), 1, "equal refs must share one ordered key");
+}
+
+#[test]
+fn ref_order_compares_high_words_first() {
+    let node = Atom::known("foreign@node");
+    let high_word = Ref::new(node.clone(), 7, &[1, 1]).expect("valid");
+    let larger_low_word = Ref::new(node, 7, &[u32::MAX]).expect("valid");
+
+    assert!(high_word > larger_low_word);
 }
 
 // ---------------------------------------------------------------------------
@@ -541,9 +583,8 @@ fn ref_all_zero_single() {
     assert_eq!(r.creation(), 1);
 }
 
-/// A padded all-zero slice preserves its declared length; the 3-zero ref is
-/// NOT the same as the 1-zero ref. (Length-as-discriminator; see the
-/// `ref_length_preserved_not_stripped` test above.)
+/// A padded all-zero slice preserves its encoded length but has the same
+/// Erlang value identity as the single-zero form.
 #[test]
 fn ref_all_zero_padded_keeps_length() {
     let node = Atom::known("nonode@nohost");
@@ -551,7 +592,8 @@ fn ref_all_zero_padded_keeps_length() {
     let padded = Ref::new(node.clone(), 1, &[0, 0, 0]).expect("valid");
     assert_eq!(single.ids(), &[0u32]);
     assert_eq!(padded.ids(), &[0u32, 0, 0]);
-    assert_ne!(single, padded);
+    assert_eq!(single, padded);
+    assert_eq!(single.cmp(&padded), std::cmp::Ordering::Equal);
 }
 
 // ---------------------------------------------------------------------------

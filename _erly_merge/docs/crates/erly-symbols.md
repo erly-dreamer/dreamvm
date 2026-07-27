@@ -86,10 +86,13 @@ Identity types and their construction / conversion helpers:
   supplied `ids.len()` is preserved exactly; trailing zero words are
   NOT stripped. This is load-bearing for OTP alias-pid-refs: OTP's
   `erts_pid_ref_lookup` rejects refs whose word count differs from
-  `ERTS_PID_REF_NUMBERS`, so `Ref::new(n, c, &[1, 2])` and
-  `Ref::new(n, c, &[1, 2, 0, 0, 0])` produce DIFFERENT (unequal) refs.
+  `ERTS_PID_REF_NUMBERS`. Encoded shape is distinct from value identity:
+  `Ref::new(n, c, &[1, 2])` and
+  `Ref::new(n, c, &[1, 2, 0, 0, 0])` retain different word counts but
+  compare equal, hash equally, and have equal ordering, matching OTP's
+  trailing-zero normalization.
   Accessors: `node()`, `creation() -> u32`, `ids() -> &[u32]`
-  (returns only the significant slice). The fixed-size internal
+  (returns the encoded words verbatim). The fixed-size internal
   array keeps the type allocation-free.
 - **`NodeName`** -- a validated `name@host` string. Stored as
   `Arc<str>` plus the byte position of the `@` so name and host
@@ -241,9 +244,10 @@ implemented or classified as out-of-domain above.
   Erlang / Elixir / Gleam encode-decode; `Pid` / `Port` / `Ref`
   constructor -> accessor round-trip (field values survive the
   `new()`/accessor cycle); `Ref` length preservation
-  (`ids.len()` is preserved exactly, so `[1, 2]` and
-  `[1, 2, 0, 0, 0]` are DISTINCT. OTP rejects refs whose
-  `len != ERTS_PID_REF_NUMBERS`, so wire arity is significant);
+  (`ids.len()` is preserved exactly for re-encoding, while `[1, 2]`
+  and `[1, 2, 0, 0, 0]` have the same value identity. OTP rejects
+  pid-refs whose `len != ERTS_PID_REF_NUMBERS`, so encoded arity
+  remains significant);
   `NodeName` `parse` -> `name()`/`host()`/`as_str()` round-trip.
   ETF byte-level round-trip (encoding `Pid`/`Port`/`Ref` and
   decoding via `binary_to_term/1`) belongs in `erly-etf`.
@@ -258,11 +262,12 @@ implemented or classified as out-of-domain above.
   the creation==0 rejection). `Ref::new` still returns `Result`
   because `ids` length can fail. `Ref` preserves the input `ids`
   length exactly; trailing zero words are NOT stripped. Equality and
-  hashing compare only `ids[..len]` (the significant prefix) via
-  manual `PartialEq` and `Hash` impls. Two refs with the same
-  prefix but different lengths are NOT equal.
-  Manual `PartialEq`, `Hash`, `Clone`, and `Debug` impls on `Ref`
-  operate on the significant slice rather than the full fixed array.
+  hashing compare the trailing-zero-normalized words via manual
+  `PartialEq` and `Hash` impls. `PartialOrd` and `Ord` use the same
+  identity fields, comparing node then creation and reference words
+  from highest index to lowest as OTP does. Equal refs therefore
+  remain interchangeable as `HashMap` and `BTreeMap` keys even when
+  their encoded word counts differ.
 - Layer 1 entry in `crates/xtask/src/main.rs::layer_map`. `cargo build`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo fmt --check --all`, and
@@ -300,7 +305,8 @@ implemented or classified as out-of-domain above.
 - `Ref` all-zero `ids` path covered by unit tests: `Ref::new(node, 1, &[0])`
   stores `len=1, ids=[0,0,0,0,0]` and `ids()` returns `&[0]` verbatim.
   A 3-element all-zero slice similarly returns `&[0, 0, 0]`. The two refs
-  are not equal (different `len`). No fallback logic involved.
+  preserve different encoded lengths but compare equal under OTP value
+  identity.
 - `Pid::Display` documented honestly as a erly-specific debug-friendly
   format (not OTP shell output). `NodeName::parse` permissive-validation
   rationale documented in the struct-level doc comment.
@@ -376,8 +382,9 @@ implemented or classified as out-of-domain above.
   - `tests/identity_props.rs`: `Pid`, `Port`, `Ref`, `NodeName`,
     `FunctionRef`, `TypeRef`, `MonitorTarget` constructor-accessor
     round-trips; `Ref` Display+FromStr round-trip; `Ref`
-    trailing-zero preservation; `Ref` ids-length invariants;
-    `Ord` stability; `BTreeMap`/`BTreeSet` membership.
+    encoded-word preservation and OTP-29-source-locked trailing-zero
+    value identity; `Ref` ids-length invariants; `Ord` stability;
+    `HashSet`/`BTreeSet` membership.
   - `tests/module_ref_props.rs` (20 tests, 9 proptest! blocks):
     `ModuleRef` encode/decode round-trip across Erlang / Elixir /
     Gleam; edge cases including bare `Elixir`, double-prefix,
@@ -486,12 +493,15 @@ alternatives are tempting:
   (RFC 952, RFC 5952) is out of scope: OTP's distribution protocol
   carries node names as atoms with no structural constraint on the
   host beyond "it was a valid atom."
-- **`Ref` trailing-zero normalisation.** `Ref::new` preserves input
-  length exactly; trailing zero words are NOT stripped. `&[1, 2]` and
-  `&[1, 2, 0, 0, 0]` produce DIFFERENT `Ref` values with different
-  wire representations. This is load-bearing for OTP alias-pid-refs
-  (`ERTS_PID_REF_NUMBERS = 5` on 64-bit); `erts_pid_ref_lookup` rejects
-  refs whose word count does not match.
+- **`Ref` encoded shape and value identity.** `Ref::new` preserves input
+  length exactly; trailing zero words are not stripped from `ids()`.
+  This preserves alias-pid-ref classification
+  (`ERTS_PID_REF_NUMBERS = 5` on 64-bit), because
+  `erts_pid_ref_lookup` rejects refs whose word count does not match.
+  Equality, hashing, and ordering separately normalize a trailing zero
+  suffix, matching OTP exact equality and term order. Consequently
+  `&[1, 2]` and `&[1, 2, 0, 0, 0]` re-encode differently but represent
+  the same Erlang value.
 - **Canonical OTP-26 wide forms for `Pid` / `Port` / `Ref`.**
   Once an identity reaches this crate it is in canonical shape;
   callers never branch on encoding age.

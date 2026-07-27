@@ -1070,16 +1070,15 @@ maintainer action, never an agent one.
 
 ## Wire-format ref encoding
 
-### OTP encodes ref classification partially via wire word count; do NOT canonicalize ref ids by stripping trailing zeros
+### OTP encodes ref classification via word count but normalizes trailing zeros for value identity
 
 - **Audit:** does any code that constructs / normalises / compares `Reference`
   values touch the `ids` slice length? Does it strip trailing zeros, pad to a
   fixed length, or otherwise change the count?
 - **What bit us:** `erly-symbols::Ref::new` originally stripped trailing zero
-  ids before storing, on the reasonable-looking premise that
-  `Ref::new(n, c, &[1, 2])` and `Ref::new(n, c, &[1, 2, 0, 0, 0])` should
-  compare equal. The premise is wrong for OTP refs. OTP uses the wire word
-  count to classify ref types:
+  ids before storing. OTP does treat
+  `Ref::new(n, c, &[1, 2])` and `Ref::new(n, c, &[1, 2, 0, 0, 0])` as equal
+  values, but it still uses the encoded word count to classify ref types:
   - **3 words**: ordinary reference (`erlang:make_ref/0`).
   - **5 words on 64-bit** (`ERTS_PID_REF_NUMBERS = ERTS_REF_NUMBERS + 2`, per
     `erts/emulator/beam/erl_term.h:775`): alias-bearing reference where
@@ -1100,11 +1099,16 @@ maintainer action, never an agent one.
   Round-trip unit tests in `erly-erldist` did NOT catch this because both
   encode and decode used the same strip; erly-side symmetry hid the
   erly/OTP asymmetry.
-- **Mitigation:** `erly-symbols::Ref::new` preserves `ids.len()` exactly; no
-  canonicalisation. Two refs constructed with `&[1, 2]` and `&[1, 2, 0, 0, 0]`
-  are NOT equal (they round-trip to different wire bytes and OTP treats them
-  as different terms). The docstring at `crates/erly-symbols/src/reference.rs`
-  carries the warning.
+- **Mitigation:** separate encoded shape from value identity.
+  `erly-symbols::Ref::new` preserves `ids.len()` exactly and `ids()` returns
+  those words verbatim, so ETF can re-encode a 5-word pid-ref as five words.
+  `PartialEq`, `Hash`, and `Ord` ignore only a trailing zero suffix. This
+  matches OTP 29's exact-equality `ref_common` and compound-term comparison
+  in `erts/emulator/beam/utils.c`: equal refs remain one `HashMap` or
+  `BTreeMap` key even if their encodings have different word counts.
+  OTP's `phash2` also agrees across these equal forms; the representation-
+  oriented `erts_debug:internal_hash` does not, and is not the model for
+  Rust's `Hash` because Rust requires equal keys to hash equally.
 - **General principle:** wire-format types whose semantics OTP encodes via
   bit-pattern or length conventions MUST be round-tripped against real OTP,
   not just against our own encoder/decoder. The asymmetric-failure pattern

@@ -1,5 +1,6 @@
 //! Erlang reference (`make_ref/0`).
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
@@ -29,13 +30,13 @@ pub const REF_MAX_IDS: usize = 5;
 ///   it would recast a valid wire-format value as corruption.
 /// - `len` is in `1..=REF_MAX_IDS`. [`Ref::new`] rejects 0 or > 5 with
 ///   [`ConstructionError::InvalidRefLen`].
-/// - `ids[len..]` (the trailing slots beyond `len`) are **always zero**.
+/// - `ids[len..]` (the storage slots beyond the encoded word count) are
+///   **always zero**.
 ///   [`Ref::new`] zero-initialises the tail before storing it.
-///   `PartialEq` and `Hash` use **manual** impls that operate only on
-///   `ids[..len]` (the significant slice); see the impl block below.
-///   Two `Ref` values are equal iff their `node`, `creation`, `len`, and
-///   significant `ids[..len]` are pairwise equal; the zero-padded tail
-///   is not hashed or compared.
+/// - Value identity follows Erlang exact equality: `node` and `creation`
+///   must match, and trailing zero ID words do not distinguish values.
+///   The encoded word count is still retained because OTP uses it when
+///   classifying some references on decode.
 ///
 /// The fixed-size `[u32; REF_MAX_IDS]` array keeps the type allocation-free.
 ///
@@ -51,9 +52,9 @@ pub struct Ref {
     /// 32-bit big-endian unsigned creation. Zero is valid.
     creation: u32,
     /// Up to [`REF_MAX_IDS`] uninterpreted 32-bit words.
-    /// Slots `ids[len..]` are always zero; only `ids[..len]` are significant.
+    /// Slots `ids[len..]` are always zero.
     ids: [u32; REF_MAX_IDS],
-    /// Number of significant words in `ids`, in `1..=REF_MAX_IDS`.
+    /// Number of encoded words in `ids`, in `1..=REF_MAX_IDS`.
     len: u8,
 }
 
@@ -101,11 +102,11 @@ impl Ref {
     /// whose `len != ERTS_PID_REF_NUMBERS`, so wire round-trip MUST
     /// preserve the word count exactly.
     ///
-    /// Two `Ref` values with the same node, creation, and `ids` slice
-    /// (including the same length) compare equal. Two `Ref` values with
-    /// the same data but DIFFERENT `ids.len()` (e.g. `[1, 2]` vs
-    /// `[1, 2, 0, 0, 0]`) are NOT equal -- they round-trip to different
-    /// wire bytes and OTP treats them as different terms.
+    /// The encoded shape and value identity are deliberately distinct.
+    /// Two references with the same node, creation, and ID words after
+    /// removing trailing zeros compare equal even when their encoded word
+    /// counts differ. For example, `[1, 2]` and `[1, 2, 0, 0, 0]` are equal
+    /// references that re-encode to different wire bytes.
     ///
     /// # Errors
     ///
@@ -137,36 +138,42 @@ impl Ref {
         self.creation
     }
 
-    /// The significant ID words. Length is in `1..=REF_MAX_IDS`.
+    /// The encoded ID words. Length is in `1..=REF_MAX_IDS`.
     ///
     /// Trailing slots in the internal storage array are zeroed and not
     /// included in this slice.
     pub fn ids(&self) -> &[u32] {
         &self.ids[..self.len as usize]
     }
+
+    /// ID words that participate in Erlang value identity.
+    ///
+    /// OTP exact equality and term order ignore only zero words at the end
+    /// of a reference. The original encoded word count remains available
+    /// through [`Ref::ids`].
+    fn normalized_ids(&self) -> &[u32] {
+        let ids = self.ids();
+        let len = ids.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
+        &ids[..len]
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Manual PartialEq, Eq, Hash, Debug
+// Manual PartialEq, Eq, Hash, PartialOrd, Ord, Debug
 //
-// The derived impls would consider the full `ids` array including the
-// zero-padded tail, which is always zero by invariant. We could rely on
-// that -- and the zero-init contract means derived impls are actually
-// correct -- but an explicit impl that only compares/hashes the significant
-// slice is clearer about intent and immune to any future footgun where the
-// tail accidentally becomes non-zero.
+// OTP's exact equality and term order normalize trailing zero ID words
+// (`utils.c`, `eq`'s `ref_common` and `erts_cmp_compound`'s `ref_common`).
+// The encoded word count must not participate in Rust value identity.
 //
 // Clone is derived: `[u32; REF_MAX_IDS]` is `Copy` so the derived Clone is
-// identical to a field-by-field manual clone. The manual PartialEq / Hash /
-// Debug impls are justified by the zero-padded tail semantics; Clone is not.
+// identical to a field-by-field manual clone.
 // ---------------------------------------------------------------------------
 
 impl PartialEq for Ref {
     fn eq(&self, other: &Self) -> bool {
         self.node == other.node
             && self.creation == other.creation
-            && self.len == other.len
-            && self.ids() == other.ids()
+            && self.normalized_ids() == other.normalized_ids()
     }
 }
 
@@ -176,8 +183,32 @@ impl Hash for Ref {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.node.hash(state);
         self.creation.hash(state);
-        self.len.hash(state);
-        self.ids().hash(state);
+        self.normalized_ids().hash(state);
+    }
+}
+
+impl PartialOrd for Ref {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ref {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.node
+            .cmp(&other.node)
+            .then_with(|| self.creation.cmp(&other.creation))
+            .then_with(|| {
+                let a = self.normalized_ids();
+                let b = other.normalized_ids();
+
+                // OTP compares reference words from the highest index down.
+                // A longer normalized slice has a non-zero word above every
+                // index present in the shorter slice, so it sorts later.
+                a.len()
+                    .cmp(&b.len())
+                    .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+            })
     }
 }
 
