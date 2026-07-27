@@ -44,7 +44,24 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, PosixError> {
 /// using `efile_getpathinfo` (stat, not lstat).
 pub fn read_file_info(path: &Path, time_format: FileTimeFormat) -> Result<FileInfo, PosixError> {
     let meta = std::fs::metadata(path).map_err(|e| io_error_to_posix(&e))?;
-    metadata_to_file_info(&meta, path, time_format)
+    metadata_to_file_info(&meta, time_format)
+}
+
+/// Read metadata from an open file handle, rendering times per `time_format`.
+///
+/// Unlike [`read_file_info`], this operation does not resolve a path again.
+/// On Unix it therefore continues to describe a file after its directory
+/// entry has been unlinked, with the link count reported as zero.
+///
+/// This is the filesystem seam needed to serve OTP's
+/// `file:read_file_info/1` operation on an already-open file device. It does
+/// not duplicate or take ownership of `file`.
+pub fn read_handle_info(
+    file: &std::fs::File,
+    time_format: FileTimeFormat,
+) -> Result<FileInfo, PosixError> {
+    let meta = file.metadata().map_err(|e| io_error_to_posix(&e))?;
+    metadata_to_file_info(&meta, time_format)
 }
 
 /// Lstat `path` (does not follow symlinks), rendering times per `time_format`.
@@ -55,7 +72,7 @@ pub fn read_file_info(path: &Path, time_format: FileTimeFormat) -> Result<FileIn
 /// using `efile_getpathinfo` with lstat flag.
 pub fn read_link_info(path: &Path, time_format: FileTimeFormat) -> Result<FileInfo, PosixError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| io_error_to_posix(&e))?;
-    metadata_to_file_info(&meta, path, time_format)
+    metadata_to_file_info(&meta, time_format)
 }
 
 /// Read the raw bytes of the target path of a symbolic link at `path`.
@@ -506,7 +523,6 @@ fn errno_result(rc: libc::c_int) -> Result<(), PosixError> {
 /// stable API.
 fn metadata_to_file_info(
     meta: &std::fs::Metadata,
-    _path: &Path,
     time_format: FileTimeFormat,
 ) -> Result<FileInfo, PosixError> {
     let size = meta.len();
@@ -831,6 +847,29 @@ mod tests {
         assert_eq!(
             links_from_nlink(u64::from(u32::MAX) + 1).unwrap_err(),
             PosixError::Eoverflow
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_handle_info_survives_unlink_of_open_file() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("open-then-unlinked");
+        let mut file = std::fs::File::create(&path).expect("create");
+        let data = b"still reachable by handle";
+        file.write_all(data).expect("write");
+
+        std::fs::remove_file(&path).expect("unlink while handle is live");
+        let info =
+            read_handle_info(&file, FileTimeFormat::Posix).expect("metadata from live handle");
+
+        assert_eq!(info.size, data.len() as u64);
+        assert_eq!(info.file_type, FileType::Regular);
+        assert_eq!(
+            info.links, 0,
+            "an unlinked Unix file has no remaining directory entries"
         );
     }
 

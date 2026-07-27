@@ -313,11 +313,14 @@ BYO-substrate caller can use the file-host semantics without instantiating
 - `pub mod fs_ops` -- the OTP-faithful `prim_file` operations as standalone
   functions over `&Path`: `read_file`, `read_file_info`, `read_link_info`,
   `read_link`, `list_dir`, `write_file`, `make_dir`, `del_dir`, `delete`,
-  `rename`, `make_symlink`, `make_link`. Each returns `Result<T,
-  PosixError>` mapped from `std::io::Error` via the same table the host
-  uses internally. Callers like the caller's host runtime call these directly
-  rather than driving the gen_server request loop; the caller enforces
-  its own sandbox (path-resolution against `FileRoot` lives in the host).
+  `rename`, `make_symlink`, `make_link`; and `read_handle_info` over an open
+  `&std::fs::File`. Each returns `Result<T, PosixError>` mapped from
+  `std::io::Error` via the same table the host uses internally. The handle
+  form calls `File::metadata`, so on Unix it continues to describe an open
+  file after unlink and reports its zero link count. Callers like the caller's
+  host runtime call these directly rather than driving the gen_server request
+  loop; the caller enforces its own sandbox (path-resolution against
+  `FileRoot` lives in the host).
 
   **Note on `_all` variants, `get_cwd`, and `altname`:** the `read_link_all`
   and `list_dir_all` request shapes reuse `fs_ops::read_link` and
@@ -375,8 +378,9 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
     `get_line` / `get_chars` -- `{error, {request, _}}`
     (`file_io_server.erl:405-408`).
   - `advise` / `allocate` / `truncate` / `read_handle_info` file_requests
-    -- `{error, enotsup}`. (`close`, `position`, `pread`, `pwrite`,
-    `datasync`/`sync` are served.)
+    -- `{error, enotsup}`. The lower `fs_ops::read_handle_info` operation is
+    available; routing the device request remains deferred. (`close`,
+    `position`, `pread`, `pwrite`, `datasync`/`sync` are served.)
   - utf16 / utf32 device encodings (`{encoding, {utf16, _}}` etc.) --
     carried as `BadEncoding` -> `{error, badarg}` at open, and
     `{error, badarg}` from `setopts`. latin1 + utf8 are served.

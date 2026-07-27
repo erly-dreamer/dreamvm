@@ -60,7 +60,8 @@
 //!   against. Path traversal outside the root is rejected.
 //! - [`FileHostError`] - typed errors from request handling.
 //! - `fs_ops` module - the filesystem operation implementations
-//!   (`read_file`, `list_dir`, `read_file_info`, etc.).
+//!   (`read_file`, `list_dir`, path-based `read_file_info`, handle-based
+//!   `read_handle_info`, etc.).
 //! - `posix` module - the POSIX error code enum returned in file
 //!   operations, matching OTP's `file:format_error/1`.
 //!
