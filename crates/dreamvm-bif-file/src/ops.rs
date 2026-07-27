@@ -33,6 +33,7 @@
 //! - `prim_file:write_file_info/{2,3}`: `ok | {error, Posix | badarg}`.
 
 use std::env;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -475,84 +476,140 @@ pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception
 // prim_file:write_file/2
 // ---------------------------------------------------------------------------
 
-/// `prim_file:write_file(Filename, Bytes) -> ok | {error, Posix}`.
+/// `file:write_file(Filename, Bytes) -> ok | {error, Posix | badarg}`.
+///
+/// The public wrapper validates the filename and materializes `Bytes` before
+/// opening. Keeping that work in this registered BIF makes validation,
+/// allocation, and the write one accounted dispatch operation.
+#[dreamvm_bif_macro::bif(module = "file", name = "write_file", arity = 2, cost = 10)]
+pub fn bif_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
+    let Some(data) = flatten_iolist(&bytes) else {
+        return Ok(error_named_reason("badarg"));
+    };
+    let file = match handles::open_whole_file_for_write(&path, false, false) {
+        Ok(file) => file,
+        Err(error) => return Ok(error_posix(error)),
+    };
+    write_opened_file(file, &data)
+}
+
+/// `file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix | badarg}`.
+///
+/// OTP's guarded public clause rejects a non-list `Modes` before inspecting
+/// `Bytes`. For a proper list it validates and materializes the iodata before
+/// path conversion, mode parsing, or opening the target.
+#[dreamvm_bif_macro::bif(module = "file", name = "write_file", arity = 3, cost = 10)]
+pub fn bif_file_write_file_3(filename: Term, bytes: Term, modes: Term) -> Result<Term, Exception> {
+    if !is_proper_list(&modes) {
+        return Err(Exception::function_clause_no_interner());
+    }
+    let Some(data) = flatten_iolist(&bytes) else {
+        return Ok(error_named_reason("badarg"));
+    };
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(error_named_reason("badarg"));
+    };
+    let (append, exclusive) = parse_write_modes(&modes)?;
+    let file = match handles::open_whole_file_for_write(&path, append, exclusive) {
+        Ok(file) => file,
+        Err(error) => return Ok(error_posix(error)),
+    };
+    write_opened_file(file, &data)
+}
+
+/// `prim_file:write_file(Filename, Bytes) -> ok | {error, Posix | badarg}`.
 ///
 /// Whole-file write: creates or overwrites the file at `Filename` with the
 /// contents of the iolist `Bytes`.
 ///
-/// OTP reference: `prim_file:write_file/2` (open + write + close). DREAM
-/// shortcuts to `fs_ops::write_file` directly (the open + write + close triple
-/// is equivalent; no intermediate fd is exposed).
+/// OTP opens (and therefore creates or truncates) the file before validating
+/// `Bytes` in `write/2`. That ordering is observable for malformed iodata:
+/// an unavailable path wins over `badarg`, while a writable path has already
+/// been created or truncated when `badarg` is returned.
+///
+/// OTP reference: `prim_file:write_file/2` (open + write + close).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 2, cost = 10)]
 pub fn bif_prim_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
+    prim_write_file_2(filename, bytes)
+}
+
+fn prim_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&filename) else {
         return Ok(error_named_reason("badarg"));
     };
-    let data = flatten_iolist(&bytes).ok_or_else(Exception::badarg_no_interner)?;
-    match fs_ops::write_file(&path, &data) {
-        Ok(()) => Ok(ok_atom()),
-        Err(p) => Ok(error_posix(p)),
-    }
+    let file = match handles::open_whole_file_for_write(&path, false, false) {
+        Ok(file) => file,
+        Err(error) => return Ok(error_posix(error)),
+    };
+    let Some(data) = flatten_iolist(&bytes) else {
+        return Ok(error_named_reason("badarg"));
+    };
+    write_opened_file(file, &data)
 }
 
 // ---------------------------------------------------------------------------
 // prim_file:write_file/3
 // ---------------------------------------------------------------------------
 
-/// `prim_file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix}`.
+/// `prim_file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix | badarg}`.
 ///
 /// Whole-file write with mode list. OTP's `prim_file:write_file/3` opens
 /// with `[write, binary | Modes]` then writes the full iolist. The `Modes`
 /// list can carry `append` (append instead of overwrite) and `exclusive`
 /// (fail if the file exists, `O_EXCL`).
 ///
-/// OTP reference: `prim_file:write_file/3`.
+/// This is the private helper behind exported `prim_file:write_file/2` in
+/// pinned OTP. DREAM registers it because the `file:write_file/3` fast path
+/// needs the mode-aware operation. It deliberately keeps the helper's
+/// open-before-write ordering; the public `file:*` wrapper validates iodata
+/// first.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 3, cost = 10)]
 pub fn bif_prim_file_write_file_3(
     filename: Term,
     bytes: Term,
     modes: Term,
 ) -> Result<Term, Exception> {
+    prim_write_file_3(filename, bytes, modes)
+}
+
+fn prim_write_file_3(filename: Term, bytes: Term, modes: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&filename) else {
         return Ok(error_named_reason("badarg"));
     };
-    let data = flatten_iolist(&bytes).ok_or_else(Exception::badarg_no_interner)?;
 
     // Inspect mode list for `append` or `exclusive`. All other atoms are
     // inert (consistent with `build_fd_data`'s `_Ignored` arm in OTP).
     let (append_mode, exclusive_mode) = parse_write_modes(&modes)?;
 
-    let result = if append_mode {
-        // Append mode: open for append + write.
-        use std::io::Write as _;
-        match std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&path)
-        {
-            Ok(mut f) => f.write_all(&data).map_err(|e| io_error_to_posix(&e)),
-            Err(e) => Err(io_error_to_posix(&e)),
-        }
-    } else if exclusive_mode {
-        // Exclusive: O_EXCL semantics -- fail if the file exists.
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                use std::io::Write as _;
-                f.write_all(&data).map_err(|e| io_error_to_posix(&e))
-            }
-            Err(e) => Err(io_error_to_posix(&e)),
-        }
-    } else {
-        fs_ops::write_file(&path, &data)
+    let file = match handles::open_whole_file_for_write(&path, append_mode, exclusive_mode) {
+        Ok(file) => file,
+        Err(error) => return Ok(error_posix(error)),
     };
 
-    match result {
+    let Some(data) = flatten_iolist(&bytes) else {
+        return Ok(error_named_reason("badarg"));
+    };
+    write_opened_file(file, &data)
+}
+
+fn write_opened_file(mut file: std::fs::File, data: &[u8]) -> Result<Term, Exception> {
+    match file.write_all(data).map_err(|e| io_error_to_posix(&e)) {
         Ok(()) => Ok(ok_atom()),
         Err(p) => Ok(error_posix(p)),
+    }
+}
+
+fn is_proper_list(term: &Term) -> bool {
+    let mut current = term;
+    loop {
+        match current.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(_, tail) => current = tail,
+            _ => return false,
+        }
     }
 }
 

@@ -80,6 +80,16 @@ fn list<I: IntoIterator<Item = Term>>(items: I) -> Term {
     acc
 }
 
+fn call_public_write_file(filename: Term, bytes: Term, modes: Option<Term>) -> Term {
+    let mut args = vec![filename, bytes];
+    if let Some(modes) = modes {
+        args.push(modes);
+    }
+    expect_term((lookup("file", "write_file", args.len() as u32).func)(
+        &args,
+    ))
+}
+
 fn write_fixture(dir: &TempDir, name: &str, body: &[u8]) -> std::path::PathBuf {
     let path = dir.path().join(name);
     let mut f = fs::File::create(&path).expect("create fixture");
@@ -1242,6 +1252,65 @@ fn prim_file_write_file_2_accepts_iolist_bytes() {
     assert_eq!(fs::read(&path).unwrap(), b"hello");
 }
 
+#[test]
+fn prim_file_write_file_2_rejects_root_and_improper_tail_bytes_as_values() {
+    let dir = TempDir::new().unwrap();
+    let bif = lookup("prim_file", "write_file", 2);
+    let badarg = tuple([atom_term("error"), atom_term("badarg")]);
+
+    for (name, data) in [
+        ("root-byte", Term::int(1)),
+        ("integer-tail", Term::cons(Term::int(1), Term::int(2))),
+        (
+            "nested-integer-tail",
+            list([Term::cons(Term::int(1), Term::int(2))]),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        let reply = expect_term((bif.func)(&[
+            binary_term(path.to_str().unwrap().as_bytes()),
+            data,
+        ]));
+        assert_eq!(reply, badarg, "{name}");
+        assert_eq!(fs::read(&path).unwrap(), b"", "{name} must be created");
+    }
+}
+
+#[test]
+fn prim_file_write_file_2_open_errors_precede_invalid_iodata() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("missing-parent").join("out");
+    let bif = lookup("prim_file", "write_file", 2);
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        Term::cons(Term::int(1), Term::int(2)),
+    ]));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
+}
+
+#[test]
+fn public_file_write_file_2_validates_before_opening() {
+    let dir = TempDir::new().unwrap();
+    let new_path = dir.path().join("new");
+    let existing_path = write_fixture(&dir, "existing", b"keep");
+    let missing_path = dir.path().join("missing-parent").join("out");
+    let invalid = || Term::cons(Term::int(1), Term::int(2));
+    let badarg = tuple([atom_term("error"), atom_term("badarg")]);
+
+    for path in [&new_path, &existing_path, &missing_path] {
+        let reply = call_public_write_file(
+            binary_term(path.to_str().unwrap().as_bytes()),
+            invalid(),
+            None,
+        );
+        assert_eq!(reply, badarg);
+    }
+    assert!(!new_path.exists());
+    assert!(!missing_path.exists());
+    assert_eq!(fs::read(existing_path).unwrap(), b"keep");
+}
+
 // ---------------------------------------------------------------------------
 // prim_file:write_file/3
 // ---------------------------------------------------------------------------
@@ -1264,6 +1333,22 @@ fn prim_file_write_file_3_append_mode() {
 }
 
 #[test]
+fn prim_file_write_file_3_append_exclusive_rejects_existing_before_iodata() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "append-exclusive.txt", b"keep");
+    let bif = lookup("prim_file", "write_file", 3);
+    let modes = list([atom_term("append"), atom_term("exclusive")]);
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        Term::cons(Term::int(1), Term::int(2)),
+        modes,
+    ]));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
+    assert_eq!(fs::read(path).unwrap(), b"keep");
+}
+
+#[test]
 fn prim_file_write_file_3_empty_modes_overwrites() {
     let dir = TempDir::new().unwrap();
     let path = write_fixture(&dir, "over.txt", b"old");
@@ -1277,6 +1362,105 @@ fn prim_file_write_file_3_empty_modes_overwrites() {
 
     assert_eq!(reply, atom_term("ok"));
     assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+#[test]
+fn prim_file_write_file_3_returns_badarg_for_an_integer_tail() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("invalid-iodata");
+    let bif = lookup("prim_file", "write_file", 3);
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        Term::cons(Term::int(1), Term::int(2)),
+        Term::nil(),
+    ]));
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+    assert_eq!(fs::read(path).unwrap(), b"");
+}
+
+#[test]
+fn prim_file_write_file_3_open_errors_and_side_effects_precede_invalid_iodata() {
+    let dir = TempDir::new().unwrap();
+    let existing_path = write_fixture(&dir, "existing", b"truncate-me");
+    let missing_path = dir.path().join("missing-parent").join("out");
+    let bif = lookup("prim_file", "write_file", 3);
+    let invalid = || Term::cons(Term::int(1), Term::int(2));
+
+    let existing_reply = expect_term((bif.func)(&[
+        binary_term(existing_path.to_str().unwrap().as_bytes()),
+        invalid(),
+        Term::nil(),
+    ]));
+    assert_eq!(
+        existing_reply,
+        tuple([atom_term("error"), atom_term("badarg")])
+    );
+    assert_eq!(fs::read(existing_path).unwrap(), b"");
+
+    let missing_reply = expect_term((bif.func)(&[
+        binary_term(missing_path.to_str().unwrap().as_bytes()),
+        invalid(),
+        Term::nil(),
+    ]));
+    assert_eq!(
+        missing_reply,
+        tuple([atom_term("error"), atom_term("enoent")])
+    );
+}
+
+#[test]
+fn public_file_write_file_3_validates_before_opening() {
+    let dir = TempDir::new().unwrap();
+    let new_path = dir.path().join("new");
+    let existing_path = write_fixture(&dir, "existing", b"keep");
+    let missing_path = dir.path().join("missing-parent").join("out");
+    let invalid = || Term::cons(Term::int(1), Term::int(2));
+    let badarg = tuple([atom_term("error"), atom_term("badarg")]);
+
+    for path in [&new_path, &existing_path, &missing_path] {
+        let reply = call_public_write_file(
+            binary_term(path.to_str().unwrap().as_bytes()),
+            invalid(),
+            Some(Term::nil()),
+        );
+        assert_eq!(reply, badarg);
+    }
+    assert!(!new_path.exists());
+    assert!(!missing_path.exists());
+    assert_eq!(fs::read(existing_path).unwrap(), b"keep");
+}
+
+#[test]
+fn public_file_write_file_3_append_exclusive_matches_otp_ordering() {
+    let dir = TempDir::new().unwrap();
+    let existing_path = write_fixture(&dir, "existing", b"keep");
+    let new_path = dir.path().join("new");
+    let modes = || list([atom_term("append"), atom_term("exclusive")]);
+
+    let existing = call_public_write_file(
+        binary_term(existing_path.to_str().unwrap().as_bytes()),
+        binary_term(b"replace"),
+        Some(modes()),
+    );
+    assert_eq!(existing, tuple([atom_term("error"), atom_term("eexist")]));
+    assert_eq!(fs::read(&existing_path).unwrap(), b"keep");
+
+    let invalid = call_public_write_file(
+        binary_term(existing_path.to_str().unwrap().as_bytes()),
+        Term::cons(Term::int(1), Term::int(2)),
+        Some(modes()),
+    );
+    assert_eq!(invalid, tuple([atom_term("error"), atom_term("badarg")]));
+    assert_eq!(fs::read(existing_path).unwrap(), b"keep");
+
+    let created = call_public_write_file(
+        binary_term(new_path.to_str().unwrap().as_bytes()),
+        binary_term(b"created"),
+        Some(modes()),
+    );
+    assert_eq!(created, atom_term("ok"));
+    assert_eq!(fs::read(new_path).unwrap(), b"created");
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,6 +2006,31 @@ fn prim_file_open_write_close_round_trip() {
     // Close is idempotent.
     let close2 = expect_term((close_bif.func)(&[fd]));
     assert_eq!(close2, atom_term("ok"));
+}
+
+#[test]
+fn prim_file_write_returns_badarg_for_invalid_iodata() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("invalid-streamed.txt");
+    let open_bif = lookup("prim_file", "open", 2);
+    let write_bif = lookup("prim_file", "write", 2);
+    let close_bif = lookup("prim_file", "close", 1);
+
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        list([atom_term("write")]),
+    ]));
+    let ReprView::Tuple(outer) = open_reply.view() else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    let reply = expect_term((write_bif.func)(&[
+        fd.clone(),
+        Term::cons(Term::int(1), Term::int(2)),
+    ]));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+    expect_term((close_bif.func)(&[fd]));
 }
 
 #[test]

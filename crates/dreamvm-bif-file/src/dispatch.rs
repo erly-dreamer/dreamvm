@@ -14,9 +14,10 @@ pub use dreamvm_error::BifFn;
 
 use crate::ops::{
     bif_erl_prim_loader_read_file_1_shim, bif_file_native_name_encoding_0_shim,
-    bif_prim_file_advise_4_shim, bif_prim_file_allocate_3_shim, bif_prim_file_altname_1_shim,
-    bif_prim_file_close_1_shim, bif_prim_file_copy_3_shim, bif_prim_file_datasync_1_shim,
-    bif_prim_file_del_dir_1_shim, bif_prim_file_delete_1_shim, bif_prim_file_get_cwd_0_shim,
+    bif_file_write_file_2_shim, bif_file_write_file_3_shim, bif_prim_file_advise_4_shim,
+    bif_prim_file_allocate_3_shim, bif_prim_file_altname_1_shim, bif_prim_file_close_1_shim,
+    bif_prim_file_copy_3_shim, bif_prim_file_datasync_1_shim, bif_prim_file_del_dir_1_shim,
+    bif_prim_file_delete_1_shim, bif_prim_file_get_cwd_0_shim,
     bif_prim_file_ipread_s32bu_p32bu_3_shim, bif_prim_file_list_dir_all_1_shim,
     bif_prim_file_make_dir_1_shim, bif_prim_file_make_link_2_shim,
     bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim, bif_prim_file_position_2_shim,
@@ -62,6 +63,23 @@ pub struct BifEntry {
 ///
 /// Native file entries registered with DREAM's BIF table.
 pub static BIF_REGISTRY: &[BifEntry] = &[
+    // -----------------------------------------------------------------------
+    // file -- public whole-file wrappers
+    // -----------------------------------------------------------------------
+    BifEntry {
+        module: "file",
+        function: "write_file",
+        arity: 2,
+        cost: 10,
+        func: bif_file_write_file_2_shim,
+    },
+    BifEntry {
+        module: "file",
+        function: "write_file",
+        arity: 3,
+        cost: 10,
+        func: bif_file_write_file_3_shim,
+    },
     // -----------------------------------------------------------------------
     // prim_file -- read side
     // -----------------------------------------------------------------------

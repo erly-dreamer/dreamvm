@@ -67,6 +67,8 @@ regular file is refused with `{error, enotdir}`. Opening a directory for
 reading is `{error, eisdir}` unless the caller asked for it with either
 `directory` or `skip_type_check`. Modes handled above this layer, such as
 `raw`, `binary`, and `delayed_write`, are accepted and inert.
+Modes compose: `append` plus `exclusive` creates a new append-only target but
+returns `{error, eexist}` without changing an existing target.
 
 ## BEAM compatibility contracts
 
@@ -96,6 +98,27 @@ normalise the filename first.
 `erl_prim_loader:read_file/1` deliberately collapses filesystem failures to the
 loader's bare `error` atom. Other operations return their documented
 `{ok, Value}`, `ok`, `eof`, or `{error, Reason}` shapes.
+
+File positions and bulk-transfer byte counts stay in the host's unsigned
+64-bit domain. Results that exceed DREAM's immediate integer range become
+positive BEAM bignums, matching OTP's unsigned NIF constructors and Erlang-side
+copy accumulation.
+
+Write-side iodata is flattened with an explicit heap work stack. Deeply nested
+lists therefore do not consume one native stack frame per cons cell. Byte
+integers are accepted only in list-head positions; binaries and improper
+byte-aligned binary tails retain their existing shapes. A root byte integer,
+an improper integer tail, partial bitstrings, and other leaves remain invalid.
+Output and traversal-vector representability and reservation are checked before
+growth so malformed or unrepresentable input fails at the typed BIF boundary.
+This check does not claim that the operating system can always satisfy an
+otherwise representable allocation.
+The public `file:write_file` and `prim_file` write boundaries report invalid
+iodata as `{error, badarg}`, matching OTP rather than leaking an internal
+conversion exception. Their filesystem ordering intentionally differs:
+`file:write_file/{2,3}` validates before opening and therefore leaves the path
+unchanged, while `prim_file:write_file/2` opens first and may create or truncate
+the path before returning `badarg`.
 
 The filename encoding and undecodable-name policy live in per-VM settings, so
 independent VMs in one process may use different `+fn` policies. The resolved
@@ -128,6 +151,11 @@ unbounded number of host threads. Both runtime flavors share cancellation,
 completion wakeups, detached-term handoff, and per-VM blocking-pool accounting.
 A direct call outside a scheduler slot stays synchronous because there is no
 process to park and resume.
+
+The portable `copy` and `sendfile` write loops retry short writes but require
+each successful write to consume at least one byte. A non-empty zero-progress
+write follows erly's ordinary `WriteZero` to `enospc` mapping, releasing the
+worker with a typed error instead of spinning indefinitely.
 
 The `dirty_offload` benchmark measures the handoff cost and the point at which
 offloading becomes worthwhile:
@@ -174,7 +202,7 @@ the `mise.toml`-pinned C BEAM:
 
 ```console
 cargo test -p dreamvm-bif-file
-cargo test -p dreamvm --test file_diff_oracle -- --ignored
+cargo test -p dreamvm --test file_diff_oracle
 just gate
 ```
 

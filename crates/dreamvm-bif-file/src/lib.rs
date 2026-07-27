@@ -77,6 +77,7 @@ mod copy;
 mod dispatch;
 mod encoding;
 mod handles;
+mod io_progress;
 mod iolist;
 mod ops;
 mod path;

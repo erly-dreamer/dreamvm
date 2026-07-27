@@ -155,15 +155,7 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
     //                 with EEXIST). `OpenOptions::create_new` sets O_EXCL|O_CREAT
     //                 and forbids O_TRUNC, matching the NIF's flag combination.
     let mut opts = OpenOptions::new();
-    opts.read(read || (!write && !append))
-        .write(write)
-        .append(append);
-    if exclusive {
-        opts.create_new(true);
-    } else {
-        opts.create(write || append)
-            .truncate(write && !append && !read);
-    }
+    configure_open_options(&mut opts, read, write, append, exclusive);
 
     // `sync` and `directory` have no `OpenOptions` equivalent, so they go
     // through as raw `open(2)` flags. OTP sets them in `get_flags` and
@@ -216,6 +208,40 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
     }
 }
 
+/// Open the host file used by the whole-file write helpers with the same core
+/// flag composition as [`open`].
+///
+/// In particular, `append` clears truncation while `exclusive` composes with
+/// it via `O_CREAT | O_EXCL`: `[append, exclusive]` must reject an existing
+/// path instead of silently appending to it.
+pub(crate) fn open_whole_file_for_write(
+    path: &Path,
+    append: bool,
+    exclusive: bool,
+) -> Result<File, PosixError> {
+    let mut opts = OpenOptions::new();
+    configure_open_options(&mut opts, false, true, append, exclusive);
+    opts.open(path).map_err(|error| io_error_to_posix(&error))
+}
+
+fn configure_open_options(
+    opts: &mut OpenOptions,
+    read: bool,
+    write: bool,
+    append: bool,
+    exclusive: bool,
+) {
+    opts.read(read || (!write && !append))
+        .write(write)
+        .append(append);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(write || append)
+            .truncate(write && !append && !read);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Write
 // ---------------------------------------------------------------------------
@@ -225,10 +251,13 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
 /// OTP reference: `prim_file:write/2` -> `write_nif/2`.
 /// The `data` argument is an iolist or binary; OTP converts via
 /// `erlang:iolist_to_iovec`; DREAM flattens here using the same byte
-/// semantics.
+/// semantics. OTP's surrounding `try` converts invalid iodata to the value
+/// `{error, badarg}`.
 pub(crate) fn write(fd_term: &Term, data: &Term) -> Result<Term, Exception> {
     let handle = extract_handle(fd_term)?;
-    let bytes = flatten_iolist(data).ok_or_else(Exception::badarg_no_interner)?;
+    let Some(bytes) = flatten_iolist(data) else {
+        return Ok(error_badarg_term());
+    };
 
     let mut guard = handle
         .file
@@ -427,4 +456,12 @@ fn ok_file_descriptor(resource: Term) -> Term {
 fn error_posix_term(p: PosixError) -> Term {
     let posix_atom = Term::atom(Atom::from_utf8(p.to_atom_str().as_bytes()).expect("posix atom"));
     Term::tuple(vec![atom_error(), posix_atom])
+}
+
+/// `{error, badarg}` for the invalid-iodata arm caught by `prim_file:write/2`.
+fn error_badarg_term() -> Term {
+    Term::tuple(vec![
+        atom_error(),
+        Term::atom(Atom::from_utf8(b"badarg").expect("static atom")),
+    ])
 }

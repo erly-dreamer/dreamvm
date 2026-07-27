@@ -119,7 +119,7 @@ pub(crate) fn copy(
 /// and the `{error, closed}` dead-worker arm.
 fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Exception> {
     crate::trap::trap_io_cancellable(move |_token| match transfer_blocking(&src, &dst, limit) {
-        Ok(copied) => ok_int(copied as i64),
+        Ok(copied) => crate::reply::ok_u64(copied),
         Err(posix) => error_term(posix_atom(posix)),
     })
 }
@@ -246,12 +246,12 @@ fn transfer_readwrite(src: &File, dst: &File, limit: u64) -> Result<u64, PosixEr
         if n_read == 0 {
             break; // EOF
         }
-        // Write the chunk fully (short writes are retried).
-        let mut written = 0usize;
-        while written < n_read {
-            let n = write(dst.as_fd(), &buf[written..n_read]).map_err(errno_to_posix)?;
-            written += n;
-        }
+        // Write the chunk fully (short writes are retried). A successful
+        // zero-byte write is classified through the same boundary as
+        // `std::io::Write::write_all` instead of spinning this worker.
+        crate::io_progress::write_all_with(&buf[..n_read], |remaining| {
+            write(dst.as_fd(), remaining).map_err(errno_to_posix)
+        })?;
         copied_total += n_read as u64;
     }
     Ok(copied_total)
@@ -293,9 +293,4 @@ fn posix_atom(p: PosixError) -> Atom {
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
-}
-
-fn ok_int(n: i64) -> Term {
-    let atom_ok = Atom::from_utf8(b"ok").expect("static atom");
-    Term::tuple(vec![Term::atom(atom_ok), Term::from(n)])
 }

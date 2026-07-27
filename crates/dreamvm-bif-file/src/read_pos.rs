@@ -209,7 +209,7 @@ fn blocking_seek(file: &File, seek_from: rustix::fs::SeekFrom) -> Term {
     use std::os::unix::io::AsFd;
 
     match seek(file.as_fd(), seek_from) {
-        Ok(new_pos) => ok_int(new_pos as i64),
+        Ok(new_pos) => crate::reply::ok_u64(new_pos),
         Err(e) => error_term(errno_to_atom(e)),
     }
 }
@@ -304,13 +304,6 @@ fn ok_binary(bytes: Vec<u8>) -> Term {
     Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
         Term::binary(bytes),
-    ])
-}
-
-fn ok_int(n: i64) -> Term {
-    Term::tuple(vec![
-        Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-        Term::from(n),
     ])
 }
 

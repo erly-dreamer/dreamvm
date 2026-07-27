@@ -78,6 +78,15 @@ pub(crate) fn ok_binary(bytes: Vec<u8>) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), Term::binary(bytes)])
 }
 
+/// `{ok, Unsigned}` for offsets and byte counts returned by the host.
+///
+/// OTP constructs file positions with `enif_make_uint64`, while Erlang-side
+/// copy accumulation uses arbitrary-precision integers. Preserve that positive
+/// domain instead of sign-flipping values above `i64::MAX`.
+pub(crate) fn ok_u64(value: u64) -> Term {
+    Term::tuple(vec![term_atom(atom_ok()), u64_term(value)])
+}
+
 /// `{ok, Charlist}` for a successful path / cwd return.
 pub(crate) fn ok_charlist(bytes: &[u8]) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), bytes_to_charlist(bytes)])
@@ -432,5 +441,29 @@ fn file_time_term(t: FileTime) -> Term {
             ]);
             Term::tuple(vec![date, time])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::ReprView;
+
+    #[test]
+    fn unsigned_success_reply_promotes_without_sign_flipping() {
+        let small = ok_u64(42);
+        let ReprView::Tuple(small_fields) = small.view() else {
+            panic!("success reply must be a tuple")
+        };
+        assert!(matches!(small_fields[1].view(), ReprView::Int(42)));
+
+        let wide = ok_u64(u64::MAX);
+        let ReprView::Tuple(wide_fields) = wide.view() else {
+            panic!("success reply must be a tuple")
+        };
+        let ReprView::BigInt(value) = wide_fields[1].view() else {
+            panic!("u64::MAX must be a positive bignum")
+        };
+        assert_eq!(value, &BigInt::from(u64::MAX));
     }
 }

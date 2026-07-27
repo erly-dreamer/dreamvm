@@ -186,7 +186,7 @@ fn trap_io_sendfile(
 ) -> Result<NativeOutcome, Exception> {
     crate::trap::trap_io_cancellable(move |_token| {
         match transfer_blocking(&file, &socket_fd, offset, byte_count) {
-            Ok(sent) => ok_int(sent as i64),
+            Ok(sent) => crate::reply::ok_u64(sent),
             Err(posix) => error_term(posix_atom(posix)),
         }
     })
@@ -317,13 +317,11 @@ fn transfer_fallback(
         if n_read == 0 {
             break; // EOF
         }
-        // Write the chunk to the socket.
-        let mut written = 0usize;
-        while written < n_read {
-            let n = write(socket_fd.as_fd(), &buf[written..n_read])
-                .map_err(|e| rustix_errno_to_posix(e))?;
-            written += n;
-        }
+        // Write the chunk to the socket. Short writes advance; a non-empty
+        // zero-progress result is a typed error rather than an infinite loop.
+        crate::io_progress::write_all_with(&buf[..n_read], |remaining| {
+            write(socket_fd.as_fd(), remaining).map_err(rustix_errno_to_posix)
+        })?;
         sent_total += n_read as u64;
         cur_offset += n_read as u64;
     }
@@ -383,9 +381,4 @@ fn posix_atom(p: PosixError) -> Atom {
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
-}
-
-fn ok_int(n: i64) -> Term {
-    let atom_ok = Atom::from_utf8(b"ok").expect("static atom");
-    Term::tuple(vec![Term::atom(atom_ok), Term::from(n)])
 }

@@ -2,8 +2,9 @@
 %% Chain-A file foundation.
 %%
 %% This fixture is driven from BOTH real OTP (the oracle) and DREAM, against the
-%% SAME on-disk sandbox, and the returned term is asserted byte-for-byte equal
-%% (ADR 0008 differential). It exercises the boot-path-critical `file:*` public
+%% SAME on-disk sandbox, and the decoded external terms are asserted
+%% structurally equal (ADR 0008 differential). It exercises the
+%% boot-path-critical `file:*` public
 %% surface -- the shapes a real boot (`erl_prim_loader`, `code`, `filename`,
 %% rebar3/dialyzer/dets/mnesia) leans on:
 %%
@@ -12,6 +13,7 @@
 %%   - file:list_dir/1         -- directory entries (a set)      {ok, [Name]}
 %%   - file:get_cwd/0          -- the cwd shape                  {ok, Charlist}
 %%   - the error path          -- enoent vs badarg ORDERING      {error, Reason}
+%%   - write-side iodata       -- byte heads vs illegal integer tails
 %%
 %% The companion Rust test (`crates/dreamvm/tests/file_diff_oracle.rs`) stages
 %% the sandbox, runs `run/1` under DREAM, runs the identical `.beam` under OTP
@@ -57,7 +59,9 @@ run(Sandbox) ->
         {list_dir, list_dir_sorted(Sandbox)},
         {get_cwd, cwd_shape()},
         {enoent, file:read_file(filename:join(Sandbox, "does_not_exist"))},
-        {badarg, read_badarg()}
+        {badarg, read_badarg()},
+        {write_iodata, write_iodata_shapes(Sandbox)},
+        {write_validation_order, write_validation_order(Sandbox)}
     ].
 
 %% Project the deterministic, conversion-critical fields of #file_info{} plus the
@@ -117,3 +121,91 @@ read_badarg() ->
         error:badarg -> badarg_raised;
         Class:Reason -> {unexpected_exception, Class, Reason}
     end.
+
+%% OTP's generic iolist traversal accepts byte integers only in list-head
+%% positions. A byte at the root or in an improper integer tail is badarg,
+%% including when the improper list is nested. A byte-aligned binary is a legal
+%% improper tail. The successful cases read the file back to pin byte order as
+%% well as acceptance.
+write_iodata_shapes(Sandbox) ->
+    Results = [
+        {root_byte,
+         file:write_file(filename:join(Sandbox, "root_byte"), 1)},
+        {improper_integer_tail,
+         file:write_file(filename:join(Sandbox, "integer_tail"), [1 | 2])},
+        {nested_improper_integer_tail,
+         file:write_file(filename:join(Sandbox, "nested_integer_tail"), [[1 | 2]])},
+        {valid_byte_heads,
+         write_and_read(filename:join(Sandbox, "byte_heads"), [0, 255])},
+        {valid_improper_binary_tail,
+         write_and_read(filename:join(Sandbox, "binary_tail"), [1 | <<2, 3>>])}
+    ],
+    %% The same on-disk sandbox is replayed under OTP and DREAM. Remove every
+    %% probe path so the first run cannot change the second run's list_dir view.
+    _ = [file:delete(filename:join(Sandbox, Name)) ||
+            Name <- ["root_byte", "integer_tail", "nested_integer_tail",
+                     "byte_heads", "binary_tail"]],
+    Results.
+
+write_and_read(File, IOData) ->
+    case file:write_file(File, IOData) of
+        ok -> file:read_file(File);
+        Error -> Error
+    end.
+
+%% `file:write_file/{2,3}` validates iodata before opening, so malformed data
+%% neither creates nor truncates a path and wins over a missing-parent error.
+%% The lower `prim_file:write_file/2` helper opens first: missing-parent
+%% `enoent` wins, and a writable target is created or truncated before its
+%% write returns `{error,badarg}`. These side effects are part of OTP behavior,
+%% not interchangeable implementation details.
+write_validation_order(Sandbox) ->
+    Missing = filename:join([Sandbox, "missing_parent", "out"]),
+    Public2New = filename:join(Sandbox, "public2_new"),
+    Public2Existing = filename:join(Sandbox, "public2_existing"),
+    Public3New = filename:join(Sandbox, "public3_new"),
+    Public3Existing = filename:join(Sandbox, "public3_existing"),
+    Public3Exclusive = filename:join(Sandbox, "public3_append_exclusive"),
+    Prim2New = filename:join(Sandbox, "prim2_new"),
+    Prim2Existing = filename:join(Sandbox, "prim2_existing"),
+    ProbePaths = [Public2New, Public2Existing, Public3New, Public3Existing,
+                  Public3Exclusive, Prim2New, Prim2Existing],
+    _ = [file:delete(Path) || Path <- ProbePaths],
+    ok = file:write_file(Public2Existing, <<"keep-public-2">>),
+    ok = file:write_file(Public3Existing, <<"keep-public-3">>),
+    ok = file:write_file(Public3Exclusive, <<"keep-exclusive">>),
+    ok = file:write_file(Prim2Existing, <<"truncate-me">>),
+    Results = [
+        {public2_missing_parent,
+         file:write_file(Missing, [1 | 2])},
+        {public2_new,
+         file:write_file(Public2New, [1 | 2]),
+         file:read_file(Public2New)},
+        {public2_existing,
+         file:write_file(Public2Existing, [1 | 2]),
+         file:read_file(Public2Existing)},
+        {public3_missing_parent,
+         file:write_file(Missing, [1 | 2], [])},
+        {public3_new,
+         file:write_file(Public3New, [1 | 2], []),
+         file:read_file(Public3New)},
+        {public3_existing,
+         file:write_file(Public3Existing, [1 | 2], []),
+         file:read_file(Public3Existing)},
+        {public3_append_exclusive,
+         file:write_file(Public3Exclusive, <<"replace">>, [append, exclusive]),
+         file:read_file(Public3Exclusive)},
+        {public3_append_exclusive_invalid_iodata,
+         file:write_file(Public3Exclusive, [1 | 2], [append, exclusive]),
+         file:read_file(Public3Exclusive)},
+        {prim2_missing_parent,
+         prim_file:write_file(Missing, [1 | 2])},
+        {prim2_new,
+         prim_file:write_file(Prim2New, [1 | 2]),
+         file:read_file(Prim2New)},
+        {prim2_existing,
+         prim_file:write_file(Prim2Existing, [1 | 2]),
+         file:read_file(Prim2Existing)}
+    ],
+    _ = [file:delete(Path) || Path <- ProbePaths],
+    Results.

@@ -4840,11 +4840,40 @@ fn dispatch_file_bif_impl<D>(
 where
     D: FnMut(BifRef, &[Term]) -> NativeOutcome,
 {
-    /// Invoke a `prim_file:fn_name/len(args)` BIF and return its `Ok(Term)`.
+    /// Invoke a `module:fn_name/len(args)` BIF and return its `Ok(Term)`.
     /// Returns `Some(Err(exc))` if the BIF raises; `None` if unregistered.
     ///
-    /// prim_file BIFs do not trap (synchronous-only); any `Trap` or
+    /// File BIFs do not trap (synchronous-only); any `Trap` or
     /// `ApplyFunCall` return is an invariant violation.
+    fn delegate_module<D>(
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        module: &str,
+        fn_name: &str,
+        args: &[Term],
+        dispatch: &mut D,
+    ) -> Option<Result<Term, Exception>>
+    where
+        D: FnMut(BifRef, &[Term]) -> NativeOutcome,
+    {
+        let bif_ref = bif_table.lookup(module, fn_name, args.len() as u32)?;
+        Some(match dispatch(bif_ref, args) {
+            NativeOutcome::Return(t) => Ok(t),
+            NativeOutcome::Yielding(_) => {
+                unreachable!("file BIF returned a CPU continuation")
+            }
+            NativeOutcome::Trap(_) => {
+                unreachable!("file BIF returned Trap -- file BIFs are synchronous-only")
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("file BIF returned AwaitMailbox -- file BIFs do not await")
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                unreachable!("file BIF returned ApplyFunCall -- file BIFs are not HO BIFs")
+            }
+            NativeOutcome::Except(e) => Err(e),
+        })
+    }
+
     fn delegate<D>(
         bif_table: &dreamvm_bif_erlang::BifTable,
         fn_name: &str,
@@ -4854,25 +4883,7 @@ where
     where
         D: FnMut(BifRef, &[Term]) -> NativeOutcome,
     {
-        let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
-        Some(match dispatch(bif_ref, args) {
-            NativeOutcome::Return(t) => Ok(t),
-            NativeOutcome::Yielding(_) => {
-                unreachable!("prim_file BIF returned a CPU continuation")
-            }
-            NativeOutcome::Trap(_) => {
-                unreachable!("prim_file BIF returned Trap -- prim_file BIFs are synchronous-only")
-            }
-            NativeOutcome::AwaitMailbox(_) => {
-                unreachable!("prim_file BIF returned AwaitMailbox -- prim_file BIFs do not await")
-            }
-            NativeOutcome::ApplyFunCall { .. } => {
-                unreachable!(
-                    "prim_file BIF returned ApplyFunCall -- prim_file BIFs are not HO BIFs"
-                )
-            }
-            NativeOutcome::Except(e) => Err(e),
-        })
+        delegate_module(bif_table, "prim_file", fn_name, args, dispatch)
     }
 
     /// Read `source` as a path, write the bytes (capped to `byte_limit` if
@@ -5014,9 +5025,9 @@ where
         // Write side (v0.6 Chain F)
         // -----------------------------------------------------------------------
         // file:write_file(Filename, Bytes) -> ok | {error, Posix}
-        ("write_file", 2) => delegate(bif_table, "write_file", args, dispatch),
+        ("write_file", 2) => delegate_module(bif_table, "file", "write_file", args, dispatch),
         // file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix}
-        ("write_file", 3) => delegate(bif_table, "write_file", args, dispatch),
+        ("write_file", 3) => delegate_module(bif_table, "file", "write_file", args, dispatch),
         // file:write_file_info(Filename, Info) -> ok | {error, Posix | badarg}
         ("write_file_info", 2) => delegate(bif_table, "write_file_info", args, dispatch),
         // file:write_file_info(Filename, Info, Opts) -> ok | {error, Posix | badarg}
@@ -49683,6 +49694,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dispatch_file_write_validation_runs_inside_one_accounted_bif() {
+        let bif_table = BifTable::new();
+        let mut process = ProcessImpl::<TripleBifCostPolicy>::new(test_pid());
+        let dir = std::env::temp_dir().join(format!(
+            "dream_file_write_accounting_{}_{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("must-not-exist");
+
+        // A deep invalid iolist makes the validation work non-trivial and
+        // proves the iterative walker runs after the accounted descriptor was
+        // selected, not in an uncharged interpreter pre-pass.
+        let mut invalid = Term::cons(Term::int(1), Term::int(2));
+        for _ in 0..20_000 {
+            invalid = Term::cons(invalid, Term::nil());
+        }
+        let args = [
+            Term::binary(path.to_str().unwrap().as_bytes().to_vec()),
+            invalid,
+        ];
+        let before = process.fcalls;
+        let result = dispatch_file_bif_accounted(&args, &bif_table, "write_file", 2, &mut process);
+
+        let Some(Ok(reply)) = result else {
+            panic!("public write must return {{error,badarg}}, got {result:?}");
+        };
+        assert!(matches!(
+            reply.view(),
+            ReprView::Tuple(fields)
+                if fields.len() == 2
+                    && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+                    && matches!(fields[1].view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
+        ));
+        assert_eq!(
+            before - process.fcalls,
+            30,
+            "file:write_file/2 cost 10 must pass through the 3x process accounting policy once"
+        );
+        assert!(!path.exists(), "public validation must precede opening");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // -----------------------------------------------------------------------
