@@ -297,8 +297,8 @@ where
             });
         }
 
-        let events = handshake.feed_bytes(&read_buf[..n]);
-        for event in events {
+        let mut events: VecDeque<_> = handshake.feed_bytes(&read_buf[..n]).into();
+        while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
                     time::timeout(hs_timeout, stream.write_all(&bytes))
@@ -356,8 +356,20 @@ where
                         return Err(DistTokioError::ConnectionAliveDeclined);
                     }
                 }
-                HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                HandshakeEvent::DynamicNameProposed { name, creation } => {
+                    if let Some(admit) = options.dynamic_name_admission.as_ref()
+                        && let Err(source) = admit(&name, creation)
+                    {
+                        let rejection_events = handshake.resolve_dynamic_name(false);
+                        debug_assert!(rejection_events.is_empty());
+                        return Err(DistTokioError::DynamicNameRejected {
+                            name,
+                            creation,
+                            source,
+                        });
+                    }
                     assigned_identity = Some((name, creation));
+                    events.extend(handshake.resolve_dynamic_name(true));
                 }
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
@@ -686,7 +698,7 @@ where
             }
             HandshakeEvent::AcceptorUpPending { .. }
             | HandshakeEvent::StatusAlive { .. }
-            | HandshakeEvent::DynamicNameAssigned { .. }
+            | HandshakeEvent::DynamicNameProposed { .. }
             | HandshakeEvent::EarlyStatus { .. }
             | HandshakeEvent::ChallengeReplyMismatch { .. }
             | HandshakeEvent::CookieEncodingError { .. } => {}
@@ -801,6 +813,7 @@ impl AcceptOptions {
             backpressure_warn_pct: self.backpressure_warn_pct,
             backpressure_recover_pct: self.backpressure_recover_pct,
             alive_resolution: AliveResolution::Decline,
+            dynamic_name_admission: None,
         }
     }
 }

@@ -6,6 +6,7 @@ use erly_erldist::{AuthStage, CloseReason, DFlags, DistError};
 use erly_symbols::NodeName;
 
 use crate::options::AcceptDecision;
+use crate::options::DynamicNameAdmissionError;
 use crate::options::WaitPendingError;
 
 /// Errors returned by the `erly-erldist-tokio` adapter.
@@ -178,6 +179,19 @@ pub enum DistTokioError {
     /// The acceptor reported status `alive` and we declined the takeover.
     #[error("acceptor reported existing connection alive; initiator declined takeover")]
     ConnectionAliveDeclined,
+
+    /// The dynamic local identity proposed by the acceptor was rejected by
+    /// the configured admission callback.
+    #[error("dynamic local identity {name} with creation {creation} was rejected: {source}")]
+    DynamicNameRejected {
+        /// The proposed local node name.
+        name: NodeName,
+        /// The proposed local creation.
+        creation: u32,
+        /// The callback error.
+        #[source]
+        source: DynamicNameAdmissionError,
+    },
 
     /// The initiator replied `false` to the acceptor's `alive` status.
     #[error("initiator replied 'false' to acceptor's 'alive' status (up_pending path aborted)")]

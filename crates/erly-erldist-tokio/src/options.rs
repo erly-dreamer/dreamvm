@@ -26,7 +26,7 @@ pub enum AliveResolution {
 /// Options for [`crate::connect`].
 ///
 /// Use `ConnectOptions::default()` for OTP-compatible defaults.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectOptions {
     /// Address of the EPMD daemon to query.
     ///
@@ -69,6 +69,15 @@ pub struct ConnectOptions {
     ///
     /// Default: [`AliveResolution::Decline`].
     pub alive_resolution: AliveResolution,
+    /// Decide whether to adopt a dynamic local name proposed by the acceptor.
+    ///
+    /// The callback runs synchronously after the `named:` status is validated
+    /// and before any challenge reply is written. It must not block. Returning
+    /// an error rejects the proposal and preserves that error as the source of
+    /// [`DistTokioError::DynamicNameRejected`].
+    ///
+    /// Default: `None`, which accepts the proposal automatically.
+    pub dynamic_name_admission: Option<DynamicNameAdmission>,
 }
 
 impl Default for ConnectOptions {
@@ -83,7 +92,31 @@ impl Default for ConnectOptions {
             backpressure_warn_pct: 50,
             backpressure_recover_pct: 25,
             alive_resolution: AliveResolution::Decline,
+            dynamic_name_admission: None,
         }
+    }
+}
+
+impl fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("epmd_address", &self.epmd_address)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("net_ticktime", &self.net_ticktime)
+            .field("tick_intensity", &self.tick_intensity)
+            .field("max_pending_writes_bytes", &self.max_pending_writes_bytes)
+            .field("backpressure_warn_pct", &self.backpressure_warn_pct)
+            .field("backpressure_recover_pct", &self.backpressure_recover_pct)
+            .field("alive_resolution", &self.alive_resolution)
+            .field(
+                "dynamic_name_admission",
+                &self
+                    .dynamic_name_admission
+                    .as_ref()
+                    .map(|_| "<admission callback>"),
+            )
+            .finish()
     }
 }
 
@@ -136,6 +169,18 @@ pub type WaitPendingResolver = Arc<dyn Fn(NodeName) -> WaitPendingFuture + Send 
 ///
 /// The assigned name is still passed through the listener accept predicate.
 pub type DynamicNameAssigner = Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
+
+/// Error returned by a dynamic local-name admission callback.
+pub type DynamicNameAdmissionError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Synchronous admission callback for an acceptor-proposed local identity.
+///
+/// The callback receives the exact node name and creation from the wire. It
+/// may accept by returning `Ok(())` or reject with a typed error. It cannot
+/// substitute another identity because the distribution protocol has no retry
+/// exchange after `named:`.
+pub type DynamicNameAdmission =
+    Arc<dyn Fn(&NodeName, u32) -> Result<(), DynamicNameAdmissionError> + Send + Sync + 'static>;
 
 /// Decision returned by the accept predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

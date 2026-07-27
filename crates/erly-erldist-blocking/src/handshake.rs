@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Instant;
@@ -225,12 +226,12 @@ fn run_handshake(
             Err(source) => return Err(DistBlockingError::Read { source }),
         };
 
-        let events = handshake.feed_bytes(&read_buf[..n]);
+        let mut events: VecDeque<_> = handshake.feed_bytes(&read_buf[..n]).into();
 
         // Accumulate every MissingMandatoryFlag in this batch; report the full
         // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
         let mut missing_flags = DFlags::from_bits(0);
-        for event in events {
+        while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
                     socket.write_all(&bytes).map_err(handshake_write_err)?;
@@ -290,11 +291,11 @@ fn run_handshake(
                         return Err(DistBlockingError::ConnectionAliveDeclined);
                     }
                 }
-                // DynamicNameAssigned: the acceptor granted us a name in
-                // response to our DFLAG_NAME_ME request. Record it for the
-                // DistConnection; the handshake continues with recv_challenge.
-                HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                // Blocking callers preserve the existing behavior by
+                // auto-accepting the validated proposal.
+                HandshakeEvent::DynamicNameProposed { name, creation } => {
                     assigned_identity = Some((name, creation));
+                    events.extend(handshake.resolve_dynamic_name(true));
                 }
                 // EarlyStatus: unrecognised status string. The sans-io machine
                 // emits a `Closed { UnknownStatus { bytes } }` in the same
@@ -561,8 +562,8 @@ pub(crate) fn run_acceptor_state_machine_inner(
             HandshakeEvent::StatusAlive { .. } => {
                 unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
-                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            HandshakeEvent::DynamicNameProposed { .. } => unreachable!(
+                "DynamicNameProposed is initiator-only; cannot fire on the acceptor path"
             ),
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
@@ -647,7 +648,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
                     return Err(map_close_reason(reason));
                 }
                 HandshakeEvent::StatusAlive { .. } => {}
-                HandshakeEvent::DynamicNameAssigned { .. } => {}
+                HandshakeEvent::DynamicNameProposed { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 HandshakeEvent::CookieEncodingError { .. } => {}
@@ -821,8 +822,8 @@ fn run_up_pending_state_machine_inner(
             HandshakeEvent::StatusAlive { .. } => {
                 unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
-                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            HandshakeEvent::DynamicNameProposed { .. } => unreachable!(
+                "DynamicNameProposed is initiator-only; cannot fire on the acceptor path"
             ),
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
@@ -918,7 +919,7 @@ fn run_up_pending_state_machine_inner(
                 }
                 HandshakeEvent::AcceptorUpPending { .. } => {}
                 HandshakeEvent::StatusAlive { .. } => {}
-                HandshakeEvent::DynamicNameAssigned { .. } => {}
+                HandshakeEvent::DynamicNameProposed { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 HandshakeEvent::CookieEncodingError { .. } => {}

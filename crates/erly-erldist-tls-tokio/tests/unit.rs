@@ -272,6 +272,7 @@ async fn connect_and_accept(
         backpressure_recover_pct: 25,
         tls: client_tls,
         alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+        dynamic_name_admission: None,
     };
 
     let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
@@ -349,6 +350,7 @@ async fn accept_with_timeout_returns_connection_before_deadline() {
         backpressure_recover_pct: 25,
         tls: insecure_tls_config(),
         alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+        dynamic_name_admission: None,
     };
     let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
         .await
@@ -535,6 +537,7 @@ async fn listener_advertises_pre_accept_final_creation() {
         backpressure_recover_pct: 25,
         tls: insecure_tls_config(),
         alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+        dynamic_name_admission: None,
     };
     let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
         .await
@@ -586,6 +589,7 @@ async fn enqueue_tick_rejected_when_buffer_full() {
         backpressure_recover_pct: 1,
         tls: insecure_tls_config(),
         alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+        dynamic_name_admission: None,
     };
     let mut client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
         .await
@@ -767,6 +771,7 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
         backpressure_recover_pct: 25,
         tls: insecure_tls_config(),
         alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+        dynamic_name_admission: None,
     };
 
     // The connect side will see a connection drop / TLS error since the
@@ -827,10 +832,10 @@ fn default_tls_accept_options_allowed_versions_is_tls12_only() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: DynamicNameAssigned captured on the initiator handshake path
+// F-0002: DynamicNameProposed captured on the initiator handshake path
 // ---------------------------------------------------------------------------
 
-/// Verifies that the sans-io `Handshake` layer emits `DynamicNameAssigned`
+/// Verifies that the sans-io `Handshake` layer emits `DynamicNameProposed`
 /// when an initiator with `DFLAG_NAME_ME` receives a `named:` status, and
 /// that the event carries the acceptor-assigned name and creation.
 ///
@@ -848,7 +853,7 @@ fn default_tls_accept_options_allowed_versions_is_tls12_only() {
 /// wired. Once that is added, mirror `erly-erldist-tokio`'s
 /// `listener_accept_dynamic_name_no_epmd` test here.
 #[test]
-fn dynamic_name_assigned_event_emitted_by_sans_io_handshake() {
+fn dynamic_name_proposed_event_emitted_by_sans_io_handshake() {
     use erly_symbols::NodeName;
 
     let acceptor_name = NodeName::parse("acceptor@127.0.0.1").expect("valid");
@@ -878,7 +883,7 @@ fn dynamic_name_assigned_event_emitted_by_sans_io_handshake() {
     let mut acceptor_hs = Handshake::accept(acceptor_id, cookie, Framing::Packet4);
 
     // Exchange bytes until HandshakeComplete fires on both sides (or a
-    // DynamicNameAssigned event fires on the initiator side).
+    // DynamicNameProposed event fires on the initiator side).
     let mut pending_to_acceptor: Vec<u8> = init_bytes;
     let mut pending_to_initiator: Vec<u8> = Vec::new();
     let mut dynamic_name_assigned: Option<(NodeName, u32)> = None;
@@ -917,8 +922,13 @@ fn dynamic_name_assigned_event_emitted_by_sans_io_handshake() {
             for event in events {
                 match event {
                     HandshakeEvent::WriteBytes(b) => pending_to_acceptor.extend(b),
-                    HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                    HandshakeEvent::DynamicNameProposed { name, creation } => {
                         dynamic_name_assigned = Some((name, creation));
+                        for event in initiator_hs.resolve_dynamic_name(true) {
+                            if let HandshakeEvent::WriteBytes(bytes) = event {
+                                pending_to_acceptor.extend(bytes);
+                            }
+                        }
                     }
                     HandshakeEvent::HandshakeComplete { .. } => {
                         init_done = true;
@@ -937,7 +947,7 @@ fn dynamic_name_assigned_event_emitted_by_sans_io_handshake() {
     assert!(accept_done, "acceptor handshake did not complete");
 
     let (got_name, got_creation) = dynamic_name_assigned
-        .expect("DynamicNameAssigned must be emitted by the sans-io state machine");
+        .expect("DynamicNameProposed must be emitted by the sans-io state machine");
     assert_eq!(got_name, assigned_name, "assigned name must match");
     assert_eq!(
         got_creation, assigned_creation,
@@ -1129,6 +1139,7 @@ async fn dynamic_peer_name_accepted_by_tokio_acceptor() {
             backpressure_recover_pct: 25,
             tls: insecure_tls_config(),
             alive_resolution: AliveResolution::Decline,
+            dynamic_name_admission: None,
         },
     )
     .await
@@ -1156,6 +1167,122 @@ async fn dynamic_peer_name_accepted_by_tokio_acceptor() {
         server_conn.peer().name,
         assigned_name,
         "server peer name must match the assigned name"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_name_admission_accepts_once_before_tls_handshake_continues() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erly_erldist_tls_tokio::{AliveResolution, TlsConnectOptions};
+
+    let certs = generate_test_certs();
+    let assigned = NodeName::parse("dyn2@127.0.0.1").expect("valid");
+    let creation = 43;
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| TlsAcceptOptions {
+        dynamic_name_assigner: Some(Arc::new({
+            let assigned = assigned.clone();
+            move |_| Some((assigned.clone(), creation))
+        })),
+        ..accept_opts(insecure_server_config(&certs))
+    })
+    .await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let initiator = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+    let options = TlsConnectOptions {
+        epmd_address: addr,
+        tls: insecure_tls_config(),
+        dynamic_name_admission: Some(Arc::new({
+            let calls = Arc::clone(&calls);
+            let assigned = assigned.clone();
+            move |name, got_creation| {
+                assert_eq!(name, &assigned);
+                assert_eq!(got_creation, creation);
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })),
+        alive_resolution: AliveResolution::Decline,
+        ..TlsConnectOptions::default()
+    };
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(addr, &initiator, &peer, COOKIE, &options)
+    );
+    let server = accepted.expect("accept");
+    let client = initiated.expect("connect");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.local_node_name(), &assigned);
+    assert_eq!(client.local_creation(), creation);
+    assert_eq!(server.peer().name, assigned);
+}
+
+#[derive(Debug)]
+struct DynamicAdmissionDenied;
+
+impl std::fmt::Display for DynamicAdmissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("test dynamic admission denied")
+    }
+}
+
+impl std::error::Error for DynamicAdmissionDenied {}
+
+#[tokio::test]
+async fn dynamic_name_admission_rejection_preserves_source_and_sends_no_tls_reply() {
+    use erly_erldist_tls_tokio::{AliveResolution, TlsConnectOptions};
+
+    let certs = generate_test_certs();
+    let assigned = NodeName::parse("dyn2@127.0.0.1").expect("valid");
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| TlsAcceptOptions {
+        dynamic_name_assigner: Some(Arc::new({
+            let assigned = assigned.clone();
+            move |_| Some((assigned.clone(), 43))
+        })),
+        ..accept_opts(insecure_server_config(&certs))
+    })
+    .await;
+    let initiator = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+    let options = TlsConnectOptions {
+        epmd_address: addr,
+        tls: insecure_tls_config(),
+        dynamic_name_admission: Some(Arc::new(|_, _| Err(Box::new(DynamicAdmissionDenied)))),
+        alive_resolution: AliveResolution::Decline,
+        ..TlsConnectOptions::default()
+    };
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept_with_timeout(Duration::from_secs(5)),
+        connect_at(addr, &initiator, &peer, COOKIE, &options),
+    );
+    let source = match initiated.expect_err("admission must reject") {
+        TlsDistTokioError::DynamicNameRejected { source, .. } => source,
+        other => panic!("expected DynamicNameRejected, got {other:?}"),
+    };
+    assert!(source.downcast_ref::<DynamicAdmissionDenied>().is_some());
+    assert!(
+        matches!(
+            accepted,
+            Err(TlsDistTokioError::Read(ref source))
+                if source.kind() == std::io::ErrorKind::UnexpectedEof
+        ),
+        "acceptor must see TLS EOF before a challenge reply; got {accepted:?}"
     );
 }
 
@@ -1208,6 +1335,7 @@ async fn dynamic_peer_name_rejected_without_assigner() {
             backpressure_recover_pct: 25,
             tls: insecure_tls_config(),
             alive_resolution: AliveResolution::Decline,
+            dynamic_name_admission: None,
         },
     )
     .await;

@@ -216,6 +216,18 @@ pub enum DistError {
     /// blocking adapter's `AliveResolution::Decline` knob was in effect).
     ConnectionAliveDeclined,
 
+    /// The caller rejected the dynamic local identity proposed in the
+    /// acceptor's `named:` status.
+    ///
+    /// The protocol has no rejection or retry response at this stage. The
+    /// initiator therefore closes without sending a challenge reply.
+    DynamicNameRejected {
+        /// The proposed local node name.
+        name: erly_symbols::NodeName,
+        /// The proposed local creation.
+        creation: u32,
+    },
+
     /// A handshake frame declared a length exceeding the correctness bound.
     ///
     /// Handshake frames are known-small (send_name, challenge, and digest
@@ -421,6 +433,12 @@ impl fmt::Display for DistError {
                 write!(
                     f,
                     "acceptor reported existing connection alive; initiator declined takeover"
+                )
+            }
+            Self::DynamicNameRejected { name, creation } => {
+                write!(
+                    f,
+                    "dynamic local identity {name} with creation {creation} was rejected"
                 )
             }
             Self::HandshakeFrameTooLarge { len, max } => {

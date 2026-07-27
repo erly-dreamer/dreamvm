@@ -218,6 +218,10 @@ A single call performs the full setup:
      `DistBlockingError::MissingMandatoryFlags { missing }`.
    - `HandshakeEvent::Closed { reason }` ->
      `DistBlockingError::ClosedDuringHandshake { reason }`.
+   - A validated dynamic local-name proposal is auto-accepted before
+     processing the challenge. This preserves the blocking API's existing
+     behavior while the core state machine now pauses for an explicit
+     decision.
 4. **Promote.** Calls `Handshake::into_connection` to get the
    post-handshake `Connection`. Wraps the `TcpStream` plus
    `Connection` in a `DistConnection`. Resets the socket's

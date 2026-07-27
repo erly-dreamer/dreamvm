@@ -364,10 +364,9 @@ fn initiate_dynamic_sends_host_only_and_name_me_without_published() {
 }
 
 #[test]
-fn named_status_adopts_assigned_identity_and_creation_flows_to_connection() {
-    // The latent-bug regression test: after a `named:` assignment the initiator
-    // must adopt the granted creation so the post-handshake Connection encodes
-    // our pids/refs with it, not the placeholder 0.
+fn named_status_pauses_before_pipelined_challenge_until_accepted() {
+    // Plaintext and TLS acceptors send `named:` and the challenge together.
+    // Admission must happen before a challenge reply can leave this process.
     let cookie = "testcookie";
     let init_chal = 42u32;
     let flags = default_flags().set(DFlag::NameMe);
@@ -376,23 +375,39 @@ fn named_status_adopts_assigned_identity_and_creation_flows_to_connection() {
     let (mut hs, _) =
         Handshake::with_initiate_challenge(local, node("peer@host"), cookie, 0, init_chal);
 
-    let events = hs.feed_bytes(&build_named_status("dyn-abc123@myhost", 4242));
-    assert!(
-        matches!(
-            events.as_slice(),
-            [HandshakeEvent::DynamicNameAssigned { creation: 4242, .. }]
-        ),
-        "expected DynamicNameAssigned, got {events:?}"
-    );
-    assert!(matches!(hs.state(), HandshakeState::AwaitingChallenge));
-
-    // Drive to completion; the acceptor's own creation (7) is unrelated to ours.
-    hs.feed_bytes(&build_send_challenge(
+    let mut assignment_and_challenge = build_named_status("dyn-abc123@myhost", 4242);
+    assignment_and_challenge.extend(build_send_challenge(
         default_flags().bits(),
         99,
         7,
         "peer@host",
     ));
+    let events = hs.feed_bytes(&assignment_and_challenge);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [HandshakeEvent::DynamicNameProposed { creation: 4242, .. }]
+        ),
+        "expected only DynamicNameProposed, got {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HandshakeEvent::WriteBytes(_))),
+        "challenge reply must not precede admission"
+    );
+    assert!(matches!(
+        hs.state(),
+        HandshakeState::AwaitingDynamicNameDecision
+    ));
+
+    let events = hs.resolve_dynamic_name(true);
+    assert!(
+        matches!(events.as_slice(), [HandshakeEvent::WriteBytes(_)]),
+        "acceptance must drain the buffered challenge, got {events:?}"
+    );
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
+
     hs.feed_bytes(&build_challenge_ack(&test_digest(cookie, init_chal)));
     let conn = hs.into_connection().expect("handshake completes");
     assert_eq!(
@@ -400,6 +415,41 @@ fn named_status_adopts_assigned_identity_and_creation_flows_to_connection() {
         4242,
         "the acceptor-assigned creation must flow to the Connection"
     );
+}
+
+#[test]
+fn named_status_rejection_is_typed_and_sends_nothing() {
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 42);
+
+    let events = hs.feed_bytes(&build_named_status("dyn@myhost", 5));
+    assert!(matches!(
+        events.as_slice(),
+        [HandshakeEvent::DynamicNameProposed { creation: 5, .. }]
+    ));
+    assert!(hs.resolve_dynamic_name(false).is_empty());
+    assert!(matches!(
+        hs.state(),
+        HandshakeState::Failed(DistError::DynamicNameRejected {
+            name,
+            creation: 5,
+        }) if name == &node("dyn@myhost")
+    ));
+    assert!(
+        hs.resolve_dynamic_name(true).is_empty(),
+        "wrong-state resolution must remain a no-op"
+    );
+}
+
+#[test]
+fn resolve_dynamic_name_is_noop_without_a_proposal() {
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 1, 42);
+
+    assert!(hs.resolve_dynamic_name(true).is_empty());
+    assert!(matches!(hs.state(), HandshakeState::AwaitingStatus));
 }
 
 #[test]

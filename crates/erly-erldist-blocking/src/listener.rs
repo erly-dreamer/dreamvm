@@ -345,7 +345,7 @@ impl DistListener {
                         return Err(map_close_reason(reason));
                     }
                     HandshakeEvent::StatusAlive { .. } => {}
-                    HandshakeEvent::DynamicNameAssigned { .. } => {}
+                    HandshakeEvent::DynamicNameProposed { .. } => {}
                     HandshakeEvent::EarlyStatus { .. } => {}
                     HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                     HandshakeEvent::CookieEncodingError { .. } => {}
@@ -455,8 +455,8 @@ impl DistListener {
                 HandshakeEvent::StatusAlive { .. } => {
                     unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
                 }
-                HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
-                    "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+                HandshakeEvent::DynamicNameProposed { .. } => unreachable!(
+                    "DynamicNameProposed is initiator-only; cannot fire on the acceptor path"
                 ),
                 HandshakeEvent::EarlyStatus { .. } => {
                     unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")

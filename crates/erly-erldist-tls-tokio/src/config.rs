@@ -17,7 +17,9 @@ use rustls_pki_types::pem::PemObject;
 // callers do not need a direct erly-erldist-tokio dep AND do not get a fork
 // of the type alias (the closure type is identical; identity-type discipline
 // per ADR 0004 applies even to `pub type` aliases).
-pub use erly_erldist_tokio::{AliveResolution, DynamicNameAssigner};
+pub use erly_erldist_tokio::{
+    AliveResolution, DynamicNameAdmission, DynamicNameAdmissionError, DynamicNameAssigner,
+};
 
 // ---------------------------------------------------------------------------
 // VerifyError
@@ -324,6 +326,15 @@ pub struct TlsConnectOptions {
     /// Set to [`AliveResolution::Replace`] to accept the takeover when the
     /// caller's connection tracker confirms the old connection is gone.
     pub alive_resolution: AliveResolution,
+    /// Decide whether to adopt a dynamic local name proposed by the acceptor.
+    ///
+    /// The callback runs synchronously after the `named:` status is validated
+    /// and before any challenge reply is written. It must not block. Returning
+    /// an error rejects the proposal and preserves that error as the source of
+    /// [`crate::TlsDistTokioError::DynamicNameRejected`].
+    ///
+    /// Default: `None`, which accepts the proposal automatically.
+    pub dynamic_name_admission: Option<DynamicNameAdmission>,
 }
 
 impl Default for TlsConnectOptions {
@@ -344,6 +355,7 @@ impl Default for TlsConnectOptions {
                 require_ocsp_staple: false,
             },
             alive_resolution: AliveResolution::Decline,
+            dynamic_name_admission: None,
         }
     }
 }

@@ -213,6 +213,13 @@ pub enum HandshakeState {
     /// Reference: `dist_util.erl` `recv_status` ~line 1070 and
     /// `recv_status_reply` ~line 1092.
     AwaitingAliveDecision,
+    /// A dynamic local name was proposed; awaiting
+    /// [`Handshake::resolve_dynamic_name`].
+    ///
+    /// The machine has validated the acceptor's `named:` status but has not
+    /// adopted the proposed name or creation. It remains paused before the
+    /// challenge so a caller can reserve or reject the exact identity.
+    AwaitingDynamicNameDecision,
 
     // ---- Acceptor path ----
     /// Start state for the acceptor; awaiting the initiator's `send_name`.
@@ -272,11 +279,13 @@ impl HandshakeState {
 
     /// Returns `true` if the state machine is paused awaiting a caller
     /// decision via [`Handshake::resolve_alive`],
+    /// [`Handshake::resolve_dynamic_name`],
     /// [`Handshake::assign_dynamic_peer`], or [`Handshake::resolve_pending`].
     fn is_paused(&self) -> bool {
         matches!(
             self,
             Self::AwaitingAliveDecision
+                | Self::AwaitingDynamicNameDecision
                 | Self::AwaitingDynamicNameAssignment
                 | Self::AwaitingPendingResolution
         )
@@ -312,15 +321,17 @@ pub enum HandshakeEvent {
         negotiated_flags: DFlags,
     },
 
-    /// The acceptor assigned this node a dynamic name (`DFLAG_NAME_ME`
+    /// The acceptor proposed a dynamic local name (`DFLAG_NAME_ME`
     /// / `'named:'` status branch).
     ///
-    /// v0.1 supports receiving this event (acceptor-side parsing) but
-    /// does not initiate `DFLAG_NAME_ME` requests.
-    DynamicNameAssigned {
-        /// The node name assigned by the acceptor.
+    /// The proposal has been validated but is not yet part of the local
+    /// identity. The state machine pauses in
+    /// [`HandshakeState::AwaitingDynamicNameDecision`]; call
+    /// [`Handshake::resolve_dynamic_name`] to accept or reject it.
+    DynamicNameProposed {
+        /// The node name proposed by the acceptor.
         name: NodeName,
-        /// The creation value assigned along with the name.
+        /// The creation value proposed along with the name.
         creation: u32,
     },
 
@@ -595,6 +606,9 @@ pub struct Handshake {
     /// Stashed dynamic-name peer details while the acceptor waits for an
     /// assigned full node identity.
     dynamic_peer_pending: Option<DynamicPeerPending>,
+    /// Stashed local dynamic-name proposal while the initiator waits for an
+    /// explicit admission decision.
+    dynamic_name_pending: Option<DynamicNamePending>,
     /// Stashed ack bytes and peer identity waiting for [`Handshake::resolve_pending`].
     ///
     /// Set when `handle_challenge_reply` validates the digest on the up_pending
@@ -617,6 +631,12 @@ struct PendingResolution {
 #[derive(Debug)]
 struct DynamicPeerPending {
     host: String,
+}
+
+#[derive(Debug)]
+struct DynamicNamePending {
+    name: NodeName,
+    creation: u32,
 }
 
 impl Handshake {
@@ -843,6 +863,43 @@ impl Handshake {
         }
     }
 
+    /// Accept or reject the dynamic local identity proposed by the peer.
+    ///
+    /// Must only be called after [`HandshakeEvent::DynamicNameProposed`] while
+    /// the state machine is in
+    /// [`HandshakeState::AwaitingDynamicNameDecision`]. Calling it in any
+    /// other state is a no-op.
+    ///
+    /// Acceptance adopts the exact proposed name and creation, then resumes
+    /// challenge processing. If the challenge arrived in the same read as the
+    /// proposal, the returned events include those produced from the already
+    /// buffered challenge.
+    ///
+    /// Rejection transitions to a typed failed state and emits no wire bytes.
+    /// The distribution protocol has no response for declining a `named:`
+    /// proposal, so the adapter should close the transport.
+    pub fn resolve_dynamic_name(&mut self, accept: bool) -> Vec<HandshakeEvent> {
+        if !matches!(self.state, HandshakeState::AwaitingDynamicNameDecision) {
+            return vec![];
+        }
+        let pending = self
+            .dynamic_name_pending
+            .take()
+            .expect("dynamic_name_pending set when entering AwaitingDynamicNameDecision");
+
+        if !accept {
+            self.state = HandshakeState::Failed(DistError::DynamicNameRejected {
+                name: pending.name,
+                creation: pending.creation,
+            });
+            return vec![];
+        }
+
+        self.local.assign_dynamic(pending.name, pending.creation);
+        self.state = HandshakeState::AwaitingChallenge;
+        self.feed_bytes(&[])
+    }
+
     /// Returns `true` if the state machine is in
     /// [`HandshakeState::AwaitingPendingResolution`].
     ///
@@ -1004,6 +1061,7 @@ impl Handshake {
             allow_simultaneous: false,
             peer_dynamic_host: None,
             dynamic_peer_pending: None,
+            dynamic_name_pending: None,
             pending_resolution: None,
         };
         (hs, send_name_bytes)
@@ -1031,6 +1089,7 @@ impl Handshake {
             allow_simultaneous: false,
             peer_dynamic_host: None,
             dynamic_peer_pending: None,
+            dynamic_name_pending: None,
             pending_resolution: None,
         }
     }
@@ -1116,6 +1175,7 @@ impl Handshake {
             HandshakeState::AwaitingName => self.handle_recv_name(tag, body),
             HandshakeState::AwaitingChallengeReply => self.handle_challenge_reply(tag, body),
             HandshakeState::AwaitingAliveDecision
+            | HandshakeState::AwaitingDynamicNameDecision
             | HandshakeState::AwaitingDynamicNameAssignment
             | HandshakeState::AwaitingPendingResolution
             | HandshakeState::AwaitingAliveReply
@@ -1232,13 +1292,12 @@ impl Handshake {
                                 reason: "named: assigned name's host does not match the host sent",
                             });
                         }
-                        // Adopt the assigned identity (the latent-bug fix): OTP
-                        // sets `this_node` / `this_creation` here so the
-                        // post-handshake `Connection` encodes our pids/refs with
-                        // the granted creation, not the placeholder `0`.
-                        self.local.assign_dynamic(name.clone(), creation);
-                        self.state = HandshakeState::AwaitingChallenge;
-                        vec![HandshakeEvent::DynamicNameAssigned { name, creation }]
+                        self.dynamic_name_pending = Some(DynamicNamePending {
+                            name: name.clone(),
+                            creation,
+                        });
+                        self.state = HandshakeState::AwaitingDynamicNameDecision;
+                        vec![HandshakeEvent::DynamicNameProposed { name, creation }]
                     }
                     None => self.fail_closed(|| DistError::BadFraming {
                         reason: "named: status contained invalid node name",

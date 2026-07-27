@@ -9,6 +9,7 @@
 //! Reference: `inet_tls_dist.erl:do_setup/7` (initiator) and
 //! `inet_tls_dist.erl:accept_one/3` (acceptor).
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -260,8 +261,8 @@ fn run_initiator_dist_handshake(
         .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
 
     let mut read_buf = vec![0u8; 4096];
-    // Set by DynamicNameAssigned when the acceptor assigns us a name/creation
-    // in response to DFLAG_NAME_ME. Mirrors the plaintext and tokio initiator
+    // Set after DynamicNameProposed is auto-accepted in response to
+    // DFLAG_NAME_ME. Mirrors the plaintext and tokio initiator
     // handling (erly-erldist-blocking/src/handshake.rs:272-278).
     let mut assigned_identity: Option<(NodeName, u32)> = None;
 
@@ -283,8 +284,8 @@ fn run_initiator_dist_handshake(
             }
         };
 
-        let events = handshake.feed_bytes(&read_buf[..n]);
-        for event in events {
+        let mut events: VecDeque<_> = handshake.feed_bytes(&read_buf[..n]).into();
+        while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
                     stream
@@ -348,14 +349,11 @@ fn run_initiator_dist_handshake(
                         }
                     }
                 }
-                // DynamicNameAssigned: the acceptor responded to our
-                // DFLAG_NAME_ME with a "named:<name>" status, telling us
-                // our assigned node name and creation. Capture them so
-                // BlockingDistState is built with the real identity rather
-                // than the "undefined@<host>" placeholder.
-                // Reference: dist_util.erl recv_status_reply, ~line 1092.
-                HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                // Blocking callers preserve the existing behavior by
+                // auto-accepting the validated proposal.
+                HandshakeEvent::DynamicNameProposed { name, creation } => {
                     assigned_identity = Some((name, creation));
+                    events.extend(handshake.resolve_dynamic_name(true));
                 }
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
@@ -654,8 +652,8 @@ fn run_acceptor_dist_handshake(
             HandshakeEvent::StatusAlive { .. } => {
                 unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
-                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            HandshakeEvent::DynamicNameProposed { .. } => unreachable!(
+                "DynamicNameProposed is initiator-only; cannot fire on the acceptor path"
             ),
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
@@ -736,7 +734,7 @@ fn run_acceptor_dist_handshake(
                     return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
                 }
                 HandshakeEvent::StatusAlive { .. }
-                | HandshakeEvent::DynamicNameAssigned { .. }
+                | HandshakeEvent::DynamicNameProposed { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::CookieEncodingError { .. }

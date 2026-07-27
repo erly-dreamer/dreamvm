@@ -57,7 +57,7 @@ public surface and the OTP-source-cited subset each item maps to.
   plus PAYLOAD variants, OTP-23 unlink protocol, OTP-21
   `SEND_SENDER`, and OTP-24 `ALIAS_SEND`.
 - Handshake events (`HandshakeComplete`, `AuthFailed`,
-  `MissingMandatoryFlag`, `StatusAlive`, `DynamicNameAssigned`
+  `MissingMandatoryFlag`, `StatusAlive`, `DynamicNameProposed`
   acceptance, `Closed`, `UnsupportedVersion`).
 - Pass-through (`'p'`) and atom-cache (`'D'`) distribution-header
   paths.
@@ -67,14 +67,13 @@ public surface and the OTP-source-cited subset each item maps to.
   `Handshake::initiate` advertises NAME_ME instead of PUBLISHED
   and sends only the host in `send_name` with creation 0
   (`dist_util.erl:148` publish-flag path, `dist_util.erl:696`
-  creation). On the `'named:'` status response it adopts the
-  acceptor-assigned name and creation and validates the host
-  matches (`dist_util.erl:1041-1051`). The previously-latent bug
-  (acceptor-assigned identity parsed but never adopted into
-  `self.local`) is fixed. Threads through `connect()` with no
-  new API surface: set `DFlag::NameMe` on an `undefined@host`
-  identity. Validated by a real-OTP-acceptor test in
-  `erly-erldist-blocking`.
+  creation). On the `'named:'` status response it validates the
+  proposed name, creation, and host (`dist_util.erl:1041-1051`),
+  then pauses before challenge processing. The caller resolves
+  the exact pair with `resolve_dynamic_name(true | false)`.
+  Acceptance adopts it and drains a challenge that arrived in
+  the same read. Rejection fails locally without a wire reply
+  because the protocol has no retry response after `named:`.
 - **`ALTACT_SIG_SEND`** (op 37, OTP 28+). Typed
   `DistMessage::AltactSigSend { from, to: AltactTarget, is_exit,
   prio, payload, trace_token }` with full decode and encode.
@@ -198,6 +197,12 @@ post-handshake state machine.
   big-endian, `Framing::Packet4` = 4-byte big-endian) is
   consumed inside this method. The post-handshake framing is
   always 32-bit regardless of which `Framing` was selected.
+- `pub fn Handshake::resolve_dynamic_name(&mut self, accept: bool) -> Vec<HandshakeEvent>`
+  -- resolves a validated initiator-side `named:` proposal.
+  Acceptance adopts the proposed name and creation and processes
+  any already-buffered challenge. Rejection enters
+  `Failed(DynamicNameRejected)` and emits no bytes. Calls outside
+  `AwaitingDynamicNameDecision` are no-ops.
 - `pub fn Handshake::into_connection(self) -> Result<Connection, Box<Handshake>>`
   -- consumes the handshake once `HandshakeEvent::HandshakeComplete`
   has been emitted; returns the original handshake (boxed,
@@ -378,6 +383,7 @@ enum HandshakeState {
     // Initiator path
     AwaitingStatus,                       // sent send_name, awaiting recv_status
     AwaitingAliveDecision,                // recv_status "alive"; paused for resolve_alive
+    AwaitingDynamicNameDecision,          // recv_status "named:"; paused for admission
     AwaitingChallenge,                    // status ok, awaiting recv_challenge
     AwaitingChallengeAck,                 // sent send_challenge_reply
     // Acceptor path
@@ -406,15 +412,11 @@ enum HandshakeState {
   0012 accepts creation=0). Negotiated
   flags are the bitwise AND of local and peer flags after
   `expand_mandatory_25_flag` (`dist_util.erl`).
-- `DynamicNameAssigned { name: NodeName, creation: u32 }`
-  -- the acceptor accepted a `DFLAG_NAME_ME` request and
-  assigned the local node a name (per the `'named:'` status
-  branch at `dist_util.erl`). Both acceptor-side reception
-  (emitting the `DynamicNameAssigned` event) and initiator-side
-  initiation are implemented: `Handshake::initiate` advertises
-  NAME_ME, sends creation 0, and on the `'named:'` response
-  adopts the acceptor-assigned name+creation into `self.local`
-  (`dist_util.erl:1041-1051`). See Currently implemented.
+- `DynamicNameProposed { name: NodeName, creation: u32 }`
+  -- the acceptor returned a concrete local identity for a
+  `DFLAG_NAME_ME` request. The pair is validated but not yet
+  adopted. The caller resolves it explicitly before any
+  challenge reply can be emitted; see `resolve_dynamic_name`.
 - `AuthFailed { stage: AuthStage }` -- authentication failed
   while computing or comparing the digest in
   `recv_challenge_reply` or `recv_challenge_ack`. The state

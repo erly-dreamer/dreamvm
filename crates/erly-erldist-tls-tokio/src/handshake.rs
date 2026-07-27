@@ -11,6 +11,7 @@
 //! Reference: `lib/kernel/src/inet_tls_dist.erl` (TLS dist),
 //! `lib/kernel/src/dist_util.erl` (dist handshake).
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -240,8 +241,8 @@ where
 
     let mut read_buf = vec![0u8; 4096];
 
-    // Set by DynamicNameAssigned when the acceptor assigns us a name/creation
-    // (DFLAG_NAME_ME path). OTP's dist_util.erl:recv_status handles "snamed:"
+    // Set after DynamicNameProposed is admitted (DFLAG_NAME_ME path).
+    // OTP's dist_util.erl:recv_status handles "snamed:"
     // at lines 1041-1050: updates HSData.this_node / this_creation and passes
     // the updated values to do_setnode. We mirror that here.
     let mut assigned_identity: Option<(NodeName, u32)> = None;
@@ -263,8 +264,8 @@ where
             });
         }
 
-        let events = handshake.feed_bytes(&read_buf[..n]);
-        for event in events {
+        let mut events: VecDeque<_> = handshake.feed_bytes(&read_buf[..n]).into();
+        while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
                     time::timeout(hs_timeout, stream.write_all(&bytes))
@@ -327,8 +328,20 @@ where
                         }
                     }
                 }
-                HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                HandshakeEvent::DynamicNameProposed { name, creation } => {
+                    if let Some(admit) = options.dynamic_name_admission.as_ref()
+                        && let Err(source) = admit(&name, creation)
+                    {
+                        let rejection_events = handshake.resolve_dynamic_name(false);
+                        debug_assert!(rejection_events.is_empty());
+                        return Err(TlsDistTokioError::DynamicNameRejected {
+                            name,
+                            creation,
+                            source,
+                        });
+                    }
                     assigned_identity = Some((name, creation));
+                    events.extend(handshake.resolve_dynamic_name(true));
                 }
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
@@ -449,8 +462,8 @@ where
             HandshakeEvent::StatusAlive { .. } => {
                 unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
-                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            HandshakeEvent::DynamicNameProposed { .. } => unreachable!(
+                "DynamicNameProposed is initiator-only; cannot fire on the acceptor path"
             ),
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
@@ -537,7 +550,7 @@ where
                 }
                 HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
                 HandshakeEvent::StatusAlive { .. }
-                | HandshakeEvent::DynamicNameAssigned { .. }
+                | HandshakeEvent::DynamicNameProposed { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::CookieEncodingError { .. }
@@ -726,6 +739,7 @@ pub(crate) fn accept_opts_as_connect_opts(
             require_ocsp_staple: false,
         },
         alive_resolution: AliveResolution::Decline,
+        dynamic_name_admission: None,
     }
 }
 

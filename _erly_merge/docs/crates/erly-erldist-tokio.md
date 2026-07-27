@@ -62,6 +62,7 @@ pub struct ConnectOptions {
     pub backpressure_warn_pct: u8,
     pub backpressure_recover_pct: u8,
     pub alive_resolution: AliveResolution,
+    pub dynamic_name_admission: Option<DynamicNameAdmission>,
 }
 
 pub enum AliveResolution { Decline, Replace }
@@ -76,6 +77,15 @@ pub type WaitPendingResolver = Arc<
 
 /// Assigns a concrete node identity to an inbound dynamic-name peer.
 pub type DynamicNameAssigner = Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
+
+/// Error returned by a dynamic local-name admission callback.
+pub type DynamicNameAdmissionError = Box<dyn Error + Send + Sync + 'static>;
+
+/// Admits the exact local identity proposed by a dynamic-name acceptor.
+pub type DynamicNameAdmission = Arc<
+    dyn Fn(&NodeName, u32) -> Result<(), DynamicNameAdmissionError>
+    + Send + Sync + 'static,
+>;
 
 pub async fn connect(
     local: &HandshakeIdentity,
@@ -266,6 +276,11 @@ pub enum DistTokioError {
     PeerStatusNotAllowed,
     HandshakeFrameTooLarge { len: usize, max: usize },
     ConnectionAliveDeclined,
+    DynamicNameRejected {
+        name: NodeName,
+        creation: u32,
+        source: DynamicNameAdmissionError,
+    },
     PeerAbortedAlive,
     BadAliveReply { got: Vec<u8> },
 }
@@ -300,6 +315,11 @@ pub enum DistTokioError {
 - Inbound dynamic-name assignment through `dynamic_name_assigner`;
   assigned names still pass through the accept predicate, and
   unset or rejected assignments return `not_allowed`.
+- Outbound dynamic-name admission through the synchronous,
+  nonblocking `dynamic_name_admission` callback. It runs after
+  `named:` validation and before a challenge reply. `None`
+  auto-accepts for compatibility; callback errors retain their
+  typed source in `DistTokioError::DynamicNameRejected`.
 - `health_check` for liveness probing.
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).

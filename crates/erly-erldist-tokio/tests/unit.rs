@@ -342,6 +342,153 @@ async fn acceptor_rejects_dynamic_name_without_assigner() {
 }
 
 #[tokio::test]
+async fn dynamic_name_admission_accepts_once_before_handshake_continues() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let assigned = NodeName::parse("assigned@127.0.0.1").expect("valid");
+    let creation = 77;
+    let acceptor = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        9,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let mut listener = bind_without_epmd(
+        &acceptor,
+        COOKIE,
+        "127.0.0.1:0".parse().expect("valid"),
+        AcceptOptions {
+            dynamic_name_assigner: Some(Arc::new({
+                let assigned = assigned.clone();
+                move |_| Some((assigned.clone(), creation))
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("bind");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let initiator = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let options = ConnectOptions {
+        dynamic_name_admission: Some(Arc::new({
+            let calls = Arc::clone(&calls);
+            let assigned = assigned.clone();
+            move |name, got_creation| {
+                assert_eq!(name, &assigned);
+                assert_eq!(got_creation, creation);
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })),
+        ..Default::default()
+    };
+    let listen_addr = listener.local_addr();
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(listen_addr, &initiator, &peer, COOKIE, &options),
+    );
+    let server = accepted.expect("accept");
+    let client = initiated.expect("connect");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.local_node_name(), &assigned);
+    assert_eq!(client.local_creation(), creation);
+    assert_eq!(server.peer().name, assigned);
+    drop((client, server));
+
+    let default_options = ConnectOptions::default();
+    let (accepted, initiated) = tokio::join!(
+        listener.accept(),
+        connect_at(listen_addr, &initiator, &peer, COOKIE, &default_options),
+    );
+    let _server = accepted.expect("accept with default admission");
+    let client = initiated.expect("None admission must auto-accept");
+    assert_eq!(client.local_node_name(), &assigned);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "None must not invoke the configured callback from an earlier connection"
+    );
+}
+
+#[derive(Debug)]
+struct AdmissionDenied;
+
+impl std::fmt::Display for AdmissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("test admission denied")
+    }
+}
+
+impl std::error::Error for AdmissionDenied {}
+
+#[tokio::test]
+async fn dynamic_name_admission_rejection_preserves_source_and_sends_no_reply() {
+    use std::sync::Arc;
+
+    let assigned = NodeName::parse("assigned@127.0.0.1").expect("valid");
+    let acceptor = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        9,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let mut listener = bind_without_epmd(
+        &acceptor,
+        COOKIE,
+        "127.0.0.1:0".parse().expect("valid"),
+        AcceptOptions {
+            dynamic_name_assigner: Some(Arc::new({
+                let assigned = assigned.clone();
+                move |_| Some((assigned.clone(), 77))
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("bind");
+    let initiator = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let options = ConnectOptions {
+        dynamic_name_admission: Some(Arc::new(|_, _| Err(Box::new(AdmissionDenied)))),
+        ..Default::default()
+    };
+    let listen_addr = listener.local_addr();
+
+    let (accepted, initiated) = tokio::join!(
+        listener.accept_with_timeout(Duration::from_secs(5)),
+        connect_at(listen_addr, &initiator, &peer, COOKIE, &options),
+    );
+    let source = match initiated.expect_err("admission must reject") {
+        DistTokioError::DynamicNameRejected { source, .. } => source,
+        other => panic!("expected DynamicNameRejected, got {other:?}"),
+    };
+    assert!(source.downcast_ref::<AdmissionDenied>().is_some());
+    assert!(
+        matches!(
+            accepted,
+            Err(DistTokioError::ClosedDuringHandshake {
+                reason: erly_erldist::CloseReason::Eof,
+            })
+        ),
+        "acceptor must see EOF before a challenge reply; got {accepted:?}"
+    );
+}
+
+#[tokio::test]
 async fn acceptor_eof_after_send_name_returns_closed_during_handshake() {
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),

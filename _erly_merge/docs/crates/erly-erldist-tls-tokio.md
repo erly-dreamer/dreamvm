@@ -62,6 +62,7 @@ pub struct TlsConnectOptions {
     pub backpressure_recover_pct: u8,
     pub tls: TlsConfig,               // layered mode enum + per-mode fields
     pub alive_resolution: AliveResolution, // Decline | Replace; mirrors dist_util.erl:1070-1077
+    pub dynamic_name_admission: Option<DynamicNameAdmission>,
 }
 
 /// Resolution policy for a simultaneous-connect `"alive"` status reply.
@@ -71,6 +72,10 @@ pub use erly_erldist_tokio::AliveResolution;
 /// `DFLAG_NAME_ME` initiator. Returns `Some((name, creation))` to accept or
 /// `None` to reject with `not_allowed`.
 pub use erly_erldist_tokio::DynamicNameAssigner;
+
+/// Synchronous, nonblocking admission for the exact local name and creation
+/// proposed by a dynamic-name acceptor. `None` auto-accepts.
+pub use erly_erldist_tokio::{DynamicNameAdmission, DynamicNameAdmissionError};
 
 /// TLS config for the initiator side (TlsClientMode enum).
 pub struct TlsConfig {
@@ -262,6 +267,11 @@ pub enum TlsDistTokioError {
     PeerStatusNotAllowed,
     HandshakeFrameTooLarge { len: usize, max: usize },
     ConnectionAliveDeclined,
+    DynamicNameRejected {
+        name: NodeName,
+        creation: u32,
+        source: DynamicNameAdmissionError,
+    },
     PeerAbortedAlive,
     BadAliveReply { got: Vec<u8> },
     DynamicPeerNameNotAllowed,
@@ -411,6 +421,9 @@ from a dedicated task.
       (insecure mode, ServerAuth, mTLS, check_ip rejection, dynamic naming,
       tick attribution, lifecycle events). OTP-live TLS integration deferred
       (see Deferred).
+- [x] Dynamic local-name admission runs before the challenge reply; acceptance,
+      source-preserving rejection, peer EOF, and `None` auto-accept are covered
+      through the in-process TLS pair.
 - [x] `check_ip` rejection integration test (see `unit.rs:check_ip_rejects_peer_outside_local_subnet`).
 
 ## Trust model

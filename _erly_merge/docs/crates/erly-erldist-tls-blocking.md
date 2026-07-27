@@ -230,6 +230,9 @@ A single call performs the full setup. Verified against
    *after* that succeeds builds the dist `HSData` against
    the resulting `SslSocket` for `dist_util:handshake_we_started`
    (lines 686-694). The adapter mirrors that order.
+   A validated dynamic local-name proposal is auto-accepted before
+   challenge processing, preserving the blocking API's existing behavior
+   while the shared sans-io core pauses for an explicit decision.
 4. **Additional verification (during TLS handshake).** If
    `options.tls.additional_verifier` is set, the adapter
    installs a custom `rustls::client::ServerCertVerifier` shim

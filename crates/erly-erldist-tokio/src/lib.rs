@@ -154,8 +154,8 @@ pub use listener::{
     AcceptedDistHandshake, DistListener, DistListenerNoEpmd, bind, bind_without_epmd,
 };
 pub use options::{
-    AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions, DynamicNameAssigner,
-    WaitPendingResolver,
+    AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions, DynamicNameAdmission,
+    DynamicNameAdmissionError, DynamicNameAssigner, WaitPendingResolver,
 };
 
 /// The plaintext TCP instantiation of [`DistConnection`].
