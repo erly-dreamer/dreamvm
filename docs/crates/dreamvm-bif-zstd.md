@@ -12,7 +12,7 @@ does all the orchestration (`context/2`, `codec_loop`, `finish_1`, `stream/2`,
 `load_nif` (in `dreamvm-interp`'s `runtime_code_loading.rs` already-loaded set)
 so `zstd.beam` commits, and the `-nifs([...])` local-call BIF intercept
 (`dreamvm-ir`'s lower pass, `NifStartBifIntercept`) routes the module's own local
-calls to the native bodies -- the `.so` never loads (ADR 0025: "NIF support" =
+calls to the native bodies. The `.so` never loads (ADR 0025: "NIF support" is
 the Erlang-visible contract satisfied by Rust).
 
 **Why the low-level leaves, not the high-level MFAs.** An earlier surface
@@ -26,7 +26,7 @@ introspection all work through one mechanism.
 The crate is the `crypto`/`dreamvm-bif-crypto` shape (a `BIF_REGISTRY` extended
 into the merged table by `dreamvm::build_bif_table`, plus inventory).
 
-## Surface (complete -- no `notsup` gaps)
+## Surface (complete; no `notsup` gaps)
 
 - **One-shot**: `compress/1,2`, `decompress/1,2` (run the beam's `codec_loop`
   over `compress_stream_nif`/`decompress_stream_nif`). Returns OTP's iolist.
@@ -38,7 +38,7 @@ into the merged table by `dreamvm::build_bif_table`, plus inventory).
   dict()}` compress/decompress parameter (`load_*_dictionary_nif` for a binary,
   `ref_*_dictionary_nif` for a prepared `cdict`/`ddict`, pinned alive on the
   context). Dictionary *training* is intentionally out of `m:zstd` (OTP exposes
-  none either -- the `zstd` CLI trains).
+  none either; the `zstd` CLI trains).
 - **Advanced params**: all `compress_parameters()` (`windowLog`, `strategy`,
   LDM, frame flags, ...) via `set_compress_parameter_nif`; `windowLogMax` via
   `set_decompress_parameter_nif`. Previously `notsup`, now supported.
@@ -54,8 +54,8 @@ Each `*_stream_nif` call compresses/decompresses at most one output-buffer chunk
 stream NIFs regular (flag 0). The `codec_loop` bytecode yields between calls
 under normal reduction accounting, so a large payload never monopolises a
 scheduler thread. This dissolves the "compression is unbounded CPU" concern the
-retired one-shot dirty kernel faced -- the chunked loop is the mechanism, no
-`spawn_blocking` offload needed. (The NIF-4 dirty-offload mechanism is still
+retired one-shot dirty kernel faced. The chunked loop is the mechanism, so no
+`spawn_blocking` offload is needed. (The NIF-4 dirty-offload mechanism is still
 exercised by the file BIFs; zstd no longer uses it.)
 
 ## Backend (ADR 0021 necessary-FFI)
@@ -64,13 +64,13 @@ libzstd via the safe `zstd_safe` wrappers (`experimental` feature, for the
 streaming/context/dict API + `ZSTD_getFrameHeader`), isolated to `backend.rs`.
 No mature pure-Rust zstd *encoder* exists (`ruzstd` is decode-only). Same FFI
 posture as `dreamvm-bif-crypto`'s `ring` (module-isolated), NOT ADR 0009
-perf-unsafe. One direct `zstd_sys` block -- `get_frame_header` -- reads a header
-struct out of a byte slice (`zstd_safe` does not wrap it); no context pointer, no
-aliasing. The crate's `Cargo.toml` inlines the workspace lint set with
-`unsafe_code = "deny"` (the workspace `forbid` cannot be locally overridden) and
-opens that one function with `#[allow(unsafe_code)]`, mirroring
-`dreamvm-bif-erlang`. libzstd (1.5.x) is the same library OTP bundles, so frames
-interoperate.
+perf-unsafe. One direct `zstd_sys` block, `get_frame_header`, reads a header
+struct out of a byte slice because `zstd_safe` does not wrap it. The operation
+uses no context pointer or aliasing. The crate's `Cargo.toml` inlines the
+workspace lint set with `unsafe_code = "deny"` (the workspace `forbid` cannot
+be locally overridden) and opens that one function with
+`#[allow(unsafe_code)]`, mirroring `dreamvm-bif-erlang`. libzstd (1.5.x) is the
+same library OTP bundles, so frames interoperate.
 
 ## Ownership (`not_on_controlling_process`)
 
@@ -85,20 +85,20 @@ ambient pid, so the guard is inert.
 
 Served from tracked set-values plus each parameter's fresh-context default
 (`compressionLevel` = 3, logs/LDM = 0, `strategy` = `default`, `windowLogMax` =
-27 -- all confirmed against OTP 29). Two deliberate matches to OTP's own
+27, all confirmed against OTP 29). Two deliberate matches to OTP's own
 behaviour:
 
 - **Boolean flags always read back `false`** (`checksumFlag`, `contentSizeFlag`,
   `dictIDFlag`, `enableLongDistanceMatching`), even right after being set `true`.
   OTP's `get_compress_parameter_nif` returns `res ? true : false` on
-  `ZSTD_CCtx_getParameter`'s success code (`0`), not the value -- so it is always
+  `ZSTD_CCtx_getParameter`'s success code (`0`), not the value, so it is always
   `false`. DREAM matches the pinned behavior. The likely OTP bug is
   [noted in the upstream register](../upstream-issues.md#otp-zstd-boolean-parameter-readback).
 - A query of an *unset* integer parameter that libzstd would silently clamp on a
-  future set returns the tracked/default value -- the one narrow case the tracked
-  model need not match a live `ZSTD_CCtx_getParameter`.
+  future set returns the tracked/default value. This is the one narrow case the
+  tracked model need not match a live `ZSTD_CCtx_getParameter`.
 
-## Differential (ADR 0008) -- a PRINCIPLED, KNOWN divergence
+## Differential (ADR 0008): a PRINCIPLED, KNOWN divergence
 
 zstd frames are non-canonical (libzstd's output varies by version / level /
 platform / whether the size is pledged), so compressed output is NOT

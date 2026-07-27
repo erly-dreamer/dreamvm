@@ -10,9 +10,10 @@ handling, key storage, and the `:ssl` API surface that `dreamvm-bif-ssl`
 builds on.
 
 The NIF surface (all three functions are in the `asn1rt_nif` Erlang module):
-- `asn1rt_nif:encode_per_complete/1` -- PER bit-stream packing.
-- `asn1rt_nif:decode_ber_tlv/1` -- BER TLV decode.
-- `asn1rt_nif:encode_ber_tlv/1` -- BER TLV encode.
+
+- `asn1rt_nif:encode_per_complete/1`: PER bit-stream packing.
+- `asn1rt_nif:decode_ber_tlv/1`: BER TLV decode.
+- `asn1rt_nif:encode_ber_tlv/1`: BER TLV encode.
 
 OTP source: `lib/asn1/src/asn1rt_nif.erl` (Erlang facade) and
 `lib/asn1/c_src/asn1_erl_nif.c` (C NIF implementation). OTP 29.0.1.
@@ -20,10 +21,10 @@ OTP source: `lib/asn1/src/asn1rt_nif.erl` (Erlang facade) and
 ## Backing-crate choice: hand-rolled codec
 
 No external ASN.1 library dependency. The OTP NIF output format is highly
-specific -- tags as unsigned integers with class bits shifted into the upper
-18 bits, values as either raw binaries (primitive) or Erlang lists of nested
-TLV tuples (constructed). Mapping from any existing Rust ASN.1 library back
-to that exact term shape would cost more code than implementing the codec
+specific: tags are unsigned integers with class bits shifted into the upper
+18 bits, and values are either raw binaries (primitive) or Erlang lists of
+nested TLV tuples (constructed). Mapping from any existing Rust ASN.1 library
+back to that exact term shape would cost more code than implementing the codec
 directly from the C NIF source, which is line-cited throughout.
 
 `asn1-rs` 0.7.1 is available in the cargo registry but would require a
@@ -69,11 +70,11 @@ ASN.1 compiler-generated Erlang modules when encoding.
   are not `asn1rt_nif` exports: schema-driven PER encode/decode runs as
   ordinary generated Erlang (the ASN.1 compiler's `*_per`/`asn1rt_per_*`
   output) that calls down to `encode_per_complete/1` for the final
-  bit-packing step -- the one PER NIF surface DREAM implements. There is no
-  NIF to add here; the schema-driven PER runtime already works as native
-  BEAM code over `encode_per_complete/1`. (An earlier note framed this as a
-  "no consumer in the v0.4 SSL path" deferral; that reason was misleading --
-  the target is moot, not deferred.)
+  bit-packing step. This is the one PER NIF surface DREAM implements. There
+  is no NIF to add here; the schema-driven PER runtime already works as native
+  BEAM code over `encode_per_complete/1`. An earlier note framed this as a
+  "no consumer in the v0.4 SSL path" deferral. That reason was misleading
+  because the target is moot, not deferred.
 
 - **Full ASN.1 schema compilation.** The OTP ASN.1 compiler generates
   Erlang modules from ASN.1 schemas; those generated modules call into

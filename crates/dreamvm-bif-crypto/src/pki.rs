@@ -2693,16 +2693,13 @@ fn decode_cert_deep(der: &[u8]) -> Result<Term, Exception> {
 /// term shape, the exact term OTP's `public_key:der_decode('OTPCertificate',
 /// Der)` produces (the bare ASN.1 record).
 ///
-/// This is the bare `der_decode('OTPCertificate', _)` entry. The TLS
-/// `verify_fun` seam uses the deep [`decode_otp_certificate_deep`] instead
-/// (the shape OTP's path validation hands the fun); this bare entry is the
-/// public `der_decode('OTPCertificate', _)` leaf.
-///
-/// This is the bare `der_decode('OTPCertificate', _)` shape, not the
-/// deeply-transformed `pkix_decode_cert(Der, otp)` shape (which deep-decodes
-/// the SPKI and the known extensions). The outer record structure, serial,
-/// issuer and subject RDNs, validity, and signature match; the SPKI stays a
-/// raw BIT STRING and extensions stay as raw `#'Extension'{}` open types.
+/// This is the public `der_decode('OTPCertificate', _)` leaf, not the
+/// deeply-transformed `pkix_decode_cert(Der, otp)` shape. The TLS `verify_fun`
+/// seam uses [`decode_otp_certificate_deep`] because OTP path validation hands
+/// the callback the deep shape. In this bare result, the outer record
+/// structure, serial, issuer and subject RDNs, validity, and signature match;
+/// the SPKI stays a raw BIT STRING and extensions stay as raw
+/// `#'Extension'{}` open types.
 ///
 /// # Errors
 ///
