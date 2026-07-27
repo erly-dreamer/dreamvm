@@ -11,7 +11,7 @@
 
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
-use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{NodeIdentityReservation, OffHeapTerm, VmIdentityDomain};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::LiveNodeIdentity;
@@ -67,20 +67,35 @@ impl HostOpSender {
     /// Background schedulers must use [`Self::new`] so work queued after an
     /// idle transition cannot wait for a polling backstop.
     pub fn without_wake(tx: std::sync::mpsc::Sender<HostOp>) -> Self {
-        Self::without_wake_on_node(
+        let identity_domain = VmIdentityDomain::new();
+        Self {
             tx,
-            NodeName::parse("nonode@nohost").expect("the default node name is valid"),
-        )
+            notify: None,
+            reply_scope: ReplyScope::from_domain(identity_domain.clone()),
+            live_node: LiveNodeIdentity::from_domain(identity_domain),
+        }
     }
 
     /// Wrap a channel for a synchronous driver with an explicit node name.
     ///
+    /// The isolated adapter selects and retains a collision-free creation for
+    /// that node. A real scheduler must instead share its existing VM identity
+    /// domain through [`Self::new`].
+    ///
     /// Background schedulers must use [`Self::new`] so work queued after an
     /// idle transition cannot wait for a polling backstop.
     pub fn without_wake_on_node(tx: std::sync::mpsc::Sender<HostOp>, live_node: NodeName) -> Self {
-        let identity_domain = dreamvm_term::VmIdentityDomain::with_wire_identity(
-            dreamvm_term::VmWireIdentity::new(live_node, 0),
-        );
+        let identity_domain = VmIdentityDomain::new();
+        let incarnation = identity_domain
+            .begin_distribution_incarnation()
+            .expect("a fresh synchronous-driver domain accepts one incarnation");
+        let mut reservation = NodeIdentityReservation::select(live_node, 0);
+        identity_domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("the selected synchronous-driver identity remains reserved");
+        // The synchronous test/driver adapter has no restart owner. Dropping
+        // its token deliberately leaves the selected identity fail-closed.
+        drop(incarnation);
         Self {
             tx,
             notify: None,

@@ -479,6 +479,15 @@ an external service. Membership declares a full mesh which is verified before
 startup returns. The facade does not add dynamic membership or periodic
 reconnect policy.
 
+Each distributed VM has a node name plus a creation number that distinguishes
+one running incarnation from an older run with the same name. DREAM chooses
+that creation during startup, keeps it consistent across inbound and outbound
+handshakes, and may advance it when another active VM or live distribution
+connection in the process retains the requested pair. Application code
+normally does not need to manage this number. This guard currently covers VM
+lifecycles and live connections. Independently decoded and retained pid, port,
+and reference values join it with the separate identity-provenance work.
+
 Clustered VMs still share one address space, allocator, native code image, and
 process-wide host facilities. Use separate OS processes or containers when
 crash, memory, or hostile-tenant isolation matters. A local cluster does not

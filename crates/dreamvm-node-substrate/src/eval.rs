@@ -25,8 +25,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_messaging::ReplyScope;
 use dreamvm_process::CompletionSender;
 use dreamvm_term::{
-    OffHeapTerm, Term as DreamTerm, VmIdentityDomain, VmWireIdentity, next_ref_counter,
-    ref_counter_words,
+    OffHeapTerm, Term as DreamTerm, VmIdentityDomain, next_ref_counter, ref_counter_words,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -54,14 +53,6 @@ pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
 pub struct LiveNodeIdentity(VmIdentityDomain);
 
 impl LiveNodeIdentity {
-    /// Start with the process table's current local-node identity.
-    #[must_use]
-    pub fn new(name: NodeName) -> Self {
-        Self(VmIdentityDomain::with_wire_identity(VmWireIdentity::new(
-            name, 0,
-        )))
-    }
-
     /// Observe an existing VM identity through the live-node vocabulary.
     #[doc(hidden)]
     #[must_use]
@@ -614,11 +605,16 @@ mod cancellation_guard_tests {
         let (cleanup, cleanup_rx) = std::sync::mpsc::channel();
         let node = Atom::from_utf8(b"guard@localhost").expect("valid node atom");
         let caller = Pid::new(node.clone(), 1, 0, 0);
-        let wire = VmWireIdentity::new(
+        let domain = VmIdentityDomain::new();
+        let incarnation = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = dreamvm_term::NodeIdentityReservation::select(
             NodeName::parse(node.as_str()).expect("valid node name"),
             caller.creation(),
         );
-        let domain = VmIdentityDomain::with_wire_identity(wire);
+        domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .unwrap();
+        drop(incarnation);
         let reply_scope = ReplyScope::from_domain(domain.clone());
         (
             EvalHandle::with_live_node(

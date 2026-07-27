@@ -175,6 +175,14 @@ another carrier still refers to it. Activation publishes the chosen
 collision-free state atomically with the lease; it never exposes the requested
 colliding creation transiently.
 
+The lifecycle and collision-registry stages are implemented for active and
+Terminal VM domains and for established distribution connections. Each
+`PeerConnection` retains one lease for its peer's exact pair, whether it is
+standalone or stored by a client, server, or node pool. The Internal/External
+wrapper stage remains separate: decoded pid, port, reference, and fun-creator
+values do not retain leases until that representation cut lands. This is an
+implementation boundary, not a relaxation of the final carrier list above.
+
 A new domain begins in the non-distributed state and projects
 `nonode@nohost`/creation `0`. The VM-wide distribution lifecycle may move it to
 `Distributed { node, creation }`, back to non-distributed after the old

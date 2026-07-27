@@ -25,6 +25,30 @@ pub enum DistError {
     #[error("TLS distribution connection error: {0}")]
     Tls(#[from] erly_erldist_tls_tokio::TlsDistTokioError),
 
+    /// A dynamic handshake completed without retaining its admitted identity.
+    ///
+    /// The erly adapter must invoke the admission callback before sending the
+    /// challenge reply. Reaching an established connection without that
+    /// reservation would make safe VM-domain adoption impossible.
+    #[error("dynamic distribution handshake completed without an identity reservation")]
+    DynamicNameAdmissionMissing,
+
+    /// A standalone dynamic client has no VM domain that can adopt its name.
+    ///
+    /// NameMe returns an exact local identity which must be committed before a
+    /// connection can become routable. The node coordinator supplies that
+    /// authority; standalone client maps deliberately reject this mode.
+    #[error("dynamic distribution requires a VM identity adoption owner")]
+    DynamicNameAdoptionOwnerRequired,
+
+    /// A NameMe connection was used before its assigned identity was adopted.
+    ///
+    /// The completed handshake remains quarantined until its exact
+    /// `(node, creation)` reservation is committed into a VM identity domain.
+    /// No send, poll, routing, or flush operation is permitted before then.
+    #[error("dynamic distribution connection is quarantined pending identity adoption")]
+    DynamicNameAdoptionPending,
+
     /// The TLS configuration (cert / key / CA PEM material) could not be loaded.
     ///
     /// Raised when a configured PEM file is missing, unreadable, or contains no

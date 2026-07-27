@@ -30,6 +30,10 @@
 //!    rejected if not issued for the target node.
 //! 5. **`tls_san_pin_matching_host_accepted`** (v0.6) -- cert has `127.0.0.1`
 //!    SAN DNS; the SAN check fires before the CN check and accepts the connection.
+//! 6. **`tls_dynamic_name_collision_rejects_before_challenge_reply`** -- a
+//!    dynamic-name initiator refuses a local node/creation pair that is already
+//!    live in this process. The TLS acceptor observes EOF before the challenge
+//!    reply and the existing identity remains retained.
 //!
 //! Tests 1-2 run a private in-process `epmd` ([`EpmdGuard`]); tests 3-5 use
 //! `node_name_pin` with `verify_node_name_pin` directly (pure cert logic, no
@@ -55,14 +59,97 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistError, DistServer, DistTlsConfig};
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid as DreamPid, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{
+    ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, Term, VmIdentityDomain,
+};
+use erly_symbols::{NodeName, Pid as ErlPid};
 
 mod common;
 use common::TlsCertFiles;
 use dreamvm_test_epmd::EpmdGuard;
 
 const COOKIE: &str = "tlsdistcookie";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_dynamic_name_collision_rejects_before_challenge_reply() {
+    use erly_erldist_tls_tokio::{
+        TlsAcceptOptions, TlsDistTokioError, bind_without_epmd,
+        tls_server_config_server_auth_from_pem_files,
+    };
+    use erly_erldist_tokio::{DFlags, HandshakeIdentity, HandshakeRole};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certs = TlsCertFiles::generate("dynamic-collision");
+    let assigned = NodeName::parse("tls-collision-assigned@127.0.0.1").unwrap();
+    let peer_node = NodeName::parse("tls-collision-assigner@127.0.0.1").unwrap();
+    let blocker = ExternalNodeLease::acquire(assigned.clone(), 102);
+    let peer_identity = HandshakeIdentity::new(
+        peer_node.clone(),
+        101,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let mut listener = bind_without_epmd(
+        &peer_identity,
+        COOKIE,
+        "127.0.0.1:0".parse().unwrap(),
+        TlsAcceptOptions {
+            tls: tls_server_config_server_auth_from_pem_files(&certs.cert_pem, &certs.key_pem)
+                .unwrap(),
+            dynamic_name_assigner: Some(Arc::new({
+                let assigned = assigned.clone();
+                move |_| Some((assigned.clone(), 102))
+            })),
+            ..TlsAcceptOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr();
+    let client = DistClient::dynamic("127.0.0.1", COOKIE, Arc::new(AtomTable::default()))
+        .unwrap()
+        .with_tls(DistTlsConfig::server_auth(
+            &certs.cert_pem,
+            &certs.key_pem,
+            &certs.ca_pem,
+        ));
+    let identity_domain = VmIdentityDomain::new();
+    let owner = identity_domain.begin_distribution_incarnation().unwrap();
+
+    let (accepted, connected) = tokio::join!(
+        listener.accept_with_timeout(Duration::from_secs(5)),
+        client.connect_peer_at_for_adoption(&peer_node, address, &owner),
+    );
+    match connected {
+        Err(DistError::Tls(TlsDistTokioError::DynamicNameRejected {
+            name,
+            creation,
+            source,
+        })) => {
+            assert_eq!(name, assigned);
+            assert_eq!(creation, 102);
+            assert!(
+                source
+                    .downcast_ref::<dreamvm_term::NodeIdentityCollision>()
+                    .is_some()
+            );
+        }
+        Ok(_) => panic!("the live pair must reject TLS admission"),
+        Err(other) => panic!("expected a TLS dynamic-name collision, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            accepted,
+            Err(TlsDistTokioError::Read(ref source))
+                if source.kind() == std::io::ErrorKind::UnexpectedEof
+        ),
+        "the TLS acceptor must see EOF before a challenge reply; got {accepted:?}"
+    );
+    assert!(NodeIdentityReservation::exact(assigned.clone(), 102).is_err());
+
+    drop(blocker);
+    assert!(NodeIdentityReservation::exact(assigned, 102).is_ok());
+}
 
 /// Start a private in-process epmd, returning the guard + its address.
 fn start_epmd() -> (EpmdGuard, SocketAddr) {
@@ -153,7 +240,7 @@ async fn tls_mutual_auth_roundtrip() {
         "the registered TLS listener must advertise the pre-accept final creation"
     );
     assert!(
-        peer.conn.is_tls(),
+        peer.is_tls(),
         "the initiator's established connection must be TLS-protected"
     );
 
@@ -183,7 +270,7 @@ async fn tls_mutual_auth_roundtrip() {
         "routed SEND lands in the mailbox"
     );
 
-    let _ = peer.conn.close().await;
+    let _ = peer.close().await;
 }
 
 /// A peer whose client cert is signed by a different CA is rejected at the TLS
@@ -352,7 +439,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
 
     let (_client, mut peer) = dialer.await.expect("dialer task must not panic");
     assert!(
-        peer.conn.is_tls(),
+        peer.is_tls(),
         "the initiator's established connection must be TLS-protected"
     );
 
@@ -398,7 +485,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     // The residual is genuinely queued in the rustls-backed write buffer (visible
     // to +zdbbl), not silently buffered inside rustls.
     assert!(
-        peer.conn.pending_write_bytes() > 0,
+        peer.pending_write_bytes() > 0,
         "a stalled TLS peer must hold a residual outbound queue for +zdbbl to see"
     );
 
@@ -442,10 +529,10 @@ async fn tls_busy_dist_port_parks_then_resumes() {
         resumed,
         "once the acceptor drains the TLS peer below +zdbbl/2 the backstop must record a resume \
          (final pending={} bytes)",
-        peer.conn.pending_write_bytes()
+        peer.pending_write_bytes()
     );
 
-    let _ = peer.conn.close().await;
+    let _ = peer.close().await;
 }
 
 // ---------------------------------------------------------------------------

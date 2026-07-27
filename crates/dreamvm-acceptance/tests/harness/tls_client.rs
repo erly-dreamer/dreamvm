@@ -82,7 +82,7 @@ pub async fn dist_tls_handshake_ok(
         for i in 0..8u32 {
             match client.connect_peer(&peer_name).await {
                 Ok(peer) => {
-                    let _ = peer.conn.close().await;
+                    let _ = peer.close().await;
                     return true;
                 }
                 Err(e) => {

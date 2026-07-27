@@ -7024,9 +7024,14 @@ mod tests {
             .vm_identity_domain()
             .begin_distribution_incarnation()
             .unwrap();
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            wire.node().clone(),
+            wire.creation(),
+        )
+        .unwrap();
         primary
             .vm_identity_domain()
-            .activate_distribution(&incarnation, wire.clone())
+            .activate_distribution(&incarnation, &mut reservation)
             .unwrap();
 
         for (label, domain) in [
@@ -7080,16 +7085,26 @@ mod tests {
         );
 
         let first_incarnation = retained.begin_distribution_incarnation().unwrap();
+        let mut first_reservation = dreamvm_term::NodeIdentityReservation::exact(
+            first.node().clone(),
+            first.creation(),
+        )
+        .unwrap();
         retained
-            .activate_distribution(&first_incarnation, first)
+            .activate_distribution(&first_incarnation, &mut first_reservation)
             .unwrap();
         drop(primary);
         retained
             .finish_distribution_stop(first_incarnation)
             .unwrap();
         let second_incarnation = retained.begin_distribution_incarnation().unwrap();
+        let mut second_reservation = dreamvm_term::NodeIdentityReservation::exact(
+            second.node().clone(),
+            second.creation(),
+        )
+        .unwrap();
         retained
-            .activate_distribution(&second_incarnation, second.clone())
+            .activate_distribution(&second_incarnation, &mut second_reservation)
             .unwrap();
 
         drop(sibling);

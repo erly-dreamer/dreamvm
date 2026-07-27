@@ -131,6 +131,15 @@ The unnamed CLI's on-demand owner returns it to
 `nonode@nohost`/creation `0` on `net_kernel:stop/0`, and a later start reserves
 and publishes the next complete incarnation.
 
+Distribution activation participates in one process-wide exact
+`(node name, creation)` registry. Static activation raises requested creations
+below `4` to `4` and advances past retained pairs, matching OTP's `setnode`
+rule. Dynamic NameMe activation cannot change the peer's proposal, so it
+reserves that exact pair or rejects the handshake. An uncommitted reservation
+rolls back on drop. An active domain retains the committed pair, and a
+distributed Terminal domain keeps it retained while any domain handle can
+still project that final identity.
+
 Schedulers jointly retain a small runtime-owner token.
 All acquisitions for one domain join the same runtime-owner group, so an
 independently requested handle cannot terminalize the VM ahead of another.
@@ -140,9 +149,9 @@ readable through retained handles. A standalone node owns the same kind of
 token when it is not attached to a scheduler-backed VM. The canonical
 non-distributed projection is cached, so the lock-free read path does not parse
 or allocate `nonode@nohost` per observation. Pid/port/ref
-provenance, exact-current classification, routing, codec normalization, and
-live-creation collision leases remain later ADR 0040 slices; this lifecycle
-cut does not change `Term` or boxed-payload layout.
+provenance, exact-current classification, routing, and codec normalization
+remain later ADR 0040 slices. The lifecycle and collision registry do not
+change `Term` or boxed-payload layout.
 
 Both ordinary and magic references project through the reference variant.
 Legacy `ResourceRef` values keep a separate representation because they have

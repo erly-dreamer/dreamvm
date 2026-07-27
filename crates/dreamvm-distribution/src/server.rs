@@ -672,4 +672,51 @@ mod tests {
         let server = server.with_net_ticktime(std::time::Duration::from_secs(7));
         assert_eq!(server.net_ticktime, std::time::Duration::from_secs(7));
     }
+
+    #[tokio::test]
+    async fn standalone_server_releases_accepted_peer_identity_on_drop() {
+        use dreamvm_term::NodeIdentityReservation;
+        use erly_erldist_tokio::{ConnectOptions, DFlags, connect_at};
+
+        const COOKIE: &str = "server-peer-lease";
+        let server_name = NodeName::parse("lease-acceptor@127.0.0.1").unwrap();
+        let client_name = NodeName::parse("lease-initiator@127.0.0.1").unwrap();
+        let mut server =
+            DistServer::new(server_name.as_str(), COOKIE, Arc::new(AtomTable::default())).unwrap();
+        let mut listener = server
+            .bind_without_epmd("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], listener.epmd_registered_port()));
+        let dial = tokio::spawn({
+            let server_name = server_name.clone();
+            let client_name = client_name.clone();
+            async move {
+                let identity = HandshakeIdentity::new(
+                    client_name,
+                    132,
+                    HandshakeRole::Initiator,
+                    DFlags::default(),
+                );
+                connect_at(
+                    address,
+                    &identity,
+                    &server_name,
+                    COOKIE,
+                    &ConnectOptions::default(),
+                )
+                .await
+                .unwrap()
+            }
+        });
+
+        let accepted = server.accept_one(&mut listener).await.unwrap();
+        let client_connection = dial.await.unwrap();
+        assert_eq!(accepted, client_name);
+        assert!(NodeIdentityReservation::exact(client_name.clone(), 132).is_err());
+
+        drop(server);
+        assert!(NodeIdentityReservation::exact(client_name, 132).is_ok());
+        drop(client_connection);
+    }
 }

@@ -31,8 +31,8 @@ use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
 use dreamvm_term::{
-    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, VmIdentityDomain,
-    VmIdentityIncarnationToken, VmIdentityRuntimeOwner, VmWireIdentity,
+    NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, VmIdentityDomain,
+    VmIdentityIncarnationToken, VmIdentityRuntimeOwner,
 };
 use erly_erldist_tokio::MonitorTarget;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -621,15 +621,17 @@ pub struct DreamNode {
     /// `ERL_DIST_PORT` bypass never consult it.
     native_callback: Option<NativeCallbackHandle>,
 
-    /// The creation a custom `epmd_module`'s `register_node/3` assigned this
-    /// incarnation, adopted at `listen`. `None` on the default `erl_epmd` /
-    /// `ERL_DIST_PORT` paths (those source the creation from the listener).
+    /// The final collision-free creation selected after a custom
+    /// `epmd_module`'s `register_node/3` proposed this incarnation's starting
+    /// value. `None` on the default `erl_epmd` / `ERL_DIST_PORT` paths (those
+    /// retain the finalized creation on the listener).
     ///
-    /// When `Some`, it is the authoritative creation DREAM reports for this node
-    /// (`node_creation`) and stamps onto locally-minted pids/refs via
-    /// `registered_identity` + the dialer -- mirroring OTP's
-    /// `net_kernel:set_node(Node, Creation)` adopting the `register_node/3`
-    /// creation.
+    /// When `Some`, it is the authoritative creation DREAM reports through
+    /// [`Self::node_creation`] and stamps onto locally-minted pids/refs through
+    /// `registered_identity` and the dialer. The callback result is a requested
+    /// creation, not necessarily the final value: values below `4` are clamped
+    /// and an exact pair already live in this process advances to the next free
+    /// creation before any listener or identity owner becomes observable.
     epmd_module_creation: Option<u32>,
 
     /// Per-peer-node last-seen creation counter (cross-node creation history).
@@ -1351,8 +1353,9 @@ impl DreamNode {
             server.bind(listen_addr).await?
         };
 
-        let creation = listener.creation();
-        self.install_bound_listener(server, listener, creation, incarnation)
+        let reservation =
+            NodeIdentityReservation::select(self.local_name.clone(), listener.creation());
+        self.install_bound_listener(server, listener, reservation, incarnation)
     }
 
     /// Publish one fully finalized listener identity to the node coordinator.
@@ -1364,17 +1367,16 @@ impl DreamNode {
         &mut self,
         server: DistServer,
         mut listener: DistListenerHandle,
-        final_creation: u32,
+        mut reservation: NodeIdentityReservation,
         incarnation: VmIdentityIncarnationToken,
     ) -> Result<u16, NodeCoordError> {
+        let final_creation = reservation.wire_identity().creation();
         // This is the static activation commit point. The complete domain
         // snapshot becomes visible before the finalized listener can be
         // detached or accept a peer, and every operation after the transition
         // is an infallible field publication.
-        self.identity_domain.activate_distribution(
-            &incarnation,
-            VmWireIdentity::new(self.local_name.clone(), final_creation),
-        )?;
+        self.identity_domain
+            .activate_distribution(&incarnation, &mut reservation)?;
         listener.set_creation(final_creation);
         self.dialer.set_creation(final_creation);
         self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, final_creation));
@@ -1396,11 +1398,12 @@ impl DreamNode {
     #[cfg(test)]
     pub(crate) fn complete_transport_activation_for_test(&mut self) -> Result<(), NodeCoordError> {
         let incarnation = self.identity_domain.begin_distribution_incarnation()?;
-        let final_creation = self.dialer.local_creation();
-        self.identity_domain.activate_distribution(
-            &incarnation,
-            VmWireIdentity::new(self.local_name.clone(), final_creation),
-        )?;
+        let mut reservation =
+            NodeIdentityReservation::select(self.local_name.clone(), self.dialer.local_creation());
+        let final_creation = reservation.wire_identity().creation();
+        self.identity_domain
+            .activate_distribution(&incarnation, &mut reservation)?;
+        self.dialer.set_creation(final_creation);
         self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, final_creation));
         self.identity_incarnation = Some(incarnation);
         Ok(())
@@ -1546,11 +1549,14 @@ impl DreamNode {
             }
         })?;
 
-        // Preserve the custom registrar's assigned value for `node_creation`,
-        // then publish it through the same pre-accept finalization path used by
-        // the default EPMD and fixed-port modes.
-        let port = self.install_bound_listener(server, listener, creation, incarnation)?;
-        self.epmd_module_creation = Some(creation);
+        // Treat the custom registrar's value as the requested starting
+        // creation. Select a collision-free final value, then publish that one
+        // through the same pre-accept finalization path used by the default EPMD
+        // and fixed-port modes.
+        let reservation = NodeIdentityReservation::select(self.local_name.clone(), creation);
+        let final_creation = reservation.wire_identity().creation();
+        let port = self.install_bound_listener(server, listener, reservation, incarnation)?;
+        self.epmd_module_creation = Some(final_creation);
         Ok(port)
     }
 
@@ -1614,16 +1620,20 @@ impl DreamNode {
         };
 
         let peer_addr = SocketAddr::new(ip, port);
-        let conn = self
-            .dialer
-            .connect_peer_at(peer_node, peer_addr)
-            .await
-            .map_err(|e| NodeCoordError::ConnectFailed {
-                peer: peer_node.clone(),
-                reason: e.to_string(),
-            })?;
+        let connected = match incarnation.as_ref() {
+            Some(owner) => {
+                self.dialer
+                    .connect_peer_at_for_adoption(peer_node, peer_addr, owner)
+                    .await
+            }
+            None => self.dialer.connect_peer_at(peer_node, peer_addr).await,
+        };
+        let mut conn = connected.map_err(|e| NodeCoordError::ConnectFailed {
+            peer: peer_node.clone(),
+            reason: e.to_string(),
+        })?;
 
-        self.adopt_dynamic_identity(&conn, incarnation)?;
+        self.adopt_dynamic_identity(&mut conn, incarnation)?;
 
         if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
@@ -1673,14 +1683,16 @@ impl DreamNode {
         self.listener.as_ref().map(|l| l.epmd_registered_port())
     }
 
-    /// The node's creation, as assigned by EPMD at `listen` time.
+    /// The node's final collision-free creation for this distributed incarnation.
     ///
-    /// Once the node has registered (via [`listen`](Self::listen)), this returns
-    /// the creation EPMD handed back in the `ALIVE2_X_RESP`, which erly's `bind`
-    /// adopted into the handshake identity (so accepted connections advertise
-    /// it). Before registration -- or on a node that never calls `listen` -- this
-    /// returns `0`, matching how OTP reports a non-distributed node
-    /// (`nonode@nohost` has creation `0`).
+    /// EPMD, a custom `epmd_module`, or a dynamic naming peer supplies the
+    /// requested creation. Before DREAM publishes the node, the process-wide
+    /// identity registry clamps reserved values below `4` and advances past an
+    /// exact `(node, creation)` pair already live in this process. This method
+    /// reports the selected final value used consistently by the listener,
+    /// dialer, identity domain, and locally-minted wire terms. Before
+    /// registration -- or on a node that never starts distribution -- it
+    /// returns `0`, matching OTP's `nonode@nohost`.
     ///
     /// This is the value DREAM must resolve onto locally-minted pids/ports/refs
     /// at wire-encode time so a peer can tell a reference from this incarnation
@@ -1692,14 +1704,15 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `net_kernel`'s `set_node(Node, Creation)` -> `erlang:setnode(Node, Creation)`
-    /// adopts the EPMD `register_node/3` creation as the node's own; a node
-    /// with no distribution reports creation `0` (`erts_this_node` init).
+    /// OTP's `erts_set_this_node` clamps the requested creation to the dynamic
+    /// creation range and increments it while an exact node/creation carrier is
+    /// still alive before `net_kernel` publishes the incarnation. A node with
+    /// no distribution reports creation `0` (`erts_this_node` initialization).
     pub fn node_creation(&self) -> u32 {
-        // A custom `epmd_module`'s `register_node/3` assigns the creation (adopted
-        // at `listen`, OTP `net_kernel:set_node/2`); it is authoritative over the
-        // listener's bind-time placeholder. The default `erl_epmd` / `ERL_DIST_PORT`
-        // paths leave `epmd_module_creation` `None` and read the listener.
+        // A custom `epmd_module` supplies the requested creation; the finalized
+        // collision-free value is authoritative over the listener's bind-time
+        // placeholder. Default `erl_epmd` / `ERL_DIST_PORT` paths retain their
+        // finalized value directly on the listener.
         if let Some(creation) = self.epmd_module_creation {
             return creation;
         }
@@ -2288,7 +2301,7 @@ impl DreamNode {
 
         // ERL_DIST_PORT mode: skip EPMD and connect directly to peer_host:port.
         // Standard mode: EPMD port_please lookup + TCP connect.
-        let conn = match self.erl_dist_port {
+        let connected = match self.erl_dist_port {
             Some(fixed_port) => {
                 // Parse the host from the peer node name (`name@host`).
                 let peer_host = peer_node.host();
@@ -2309,16 +2322,30 @@ impl DreamNode {
                                 std::net::SocketAddr::from(([127, 0, 0, 1], fixed_port))
                             })
                     });
-                self.dialer.connect_peer_at(peer_node, peer_addr).await
+                match incarnation.as_ref() {
+                    Some(owner) => {
+                        self.dialer
+                            .connect_peer_at_for_adoption(peer_node, peer_addr, owner)
+                            .await
+                    }
+                    None => self.dialer.connect_peer_at(peer_node, peer_addr).await,
+                }
             }
-            None => self.dialer.connect_peer(peer_node).await,
-        }
-        .map_err(|e| NodeCoordError::ConnectFailed {
+            None => match incarnation.as_ref() {
+                Some(owner) => {
+                    self.dialer
+                        .connect_peer_for_adoption(peer_node, owner)
+                        .await
+                }
+                None => self.dialer.connect_peer(peer_node).await,
+            },
+        };
+        let mut conn = connected.map_err(|e| NodeCoordError::ConnectFailed {
             peer: peer_node.clone(),
             reason: e.to_string(),
         })?;
 
-        self.adopt_dynamic_identity(&conn, incarnation)?;
+        self.adopt_dynamic_identity(&mut conn, incarnation)?;
 
         if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
@@ -2333,7 +2360,7 @@ impl DreamNode {
     /// Adopt the local identity returned by the naming peer.
     fn adopt_dynamic_identity(
         &mut self,
-        conn: &PeerConnection,
+        conn: &mut PeerConnection,
         incarnation: Option<VmIdentityIncarnationToken>,
     ) -> Result<(), NodeCoordError> {
         if !self.dynamic_name || self.registered_identity.is_some() {
@@ -2345,7 +2372,7 @@ impl DreamNode {
             .local_node
             .as_ref()
             .ok_or_else(|| NodeCoordError::ConnectFailed {
-                peer: conn.conn.peer_name(),
+                peer: conn.peer_name(),
                 reason: "handshake did not return a local node name".to_owned(),
             })?;
         let assigned =
@@ -2353,16 +2380,26 @@ impl DreamNode {
                 name: local_atom.as_str().to_owned(),
                 reason: e.to_string(),
             })?;
-        // The erly NameMe handshake is the irreversible assignment in A0. It
-        // has already sent this exact name/creation to the peer; adopt that
-        // immutable result before the connection enters the pool, can route,
-        // or becomes visible to BEAM-side observers. ADR 0040's later
-        // collision slice will add the pre-challenge selection seam rather
-        // than mutating this value after the handshake.
-        self.identity_domain.activate_distribution(
-            &incarnation,
-            VmWireIdentity::new(assigned.clone(), conn.local_creation),
-        )?;
+        let selected =
+            conn.pending_local_identity()
+                .ok_or_else(|| NodeCoordError::ConnectFailed {
+                    peer: conn.peer_name(),
+                    reason: "dynamic handshake did not retain its admitted local identity"
+                        .to_owned(),
+                })?;
+        if selected.node() != &assigned || selected.creation() != conn.local_creation {
+            return Err(NodeCoordError::ConnectFailed {
+                peer: conn.peer_name(),
+                reason: "dynamic handshake identity and retained admission diverged".to_owned(),
+            });
+        }
+        // The admission callback reserved this exact immutable wire result
+        // before the challenge reply. Commit it before the connection enters
+        // the pool, can route, or becomes visible to BEAM-side observers.
+        let activated = conn
+            .activate_pending_local_identity(&self.identity_domain, &incarnation)?
+            .expect("the pending identity inspected above remains attached until activation");
+        debug_assert_eq!(activated, selected);
         self.local_name = assigned.clone();
         self.registered_identity = Some(LocalNodeIdentity::new(&assigned, conn.local_creation));
         self.dialer
@@ -3048,7 +3085,7 @@ impl DreamNode {
     /// fires the `noconnection` fan-out C BEAM delivers.
     pub async fn disconnect(&mut self, peer_node: &NodeName) {
         if let Some(peer) = self.pool.remove(peer_node) {
-            let _ = peer.conn.conn.close().await;
+            let _ = peer.conn.close().await;
         }
     }
 
@@ -3100,7 +3137,7 @@ impl DreamNode {
         // subscriber info-field differs.
         self.emit_nodedown_event(peer_node, DistInboxNodeDownCause::Disconnect, inbox);
         if let Some(peer) = self.pool.remove(peer_node) {
-            let _ = peer.conn.conn.close().await;
+            let _ = peer.conn.close().await;
         }
     }
 
@@ -3621,15 +3658,9 @@ impl DreamNode {
                     Some(id) => id.resolve_ref(ref_),
                     None => ref_,
                 };
-                use erly_erldist_tokio::DistMessage;
                 if let Err(e) = peer
                     .conn
-                    .conn
-                    .send(DistMessage::DemonitorP {
-                        from: wire_watcher,
-                        to: target,
-                        ref_: wire_ref,
-                    })
+                    .send_resolved_demonitor_p(wire_watcher, target, wire_ref)
                     .await
                     && first_error.is_none()
                 {
@@ -4279,7 +4310,10 @@ mod tests {
     use dreamvm_process::{
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
-    use dreamvm_term::{ReprView, VmIdentityDomain, VmIdentityLifecycleError};
+    use dreamvm_term::{
+        ExternalNodeLease, NodeIdentityReservation, ReprView, VmIdentityDomain,
+        VmIdentityLifecycleError,
+    };
     use erly_etf::Term as EtfTerm;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
@@ -4312,6 +4346,153 @@ mod tests {
             node.listen(SocketAddr::from(([127, 0, 0, 1], 0))).await,
             Err(NodeCoordError::DynamicNodeCannotListen)
         ));
+    }
+
+    #[tokio::test]
+    async fn dynamic_name_connect_commits_before_identity_and_pool_publication() {
+        use erly_erldist_tokio::{
+            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+        };
+
+        const COOKIE: &str = "dynamic-node-adoption";
+        let assigned = node_name("assigned-dream@127.0.0.1");
+        let peer_node = node_name("name-assigner@127.0.0.1");
+        let peer_identity = HandshakeIdentity::new(
+            peer_node.clone(),
+            141,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &peer_identity,
+            COOKIE,
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions {
+                dynamic_name_assigner: Some(Arc::new({
+                    let assigned = assigned.clone();
+                    move |_| Some((assigned.clone(), 142))
+                })),
+                ..AcceptOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let port = listener.local_addr().port();
+        let mut node = DreamNode::start_dynamic("127.0.0.1", COOKIE, atom_table())
+            .unwrap()
+            .with_erl_dist_port(Some(port));
+
+        let (accepted, connected) = tokio::join!(listener.accept(), node.connect(&peer_node));
+        let accepted = accepted.unwrap();
+        connected.unwrap();
+
+        assert_eq!(node.local_name(), &assigned);
+        assert_eq!(node.node_creation(), 142);
+        let resolved = node
+            .registered_identity
+            .as_ref()
+            .expect("dynamic adoption publishes a registered identity")
+            .resolve(EtfTerm::Pid(ErlPid::new(
+                Atom::known("nonode@nohost"),
+                1,
+                0,
+                0,
+            )));
+        let EtfTerm::Pid(ref resolved) = resolved else {
+            panic!("pid identity resolution changed the term kind");
+        };
+        assert_eq!(resolved.node().as_str(), assigned.as_str());
+        assert_eq!(resolved.creation(), 142);
+        assert_eq!(node.dialer.local_node_name(), &assigned);
+        assert_eq!(node.dialer.local_creation(), 142);
+        assert!(!node.dialer.requests_dynamic_name());
+        assert_eq!(
+            node.identity_domain.wire_identity(),
+            dreamvm_term::VmWireIdentity::new(assigned.clone(), 142)
+        );
+        assert!(node.pool.contains_key(&peer_node));
+        assert_eq!(node.connection_count(), 1);
+        assert!(NodeIdentityReservation::exact(assigned, 142).is_err());
+
+        drop(accepted);
+    }
+
+    #[tokio::test]
+    async fn dynamic_name_commit_race_leaves_every_public_owner_unnamed() {
+        use erly_erldist_tokio::{
+            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+        };
+
+        const COOKIE: &str = "dynamic-node-commit-race";
+        let assigned = node_name("raced-dream@127.0.0.1");
+        let peer_node = node_name("race-assigner@127.0.0.1");
+        let peer_identity = HandshakeIdentity::new(
+            peer_node.clone(),
+            151,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &peer_identity,
+            COOKIE,
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions {
+                dynamic_name_assigner: Some(Arc::new({
+                    let assigned = assigned.clone();
+                    move |_| Some((assigned.clone(), 152))
+                })),
+                ..AcceptOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr();
+        let mut node = DreamNode::start_dynamic("127.0.0.1", COOKIE, atom_table()).unwrap();
+        let incarnation = node
+            .identity_domain
+            .begin_distribution_incarnation()
+            .unwrap();
+        let (accepted, connected) = tokio::join!(
+            listener.accept(),
+            node.dialer
+                .connect_peer_at_for_adoption(&peer_node, address, &incarnation),
+        );
+        let accepted = accepted.unwrap();
+        let mut conn = connected.unwrap();
+        let blocker = ExternalNodeLease::acquire(assigned.clone(), 152);
+
+        assert!(matches!(
+            node.adopt_dynamic_identity(&mut conn, Some(incarnation)),
+            Err(NodeCoordError::IdentityLifecycle(
+                VmIdentityLifecycleError::IdentityCollision {
+                    ref node,
+                    creation: 152,
+                }
+            )) if node == &assigned
+        ));
+        assert_eq!(node.local_name().as_str(), "undefined@127.0.0.1");
+        assert_eq!(node.node_creation(), 0);
+        assert!(node.registered_identity.is_none());
+        assert_eq!(
+            node.dialer.local_node_name().as_str(),
+            "undefined@127.0.0.1"
+        );
+        assert_eq!(node.dialer.local_creation(), 0);
+        assert!(node.dialer.requests_dynamic_name());
+        assert_eq!(
+            node.identity_domain.wire_identity(),
+            dreamvm_term::VmWireIdentity::new(node_name("nonode@nohost"), 0)
+        );
+        assert!(node.pool.is_empty());
+        assert_eq!(node.connection_count(), 0);
+        assert!(matches!(
+            conn.backstop_flush(),
+            Err(dreamvm_distribution::DistError::DynamicNameAdoptionPending)
+        ));
+
+        drop(conn);
+        drop(blocker);
+        drop(accepted);
     }
 
     fn dream_node(at: &Arc<AtomTable>) -> DreamNode {
@@ -4498,6 +4679,24 @@ mod tests {
             .expect("fixed-port listener");
 
         assert_bound_identity_alignment(&node);
+    }
+
+    #[tokio::test]
+    async fn fixed_port_listen_clamps_and_advances_past_a_live_identity() {
+        let at = atom_table();
+        let local_name = node_name("dream_collision@localhost");
+        let blocker = ExternalNodeLease::acquire(local_name.clone(), 4);
+        let mut node = DreamNode::start(local_name, "testcookie", at)
+            .unwrap()
+            .with_erl_dist_port(Some(0));
+
+        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("fixed-port listener");
+
+        assert_eq!(node.node_creation(), 5);
+        assert_bound_identity_alignment(&node);
+        drop(blocker);
     }
 
     #[tokio::test]
@@ -4824,6 +5023,49 @@ mod tests {
         let mut node = dream_node(&at);
         node.disconnect(&node_name("never_connected@host")).await;
         assert_eq!(node.connection_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_the_peer_identity_owned_by_the_pool_entry() {
+        use erly_erldist_tokio::{
+            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+        };
+
+        const COOKIE: &str = "pool-peer-identity";
+        let peer_node = node_name("pool-lease-peer@127.0.0.1");
+        let peer_identity = HandshakeIdentity::new(
+            peer_node.clone(),
+            112,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &peer_identity,
+            COOKIE,
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .unwrap();
+        let port = listener.local_addr().port();
+        let mut node = DreamNode::start(
+            node_name("pool-lease-client@127.0.0.1"),
+            COOKIE,
+            atom_table(),
+        )
+        .unwrap()
+        .with_erl_dist_port(Some(port));
+
+        let (accepted, connected) = tokio::join!(listener.accept(), node.connect(&peer_node));
+        let peer_connection = accepted.unwrap();
+        connected.unwrap();
+        assert_eq!(node.connection_count(), 1);
+        assert!(NodeIdentityReservation::exact(peer_node.clone(), 112).is_err());
+
+        node.disconnect(&peer_node).await;
+        assert_eq!(node.connection_count(), 0);
+        assert!(NodeIdentityReservation::exact(peer_node, 112).is_ok());
+        drop(peer_connection);
     }
 
     /// `disconnect_and_fanout` on a peer that is not in the pool is a no-op:

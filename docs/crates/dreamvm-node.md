@@ -262,10 +262,18 @@ address, primarily for a private EPMD instance or test environment.
 peer assigns its name and creation through OTP's NameMe handshake. Dynamic
 nodes cannot listen or register with EPMD. The mode is primarily the building
 block for an unnamed `erl -remsh` client. The handshake result is irreversible:
-the coordinator commits that exact returned name and creation to the VM domain
-before inserting the connection into its pool or making it routable. The later
-ADR 0040 collision slice must therefore select any replacement creation before
-the handshake challenge, not mutate an established connection afterward.
+the initiator reserves that exact returned name and creation before its
+challenge reply, and the coordinator commits the retained reservation to the
+VM domain before inserting the connection into its pool or making it routable.
+A live-pair collision closes the handshake because NameMe has no creation-retry
+exchange.
+
+Static listening selects its final creation after bind and before listener
+installation. Values below `4` become `4`; a retained matching pair advances
+the creation until it is free. The selected value is stamped into the
+plaintext or TLS listener, the outbound dialer, the cached local identity, and
+the VM domain before the listener can accept a peer. The active domain retains
+that exact pair through listener detach and while peers remain.
 
 Configure the node before listening or connecting:
 
@@ -515,9 +523,12 @@ still notify `monitor_nodes` and the `net_kernel` host.
 Before listening, locally minted pids, ports, and references use
 `nonode@nohost` with creation `0`. After registration, every current static,
 on-demand, and dynamically named activation path publishes the registered node
-and assigned creation as one atomic VM-domain snapshot. Send paths still
+and final collision-free creation as one atomic VM-domain snapshot. EPMD, a
+custom registrar, or a NameMe peer supplies the requested starting value;
+static activation clamps values below `4` and advances past an exact pair
+already live in this process before publication. Send paths still
 resolve the current transparent-wrapper terms against the cached local node
-name and assigned creation before encoding them. This matches the observable
+name and final creation before encoding them. This matches the observable
 role of OTP's `erts_this_node` without forking canonical identity types; the
 explicit term-wrapper provenance migration remains a later ADR 0040 slice.
 The node coordinator finalizes the inbound listener, outbound dialer, and

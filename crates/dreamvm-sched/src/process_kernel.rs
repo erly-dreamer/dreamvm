@@ -29,8 +29,6 @@ use dreamvm_process::{
     ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
-#[cfg(test)]
-use dreamvm_term::VmWireIdentity;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use futures_util::task::noop_waker_ref;
@@ -2949,13 +2947,12 @@ mod tests {
             .identity_domain()
             .begin_distribution_incarnation()
             .unwrap();
+        let mut reservation =
+            dreamvm_term::NodeIdentityReservation::exact(assigned.clone(), creation).unwrap();
         kernel
             .table
             .identity_domain()
-            .activate_distribution(
-                &incarnation,
-                VmWireIdentity::new(assigned.clone(), creation),
-            )
+            .activate_distribution(&incarnation, &mut reservation)
             .unwrap();
         let after = kernel.eval_handle();
 

@@ -4300,7 +4300,7 @@ mod detached_reply_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_messaging::{Delivery, KernelMask, ReplyScope, classify_scoped};
     use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, LiveNodeIdentity, QueryHandle};
-    use dreamvm_term::{VmIdentityDomain, VmWireIdentity};
+    use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
 
     fn fixture() -> (
         Node,
@@ -4312,11 +4312,16 @@ mod detached_reply_tests {
         let node_name = Atom::known("reply_test@localhost");
         let caller = Pid::new(node_name.clone(), 1, 0, 0);
         let target = Pid::new(node_name.clone(), 2, 0, 0);
-        let wire = VmWireIdentity::new(
+        let domain = VmIdentityDomain::new();
+        let incarnation = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::select(
             erly_symbols::NodeName::parse(node_name.as_str()).expect("valid node name"),
             caller.creation(),
         );
-        let domain = VmIdentityDomain::with_wire_identity(wire);
+        domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .unwrap();
+        drop(incarnation);
         let scope = ReplyScope::from_domain(domain.clone());
         let (ingress, ingress_rx) = tokio::sync::mpsc::channel(1);
         let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();

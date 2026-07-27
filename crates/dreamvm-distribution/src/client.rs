@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{DistSpawnLinkOutcome, DistSpawnReplyAction, ProcessTable};
@@ -18,14 +18,17 @@ use dreamvm_resources::{
     DistEvent as DreamDistEvent, DistInbox, DistInboxNodeDownCause, DistInboxSender,
     DistMonitorObject, DistMonitorRecipient,
 };
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term};
+use dreamvm_term::{
+    ExternalNodeLease, NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef,
+    Term, VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError, VmWireIdentity,
+};
 use erly_erldist::AltactTarget;
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
 };
 use erly_erldist_tokio::{
-    ConnectOptions, DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole,
-    MonitorTarget, connect, connect_at,
+    ConnectOptions, DFlag, DFlags, DistEvent, DistMessage, DynamicNameAdmission, HandshakeIdentity,
+    HandshakeRole, MonitorTarget, connect, connect_at,
 };
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -44,6 +47,8 @@ use crate::router::{
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::DistTransport;
+
+type PendingLocalIdentityReservation = Arc<Mutex<Option<NodeIdentityReservation>>>;
 
 /// Distribution capabilities advertised by DREAM.
 ///
@@ -311,6 +316,7 @@ pub(crate) async fn poll_peer(
     proc_table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) -> Result<Option<usize>, DistError> {
+    peer.ensure_routable()?;
     if peer.quarantine_cleanup_overflow(proc_table, atom_table) {
         return Ok(None);
     }
@@ -331,7 +337,7 @@ pub struct PeerConnection {
     /// (`erly-erldist-tokio`) or TLS (`erly-erldist-tls-tokio`). Both drive the
     /// identical dist handshake + ETF codec, so every field/method below is
     /// transport-blind (see [`DistTransport`]).
-    pub conn: DistTransport,
+    conn: DistTransport,
     /// The peer's creation number, negotiated in the handshake.
     pub peer_creation: u32,
     /// The local node's EPMD-assigned creation for the current incarnation.
@@ -379,9 +385,21 @@ pub struct PeerConnection {
     /// busy limit records a `busy_dist_port` suspend the scheduler drains via
     /// [`Self::take_busy_dist_suspends`]. See [`crate::dist_out_queue`].
     pub out_queue: DistOutQueue,
+    /// Process-wide liveness for this exact peer node/creation.
+    _peer_identity_lease: ExternalNodeLease,
+    /// A dynamic local identity admitted before the challenge reply but not yet
+    /// adopted by the owning VM domain.
+    pending_local_activation: Option<NodeIdentityReservation>,
 }
 
 impl PeerConnection {
+    fn ensure_routable(&self) -> Result<(), DistError> {
+        if self.pending_local_activation.is_some() {
+            return Err(DistError::DynamicNameAdoptionPending);
+        }
+        Ok(())
+    }
+
     /// Turn a cleanup-budget overflow into an ordinary direct-driver nodedown.
     ///
     /// Returning `true` tells the owner to drop this connection. The registry
@@ -454,6 +472,7 @@ impl PeerConnection {
         negotiated_flags: DFlags,
         busy_limit: u64,
     ) -> Self {
+        let peer_identity_lease = ExternalNodeLease::acquire(conn.peer_name(), peer_creation);
         // OTP's `cid` is the local node's distribution controller port. DREAM has
         // no real dist port, so synthesise one on the local node with the peer
         // creation as an opaque, per-connection id (stable for the connection's
@@ -488,7 +507,75 @@ impl PeerConnection {
             dist_monitors: DistMonitorTable::new(),
             local_monitors: DistLocalMonitorTable::new(),
             out_queue,
+            _peer_identity_lease: peer_identity_lease,
+            pending_local_activation: None,
         }
+    }
+
+    /// Attach the dynamic local identity admitted during this connection's
+    /// handshake.
+    fn with_pending_local_activation(
+        mut self,
+        reservation: Option<NodeIdentityReservation>,
+    ) -> Self {
+        self.pending_local_activation = reservation;
+        self
+    }
+
+    /// The peer node name negotiated by this connection.
+    #[must_use]
+    pub fn peer_name(&self) -> NodeName {
+        self.conn.peer_name()
+    }
+
+    /// Whether this connection uses TLS.
+    #[must_use]
+    pub fn is_tls(&self) -> bool {
+        self.conn.is_tls()
+    }
+
+    /// Bytes still queued in the transport write buffer.
+    #[must_use]
+    pub fn pending_write_bytes(&self) -> usize {
+        self.conn.pending_write_bytes()
+    }
+
+    /// Gracefully close this connection, including a quarantined NameMe dial.
+    pub async fn close(self) -> Result<(), DistError> {
+        self.conn.close().await
+    }
+
+    /// The dynamic identity retained by this connection before activation.
+    ///
+    /// A connection with a pending identity is quarantined: all send, poll,
+    /// routing, and flush primitives return
+    /// [`DistError::DynamicNameAdoptionPending`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_local_identity(&self) -> Option<VmWireIdentity> {
+        self.pending_local_activation
+            .as_ref()
+            .map(NodeIdentityReservation::wire_identity)
+    }
+
+    /// Atomically activate and release a quarantined dynamic connection.
+    ///
+    /// The pending marker is cleared only after `domain` accepts the exact
+    /// retained reservation for `owner`. A wrong-domain token or a commit race
+    /// therefore leaves the connection quarantined and unusable.
+    #[doc(hidden)]
+    pub fn activate_pending_local_identity(
+        &mut self,
+        domain: &VmIdentityDomain,
+        owner: &VmIdentityIncarnationToken,
+    ) -> Result<Option<VmWireIdentity>, VmIdentityLifecycleError> {
+        let Some(reservation) = self.pending_local_activation.as_mut() else {
+            return Ok(None);
+        };
+        let identity = reservation.wire_identity();
+        domain.activate_distribution(owner, reservation)?;
+        self.pending_local_activation = None;
+        Ok(Some(identity))
     }
 
     /// Drain the `busy_dist_port` suspends recorded on this connection since the
@@ -547,6 +634,7 @@ impl PeerConnection {
     /// with WouldBlock tolerated). A transport write error surfaces as `Err`; the
     /// caller folds it to a peer close exactly as a failed `poll`/`send` would.
     pub fn backstop_flush(&mut self) -> Result<(), DistError> {
+        self.ensure_routable()?;
         self.conn.try_flush()?;
         self.out_queue
             .reconcile_flushed(self.conn.pending_write_bytes() as u64);
@@ -602,6 +690,7 @@ impl PeerConnection {
         &mut self,
         read_timeout: std::time::Duration,
     ) -> Result<Vec<DistEvent>, DistError> {
+        self.ensure_routable()?;
         self.conn.poll_with_timeout(read_timeout).await
     }
 
@@ -702,6 +791,7 @@ impl PeerConnection {
         proc_table: &mut ProcessTable,
         atom_table: &Arc<AtomTable>,
     ) -> Result<PollOutcome, DistError> {
+        self.ensure_routable()?;
         if self.quarantine_cleanup_overflow(proc_table, atom_table) {
             return Ok(PollOutcome {
                 routed: 0,
@@ -1043,6 +1133,7 @@ impl PeerConnection {
         inbox: &DistInboxSender,
         atom_table: &Arc<AtomTable>,
     ) -> Result<PollOutcome, DistError> {
+        self.ensure_routable()?;
         let mut routed = 0usize;
         for event in events {
             match event {
@@ -1354,6 +1445,7 @@ impl PeerConnection {
         local_id: Option<&LocalNodeIdentity>,
         channel: bool,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
         let wire_ref = resolve_local_ref(ref_.clone(), local_id);
         let to = match watched_name {
@@ -1433,6 +1525,7 @@ impl PeerConnection {
         watched_name: Option<&Atom>,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
         let wire_ref = resolve_local_ref(ref_.clone(), local_id);
         let wire_target = match watched_name {
@@ -1451,6 +1544,24 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Send an already wire-resolved `DOP_DEMONITOR_P`.
+    ///
+    /// The node coordinator uses this after it has atomically drained a local
+    /// watcher's monitor entries. It deliberately does not mutate the monitor
+    /// table a second time.
+    #[doc(hidden)]
+    pub async fn send_resolved_demonitor_p(
+        &mut self,
+        from: ErlPid,
+        to: MonitorTarget,
+        ref_: ErlRef,
+    ) -> Result<(), DistError> {
+        self.ensure_routable()?;
+        self.conn
+            .send(DistMessage::DemonitorP { from, to, ref_ })
+            .await
+    }
+
     /// Roll back a channel-owned remote monitor by its completion reference.
     ///
     /// Unlike [`Self::send_demonitor_p`], this always retires the local
@@ -1461,6 +1572,7 @@ impl PeerConnection {
     /// Returns `Ok(false)` without sending when the ref is absent or belongs to
     /// an ordinary process monitor.
     pub async fn rollback_channel_monitor_p(&mut self, ref_: &ErlRef) -> Result<bool, DistError> {
+        self.ensure_routable()?;
         let Some(entry) = self.local_monitors.entry(ref_).cloned() else {
             return Ok(false);
         };
@@ -1509,6 +1621,7 @@ impl PeerConnection {
         remote: &ErlPid,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let wire_local = resolve_local_pid(local.clone(), local_id);
         self.conn
             .send(DistMessage::Link {
@@ -1542,6 +1655,7 @@ impl PeerConnection {
         reason: &Term,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let reason = resolve_local(dream_to_etf(reason)?, local_id);
         self.dist_links.remove(requester, child);
         // Pick `DOP_PAYLOAD_EXIT` vs the legacy `DOP_EXIT` from the peer's
@@ -1582,6 +1696,7 @@ impl PeerConnection {
         reason: &Term,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let wire_from = resolve_local_pid(from.clone(), local_id);
         let reason_etf = resolve_local(dream_to_etf(reason)?, local_id);
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
@@ -1634,6 +1749,7 @@ impl PeerConnection {
         priority: bool,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
         if !self.negotiated_flags.contains(DFlag::AltactSig) {
             return Ok(false);
         }
@@ -1673,6 +1789,7 @@ impl PeerConnection {
         remote: &ErlPid,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let wire_local = resolve_local_pid(local.clone(), local_id);
         self.conn
             .send(DistMessage::UnlinkId {
@@ -1698,6 +1815,7 @@ impl PeerConnection {
         remote: &ErlPid,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
         let noproc = EtfTerm::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
@@ -1724,6 +1842,7 @@ impl PeerConnection {
         ref_: &ErlRef,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
         let noproc = EtfTerm::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
@@ -1768,6 +1887,7 @@ impl PeerConnection {
         watched_name: Option<&str>,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let noproc = erly_etf::Term::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
@@ -1893,6 +2013,7 @@ impl PeerConnection {
         dist_msg: DistMessage,
         from: Option<&DreamPid>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         // Accumulating producer. The pending-bytes delta is exactly this frame's
         // wire size -- `enqueue` appends it and does not flush.
         let pending_before = self.conn.pending_write_bytes();
@@ -1994,6 +2115,7 @@ impl PeerConnection {
         reason: &EtfTerm,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         let exits = self
             .dist_links
@@ -2036,6 +2158,7 @@ impl PeerConnection {
         monitor_setup: bool,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.ensure_routable()?;
         let to_resolved = match local_id {
             Some(id) => id.resolve_pid(to.clone()),
             None => to.clone(),
@@ -2095,6 +2218,7 @@ impl PeerConnection {
         monitor: bool,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
         if !self.negotiated_flags.contains(DFlag::Spawn) {
             return Ok(false);
         }
@@ -2186,6 +2310,7 @@ impl PeerConnection {
         local_id: Option<&LocalNodeIdentity>,
         priority: bool,
     ) -> Result<bool, DistError> {
+        self.ensure_routable()?;
         // Choose the wire form BEFORE any encode work: a peer that negotiated
         // neither the relevant DFLAG is a silent drop with no ETF encoding.
         let form = choose_alias_send_form(priority, self.negotiated_flags);
@@ -2412,6 +2537,11 @@ impl DistClient {
     /// `DFLAG_NAME_ME`, does not listen or register with EPMD, and adopts the
     /// name and creation returned by the remote node. `host` is the local short
     /// hostname used in that host-only handshake identity.
+    ///
+    /// A bare client cannot publish a VM-wide identity safely. Its ordinary
+    /// connect methods therefore reject dynamic mode before network I/O.
+    /// The `dreamvm-node` coordinator owns the identity-incarnation token and
+    /// the commit-before-routing sequence.
     pub fn dynamic(
         host: &str,
         cookie: &str,
@@ -2555,6 +2685,75 @@ impl DistClient {
         self.identity.dflags.contains(DFlag::NameMe)
     }
 
+    fn dynamic_name_admission(
+        &self,
+    ) -> (
+        Option<DynamicNameAdmission>,
+        Option<PendingLocalIdentityReservation>,
+    ) {
+        if !self.requests_dynamic_name() {
+            return (None, None);
+        }
+
+        let slot = Arc::new(Mutex::new(None));
+        let callback_slot = Arc::clone(&slot);
+        let admission: DynamicNameAdmission = Arc::new(move |node, creation| {
+            if creation < 4 {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("dynamic node identity {node}/{creation} uses a reserved creation"),
+                )));
+            }
+            let reservation = NodeIdentityReservation::exact(node.clone(), creation)
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut pending = callback_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.is_some() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the dynamic handshake proposed more than one local identity",
+                )));
+            }
+            *pending = Some(reservation);
+            Ok(())
+        });
+        (Some(admission), Some(slot))
+    }
+
+    fn assemble_connected_peer(
+        &self,
+        conn: DistTransport,
+        pending: Option<PendingLocalIdentityReservation>,
+    ) -> Result<PeerConnection, DistError> {
+        let peer_creation = conn.peer_creation();
+        let negotiated_flags = conn.negotiated_flags();
+        // A NameMe initiator enters with `undefined@host` / creation 0 and
+        // adopts both values from the peer's `named:` challenge response. The
+        // handshaked transport is therefore authoritative even for the static
+        // case (where it equals `self.identity`).
+        let local_creation = conn.local_creation();
+        let local_node = conn.local_node_name().as_str().parse().ok();
+        let reservation = pending.and_then(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
+        if self.requests_dynamic_name() && reservation.is_none() {
+            return Err(DistError::DynamicNameAdmissionMissing);
+        }
+
+        Ok(PeerConnection::assemble(
+            conn,
+            peer_creation,
+            local_creation,
+            local_node,
+            negotiated_flags,
+            self.dist_buf_busy_limit,
+        )
+        .with_pending_local_activation(reservation))
+    }
+
     /// Connect to the named remote node.
     ///
     /// Performs:
@@ -2594,13 +2793,40 @@ impl DistClient {
     /// handshake fails. A cookie mismatch surfaces as
     /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; a TLS-side
     /// rejection (no peer cert, wrong CA, failed CN/SAN pin) surfaces as
-    /// `DistError::Tls(..)`.
+    /// `DistError::Tls(..)`. A dynamic client returns
+    /// [`DistError::DynamicNameAdoptionOwnerRequired`] before network I/O;
+    /// use the VM-owning `DreamNode` coordinator for NameMe.
     pub async fn connect_peer(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
+        if self.requests_dynamic_name() {
+            return Err(DistError::DynamicNameAdoptionOwnerRequired);
+        }
+        self.connect_peer_inner(peer_node).await
+    }
+
+    /// Dial a peer while one VM coordinator owns dynamic-name adoption.
+    ///
+    /// The caller has already reserved an incarnation owner. The returned
+    /// connection remains quarantined until
+    /// [`PeerConnection::activate_pending_local_identity`] commits its retained
+    /// exact identity with that owner; every routing primitive fails before
+    /// that atomic activation.
+    #[doc(hidden)]
+    pub async fn connect_peer_for_adoption(
+        &self,
+        peer_node: &NodeName,
+        _owner: &VmIdentityIncarnationToken,
+    ) -> Result<PeerConnection, DistError> {
+        self.connect_peer_inner(peer_node).await
+    }
+
+    async fn connect_peer_inner(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
+        let (dynamic_name_admission, pending) = self.dynamic_name_admission();
         let conn: DistTransport = match &self.tls {
             None => {
                 let options = ConnectOptions {
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    dynamic_name_admission: dynamic_name_admission.clone(),
                     ..ConnectOptions::default()
                 };
                 DistTransport::plain(
@@ -2613,6 +2839,7 @@ impl DistClient {
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tls: tls.build_client()?,
+                    dynamic_name_admission: dynamic_name_admission.clone(),
                     ..TlsConnectOptions::default()
                 };
                 DistTransport::tls(
@@ -2622,23 +2849,7 @@ impl DistClient {
             }
         };
 
-        let peer_creation = conn.peer_creation();
-        let negotiated_flags = conn.negotiated_flags();
-        // A NameMe initiator enters with `undefined@host` / creation 0 and
-        // adopts both values from the peer's `named:` challenge response. The
-        // handshaked transport is therefore authoritative even for the static
-        // case (where it equals `self.identity`).
-        let local_creation = conn.local_creation();
-        let local_node = conn.local_node_name().as_str().parse().ok();
-
-        Ok(PeerConnection::assemble(
-            conn,
-            peer_creation,
-            local_creation,
-            local_node,
-            negotiated_flags,
-            self.dist_buf_busy_limit,
-        ))
+        self.assemble_connected_peer(conn, pending)
     }
 
     /// Dial a remote node by connecting directly to a known address, bypassing EPMD.
@@ -2659,14 +2870,45 @@ impl DistClient {
     ///
     /// Returns `Err` for the same handshake and transport failure modes as
     /// [`connect_peer`](Self::connect_peer), except EPMD is not consulted.
+    /// Dynamic clients return
+    /// [`DistError::DynamicNameAdoptionOwnerRequired`] before opening the
+    /// supplied address.
     pub async fn connect_peer_at(
         &self,
         peer_node: &NodeName,
         peer_addr: SocketAddr,
     ) -> Result<PeerConnection, DistError> {
+        if self.requests_dynamic_name() {
+            return Err(DistError::DynamicNameAdoptionOwnerRequired);
+        }
+        self.connect_peer_at_inner(peer_node, peer_addr).await
+    }
+
+    /// Dial a direct address while one VM coordinator owns NameMe adoption.
+    ///
+    /// The returned connection is quarantined until its retained exact
+    /// identity is atomically activated; see
+    /// [`PeerConnection::activate_pending_local_identity`].
+    #[doc(hidden)]
+    pub async fn connect_peer_at_for_adoption(
+        &self,
+        peer_node: &NodeName,
+        peer_addr: SocketAddr,
+        _owner: &VmIdentityIncarnationToken,
+    ) -> Result<PeerConnection, DistError> {
+        self.connect_peer_at_inner(peer_node, peer_addr).await
+    }
+
+    async fn connect_peer_at_inner(
+        &self,
+        peer_node: &NodeName,
+        peer_addr: SocketAddr,
+    ) -> Result<PeerConnection, DistError> {
+        let (dynamic_name_admission, pending) = self.dynamic_name_admission();
         let options_no_epmd = ConnectOptions {
             epmd_address: self.epmd_addr,
             net_ticktime: self.net_ticktime,
+            dynamic_name_admission: dynamic_name_admission.clone(),
             ..ConnectOptions::default()
         };
 
@@ -2687,6 +2929,7 @@ impl DistClient {
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tls: tls.build_client()?,
+                    dynamic_name_admission: dynamic_name_admission.clone(),
                     ..TlsConnectOptions::default()
                 };
                 DistTransport::tls(
@@ -2704,19 +2947,7 @@ impl DistClient {
             }
         };
 
-        let peer_creation = conn.peer_creation();
-        let negotiated_flags = conn.negotiated_flags();
-        let local_creation = conn.local_creation();
-        let local_node = conn.local_node_name().as_str().parse().ok();
-
-        Ok(PeerConnection::assemble(
-            conn,
-            peer_creation,
-            local_creation,
-            local_node,
-            negotiated_flags,
-            self.dist_buf_busy_limit,
-        ))
+        self.assemble_connected_peer(conn, pending)
     }
 
     /// Send a DREAM `Term` message to a remote pid.
@@ -2815,7 +3046,7 @@ impl DistClient {
     /// If no connection exists, this is a no-op.
     pub async fn disconnect(&mut self, peer_node: &NodeName) {
         if let Some(peer) = self.connections.remove(peer_node) {
-            let _ = peer.conn.close().await;
+            let _ = peer.close().await;
         }
     }
 
@@ -2858,6 +3089,14 @@ impl DistClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dynamic_identity_owner() -> (VmIdentityDomain, VmIdentityIncarnationToken) {
+        let domain = VmIdentityDomain::new();
+        let owner = domain
+            .begin_distribution_incarnation()
+            .expect("fresh domain reserves a dynamic incarnation");
+        (domain, owner)
+    }
 
     #[test]
     fn net_ticktime_builder_changes_future_connection_configuration() {
@@ -2925,6 +3164,379 @@ mod tests {
             crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
         );
         (peer, server_connection)
+    }
+
+    #[tokio::test]
+    async fn standalone_client_releases_its_exact_peer_pair_on_disconnect() {
+        use erly_erldist_tokio::{AcceptOptions, bind_without_epmd};
+
+        let peer_node = NodeName::parse("lease-server@127.0.0.1").unwrap();
+        let local_node = NodeName::parse("lease-client@127.0.0.1").unwrap();
+        let peer_identity = HandshakeIdentity::new(
+            peer_node.clone(),
+            52,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &peer_identity,
+            "peer-lease-test",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr();
+        let dial = tokio::spawn({
+            let peer_node = peer_node.clone();
+            async move {
+                let local_identity = HandshakeIdentity::new(
+                    local_node,
+                    51,
+                    HandshakeRole::Initiator,
+                    DFlags::default(),
+                );
+                connect_at(
+                    address,
+                    &local_identity,
+                    &peer_node,
+                    "peer-lease-test",
+                    &ConnectOptions::default(),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        let server_connection = listener.accept().await.unwrap();
+        let client_connection = dial.await.unwrap();
+        let peer = PeerConnection::assemble(
+            client_connection.into(),
+            52,
+            51,
+            Some("lease-client@127.0.0.1".parse().unwrap()),
+            DFlags::default(),
+            crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
+        );
+        let mut client = DistClient::new(
+            "lease-client@127.0.0.1",
+            "peer-lease-test",
+            Arc::new(AtomTable::default()),
+        )
+        .unwrap();
+        client.connections.insert(peer_node.clone(), peer);
+
+        assert!(NodeIdentityReservation::exact(peer_node.clone(), 52).is_err());
+        client.disconnect(&peer_node).await;
+        assert!(NodeIdentityReservation::exact(peer_node, 52).is_ok());
+        drop(server_connection);
+    }
+
+    #[tokio::test]
+    async fn standalone_dynamic_client_rejects_before_opening_a_transport() {
+        let client = DistClient::dynamic(
+            "127.0.0.1",
+            "standalone-dynamic",
+            Arc::new(AtomTable::default()),
+        )
+        .unwrap();
+        let peer = NodeName::parse("unreachable@127.0.0.1").unwrap();
+        let unused_address = "127.0.0.1:1".parse().unwrap();
+
+        assert!(matches!(
+            client.connect_peer_at(&peer, unused_address).await,
+            Err(DistError::DynamicNameAdoptionOwnerRequired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn dynamic_peer_retains_its_pending_local_reservation_until_adoption_or_drop() {
+        use erly_erldist_tokio::{AcceptOptions, bind_without_epmd};
+
+        const COOKIE: &str = "dynamic-pending-reservation";
+        let assigned = NodeName::parse("pending-assigned@127.0.0.1").unwrap();
+        let peer_node = NodeName::parse("pending-assigner@127.0.0.1").unwrap();
+        let peer_identity = HandshakeIdentity::new(
+            peer_node.clone(),
+            61,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &peer_identity,
+            COOKIE,
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions {
+                dynamic_name_assigner: Some(Arc::new({
+                    let assigned = assigned.clone();
+                    move |_| Some((assigned.clone(), 62))
+                })),
+                ..AcceptOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr();
+        let atom_table = Arc::new(AtomTable::default());
+        let client = DistClient::dynamic("127.0.0.1", COOKIE, Arc::clone(&atom_table)).unwrap();
+        let (_domain, owner) = dynamic_identity_owner();
+
+        let (accepted, connected) = tokio::join!(
+            listener.accept(),
+            client.connect_peer_at_for_adoption(&peer_node, address, &owner),
+        );
+        let server_connection = accepted.unwrap();
+        let mut peer = connected.unwrap();
+
+        assert_eq!(
+            peer.local_node.as_ref().map(Atom::as_str),
+            Some(assigned.as_str())
+        );
+        assert_eq!(peer.local_creation, 62);
+        assert!(NodeIdentityReservation::exact(assigned.clone(), 62).is_err());
+        assert!(matches!(
+            peer.backstop_flush(),
+            Err(DistError::DynamicNameAdoptionPending)
+        ));
+        assert!(matches!(
+            peer.route_events(
+                Vec::new(),
+                &mut ProcessTable::new(Arc::clone(&atom_table)),
+                &atom_table
+            )
+            .await,
+            Err(DistError::DynamicNameAdoptionPending)
+        ));
+
+        drop(peer);
+        assert!(NodeIdentityReservation::exact(assigned, 62).is_ok());
+        drop(server_connection);
+    }
+
+    #[tokio::test]
+    async fn dynamic_collision_rejects_before_challenge_reply_and_preserves_the_live_pair() {
+        use erly_erldist_tokio::{AcceptOptions, DistTokioError, bind_without_epmd};
+
+        const COOKIE: &str = "dynamic-collision-rejection";
+        let assigned = NodeName::parse("collision-assigned@127.0.0.1").unwrap();
+        let peer_node = NodeName::parse("collision-assigner@127.0.0.1").unwrap();
+        let blocker = ExternalNodeLease::acquire(assigned.clone(), 72);
+        let peer_identity = HandshakeIdentity::new(
+            peer_node.clone(),
+            71,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &peer_identity,
+            COOKIE,
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions {
+                dynamic_name_assigner: Some(Arc::new({
+                    let assigned = assigned.clone();
+                    move |_| Some((assigned.clone(), 72))
+                })),
+                ..AcceptOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr();
+        let client =
+            DistClient::dynamic("127.0.0.1", COOKIE, Arc::new(AtomTable::default())).unwrap();
+        let (_domain, owner) = dynamic_identity_owner();
+
+        let (accepted, connected) = tokio::join!(
+            listener.accept_with_timeout(std::time::Duration::from_secs(5)),
+            client.connect_peer_at_for_adoption(&peer_node, address, &owner),
+        );
+        let source = match connected {
+            Ok(_) => panic!("the live pair must reject admission"),
+            Err(DistError::Connection(DistTokioError::DynamicNameRejected {
+                name,
+                creation,
+                source,
+            })) => {
+                assert_eq!(name, assigned);
+                assert_eq!(creation, 72);
+                source
+            }
+            Err(other) => panic!("expected a dynamic-name collision, got {other:?}"),
+        };
+        assert!(
+            source
+                .downcast_ref::<dreamvm_term::NodeIdentityCollision>()
+                .is_some()
+        );
+        assert!(
+            matches!(
+                accepted,
+                Err(DistTokioError::ClosedDuringHandshake {
+                    reason: erly_erldist::CloseReason::Eof,
+                })
+            ),
+            "the acceptor must see EOF before a challenge reply; got {accepted:?}"
+        );
+        assert!(NodeIdentityReservation::exact(assigned.clone(), 72).is_err());
+
+        drop(blocker);
+        assert!(NodeIdentityReservation::exact(assigned, 72).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dynamic_auth_failure_rolls_back_the_admitted_local_pair() {
+        use erly_erldist_tokio::{AcceptOptions, bind_without_epmd};
+
+        let assigned = NodeName::parse("auth-rollback-assigned@127.0.0.1").unwrap();
+        let peer_node = NodeName::parse("auth-rollback-assigner@127.0.0.1").unwrap();
+        let peer_identity = HandshakeIdentity::new(
+            peer_node.clone(),
+            81,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &peer_identity,
+            "server-cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions {
+                dynamic_name_assigner: Some(Arc::new({
+                    let assigned = assigned.clone();
+                    move |_| Some((assigned.clone(), 82))
+                })),
+                ..AcceptOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr();
+        let client = DistClient::dynamic(
+            "127.0.0.1",
+            "wrong-client-cookie",
+            Arc::new(AtomTable::default()),
+        )
+        .unwrap();
+        let (_domain, owner) = dynamic_identity_owner();
+
+        let (accepted, connected) = tokio::join!(
+            listener.accept_with_timeout(std::time::Duration::from_secs(5)),
+            client.connect_peer_at_for_adoption(&peer_node, address, &owner),
+        );
+        assert!(accepted.is_err());
+        assert!(connected.is_err());
+        assert!(
+            NodeIdentityReservation::exact(assigned, 82).is_ok(),
+            "a failed authentication must drop its provisional admission"
+        );
+    }
+
+    #[test]
+    fn dropping_a_dynamic_attempt_rolls_back_callback_admission() {
+        let assigned = NodeName::parse("cancel-rollback-assigned@127.0.0.1").unwrap();
+        let client = DistClient::dynamic(
+            "127.0.0.1",
+            "cancel-rollback",
+            Arc::new(AtomTable::default()),
+        )
+        .unwrap();
+        let (admission, pending) = client.dynamic_name_admission();
+        let admission = admission.expect("dynamic clients install admission");
+        admission(&assigned, 92).expect("the exact pair starts free");
+        assert!(NodeIdentityReservation::exact(assigned.clone(), 92).is_err());
+
+        drop(admission);
+        drop(pending);
+        assert!(
+            NodeIdentityReservation::exact(assigned, 92).is_ok(),
+            "dropping a cancelled attempt must release its pending reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_timed_out_dynamic_connect_after_admission_rolls_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn frame2(body: &[u8]) -> Vec<u8> {
+            let mut frame = Vec::with_capacity(body.len() + 2);
+            frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            frame.extend_from_slice(body);
+            frame
+        }
+
+        let assigned = NodeName::parse("timeout-assigned@127.0.0.1").unwrap();
+        let peer_node = NodeName::parse("timeout-assigner@127.0.0.1").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (reply_seen_tx, reply_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn({
+            let assigned = assigned.clone();
+            let peer_node = peer_node.clone();
+            async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut length = [0; 2];
+                stream.read_exact(&mut length).await.unwrap();
+                let mut name = vec![0; u16::from_be_bytes(length) as usize];
+                stream.read_exact(&mut name).await.unwrap();
+
+                let mut named = Vec::new();
+                named.push(b's');
+                named.extend_from_slice(b"named:");
+                named.extend_from_slice(&(assigned.as_str().len() as u16).to_be_bytes());
+                named.extend_from_slice(assigned.as_str().as_bytes());
+                named.extend_from_slice(&122u32.to_be_bytes());
+                stream.write_all(&frame2(&named)).await.unwrap();
+
+                let mut challenge = Vec::new();
+                challenge.push(b'N');
+                challenge.extend_from_slice(&DFlags::default().bits().to_be_bytes());
+                challenge.extend_from_slice(&12345u32.to_be_bytes());
+                challenge.extend_from_slice(&121u32.to_be_bytes());
+                challenge.extend_from_slice(&(peer_node.as_str().len() as u16).to_be_bytes());
+                challenge.extend_from_slice(peer_node.as_str().as_bytes());
+                stream.write_all(&frame2(&challenge)).await.unwrap();
+
+                stream.read_exact(&mut length).await.unwrap();
+                let mut reply = vec![0; u16::from_be_bytes(length) as usize];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply.first(), Some(&b'r'));
+                let _ = reply_seen_tx.send(());
+                let _ = release_rx.await;
+            }
+        });
+        let client = DistClient::dynamic(
+            "127.0.0.1",
+            "timeout-cancellation",
+            Arc::new(AtomTable::default()),
+        )
+        .unwrap();
+        let (_domain, owner) = dynamic_identity_owner();
+        let mut connect =
+            Box::pin(client.connect_peer_at_for_adoption(&peer_node, address, &owner));
+
+        tokio::select! {
+            result = &mut connect => {
+                match result {
+                    Ok(_) => panic!("the scripted peer must not complete authentication"),
+                    Err(error) => panic!("the connection ended before cancellation: {error}"),
+                }
+            }
+            result = reply_seen_rx => result.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut connect)
+                .await
+                .is_err(),
+            "the scripted peer deliberately withholds the challenge acknowledgement"
+        );
+        drop(connect);
+        assert!(
+            NodeIdentityReservation::exact(assigned, 122).is_ok(),
+            "dropping the timed-out connect future must release its admitted pair"
+        );
+
+        let _ = release_tx.send(());
+        server.await.unwrap();
     }
 
     // A peer that sends UNLINK_ID and immediately closes produces a poll batch
@@ -3174,7 +3786,7 @@ mod tests {
         let requester = ErlPid::new(requester_node.clone(), 90, 0, 0);
         let first_ref = ErlRef::new(requester_node.clone(), 0, &[91]).expect("valid ref");
         let overflow_ref = ErlRef::new(requester_node, 0, &[92]).expect("valid ref");
-        let peer_node = peer.conn.peer_name();
+        let peer_node = peer.peer_name();
         let cleanup = || DistSpawnCleanupState {
             peer_node: peer_node.clone(),
             link: true,

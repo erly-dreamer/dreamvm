@@ -27,8 +27,16 @@ to the rest of the runtime.
   performs the initiator side of the distribution handshake.
 - `DistClient::dynamic` requests OTP's peer-assigned NameMe identity and adopts
   the node name and creation returned by the first peer. That returned pair is
-  already on the wire and is therefore immutable; `dreamvm-node` commits it to
-  VM state before pooling the connection.
+  already on the wire and is therefore immutable. Before it sends a challenge
+  reply, the initiator reserves that exact pair in the shared identity
+  registry. A collision closes the connection without replying. On success,
+  the reservation travels with the `PeerConnection` until `dreamvm-node`
+  commits it to VM state before pooling or routing the connection. Handshake
+  failure, timeout, cancellation, or pre-adoption drop releases it. While that
+  reservation is pending, the connection is quarantined: its transport is not
+  exposed and every send, poll, route, and flush primitive returns a typed
+  adoption-pending error. Only a successful exact-domain commit clears the
+  quarantine.
 - `DistServer` binds an acceptor, optionally registers it with EPMD, and
   performs the receiver side of the handshake.
 - `DistClient::with_net_ticktime` and `DistServer::with_net_ticktime` apply the
@@ -47,6 +55,21 @@ to the rest of the runtime.
 `PeerConnection` without inserting it into a global pool. That lets
 `dreamvm-node` own one peer table regardless of which side initiated the
 connection.
+
+A standalone `DistClient::dynamic` cannot safely own the VM-wide identity
+transition, so its ordinary `connect`, `connect_peer`, and direct-address
+connection paths reject with `DynamicNameAdoptionOwnerRequired` before opening
+a transport. `DreamNode` reserves the VM incarnation and uses the
+coordinator-only adoption path. Even that path returns a quarantined
+connection; the coordinator must atomically commit its retained identity
+before any routing surface becomes available.
+
+Every established `PeerConnection` also retains one lease for the peer's exact
+node name and creation. The same ownership applies to plaintext and TLS,
+initiator and acceptor connections, standalone client/server maps, and the node
+pool. The final connection owner releases the pair. Historical
+last-seen-creation records do not retain leases because they are restart
+history, not live peer identities.
 
 Public connection maps, peer keys, and connect/disconnect methods use
 `erly_symbols::NodeName`. Text is parsed once at an application or CLI

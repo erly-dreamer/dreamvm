@@ -292,6 +292,16 @@ whose status is owned by their own plans.
     excluding provenance from BEAM Eq/Ord/Hash. Make one coordinated API cut,
     migrate all in-repository callers, and delete ambiguous constructors rather
     than retaining deprecated aliases or requiring a version bump.
+    - [ ] Reconcile `Scheduler::with_node`'s named, creation-zero internal
+      identities with the still non-distributed VM domain. The legacy
+      scheduler constructor currently mints storage identities as `name@host`/`0`
+      while the public domain correctly remains `nonode@nohost`/`0` until a
+      real distribution owner acts; current domain-derived locality can
+      therefore reject the scheduler's own pid as a timer destination. The
+      Internal wrapper and domain-validated locality migration owns this
+      distinction. Do not fabricate distribution activation or reserve a
+      public node/creation pair merely to make the two representations compare
+      equal.
   - [ ] Complete VM-domain runtime and lifecycle integration.
     - [x] Inject one domain into every scheduler/process/port table and node
       service at construction; remove allocate-then-replace assembly seams.
@@ -305,7 +315,7 @@ whose status is owned by their own plans.
       OTP's reserved word-one fields, with boundary and concurrent-nonreuse
       tests. This is numeric/wire parity only; per-domain ownership remains in
       the unchecked lifecycle and provenance work below.
-    - [ ] Keep source ownership stable while the atomically observed current
+    - [x] Keep source ownership stable while the atomically observed current
       wire name/creation follows OTP's non-distributed -> distributed ->
       stopped -> restarted -> terminal lifecycle; listener-only shutdown must
       not rebind identities while peers remain.
@@ -335,9 +345,13 @@ whose status is owned by their own plans.
         acquisitions for one domain share one last-drop group, and the last
         scheduler owner terminalizes retained projections. This does not claim
         the still-open collision registry/lease or wrapper provenance work.
-    - [ ] Avoid every live external node/creation collision during activation
-      and retain a terminal collision lease while outliving values remain
-      encodable.
+    - [x] Avoid node/creation pairs retained by active or Terminal domains and
+      live peer connections during activation. Static activation clamps to
+      `4` and advances; dynamic NameMe reserves the immutable proposal before
+      the challenge reply or rejects it. Reservations roll back on every
+      pre-publication failure, and each connection retains one peer lease
+      through standalone maps and the unified pool. Decoded identity values
+      join the registry with the explicit wrapper work below.
   - [ ] Convert every local pid, port, reference, monitor/timer/alias/request,
     magic-resource reference, and local-fun creator mint to explicit Internal
     construction.
