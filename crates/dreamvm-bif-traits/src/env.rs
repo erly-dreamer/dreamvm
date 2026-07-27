@@ -419,8 +419,8 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     }
 
     /// Resolve `name` in the node-global local name registry to its live pid,
-    /// or `None` if the name is unregistered (BEAM `erlang:whereis/1` --
-    /// which returns the atom `undefined` in that case). A name bound to a
+    /// or `None` if the name is unregistered. BEAM `erlang:whereis/1` returns
+    /// the atom `undefined` in that case. A name bound to a
     /// PORT (only possible via BEAM-side `register/2`) also reports `None`:
     /// this native surface addresses processes.
     #[inline]
@@ -428,9 +428,10 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.whereis_name(&mut *self.ctx, name)
     }
 
-    /// Remove the registration for `name`, returning whether one existed
-    /// (BEAM `erlang:unregister/1`, which raises `badarg` on an absent name --
-    /// this Rust API reports that case as `false` instead).
+    /// Remove the registration for `name`, returning whether one existed.
+    ///
+    /// BEAM `erlang:unregister/1` raises `badarg` on an absent name; this Rust
+    /// API reports that case as `false` instead.
     #[inline]
     pub fn unregister(&mut self, name: &Atom) -> bool {
         self.proc.unregister_name(&mut *self.ctx, name)
