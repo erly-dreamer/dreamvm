@@ -293,17 +293,18 @@ impl DispatchTable {
     }
 
     /// Return every slot to the trampoline under code generation
-    /// `generation` -- the epoch-move (reload/purge) reset, paired with the
-    /// hook's whole-cache clear.
+    /// `generation`. This is the epoch-move (reload/purge) reset paired with
+    /// the hook's whole-cache clear.
     pub fn reset_all(&self, generation: u64) {
         for slot in self.slots.values() {
             slot.reset(generation);
         }
     }
 
-    /// Return every slot to the trampoline without touching generations --
-    /// used by `JitCache::clear`, whose caller advances generations
-    /// separately when it knows the new epoch value.
+    /// Return every slot to the trampoline without touching generations.
+    ///
+    /// `JitCache::clear` uses this operation because its caller advances
+    /// generations separately when it knows the new epoch value.
     pub fn clear_all_entries(&self) {
         for slot in self.slots.values() {
             slot.clear_target();

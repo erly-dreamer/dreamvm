@@ -49,7 +49,7 @@
 //!
 //! - [`run_or_interpret`] compiles (if needed) and runs one function, falling
 //!   back to the interpreter on any failure.
-//! - `leaf_jit_factory` builds the per-thread hook the interpreter drives
+//! - [`leaf_jit_factory`] builds the per-thread hook the interpreter drives
 //!   (requires the `unsafe-jit` feature).
 //! - [`JitCompiler`] lowers IR regions to Cranelift IR and native code.
 //! - [`JitCache`] maps exact module generations to compiled or
