@@ -78,6 +78,8 @@ major collection when old space is full or `max_minor_gcs` has been reached. A
 major collection places all survivors in fresh young space, frees old space,
 and resets the minor counter. Hibernate uses the major path, runs resource
 cleanup, and then shrinks young space to `max(INITIAL_HEAP_SIZE, live + 1)`.
+For the arena collector, `live` is physical BEAM-word occupancy rather than
+the number of cons cells.
 
 The size policy follows the pinned 64-bit OTP reference:
 

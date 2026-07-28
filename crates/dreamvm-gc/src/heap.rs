@@ -1020,7 +1020,7 @@ impl ProcessHeap {
         #[cfg(feature = "unsafe-arena")]
         {
             let stats = self.gc_major_arena(roots, hook);
-            self.young_limit = INITIAL_HEAP_SIZE.max(self.regions.young.len() + 1);
+            self.young_limit = INITIAL_HEAP_SIZE.max(self.regions.young.word_len() + 1);
             stats
         }
         #[cfg(not(feature = "unsafe-arena"))]
@@ -2186,6 +2186,35 @@ mod tests {
             stats.hibernate_reduction_cost() >= 1,
             "hibernate_reduction_cost must be at least 1"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_hibernate_limit_covers_live_words_not_cons_count() {
+        let mut heap = ProcessHeap::new();
+        let arena = install_for_test(&mut heap);
+
+        // A 200-cell spine occupies 400 BEAM words. Counting cells here would
+        // incorrectly collapse the post-hibernate limit to the 233-word floor.
+        let mut list = Term::nil();
+        for n in (0..200).rev() {
+            list = Term::cons(int(n), list);
+        }
+        let mut roots = Rootset::with_capacity(1);
+        roots.push(&mut list);
+        heap.hibernate_roots(&mut roots, None);
+
+        assert_eq!(heap.young_len(), 400);
+        assert_eq!(
+            heap.young_limit(),
+            401,
+            "the compacted heap needs one word beyond its physical occupancy"
+        );
+        assert_eq!(heap.old_len(), 0);
+
+        drop(roots);
+        drop(arena);
+        std::mem::forget(list);
     }
 
     #[test]
