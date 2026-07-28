@@ -9510,7 +9510,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn canonical_local_pid(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &Pid) -> Option<Pid> {
-        ctx.table.resident_pid(pid)
+        ctx.table.canonical_local_pid(pid)
     }
 
     fn is_process_alive(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &Pid) -> bool {
@@ -36020,6 +36020,11 @@ mod tests {
         let target_pid = process_table
             .resident_pid(&target_erl)
             .expect("spawned target must remain resident");
+        let dead_erl = process_table.spawn(SpawnOpts::default());
+        let dead_pid = process_table
+            .resident_pid(&dead_erl)
+            .expect("spawned dead-pid fixture must initially be resident");
+        process_table.remove_process_halted(&dead_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid.clone());
 
@@ -36035,6 +36040,7 @@ mod tests {
             latin1,
             existing,
             canonical,
+            canonical_dead,
             remote_local,
             alive,
         ) = {
@@ -36052,6 +36058,7 @@ mod tests {
                 .expect("Latin-1 atom must be admitted");
             let existing = env.existing_atom_latin1(&[0xe9]);
             let canonical = env.canonical_local_pid(&caller_pid);
+            let canonical_dead = env.canonical_local_pid(&dead_pid);
             let remote_local = env.canonical_local_pid(&Pid::external(remote));
             let alive = env.is_process_alive(&target_pid);
             (
@@ -36063,6 +36070,7 @@ mod tests {
                 latin1,
                 existing,
                 canonical,
+                canonical_dead,
                 remote_local,
                 alive,
             )
@@ -36083,6 +36091,11 @@ mod tests {
         assert_eq!(latin1.as_str(), "é");
         assert_eq!(existing.as_ref(), Some(&latin1));
         assert_eq!(canonical.as_ref(), Some(&caller_pid));
+        assert_eq!(
+            canonical_dead.as_ref(),
+            Some(&dead_pid),
+            "local-pid normalization validates VM provenance, not liveness"
+        );
         assert_eq!(remote_local, None, "remote pids are not local capabilities");
         assert!(alive, "the live target must be observed as alive");
         assert!(linked, "env.link must establish the link");
