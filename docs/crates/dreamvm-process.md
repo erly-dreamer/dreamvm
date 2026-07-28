@@ -389,6 +389,12 @@ migration keeps the reconnect fence armed until the destination has observed
 node-down, closing the ordering window between the separate distribution and
 migration inboxes without pinning application work to one scheduler.
 
+An initiator-side spawn reply reaches process ownership as one typed result:
+accepted replies carry the remote child pid, while refused replies carry only
+their error reason. Relationship confirmation bits can therefore install a
+link or monitor only when a child exists; a refusal has no placeholder pid or
+parallel success flag that can contradict its payload.
+
 Locally minted identities retain their VM domain across copies, detached
 storage, scheduler migration, and wire projection. Source-erased inbound
 values classify as local only on an exact current node-and-creation match;

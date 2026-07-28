@@ -1184,16 +1184,22 @@ pub struct DistSpawnReplyInput {
     pub requester: Pid,
     /// Exact retained local request reference.
     pub request_ref: DreamRef,
-    /// Whether the remote spawn succeeded.
-    pub ok: bool,
-    /// Child identity carried by a successful reply.
-    pub child: Pid,
-    /// Remote error reason carried by a failed reply.
-    pub error_reason: String,
+    /// Remote spawn result. Success owns a child identity; refusal owns only
+    /// its error reason, so neither state can carry the other's payload.
+    pub result: DistSpawnReplyResult,
     /// Whether the peer confirms that it installed the requested link.
     pub link_confirmed: bool,
     /// Whether the peer confirms that it installed the requested monitor.
     pub monitor_confirmed: bool,
+}
+
+/// Exact accepted-or-refused result of an initiator-side distributed spawn.
+#[derive(Debug)]
+pub enum DistSpawnReplyResult {
+    /// The remote peer accepted the request and spawned this child.
+    Accepted(Pid),
+    /// The remote peer refused the request with this wire-level error reason.
+    Refused(String),
 }
 
 /// Process-owned result of applying one distributed-spawn reply.
@@ -3291,13 +3297,15 @@ impl ProcessTable {
         let DistSpawnReplyInput {
             requester: exact_requester,
             request_ref: exact_request_ref,
-            ok,
-            child: exact_child,
-            error_reason,
+            result,
             link_confirmed,
             monitor_confirmed,
         } = reply;
         let mut outcome = DistSpawnReplyOutcome::default();
+        let accepted_child = match &result {
+            DistSpawnReplyResult::Accepted(child) => Some(child),
+            DistSpawnReplyResult::Refused(_) => None,
+        };
 
         let Some(reply_state) =
             self.take_dist_spawn_reply_state(&exact_requester, &exact_request_ref)
@@ -3306,7 +3314,10 @@ impl ProcessTable {
             else {
                 return outcome;
             };
-            if ok && monitor_confirmed && cleanup.monitor {
+            if let Some(exact_child) = accepted_child
+                && monitor_confirmed
+                && cleanup.monitor
+            {
                 outcome
                     .actions
                     .push(DistSpawnReplyAction::Demonitor(PendingDistDemonitor {
@@ -3315,7 +3326,10 @@ impl ProcessTable {
                         ref_: exact_request_ref.clone(),
                     }));
             }
-            if ok && link_confirmed && cleanup.link {
+            if let Some(exact_child) = accepted_child
+                && link_confirmed
+                && cleanup.link
+            {
                 let reason = if cleanup.abandoned {
                     Term::atom(ErlAtom::from_utf8(b"abandoned").expect("abandoned is a valid atom"))
                 } else {
@@ -3329,14 +3343,14 @@ impl ProcessTable {
                     .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
                         peer_node: cleanup.peer_node,
                         requester: exact_requester,
-                        child: exact_child,
+                        child: exact_child.clone(),
                         outcome: DistSpawnLinkOutcome::Exit(reason),
                     }));
             }
             return outcome;
         };
 
-        if ok
+        if let Some(exact_child) = accepted_child
             && link_confirmed
             && reply_state.link
             && let Some(process) = self.get_mut(&exact_requester)
@@ -3352,7 +3366,7 @@ impl ProcessTable {
                 }));
         }
 
-        if ok
+        if let Some(exact_child) = accepted_child
             && monitor_confirmed
             && reply_state.monitor
             && let Some(process) = self.get_mut(&exact_requester)
@@ -3362,7 +3376,7 @@ impl ProcessTable {
                 .monitors_out
                 .insert(exact_request_ref.clone(), exact_child.clone());
         }
-        if ok
+        if accepted_child.is_some()
             && monitor_confirmed
             && reply_state.monitor
             && let Some(tag) = reply_state.monitor_tag
@@ -3370,10 +3384,9 @@ impl ProcessTable {
             self.monitor_tags.insert(exact_request_ref.clone(), tag);
         }
 
-        let suppressed = if ok {
-            reply_state.no_smsg
-        } else {
-            reply_state.no_emsg
+        let suppressed = match &result {
+            DistSpawnReplyResult::Accepted(_) => reply_state.no_smsg,
+            DistSpawnReplyResult::Refused(_) => reply_state.no_emsg,
         };
         if suppressed {
             return outcome;
@@ -3386,24 +3399,25 @@ impl ProcessTable {
             return outcome;
         };
         let reply_tag = reply_state.reply_tag.into_term();
-        let message = if ok {
-            Term::tuple(vec![
+        let message = match result {
+            DistSpawnReplyResult::Accepted(exact_child) => Term::tuple(vec![
                 reply_tag,
                 Term::reference(exact_request_ref.clone()),
                 Term::atom_indexed(ok_atom),
                 Term::pid(exact_child),
-            ])
-        } else {
-            let reason = self
-                .atom_table
-                .intern(&error_reason)
-                .unwrap_or_else(|_| error_atom.clone());
-            Term::tuple(vec![
-                reply_tag,
-                Term::reference(exact_request_ref.clone()),
-                Term::atom_indexed(error_atom),
-                Term::atom_indexed(reason),
-            ])
+            ]),
+            DistSpawnReplyResult::Refused(error_reason) => {
+                let reason = self
+                    .atom_table
+                    .intern(&error_reason)
+                    .unwrap_or_else(|_| error_atom.clone());
+                Term::tuple(vec![
+                    reply_tag,
+                    Term::reference(exact_request_ref.clone()),
+                    Term::atom_indexed(error_atom),
+                    Term::atom_indexed(reason),
+                ])
+            }
         };
         if self.deliver_external(&exact_requester, message) {
             outcome.delivered_to = Some(exact_requester);
@@ -15793,6 +15807,65 @@ mod tests {
             abandoned: true,
             exit_reason: None,
         }
+    }
+
+    #[test]
+    fn refused_dist_spawn_reply_needs_no_child_and_installs_no_relationships() {
+        let mut table = table();
+        let requester = table.spawn(SpawnOpts::default());
+        let request_ref = table
+            .identity_domain()
+            .mint_ref([19, 0, 0])
+            .expect("valid local request ref");
+        let peer = NodeName::parse("peer@host").expect("valid node name");
+        assert!(table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: peer,
+                reply_tag: off(Term::atom(Atom::known("spawn_reply"))),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: true,
+                monitor_tag: None,
+            },
+        ));
+
+        let outcome = table.apply_dist_spawn_reply(DistSpawnReplyInput {
+            requester: requester.clone(),
+            request_ref: request_ref.clone(),
+            result: DistSpawnReplyResult::Refused("system_limit".to_owned()),
+            // Even a malformed peer confirmation cannot install a
+            // relationship when the typed result carries no child.
+            link_confirmed: true,
+            monitor_confirmed: true,
+        });
+
+        assert_eq!(outcome.delivered_to, Some(requester.clone()));
+        assert!(outcome.actions.is_empty());
+        let process = table.get(&requester).expect("requester remains live");
+        assert!(
+            process
+                .rare_opt()
+                .is_none_or(|rare| rare.links.is_empty() && rare.monitors_out.is_empty())
+        );
+        let message = process
+            .inbox
+            .peek_current()
+            .expect("refusal reply reaches the requester");
+        let ReprView::Tuple(fields) = message.view() else {
+            panic!("spawn refusal must be a tuple");
+        };
+        assert_eq!(fields.len(), 4);
+        assert!(matches!(
+            fields[2].view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "error"
+        ));
+        assert!(matches!(
+            fields[3].view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "system_limit"
+        ));
     }
 
     #[test]

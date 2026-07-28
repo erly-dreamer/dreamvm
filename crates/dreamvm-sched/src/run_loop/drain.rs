@@ -17,11 +17,12 @@ use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
     DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnReplyAction, DistSpawnReplyInput,
-    ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution,
-    MailboxAwaitState, MonitorRef, MsgToken, OffVmRemoteAction, OffVmRemoteChannelTarget,
-    PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistMonitor,
-    PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnReply, PendingDistUnlink,
-    PendingOffVmRemoteChannelMonitor, ProcessStatus, RegName, SeqTraceToken, SpawnOpts,
+    DistSpawnReplyResult, ExitReason, FiberCallTarget, FiberDeliver, FiberPark,
+    MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken, OffVmRemoteAction,
+    OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
+    PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnReply,
+    PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus, RegName, SeqTraceToken,
+    SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
@@ -5638,9 +5639,11 @@ impl Scheduler {
                         .apply_dist_spawn_reply(DistSpawnReplyInput {
                             requester: to,
                             request_ref: request_id,
-                            ok,
-                            child: pid,
-                            error_reason,
+                            result: if ok {
+                                DistSpawnReplyResult::Accepted(pid)
+                            } else {
+                                DistSpawnReplyResult::Refused(error_reason)
+                            },
                             link_confirmed: link,
                             monitor_confirmed: monitor,
                         });

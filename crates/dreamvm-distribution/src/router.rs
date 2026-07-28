@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
-    DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput, ExitReason, MonitorNodesOpts,
-    MonitorObject, PendingDistRelationshipNoproc, ProcessTable, RegName, SeqTraceToken,
-    signal_queue::Signal,
+    DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyResult, ExitReason,
+    MonitorNodesOpts, MonitorObject, PendingDistRelationshipNoproc, ProcessTable, RegName,
+    SeqTraceToken, signal_queue::Signal,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -1977,9 +1977,11 @@ pub fn apply_events_to_table(
                 let reply = table.apply_dist_spawn_reply(DistSpawnReplyInput {
                     requester: to,
                     request_ref: request_id,
-                    ok,
-                    child: pid,
-                    error_reason,
+                    result: if ok {
+                        DistSpawnReplyResult::Accepted(pid)
+                    } else {
+                        DistSpawnReplyResult::Refused(error_reason)
+                    },
                     link_confirmed: link,
                     monitor_confirmed: monitor,
                 });
