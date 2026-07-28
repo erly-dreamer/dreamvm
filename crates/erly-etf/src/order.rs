@@ -372,9 +372,8 @@ fn cmp_int_float(int_neg: bool, int_mag: &[u8], f: f64) -> Ordering {
     //   |int| * 2^s  vs  mant * 2^t,  where s = max(0,-exp), t = max(0,exp).
     let s = if exp < 0 { (-exp) as u32 } else { 0 };
     let t = if exp >= 0 { exp as u32 } else { 0 };
-    let lhs = shl_bits(int_mag, s);
-    let rhs = shl_bits(&mant.to_le_bytes(), t);
-    let mc = cmp_mag(&lhs, &rhs);
+    let mantissa = mant.to_le_bytes();
+    let mc = cmp_shifted_mag(int_mag, s, &mantissa, t);
     if int_neg { mc.reverse() } else { mc }
 }
 
@@ -395,29 +394,54 @@ fn decompose_f64(f: f64) -> (bool, u64, i32) {
     }
 }
 
-/// Multiply a little-endian magnitude by `2^bits`.
-fn shl_bits(mag: &[u8], bits: u32) -> Vec<u8> {
+/// Compare two little-endian magnitudes after independently multiplying them
+/// by powers of two. Shifted bytes are projected directly from the input
+/// slices so mixed integer/float comparison does not allocate normalization
+/// buffers.
+fn cmp_shifted_mag(a: &[u8], a_shift: u32, b: &[u8], b_shift: u32) -> Ordering {
+    let a = trim(a);
+    let b = trim(b);
+    let a_bits = magnitude_bit_len(a) + a_shift as usize;
+    let b_bits = magnitude_bit_len(b) + b_shift as usize;
+    let bit_len_order = a_bits.cmp(&b_bits);
+    if bit_len_order != Ordering::Equal {
+        return bit_len_order;
+    }
+
+    let byte_len = a_bits.div_ceil(8);
+    for index in (0..byte_len).rev() {
+        let order = shifted_magnitude_byte(a, a_shift, index)
+            .cmp(&shifted_magnitude_byte(b, b_shift, index));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+fn magnitude_bit_len(mag: &[u8]) -> usize {
     let mag = trim(mag);
     if mag.is_empty() {
-        return Vec::new();
+        return 0;
     }
-    let byte_shift = (bits / 8) as usize;
-    let bit_shift = bits % 8;
-    let mut out = vec![0u8; byte_shift];
-    if bit_shift == 0 {
-        out.extend_from_slice(mag);
+    let high = *mag.last().expect("non-empty after trim");
+    (mag.len() - 1) * 8 + (8 - high.leading_zeros() as usize)
+}
+
+fn shifted_magnitude_byte(mag: &[u8], shift: u32, index: usize) -> u8 {
+    let byte_shift = (shift / 8) as usize;
+    if index < byte_shift {
+        return 0;
+    }
+    let bit_shift = shift % 8;
+    let source = index - byte_shift;
+    let low = mag.get(source).copied().unwrap_or(0) << bit_shift;
+    let carry = if bit_shift == 0 || source == 0 {
+        0
     } else {
-        let mut carry = 0u16;
-        for &b in mag {
-            let v = ((b as u16) << bit_shift) | carry;
-            out.push((v & 0xff) as u8);
-            carry = v >> 8;
-        }
-        if carry != 0 {
-            out.push(carry as u8);
-        }
-    }
-    out
+        mag.get(source - 1).copied().unwrap_or(0) >> (8 - bit_shift)
+    };
+    low | carry
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +713,58 @@ mod tests {
             digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
         });
         lt(&float(1.0e19), &big); // 2^64 ~= 1.8e19 > 1e19
+
+        // Preserve exact ordering around the first integer f64 cannot
+        // distinguish from 2^64.
+        let two_to_64 = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+        });
+        let two_to_64_plus_one = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![1, 0, 0, 0, 0, 0, 0, 0, 1],
+        });
+        eq(&two_to_64, &float(18_446_744_073_709_551_616.0));
+        lt(&float(18_446_744_073_709_551_616.0), &two_to_64_plus_one);
+
+        // The virtual shift also covers the largest negative exponent.
+        lt(&Term::SmallInteger(0), &float(f64::from_bits(1)));
+    }
+
+    #[test]
+    fn shifted_magnitude_projection_matches_materialized_values() {
+        fn shifted(mut magnitude: Vec<u8>, bits: u32) -> Vec<u8> {
+            let byte_shift = (bits / 8) as usize;
+            let bit_shift = bits % 8;
+            let mut out = vec![0_u8; byte_shift];
+            let mut carry = 0_u16;
+            for byte in magnitude.drain(..) {
+                let value = ((byte as u16) << bit_shift) | carry;
+                out.push(value as u8);
+                carry = value >> 8;
+            }
+            if carry != 0 {
+                out.push(carry as u8);
+            }
+            out
+        }
+
+        let cases = [
+            (vec![1], 0),
+            (vec![0xff], 1),
+            (vec![0x81, 0x7f], 7),
+            (vec![1], 8),
+            (vec![1, 2, 3], 9),
+            (vec![1], 1074),
+        ];
+        for (a, a_shift) in &cases {
+            for (b, b_shift) in &cases {
+                assert_eq!(
+                    cmp_shifted_mag(a, *a_shift, b, *b_shift),
+                    cmp_mag(&shifted(a.clone(), *a_shift), &shifted(b.clone(), *b_shift))
+                );
+            }
+        }
     }
 
     #[test]

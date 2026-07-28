@@ -409,9 +409,9 @@ sites `.map_err` to their own error type. Helpers:
     (see Out of scope).
   - Allocation: one per-term `Vec` for compound terms (tuple, list,
     map, binary). Reference ID words decode in a fixed five-word stack
-    buffer. Integer-to-integer ordering uses borrowed or inline magnitude
-    views rather than allocating temporary normalization buffers. Atoms
-    reuse `Arc<str>` from `erly-symbols`.
+    buffer. Numeric ordering uses borrowed or inline magnitude views and
+    virtual bit shifts rather than allocating temporary normalization
+    buffers. Atoms reuse `Arc<str>` from `erly-symbols`.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
   three input sizes (small term, 1 KB, 1 MB) for both decode and
   encode, plus an encode-only leaf term that guards the direct path
