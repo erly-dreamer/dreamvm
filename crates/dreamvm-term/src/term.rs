@@ -600,6 +600,19 @@ impl Term {
         self.0
     }
 
+    /// Whether `self` and `other` are the same tagged BEAM word.
+    ///
+    /// Equal immediate values have the same word. Heap-backed terms have the
+    /// same word only when they refer to the same cell; distinct cells with
+    /// structurally equal contents return `false`. This is the narrow identity
+    /// predicate used by OTP-compatible debug inspection.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn has_same_tagged_word(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
     /// Take the raw word and forget `self`, so its `Drop` does not free the
     /// payload. The caller becomes responsible for the word's heap payload.
     #[inline]
