@@ -84,19 +84,27 @@ pub struct RpcEnvelope {
 // Typed child spec builder (map-form only; canonical since OTP-18).
 pub struct ChildSpec {
     pub id: Term,                  // child_id() :: term()
-    pub start: Mfa,                // mfargs() encoded as {M, F, []}
+    pub start: ChildStart,         // mfargs() encoded as {M, F, Args}
     pub restart: Option<Restart>,
     pub shutdown: Option<Shutdown>,
     pub child_type: Option<ChildSpecType>,
     pub modules: Option<Modules>,
 }
+pub struct ChildStart {
+    pub module: Atom,
+    pub function: Atom,
+    pub args: Vec<Term>,
+}
+impl ChildStart {
+    pub fn new(module: Atom, function: Atom, args: Vec<Term>) -> Self;
+}
 impl ChildSpec {
-    pub fn new(id: Term, start: Mfa) -> Self;
+    pub fn new(id: Term, start: ChildStart) -> Self;
     pub fn with_restart(self, restart: Restart) -> Self;
     pub fn with_shutdown(self, shutdown: Shutdown) -> Self;
     pub fn with_child_type(self, child_type: ChildSpecType) -> Self;
     pub fn with_modules(self, modules: Modules) -> Self;
-    pub fn encode(&self) -> Term;  // #{id => Id, start => {M,F,[]}, ...}
+    pub fn encode(&self) -> Term;  // #{id => Id, start => {M,F,Args}, ...}
 }
 
 pub enum Restart      { Permanent, Transient, Temporary }
@@ -286,8 +294,10 @@ return in both the 2-tuple and 3-tuple forms (`supervisor.erl:1049-1053`).
 child spec (map form since OTP-18, or legacy 6-tuple for backward compat);
 for `simple_one_for_one` supervisors it is a list of extra args. The typed
 `ChildSpec` builder ships as `encode_start_child_call_typed(sup_ref, &ChildSpec)`
-(map-form only); the raw-Term path remains for the legacy 6-tuple and
-`simple_one_for_one` extra-arg lists.
+(map-form only). Its `ChildStart` carries the concrete argument terms OTP
+passes to the start function; it does not use identity-only
+`erly_symbols::Mfa`, whose arity cannot preserve those terms. The raw-Term
+path remains for the legacy 6-tuple and `simple_one_for_one` extra-arg lists.
 
 `ChildMutationReason::Other(Box<Term>)` is the forward-compatible
 catch-all (and is what `restart_child`'s arbitrary start-link
@@ -351,6 +361,9 @@ cannot fail.
 5. **ChildSpec is opaque at v0.1.** `parse_get_childspec_reply` returns
    the spec as `Term` without deep-parsing. Both map and tuple forms
    pass through unchanged.
+6. **Typed child starts preserve arguments.** `ChildStart::args` encodes as
+   the proper list in `{Module, Function, Args}`; non-empty start arguments
+   are never replaced with `[]`.
 
 ## Out of scope
 

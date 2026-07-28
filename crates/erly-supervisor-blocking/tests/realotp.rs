@@ -34,12 +34,13 @@ use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_supervisor::{
-    ChildMutationReason, ChildSpec, ChildSpecType, Modules, Restart, Shutdown, sup_local,
+    ChildMutationReason, ChildSpec, ChildSpecType, ChildStart, Modules, Restart, Shutdown,
+    sup_local,
 };
 use erly_supervisor_blocking::{
     ChildState, StartChildResult, SupervisorClient, SupervisorClientError,
 };
-use erly_symbols::{Atom, Mfa, Pid};
+use erly_symbols::{Atom, Pid};
 
 fn kernel_sup_ref() -> Term {
     Term::Atom(Atom::from_utf8(b"kernel_sup").unwrap())
@@ -579,7 +580,8 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
 const START_CHILD_SUPERVISOR_SOURCE: &str = "\
 -module(erly_sup_startchild_subject).
 -behaviour(supervisor).
--export([start_link/0, start_and_block/0, init/1, worker_start/0, worker_loop/0]).
+-export([start_link/0, start_and_block/0, init/1,
+         worker_start/0, worker_start/1, worker_loop/0]).
 
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
@@ -595,6 +597,9 @@ init([]) ->
 worker_start() ->
     Pid = proc_lib:spawn_link(fun() -> ?MODULE:worker_loop() end),
     {ok, Pid}.
+
+worker_start(configured) ->
+    worker_start().
 
 worker_loop() ->
     receive _ -> ok after infinity -> ?MODULE:worker_loop() end.
@@ -1047,12 +1052,12 @@ fn supervisor_live_start_child_typed_builder_against_real_otp() {
 
     // Build a ChildSpec via the typed builder.
     let worker3_atom = Atom::from_utf8(b"worker3").unwrap();
-    let mfa = Mfa {
-        module: module_atom.clone(),
-        function: Atom::from_utf8(b"worker_start").unwrap(),
-        arity: 0,
-    };
-    let typed_spec = ChildSpec::new(Term::Atom(worker3_atom.clone()), mfa)
+    let start = ChildStart::new(
+        module_atom.clone(),
+        Atom::from_utf8(b"worker_start").unwrap(),
+        vec![Term::Atom(Atom::known("configured"))],
+    );
+    let typed_spec = ChildSpec::new(Term::Atom(worker3_atom.clone()), start)
         .with_restart(Restart::Permanent)
         .with_shutdown(Shutdown::Millis(100))
         .with_child_type(ChildSpecType::Worker)

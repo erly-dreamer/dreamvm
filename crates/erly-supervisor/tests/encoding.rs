@@ -10,12 +10,12 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_supervisor::{
-    ChildSpec, ChildSpecType, Modules, Restart, RpcEnvelope, Shutdown, encode_count_children_call,
-    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
-    encode_restart_child_call, encode_start_child_call_typed, encode_terminate_child_call,
-    encode_which_children_call, sup_local, sup_pid,
+    ChildSpec, ChildSpecType, ChildStart, Modules, Restart, RpcEnvelope, Shutdown,
+    encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
+    encode_get_childspec_call, encode_restart_child_call, encode_start_child_call_typed,
+    encode_terminate_child_call, encode_which_children_call, sup_local, sup_pid,
 };
-use erly_symbols::{Atom, Mfa, Pid};
+use erly_symbols::{Atom, Pid};
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
@@ -254,12 +254,12 @@ fn get_callback_module_arg_is_the_pid() {
 // ChildSpec builder
 // ---------------------------------------------------------------------------
 
-fn make_mfa(module: &str, function: &str) -> Mfa {
-    Mfa {
-        module: Atom::from_utf8(module.as_bytes()).unwrap(),
-        function: Atom::from_utf8(function.as_bytes()).unwrap(),
-        arity: 0,
-    }
+fn make_start(module: &str, function: &str) -> ChildStart {
+    ChildStart::new(
+        Atom::from_utf8(module.as_bytes()).unwrap(),
+        Atom::from_utf8(function.as_bytes()).unwrap(),
+        Vec::new(),
+    )
 }
 
 fn extract_map_pairs(t: &Term) -> &[(Term, Term)] {
@@ -281,8 +281,8 @@ fn find_map_value<'a>(pairs: &'a [(Term, Term)], key: &str) -> Option<&'a Term> 
 #[test]
 fn child_spec_minimum_encodes_id_and_start_only() {
     let id = atom_term("worker1");
-    let mfa = make_mfa("my_module", "start_link");
-    let spec = ChildSpec::new(id.clone(), mfa.clone());
+    let start = make_start("my_module", "start_link");
+    let spec = ChildSpec::new(id.clone(), start);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
 
@@ -309,12 +309,36 @@ fn child_spec_minimum_encodes_id_and_start_only() {
     }
 }
 
+#[test]
+fn child_spec_start_preserves_nonempty_arguments() {
+    let start = ChildStart::new(
+        Atom::known("my_module"),
+        Atom::known("start_link"),
+        vec![Term::Atom(Atom::known("configured"))],
+    );
+    let encoded = ChildSpec::new(atom_term("worker1"), start).encode();
+    let pairs = extract_map_pairs(&encoded);
+    let start = find_map_value(pairs, "start").expect("start key");
+
+    assert_eq!(
+        start,
+        &Term::Tuple(vec![
+            atom_term("my_module"),
+            atom_term("start_link"),
+            Term::List {
+                elements: vec![atom_term("configured")],
+                tail: Box::new(Term::Nil),
+            },
+        ])
+    );
+}
+
 /// Full spec: all six fields set.
 #[test]
 fn child_spec_full_encodes_all_six_fields() {
     let id = atom_term("full_worker");
-    let mfa = make_mfa("full_mod", "start_link");
-    let spec = ChildSpec::new(id.clone(), mfa)
+    let start = make_start("full_mod", "start_link");
+    let spec = ChildSpec::new(id.clone(), start)
         .with_restart(Restart::Transient)
         .with_shutdown(Shutdown::Millis(3000))
         .with_child_type(ChildSpecType::Worker)
@@ -344,7 +368,8 @@ fn child_spec_full_encodes_all_six_fields() {
 /// Restart::Permanent encodes as the atom `permanent`.
 #[test]
 fn child_spec_restart_permanent() {
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_restart(Restart::Permanent);
+    let spec =
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_restart(Restart::Permanent);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(
@@ -356,7 +381,8 @@ fn child_spec_restart_permanent() {
 /// Restart::Transient encodes as the atom `transient`.
 #[test]
 fn child_spec_restart_transient() {
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_restart(Restart::Transient);
+    let spec =
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_restart(Restart::Transient);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(
@@ -368,7 +394,8 @@ fn child_spec_restart_transient() {
 /// Restart::Temporary encodes as the atom `temporary`.
 #[test]
 fn child_spec_restart_temporary() {
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_restart(Restart::Temporary);
+    let spec =
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_restart(Restart::Temporary);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(
@@ -380,7 +407,7 @@ fn child_spec_restart_temporary() {
 /// Shutdown::Brutal encodes as the atom `brutal_kill`.
 #[test]
 fn child_spec_shutdown_brutal_kill() {
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Brutal);
+    let spec = ChildSpec::new(atom_term("w"), make_start("m", "f")).with_shutdown(Shutdown::Brutal);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(
@@ -393,7 +420,7 @@ fn child_spec_shutdown_brutal_kill() {
 #[test]
 fn child_spec_shutdown_millis() {
     let spec =
-        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Millis(5000));
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_shutdown(Shutdown::Millis(5000));
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(
@@ -410,7 +437,7 @@ fn child_spec_shutdown_millis() {
 fn child_spec_shutdown_millis_above_i32_max_encodes_bigint() {
     let value = (i32::MAX as u64) + 1;
     let spec =
-        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Millis(value));
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_shutdown(Shutdown::Millis(value));
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     let shutdown = find_map_value(pairs, "shutdown").expect("shutdown key present");
@@ -436,7 +463,7 @@ fn child_spec_shutdown_millis_above_i32_max_encodes_bigint() {
 fn child_spec_shutdown_millis_above_u32_max_encodes_bigint() {
     let value = (u32::MAX as u64) + 1;
     let spec =
-        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Millis(value));
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_shutdown(Shutdown::Millis(value));
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     let shutdown = find_map_value(pairs, "shutdown").expect("shutdown key present");
@@ -456,7 +483,8 @@ fn child_spec_shutdown_millis_above_u32_max_encodes_bigint() {
 /// Shutdown::Infinity encodes as the atom `infinity`.
 #[test]
 fn child_spec_shutdown_infinity() {
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Infinity);
+    let spec =
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_shutdown(Shutdown::Infinity);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(
@@ -469,7 +497,7 @@ fn child_spec_shutdown_infinity() {
 #[test]
 fn child_spec_type_worker() {
     let spec =
-        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_child_type(ChildSpecType::Worker);
+        ChildSpec::new(atom_term("w"), make_start("m", "f")).with_child_type(ChildSpecType::Worker);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(find_map_value(pairs, "type"), Some(&atom_term("worker")));
@@ -478,7 +506,7 @@ fn child_spec_type_worker() {
 /// ChildSpecType::Supervisor encodes as the atom `supervisor`.
 #[test]
 fn child_spec_type_supervisor() {
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f"))
+    let spec = ChildSpec::new(atom_term("w"), make_start("m", "f"))
         .with_child_type(ChildSpecType::Supervisor);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
@@ -491,7 +519,7 @@ fn child_spec_type_supervisor() {
 /// Modules::Dynamic encodes as the atom `dynamic`.
 #[test]
 fn child_spec_modules_dynamic() {
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_modules(Modules::Dynamic);
+    let spec = ChildSpec::new(atom_term("w"), make_start("m", "f")).with_modules(Modules::Dynamic);
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
     assert_eq!(
@@ -504,7 +532,7 @@ fn child_spec_modules_dynamic() {
 #[test]
 fn child_spec_modules_list() {
     let mod_atom = Atom::from_utf8(b"my_mod").unwrap();
-    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f"))
+    let spec = ChildSpec::new(atom_term("w"), make_start("m", "f"))
         .with_modules(Modules::List(vec![mod_atom.clone()]));
     let encoded = spec.encode();
     let pairs = extract_map_pairs(&encoded);
@@ -523,8 +551,8 @@ fn child_spec_modules_list() {
 fn encode_start_child_call_typed_produces_correct_envelope() {
     let sup_ref = atom_term("my_sup");
     let id = atom_term("typed_worker");
-    let mfa = make_mfa("typed_mod", "start_link");
-    let spec = ChildSpec::new(id.clone(), mfa)
+    let start = make_start("typed_mod", "start_link");
+    let spec = ChildSpec::new(id.clone(), start)
         .with_restart(Restart::Permanent)
         .with_shutdown(Shutdown::Millis(5000));
     let env = encode_start_child_call_typed(sup_ref.clone(), &spec);

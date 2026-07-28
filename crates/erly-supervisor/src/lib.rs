@@ -66,8 +66,9 @@
 //! - Mutating: [`parse_start_child_reply`], [`parse_restart_child_reply`],
 //!   [`parse_terminate_child_reply`], [`parse_delete_child_reply`].
 //!
-//! **Types**: [`ChildSpec`] (the builder for `start_child`), [`ChildCounts`],
-//! [`ChildInfo`], [`ChildState`], [`RestartChildOk`], [`StartChildResult`].
+//! **Types**: [`ChildSpec`] and [`ChildStart`] (the builder for
+//! `start_child`), [`ChildCounts`], [`ChildInfo`], [`ChildState`],
+//! [`RestartChildOk`], [`StartChildResult`].
 //!
 //! **Errors**: [`SupervisorError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
@@ -95,7 +96,7 @@ mod encoding;
 mod error;
 mod types;
 
-pub use child_spec::{ChildSpec, ChildSpecType, Modules, Restart, Shutdown};
+pub use child_spec::{ChildSpec, ChildSpecType, ChildStart, Modules, Restart, Shutdown};
 pub use decoding::{
     parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
     parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,

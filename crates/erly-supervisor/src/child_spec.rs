@@ -20,7 +20,7 @@
 //! defaults in `do_check_childspec/2` (`supervisor.erl` lines 2156-2193).
 
 use erly_etf::Term;
-use erly_symbols::{Atom, Mfa};
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -35,17 +35,19 @@ use erly_symbols::{Atom, Mfa};
 /// Build with [`ChildSpec::new`] then chain the optional setters.
 ///
 /// ```rust
-/// use erly_supervisor::{ChildSpec, Restart, Shutdown, ChildSpecType, Modules};
+/// use erly_supervisor::{
+///     ChildSpec, ChildStart, Restart, Shutdown, ChildSpecType, Modules,
+/// };
 /// use erly_etf::Term;
-/// use erly_symbols::{Atom, Mfa};
+/// use erly_symbols::Atom;
 ///
 /// let id = Term::Atom(Atom::from_utf8(b"worker1").unwrap());
-/// let mfa = Mfa {
-///     module: Atom::from_utf8(b"my_module").unwrap(),
-///     function: Atom::from_utf8(b"start_link").unwrap(),
-///     arity: 0,
-/// };
-/// let spec = ChildSpec::new(id, mfa)
+/// let start = ChildStart::new(
+///     Atom::from_utf8(b"my_module").unwrap(),
+///     Atom::from_utf8(b"start_link").unwrap(),
+///     vec![Term::Atom(Atom::from_utf8(b"configured").unwrap())],
+/// );
+/// let spec = ChildSpec::new(id, start)
 ///     .with_restart(Restart::Permanent)
 ///     .with_shutdown(Shutdown::Millis(5000))
 ///     .with_child_type(ChildSpecType::Worker);
@@ -57,18 +59,9 @@ pub struct ChildSpec {
     ///
     /// OTP allows any term as a child id (`supervisor.erl` line 343).
     pub id: Term,
-    /// Mandatory start function (`mfargs() :: {M :: module(), F :: atom(), A :: [term()]}`).
-    ///
-    /// `erly_symbols::Mfa` carries `(module, function, arity)`. The encoded
-    /// args list is always empty (`[]`) because `ChildSpec` models the
-    /// *spec-level* MFA (the supervisor stores these args and appends them at
-    /// start time), not a live call. For `simple_one_for_one` supervisors the
-    /// extra args come from the `start_child` call itself; for regular
-    /// supervisors the args in the spec are the complete call arguments.
-    ///
-    /// If you need a non-empty args list, use the raw-Term path via
-    /// [`encode_start_child_call`](crate::encode_start_child_call) directly.
-    pub start: Mfa,
+    /// Mandatory start function and its stored call arguments
+    /// (`mfargs() :: {M :: module(), F :: atom(), A :: [term()]}`).
+    pub start: ChildStart,
     /// Optional restart type (`permanent | transient | temporary`).
     ///
     /// When `None`, OTP applies its default `permanent`
@@ -96,7 +89,7 @@ impl ChildSpec {
     ///
     /// All optional fields default to `None`; OTP will apply its own
     /// defaults when the spec is submitted via `start_child/2`.
-    pub fn new(id: Term, start: Mfa) -> Self {
+    pub fn new(id: Term, start: ChildStart) -> Self {
         ChildSpec {
             id,
             start,
@@ -142,7 +135,7 @@ impl ChildSpec {
         // id => Id
         pairs.push((atom_term("id"), self.id.clone()));
 
-        // start => {M, F, []}
+        // start => {M, F, Args}
         pairs.push((atom_term("start"), encode_mfa(&self.start)));
 
         // restart => permanent | transient | temporary
@@ -166,6 +159,32 @@ impl ChildSpec {
         }
 
         Term::Map(pairs)
+    }
+}
+
+/// The start function stored in an OTP child specification.
+///
+/// Unlike [`erly_symbols::Mfa`], which identifies code by module, function,
+/// and arity, a child start entry carries the concrete argument terms OTP will
+/// pass to the function. The encoded wire shape is `{Module, Function, Args}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildStart {
+    /// Module containing the child start function.
+    pub module: Atom,
+    /// Child start function name.
+    pub function: Atom,
+    /// Arguments OTP passes to the start function.
+    pub args: Vec<Term>,
+}
+
+impl ChildStart {
+    /// Build a child start entry from its module, function, and arguments.
+    pub fn new(module: Atom, function: Atom, args: Vec<Term>) -> Self {
+        Self {
+            module,
+            function,
+            args,
+        }
     }
 }
 
@@ -316,17 +335,20 @@ impl Modules {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Encode the start MFA as `{Module, Function, []}`.
-///
-/// The args list is always empty (`[]` / `Term::Nil`) because this builder
-/// targets the spec-level MFA (the args stored in the child spec and passed
-/// at start time). Callers needing a populated args list should use the
-/// raw-Term path directly.
-fn encode_mfa(mfa: &Mfa) -> Term {
+/// Encode the start entry as `{Module, Function, Args}`.
+fn encode_mfa(start: &ChildStart) -> Term {
+    let args = if start.args.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: start.args.clone(),
+            tail: Box::new(Term::Nil),
+        }
+    };
     Term::Tuple(vec![
-        Term::Atom(mfa.module.clone()),
-        Term::Atom(mfa.function.clone()),
-        Term::Nil,
+        Term::Atom(start.module.clone()),
+        Term::Atom(start.function.clone()),
+        args,
     ])
 }
 
