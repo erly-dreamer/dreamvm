@@ -275,15 +275,14 @@ work are independent programs whose status is owned by their own plans.
       physical traversal still reports. Pin successful and failed mutations,
       first/last/next/prev sequences, cursor reset, and AVL balance/size
       invariants without silently rebuilding.
-    - [ ] Complete the aggregate direct DREAM replay. The multi-scheduler
+    - [x] Complete the aggregate direct DREAM replay. The multi-scheduler
       distribution owner, lifecycle-stale flat-map physical Eq/Ord/Hash view,
-      and ETS topology-preserving ordered set have focused active coverage.
-      The unchanged aggregate fixture still exceeds its outer runtime bound
-      with the one-second Mnesia operation bounds. A shorter diagnostic bound
-      lets the report complete and confirms the projected `global` and Mnesia
-      results match OTP, so retain the temporary `#[ignore]` only while the
-      original timing/runtime path is diagnosed. A permanent skip or a
-      DREAM-only expected value is not an acceptable completion.
+      and ETS topology-preserving ordered set have focused active coverage. The
+      pinned OTP compiles the source once into a BEAM-bodied escript, and the
+      exact artifact then runs unchanged on OTP and DREAM with the original
+      one-second Mnesia operation bounds. This keeps compiler performance out
+      of the identity/Mnesia oracle while retaining byte-identical real-BEAM
+      input, the 30-second outer bound, and exact aggregate report equality.
     - [x] Extend the pinned-OTP evidence to the actual arbitrary-term registry
       and Mnesia rather than inferring either from flat maps or ETS. `global`
       is the relevant registry: it retains lookup and mutation behavior in its

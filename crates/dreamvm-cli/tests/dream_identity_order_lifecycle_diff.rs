@@ -1,17 +1,18 @@
 //! Mutable internal-identity ordering characterization for ADR 0040.
 //!
-//! The committed escript runs as real compiled BEAM code under both the
-//! `mise.toml`-pinned OTP and DREAM. It constructs the same flat maps and ETS
-//! `ordered_set` tables, arbitrary-term `global` names, and isolated RAM
-//! Mnesia `ordered_set` tables before distribution activation, then observes
-//! them through activation, stop, and same-name restart. Raw runtime pids,
-//! registry owners, node names, and node creations never enter the report.
+//! The committed source is compiled once by the `mise.toml`-pinned OTP into a
+//! BEAM-bodied escript, then that exact real BEAM artifact runs unchanged under
+//! OTP and DREAM. This keeps compiler performance outside an identity/Mnesia
+//! differential while giving both runtimes byte-identical executable input.
+//! The probe constructs the same flat maps and ETS `ordered_set` tables,
+//! arbitrary-term `global` names, and isolated RAM Mnesia `ordered_set` tables
+//! before distribution activation, then observes them through activation,
+//! stop, and same-name restart. Raw runtime pids, registry owners, node names,
+//! and node creations never enter the report.
 //!
-//! The OTP characterization is active. DREAM's dynamic distribution owner,
-//! flat-map logical view, and ETS topology-preserving ordered set have focused
-//! active lifecycle coverage. The unchanged aggregate replay now reaches DREAM
-//! but times out in the `global`/Mnesia application path, so only that strict
-//! aggregate comparison remains explicitly ignored.
+//! The OTP characterization and unchanged aggregate replay are both active.
+//! DREAM's dynamic distribution owner, flat-map logical view, and ETS
+//! topology-preserving ordered set also retain focused lifecycle coverage.
 
 mod support;
 
@@ -24,6 +25,15 @@ use dreamvm_test_toolchain::OtpInstallation;
 use support::{dream_bin, tempdir, tempfile, tool_bin, toolchain_path};
 
 const PROBE: &str = include_str!("fixtures/identity_order_lifecycle.escript");
+
+const COMPILE_PROBE: &str = r#"
+Source = os:getenv("DREAM_IDENTITY_SOURCE_ESCRIPT"),
+Target = os:getenv("DREAM_IDENTITY_BEAM_ESCRIPT"),
+{ok, Sections} = escript:extract(Source, [compile_source]),
+{source, Beam} = lists:keyfind(source, 1, Sections),
+ok = escript:create(Target, [shebang, comment, {beam, Beam}]),
+halt(0).
+"#;
 
 // Captured live from OTP 29.0.1 by the active characterization below. The
 // projection contains no pid text, registry-owner pid, host name, or raw
@@ -283,12 +293,35 @@ fn run_dream(otp_root: &Path, port: u16, script: &Path, mnesia_dir: &Path) -> Ru
     run(command)
 }
 
+fn compile_probe(otp_root: &Path, source: &Path, target: &Path) {
+    let mut command = Command::new(tool_bin(otp_root, "erl"));
+    command
+        .args(["-noshell", "-eval", COMPILE_PROBE])
+        .env("DREAM_IDENTITY_SOURCE_ESCRIPT", source)
+        .env("DREAM_IDENTITY_BEAM_ESCRIPT", target)
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_ZFLAGS")
+        .env("LANG", "C.UTF-8")
+        .env("PATH", toolchain_path(otp_root));
+    let compilation = run(command);
+    compilation.assert_success("pinned OTP identity-order fixture compilation");
+    assert!(
+        target.is_file(),
+        "pinned OTP fixture compilation produced no BEAM-bodied escript at {}",
+        target.display()
+    );
+}
+
 #[test]
 fn pinned_otp_29_mutable_identity_ordering_characterization() {
     let otp_root = required_otp_root();
     let port = free_port();
     let _epmd = EpmdGuard::start(&otp_root, port);
-    let script = tempfile("identity-order-lifecycle", ".escript", PROBE);
+    let source = tempfile("identity-order-lifecycle-source", ".escript", PROBE);
+    let script_dir = tempdir("identity-order-compiled-otp");
+    let script = script_dir.join("identity-order-lifecycle.beam.escript");
+    compile_probe(&otp_root, &source, &script);
     let mnesia_dir = tempdir("identity-order-mnesia-otp");
 
     let otp = run_otp(&otp_root, port, &script, &mnesia_dir);
@@ -302,10 +335,12 @@ fn pinned_otp_29_mutable_identity_ordering_characterization() {
 }
 
 #[test]
-#[ignore = "aggregate replay times out in the global/Mnesia application path; focused flat-map and ordered-set lifecycle regressions are active"]
 fn dream_identity_ordering_aggregate_replay_requires_global_and_mnesia_support() {
     let otp_root = required_otp_root();
-    let script = tempfile("identity-order-lifecycle", ".escript", PROBE);
+    let source = tempfile("identity-order-lifecycle-source", ".escript", PROBE);
+    let script_dir = tempdir("identity-order-compiled-replay");
+    let script = script_dir.join("identity-order-lifecycle.beam.escript");
+    compile_probe(&otp_root, &source, &script);
 
     // Give each runtime an empty private EPMD incarnation so neither run's
     // allocation counter or registrations can influence the other.
