@@ -122,6 +122,7 @@ impl SupervisedGlobalHost {
             pid: supervisor_pid.clone(),
         });
 
+        let drive_pid = supervisor_pid.clone();
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally if the task panics.
         let exit_route = Some(crate::supervise::HostExitRoute {
@@ -132,7 +133,9 @@ impl SupervisedGlobalHost {
             runtime,
             "global_name_server",
             exit_route,
-            drive(inbound.rx, host_op_tx, query_tx, pid_gen, atom_table),
+            drive(
+                inbound.rx, host_op_tx, query_tx, pid_gen, atom_table, drive_pid,
+            ),
         );
     }
 }
@@ -283,14 +286,24 @@ async fn drive(
     query_tx: Option<StdSender<SubstrateQuery>>,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    supervisor_pid: DreamPid,
 ) {
     // Build the Tx with the authoritative-read hatch when wired (the global host
     // needs it); fall back to push-only if the caller passed no query sender.
     let mut tx = match query_tx {
-        Some(query_tx) => {
-            DreamSubstrateTx::with_query(host_op_tx, query_tx, pid_gen, Arc::clone(&atom_table))
-        }
-        None => DreamSubstrateTx::new(host_op_tx, pid_gen, Arc::clone(&atom_table)),
+        Some(query_tx) => DreamSubstrateTx::with_query_and_self_pid(
+            host_op_tx,
+            query_tx,
+            pid_gen,
+            Arc::clone(&atom_table),
+            supervisor_pid.to_erly(),
+        ),
+        None => DreamSubstrateTx::with_self_pid(
+            host_op_tx,
+            pid_gen,
+            Arc::clone(&atom_table),
+            supervisor_pid.to_erly(),
+        ),
     };
     let mut host = GlobalHost::new();
 

@@ -121,6 +121,7 @@ impl SupervisedCodeHost {
             pid: supervisor_pid.clone(),
         });
 
+        let drive_pid = supervisor_pid.clone();
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally if the task panics.
         let exit_route = Some(crate::supervise::HostExitRoute {
@@ -131,7 +132,9 @@ impl SupervisedCodeHost {
             runtime,
             "code_server",
             exit_route,
-            drive(inbound.rx, host_op_tx, pid_gen, atom_table, modules),
+            drive(
+                inbound.rx, host_op_tx, pid_gen, atom_table, drive_pid, modules,
+            ),
         );
     }
 }
@@ -247,14 +250,22 @@ async fn drive(
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    supervisor_pid: DreamPid,
     modules: Vec<ModuleEntry>,
 ) {
-    let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        pid_gen,
+        Arc::clone(&atom_table),
+        supervisor_pid.to_erly(),
+    );
 
-    // with_substrate mints the host's self-pid and queues its own
+    // with_substrate mints an erly-side host pid and queues its own
     // HostOp::Register for code_server (which loses to the supervisor's earlier
-    // one). If construction fails (only on a closed HostOp channel), there is
-    // nothing to drive; end the task.
+    // one). The transmitter remains bound to the resident supervisor pid, so
+    // outbound replies pass the scheduler's ordinary-sender liveness check. If
+    // construction fails (only on a closed HostOp channel), there is nothing
+    // to drive; end the task.
     let mut host = match CodeHost::with_substrate(&mut tx, modules) {
         Ok(host) => host,
         Err(_) => return,

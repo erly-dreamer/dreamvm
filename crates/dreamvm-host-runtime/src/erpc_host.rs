@@ -160,6 +160,7 @@ impl SupervisedErpcHost {
             query_tx: _,
         } = wiring;
 
+        let drive_pid = supervisor_pid.clone();
         // P2 exit-to-peers: the supervisor pid was minted before this task
         // starts, so the watcher can exit it abnormally on a panic.
         let exit_route = Some(crate::supervise::HostExitRoute::new(
@@ -175,6 +176,7 @@ impl SupervisedErpcHost {
                 host_op_tx,
                 pid_gen,
                 atom_table,
+                drive_pid,
                 ErpcHost::build(handler),
             ),
         );
@@ -284,9 +286,15 @@ async fn drive(
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    supervisor_pid: DreamPid,
     mut host: ErpcHost,
 ) {
-    let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        pid_gen,
+        Arc::clone(&atom_table),
+        supervisor_pid.to_erly(),
+    );
     let mut tick = tokio::time::interval(RESULT_DRAIN_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

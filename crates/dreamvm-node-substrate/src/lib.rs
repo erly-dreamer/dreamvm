@@ -231,10 +231,10 @@ pub struct DreamSubstrateTx {
     atom_table: Arc<AtomTable>,
     /// Snapshot of the host's own registered names, for `whereis`.
     own_names: Mutex<HashMap<Atom, DreamPid>>,
-    /// The host's own self-pid (the first `spawn_local` / `spawn_local_named`
-    /// pid), used as the distribution `From` for [`HostOp::Send`]. `None`
-    /// until the host spawns itself; a send issued earlier uses a node-local
-    /// sentinel origin.
+    /// The host's own self-pid, used as the distribution `From` for
+    /// [`HostOp::Send`]. Substrate-created hosts record their first
+    /// `spawn_local` / `spawn_local_named` pid; scheduler-installed hosts bind
+    /// their existing resident pid through [`Self::with_self_pid`].
     self_pid: Mutex<Option<DreamPid>>,
     /// Composite native processes whose exit is settled by their owning host
     /// before the scheduler publishes DOWN.
@@ -343,6 +343,24 @@ impl DreamSubstrateTx {
         }
     }
 
+    /// Build an authoritative-read substrate handle for an already-installed
+    /// host process.
+    ///
+    /// This combines [`Self::with_query`] with [`Self::with_self_pid`]:
+    /// scheduler-owned reads use `query_tx`, while outbound send and reply
+    /// effects carry the resident host process as their sender.
+    pub fn with_query_and_self_pid(
+        tx: HostOpSender,
+        query_tx: Sender<SubstrateQuery>,
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+        self_pid: Pid,
+    ) -> Self {
+        let mut substrate = Self::with_self_pid(tx, pid_gen, atom_table, self_pid);
+        substrate.query_tx = Some(query_tx);
+        substrate
+    }
+
     /// Retain the distribution peer that carried one erpc spawn request.
     ///
     /// The erly host's reply callback carries the semantic requester and
@@ -383,11 +401,11 @@ impl DreamSubstrateTx {
             .remove(&pid);
     }
 
-    /// Record the host's self-pid the first time it spawns, for outbound
-    /// [`HostOp::Send`] and [`HostOp::Reply`] effects. Idempotent on
-    /// repeat: the first spawn is the host's own pid (`with_substrate` spawns
-    /// itself before any other `spawn_local`); later child spawns do not
-    /// reassign it.
+    /// Record the host's self-pid when it is still unbound, for outbound
+    /// [`HostOp::Send`] and [`HostOp::Reply`] effects. Idempotent on repeat:
+    /// scheduler-installed hosts retain their explicitly bound pid, while
+    /// substrate-created hosts retain their first spawn; later child spawns do
+    /// not reassign it.
     fn record_self_pid(&self, pid: &DreamPid) {
         let mut slot = self.self_pid.lock().expect("self_pid mutex poisoned");
         if slot.is_none() {

@@ -145,6 +145,7 @@ impl SupervisedIoHost {
             pid: supervisor_pid.clone(),
         });
 
+        let drive_pid = supervisor_pid.clone();
         // P2 exit-to-peers: the supervisor pid was minted before this task
         // starts, so the watcher can exit it abnormally on a panic.
         let exit_route = Some(crate::supervise::HostExitRoute {
@@ -155,7 +156,7 @@ impl SupervisedIoHost {
             runtime,
             "group_leader",
             exit_route,
-            drive(inbound.rx, host_op_tx, pid_gen, atom_table, sink),
+            drive(inbound.rx, host_op_tx, pid_gen, atom_table, drive_pid, sink),
         );
     }
 }
@@ -238,24 +239,31 @@ pub fn install_io_host(
 /// substrate.
 ///
 /// Runs until the inbound channel closes (the supervisor dropped its sender on
-/// exit). Construction calls `IoHost::with_substrate`, which spawns the host's
-/// self-pid (recorded by the Tx as the `HostOp::Send` dist `From`) and issues
-/// the host's own `register("group_leader", _)` (the duplicate registration
-/// that loses to the supervisor's earlier one -- see the module doc).
+/// exit). The transmitter is bound to the resident supervisor pid before
+/// `IoHost::with_substrate` creates its erly-side identity and issues the host's
+/// own `register("group_leader", _)` (the duplicate registration that loses to
+/// the supervisor's earlier one -- see the module doc).
 async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    supervisor_pid: DreamPid,
     sink: Box<dyn IoSink>,
 ) {
-    let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        pid_gen,
+        Arc::clone(&atom_table),
+        supervisor_pid.to_erly(),
+    );
 
-    // with_substrate spawns the host's self-pid (so the Tx records it for the
-    // HostOp::Send dist From) and queues its own register("group_leader", _)
-    // (which loses to the supervisor's earlier one). If construction fails (a
-    // closed HostOp channel, or the name already taken), there is nothing to
-    // drive; end the task.
+    // with_substrate spawns an erly-side host pid and queues its own
+    // register("group_leader", _) (which loses to the supervisor's earlier
+    // one). The transmitter remains bound to the resident supervisor pid, so
+    // outbound io replies pass the scheduler's ordinary-sender liveness check.
+    // If construction fails (a closed HostOp channel, or the name already
+    // taken), there is nothing to drive; end the task.
     let mut host = match IoHost::<_, BoxedSink>::with_substrate(&mut tx, BoxedSink(sink)) {
         Ok(host) => host,
         Err(_) => return,

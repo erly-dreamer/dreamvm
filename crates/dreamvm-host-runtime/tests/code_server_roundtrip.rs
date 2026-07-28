@@ -25,7 +25,8 @@ use erly_code_host_core::ModuleEntry;
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
-const NODE: &str = "dream@127.0.0.1";
+const CODE_CALL_NODE: &str = "code-call@127.0.0.1";
+const GEN_CALL_NODE: &str = "gen-call@127.0.0.1";
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -67,7 +68,8 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     let entry = arith_entry();
     let beam_bytes = entry.object_code.clone();
 
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched =
+        common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(CODE_CALL_NODE));
 
     // Spawn the supervisor RustProcess to get the pid code_server resolves to.
     let (supervised, inbound) = SupervisedCodeHost::new();
@@ -192,7 +194,8 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
 #[test]
 fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     let rt = runtime();
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched =
+        common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(GEN_CALL_NODE));
 
     let (supervised, inbound) = SupervisedCodeHost::new();
     let (supervisor_pid, mut host) =
@@ -226,7 +229,7 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
 
     // {'$gen_call', {CallerPid, Mref}, all_loaded} -- the bare-atom request.
-    let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("3-word ref");
+    let mref = ErlRef::new(atom(GEN_CALL_NODE), 0, &[9, 0, 0]).expect("3-word ref");
     let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![

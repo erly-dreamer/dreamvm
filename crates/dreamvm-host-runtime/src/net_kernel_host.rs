@@ -248,6 +248,7 @@ impl SupervisedNetKernelHost {
             net_ticktime,
             longnames,
         };
+        let drive_pid = supervisor_pid.clone();
         // P2 exit-to-peers: the supervisor pid was minted before this task
         // starts, so the watcher can exit it abnormally on a panic.
         let exit_route = Some(crate::supervise::HostExitRoute {
@@ -267,6 +268,7 @@ impl SupervisedNetKernelHost {
                 host_op_tx,
                 pid_gen,
                 atom_table,
+                drive_pid,
                 config,
                 inbound.connect_state,
                 lifecycle.clone(),
@@ -430,14 +432,16 @@ async fn drive(
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    supervisor_pid: DreamPid,
     config: NetKernelConfig,
     connect_state: Arc<ConnectState>,
     lifecycle: NetKernelHostLifecycle,
 ) {
-    let mut tx = DreamSubstrateTx::new(
+    let mut tx = DreamSubstrateTx::with_self_pid(
         host_op_tx.clone(),
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
+        supervisor_pid.to_erly(),
     );
     let mut state = NetKernelState::new();
 
@@ -483,6 +487,7 @@ async fn drive(
                     &host_op_tx,
                     &pid_gen,
                     &atom_table,
+                    &supervisor_pid,
                     &envelope,
                     node,
                     &lifecycle,
@@ -540,6 +545,7 @@ fn spawn_connect_reply(
     host_op_tx: &HostOpSender,
     pid_gen: &Arc<PidGenerator>,
     atom_table: &Arc<AtomTable>,
+    supervisor_pid: &DreamPid,
     envelope: &GenCallEnvelope,
     node: NodeName,
     lifecycle: &NetKernelHostLifecycle,
@@ -558,6 +564,7 @@ fn spawn_connect_reply(
     let host_op_tx = host_op_tx.clone();
     let pid_gen = Arc::clone(pid_gen);
     let atom_table = Arc::clone(atom_table);
+    let supervisor_pid = supervisor_pid.clone();
     let envelope = envelope.clone();
     let lifecycle = lifecycle.clone();
     let watcher = crate::supervise::spawn_supervised_tracked(
@@ -576,7 +583,12 @@ fn spawn_connect_reply(
                 () = lifecycle.cancelled() => false,
                 result = orx => result.unwrap_or(false),
             };
-            let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, atom_table);
+            let mut tx = DreamSubstrateTx::with_self_pid(
+                host_op_tx,
+                pid_gen,
+                atom_table,
+                supervisor_pid.to_erly(),
+            );
             let reply = atom(if connected { "true" } else { "false" });
             let _ = tx.reply_gen_call(&envelope, reply);
         },
