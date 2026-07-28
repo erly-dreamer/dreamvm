@@ -632,7 +632,12 @@ fn bin_to_list_range(subject: &Term, pos: i64, len: i64) -> Result<Term, Excepti
 
     // Negative Len counts backwards from Pos; normalise to a positive window.
     let (start, length) = if len < 0 {
-        (pos + len, -len)
+        (
+            pos.checked_add(len)
+                .ok_or_else(Exception::badarg_no_interner)?,
+            len.checked_neg()
+                .ok_or_else(Exception::badarg_no_interner)?,
+        )
     } else {
         (pos, len)
     };
@@ -1059,16 +1064,19 @@ fn parse_insert_positions(term: &Term) -> Result<Vec<i64>, Exception> {
 /// backwards (the part is `[Pos+Len, Pos)`). Out-of-range -> `badarg`.
 fn resolve_scope(pos: i64, len: i64, size: usize) -> Result<(usize, usize), Exception> {
     let (start, length) = if len < 0 {
-        (pos + len, -len)
+        (
+            pos.checked_add(len)
+                .ok_or_else(Exception::badarg_no_interner)?,
+            len.checked_neg()
+                .ok_or_else(Exception::badarg_no_interner)?,
+        )
     } else {
         (pos, len)
     };
-    if start < 0 {
-        return Err(Exception::badarg_no_interner());
-    }
-    let lo = start as usize;
+    let lo = usize::try_from(start).map_err(|_| Exception::badarg_no_interner())?;
+    let length = usize::try_from(length).map_err(|_| Exception::badarg_no_interner())?;
     let hi = lo
-        .checked_add(length as usize)
+        .checked_add(length)
         .ok_or_else(Exception::badarg_no_interner)?;
     if hi > size {
         return Err(Exception::badarg_no_interner());

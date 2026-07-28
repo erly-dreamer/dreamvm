@@ -337,6 +337,20 @@ fn match_scope_out_of_range_badarg() {
     );
 }
 
+/// Normalizing the minimum signed length cannot negate it; OTP rejects the
+/// impossible window with `badarg`.
+#[test]
+fn match_scope_minimum_length_is_badarg() {
+    let t = BifTable::new();
+    assert_badarg(
+        &t,
+        "binary",
+        "match",
+        3,
+        &[bin("ab"), bin("a"), list(vec![scope(2, i64::MIN)])],
+    );
+}
+
 // ===========================================================================
 // split
 // ===========================================================================
@@ -802,6 +816,20 @@ fn bin_to_list_out_of_range_badarg() {
         "bin_to_list",
         3,
         &[bin("abc"), int(-1), int(2)],
+    );
+    assert_badarg(
+        &t,
+        "binary",
+        "bin_to_list",
+        3,
+        &[bin("abc"), int(3), int(i64::MIN)],
+    );
+    assert_badarg(
+        &t,
+        "binary",
+        "bin_to_list",
+        2,
+        &[bin("abc"), tup(vec![int(3), int(i64::MIN)])],
     );
 }
 
