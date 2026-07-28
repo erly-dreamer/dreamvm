@@ -7444,12 +7444,10 @@ fn bif_group_leader_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Ex
 /// - Either arg is not a pid.
 /// - `Pid` names a process that is not alive.
 ///
-/// Note: OTP also raises `badarg` when `Leader` is a dead pid. DREAM does
-/// not validate `Leader` liveness (OTP `bif.c::group_leader_2` validates
-/// the target pid with `erts_pid2proc_not_running`; Leader liveness is
-/// effectively checked by the node being live for distribution, which DREAM
-/// does not implement at v0.5). This is a conservative simplification that
-/// does not affect the boot path.
+/// `Leader` may be a local or external pid. OTP validates that it is a pid but
+/// deliberately stores a non-local pid unchanged (`bif.c::group_leader_2`);
+/// `rpc` relies on this when it makes the caller's remote group leader the
+/// leader of a local worker process.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `group_leader_2`.
 #[bif(
@@ -7466,7 +7464,7 @@ pub fn bif_group_leader_2(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let leader = match leader.view() {
-        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => p.clone(),
+        ReprView::Pid(p) => p.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     let target = match pid_term.view() {
@@ -7640,7 +7638,7 @@ fn bif_erts_internal_group_leader_2(
 ) -> Result<Term, Exception> {
     // Both args must be pids.
     let leader = match gl.view() {
-        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => p.clone(),
+        ReprView::Pid(p) => p.clone(),
         _ => return Ok(cached_atom!("badarg")),
     };
     let target = match pid_term.view() {

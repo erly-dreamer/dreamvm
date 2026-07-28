@@ -41,6 +41,11 @@ fn dead_pid(table: &ProcessTable) -> Pid {
         .expect("test pid fields are valid")
 }
 
+fn external_pid(node: &str, id: u32) -> Pid {
+    let node = node.parse().expect("valid external node atom");
+    Pid::external(erly_symbols::Pid::new(node, id, 0, 1))
+}
+
 fn dispatch(
     bif_table: &ProcessBifTable,
     module: &str,
@@ -141,6 +146,33 @@ fn group_leader_2_returns_true_on_success() {
         }
         other => panic!("expected atom 'true', got {other:?}"),
     }
+}
+
+#[test]
+fn group_leader_2_accepts_external_leader_for_local_target() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+    let leader = external_pid("rpc_client@127.0.0.1", 7);
+
+    let result = dispatch(
+        &table,
+        "erlang",
+        "group_leader",
+        2,
+        &caller,
+        &[Term::pid(leader.clone()), Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect("a remote rpc caller may lead a local worker");
+
+    assert!(matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
+    assert_eq!(
+        pt.get(&target).unwrap().group_leader.as_ref(),
+        Some(&leader),
+        "the target must retain the external group-leader identity"
+    );
 }
 
 #[test]
