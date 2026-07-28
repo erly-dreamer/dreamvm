@@ -248,15 +248,9 @@ loop feed the polled `Term` here; `MutateSession` calls
 
 ```text
 pub struct ExitOpts {
-    /// Signal priority override (OTP 28+, `erlang:exit/3` option list).
-    /// `None` sends with default priority.
-    pub priority: Option<ExitPriority>,
-}
-
-pub enum ExitPriority {
-    Normal,
-    High,
-    Max,
+    /// Send the signal as a priority exit signal (OTP 28+).
+    /// OTP encodes this as the bare `priority` option atom.
+    pub priority: bool,
 }
 
 pub enum Asynchronous {
@@ -279,9 +273,6 @@ pub struct SuspendOpts {
     /// already suspending the target (`unless_suspending`;
     /// `erlang.erl:6378`). Causes the BIF to return `false`.
     pub unless_suspending: bool,
-    /// Do not actually suspend, only test applicability
-    /// (`no_suspending`; `erlang.erl:6383`). Default `false`.
-    pub no_suspending: bool,
 }
 
 pub enum SuspendResult {
@@ -327,7 +318,7 @@ against older peers need to know which form to use.
 (`erlang.erl:6386`). `suspend_opts` wraps
 `erlang:suspend_process/2` (spec `boolean()`; `erlang.erl:6361`)
 with the `asynchronous` / `{asynchronous, term()}`,
-`unless_suspending`, and `no_suspending` option forms
+and `unless_suspending` option forms
 (`erlang.erl:6367-6390`). Reply: `SuspendResult::Suspended`
 (`true`) or `SuspendResult::AlreadySuspending` (`false`, only
 reachable with `unless_suspending`). `NoSuchProcess` surfaces

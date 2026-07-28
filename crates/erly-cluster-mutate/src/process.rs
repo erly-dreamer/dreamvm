@@ -45,40 +45,23 @@ use crate::{DistMessage, ReplyParser};
 /// Currently the only documented option is `priority`. See `erlang.erl:2653`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExitOpts {
-    /// If `Some`, sets the priority at which the exit signal is delivered.
-    pub priority: Option<ExitPriority>,
-}
-
-/// Priority for exit signal delivery in `erlang:exit/3`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitPriority {
-    /// Normal scheduler priority.
-    Normal,
-    /// High priority.
-    High,
-    /// Max priority (reserved for OTP internal use; use with caution).
-    Max,
+    /// Send the exit signal as a priority exit signal.
+    ///
+    /// OTP encodes this as the bare `priority` atom. It only changes delivery
+    /// when the destination is an active priority alias and the receiver traps
+    /// exits with priority-message reception enabled.
+    pub priority: bool,
 }
 
 impl ExitOpts {
     fn to_term(&self) -> Term {
-        match &self.priority {
-            None => Term::Nil,
-            Some(p) => {
-                let prio_atom = match p {
-                    ExitPriority::Normal => "normal",
-                    ExitPriority::High => "high",
-                    ExitPriority::Max => "max",
-                };
-                let pair = Term::Tuple(vec![
-                    Term::Atom(Atom::known("priority")),
-                    Term::Atom(Atom::known(prio_atom)),
-                ]);
-                Term::List {
-                    elements: vec![pair],
-                    tail: Box::new(Term::Nil),
-                }
+        if self.priority {
+            Term::List {
+                elements: vec![Term::Atom(Atom::known("priority"))],
+                tail: Box::new(Term::Nil),
             }
+        } else {
+            Term::Nil
         }
     }
 }
@@ -124,8 +107,6 @@ pub struct SuspendOpts {
     /// no suspend request is already in transit). On collision the BIF
     /// returns `false` instead of incrementing the suspend count.
     pub unless_suspending: bool,
-    /// If `true`, do not suspend -- just observe whether it would succeed.
-    pub no_suspending: bool,
 }
 
 impl SuspendOpts {
@@ -145,9 +126,6 @@ impl SuspendOpts {
         }
         if self.unless_suspending {
             elements.push(Term::Atom(Atom::known("unless_suspending")));
-        }
-        if self.no_suspending {
-            elements.push(Term::Atom(Atom::known("no_suspending")));
         }
         if elements.is_empty() {
             Term::Nil
@@ -449,12 +427,22 @@ mod tests {
     // --- exit/3 ---
 
     #[test]
+    fn exit_opts_encodes_bare_priority_atom() {
+        let opts = ExitOpts { priority: true };
+        assert_eq!(
+            opts.to_term(),
+            Term::List {
+                elements: vec![atom_t("priority")],
+                tail: Box::new(Term::Nil),
+            }
+        );
+    }
+
+    #[test]
     fn exit_opts_true_reply() {
         let mut rpc = test_rpc();
         let pid = make_pid();
-        let opts = ExitOpts {
-            priority: Some(ExitPriority::High),
-        };
+        let opts = ExitOpts { priority: true };
         let (_id, _msg, parser) = exit_opts(&mut rpc, pid, atom_t("kill"), opts).unwrap();
         assert!(parser.parse(atom_t("true")).is_ok());
     }
@@ -607,7 +595,6 @@ mod tests {
         let opts = SuspendOpts {
             asynchronous: Some(Asynchronous::Bare),
             unless_suspending: true,
-            no_suspending: false,
         };
         let t = opts.to_term();
         match &t {

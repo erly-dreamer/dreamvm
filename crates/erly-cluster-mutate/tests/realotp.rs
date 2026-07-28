@@ -16,10 +16,12 @@ use std::time::Duration;
 
 use erly_cluster::Session as ClusterSession;
 use erly_cluster_mutate::MutateSession;
+use erly_cluster_mutate::process::ExitOpts;
 use erly_erldist_blocking::connect;
+use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use erly_rpc::{LocalCaller, Rpc};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
 // Connection helper
@@ -54,6 +56,39 @@ fn warmed_conn(
         .expect("warmed connection within budget")
 }
 
+fn spawn_sleeping_process(conn: &mut erly_erldist_blocking::DistConnection, rpc: &mut Rpc) -> Pid {
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(Atom::known("timer")),
+            Term::Atom(Atom::known("sleep")),
+            Term::List {
+                elements: vec![Term::Integer(60_000)],
+                tail: Box::new(Term::Nil),
+            },
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("spawn"), args);
+    conn.send(msg).expect("send spawn call");
+
+    loop {
+        let events = conn
+            .poll(Duration::from_secs(5))
+            .expect("poll for spawn reply");
+        for event in &events {
+            rpc.on_event(event);
+        }
+        match rpc.poll(pending_id) {
+            erly_rpc::Status::Ready(reply) => match &reply {
+                Term::Pid(pid) => break pid.clone(),
+                other => panic!("expected pid from spawn, got {other:?}"),
+            },
+            erly_rpc::Status::Pending => continue,
+            erly_rpc::Status::Unknown => panic!("unknown status on spawn reply"),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // app::start / app::stop via ensure_started
 // ---------------------------------------------------------------------------
@@ -67,7 +102,7 @@ fn warmed_conn(
 /// signal.
 #[test]
 fn ensure_started_stdlib_returns_already_started() {
-    let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erly_cluster_mutate_test")) else {
+    let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erly_cm_app_test")) else {
         return; // self-skip when erl/epmd absent
     };
 
@@ -100,46 +135,13 @@ fn ensure_started_stdlib_returns_already_started() {
 /// send it `exit(kill)`, then check `erlang:is_process_alive` returns `false`.
 #[test]
 fn exit_kill_process_then_verify_dead() {
-    let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erly_cluster_mutate_test")) else {
+    let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erly_cm_exit_test")) else {
         return;
     };
 
     let (mut conn, mut rpc) = warmed_conn(&fixture, "mutate_proc_test", Duration::from_secs(10));
 
-    // Use a raw rpc call to spawn a sleeping process and get back its pid.
-    // erlang:spawn(timer, sleep, [60000])
-    let spawn_module = Atom::from_utf8(b"erlang").unwrap();
-    let spawn_fn = Atom::from_utf8(b"spawn").unwrap();
-    let timer_atom = erly_etf::Term::Atom(Atom::from_utf8(b"timer").unwrap());
-    let sleep_atom = erly_etf::Term::Atom(Atom::from_utf8(b"sleep").unwrap());
-    let args_inner = erly_etf::Term::List {
-        elements: vec![erly_etf::Term::Integer(60000)],
-        tail: Box::new(erly_etf::Term::Nil),
-    };
-    let args = erly_etf::Term::List {
-        elements: vec![timer_atom, sleep_atom, args_inner],
-        tail: Box::new(erly_etf::Term::Nil),
-    };
-    let (pending_id, msg) = rpc.call(spawn_module, spawn_fn, args);
-    conn.send(msg).expect("send spawn call");
-
-    // Poll for the spawn reply.
-    let pid = loop {
-        let events = conn
-            .poll(Duration::from_secs(5))
-            .expect("poll for spawn reply");
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        match rpc.poll(pending_id) {
-            erly_rpc::Status::Ready(reply) => match &reply {
-                erly_etf::Term::Pid(p) => break p.clone(),
-                other => panic!("expected pid from spawn, got {other:?}"),
-            },
-            erly_rpc::Status::Pending => continue,
-            erly_rpc::Status::Unknown => panic!("unknown status on spawn reply"),
-        }
-    };
+    let pid = spawn_sleeping_process(&mut conn, &mut rpc);
 
     // Kill the process.
     let mut session = MutateSession::new(&mut rpc, &mut conn);
@@ -162,6 +164,37 @@ fn exit_kill_process_then_verify_dead() {
     assert!(!alive, "process should be dead after exit(kill)");
 }
 
+/// OTP accepts the bare `priority` option for `erlang:exit/3` even when the
+/// destination is an ordinary pid (where the option has no delivery effect).
+#[test]
+fn exit_priority_option_matches_otp() {
+    let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erly_cm_exit_opts_test")) else {
+        return;
+    };
+
+    let (mut conn, mut rpc) =
+        warmed_conn(&fixture, "mutate_exit_opts_test", Duration::from_secs(10));
+    let pid = spawn_sleeping_process(&mut conn, &mut rpc);
+
+    let mut session = MutateSession::new(&mut rpc, &mut conn);
+    session
+        .exit_opts(
+            pid.clone(),
+            Term::Atom(Atom::known("kill")),
+            ExitOpts { priority: true },
+            Duration::from_secs(5),
+        )
+        .expect("exit(Pid, kill, [priority])");
+
+    std::thread::sleep(Duration::from_millis(100));
+
+    let mut cluster_session = ClusterSession::new(&mut rpc, &mut conn);
+    let alive = cluster_session
+        .is_alive(pid, Duration::from_secs(5))
+        .expect("is_process_alive");
+    assert!(!alive, "process should be dead after priority exit");
+}
+
 // ---------------------------------------------------------------------------
 // name::register / name::unregister
 // ---------------------------------------------------------------------------
@@ -170,7 +203,7 @@ fn exit_kill_process_then_verify_dead() {
 /// then unregister it.
 #[test]
 fn register_and_unregister_name() {
-    let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erly_cluster_mutate_test")) else {
+    let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erly_cm_name_test")) else {
         return;
     };
 
