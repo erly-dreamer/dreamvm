@@ -221,6 +221,16 @@ fn next_user(value: UserId) -> UserId {
 rustler::init!("Elixir.PortedNif.Native");
 ```
 
+The destination lifetime of `Term::in_env` and `Reference::in_env` is generic,
+so reusable Rustler helpers with separate source and destination lifetime
+parameters compile unchanged. DREAM creates one environment for each supported
+NIF or resource callback. Both handles must identify that same callback arena;
+passing an environment from another callback panics before the term is used.
+Rustler reaches its distinct-environment copy branch through `OwnedEnv`, which
+is not available on DREAM because it has no explicit VM owner. Retain work
+across calls with DREAM-native owned terms and an explicit `Node` or
+`ProcessHandle`.
+
 The Rustler crate and its Cargo dependencies are trusted in-process host code,
 just like DREAM-native Rust. The shim supplies checked call-scoped values,
 generation-scoped resources, and panic-to-BEAM-error boundaries; it is not a
@@ -971,12 +981,13 @@ another exact-generation capability, so dirty construction, owned or borrowed
 decode, and return retain the selected module generation without exposing a
 general resource registry.
 
-Cross-environment `in_env`, raw C-handle operations, and `Env` constructors
-that need unavailable VM capabilities remain unavailable. Incoming normal-call
-rooting clones DREAM's owning term before moving it into the arena; dirty argv
-is already detached and moves into the worker arena. The production arena
-shares compound backing; the safe fallback may rebuild a compound value, so
-treat this as value-preserving call scoping rather than an unconditional
+The lifetime-generic `in_env` methods support checked rebranding within one
+callback arena. Copying into an independently owned Rustler environment, raw
+C-handle operations, and `Env` constructors remain unavailable. Incoming
+normal-call rooting clones DREAM's owning term before moving it into the arena;
+dirty argv is already detached and moves into the worker arena. The production
+arena shares compound backing; the safe fallback may rebuild a compound value,
+so treat this as value-preserving call scoping rather than an unconditional
 zero-copy promise.
 
 Three compatibility details matter when code observes representation rather

@@ -20,6 +20,12 @@
 //!
 //! Mark that function with `#[rustler::nif]` and bind the wrapper module with
 //! `rustler::init!("Elixir.MyApp.Native")`, as in an ordinary Rustler crate.
+//! The destination lifetime on [`Term::in_env`] and [`Reference::in_env`] is
+//! generic, as it is in Rustler 0.37.4, so generic helpers compile unchanged.
+//! DREAM creates one environment per supported callback. The source and
+//! destination must therefore name that same callback arena; passing an
+//! environment from another callback panics instead of rebinding a borrowed
+//! term to unrelated storage.
 //!
 //! # Background: Rustler on DREAM
 //!
@@ -105,8 +111,10 @@
 //! multiple VMs in one OS process, so off-thread native code must retain an
 //! explicit `Node` or `ProcessHandle` and detach stored values. A declined
 //! feature fails at compile time with migration guidance rather than
-//! misbehaving. `Term::get_erl_type` is also absent (its result is a C-facing
-//! type); use [`Term::get_type`] and [`TermType`] instead.
+//! misbehaving. Copying a term between independently owned Rustler
+//! environments is part of that same boundary: no supported shim API creates
+//! the second environment. `Term::get_erl_type` is also absent (its result is
+//! a C-facing type); use [`Term::get_type`] and [`TermType`] instead.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -248,8 +256,8 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 /// form of [`in_env`](Self::in_env) are supported. Inspection and the safe
 /// list, tuple, map, binary, and iodata helpers live on this type. Dirty calls
 /// construct the arena on their worker after detached argv handoff; the handle
-/// itself never crosses threads. General VM-effectful constructors and
-/// cross-environment copies remain unsupported.
+/// itself never crosses threads. General VM-effectful constructors and copies
+/// between independently owned Rustler environments remain unsupported.
 ///
 /// Equality is exact BEAM-term equality. Ordering adds an exact tie-breaker
 /// where stock Rustler's coercing `enif_compare` treats values such as `1` and
@@ -326,16 +334,28 @@ impl<'call> Term<'call> {
 
     /// Return this term associated with `env`.
     ///
-    /// The public lifetime shape matches Rustler and can rebrand a term for the
-    /// destination environment. The environments must still belong to the same
-    /// NIF call arena; using a term with a distinct call or callback is
-    /// rejected at runtime rather than creating an invalid handle.
+    /// The destination lifetime is independent of the source lifetime, matching
+    /// Rustler 0.37.4 and allowing generic helpers to compile unchanged. DREAM
+    /// creates one environment for each supported NIF or resource callback, so
+    /// both handles must still name that same arena. This is a checked lifetime
+    /// rebrand, not a copy into independently owned storage.
+    ///
+    /// ```
+    /// fn rebrand<'source, 'destination>(
+    ///     term: &rustler::Term<'source>,
+    ///     env: rustler::Env<'destination>,
+    /// ) -> rustler::Term<'destination> {
+    ///     term.in_env(env)
+    /// }
+    /// ```
     ///
     /// # Panics
     ///
-    /// Panics when `env` belongs to a different NIF call arena. This operation
-    /// only rebrands the lifetime of a handle already owned by the same call;
-    /// it does not copy terms between calls or callbacks.
+    /// Panics when `env` belongs to a different NIF or resource-callback arena.
+    /// Rustler reaches its distinct-environment copy branch through
+    /// process-independent environments such as `OwnedEnv`; DREAM permanently
+    /// declines that handleless ownership model. Retain cross-context values
+    /// with DREAM-native owned terms and explicit VM or process handles.
     #[inline]
     pub fn in_env<'to>(&self, env: Env<'to>) -> Term<'to> {
         self.in_call_env(env)
@@ -1444,11 +1464,13 @@ pub struct Reference<'a>(Term<'a>);
 impl Reference<'_> {
     /// Return this reference represented in `env`.
     ///
-    /// DREAM supports only the same arena, so a different call or callback is
-    /// rejected by [`Term::in_env`].
+    /// The destination lifetime is independent of the source lifetime,
+    /// matching Rustler 0.37.4. DREAM supports only the checked same-arena
+    /// rebrand described by [`Term::in_env`]; a different call or callback
+    /// panics rather than rebinding the reference.
     #[inline]
     pub fn in_env<'b>(&self, env: Env<'b>) -> Reference<'b> {
-        Reference(self.0.in_call_env(env))
+        Reference(self.0.in_env(env))
     }
 }
 
@@ -2636,6 +2658,14 @@ mod tests {
         RawTerm::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
     }
 
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+        payload
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .expect("the panic payload is a string")
+    }
+
     struct TestTimeslice;
 
     impl TimesliceCapability for TestTimeslice {
@@ -2673,8 +2703,19 @@ mod tests {
     }
 
     #[test]
-    fn term_in_env_keeps_distinct_call_arenas_separate_at_runtime() {
+    fn in_env_rejects_distinct_call_arenas_for_terms_and_references() {
         let returned = with_term_call(&TestTimeslice, |outer_env| {
+            let reference = Reference(__private::root_term(
+                outer_env,
+                RawTerm::reference(dreamvm_term::Ref::external(
+                    erly_symbols::Ref::new(
+                        erly_symbols::Atom::known("nonode@nohost"),
+                        0,
+                        &[1, 2, 3],
+                    )
+                    .expect("test reference"),
+                )),
+            ));
             let term = __private::root_term(outer_env, RawTerm::int(42));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = call_arena::with_call_scope_and::<_, RawTerm, _>(
@@ -2695,9 +2736,35 @@ mod tests {
                     },
                 );
             }));
-            assert!(
-                outcome.is_err(),
-                "a distinct NIF call arena must be rejected"
+            let payload = outcome.expect_err("a distinct NIF call arena must reject a term");
+            assert_eq!(
+                panic_message(payload.as_ref()),
+                "rustler::Term::in_env requires the term's own call environment"
+            );
+
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = call_arena::with_call_scope_and::<_, RawTerm, _>(
+                    &TestTimeslice,
+                    |timeslice, scope, _completion| {
+                        let inner_env = Env {
+                            timeslice,
+                            registration: None,
+                            reference: None,
+                            vm: None,
+                            process: None,
+                            send: None,
+                            resource_binary_domain: None,
+                            scope: Some(scope),
+                            call_id: PhantomData,
+                        };
+                        let _ = reference.in_env(inner_env);
+                    },
+                );
+            }));
+            let payload = outcome.expect_err("a distinct NIF call arena must reject a reference");
+            assert_eq!(
+                panic_message(payload.as_ref()),
+                "rustler::Term::in_env requires the term's own call environment"
             );
             term
         });

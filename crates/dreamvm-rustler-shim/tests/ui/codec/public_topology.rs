@@ -32,6 +32,20 @@ fn reference_contract<'a>(
     Ok((decoded, *reference))
 }
 
+fn term_in_env_lifetimes_are_independent<'source, 'destination>(
+    term: &rustler::Term<'source>,
+    env: Env<'destination>,
+) -> rustler::Term<'destination> {
+    term.in_env(env)
+}
+
+fn reference_in_env_lifetimes_are_independent<'source, 'destination>(
+    reference: &Reference<'source>,
+    env: Env<'destination>,
+) -> Reference<'destination> {
+    reference.in_env(env)
+}
+
 fn binary_into_term<'a>(binary: Binary<'a>) -> rustler::Term<'a> {
     binary.into()
 }
@@ -112,6 +126,8 @@ fn main() {
     let _ = root_aliases;
     let _ = type_aliases;
     let _ = reference_contract;
+    let _ = term_in_env_lifetimes_are_independent;
+    let _ = reference_in_env_lifetimes_are_independent;
     let _ = binary_into_term;
     let _ = whereis_pid_contract;
     let _ = local_pid_env_contract;

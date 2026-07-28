@@ -147,17 +147,20 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   on zero-copy or ERTS small-binary placement.
 - `Term<'call>` -- a public `Copy`, invariant handle into one safe normal-call,
   dirty-worker, or initialization-callback arena, not a re-export of DREAM's
-  owning term. `get_env`, same-call
-  `in_env`, `TermType` inspection, predicates, and safe list, tuple, map,
-  binary, and iodata helpers are supported. Every generated NIF routes values
-  through one process-aware `Env` dispatch path even when source omits `Env`;
-  normal wrappers root raw arguments, while dirty wrappers move detached argv
-  into the worker arena.
+  owning term. `get_env`, lifetime-generic same-arena `in_env`, `TermType`
+  inspection, predicates, and safe list, tuple, map, binary, and iodata helpers
+  are supported. The generic destination lifetime matches Rustler 0.37.4 source
+  used by reusable helpers. DREAM creates one environment per supported
+  callback, so a distinct callback arena is rejected rather than rebound.
+  Every generated NIF routes values through one process-aware `Env` dispatch
+  path even when source omits `Env`; normal wrappers root raw arguments, while
+  dirty wrappers move detached argv into the worker arena.
   Both decode through Rustler's traits, apply semantic return conversion, and
   move the selected root out after the brand ends. Direct,
   `NifResult<Term>`, alias, and `Return::Term` paths are checked.
-  Cross-environment and application-created thread-transfer term shapes remain
-  rejected.
+  Independently owned environments and application-created thread-transfer term
+  shapes remain rejected with the permanently declined handleless `OwnedEnv`
+  family.
   `Term::to_binary` returns a fresh `OwnedBinary` containing the option-free,
   version-prefixed external term format. Decoding round-trips the same value;
   raw bytes are not cross-runtime canonical for large maps because OTP may
@@ -459,7 +462,7 @@ instruments, and application comparison method are recorded in
 Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):
 
-- The remaining VM-local ETF and cross-environment arena consumers. The
+- The remaining VM-local ETF consumers. The
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
   fresh reference creation in ordinary, dirty, and initialization environments,
@@ -468,11 +471,14 @@ proof, not a forced mapping):
   Initialization is bound to the real load caller. Resource callback
   environments are fresh, process-independent, and limited to exact-VM
   atom/ref/ETF, liveness/name lookup, and no-sender local delivery.
-  VM-local `LOCAL_EXT`, weak resource recovery after ordinary reference ETF,
-  and cross-environment `Term::in_env` / `Reference::in_env` remain itemized
-  separately. Exact-generation dirty resource construction and codecs are
-  shipped. Raw Env construction and C arguments are permanent boundaries, not
-  unfinished verbs.
+  VM-local `LOCAL_EXT` and weak resource recovery after ordinary reference ETF
+  remain itemized separately. Exact-generation dirty resource construction and
+  codecs are shipped. `Term::in_env` and `Reference::in_env` expose Rustler's
+  lifetime-generic source shape and check the same callback arena. A genuinely
+  independent destination is unreachable without the permanently declined
+  handleless environment family, so it is a terminal boundary rather than
+  unfinished work. Raw Env construction and C arguments are likewise permanent
+  boundaries, not unfinished verbs.
 - Local ETF recovery of an encoded resource reference. The safe high-level
   resource profile is shipped: registration, normal/dirty construction and
   codecs, safe resource binaries, exact generation checks, scheduler-owned
@@ -512,10 +518,13 @@ arbitrary-thread `enif_send`, and Rustler worker APIs coupled to those semantics
 are also declined: DREAM supports multiple explicit `Vm`s in one process. Port
 that work to `Node` / `ProcessHandle`; detach retained values with
 `OffHeapTerm`. Exact `SavedTerm` APIs coupled to `OwnedEnv` are therefore
-declined, not detached terms as a concept. Retrofitting DREAM cooperative
-cancellation into an unmodified dirty body is likewise a non-goal; the shim
-preserves stock run-to-completion behavior. These surfaces must fail at compile
-time with migration guidance rather than disappear or misbehave silently.
+declined, not detached terms as a concept. Rustler's copy between distinct
+owned environments is declined with that family; the call-scoped `in_env`
+methods retain their generic signatures and checked same-arena behavior.
+Retrofitting DREAM cooperative cancellation into an unmodified dirty body is
+likewise a non-goal; the shim preserves stock run-to-completion behavior. These
+surfaces must fail at compile time with migration guidance rather than
+disappear or misbehave silently.
 Compile-fail facade tests pin `OwnedEnv`/`SavedTerm`, the worker-spawn family,
 raw C modules, the unchecked resource-binary helper, and unrelated
 `__private` implementation types as absent. The external-consumer check also

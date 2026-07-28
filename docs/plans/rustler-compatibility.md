@@ -152,9 +152,12 @@ work are independent programs whose status is owned by their own plans.
   A destructor's no-caller environment also ships reference creation,
   portable ETF decoding, local liveness/name lookup, and local-pid send.
   Resource-down callbacks use that same bounded no-caller profile.
-  The exact remaining high-level tails are `LOCAL_EXT`, weak resource-payload
-  recovery, and cross-environment `Term`/`Reference` movement. Raw environment
-  construction and C arguments are permanent boundaries, not remaining verbs.
+  The exact remaining high-level tails are `LOCAL_EXT` and weak
+  resource-payload recovery. `Term::in_env` and `Reference::in_env` have
+  Rustler's lifetime-generic signature and checked same-callback behavior.
+  A distinct environment requires Rustler's handleless environment owner and
+  is classified with that permanent boundary. Raw environment construction and
+  C arguments are also permanent boundaries, not remaining verbs.
 - [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
   rehydrate one worker-local arena, and immediately detach the selected result
   or exception. The unchanged-source differential covers `Term`, `Binary`,
@@ -648,8 +651,8 @@ The following remain permanently declined:
 - the ERTS allocator surface and constructing raw NIF entries directly;
 - exact handleless `OwnedEnv`, process-independent environments, `SavedTerm`
   coupled to that model, arbitrary-thread handleless `enif_send`, and the
-  Rustler worker APIs built on it; use explicit VM/process handles and detached
-  terms instead;
+  Rustler worker APIs and distinct-owner `in_env` copy branch built on it; use
+  explicit VM/process handles and detached terms instead;
 - retrofitting DREAM cancellation points into an unmodified dirty Rustler NIF
   body; compatibility bodies retain Rustler's run-to-completion behavior; and
 - a general-purpose C compatibility shim. A future curated C shim requires a

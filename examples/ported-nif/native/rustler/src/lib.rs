@@ -975,6 +975,13 @@ fn echo_ref(r: Reference) -> Reference {
     r
 }
 
+fn reference_in_env<'source, 'destination>(
+    reference: &Reference<'source>,
+    env: rustler::Env<'destination>,
+) -> Reference<'destination> {
+    reference.in_env(env)
+}
+
 // `Reference<'a>` is Rustler's copyable term wrapper, not an owned reference
 // identity. Create it through the ordinary process Env, exercise the exact
 // Deref/From/TryFrom/in_env path, and let the Elixir corpus normalize the fresh
@@ -983,18 +990,26 @@ fn echo_ref(r: Reference) -> Reference {
 fn make_reference<'a>(env: rustler::Env<'a>) -> rustler::NifResult<Reference<'a>> {
     let created = env.make_ref();
     let copied = created;
-    let term: rustler::Term<'a> = copied.in_env(env).into();
+    let term: rustler::Term<'a> = reference_in_env(&copied, env).into();
     Reference::try_from(term)
 }
 
+fn term_in_env<'source, 'destination>(
+    term: &rustler::Term<'source>,
+    env: rustler::Env<'destination>,
+) -> rustler::Term<'destination> {
+    term.in_env(env)
+}
+
 // The same copyable call-scoped Term source runs against stock Rustler and
-// DREAM's safe arena-backed handle. The assertion proves that the argument and
-// explicit Env belong to one call; `in_env` exercises the same-call fast path.
+// DREAM's safe arena-backed handle. The cross-lifetime helper pins Rustler's
+// public source shape. At runtime the argument and Env belong to one callback,
+// so `in_env` exercises the same-arena fast path.
 #[rustler::nif]
 fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
     let env = term.get_env();
     let copied = term;
-    copied.in_env(env)
+    term_in_env(&copied, env)
 }
 
 // These leaf helpers are checked by a stock-Rustler versus unchanged-source
