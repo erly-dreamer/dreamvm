@@ -2328,8 +2328,26 @@ impl EtsRegistry {
     }
 
     // -----------------------------------------------------------------------
-    // ets:match_spec_run/2 -- run a compiled match-spec against a list
+    // ets:match_spec_run_r/3 -- run a compiled match-spec against a list
     // -----------------------------------------------------------------------
+
+    fn match_spec_results(
+        &self,
+        list_term: &Term,
+        caller: &DreamPid,
+        compiled_ms: &Term,
+    ) -> Result<Vec<Term>, EtsError> {
+        let spec_source = self
+            .compiled_ms_source(compiled_ms)
+            .ok_or(EtsError::BadArg)?;
+        let ms = compile_match_spec(spec_source).map_err(|_| EtsError::BadArg)?;
+        let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
+        Ok(items
+            .iter()
+            .filter_map(|item| ms.run_with_env(item, &env))
+            .collect())
+    }
 
     /// Apply a compiled match-spec to each element of `list`, collecting the
     /// result for each matching element.
@@ -2351,17 +2369,31 @@ impl EtsRegistry {
         caller: &DreamPid,
         compiled_ms: &Term,
     ) -> Result<Term, EtsError> {
-        let spec_source = self
-            .compiled_ms_source(compiled_ms)
-            .ok_or(EtsError::BadArg)?;
-        let ms = compile_match_spec(spec_source).map_err(|_| EtsError::BadArg)?;
-        let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
-        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
-        let results: Vec<Term> = items
-            .iter()
-            .filter_map(|item| ms.run_with_env(item, &env))
-            .collect();
-        Ok(vec_to_list(results))
+        Ok(vec_to_list(self.match_spec_results(
+            list_term,
+            caller,
+            compiled_ms,
+        )?))
+    }
+
+    /// Apply a compiled match-spec and prepend each result to `accumulator`.
+    ///
+    /// This is the native contract behind OTP's `ets:match_spec_run_r/3` BIF.
+    /// Results are accumulated in reverse input order. The accumulator is an
+    /// arbitrary term, so an empty input returns it unchanged and a non-list
+    /// accumulator becomes the tail of an improper result list.
+    pub fn match_spec_run_r(
+        &self,
+        list_term: &Term,
+        caller: &DreamPid,
+        compiled_ms: &Term,
+        accumulator: &Term,
+    ) -> Result<Term, EtsError> {
+        let mut result = accumulator.clone();
+        for item in self.match_spec_results(list_term, caller, compiled_ms)? {
+            result = Term::cons(item, result);
+        }
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------

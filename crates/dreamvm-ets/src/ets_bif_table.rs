@@ -924,15 +924,15 @@ fn shim_is_compiled_ms_1(
     Ok(atom_term(if is_ms { "true" } else { "false" }))
 }
 
-fn shim_match_spec_run_2(
+fn shim_match_spec_run_r_3(
     caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
+    debug_assert_eq!(args.len(), 3);
     ets.read()
         .expect("ets registry lock poisoned")
-        .match_spec_run(&args[0], caller, &args[1])
+        .match_spec_run_r(&args[0], caller, &args[1], &args[2])
         .map_err(|e| e.into_exception())
 }
 
@@ -1847,10 +1847,10 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
     },
     EtsBifEntry {
         module: "ets",
-        function: "match_spec_run",
-        arity: 2,
+        function: "match_spec_run_r",
+        arity: 3,
         cost: 20,
-        func: shim_match_spec_run_2,
+        func: shim_match_spec_run_r_3,
     },
     EtsBifEntry {
         module: "ets",
@@ -2162,7 +2162,7 @@ mod tests {
         // lookup_element/4, give_away/3, update_element/3, update_element/4,
         // update_counter/3, update_counter/4, whereis/1, select_count/2,
         // rename/2, take/2, safe_fixtable/2, setopts/2, match_spec_compile/1,
-        // is_compiled_ms/1, match_spec_run/2, repair_continuation/2,
+        // is_compiled_ms/1, match_spec_run_r/3, repair_continuation/2,
         // tab2file/2, tab2file/3, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
@@ -2299,6 +2299,16 @@ mod tests {
         assert!(
             table.lookup("does_not_exist", 99).is_none(),
             "lookup for an unregistered function must return None"
+        );
+    }
+
+    #[test]
+    fn registry_exposes_the_otp_match_spec_run_bif() {
+        let table = EtsBifTable::new();
+        assert!(table.lookup("match_spec_run_r", 3).is_some());
+        assert!(
+            table.lookup("match_spec_run", 2).is_none(),
+            "match_spec_run/2 belongs to stdlib ets.erl, not the native BIF table",
         );
     }
 
@@ -2513,7 +2523,7 @@ mod tests {
     #[test]
     fn compiled_ms_still_runs_after_is_compiled_ms_check() {
         // Guard against any repr drift: a compiled MS recognised by
-        // is_compiled_ms/1 must still execute through match_spec_run/2.
+        // is_compiled_ms/1 must still execute through match_spec_run_r/3.
         let table = EtsBifTable::new();
         let ets = make_ets();
         let compiled = dispatch_ets(&table, &ets, "match_spec_compile", &[raw_match_spec()]);
@@ -2526,9 +2536,14 @@ mod tests {
             )),
             "sanity: compiled MS must be recognised",
         );
-        // match_spec_run([1,2], CompiledMS) -> [1,2] (body is ['$1']).
+        // match_spec_run_r([1,2], CompiledMS, []) -> [2,1] (body is ['$1']).
         let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
-        let out = dispatch_ets(&table, &ets, "match_spec_run", &[list, compiled]);
+        let out = dispatch_ets(
+            &table,
+            &ets,
+            "match_spec_run_r",
+            &[list, compiled, Term::nil()],
+        );
         let mut items = Vec::new();
         let mut cur = out;
         loop {
@@ -2538,19 +2553,19 @@ mod tests {
                     items.push(head.clone());
                     cur = tail.clone();
                 }
-                other => panic!("match_spec_run must return a proper list, got {other:?}"),
+                other => panic!("match_spec_run_r must return a proper list, got {other:?}"),
             }
         }
         assert_eq!(
             items,
-            vec![Term::int(1), Term::int(2)],
+            vec![Term::int(2), Term::int(1)],
             "compiled MS must still run after the is_compiled_ms check",
         );
     }
 
     #[test]
     fn match_spec_run_dispatch_threads_caller_pid_to_self() {
-        // `ets:match_spec_run/2` is a BIF and must run under the calling
+        // `ets:match_spec_run_r/3` is a BIF and must run under the calling
         // process context. This pins the registered `ets:*` dispatch path, not
         // only the direct `EtsRegistry` method.
         let table = EtsBifTable::new();
@@ -2572,10 +2587,36 @@ mod tests {
         let compiled = dispatch_ets(&table, &ets, "match_spec_compile", &[spec]);
         let list = Term::cons(caller_term.clone(), Term::cons(Term::int(99), Term::nil()));
 
-        let out = dispatch_ets(&table, &ets, "match_spec_run", &[list, compiled]);
+        let out = dispatch_ets(
+            &table,
+            &ets,
+            "match_spec_run_r",
+            &[list, compiled, Term::nil()],
+        );
         let items = crate::match_spec::term_to_list(&out).expect("result must be a proper list");
 
         assert_eq!(items, vec![caller_term]);
+    }
+
+    #[test]
+    fn match_spec_run_r_uses_the_supplied_accumulator() {
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let compiled = dispatch_ets(&table, &ets, "match_spec_compile", &[raw_match_spec()]);
+        let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+        let tail = atom_arg("tail");
+
+        let out = dispatch_ets(
+            &table,
+            &ets,
+            "match_spec_run_r",
+            &[list, compiled, tail.clone()],
+        );
+
+        assert_eq!(
+            out,
+            Term::cons(Term::int(2), Term::cons(Term::int(1), tail)),
+        );
     }
 
     // -----------------------------------------------------------------------
