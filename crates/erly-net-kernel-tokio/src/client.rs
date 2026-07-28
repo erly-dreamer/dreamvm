@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_erldist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, PeerInfo};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, InetOpt, NetTicktimeChange, NodeName as NetKernelNodeName, Pid,
     SetoptsOutcome, encode_allow_call, encode_allowed_call, encode_dflag_unicode_io_call,
@@ -38,6 +38,10 @@ pub struct NetKernelClient<A: AsyncAdapter + Send + 'static>(
     PeerInfo,
 );
 
+fn rpc_from_negotiated_flags(local: LocalCaller, flags: DFlags) -> Rpc {
+    Rpc::new(local, flags.contains(DFlag::Spawn))
+}
+
 impl NetKernelClient<erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `net_kernel` queries.
     ///
@@ -55,7 +59,7 @@ impl NetKernelClient<erly_erldist_tokio::DistConnection> {
             .map_err(NetKernelClientError::Connect)?;
         let peer_info = conn.peer().clone();
         let lc = LocalCaller::try_from(local).map_err(NetKernelClientError::ZeroCreation)?;
-        let rpc = Rpc::new(lc, false);
+        let rpc = rpc_from_negotiated_flags(lc, conn.negotiated_flags());
         let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self(inner, peer_info))
     }
@@ -279,5 +283,53 @@ impl<A: AsyncAdapter + Send + 'static> NetKernelClient<A> {
     ) -> Result<SetoptsOutcome, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_setopts_call(node, opts)).await?;
         parse_setopts_reply(reply, "net_kernel:setopts").map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use erly_etf::Term;
+
+    use super::*;
+
+    fn local_caller() -> LocalCaller {
+        LocalCaller::new(
+            NodeName::parse("client@localhost").expect("valid node name"),
+            NonZeroU32::new(1).expect("non-zero creation"),
+        )
+    }
+
+    #[test]
+    fn negotiated_spawn_flag_enables_erpc() {
+        let mut rpc =
+            rpc_from_negotiated_flags(local_caller(), DFlags::default().set(DFlag::Spawn));
+
+        assert!(
+            rpc.erpc_cast(
+                Atom::known("erlang"),
+                Atom::known("node"),
+                Vec::<Term>::new(),
+            )
+            .is_ok(),
+            "DFLAG_SPAWN must enable erpc on the connected RPC state machine"
+        );
+    }
+
+    #[test]
+    fn absent_spawn_flag_disables_erpc() {
+        let mut rpc =
+            rpc_from_negotiated_flags(local_caller(), DFlags::default().clear(DFlag::Spawn));
+
+        assert!(
+            rpc.erpc_cast(
+                Atom::known("erlang"),
+                Atom::known("node"),
+                Vec::<Term>::new(),
+            )
+            .is_err(),
+            "erpc must remain disabled when DFLAG_SPAWN was not negotiated"
+        );
     }
 }

@@ -18,7 +18,9 @@ the async connection-driving wrapper:
 - `NetKernelClient::connect(local, peer, cookie, options).await` -- performs
   the EPMD lookup + dist handshake + local-caller synthesis, returning a
   ready-to-use client. The **standalone** constructor per ADR 0022; fabricates
-  a `self_pid`. Spawns an inner `AsyncClient` driver task.
+  a `self_pid`, and carries the handshake's negotiated `DFLAG_SPAWN`
+  capability into the RPC state machine. Spawns an inner `AsyncClient` driver
+  task.
 - `NetKernelClient::with_adapter(adapter, rpc, peer_info)` -- ADR-0024
   constructor for sharing an adapter across BIF families or wiring a
   non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
