@@ -358,54 +358,38 @@ impl MailboxManager {
     /// held a live queue; there is nothing to release. The caller distinguishes
     /// "true release" from "dead-only cleanup" via the return value.
     pub(crate) fn check_backpressure_release(&mut self, peer: &NodeName) -> bool {
-        let paused = match self.backpressure_paused.get(peer) {
-            Some(p) if !p.is_empty() => p.clone(),
+        let (peer_key, mut paused) = match self.backpressure_paused.remove_entry(peer) {
+            Some((peer_key, paused)) if !paused.is_empty() => (peer_key, paused),
             _ => return false,
         };
 
-        // Count live paused slots before the loop. If none are live, the only
-        // thing left is dead-slot cleanup -- no real release happened.
-        let live_paused_count = paused
-            .iter()
-            .filter(|pid| {
-                self.slots
-                    .get(pid)
-                    .map(|arc| {
-                        arc.lock()
-                            .expect("mailbox slot lock poisoned")
-                            .killed_reason
-                            .is_none()
-                    })
-                    .unwrap_or(false)
-            })
-            .count();
-
-        let mut still_paused: Vec<Pid> = Vec::new();
-        for pid in &paused {
+        let mut live_paused_count = 0;
+        paused.retain(|pid| {
             if let Some(arc) = self.slots.get(pid) {
                 let slot = arc.lock().expect("mailbox slot lock poisoned");
                 if slot.killed_reason.is_some() {
                     // Dead slot: no longer contributes to backpressure.
-                    continue;
+                    return false;
                 }
+                live_paused_count += 1;
                 // OTP releases busy when qsize < erts_dist_buf_busy_limit
                 // (strict <, dist.c:4171). At exactly low_water, release fires.
                 if let MailboxOverflowPolicy::Backpressure { low_water, .. } = &slot.policy
                     && slot.queue.len() > *low_water
                 {
-                    still_paused.push(pid.clone());
+                    return true;
                 }
             }
-        }
+            false
+        });
 
-        if still_paused.is_empty() {
-            self.backpressure_paused.remove(peer);
+        if paused.is_empty() {
             // Only signal a true release when at least one live slot was paused
             // at the start of this call. If all paused slots were already dead,
             // this is dead-slot cleanup, not a backpressure release.
             live_paused_count > 0
         } else {
-            *self.backpressure_paused.get_mut(peer).unwrap() = still_paused;
+            self.backpressure_paused.insert(peer_key, paused);
             false
         }
     }

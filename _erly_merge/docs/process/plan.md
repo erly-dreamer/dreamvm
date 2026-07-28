@@ -91,11 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Indexed registered-name inspection.** The blocking node's
-`process_info(Pid, registered_name)` path now reads its existing
-pid-to-name reverse index directly. A process query no longer
-allocates, sorts, and searches the complete registered-name table.
-Named and unnamed shape tests plus the workspace gate are green.
+**Allocation-free backpressure polling.** The blocking mailbox
+manager now takes ownership of a peer's paused-pid vector and filters
+it in place during release checks. Poll ticks no longer clone the
+vector and every contained pid while preserving live-release and
+dead-only cleanup semantics. Focused policy tests plus the workspace
+gate are green.
 
 ## Recent discoveries
 
