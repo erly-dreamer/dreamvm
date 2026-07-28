@@ -4140,7 +4140,7 @@ fn convert_etf_to_term(
                 kind: dreamvm_term::FunKind::Local,
                 // NEW_FUN_EXT carries the creator pid on the wire; thread it
                 // through so a re-encode (term_to_binary) round-trips faithfully.
-                creator: Some(dreamvm_term::Pid::new(new_fun.pid.clone())),
+                creator: Some(dreamvm_term::Pid::external(new_fun.pid.clone())),
             }))
         }
         E::BigInt(b) => Ok(bigint_to_term(b)),

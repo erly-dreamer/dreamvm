@@ -14,18 +14,19 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
-use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream};
+use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream_in_domain};
 use dreamvm_sched::NativeCallbackHandle;
 
 use crate::epmd_dispatch::{self, AddressResolution, ListenPort, StartLinkOutcome};
 use dreamvm_distribution::{
     DEFAULT_DIST_BUF_BUSY_LIMIT, DistError, DistListenerHandle, DistLocalMonitorEntry,
-    DistLocalMonitorRecipient, DistTlsConfig, LocalNodeIdentity, NodeDownCause, PeerConnection,
+    DistLocalMonitorRecipient, DistTlsConfig, NodeDownCause, PeerConnection,
 };
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteChannelTarget, ProcessTable,
+    DistMonitorTarget, ExitReason, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteChannelTarget,
+    ProcessTable,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -35,7 +36,8 @@ use dreamvm_term::{
     VmIdentityIncarnationToken, VmIdentityRuntimeOwner,
 };
 use erly_erldist_tokio::MonitorTarget;
-use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
+use erly_etf::Term as EtfTerm;
+use erly_symbols::{NodeName, Pid as ErlPid};
 use futures_util::future::join_all;
 
 use crate::error::NodeCoordError;
@@ -159,7 +161,7 @@ struct PendingRestartFanout {
     /// The peer node name (e.g. `"peer@host"`).
     node: NodeName,
     /// `(local_pid, remote_pid)` pairs from the old connection's `dist_links`.
-    link_pairs: Vec<(ErlPid, ErlPid)>,
+    link_pairs: Vec<(DreamPid, ErlPid)>,
     /// Exact local-origin monitors from the old physical connection.
     local_monitors: Vec<DistLocalMonitorEntry>,
     /// Visibility negotiated by the replaced connection.
@@ -178,18 +180,16 @@ fn local_monitor_events(
         .into_iter()
         .map(|entry| {
             let recipient = match entry.recipient {
-                DistLocalMonitorRecipient::Process(pid) => {
-                    DistMonitorRecipient::Process(DreamPid::new(pid))
-                }
+                DistLocalMonitorRecipient::Process(pid) => DistMonitorRecipient::Process(pid),
                 DistLocalMonitorRecipient::ChannelAlias { .. } => {
                     DistMonitorRecipient::ChannelAlias
                 }
             };
             let target = match entry.wire_target {
-                MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::new(pid)),
+                MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::external(pid)),
                 MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
             };
-            (recipient, DreamRef::new(entry.ref_), target)
+            (recipient, entry.ref_, target)
         })
         .collect()
 }
@@ -402,7 +402,7 @@ impl std::error::Error for InboundAcceptorReattachError {
 /// let mut node = DreamNode::start(local, "secretcookie", Arc::clone(&atom_table))?;
 ///
 /// // The scheduler normally owns this persistent sender/receiver pair.
-/// let (tx, _rx) = DistInbox::new();
+/// let (tx, _rx) = DistInbox::new_in_domain(node.identity_domain().clone());
 ///
 /// // Connect to a peer.
 /// node.connect(&peer).await?;
@@ -488,16 +488,6 @@ pub struct DreamNode {
     /// A [`DistListenerHandle`] lets the node own a plaintext or TLS listener
     /// behind one type; the arm is chosen by [`DreamNode::tls`].
     listener: Option<DistListenerHandle>,
-    /// The registered local-node identity, cached at [`listen`](Self::listen).
-    ///
-    /// `local_identity` reads this rather than the listener directly so the
-    /// identity survives a [`detach_acceptor`](Self::detach_acceptor) / reattach
-    /// cycle. A detached accept moves the listener out of the node while a
-    /// handshake runs on its own task, but send paths still need the node name
-    /// and creation to resolve local wire identities. Set at `listen`, cleared
-    /// at `stop_listening`.
-    /// `None` before the node has registered with EPMD.
-    registered_identity: Option<LocalNodeIdentity>,
     /// TLS material for node-to-node distribution.
     ///
     /// `None` selects plaintext distribution. `Some` makes the node
@@ -628,7 +618,7 @@ pub struct DreamNode {
     ///
     /// When `Some`, it is the authoritative creation DREAM reports through
     /// [`Self::node_creation`] and stamps onto locally-minted pids/refs through
-    /// `registered_identity` and the dialer. The callback result is a requested
+    /// the shared identity domain and the dialer. The callback result is a requested
     /// creation, not necessarily the final value: values below `4` are clamped
     /// and an exact pair already live in this process advances to the next free
     /// creation before any listener or identity owner becomes observable.
@@ -812,7 +802,6 @@ impl DreamNode {
             net_ticktime: std::time::Duration::from_secs(60),
             dist_buf_busy_limit: DEFAULT_DIST_BUF_BUSY_LIMIT,
             listener: None,
-            registered_identity: None,
             tls: None,
             pending_nodeups: std::collections::VecDeque::new(),
             link_faults: crate::link_fault::LinkFaultController::default(),
@@ -968,7 +957,7 @@ impl DreamNode {
         // construction -- fail fast rather than silently leaving the dialer on
         // the plaintext path while the listener binds TLS (an asymmetric posture
         // that would be far harder to diagnose). See resilience.md.
-        let mut dialer = if self.dynamic_name && self.registered_identity.is_none() {
+        let mut dialer = if self.dynamic_name && self.identity_incarnation.is_none() {
             DistClient::dynamic_with_epmd(
                 self.local_name.host(),
                 &self.cookie,
@@ -1202,8 +1191,12 @@ impl DreamNode {
     /// (`dreamvm_distribution::router`), and for calling
     /// `PgHostHandle::enable_peer_broadcast` once at start.
     ///
+    /// `handle` must have been created from this node's already-active identity
+    /// domain. Attachment also announces every peer already present in the
+    /// pool, which supports connect-first and dynamic-name startup.
+    ///
     /// `outbound` is the host's [`PgOutboundEvents`] receiver (returned by
-    /// `PgHostHandle::spawn`). The coordinator drains it in its drive paths
+    /// `PgHostHandle::spawn_in_domain`). The coordinator drains it in its drive paths
     /// (`connect` / `accept*` / `poll_all`) and re-emits each captured
     /// `discover` / `local_data` / `update` send as a REG_SEND to the scope name
     /// on the peer -- the outbound leg that closes cross-node convergence. The
@@ -1211,9 +1204,33 @@ impl DreamNode {
     /// without draining this receiver a peer never learns this node's pg members
     /// and `get_members` stays local-only.
     ///
-    pub fn attach_pg_host(&mut self, handle: PgHostHandle, outbound: PgOutboundEvents) {
+    pub fn attach_pg_host(
+        &mut self,
+        handle: PgHostHandle,
+        outbound: PgOutboundEvents,
+    ) -> Result<(), NodeCoordError> {
+        if self.pg_host.is_some() || self.pg_outbound.is_some() {
+            return Err(NodeCoordError::PgHostAlreadyAttached);
+        }
+        handle.validate_identity_domain(&self.identity_domain)?;
+        let existing_peers: Vec<_> = self.pool.keys().cloned().collect();
         self.pg_host = Some(handle);
         self.pg_outbound = Some(outbound);
+        for peer in existing_peers {
+            let result = self
+                .pg_host
+                .as_ref()
+                .expect("attachment stores the pg host before peer notification")
+                .peer_connected(&peer);
+            if let Err(error) = result {
+                if let Some(host) = self.pg_host.take() {
+                    host.shutdown();
+                }
+                self.pg_outbound = None;
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 
     /// Whether a pg host is attached (tests / diagnostics).
@@ -1253,7 +1270,6 @@ impl DreamNode {
         msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
-        let local_id = self.local_identity();
         let peer = self
             .pool
             .get_mut(peer_node)
@@ -1261,7 +1277,7 @@ impl DreamNode {
                 peer: peer_node.clone(),
             })?;
         peer.conn
-            .send_reg(scope_name, from, msg, local_id.as_ref(), None)
+            .send_reg(scope_name, from, msg, None)
             .await
             .map_err(Into::into)
     }
@@ -1379,7 +1395,6 @@ impl DreamNode {
             .activate_distribution(&incarnation, &mut reservation)?;
         listener.set_creation(final_creation);
         self.dialer.set_creation(final_creation);
-        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, final_creation));
         self.identity_incarnation = Some(incarnation);
 
         let port = listener.epmd_registered_port();
@@ -1404,7 +1419,6 @@ impl DreamNode {
         self.identity_domain
             .activate_distribution(&incarnation, &mut reservation)?;
         self.dialer.set_creation(final_creation);
-        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, final_creation));
         self.identity_incarnation = Some(incarnation);
         Ok(())
     }
@@ -1718,7 +1732,7 @@ impl DreamNode {
         }
         self.listener.as_ref().map_or_else(
             || {
-                if self.dynamic_name && self.registered_identity.is_some() {
+                if self.dynamic_name && self.identity_incarnation.is_some() {
                     self.dialer.local_creation()
                 } else {
                     0
@@ -1726,31 +1740,6 @@ impl DreamNode {
             },
             |l| l.creation(),
         )
-    }
-
-    /// The registered local-node identity used while encoding pids, ports, and
-    /// references, or `None` before the node has registered.
-    ///
-    /// DREAM's stand-in for OTP's `erts_this_node`: once `listen` has registered
-    /// the node, this carries the node-name atom + the assigned creation
-    /// ([`node_creation`](Self::node_creation)), which the send primitives use
-    /// to rewrite a locally-minted pid/port/ref (still `nonode@nohost` / `0` from
-    /// the `PidGenerator`) to the registered identity before it goes on the wire.
-    /// Before registration there is no identity, so local terms encode as
-    /// `nonode@nohost` / `0` -- the correct shape for a non-distributed node.
-    ///
-    /// # OTP citation
-    ///
-    /// `enc_internal_pid` writes `erts_this_node->sysname` / `->creation`;
-    /// `_unchecked_internal_pid_node` resolves to `erts_this_node`. The node is
-    /// set by `net_kernel:set_node(Node, Creation)` -> `erlang:setnode/2` after
-    /// EPMD registration.
-    fn local_identity(&self) -> Option<LocalNodeIdentity> {
-        // Read the cache, not the listener: an off-thread accept detaches
-        // the listener while a handshake runs, and the send paths still need the
-        // identity during that window. The cache is set at `listen` and cleared
-        // at `stop_listening`, so it tracks "registered with EPMD" exactly.
-        self.registered_identity.clone()
     }
 
     /// Whether the node has a bound listener (and thus a live EPMD registration).
@@ -1862,7 +1851,6 @@ impl DreamNode {
     pub fn stop_listening(&mut self) {
         self.listener = None;
         self.acceptor = None;
-        self.registered_identity = None;
         // A re-listen re-runs the custom epmd_module's register_node/3. Drop
         // only that listener-local cache here; the VM identity domain remains
         // on the old incarnation until the complete distribution owner has
@@ -1881,6 +1869,9 @@ impl DreamNode {
             return Err(NodeCoordError::ListenerRebindWithActivePeers {
                 connected_peers: self.pool.len(),
             });
+        }
+        if self.pg_host.is_some() {
+            return Err(NodeCoordError::PgHostRebindRequired);
         }
         self.stop_listening();
         if let Some(incarnation) = self.identity_incarnation.take() {
@@ -1901,6 +1892,10 @@ impl DreamNode {
             self.pool.is_empty(),
             "distribution runtime must close peers before identity reset"
         );
+        if let Some(host) = self.pg_host.take() {
+            host.shutdown();
+        }
+        self.pg_outbound = None;
         if let Some(incarnation) = self.identity_incarnation.take() {
             self.identity_domain
                 .finish_distribution_stop(incarnation)
@@ -1923,13 +1918,13 @@ impl DreamNode {
     ///
     /// # Difference from `stop_listening`
     ///
-    /// `stop_listening` also clears `registered_identity`, which is the
-    /// node-name + creation cache used by outbound send paths to rewrite
-    /// locally-minted pids/ports/refs to the registered wire identity.
-    /// Clearing it mid-drain would break dist sends on existing connections.
-    /// `close_dist_listener` drops only the acceptor and listener so new
-    /// inbound connections are refused, but existing dist sends on live peer
-    /// connections continue to encode correctly.
+    /// `stop_listening` also clears the listener-local custom-`epmd_module`
+    /// creation cache in preparation for a later registration. During a drain,
+    /// the coordinator must keep reporting the current creation while existing
+    /// peers finish. `close_dist_listener` therefore drops only the acceptor
+    /// and listener. The shared identity domain remains on the active
+    /// incarnation until the complete distribution owner fences peers and
+    /// calls `finish_distribution_stop`.
     ///
     /// No-op if the node is not currently listening.
     ///
@@ -1945,8 +1940,8 @@ impl DreamNode {
     /// TCP listener to stop accepting. DREAM's listener lives in Rust rather
     /// than an Erlang process, so the drop is synchronous.
     pub fn close_dist_listener(&mut self) {
-        // Drop the acceptor and listener only; registered_identity is kept so
-        // outbound dist sends on existing connections still encode correctly.
+        // Drop only listener ownership. The shared identity domain and any
+        // custom-epmd creation stay active while existing peers drain.
         self.listener = None;
         self.acceptor = None;
     }
@@ -2037,7 +2032,7 @@ impl DreamNode {
 
     /// Whether a detached listener still belongs to this node incarnation.
     pub(crate) fn should_restore_listener(&self) -> bool {
-        self.registered_identity.is_some()
+        self.identity_incarnation.is_some()
     }
 
     /// Fold an inbound-accepted peer (from [`InboundAcceptor::accept`]) into the
@@ -2230,7 +2225,7 @@ impl DreamNode {
                 link_pairs: fanout
                     .link_pairs
                     .into_iter()
-                    .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
+                    .map(|(local, remote)| (local, DreamPid::external(remote)))
                     .collect(),
                 local_monitors: local_monitor_events(fanout.local_monitors),
             });
@@ -2284,7 +2279,7 @@ impl DreamNode {
     /// `dist_util`'s `handshake_we_started/1`: initiator side of the dist
     /// handshake.
     pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), NodeCoordError> {
-        let incarnation = if self.dynamic_name && self.registered_identity.is_none() {
+        let incarnation = if self.dynamic_name && self.identity_incarnation.is_none() {
             Some(self.identity_domain.begin_distribution_incarnation()?)
         } else {
             None
@@ -2363,23 +2358,11 @@ impl DreamNode {
         conn: &mut PeerConnection,
         incarnation: Option<VmIdentityIncarnationToken>,
     ) -> Result<(), NodeCoordError> {
-        if !self.dynamic_name || self.registered_identity.is_some() {
+        if !self.dynamic_name || self.identity_incarnation.is_some() {
             return Ok(());
         }
         let incarnation = incarnation
             .expect("an unassigned dynamic coordinator reserves its incarnation before dialing");
-        let local_atom = conn
-            .local_node
-            .as_ref()
-            .ok_or_else(|| NodeCoordError::ConnectFailed {
-                peer: conn.peer_name(),
-                reason: "handshake did not return a local node name".to_owned(),
-            })?;
-        let assigned =
-            NodeName::parse(local_atom.as_str()).map_err(|e| NodeCoordError::InvalidNodeName {
-                name: local_atom.as_str().to_owned(),
-                reason: e.to_string(),
-            })?;
         let selected =
             conn.pending_local_identity()
                 .ok_or_else(|| NodeCoordError::ConnectFailed {
@@ -2387,12 +2370,7 @@ impl DreamNode {
                     reason: "dynamic handshake did not retain its admitted local identity"
                         .to_owned(),
                 })?;
-        if selected.node() != &assigned || selected.creation() != conn.local_creation {
-            return Err(NodeCoordError::ConnectFailed {
-                peer: conn.peer_name(),
-                reason: "dynamic handshake identity and retained admission diverged".to_owned(),
-            });
-        }
+        let assigned = selected.node().clone();
         // The admission callback reserved this exact immutable wire result
         // before the challenge reply. Commit it before the connection enters
         // the pool, can route, or becomes visible to BEAM-side observers.
@@ -2401,9 +2379,8 @@ impl DreamNode {
             .expect("the pending identity inspected above remains attached until activation");
         debug_assert_eq!(activated, selected);
         self.local_name = assigned.clone();
-        self.registered_identity = Some(LocalNodeIdentity::new(&assigned, conn.local_creation));
         self.dialer
-            .adopt_dynamic_identity(assigned, conn.local_creation);
+            .adopt_dynamic_identity(assigned, activated.creation());
         self.identity_incarnation = Some(incarnation);
         Ok(())
     }
@@ -2490,16 +2467,17 @@ impl DreamNode {
             None => return Ok(()),
         };
         for send in sends {
-            // The host emits ETF; convert to a DREAM term against the shared
-            // atom table used by the inbound path as well.
-            let term = match etf_to_dream(&send.term, &self.atom_table) {
-                Ok(t) => OffHeapTerm::detach(&t),
+            let term = match self.decode_pg_outbound_term(&send.term) {
+                Ok(term) => term,
                 // A term we cannot represent is not a protocol message we can
                 // re-emit; the host would not have produced one, so this is a
                 // belt-and-braces drop rather than a hard error.
                 Err(_) => continue,
             };
-            let from = DreamPid::new(send.from);
+            let from = self
+                .identity_domain
+                .classify_pid(send.from, None)
+                .expect("the pg host emits only validated pid identities");
             match self
                 .send_pg_protocol(&send.peer_node, &send.scope_name, &term, &from)
                 .await
@@ -2512,6 +2490,13 @@ impl DreamNode {
             }
         }
         Ok(())
+    }
+
+    /// Classify host-produced source-erased ETF at the VM-bound coordinator
+    /// seam before it can enter ordinary DREAM routing.
+    fn decode_pg_outbound_term(&self, term: &EtfTerm) -> Result<OffHeapTerm, DistError> {
+        etf_to_dream_in_domain(term, &self.atom_table, &self.identity_domain)
+            .map(|term| OffHeapTerm::detach(&term))
     }
 
     /// Returns `true` if the pool holds a connection to the given peer.
@@ -2556,9 +2541,9 @@ impl DreamNode {
     pub fn record_local_monitor(
         &mut self,
         target_node: &NodeName,
-        ref_: erly_symbols::Ref,
-        watcher: ErlPid,
-        target: ErlPid,
+        ref_: DreamRef,
+        watcher: DreamPid,
+        target: DreamPid,
     ) -> bool {
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn.record_local_monitor(ref_, watcher, target);
@@ -2576,7 +2561,7 @@ impl DreamNode {
     /// registers the monitor on its target process and DREAM can deliver a local
     /// `DOWN` on peer disconnect (leg 4) or inbound `DOP_MONITOR_P_EXIT` (leg 2).
     ///
-    /// Returns `false` if there is no connection to `target_node`.  The BIF
+    /// Returns `false` if there is no connection to the target's node. The BIF
     /// then delivers an immediate `DOWN` with reason `noconnection` to `watcher`,
     /// matching OTP's behaviour for monitoring a pid on an unreachable node.
     ///
@@ -2585,34 +2570,14 @@ impl DreamNode {
     /// `erts_dsig_send_monitor`: `{DOP_MONITOR_P, Local pid, Remote pid, Ref}`.
     pub async fn send_monitor_p(
         &mut self,
-        target_node: &NodeName,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: erly_symbols::Ref,
+        watcher: &DreamPid,
+        target: &DistMonitorTarget,
+        ref_: DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        self.send_monitor_p_named(target_node, watcher, target, ref_, None)
-            .await
-    }
-
-    /// Send `DOP_MONITOR_P` for a remote PID or a remote registered name.
-    ///
-    /// `watched_name` is `Some(Name)` for a `monitor(process, {Name, Node})`
-    /// name-target monitor (the name atom goes on the wire as the watched term);
-    /// `None` for a remote-pid monitor. Returns `Ok(false)` when the peer is not
-    /// connected, so the caller can synthesize the immediate
-    /// `noconnection` DOWN (the OTP unreachable-node behaviour).
-    pub async fn send_monitor_p_named(
-        &mut self,
-        target_node: &NodeName,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: erly_symbols::Ref,
-        watched_name: Option<&erly_symbols::Atom>,
-    ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
-        if let Some(peer) = self.pool.get_mut(target_node) {
+        let target_node = parse_node_name(target.node_atom().as_str())?;
+        if let Some(peer) = self.pool.get_mut(&target_node) {
             peer.conn
-                .send_monitor_p_named(watcher, target, ref_, watched_name, local_id.as_ref())
+                .send_monitor_p(watcher, target, ref_)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -2624,35 +2589,18 @@ impl DreamNode {
     /// Establish one connection-owned off-VM channel monitor.
     pub async fn send_channel_monitor_p(
         &mut self,
-        wire_watcher: &ErlPid,
+        wire_watcher: &DreamPid,
         target: &OffVmRemoteChannelTarget,
-        ref_: ErlRef,
+        ref_: DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let target_node = parse_node_name(target.node_name())?;
-        let local_id = self.local_identity();
+        let target_node = parse_node_name(target.node_atom().as_str())?;
         let Some(peer) = self.pool.get_mut(&target_node) else {
             return Ok(false);
         };
-        match target {
-            OffVmRemoteChannelTarget::Pid(pid) => {
-                peer.conn
-                    .send_channel_monitor_p(wire_watcher, pid, ref_, local_id.as_ref())
-                    .await
-            }
-            OffVmRemoteChannelTarget::Name { node, name } => {
-                let placeholder = ErlPid::new(node.clone(), 0, 0, 0);
-                peer.conn
-                    .send_channel_monitor_p_named(
-                        wire_watcher,
-                        &placeholder,
-                        ref_,
-                        Some(name),
-                        local_id.as_ref(),
-                    )
-                    .await
-            }
-        }
-        .map_err(NodeCoordError::Transport)?;
+        peer.conn
+            .send_channel_monitor_p(wire_watcher, target, ref_)
+            .await
+            .map_err(NodeCoordError::Transport)?;
         Ok(true)
     }
 
@@ -2660,7 +2608,7 @@ impl DreamNode {
     pub async fn rollback_channel_monitor_p(
         &mut self,
         target_node: &NodeName,
-        ref_: &ErlRef,
+        ref_: &DreamRef,
     ) -> Result<bool, NodeCoordError> {
         let Some(peer) = self.pool.get_mut(target_node) else {
             return Ok(false);
@@ -2697,12 +2645,12 @@ impl DreamNode {
     pub fn bind_inbound_name_monitor(
         &mut self,
         peer_node: &NodeName,
-        ref_: &ErlRef,
-        target: ErlPid,
+        ref_: &DreamRef,
+        target: DreamPid,
     ) -> bool {
         self.pool
             .get_mut(peer_node)
-            .is_some_and(|peer| peer.conn.bind_inbound_name_monitor(ref_, target))
+            .is_some_and(|peer| peer.conn.bind_inbound_name_monitor(&ref_.to_erly(), target))
     }
 
     /// Send `DOP_SPAWN_REPLY` to a remote spawn requester.
@@ -2720,14 +2668,13 @@ impl DreamNode {
     pub async fn send_spawn_reply(
         &mut self,
         peer_node: &NodeName,
-        to: &ErlPid,
-        request_ref: erly_symbols::Ref,
-        result_pid: Option<ErlPid>,
+        to: &DreamPid,
+        request_ref: DreamRef,
+        result_pid: Option<DreamPid>,
         error_reason: &str,
         link_setup: bool,
         monitor_setup: bool,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(peer_node) {
             // Record the dist-side reverse link before sending the reply: a
             // successful SPAWN_REQUEST-with-link establishes a link between the
@@ -2738,7 +2685,7 @@ impl DreamNode {
             // `ApplyOutcome::spawn_links`. OTP: `erts_link_dist_insert` on the
             // child's `ERTS_LNK_TYPE_DIST_PROC` link (`erl_process.c:13065`).
             if link_setup && let Some(child) = result_pid.as_ref() {
-                peer.conn.dist_links.insert(child.clone(), to.clone());
+                peer.conn.dist_links.insert(child.clone(), to.to_erly());
             }
             // Parallel to the link path: a successful SPAWN_REQUEST-with-monitor
             // establishes a monitor from the remote requester (`to`) on the new
@@ -2753,17 +2700,16 @@ impl DreamNode {
             if monitor_setup && let Some(child) = result_pid.as_ref() {
                 peer.conn
                     .dist_monitors
-                    .insert(request_ref.clone(), child.clone(), to.clone());
+                    .insert(request_ref.to_erly(), child.clone(), to.to_erly());
             }
             peer.conn
                 .send_spawn_reply(
-                    to,
-                    request_ref,
+                    &to.to_erly(),
+                    request_ref.to_erly(),
                     result_pid,
                     error_reason,
                     link_setup,
                     monitor_setup,
-                    local_id.as_ref(),
                 )
                 .await
                 .map_err(NodeCoordError::Transport)?;
@@ -2793,17 +2739,16 @@ impl DreamNode {
     pub async fn send_spawn_request(
         &mut self,
         target_node: &NodeName,
-        from: &ErlPid,
-        group_leader: &ErlPid,
+        from: &DreamPid,
+        group_leader: &DreamPid,
         module: &str,
         function: &str,
         arity: u32,
         args: &Term,
-        request_ref: erly_symbols::Ref,
+        request_ref: DreamRef,
         link: bool,
         monitor: bool,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
                 .send_spawn_request(
@@ -2816,7 +2761,6 @@ impl DreamNode {
                     request_ref,
                     link,
                     monitor,
-                    local_id.as_ref(),
                 )
                 .await
                 .map_err(NodeCoordError::Transport)
@@ -2825,14 +2769,14 @@ impl DreamNode {
         }
     }
 
-    /// Send `DOP_DEMONITOR_P` to the peer owning `target_node` and remove the
+    /// Send `DOP_DEMONITOR_P` to the peer owning `target` and remove the
     /// local-origin monitor from the connection's `local_monitors` table.
     ///
     /// Called by the dist `demonitor/1,2` BIF when the target is a remote pid,
     /// or by [`exit_local_process`](Self::exit_local_process) when the local
     /// watcher exits (to clean up stale remote `monitors_in` entries).
     ///
-    /// Returns `false` if there is no connection to `target_node`.
+    /// Returns `false` if there is no connection to the target's node.
     ///
     /// # OTP citation
     ///
@@ -2841,28 +2785,29 @@ impl DreamNode {
     /// `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
     pub async fn send_demonitor_p(
         &mut self,
-        target_node: &NodeName,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: &erly_symbols::Ref,
+        watcher: &DreamPid,
+        target: &DreamPid,
+        ref_: &DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        self.send_demonitor_p_named(target_node, watcher, target, ref_, None)
-            .await
+        self.send_demonitor_p_target(
+            watcher,
+            &dreamvm_process::DistMonitorTarget::Pid(target.clone()),
+            ref_,
+        )
+        .await
     }
 
     /// Send `DOP_DEMONITOR_P` for a remote pid or registered-name monitor.
-    pub async fn send_demonitor_p_named(
+    pub async fn send_demonitor_p_target(
         &mut self,
-        target_node: &NodeName,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: &erly_symbols::Ref,
-        watched_name: Option<&erly_symbols::Atom>,
+        watcher: &DreamPid,
+        target: &dreamvm_process::DistMonitorTarget,
+        ref_: &DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
-        if let Some(peer) = self.pool.get_mut(target_node) {
+        let target_node = parse_node_name(target.node_atom().as_str())?;
+        if let Some(peer) = self.pool.get_mut(&target_node) {
             peer.conn
-                .send_demonitor_p_named(watcher, target, ref_, watched_name, local_id.as_ref())
+                .send_demonitor_p_target(watcher, target, ref_)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -2886,13 +2831,12 @@ impl DreamNode {
     pub async fn send_link(
         &mut self,
         target_node: &NodeName,
-        local: &ErlPid,
-        remote: &ErlPid,
+        local: &DreamPid,
+        remote: &DreamPid,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_link(local, remote, local_id.as_ref())
+                .send_link(local, remote)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -2906,8 +2850,8 @@ impl DreamNode {
     pub fn bind_spawn_reply_link(
         &mut self,
         peer_node: &NodeName,
-        requester: &ErlPid,
-        child: &ErlPid,
+        requester: &DreamPid,
+        child: &DreamPid,
     ) -> bool {
         let Some(peer) = self.pool.get_mut(peer_node) else {
             return false;
@@ -2921,16 +2865,15 @@ impl DreamNode {
     pub async fn send_spawn_link_exit(
         &mut self,
         peer_node: &NodeName,
-        requester: &ErlPid,
-        child: &ErlPid,
+        requester: &DreamPid,
+        child: &DreamPid,
         reason: &Term,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         let Some(peer) = self.pool.get_mut(peer_node) else {
             return Ok(false);
         };
         peer.conn
-            .send_spawn_link_exit(requester, child, reason, local_id.as_ref())
+            .send_spawn_link_exit(requester, child, reason)
             .await
             .map_err(NodeCoordError::Transport)?;
         Ok(true)
@@ -2947,14 +2890,13 @@ impl DreamNode {
     pub async fn send_exit2(
         &mut self,
         target_node: &NodeName,
-        from: &ErlPid,
-        to: &ErlPid,
+        from: &DreamPid,
+        to: &DreamPid,
         reason: &Term,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_exit2(from, to, reason, local_id.as_ref())
+                .send_exit2(from, to, reason)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -2975,15 +2917,14 @@ impl DreamNode {
     pub async fn send_exit2_alias(
         &mut self,
         target_node: &NodeName,
-        from: &ErlPid,
-        alias: erly_symbols::Ref,
+        from: &DreamPid,
+        alias: &DreamRef,
         reason: &Term,
         priority: bool,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_exit2_alias(from, alias, reason, priority, local_id.as_ref())
+                .send_exit2_alias(from, alias, reason, priority)
                 .await
                 .map_err(NodeCoordError::Transport)
         } else {
@@ -3006,13 +2947,12 @@ impl DreamNode {
         &mut self,
         target_node: &NodeName,
         id: u64,
-        local: &ErlPid,
-        remote: &ErlPid,
+        local: &DreamPid,
+        remote: &DreamPid,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_unlink(id, local, remote, local_id.as_ref())
+                .send_unlink(id, local, remote)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -3027,9 +2967,8 @@ impl DreamNode {
     /// Sends `DOP_MONITOR_P_EXIT reason=noproc` to the peer that owns `watcher`
     /// and removes the connection-level `dist_monitors` entry that
     /// the inbound route reserved while decoding the monitor request.
-    /// `watched_name` is `Some(name)` for a registered-name monitor -- the wire
-    /// `Watched` slot then carries the name atom (so the watcher's immediate
-    /// `DOWN` is `{Name, Node}`); `None` for a pid-target monitor.
+    /// `watched` retains whether the wire slot carries a pid or registered
+    /// name, so the watcher's immediate `DOWN` preserves the requested object.
     ///
     /// Returns `false` if there is no open connection to the peer (the reply
     /// is silently dropped -- the peer will time out the monitor via its own
@@ -3043,21 +2982,13 @@ impl DreamNode {
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
         peer_node: &NodeName,
-        to_local_pid: &ErlPid,
-        watcher: &ErlPid,
-        ref_: &erly_symbols::Ref,
-        watched_name: Option<&str>,
+        watched: &DistMonitorTarget,
+        watcher: &DreamPid,
+        ref_: &DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
         if let Some(peer) = self.pool.get_mut(peer_node) {
             peer.conn
-                .send_monitor_p_exit_noproc(
-                    to_local_pid,
-                    watcher,
-                    ref_,
-                    watched_name,
-                    local_id.as_ref(),
-                )
+                .send_monitor_p_exit_noproc(watched, watcher, ref_)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -3224,6 +3155,24 @@ impl DreamNode {
             .collect()
     }
 
+    /// Visible peers with connection IDs and their exact advertised creation.
+    ///
+    /// The creation is read directly from the successful distribution
+    /// handshake retained by the current pool entry. The separate
+    /// `peer_creations` history remains restart-comparison state, not the
+    /// authority for the live entry.
+    pub fn nodes_with_ids_and_creations(&self) -> Vec<(NodeName, u64, u32)> {
+        self.pool
+            .iter()
+            .filter(|(_, peer)| {
+                peer.conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            })
+            .map(|(name, peer)| (name.clone(), peer.connection_id, peer.conn.peer_creation))
+            .collect()
+    }
+
     /// Hidden peers with their `connection_id`s.
     ///
     /// Returns `(node_name, connection_id)` pairs for hidden peers
@@ -3237,6 +3186,23 @@ impl DreamNode {
                     .contains(erly_erldist_tokio::DFlag::Published)
             })
             .map(|(name, p)| (name.clone(), p.connection_id))
+            .collect()
+    }
+
+    /// Hidden peers with connection IDs and their exact advertised creation.
+    ///
+    /// As with [`Self::nodes_with_ids_and_creations`], this projects the
+    /// creation directly from the current successful handshake.
+    pub fn nodes_hidden_with_ids_and_creations(&self) -> Vec<(NodeName, u64, u32)> {
+        self.pool
+            .iter()
+            .filter(|(_, peer)| {
+                !peer
+                    .conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            })
+            .map(|(name, peer)| (name.clone(), peer.connection_id, peer.conn.peer_creation))
             .collect()
     }
 
@@ -3276,7 +3242,7 @@ impl DreamNode {
     // Outbound
     // -----------------------------------------------------------------------
 
-    /// Send a detached DREAM term message to a remote `ErlPid`.
+    /// Send a detached DREAM term message to a remote process.
     ///
     /// Routes via the peer connection for the node that owns `to`. Returns
     /// `Err(NoConnection)` if DREAM is not connected to that peer.
@@ -3297,18 +3263,17 @@ impl DreamNode {
     /// true; otherwise plain `DOP_SEND_SENDER` / `DOP_SEND`.
     pub async fn send(
         &mut self,
-        to: &ErlPid,
+        to: &DreamPid,
         msg: &OffHeapTerm,
         from: Option<&DreamPid>,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), NodeCoordError> {
-        let peer_name = NodeName::parse(to.node().as_str()).map_err(|error| {
+        let peer_name = NodeName::parse(to.node_atom().as_str()).map_err(|error| {
             NodeCoordError::InvalidNodeName {
-                name: to.node().as_str().to_owned(),
+                name: to.node_atom().as_str().to_owned(),
                 reason: error.to_string(),
             }
         })?;
-        let local_id = self.local_identity();
         let peer = self
             .pool
             .get_mut(&peer_name)
@@ -3317,7 +3282,7 @@ impl DreamNode {
             })?;
 
         peer.conn
-            .send_term(to, msg, from, local_id.as_ref(), trace_token)
+            .send_term(&to.to_erly(), msg, from, trace_token)
             .await
             .map_err(Into::into)
     }
@@ -3350,12 +3315,9 @@ impl DreamNode {
         msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<usize, NodeCoordError> {
-        let local_id = self.local_identity();
         let mut sent = 0usize;
         for peer in self.pool.values_mut() {
-            peer.conn
-                .send_reg(to_name, from, msg, local_id.as_ref(), None)
-                .await?;
+            peer.conn.send_reg(to_name, from, msg, None).await?;
             sent += 1;
         }
         Ok(sent)
@@ -3377,7 +3339,6 @@ impl DreamNode {
         msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
-        let local_id = self.local_identity();
         let peer = self
             .pool
             .get_mut(peer_node)
@@ -3385,14 +3346,14 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(to_name, from, msg, local_id.as_ref(), None)
+            .send_reg(to_name, from, msg, None)
             .await
             .map_err(Into::into)
     }
 
     /// Send a detached DREAM term to a remote process alias.
     ///
-    /// The target peer is selected from `alias.node()`.
+    /// The target peer is selected from the alias's retained node identity.
     ///
     /// Emits `DOP_ALIAS_SEND` (op 33) for an ordinary alias send. When
     /// `priority` is set (EEP-76 `[priority]` option) and the peer negotiated
@@ -3413,18 +3374,17 @@ impl DreamNode {
     /// `erts_dsig_send_alias_msg` (the `DOP_ALIAS_SEND` fallback).
     pub async fn send_alias(
         &mut self,
-        alias: ErlRef,
+        alias: DreamRef,
         msg: &OffHeapTerm,
         from: &DreamPid,
         priority: bool,
     ) -> Result<bool, NodeCoordError> {
-        let peer_name = NodeName::parse(alias.node().as_str()).map_err(|error| {
+        let peer_name = NodeName::parse(alias.node_atom().as_str()).map_err(|error| {
             NodeCoordError::InvalidNodeName {
-                name: alias.node().as_str().to_owned(),
+                name: alias.node_atom().as_str().to_owned(),
                 reason: error.to_string(),
             }
         })?;
-        let local_id = self.local_identity();
         let peer = self
             .pool
             .get_mut(&peer_name)
@@ -3432,7 +3392,7 @@ impl DreamNode {
                 peer: peer_name.clone(),
             })?;
         peer.conn
-            .send_alias(alias, msg, from, local_id.as_ref(), priority)
+            .send_alias(alias.to_erly(), msg, from, priority)
             .await
             .map_err(Into::into)
     }
@@ -3455,7 +3415,12 @@ impl DreamNode {
     ///
     /// The `erts_proc_sig_send_*` family enqueues onto the signal queue and
     /// calls `erts_proc_notify_new_sig`.
-    pub fn push_signal(&self, to: &ErlPid, signal: Signal, proc_table: &mut ProcessTable) -> bool {
+    pub fn push_signal(
+        &self,
+        to: &DreamPid,
+        signal: Signal,
+        proc_table: &mut ProcessTable,
+    ) -> bool {
         if let Some(proc) = proc_table.get_mut(to) {
             proc.push_signal(signal);
             proc_table.pending_wakeups.push(to.clone());
@@ -3490,7 +3455,7 @@ impl DreamNode {
     /// Info}` per the options.
     pub fn monitor_nodes(
         &self,
-        pid: &ErlPid,
+        pid: &DreamPid,
         with_info: bool,
         want_reason: bool,
         proc_table: &mut ProcessTable,
@@ -3509,7 +3474,7 @@ impl DreamNode {
     /// process has no matching subscription or has exited.
     pub fn demonitor_nodes(
         &self,
-        pid: &ErlPid,
+        pid: &DreamPid,
         with_info: bool,
         want_reason: bool,
         proc_table: &mut ProcessTable,
@@ -3588,7 +3553,7 @@ impl DreamNode {
     /// (`DOP_DEMONITOR_P`).
     pub async fn exit_local_process(
         &mut self,
-        pid: &ErlPid,
+        pid: &DreamPid,
         reason: ExitReason,
         proc_table: &mut ProcessTable,
     ) -> Result<(), NodeCoordError> {
@@ -3596,7 +3561,7 @@ impl DreamNode {
         // reverse DOP_EXIT / DOP_MONITOR_P_EXIT carry the same reason term.
         let reason_term = reason.term_clone(&self.atom_table);
         let reason_etf = dream_to_etf(&reason_term)?;
-        let local_id = self.local_identity();
+        let exact_pid = proc_table.get(pid).map(|process| process.pid.clone());
 
         // Local half: link/monitor propagation to local processes, name
         // cleanup, removal from the table.
@@ -3608,7 +3573,7 @@ impl DreamNode {
         // same demonitor twice.
         proc_table
             .pending_dist_demonitors
-            .retain(|entry| &entry.watcher != pid);
+            .retain(|entry| exact_pid.as_ref() != Some(&entry.watcher));
 
         // Distribution half: notify each pool peer that linked to / monitored
         // the dying process, then drop the per-connection entries. The reverse
@@ -3628,12 +3593,12 @@ impl DreamNode {
         // surface the first one at the end -- callers wanting per-peer
         // detail can grow this to an aggregate later.
         let mut first_error: Option<NodeCoordError> = None;
+        let Some(exact_pid) = exact_pid else {
+            return Ok(());
+        };
         for peer in self.pool.values_mut() {
             // TARGET side: remote watcher / link -> DOP_MONITOR_P_EXIT / DOP_EXIT.
-            if let Err(e) = peer
-                .conn
-                .notify_local_exit(pid, &reason_etf, local_id.as_ref())
-                .await
+            if let Err(e) = peer.conn.notify_local_exit(&exact_pid, &reason_etf).await
                 && first_error.is_none()
             {
                 first_error = Some(NodeCoordError::Transport(e));
@@ -3648,19 +3613,11 @@ impl DreamNode {
             // we send DOP_DEMONITOR_P here without re-inserting them, so the table
             // stays clean even if a send fails mid-way (the entry is gone and
             // nodedown fan-out will not try to deliver an already-cancelled DOWN).
-            let outstanding = peer.conn.local_monitors.drain_by_watcher(pid);
+            let outstanding = peer.conn.local_monitors.drain_by_watcher(&exact_pid);
             for (ref_, target) in outstanding {
-                let wire_watcher = match local_id.as_ref() {
-                    Some(id) => id.resolve_pid(pid.clone()),
-                    None => pid.clone(),
-                };
-                let wire_ref = match local_id.as_ref() {
-                    Some(id) => id.resolve_ref(ref_),
-                    None => ref_,
-                };
                 if let Err(e) = peer
                     .conn
-                    .send_resolved_demonitor_p(wire_watcher, target, wire_ref)
+                    .send_resolved_demonitor_p(exact_pid.to_erly(), target, ref_.to_erly())
                     .await
                     && first_error.is_none()
                 {
@@ -3696,21 +3653,17 @@ impl DreamNode {
     /// emits `{DOP_EXIT, Local, Remote, Reason}` for each remote link half.
     pub async fn flush_local_link_exit(
         &mut self,
-        pid: &ErlPid,
+        pid: &DreamPid,
         reason: &Term,
     ) -> Result<(), NodeCoordError> {
         let reason_etf = dream_to_etf(reason)?;
-        let local_id = self.local_identity();
 
         // RESILIENCE (mirrors exit_local_process): one peer's socket failure
         // must not skip the reverse `DOP_EXIT` to the other peers. Collect the
         // first error and surface it after every peer has been notified.
         let mut first_error: Option<NodeCoordError> = None;
         for peer in self.pool.values_mut() {
-            if let Err(e) = peer
-                .conn
-                .notify_local_exit(pid, &reason_etf, local_id.as_ref())
-                .await
+            if let Err(e) = peer.conn.notify_local_exit(pid, &reason_etf).await
                 && first_error.is_none()
             {
                 first_error = Some(NodeCoordError::Transport(e));
@@ -3726,16 +3679,15 @@ impl DreamNode {
     /// retire only that connection-table pair.
     pub async fn send_queued_link_noproc(
         &mut self,
-        local: &ErlPid,
-        remote: &ErlPid,
+        local: &DreamPid,
+        remote: &DreamPid,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
-        let peer_node = parse_node_name(remote.node().as_str())?;
+        let peer_node = parse_node_name(remote.node_atom().as_str())?;
         let Some(peer) = self.pool.get_mut(&peer_node) else {
             return Ok(false);
         };
         peer.conn
-            .send_queued_link_noproc(local, remote, local_id.as_ref())
+            .send_queued_link_noproc(local, remote)
             .await
             .map_err(NodeCoordError::Transport)
     }
@@ -3744,16 +3696,15 @@ impl DreamNode {
     /// monitor and retire its exact connection-table reference.
     pub async fn send_queued_monitor_noproc(
         &mut self,
-        watcher: &ErlPid,
-        ref_: &ErlRef,
+        watcher: &DreamPid,
+        ref_: &DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let local_id = self.local_identity();
-        let peer_node = parse_node_name(watcher.node().as_str())?;
+        let peer_node = parse_node_name(watcher.node_atom().as_str())?;
         let Some(peer) = self.pool.get_mut(&peer_node) else {
             return Ok(false);
         };
         peer.conn
-            .send_queued_monitor_noproc(ref_, local_id.as_ref())
+            .send_queued_monitor_noproc(ref_)
             .await
             .map_err(NodeCoordError::Transport)
     }
@@ -4171,8 +4122,8 @@ impl DreamNode {
         //
         // `DistEvent::NodeDown` uses `dreamvm_term::Pid` / `dreamvm_term::Ref`
         // (layer-5 in-VM wrappers, ADR 0004); the link/monitor table returns
-        // `erly_symbols::Pid` / `ErlRef`, so we wrap via `DreamPid::new` /
-        // `DreamRef::new`.
+        // `erly_symbols::Pid` / `ErlRef`, so this source-erased boundary
+        // classifies each value against the coordinator's exact VM identity.
         inbox.push(DistEvent::NodeDown {
             node: node.to_owned(),
             cause: inbox_cause,
@@ -4180,7 +4131,7 @@ impl DreamNode {
             notify_node_observers: true,
             link_pairs: link_pairs
                 .into_iter()
-                .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
+                .map(|(local, remote)| (local, DreamPid::external(remote)))
                 .collect(),
             local_monitors: local_monitor_events(local_monitors),
         });
@@ -4193,8 +4144,8 @@ impl DreamNode {
         if let Some(peer) = self.pool.get(node) {
             for (target, ref_) in peer.conn.dist_monitors.local_cleanup_on_nodedown() {
                 inbox.push(DistEvent::DemonitorP {
-                    to: DreamPid::new(target),
-                    ref_: DreamRef::new(ref_),
+                    to: target,
+                    ref_: DreamRef::external(ref_),
                 });
             }
         }
@@ -4307,6 +4258,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dreamvm_atom_table::AtomTable;
+    use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle};
     use dreamvm_process::{
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
@@ -4332,6 +4284,177 @@ mod tests {
 
     fn atom_table() -> Arc<AtomTable> {
         Arc::new(AtomTable::default())
+    }
+
+    fn activate_test_identity(
+        domain: &VmIdentityDomain,
+        node: &str,
+        creation: u32,
+    ) -> dreamvm_term::VmIdentityIncarnationToken {
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation =
+            NodeIdentityReservation::exact(NodeName::parse(node).unwrap(), creation).unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        token
+    }
+
+    fn pg_test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("pg test runtime")
+    }
+
+    #[test]
+    fn pg_host_attachment_rejects_a_foreign_vm_domain() {
+        let atoms = atom_table();
+        let node_domain = VmIdentityDomain::new();
+        let node_token = activate_test_identity(&node_domain, "pg-node@identity.test", 51);
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("pg-node@identity.test").unwrap(),
+            "cookie",
+            atoms,
+            SocketAddr::from(([127, 0, 0, 1], 4369)),
+            node_domain,
+        )
+        .unwrap();
+        node.identity_incarnation = Some(node_token);
+
+        let foreign_domain = VmIdentityDomain::new();
+        let _foreign_token =
+            activate_test_identity(&foreign_domain, "pg-foreign@identity.test", 52);
+        let runtime = pg_test_runtime();
+        let (host, _events, outbound) = PgHostHandle::spawn_in_domain(
+            foreign_domain,
+            "cookie",
+            Atom::known("pg"),
+            runtime.handle().clone(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            node.attach_pg_host(host.clone(), outbound),
+            Err(NodeCoordError::PgHost(
+                HostRuntimeError::ForeignIdentityDomain
+            ))
+        ));
+        assert!(!node.has_pg_host());
+        host.shutdown();
+    }
+
+    #[test]
+    fn distribution_restart_requires_a_fresh_pg_host() {
+        let atoms = atom_table();
+        let domain = VmIdentityDomain::new();
+        let first = activate_test_identity(&domain, "pg-restart@identity.test", 61);
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("pg-restart@identity.test").unwrap(),
+            "cookie",
+            atoms,
+            SocketAddr::from(([127, 0, 0, 1], 4369)),
+            domain.clone(),
+        )
+        .unwrap();
+        node.identity_incarnation = Some(first);
+
+        let runtime = pg_test_runtime();
+        let (host, _events, outbound) = PgHostHandle::spawn_in_domain(
+            domain.clone(),
+            "cookie",
+            Atom::known("pg"),
+            runtime.handle().clone(),
+        )
+        .unwrap();
+        node.attach_pg_host(host.clone(), outbound).unwrap();
+
+        node.finish_distribution_stop();
+        assert!(!node.has_pg_host());
+        assert!(matches!(
+            host.which_groups(),
+            Err(HostRuntimeError::IdentityDormant)
+        ));
+
+        let second = activate_test_identity(&domain, "pg-restart@identity.test", 62);
+        node.identity_incarnation = Some(second);
+        assert!(matches!(
+            host.validate_identity_domain(&domain),
+            Err(HostRuntimeError::IdentityIncarnationMismatch {
+                bound_creation: 61,
+                current_creation: 62,
+                ..
+            })
+        ));
+
+        node.finish_distribution_stop();
+    }
+
+    #[test]
+    fn pg_outbound_decode_classifies_nested_exact_stale_and_foreign_pids() {
+        let atoms = atom_table();
+        let node = DreamNode::start(
+            NodeName::parse("pg-boundary@identity.test").unwrap(),
+            "cookie",
+            atoms,
+        )
+        .unwrap();
+        let owner = node
+            .identity_domain
+            .begin_distribution_incarnation()
+            .unwrap();
+        let mut reservation = NodeIdentityReservation::exact(
+            NodeName::parse("pg-boundary@identity.test").unwrap(),
+            11,
+        )
+        .unwrap();
+        node.identity_domain
+            .activate_distribution(&owner, &mut reservation)
+            .unwrap();
+
+        let current = Atom::known("pg-boundary@identity.test");
+        let stale = ErlPid::new(current.clone(), 42, 3, 10);
+        let foreign = ErlPid::new(Atom::known("pg-foreign@identity.test"), 43, 4, 7);
+        let host_term = EtfTerm::Tuple(vec![EtfTerm::List {
+            elements: vec![
+                EtfTerm::Pid(ErlPid::new(current, 41, 2, 11)),
+                EtfTerm::Pid(stale.clone()),
+                EtfTerm::Pid(foreign.clone()),
+            ],
+            tail: Box::new(EtfTerm::Nil),
+        }]);
+
+        let decoded = node.decode_pg_outbound_term(&host_term).unwrap();
+        let ReprView::Tuple(tuple) = decoded.view() else {
+            panic!("tuple");
+        };
+        let ReprView::Cons(exact, tail) = tuple[0].view() else {
+            panic!("list");
+        };
+        let ReprView::Cons(stale_term, tail) = tail.view() else {
+            panic!("list");
+        };
+        let ReprView::Cons(foreign_term, _) = tail.view() else {
+            panic!("list");
+        };
+        assert!(matches!(
+            exact.view(),
+            ReprView::Pid(pid)
+                if pid.local_parts(&node.identity_domain) == Some((41, 2))
+        ));
+        assert!(matches!(
+            stale_term.view(),
+            ReprView::Pid(pid)
+                if pid.local_parts(&node.identity_domain).is_none()
+                    && pid.to_erly() == stale
+        ));
+        assert!(matches!(
+            foreign_term.view(),
+            ReprView::Pid(pid)
+                if pid.local_parts(&node.identity_domain).is_none()
+                    && pid.to_erly() == foreign
+        ));
     }
 
     #[tokio::test]
@@ -4389,18 +4512,10 @@ mod tests {
         assert_eq!(node.local_name(), &assigned);
         assert_eq!(node.node_creation(), 142);
         let resolved = node
-            .registered_identity
-            .as_ref()
-            .expect("dynamic adoption publishes a registered identity")
-            .resolve(EtfTerm::Pid(ErlPid::new(
-                Atom::known("nonode@nohost"),
-                1,
-                0,
-                0,
-            )));
-        let EtfTerm::Pid(ref resolved) = resolved else {
-            panic!("pid identity resolution changed the term kind");
-        };
+            .identity_domain
+            .mint_pid(1, 0)
+            .expect("dynamic adoption publishes a minting identity")
+            .to_erly();
         assert_eq!(resolved.node().as_str(), assigned.as_str());
         assert_eq!(resolved.creation(), 142);
         assert_eq!(node.dialer.local_node_name(), &assigned);
@@ -4472,7 +4587,6 @@ mod tests {
         ));
         assert_eq!(node.local_name().as_str(), "undefined@127.0.0.1");
         assert_eq!(node.node_creation(), 0);
-        assert!(node.registered_identity.is_none());
         assert_eq!(
             node.dialer.local_node_name().as_str(),
             "undefined@127.0.0.1"
@@ -4513,13 +4627,10 @@ mod tests {
         assert_eq!(node.dialer.local_creation(), creation);
         let local = ErlPid::new(Atom::known("nonode@nohost"), 1, 0, 0);
         let resolved = node
-            .registered_identity
-            .as_ref()
-            .expect("cached identity")
-            .resolve(EtfTerm::Pid(local));
-        let EtfTerm::Pid(ref resolved) = resolved else {
-            panic!("pid identity resolution changed the term kind");
-        };
+            .identity_domain
+            .mint_pid(local.id(), local.serial())
+            .expect("bound identity supports local pid minting")
+            .to_erly();
         assert_eq!(resolved.creation(), creation);
         assert!(node.acceptor.is_some());
         assert_eq!(
@@ -4533,7 +4644,7 @@ mod tests {
         );
     }
 
-    fn spawn_pid(table: &mut ProcessTable) -> ErlPid {
+    fn spawn_pid(table: &mut ProcessTable) -> dreamvm_term::Pid {
         table.spawn(SpawnOpts::default())
     }
 
@@ -4550,7 +4661,13 @@ mod tests {
     }
 
     fn dream_pid(node: &str, id: u32) -> dreamvm_term::Pid {
-        dreamvm_term::Pid::new(remote_pid(node, id))
+        dreamvm_term::Pid::external(remote_pid(node, id))
+    }
+
+    fn dream_ref(node: &str, creation: u32, id: u32) -> dreamvm_term::Ref {
+        dreamvm_term::Ref::external(
+            erly_symbols::Ref::new(atom(node), creation, &[id]).expect("valid test reference"),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -4851,7 +4968,7 @@ mod tests {
         let at = atom_table();
         let node = dream_node(&at);
         let mut pt = process_table(&at);
-        let dead = remote_pid("nonode@nohost", 42);
+        let dead = dream_pid("nonode@nohost", 42);
         let from = dream_pid("peer@localhost", 1);
 
         let ok = node.push_signal(&dead, Signal::Link { from }, &mut pt);
@@ -4898,10 +5015,16 @@ mod tests {
         let mut pt = process_table(&at);
         let pid = spawn_pid(&mut pt);
         let monitored = dream_pid("peer@localhost", 2);
-        let ref_id = {
-            let node_atom: Atom = "nonode@nohost".parse().unwrap();
-            erly_symbols::Ref::new(node_atom, 0, &[1]).expect("valid ref")
-        };
+        let ref_id = pt
+            .identity_domain()
+            .classify_ref(
+                {
+                    let node_atom: Atom = "nonode@nohost".parse().unwrap();
+                    erly_symbols::Ref::new(node_atom, 0, &[1]).expect("valid ref")
+                },
+                None,
+            )
+            .expect("valid local ref");
 
         node.push_signal(
             &pid,
@@ -4998,7 +5121,7 @@ mod tests {
     async fn send_to_unconnected_peer_returns_no_connection() {
         let at = atom_table();
         let mut node = dream_node(&at);
-        let to = remote_pid("ghost@elsewhere", 7);
+        let to = dream_pid("ghost@elsewhere", 7);
         let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
 
         let err = node.send(&to, &msg, None, None).await;
@@ -5080,7 +5203,7 @@ mod tests {
         use dreamvm_resources::DistInbox;
         let at = atom_table();
         let mut node = dream_node(&at);
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
         node.disconnect_and_fanout(&node_name("never_connected@host"), &tx)
             .await;
         assert_eq!(node.connection_count(), 0);
@@ -5099,7 +5222,7 @@ mod tests {
         use dreamvm_resources::DistInbox;
         let at = atom_table();
         let mut node = dream_node(&at);
-        let (tx, _rx) = DistInbox::new();
+        let (tx, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
         let n = node
             .poll_all(&tx)
             .await
@@ -5132,8 +5255,8 @@ mod tests {
         assert_eq!(node.peer_direction(&node_name("ghost@nowhere")), None);
     }
 
-    /// `nodes_with_ids` and `nodes_hidden_with_ids` return empty vecs for an
-    /// empty pool, and `alloc_connection_id` never returns 0.
+    /// The connection snapshot projections return empty vecs for an empty
+    /// pool.
     #[test]
     fn nodes_with_ids_empty_pool() {
         let at = atom_table();
@@ -5146,6 +5269,8 @@ mod tests {
             node.nodes_hidden_with_ids().is_empty(),
             "nodes_hidden_with_ids must be empty over an empty pool"
         );
+        assert!(node.nodes_with_ids_and_creations().is_empty());
+        assert!(node.nodes_hidden_with_ids_and_creations().is_empty());
     }
 
     /// The connection-ID allocator never issues 0 (0 is reserved for the
@@ -5292,7 +5417,7 @@ mod tests {
             .monitor_nodes
             .push(MonitorNodesOpts::BARE);
 
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
         tx.push(DistEvent::NodeUp {
             is_hidden: false,
             node: node_name("dream2@localhost"),
@@ -5326,12 +5451,9 @@ mod tests {
     fn record_local_monitor_unknown_peer_returns_false() {
         let at = atom_table();
         let mut node = dream_node(&at);
-        let watcher = remote_pid("dream@localhost", 1);
-        let target = remote_pid("ghost@nowhere", 2);
-        let ref_ = {
-            let node_atom: Atom = "dream@localhost".parse().unwrap();
-            erly_symbols::Ref::new(node_atom, 0, &[1]).expect("valid ref")
-        };
+        let watcher = dream_pid("dream@localhost", 1);
+        let target = dream_pid("ghost@nowhere", 2);
+        let ref_ = dream_ref("dream@localhost", 0, 1);
         assert!(!node.record_local_monitor(&node_name("ghost@nowhere"), ref_, watcher, target));
     }
 
@@ -5349,7 +5471,7 @@ mod tests {
     ) {
         use dreamvm_distribution::apply_events_to_table;
         use dreamvm_resources::DistInbox;
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
         node.nodedown_fanout(peer, cause, &tx);
         let events = rx.drain();
         apply_events_to_table(events, pt, at);
@@ -5554,12 +5676,9 @@ mod tests {
     fn record_local_monitor_absent_peer_returns_false() {
         let at = atom_table();
         let mut node = dream_node(&at);
-        let watcher = remote_pid("dream@localhost", 1);
-        let target = remote_pid("ghost@nowhere", 2);
-        let ref_ = {
-            let node_atom: Atom = "dream@localhost".parse().unwrap();
-            erly_symbols::Ref::new(node_atom, 0, &[7]).expect("valid ref")
-        };
+        let watcher = dream_pid("dream@localhost", 1);
+        let target = dream_pid("ghost@nowhere", 2);
+        let ref_ = dream_ref("dream@localhost", 0, 7);
 
         // No pool entry for "ghost@nowhere" -> returns false.
         assert!(
@@ -5584,10 +5703,16 @@ mod tests {
         let mut pt = process_table(&at);
         let watcher = spawn_pid(&mut pt);
         let remote_target = dream_pid("peer@localhost", 99);
-        let ref_id = {
-            let node_atom: Atom = "nonode@nohost".parse().unwrap();
-            erly_symbols::Ref::new(node_atom, 0, &[55]).expect("valid ref")
-        };
+        let ref_id = pt
+            .identity_domain()
+            .classify_ref(
+                {
+                    let node_atom: Atom = "nonode@nohost".parse().unwrap();
+                    erly_symbols::Ref::new(node_atom, 0, &[55]).expect("valid ref")
+                },
+                None,
+            )
+            .expect("valid local ref");
 
         node.push_signal(
             &watcher,
@@ -5659,10 +5784,16 @@ mod tests {
         // Here we test the signal shape pushed by `push_signal` (which
         // `nodedown_fanout` calls) via a direct `push_signal` call.
         let remote_target = remote_pid("peer@elsewhere", 5);
-        let ref_id = {
-            let na: Atom = "nonode@nohost".parse().unwrap();
-            erly_symbols::Ref::new(na, 0, &[77]).unwrap()
-        };
+        let ref_id = pt
+            .identity_domain()
+            .classify_ref(
+                {
+                    let na: Atom = "nonode@nohost".parse().unwrap();
+                    erly_symbols::Ref::new(na, 0, &[77]).unwrap()
+                },
+                None,
+            )
+            .expect("valid local ref");
 
         // Deliver the DOWN directly (as nodedown_fanout would).
         let noconnection_idx = at.intern("noconnection").unwrap();
@@ -5736,13 +5867,12 @@ mod tests {
         use dreamvm_distribution::DistLocalMonitorTable;
 
         let mut t = DistLocalMonitorTable::new();
-        let watcher1 = remote_pid("dream@localhost", 1);
-        let watcher2 = remote_pid("dream@localhost", 2);
-        let target = remote_pid("peer@elsewhere", 9);
-        let na: Atom = "nonode@nohost".parse().unwrap();
-        let ref1 = erly_symbols::Ref::new(na.clone(), 0, &[1]).unwrap();
-        let ref2 = erly_symbols::Ref::new(na.clone(), 0, &[2]).unwrap();
-        let ref3 = erly_symbols::Ref::new(na, 0, &[3]).unwrap();
+        let watcher1 = dream_pid("dream@localhost", 1);
+        let watcher2 = dream_pid("dream@localhost", 2);
+        let target = dream_pid("peer@elsewhere", 9);
+        let ref1 = dream_ref("nonode@nohost", 0, 1);
+        let ref2 = dream_ref("nonode@nohost", 0, 2);
+        let ref3 = dream_ref("nonode@nohost", 0, 3);
 
         t.insert(ref1.clone(), watcher1.clone(), target.clone());
         t.insert(ref2.clone(), watcher1.clone(), target.clone());
@@ -5892,16 +6022,16 @@ mod tests {
         // directly, then verify poll_all drains it correctly.  This decouples
         // the queue-drain behaviour from the pool-injection path (which requires
         // a live socket).
-        let local = remote_pid("dream@localhost", 1);
+        let local = dream_pid("dream@localhost", 1);
         let remote_target = remote_pid("peer@host", 9);
-        let na: Atom = "nonode@nohost".parse().unwrap();
-        let ref_ = erly_symbols::Ref::new(na, 0, &[3]).unwrap();
+        let monitor_target = dreamvm_term::Pid::external(remote_target.clone());
+        let ref_ = dream_ref("nonode@nohost", 0, 3);
 
         let mut link_table = DistLinkTable::new();
         link_table.insert(local.clone(), remote_target.clone());
 
         let mut monitor_table = DistLocalMonitorTable::new();
-        monitor_table.insert(ref_.clone(), local.clone(), remote_target.clone());
+        monitor_table.insert(ref_.clone(), local.clone(), monitor_target);
 
         // Inject what check_peer_restart would extract from the old pool entry.
         node.pending_restart_fanouts
@@ -5923,7 +6053,7 @@ mod tests {
             let mut pt = ProcessTable::new(Arc::clone(&at));
             let watcher = pt.spawn(SpawnOpts::default());
 
-            let (tx, rx) = DistInbox::new();
+            let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
 
             node.drain_pending_restart_fanouts(&tx);
 
@@ -5987,7 +6117,7 @@ mod tests {
                 old_is_hidden: true,
                 incarnation_changed: true,
             });
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
 
         node.drain_pending_restart_fanouts(&tx);
 

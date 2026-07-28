@@ -2,8 +2,8 @@
 
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{Decode, OwnedTerm, TermRef};
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::{NodeName, Pid, Ref};
+use dreamvm_term::{Pid, Ref, ReprView, Term};
+use erly_symbols::NodeName;
 
 use crate::kernel::NodeInfo;
 use crate::reply::{ReplyScope, ReplyTo};
@@ -225,7 +225,7 @@ fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
 
     // pg membership: {Ref, join|leave, Group, Pids}.
     if mask.contains(KernelMask::PG) && elems.len() == 4 {
-        let subscription = elems[0].as_reference()?.inner().clone();
+        let subscription = elems[0].as_reference()?.clone();
         let join = match tag_name(&elems[1]) {
             Some("join") => true,
             Some("leave") => false,
@@ -261,7 +261,7 @@ fn decode_pid_list(list: &Term) -> Option<Vec<Pid>> {
         match cur.view() {
             ReprView::Nil => return Some(out),
             ReprView::Cons(head, tail) => {
-                out.push(head.as_pid()?.inner().clone());
+                out.push(head.as_pid()?.clone());
                 cur = tail;
             }
             _ => return None,
@@ -315,8 +315,8 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
         (5, Some("DOWN")) if tag_name(&elems[2]) == Some("process") => {
             match (elems[1].as_reference(), elems[3].as_pid()) {
                 (Some(mref), Some(pid)) => Decision::Down {
-                    mref: mref.inner().clone(),
-                    pid: pid.inner().clone(),
+                    mref: mref.clone(),
+                    pid: pid.clone(),
                     reason: OwnedTerm::from_raw(&elems[4]),
                 },
                 _ => info_or_foreign::<T>(term),
@@ -325,7 +325,7 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
         // {'EXIT', Pid, Reason}: a trap_exit link exit.
         (3, Some("EXIT")) => match elems[1].as_pid() {
             Some(pid) => Decision::Exit {
-                pid: pid.inner().clone(),
+                pid: pid.clone(),
                 reason: OwnedTerm::from_raw(&elems[2]),
             },
             None => info_or_foreign::<T>(term),

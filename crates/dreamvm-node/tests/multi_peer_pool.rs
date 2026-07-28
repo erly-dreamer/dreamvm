@@ -34,6 +34,7 @@ use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::{DreamNode, PeerDirection};
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
+use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 use erly_erldist_tokio::{
     AcceptOptions, AsyncAdapter, ConnectOptions, DFlag, DFlags, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,
@@ -72,7 +73,9 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = VmIdentityDomain::new();
+    let mut proc_table =
+        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
 
     // A local process that will receive the inbound SENDs.
     let local_target = proc_table.spawn(SpawnOpts::default());
@@ -80,11 +83,12 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     // --- DREAM hub: visible, listening, EPMD-registered. ---
     // Literal IPv4 host so initiator `@host` resolution matches the 127.0.0.1
     // bind (the IPv6 gotcha documented in the C2 acceptor test).
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse("dream_hub@127.0.0.1").unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
+        identity_domain.clone(),
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -191,7 +195,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     // --- Route a message FROM each inbound peer into a local mailbox. ---
     for peer in [&mut peer_in_pub, &mut peer_in_hidden] {
         peer.send(DistMessage::Send {
-            to: local_target.clone(),
+            to: local_target.to_erly(),
             message: EtfTerm::Integer(7),
             trace_token: None,
         })
@@ -201,7 +205,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
 
     // One drive-all-peers step routes both inbound SENDs (poll until delivered).
     // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(identity_domain);
     let mut routed = 0usize;
     for _ in 0..50 {
         routed += node
@@ -231,7 +235,12 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     // --- Route a message TO the outbound peer and confirm it arrives. ---
     // Routing only keys on the target's node name; the creation word is
     // irrelevant to which pool connection the SEND flushes over.
-    let out_target = erly_symbols::Pid::new("peer_out@127.0.0.1".parse().unwrap(), 99, 0, 1);
+    let out_target = DreamPid::external(erly_symbols::Pid::new(
+        "peer_out@127.0.0.1".parse().unwrap(),
+        99,
+        0,
+        1,
+    ));
     let outbound_msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(42));
     node.send(&out_target, &outbound_msg, None, None)
         .await

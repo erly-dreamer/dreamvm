@@ -37,7 +37,7 @@ use dreamvm_node_substrate::{
 use dreamvm_process::{ExitReason, PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildLease, SpawnChildRequest};
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
@@ -45,7 +45,7 @@ use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildSpec, ChildStatus, RestartStrategy, Shutdown, SupervisorHost,
     SupervisorHostError, WhichChild,
 };
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -63,7 +63,7 @@ const SUPERVISOR_COMMAND_CAPACITY: usize = 32;
 enum SupervisorCommand {
     Start {
         child: SupervisedChildSpec,
-        reply: tokio::sync::oneshot::Sender<Result<ErlPid, SupervisorOperationError>>,
+        reply: tokio::sync::oneshot::Sender<Result<DreamPid, SupervisorOperationError>>,
     },
     Terminate {
         id: Atom,
@@ -71,7 +71,7 @@ enum SupervisorCommand {
     },
     Restart {
         id: Atom,
-        reply: tokio::sync::oneshot::Sender<Result<ErlPid, SupervisorOperationError>>,
+        reply: tokio::sync::oneshot::Sender<Result<DreamPid, SupervisorOperationError>>,
     },
     Delete {
         id: Atom,
@@ -95,7 +95,7 @@ impl SupervisorControl {
     pub(crate) async fn start_child(
         &self,
         child: Child,
-    ) -> Result<ErlPid, SupervisorOperationError> {
+    ) -> Result<DreamPid, SupervisorOperationError> {
         let child = (self.lower_child)(child)?;
         let (reply, result) = tokio::sync::oneshot::channel();
         self.tx
@@ -110,7 +110,7 @@ impl SupervisorControl {
     pub(crate) fn start_child_blocking(
         &self,
         child: Child,
-    ) -> Result<ErlPid, SupervisorOperationError> {
+    ) -> Result<DreamPid, SupervisorOperationError> {
         let child = (self.lower_child)(child)?;
         let (reply, result) = tokio::sync::oneshot::channel();
         self.tx
@@ -145,7 +145,10 @@ impl SupervisorControl {
             .map_err(|_| SupervisorOperationError::Stopped)?
     }
 
-    pub(crate) async fn restart_child(&self, id: Atom) -> Result<ErlPid, SupervisorOperationError> {
+    pub(crate) async fn restart_child(
+        &self,
+        id: Atom,
+    ) -> Result<DreamPid, SupervisorOperationError> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.tx
             .send(SupervisorCommand::Restart { id, reply })
@@ -159,7 +162,7 @@ impl SupervisorControl {
     pub(crate) fn restart_child_blocking(
         &self,
         id: Atom,
-    ) -> Result<ErlPid, SupervisorOperationError> {
+    ) -> Result<DreamPid, SupervisorOperationError> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.tx
             .blocking_send(SupervisorCommand::Restart { id, reply })
@@ -236,9 +239,9 @@ impl SupervisorControl {
 /// a fiber, Tokio task, or OS thread, so they carry an init acknowledgement for
 /// the supervisor drive task to await off the scheduler thread.
 pub struct StartedChild {
-    pid: ErlPid,
+    pid: DreamPid,
     init: Option<ChildInitialization>,
-    nested_parent: Option<Arc<OnceLock<ErlPid>>>,
+    nested_parent: Option<Arc<OnceLock<DreamPid>>>,
     nested_exit: Option<Arc<dyn HostExitControl>>,
 }
 
@@ -249,7 +252,7 @@ enum ChildInitialization {
 
 impl StartedChild {
     /// A child whose start function has already completed initialization.
-    pub fn ready(pid: ErlPid) -> Self {
+    pub fn ready(pid: DreamPid) -> Self {
         Self {
             pid,
             init: None,
@@ -259,7 +262,7 @@ impl StartedChild {
     }
 
     pub(crate) fn initializing(
-        pid: ErlPid,
+        pid: DreamPid,
         init: tokio::sync::oneshot::Receiver<InitAck>,
         timeout: Option<Duration>,
     ) -> Self {
@@ -271,7 +274,7 @@ impl StartedChild {
         }
     }
 
-    pub(crate) fn pid(&self) -> &ErlPid {
+    pub(crate) fn pid(&self) -> &DreamPid {
         &self.pid
     }
 
@@ -287,7 +290,7 @@ impl StartedChild {
         }
     }
 
-    fn set_nested_parent(&self, parent: ErlPid) {
+    fn set_nested_parent(&self, parent: DreamPid) {
         if let Some(slot) = &self.nested_parent {
             // A started child belongs to exactly one supervisor. Treat a
             // repeated assignment as harmless so a failed acknowledgement
@@ -303,19 +306,19 @@ impl StartedChild {
 /// running. The off-scheduler caller then waits for `init`, while the drive task
 /// uses the scheduler child-spawn seam to start each child in order.
 pub(crate) struct StartedSupervisor {
-    pid: ErlPid,
+    pid: DreamPid,
     init: tokio::sync::oneshot::Receiver<Result<(), SupervisorStartError>>,
-    parent: Arc<OnceLock<ErlPid>>,
+    parent: Arc<OnceLock<DreamPid>>,
     nested_exit: Arc<dyn HostExitControl>,
     control: Option<SupervisorControl>,
 }
 
 impl StartedSupervisor {
-    pub(crate) fn pid(&self) -> &ErlPid {
+    pub(crate) fn pid(&self) -> &DreamPid {
         &self.pid
     }
 
-    pub(crate) fn into_pid(self) -> ErlPid {
+    pub(crate) fn into_pid(self) -> DreamPid {
         self.pid
     }
 
@@ -328,7 +331,9 @@ impl StartedSupervisor {
         }
     }
 
-    pub(crate) fn wait(self) -> Result<(ErlPid, Option<SupervisorControl>), SupervisorStartError> {
+    pub(crate) fn wait(
+        self,
+    ) -> Result<(DreamPid, Option<SupervisorControl>), SupervisorStartError> {
         match self.init.blocking_recv() {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
@@ -340,7 +345,7 @@ impl StartedSupervisor {
 
     pub(crate) async fn wait_async(
         self,
-    ) -> Result<(ErlPid, Option<SupervisorControl>), SupervisorStartError> {
+    ) -> Result<(DreamPid, Option<SupervisorControl>), SupervisorStartError> {
         match self.init.await {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
@@ -360,7 +365,7 @@ impl HostExitControl for NestedExitSender {
 }
 
 struct SpawnedChild {
-    pid: ErlPid,
+    pid: DreamPid,
     nested_exit: Option<Arc<dyn HostExitControl>>,
     lease: Option<SpawnChildLease>,
 }
@@ -476,7 +481,7 @@ pub fn spawn_supervisor(
     auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
     runtime: &Handle,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
+) -> Result<DreamPid, GenServerError<SubstrateError>> {
     spawn_supervisor_initializing(
         sched,
         name,
@@ -542,7 +547,7 @@ pub(crate) fn spawn_supervisor_initializing(
             .is_err()
         {
             let holder = match sched.process_table().whereis_name(&name_idx) {
-                Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
+                Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.to_erly()),
                 _ => erly_etf::Term::Atom(Atom::known("undefined")),
             };
             sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
@@ -563,10 +568,10 @@ pub(crate) fn spawn_supervisor_initializing(
     let atom_table = sched.arc_atom_table();
 
     // A panic in the supervisor drive exits its pid abnormally.
-    let exit_route = Some(crate::supervise::HostExitRoute {
-        pid: supervisor_pid.clone(),
-        host_op_tx: host_op_tx.clone(),
-    });
+    let exit_route = Some(crate::supervise::HostExitRoute::new(
+        supervisor_pid.clone(),
+        host_op_tx.clone(),
+    ));
     crate::supervise::spawn_supervised(
         runtime,
         "supervisor",
@@ -611,7 +616,7 @@ pub(crate) fn spawn_supervisor_initializing(
 async fn spawn_child_via_scheduler(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     factory: &ChildFactory,
-    supervisor_pid: &ErlPid,
+    supervisor_pid: &DreamPid,
     mut cancel_rx: tokio::sync::watch::Receiver<()>,
 ) -> Result<SpawnedChild, SupervisorChildStartError> {
     let factory = Arc::clone(factory);
@@ -754,14 +759,14 @@ fn initial_start_error(
 
 fn terminate_child_via_scheduler_blocking(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    pid: ErlPid,
+    pid: DreamPid,
 ) -> Result<(), ChildSpawnError> {
     terminate_process_via_scheduler_blocking(spawn_child_tx, pid, ExitReason::Kill)
 }
 
 async fn terminate_child_via_scheduler(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    pid: ErlPid,
+    pid: DreamPid,
 ) -> Result<(), ChildSpawnError> {
     let spawn_child_tx = spawn_child_tx.clone();
     tokio::task::spawn_blocking(move || {
@@ -773,7 +778,7 @@ async fn terminate_child_via_scheduler(
 
 async fn terminate_initial_supervisor_via_scheduler(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    pid: ErlPid,
+    pid: DreamPid,
 ) -> Result<(), ChildSpawnError> {
     let spawn_child_tx = spawn_child_tx.clone();
     tokio::task::spawn_blocking(move || {
@@ -789,7 +794,7 @@ async fn terminate_initial_supervisor_via_scheduler(
 
 fn terminate_process_via_scheduler_blocking(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    pid: ErlPid,
+    pid: DreamPid,
     reason: ExitReason,
 ) -> Result<(), ChildSpawnError> {
     let reason = match reason {
@@ -836,7 +841,7 @@ async fn drain_pending_starts(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    supervisor_pid: &ErlPid,
+    supervisor_pid: &DreamPid,
     starters: &HashMap<Atom, ChildFactory>,
     cancel_rx: &tokio::sync::watch::Receiver<()>,
 ) {
@@ -854,9 +859,9 @@ async fn drain_pending_starts(
                 {
                     Ok(spawned) => {
                         if let Some(control) = spawned.nested_exit {
-                            tx.register_controlled_exit(spawned.pid.clone(), control);
+                            tx.register_controlled_exit(spawned.pid.to_erly(), control);
                         }
-                        Ok(spawned.pid)
+                        Ok(spawned.pid.to_erly())
                     }
                     Err(reason) => Err(start_failed(id.clone(), boxed_child_start_error(reason))),
                 }
@@ -876,12 +881,12 @@ async fn start_initial_child(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    supervisor_pid: &ErlPid,
+    supervisor_pid: &DreamPid,
     starters: &mut HashMap<Atom, ChildFactory>,
     spec: ChildSpec,
     factory: ChildFactory,
     cancel_rx: &tokio::sync::watch::Receiver<()>,
-) -> Result<ErlPid, SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
+) -> Result<DreamPid, SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     sup.validate_for_start(&spec)?;
     let spawned =
         spawn_child_via_scheduler(spawn_child_tx, &factory, supervisor_pid, cancel_rx.clone())
@@ -889,11 +894,11 @@ async fn start_initial_child(
             .map_err(|reason| start_failed(spec.id.clone(), boxed_child_start_error(reason)))?;
     let pid = spawned.pid;
     if let Some(control) = spawned.nested_exit {
-        tx.register_controlled_exit(pid.clone(), control);
+        tx.register_controlled_exit(pid.to_erly(), control);
     }
     starters.insert(spec.id.clone(), factory);
-    if let Err(error) = sup.register_started_child(tx, spec.clone(), pid.clone()) {
-        tx.unregister_controlled_exit(&pid);
+    if let Err(error) = sup.register_started_child(tx, spec.clone(), pid.to_erly()) {
+        tx.unregister_controlled_exit(&pid.to_erly());
         starters.remove(&spec.id);
         let _ = terminate_child_via_scheduler(spawn_child_tx, pid).await;
         return Err(error);
@@ -949,11 +954,11 @@ async fn restart_stopped_child(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    supervisor_pid: &ErlPid,
+    supervisor_pid: &DreamPid,
     starters: &HashMap<Atom, ChildFactory>,
     id: &Atom,
     cancel_rx: &tokio::sync::watch::Receiver<()>,
-) -> Result<ErlPid, SupervisorOperationError> {
+) -> Result<DreamPid, SupervisorOperationError> {
     let idx = sup.validate_for_restart(id).map_err(operation_error)?;
     debug_assert_eq!(&sup.spec_at(idx).id, id);
     let factory = starters
@@ -970,10 +975,10 @@ async fn restart_stopped_child(
             })?;
     let pid = spawned.pid;
     if let Some(control) = spawned.nested_exit {
-        tx.register_controlled_exit(pid.clone(), control);
+        tx.register_controlled_exit(pid.to_erly(), control);
     }
-    if let Err(error) = sup.register_restarted_child(tx, id, pid.clone()) {
-        tx.unregister_controlled_exit(&pid);
+    if let Err(error) = sup.register_restarted_child(tx, id, pid.to_erly()) {
+        tx.unregister_controlled_exit(&pid.to_erly());
         let _ = terminate_child_via_scheduler(spawn_child_tx, pid).await;
         return Err(operation_error(error));
     }
@@ -992,7 +997,7 @@ async fn drive_retries_until_settled(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    supervisor_pid: &ErlPid,
+    supervisor_pid: &DreamPid,
     starters: &HashMap<Atom, ChildFactory>,
     cancel_rx: &tokio::sync::watch::Receiver<()>,
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
@@ -1013,7 +1018,7 @@ async fn apply_event_until_blocked(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
-    supervisor_pid: &ErlPid,
+    supervisor_pid: &DreamPid,
     starters: &HashMap<Atom, ChildFactory>,
     event: SubstrateEvent,
     cancel_rx: &tokio::sync::watch::Receiver<()>,
@@ -1072,7 +1077,7 @@ impl TreeExitMode {
 /// `shutdown`. A controlled `kill` request exposes `killed`, matching the
 /// direct `exit(Pid, kill)` result after the bridge has recursively released
 /// the non-linked Rust subtree.
-fn stop_supervisor(host_op_tx: &HostOpSender, supervisor_pid: &ErlPid, mode: TreeExitMode) {
+fn stop_supervisor(host_op_tx: &HostOpSender, supervisor_pid: &DreamPid, mode: TreeExitMode) {
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: supervisor_pid.clone(),
         reason: Some(dreamvm_term::OffHeapTerm::detach(&mode.final_reason())),
@@ -1099,13 +1104,17 @@ async fn terminate_surviving_children(
     _atom_table: &AtomTable,
     mut mode: TreeExitMode,
 ) -> TreeExitMode {
-    let children: Vec<(ErlPid, Shutdown)> = sup
+    let children: Vec<(DreamPid, Shutdown)> = sup
         .which_children()
         .into_iter()
         .enumerate()
         .rev()
         .filter_map(|(idx, child)| match child.status {
-            ChildStatus::Running(pid) => Some((pid, sup.spec_at(idx).shutdown)),
+            ChildStatus::Running(pid) => tx
+                .identity_domain()
+                .classify_pid(pid, None)
+                .ok()
+                .map(|pid| (pid, sup.spec_at(idx).shutdown)),
             ChildStatus::Restarting | ChildStatus::NotRunning => None,
         })
         .collect();
@@ -1117,7 +1126,7 @@ async fn terminate_surviving_children(
         } else {
             EtfTerm::Atom(Atom::known("shutdown"))
         };
-        if tx.exit(pid.clone(), initial).is_err() {
+        if tx.exit(pid.to_erly(), initial).is_err() {
             return mode;
         }
         let mut escalated = initial_kill;
@@ -1161,7 +1170,7 @@ async fn terminate_surviving_children(
                     mode = TreeExitMode::Killed;
                     deadline = None;
                     if !escalated {
-                        let _ = tx.exit(pid.clone(), EtfTerm::Atom(Atom::known("kill")));
+                        let _ = tx.exit(pid.to_erly(), EtfTerm::Atom(Atom::known("kill")));
                         escalated = true;
                     }
                     continue;
@@ -1170,7 +1179,7 @@ async fn terminate_surviving_children(
                 WaitInput::Timeout => {
                     deadline = None;
                     if !escalated {
-                        let _ = tx.exit(pid.clone(), EtfTerm::Atom(Atom::known("kill")));
+                        let _ = tx.exit(pid.to_erly(), EtfTerm::Atom(Atom::known("kill")));
                         escalated = true;
                     }
                     continue;
@@ -1185,7 +1194,7 @@ async fn terminate_surviving_children(
             else {
                 continue;
             };
-            if matches!(target, erly_node_substrate::MonitorDownTarget::Pid(ref down_pid) if down_pid == &pid)
+            if matches!(target, erly_node_substrate::MonitorDownTarget::Pid(ref down_pid) if down_pid == &pid.to_erly())
             {
                 break;
             }
@@ -1238,8 +1247,8 @@ async fn drive(
     spawn_child_tx: StdSender<SpawnChildRequest>,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    supervisor_pid: ErlPid,
-    parent: Arc<OnceLock<ErlPid>>,
+    supervisor_pid: DreamPid,
+    parent: Arc<OnceLock<DreamPid>>,
     mut nested_exit_rx: UnboundedReceiver<EtfTerm>,
     _nested_exit_keepalive: UnboundedSender<EtfTerm>,
     mut command_rx: tokio::sync::mpsc::Receiver<SupervisorCommand>,
@@ -1261,10 +1270,10 @@ async fn drive(
         host_op_tx,
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
-        supervisor_pid.clone(),
+        supervisor_pid.to_erly(),
     );
     let mut sup = SupervisorHost::<HostMailbox>::with_pid(
-        supervisor_pid,
+        supervisor_pid.to_erly(),
         HostMailbox,
         strategy,
         max_restarts,
@@ -1462,7 +1471,7 @@ async fn drive(
         // trapped EXIT. Unknown EXIT senders remain ordinary supervisor events
         // and are ignored by the core, matching supervisor.erl.
         if let SubstrateEvent::Exit { from, .. } = &event
-            && parent.get().is_some_and(|parent| parent == from)
+            && parent.get().is_some_and(|parent| parent.to_erly() == *from)
         {
             let mode = terminate_surviving_children(
                 &sup,

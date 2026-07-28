@@ -75,7 +75,7 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
     ebins
 }
 
-fn drive_entry(scheduler: &mut Scheduler, entry: &erly_symbols::Pid) -> dreamvm_term::Term {
+fn drive_entry(scheduler: &mut Scheduler, entry: &dreamvm_term::Pid) -> dreamvm_term::Term {
     let mut idle_parks = 0;
     for _ in 0..2_000_000 {
         match scheduler.run_one() {

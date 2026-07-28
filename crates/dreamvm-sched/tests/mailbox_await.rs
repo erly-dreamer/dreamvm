@@ -105,13 +105,13 @@ fn ref_n(n: u32) -> erly_symbols::Ref {
 }
 
 fn ref_term(r: &erly_symbols::Ref) -> Term {
-    Term::reference(dreamvm_term::Ref::new(r.clone()))
+    Term::reference(dreamvm_term::Ref::external(r.clone()))
 }
 
 /// Spawn an awaiting process watching `[ref1, ref2]` (`ref2` may be `nil`) with
 /// `deadline` (a `Term`: an int ms or the atom `infinity`), and drive it to the
 /// `TrapWaiting` park. Returns the scheduler and the parked pid.
-fn spawn_awaiting(ref1: Term, ref2: Term, deadline: Term) -> (Scheduler, erly_symbols::Pid) {
+fn spawn_awaiting(ref1: Term, ref2: Term, deadline: Term) -> (Scheduler, dreamvm_term::Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table());
     let atoms = AtomTable::default();
     let (module, fun) = await_module(&atoms);
@@ -150,7 +150,7 @@ fn spawn_awaiting(ref1: Term, ref2: Term, deadline: Term) -> (Scheduler, erly_sy
 /// Drive up to `slots` slots, returning the exit value of `pid` when it exits.
 fn drive_until_exit(
     sched: &mut Scheduler,
-    pid: &erly_symbols::Pid,
+    pid: &dreamvm_term::Pid,
     slots: usize,
 ) -> Option<(ExitReason, Term)> {
     for _ in 0..slots {
@@ -176,7 +176,7 @@ fn assert_ok_tuple_carrying(result: &Term, expect_ref: &erly_symbols::Ref) {
             };
             let carries = msg
                 .iter()
-                .any(|e| matches!(e.view(), ReprView::Ref(r) if r.inner() == expect_ref));
+                .any(|e| matches!(e.view(), ReprView::Ref(r) if r.to_erly() == *expect_ref));
             assert!(carries, "ok Msg must carry the watched ref: {result:?}");
         }
         other => panic!("expected {{ok, Msg}}, got {other:?}"),
@@ -237,7 +237,7 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
         serial_prev: 0,
         serial_curr: 1,
         recv: true,
-        sender: Some(dreamvm_term::Pid::new(tracer.clone())),
+        sender: Some(tracer.clone()),
         ..SeqTraceToken::default()
     };
     assert!(sched.process_table_mut().send_msg_token_prio(
@@ -253,7 +253,7 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
         serial_prev: 2,
         serial_curr: 3,
         recv: true,
-        sender: Some(dreamvm_term::Pid::new(tracer.clone())),
+        sender: Some(tracer.clone()),
         ..SeqTraceToken::default()
     };
     assert!(sched.process_table_mut().send_msg_token_prio(
@@ -355,7 +355,7 @@ fn monitor_down_of_watched_ref_resolves_the_await() {
     let victim = sched.process_table_mut().spawn(SpawnOpts::default());
     sched
         .process_table_mut()
-        .monitor(&pid, &victim, mref.clone())
+        .monitor(&pid, &victim, dreamvm_term::Ref::external(mref.clone()))
         .expect("monitor must register");
     // Kill the victim: a DOWN signal lands in the awaiter's signal queue.
     sched

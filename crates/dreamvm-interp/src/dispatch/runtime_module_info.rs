@@ -157,7 +157,7 @@ pub(crate) fn extract_prepared_code_bytes(
         return Err(());
     };
     registry
-        .take(r.inner())
+        .take(r)
         .map(|(module, beam)| (beam, module))
         .ok_or(())
 }

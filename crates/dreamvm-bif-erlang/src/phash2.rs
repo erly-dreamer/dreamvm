@@ -553,17 +553,17 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
         }
         ReprOwned::Pid(p) => {
             // Only the pid number (id) is hashed; serial is not.
-            h.uint32_hash(p.inner().id(), HCONST_5);
+            h.uint32_hash(p.id(), HCONST_5);
         }
         ReprOwned::Port(p) => {
-            let number = p.inner().id();
+            let number = p.id();
             let low = (number & 0xffff_ffff) as u32;
             let high = (number >> 32) as u32;
             h.uint32_hash_2(low, high, HCONST_6);
         }
         ReprOwned::Ref(r) => {
             // Only the first id word is hashed.
-            let first = r.inner().ids().first().copied().unwrap_or(0);
+            let first = r.ids().first().copied().unwrap_or(0);
             h.uint32_hash(first, HCONST_7);
         }
         ReprOwned::Tuple(elems) => {
@@ -1163,13 +1163,13 @@ fn make_hash_one(h: &mut LegacyHasher, stack: &mut Vec<LegacyWork>, term: Term) 
         ReprOwned::Pid(p) => {
             // OTP PID_DEF: UINT32_HASH_RET(pid_number, FUNNY_NUMBER5, FUNNY_NUMBER6).
             // Only the (15-bit) pid number is hashed; serial is not.
-            h.uint32_hash_ret(p.inner().id(), FUNNY_NUMBER5, FUNNY_NUMBER6);
+            h.uint32_hash_ret(p.id(), FUNNY_NUMBER5, FUNNY_NUMBER6);
         }
         ReprOwned::Port(p) => {
             // OTP PORT_DEF: split the 64-bit port number; mix the high word
             // (if nonzero) with FUNNY_NUMBER11, then
             // UINT32_HASH_RET(low, FUNNY_NUMBER9, FUNNY_NUMBER10).
-            let number = p.inner().id();
+            let number = p.id();
             let low = (number & 0xffff_ffff) as u32;
             let high = (number >> 32) as u32;
             if high != 0 {
@@ -1181,7 +1181,7 @@ fn make_hash_one(h: &mut LegacyHasher, stack: &mut Vec<LegacyWork>, term: Term) 
         ReprOwned::Ref(r) => {
             // OTP REF_DEF: UINT32_HASH_RET(ref_numbers[0], FUNNY_NUMBER9,
             // FUNNY_NUMBER10). Only the least-significant id word is hashed.
-            let first = r.inner().ids().first().copied().unwrap_or(0);
+            let first = r.ids().first().copied().unwrap_or(0);
             h.uint32_hash_ret(first, FUNNY_NUMBER9, FUNNY_NUMBER10);
         }
         ReprOwned::Tuple(elems) => {

@@ -13,11 +13,12 @@ Relates to: ADR 0004 (canonical identity lives in `erly-symbols`), ADR 0008
 
 ## Context
 
-DREAM currently stores a pid, port, or reference as a transparent wrapper over
-its complete `erly-symbols` value. Locally minted identities commonly begin as
-`nonode@nohost` with creation `0`. Distribution and `term_to_binary` then try to
-recognize those values and recursively rewrite them to the registered node name
-and live creation. Inbound distribution performs the reverse rewrite.
+Before this decision, DREAM stored a pid, port, or reference as a transparent
+wrapper over its complete `erly-symbols` value. Locally minted identities
+commonly began as `nonode@nohost` with creation `0`. Distribution and
+`term_to_binary` then tried to recognize those values and recursively rewrite
+them to the registered node name and live creation. Inbound distribution
+performed the reverse rewrite.
 
 That value heuristic cannot distinguish these two terms:
 
@@ -175,13 +176,13 @@ another carrier still refers to it. Activation publishes the chosen
 collision-free state atomically with the lease; it never exposes the requested
 colliding creation transiently.
 
-The lifecycle and collision-registry stages are implemented for active and
-Terminal VM domains and for established distribution connections. Each
-`PeerConnection` retains one lease for its peer's exact pair, whether it is
-standalone or stored by a client, server, or node pool. The Internal/External
-wrapper stage remains separate: decoded pid, port, reference, and fun-creator
-values do not retain leases until that representation cut lands. This is an
-implementation boundary, not a relaxation of the final carrier list above.
+The lifecycle and collision registry cover active and Terminal VM domains,
+established distribution connections, and every Internal/External identity
+carrier. Each `PeerConnection` retains one lease for its peer's exact pair,
+whether it is standalone or stored by a client, server, or node pool. Pids,
+ports, references, and fun creators retain the same lease through their
+private wrappers, so a pair cannot be reused while any carrier still makes it
+observable.
 
 A new domain begins in the non-distributed state and projects
 `nonode@nohost`/creation `0`. The VM-wide distribution lifecycle may move it to
@@ -228,14 +229,11 @@ Local minting constructs `Internal` values directly. This includes:
 - magic/resource references; and
 - creator pids stored in local fun values.
 
-Before this decision moves the allocator into `VmIdentityDomain`, the existing
-process-wide source must already preserve OTP's numeric representation:
+The allocators in `VmIdentityDomain` preserve OTP's numeric representation:
 counter bits 0 through 17 occupy reference word zero, bits 18 through 31
 occupy word one outside its thread and marker fields, and bits 32 through 63
 occupy word two. Timer scheduler ids and magic/resource markers use OTP's
-reserved word-one fields without replacing counter bits. This preparatory
-parity fix does not classify a reference as Internal, grant a source domain,
-or satisfy the lifecycle, collision-lease, or Terminal-state stages below.
+reserved word-one fields without replacing counter bits.
 
 Artifact literals, generic canonical conversions, and raw format decoding have
 no owning VM and therefore construct `External` values unless the caller
@@ -280,9 +278,9 @@ Raw ETF encoding projects `Internal` through its embedded source domain and
 writes `External` verbatim. A VM-bound encoder policy may additionally choose
 the local-only `LOCAL_EXT` representation, but it uses provenance rather than
 node-name heuristics. Distribution uses the same projection while retaining
-its atom-cache and framing policy. Once every construction and ingress boundary
-is migrated, the recursive distribution normalization and BIF-side identity
-rewrite are deleted.
+its atom-cache and framing policy. The old recursive distribution
+normalization and BIF-side identity rewrite are deleted; provenance travels
+with the value instead.
 
 ### Route locally before canonical projection
 
@@ -309,6 +307,19 @@ Canonical projection happens only after the route has been classified, for a
 wire, public erly, display, or observability boundary. This evolves the
 existing numeric `LocalPidKey` fast path instead of replacing it with a domain
 inside every hash key.
+
+The cached key is itself an authority-bearing value: it retains the source VM
+domain while keeping the resident hash-map key to the packed id and serial.
+Every cached read, mutation, receive-ingest, and timer-cancellation entry point
+validates that domain first. Equal packed fields from two independent VMs do
+not grant cross-VM table access.
+
+Distribution additionally respects OTP's control-field roles. Link, unlink,
+monitor, demonitor, and exit source pids are bound to the peer connection
+before relationship state is recorded. Semantic identities that OTP forwards
+verbatim are not blanket-bound to the peer. In particular, a spawn request
+retains its semantic parent separately from the inbound peer connection, and
+the latter selects the reply and relationship-bookkeeping path.
 
 ### A torn-down domain freezes, but cannot route
 
@@ -372,8 +383,8 @@ landed compatibility surface.
 current ADR 0013 implementation; this decision does not revive the abandoned
 dense node-index table or require immediate pid/port tags.
 
-The private boxed representation must keep the existing boxed-payload size
-guard (currently 56 bytes) and must not allocate a second box merely to carry
+The private boxed representation keeps the existing boxed-payload size guard
+(currently 48 bytes) and must not allocate a second box merely to carry
 provenance. A compact internal value replaces the canonical node `Arc` with one
 shared domain handle plus its numeric fields. The ordinary local path therefore
 adds no recursive term walk and should reduce work at encoding boundaries.
@@ -435,8 +446,10 @@ transition:
    alias, scheduler, and local-node routing to DREAM wrappers or validated
    local keys before canonical projection. Close magic-resource and `LOCAL_EXT`
    integration only after this foundation is proven.
-8. Prove terminal-domain projection and rejection behavior, then delete
-   `LocalNodeIdentity` value matching and the BIF recursive rewrite.
+8. Prove terminal-domain projection and rejection behavior, then remove the
+   former `LocalNodeIdentity` value matcher and BIF recursive rewrite. Runtime
+   routing remains wrapper/key based, with projection reserved for wire and
+   public-data boundaries.
    Run the complete ETF, distribution, process-identity, Rustler, and
    multi-VM and distribution-restart differential matrix plus the
    layout/performance guards.
@@ -475,11 +488,10 @@ declines are unaffected.
 
 ## Documentation classification
 
-This ADR and its plan/backlog entries are maintainer documentation for a future
-internal change. Current public guides and rustdoc continue to describe the
-shipped wrapper and codec behavior until implementation changes a user-visible
-contract. The implementation slices must update crate scopes immediately and
-public ETF/Rustler documentation only when users can exercise the new behavior.
+This ADR is the maintainer architecture record for the implemented identity
+model. Crate scopes, public ETF/Rustler guides, examples, and rustdoc describe
+the user-visible behavior without requiring readers to reconstruct the
+migration history.
 
 ## Consequences
 

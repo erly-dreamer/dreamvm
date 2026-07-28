@@ -4,15 +4,15 @@
 //! never held while reading code, parsing or lowering a module, running an
 //! `on_load` hook, or taking the code-server and dispatch locks.
 
-use std::collections::{HashMap, HashSet};
-use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_code_server::{LoadedFilename, StagedModuleToken};
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
-use dreamvm_term::AtomIndex;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
+
+type LocalPidKey = (u32, u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FlightId(u64);
@@ -59,8 +59,8 @@ enum FlightPhase {
 #[derive(Debug)]
 struct Flight {
     id: FlightId,
-    waiters: HashSet<ErlPid>,
-    hook_runner: Option<ErlPid>,
+    waiters: HashMap<LocalPidKey, DreamPid>,
+    hook_runner: Option<DreamPid>,
     phase: FlightPhase,
 }
 
@@ -73,16 +73,18 @@ pub(crate) struct HookFinalization {
 
 /// One single-flight table for every scheduler belonging to a VM.
 pub(crate) struct AutoloadCoordinator {
+    identity_domain: VmIdentityDomain,
     next_flight: u64,
     flights: HashMap<AtomIndex, Flight>,
-    waiter_flights: HashMap<ErlPid, AtomIndex>,
-    runners: HashMap<ErlPid, (AtomIndex, FlightId)>,
-    completions: HashMap<ErlPid, (AtomIndex, AutoloadCompletion)>,
+    waiter_flights: HashMap<LocalPidKey, AtomIndex>,
+    runners: HashMap<LocalPidKey, (AtomIndex, FlightId)>,
+    completions: HashMap<LocalPidKey, (AtomIndex, AutoloadCompletion)>,
 }
 
 impl AutoloadCoordinator {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
+            identity_domain,
             next_flight: 1,
             flights: HashMap::new(),
             waiter_flights: HashMap::new(),
@@ -91,32 +93,33 @@ impl AutoloadCoordinator {
         }
     }
 
+    fn pid_key(&self, pid: &DreamPid) -> LocalPidKey {
+        pid.local_parts(&self.identity_domain)
+            .expect("an autoload participant belongs to this VM")
+    }
+
     /// Start a load, join the existing load, or reject a hook waiting on itself.
-    pub(crate) fn begin(&mut self, module: &AtomIndex, caller: &ErlPid) -> BeginFlight {
+    pub(crate) fn begin(&mut self, module: &AtomIndex, caller: &DreamPid) -> BeginFlight {
+        let caller_key = self.pid_key(caller);
         if let Some(flight) = self.flights.get_mut(module) {
             if flight.hook_runner.as_ref() == Some(caller) {
                 return BeginFlight::Deadlock;
             }
-            let inserted = flight.waiters.insert(caller.clone());
-            match self.waiter_flights.entry(caller.clone()) {
-                Entry::Occupied(existing) => {
-                    assert_eq!(
-                        existing.get(),
-                        module,
-                        "an autoload waiter cannot await two module flights"
-                    );
-                    assert!(!inserted, "autoload waiter index out of sync");
-                }
-                Entry::Vacant(entry) => {
-                    assert!(inserted, "autoload waiter index out of sync");
-                    entry.insert(module.clone());
-                }
+            let inserted = flight.waiters.insert(caller_key, caller.clone()).is_none();
+            if let Some(existing) = self.waiter_flights.insert(caller_key, module.clone()) {
+                assert_eq!(
+                    existing, *module,
+                    "an autoload waiter cannot await two module flights"
+                );
+                assert!(!inserted, "autoload waiter index out of sync");
+            } else {
+                assert!(inserted, "autoload waiter index out of sync");
             }
             return BeginFlight::Waiting;
         }
 
         assert!(
-            !self.waiter_flights.contains_key(caller),
+            !self.waiter_flights.contains_key(&caller_key),
             "an autoload waiter cannot await two module flights"
         );
 
@@ -129,12 +132,12 @@ impl AutoloadCoordinator {
             module.clone(),
             Flight {
                 id,
-                waiters: HashSet::from([caller.clone()]),
+                waiters: HashMap::from([(caller_key, caller.clone())]),
                 hook_runner: None,
                 phase: FlightPhase::Loading,
             },
         );
-        self.waiter_flights.insert(caller.clone(), module.clone());
+        self.waiter_flights.insert(caller_key, module.clone());
         BeginFlight::Leader(id)
     }
 
@@ -143,32 +146,25 @@ impl AutoloadCoordinator {
         &mut self,
         module: &AtomIndex,
         flight_id: FlightId,
-        runner: ErlPid,
+        runner: DreamPid,
         token: StagedModuleToken,
         candidate: Arc<DreamModule>,
     ) -> Result<(), (StagedModuleToken, Arc<DreamModule>)> {
+        let runner_key = self.pid_key(&runner);
         let Some(flight) = self.flights.get_mut(module) else {
             return Err((token, candidate));
         };
         if flight.id != flight_id || !matches!(flight.phase, FlightPhase::Loading) {
             return Err((token, candidate));
         }
-        self.runners
-            .insert(runner.clone(), (module.clone(), flight_id));
+        self.runners.insert(runner_key, (module.clone(), flight_id));
         flight.hook_runner = Some(runner);
-        flight.phase = FlightPhase::Hook {
-            token,
-            candidate,
-        };
+        flight.phase = FlightPhase::Hook { token, candidate };
         Ok(())
     }
 
     /// Whether an off-thread preparation still belongs to the active flight.
-    pub(crate) fn accepts_preparation(
-        &self,
-        module: &AtomIndex,
-        flight_id: FlightId,
-    ) -> bool {
+    pub(crate) fn accepts_preparation(&self, module: &AtomIndex, flight_id: FlightId) -> bool {
         matches!(
             self.flights.get(module),
             Some(Flight {
@@ -186,9 +182,10 @@ impl AutoloadCoordinator {
     /// Claim a hook's exact flight and staged token for finalization.
     pub(crate) fn begin_hook_finalization(
         &mut self,
-        runner: &ErlPid,
+        runner: &DreamPid,
     ) -> Option<HookFinalization> {
-        let (module, flight_id) = self.runners.remove(runner)?;
+        let runner_key = self.pid_key(runner);
+        let (module, flight_id) = self.runners.remove(&runner_key)?;
         let flight = self.flights.get_mut(&module)?;
         if flight.id != flight_id {
             return None;
@@ -198,8 +195,7 @@ impl AutoloadCoordinator {
             return None;
         }
         let phase = std::mem::replace(&mut flight.phase, FlightPhase::Finalizing);
-        let FlightPhase::Hook { token, candidate } = phase
-        else {
+        let FlightPhase::Hook { token, candidate } = phase else {
             return None;
         };
         Some(HookFinalization {
@@ -216,7 +212,7 @@ impl AutoloadCoordinator {
         module: &AtomIndex,
         flight_id: FlightId,
         result: AutoloadCompletion,
-    ) -> Vec<ErlPid> {
+    ) -> Vec<DreamPid> {
         self.complete_except(module, flight_id, result, None)
     }
 
@@ -228,8 +224,8 @@ impl AutoloadCoordinator {
         module: &AtomIndex,
         flight_id: FlightId,
         result: AutoloadCompletion,
-        excluded: Option<&ErlPid>,
-    ) -> Vec<ErlPid> {
+        excluded: Option<&DreamPid>,
+    ) -> Vec<DreamPid> {
         let Some(flight) = self.flights.get(module) else {
             return Vec::new();
         };
@@ -241,14 +237,14 @@ impl AutoloadCoordinator {
             .remove(module)
             .expect("flight was just matched");
         let mut wake = Vec::with_capacity(flight.waiters.len());
-        for waiter in flight.waiters {
-            let indexed_module = self.waiter_flights.remove(&waiter);
+        for (waiter_key, waiter) in flight.waiters {
+            let indexed_module = self.waiter_flights.remove(&waiter_key);
             assert_eq!(indexed_module.as_ref(), Some(module));
             if excluded == Some(&waiter) {
                 continue;
             }
             self.completions
-                .insert(waiter.clone(), (module.clone(), result.clone()));
+                .insert(waiter_key, (module.clone(), result.clone()));
             wake.push(waiter);
         }
         wake
@@ -256,31 +252,27 @@ impl AutoloadCoordinator {
 
     pub(crate) fn take_completion(
         &mut self,
-        pid: &ErlPid,
+        pid: &DreamPid,
     ) -> Option<(AtomIndex, AutoloadCompletion)> {
-        self.completions.remove(pid)
+        let key = self.pid_key(pid);
+        self.completions.remove(&key)
     }
 
     /// Remove a process that exited while waiting. Hook runners remain mapped
     /// until their terminal `RunResult` finalizes the candidate.
-    pub(crate) fn discard_waiter(&mut self, pid: &ErlPid) {
-        self.completions.remove(pid);
-        if let Some(module) = self.waiter_flights.remove(pid) {
+    pub(crate) fn discard_waiter(&mut self, pid: &DreamPid) {
+        let key = self.pid_key(pid);
+        self.completions.remove(&key);
+        if let Some(module) = self.waiter_flights.remove(&key) {
             let flight = self
                 .flights
                 .get_mut(&module)
                 .expect("indexed autoload flight must exist");
             assert!(
-                flight.waiters.remove(pid),
+                flight.waiters.remove(&key).is_some(),
                 "autoload waiter index out of sync"
             );
         }
-    }
-}
-
-impl Default for AutoloadCoordinator {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -290,25 +282,26 @@ mod tests {
     use erly_symbols::Atom;
 
     fn module(name: &str) -> AtomIndex {
-        AtomIndex::pack(
-            Atom::from_utf8(name.as_bytes()).expect("test atom"),
-            1,
-            0,
-        )
+        AtomIndex::pack(Atom::from_utf8(name.as_bytes()).expect("test atom"), 1, 0)
     }
 
-    fn pid(id: u32) -> ErlPid {
-        ErlPid::new(
-            Atom::from_utf8(b"nonode@nohost").expect("test node"),
-            id,
-            0,
-            0,
-        )
+    fn domain() -> &'static dreamvm_term::VmIdentityDomain {
+        static DOMAIN: std::sync::OnceLock<dreamvm_term::VmIdentityDomain> =
+            std::sync::OnceLock::new();
+        DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
+    }
+
+    fn pid(id: u32) -> DreamPid {
+        domain().mint_pid(id, 0).expect("test pid")
+    }
+
+    fn coordinator() -> AutoloadCoordinator {
+        AutoloadCoordinator::new(domain().clone())
     }
 
     #[test]
     fn one_leader_and_many_waiters_share_a_flight() {
-        let mut coordinator = AutoloadCoordinator::new();
+        let mut coordinator = coordinator();
         let module = module("shared");
         let leader = pid(1);
         let flight = match coordinator.begin(&module, &leader) {
@@ -334,7 +327,7 @@ mod tests {
 
     #[test]
     fn late_completion_cannot_finish_a_newer_flight() {
-        let mut coordinator = AutoloadCoordinator::new();
+        let mut coordinator = coordinator();
         let module = module("aba");
         let first = match coordinator.begin(&module, &pid(1)) {
             BeginFlight::Leader(flight) => flight,
@@ -345,9 +338,11 @@ mod tests {
             BeginFlight::Leader(flight) => flight,
             other => panic!("unexpected second result: {other:?}"),
         };
-        assert!(coordinator
-            .complete(&module, first, AutoloadCompletion::Loaded)
-            .is_empty());
+        assert!(
+            coordinator
+                .complete(&module, first, AutoloadCompletion::Loaded)
+                .is_empty()
+        );
         assert!(matches!(
             coordinator.begin(&module, &pid(3)),
             BeginFlight::Waiting
@@ -362,7 +357,7 @@ mod tests {
 
     #[test]
     fn hook_cannot_join_the_load_it_is_responsible_for_finishing() {
-        let mut coordinator = AutoloadCoordinator::new();
+        let mut coordinator = coordinator();
         let module = module("self_load");
         let runner = pid(1);
         assert!(matches!(
@@ -382,7 +377,7 @@ mod tests {
 
     #[test]
     fn synchronous_leader_failure_still_delivers_once_to_joined_waiters() {
-        let mut coordinator = AutoloadCoordinator::new();
+        let mut coordinator = coordinator();
         let module = module("submission_failure");
         let leader = pid(1);
         let sibling = pid(2);
@@ -414,7 +409,7 @@ mod tests {
 
     #[test]
     fn early_waiter_exit_removes_only_its_indexed_flight_membership() {
-        let mut coordinator = AutoloadCoordinator::new();
+        let mut coordinator = coordinator();
         let first_module = module("first");
         let second_module = module("second");
         let first = pid(1);
@@ -435,9 +430,23 @@ mod tests {
 
         coordinator.discard_waiter(&first);
 
-        assert!(!coordinator.waiter_flights.contains_key(&first));
-        assert_eq!(coordinator.waiter_flights.get(&first_peer), Some(&first_module));
-        assert_eq!(coordinator.waiter_flights.get(&second), Some(&second_module));
+        assert!(
+            !coordinator
+                .waiter_flights
+                .contains_key(&coordinator.pid_key(&first))
+        );
+        assert_eq!(
+            coordinator
+                .waiter_flights
+                .get(&coordinator.pid_key(&first_peer)),
+            Some(&first_module)
+        );
+        assert_eq!(
+            coordinator
+                .waiter_flights
+                .get(&coordinator.pid_key(&second)),
+            Some(&second_module)
+        );
         assert_eq!(
             coordinator
                 .complete(&first_module, first_flight, AutoloadCompletion::Loaded)

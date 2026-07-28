@@ -124,11 +124,10 @@ records left afterward participate in the ordinary actual-reason exit fanout.
 must drain `take_pending_dist_relationship_noprocs` and call the matching
 `PeerConnection` helpers before `notify_local_exit`.
 
-The local side of a connection's link and monitor tables is keyed by a pid's
-`(id, serial)`. A process can enter through an inbound wire message under the
-registered node name or through the scheduler under its internal node name;
-those are two representations of the same VM-owned process, not two lifecycle
-records. The remote side keeps its complete node and creation identity.
+The local side of a connection's link and monitor tables retains a
+provenance-bearing DREAM pid and derives its `(id, serial)` key only after
+validating the receiving VM domain. The remote side keeps its complete node,
+creation, and external-incarnation lease.
 
 Each local-origin monitor entry records its exact wire target and whether the
 local completion belongs to a BEAM process or an off-VM channel alias. The
@@ -138,30 +137,42 @@ fan-out available. Channel rollback is keyed by the monitor reference, rebuilds
 `DEMONITOR_P` from the stored wire identity, and always retires the local entry
 even when the write fails. It cannot remove a process-owned monitor.
 
-Monitor references follow the same local-identity rule as pids and message
-payloads. Connection tables retain the canonical creation-zero reference,
-while outbound `MONITOR_P` and `DEMONITOR_P` controls stamp the registered node
-name and live creation. The request's alias reference is resolved by the
-ordinary payload walk, so monitor control and reply tag carry identical wire
-identity.
+Monitor references follow the same provenance rule as pids and message
+payloads. Exact-current local references retain the VM domain; outbound
+`MONITOR_P` and `DEMONITOR_P` controls project that domain's current registered
+node and creation. Remote and stale references remain External, so they cannot
+acquire local monitor or alias rights.
 
-### Local node identity
+### Identity provenance
 
 DREAM may mint a local pid, port, or reference before EPMD assigns the running
-node's creation. `LocalNodeIdentity` stamps the registered node name and live
-creation while encoding distribution traffic, matching OTP's `erts_this_node`
-behavior. It walks compound values, closure environments, and native-record
-fields so a nested local identity is not leaked as `nonode@nohost`.
+node's creation. The value retains its `VmIdentityDomain`, so later
+distribution encoding projects the domain's current node and creation at the
+wire seam. Compound terms, closure environments, and native-record fields need
+no separate identity rewrite: each nested wrapper projects itself.
 
-Inbound identities for this node take the reverse path: live wire creations are
-normalized to the representation used by the local process, monitor, and alias
-tables. A stale creation must remain stale rather than being rewritten into a
-live local identity.
+Inbound distribution decodes under the inbox's explicit VM domain. Only an
+exact match for the current node and creation becomes Internal; stale and
+foreign identities remain External. Runtime routing validates that provenance
+before deriving local process, monitor, or alias keys.
 
-This substitution belongs here rather than in `dreamvm-etf`. General ETF
-encoding, including `term_to_binary`, must preserve the value it was given;
-only a distribution send has the registered-node context needed for the OTP
-wire identity.
+Control-field validation is role-sensitive. OTP binds the source pid of link,
+unlink, monitor, demonitor, and exit controls to the peer connection that
+carried the frame, so DREAM rejects a mismatched source before recording any
+relationship or enqueueing an event. Sender-like fields that OTP treats as
+semantic data are not blanket-bound to the peer: group leaders, spawn parents,
+message senders, monitor-exit objects, and alternative-action senders can
+legitimately name another node.
+
+A distributed spawn request therefore carries two distinct identities through
+the scheduler inbox: its semantic parent pid and the peer connection that
+delivered it. Replies and connection-side link/monitor bookkeeping return
+through that retained peer; they never infer a connection from the parent pid.
+
+Context-free `dreamvm-etf` decoding remains source-erased and therefore
+External. VM-bound ETF entry points, including `binary_to_term`, Rustler
+external-term decoding, and distribution ingress, receive an explicit domain
+and apply the same exact-current classification rule.
 
 ### Flow control and accounting
 
@@ -258,9 +269,8 @@ The crate root exports the pieces normally composed by `dreamvm-node`:
 - `DistLinkTable`, `DistMonitorTable`, `DistLocalMonitorTable`, and the
   local-monitor entry and recipient types;
 - `DistOutQueue`, `DistOutQueueShared`, and the default busy limit;
-- `LocalNodeIdentity`;
 - `collect_dist_events`, its recipient-aware sibling,
-  `apply_events_to_table`, and `route_message`; and
+  and `apply_events_to_table`; and
 - `DistError` and `NodeDownCause`.
 
 This is an internal composition crate rather than the Rust application facade.

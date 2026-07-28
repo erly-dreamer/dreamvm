@@ -44,7 +44,7 @@ use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, Spawn
 use dreamvm_resources::connect_queue::{ConnectReq, ConnectState};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SendTarget, SubstrateEvent};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
@@ -217,7 +217,7 @@ impl SupervisedNetKernelHost {
     /// (the `get_state` `name_domain` + the `longnames` reply). The per-VM
     /// connect state supplied to [`Self::new`] is captured by the async task.
     pub fn start(
-        supervisor_pid: ErlPid,
+        supervisor_pid: DreamPid,
         inbound: NetKernelHostInbound,
         wiring: SubstrateWiring,
         node_name: Atom,
@@ -340,7 +340,7 @@ pub fn install_net_kernel_host(
     net_ticktime: u32,
     longnames: bool,
     runtime: &Handle,
-) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
+) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
     install_net_kernel_host_with_lifecycle(sched, node_name, net_ticktime, longnames, runtime)
         .map(|(pid, _lifecycle)| pid)
 }
@@ -357,7 +357,7 @@ pub fn install_net_kernel_host_with_lifecycle(
     net_ticktime: u32,
     longnames: bool,
     runtime: &Handle,
-) -> Result<(ErlPid, NetKernelHostLifecycle), dreamvm_process::SpawnLimitError> {
+) -> Result<(DreamPid, NetKernelHostLifecycle), dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;

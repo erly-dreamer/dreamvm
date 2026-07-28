@@ -156,7 +156,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Term {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
     let mut drains = 0u32;
     for _ in 0..5_000_000 {
         match sched.run_one() {

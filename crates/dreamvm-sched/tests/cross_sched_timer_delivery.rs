@@ -37,7 +37,13 @@ use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Regi
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
@@ -76,7 +82,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
     (module, func_name)
 }
 
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -94,29 +100,36 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
     pid
 }
 
-fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
+fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
     let mut scheds = set.into_schedulers();
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_P], "p");
-    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
     let q = spawn_parked_receiver(&mut scheds[SCHED_Q], "q");
-    placement.lock().unwrap().insert(q.clone(), SCHED_Q);
+    placement.lock().unwrap().insert(
+        local_pid_key(&q, scheds[SCHED_Q].vm_identity_domain()),
+        SCHED_Q,
+    );
 
     assert!(scheds[SCHED_Q].process_table().get(&q).is_some());
     assert!(scheds[SCHED_P].process_table().get(&q).is_none());
@@ -140,7 +153,7 @@ fn timer_delivers_to_sibling_scheduler_target() {
 
     // Arm a due-now timer in scheduler 0's wheel addressed to Q (sibling-owned).
     let now = dreamvm_timer::now_ms();
-    let q_dest = OffHeapTerm::detach(&Term::pid(DreamPid::new(q.clone())));
+    let q_dest = OffHeapTerm::detach(&Term::pid(q.clone()));
     let payload = OffHeapTerm::detach(&Term::from(99i64));
     let timer_ref = scheds[SCHED_P].process_table_mut().timers_mut().start(
         now,
@@ -168,7 +181,7 @@ fn timer_delivers_to_sibling_scheduler_target() {
         };
         t.len() == 3
             && matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == "timeout")
-            && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(r)) if *r.inner() == timer_ref)
+            && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(r)) if r == &timer_ref)
             && matches!(t.get(2).map(|e| e.view()), Some(ReprView::Int(99)))
     });
     assert!(

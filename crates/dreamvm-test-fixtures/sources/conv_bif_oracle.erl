@@ -17,10 +17,10 @@
 %% NOT portable across VM instances -- and OTP itself raises badarg for
 %% list_to_pid("<1.2.3>") when no dist entry exists at channel 1
 %% (bif.c list_to_pid_1 -> erts_channel_no_to_dist_entry returns NULL).
-%% The remote dense-index discipline is proven by the constructed-term unit
-%% tests in dreamvm-bif-erlang/src/process.rs (which can stamp a remote node
-%% atom directly); a real .beam cannot construct a remote term without a live
-%% peer.
+%% The remote dense-index discipline is proven by the process-BIF unit tests,
+%% including rejection of an interned-but-disconnected node and preservation
+%% of a connected peer's exact handshake creation. A self-contained .beam
+%% cannot construct a remote term without a live peer.
 %%
 %% OTP canonical values verified against OTP 29.0.1 via:
 %%
@@ -33,8 +33,8 @@
 %%   % <0.42.0>
 %%
 %%   erl -noshell -eval \
-%%     'io:format("~ts~n",[ref_to_list(list_to_ref("#Ref<0.1.2.3>"))]),halt(0).'
-%%   % #Ref<0.1.2.3>
+%%     'io:format("~ts~n",[ref_to_list(list_to_ref("#Ref<0.1.0.3>"))]),halt(0).'
+%%   % #Ref<0.1.0.3>
 %%
 %%   erl -noshell -eval \
 %%     'io:format("~ts~n",[port_to_list(list_to_port("#Port<0.5>"))]),halt(0).'
@@ -56,7 +56,9 @@
     ref_roundtrip_canonical/0,
     port_roundtrip_canonical/0,
     ref_roundtrip_make_ref/0,
-    pid_roundtrip_self/0
+    pid_roundtrip_self/0,
+    strict_identity_inputs/0,
+    strict_local_ref_semantics/0
 ]).
 
 %% pid_to_list(self()) prints the local channel as 0: "<0.Id.Serial>".
@@ -72,9 +74,11 @@ pid_roundtrip_canonical() ->
     pid_to_list(list_to_pid("<0.42.0>")).
 
 %% list_to_ref then ref_to_list on the canonical local form round-trips
-%% byte-for-byte. OTP 29.0.1: "#Ref<0.1.2.3>".
+%% byte-for-byte. The middle printed word is the internal word-one scheduler
+%% field; zero keeps the oracle valid under every +S total, including DREAM's
+%% one-scheduler synchronous fixture runner. OTP 29.0.1: "#Ref<0.1.0.3>".
 ref_roundtrip_canonical() ->
-    ref_to_list(list_to_ref("#Ref<0.1.2.3>")).
+    ref_to_list(list_to_ref("#Ref<0.1.0.3>")).
 
 %% list_to_port then port_to_list on the canonical local form round-trips
 %% byte-for-byte. OTP 29.0.1: "#Port<0.5>".
@@ -92,3 +96,67 @@ ref_roundtrip_make_ref() ->
 pid_roundtrip_self() ->
     P = self(),
     list_to_pid(pid_to_list(P)) =:= P.
+
+%% OTP's text-to-identity BIFs call intlist_to_buf: binaries, non-byte
+%% integers, improper lists, and inputs beyond each fixed C buffer are badarg.
+strict_identity_inputs() ->
+    pid_badarg(<<"<0.1.0>">>)
+        andalso port_badarg(<<"#Port<0.1>">>)
+        andalso ref_badarg(<<"#Ref<0.3.0.1>">>)
+        andalso pid_badarg([256])
+        andalso port_badarg([256])
+        andalso ref_badarg([256])
+        andalso pid_badarg([60 | 0])
+        andalso port_badarg([35 | 0])
+        andalso ref_badarg([35 | 0])
+        andalso pid_badarg("<0." ++ lists:duplicate(64, $0) ++ ".0>")
+        andalso port_badarg("#Port<0." ++ lists:duplicate(38, $0) ++ ">")
+        andalso ref_badarg("#Ref<0." ++ lists:duplicate(71, $0) ++ ".0.1>").
+
+%% Pin OTP's local-reference shape, bound, marker precedence, and ordinary
+%% fallback behavior through real bytecode. The scheduler bound is derived at
+%% runtime so this remains valid under both OTP and DREAM's configured +S.
+strict_local_ref_semantics() ->
+    Schedulers = erlang:system_info(schedulers),
+    Scheduler = integer_to_list(Schedulers),
+    AboveScheduler = integer_to_list(Schedulers + 1),
+    ValidSchedulerRef = "#Ref<0.0." ++ Scheduler ++ ".1>",
+    InvalidSchedulerRef = "#Ref<0.0." ++ AboveScheduler ++ ".1>",
+    ref_badarg("#Ref<0.1>")
+        andalso ref_badarg("#Ref<0.2.1>")
+        andalso ref_badarg("#Ref<0.4.3.2.1>")
+        andalso ref_badarg("#Ref<0.6.5.4.3.2.1>")
+        andalso ref_to_list(list_to_ref("#Ref<0.5.4.3.0.1>"))
+            =:= "#Ref<0.3.0.1>"
+        andalso ref_to_list(list_to_ref(ValidSchedulerRef)) =:= ValidSchedulerRef
+        andalso ref_badarg(InvalidSchedulerRef)
+        andalso ref_to_list(list_to_ref("#Ref<0.3.65536.1>"))
+            =:= "#Ref<0.3.65536.1>"
+        andalso ref_to_list(list_to_ref("#Ref<0.3.131072.1>"))
+            =:= "#Ref<0.3.131072.1>"
+        andalso ref_to_list(list_to_ref("#Ref<0.5.4.3.131072.1>"))
+            =:= "#Ref<0.3.131072.1>"
+        andalso ref_to_list(list_to_ref("#Ref<0.0.67.3.196608.1>"))
+            =:= "#Ref<0.0.67.3.196608.1>"
+        andalso ref_badarg("#Ref<0.0.68.3.196608.1>").
+
+pid_badarg(Text) ->
+    try list_to_pid(Text) of
+        _ -> false
+    catch
+        error:badarg -> true
+    end.
+
+port_badarg(Text) ->
+    try list_to_port(Text) of
+        _ -> false
+    catch
+        error:badarg -> true
+    end.
+
+ref_badarg(Text) ->
+    try list_to_ref(Text) of
+        _ -> false
+    catch
+        error:badarg -> true
+    end.

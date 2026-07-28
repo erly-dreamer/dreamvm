@@ -12,7 +12,7 @@ use dreamvm_process::{DistSpawnCleanupState, DistributedSpawnCleanupLimit};
 use dreamvm_sched::Scheduler;
 use dreamvm_test_epmd::{EpmdGuard, initiator_identity};
 use erly_erldist_tokio::{ConnectOptions, connect};
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use erly_symbols::NodeName;
 
 const COOKIE: &str = "cleanup-budget-cookie";
 
@@ -22,11 +22,13 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
     let atom_table = Arc::new(AtomTable::default());
     let local_name = NodeName::parse("cleanup_owner@127.0.0.1").expect("valid local node");
     let peer_name = NodeName::parse("cleanup_peer@127.0.0.1").expect("valid peer node");
-    let mut node = DreamNode::with_epmd(
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut node = DreamNode::with_epmd_in_domain(
         local_name.clone(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd.addr(),
+        scheduler.vm_identity_domain().clone(),
     )
     .expect("construct node");
     node.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -55,12 +57,13 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
     let mut peer = connect_peer.await.expect("peer task completes");
     assert_eq!(node.connection_count(), 1);
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     scheduler.process_table_mut().set_dist_spawn_cleanup_limit(
         DistributedSpawnCleanupLimit::new(1).expect("non-zero test limit"),
     );
-    let local_atom: Atom = "nonode@nohost".parse().expect("valid local atom");
-    let requester = Pid::new(local_atom.clone(), 1, 0, 0);
+    let requester = scheduler
+        .vm_identity_domain()
+        .mint_pid(1, 0)
+        .expect("scheduler test pid");
     let cleanup = || DistSpawnCleanupState {
         peer_node: peer_name.clone(),
         link: true,
@@ -68,16 +71,26 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
         abandoned: true,
         exit_reason: None,
     };
-    assert!(scheduler.process_table().record_dist_spawn_cleanup(
-        requester.clone(),
-        Ref::new(local_atom.clone(), 0, &[1]).expect("valid ref"),
-        cleanup()
-    ));
-    assert!(!scheduler.process_table().record_dist_spawn_cleanup(
-        requester,
-        Ref::new(local_atom, 0, &[2]).expect("valid ref"),
-        cleanup()
-    ));
+    assert!(
+        scheduler.process_table().record_dist_spawn_cleanup(
+            requester.clone(),
+            scheduler
+                .vm_identity_domain()
+                .mint_ref_words(&[1])
+                .expect("scheduler test ref"),
+            cleanup()
+        )
+    );
+    assert!(
+        !scheduler.process_table().record_dist_spawn_cleanup(
+            requester,
+            scheduler
+                .vm_identity_domain()
+                .mint_ref_words(&[2])
+                .expect("scheduler test ref"),
+            cleanup()
+        )
+    );
 
     node.drive_scheduler_once(&mut scheduler)
         .await

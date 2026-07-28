@@ -523,9 +523,10 @@ impl DistServer {
                 conn,
                 peer_creation,
                 local_creation,
-                // This node's own name -- the discriminator the inbound
-                // payload normalizer uses to identify a this-node pid/ref/port
-                // nested in a peer's message (see `PeerConnection::local_node`).
+                // This node's current wire name. VM-bound inbound decode uses
+                // the complete current node/creation to classify exact-current
+                // identities as Internal; stale and foreign values remain
+                // External.
                 self.local_node_name().as_str().parse().ok(),
                 negotiated_flags,
                 self.dist_buf_busy_limit,
@@ -548,7 +549,7 @@ impl DistServer {
     /// Poll all accepted connections for incoming messages and route them.
     ///
     /// Identical to `DistClient::poll_all`: an accepted peer is just a
-    /// `DistConnection`, so it drives the same `router::route_message` path via
+    /// `DistConnection`, so it drives the same retained collect/apply path via
     /// the shared polling helper. Returns the number of messages routed.
     ///
     /// # Errors

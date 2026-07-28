@@ -15,7 +15,6 @@
 //! log-only; DREAM does not invent an owner for them.
 
 use dreamvm_node_substrate::{HostOp, HostOpSender};
-use erly_symbols::Pid;
 use std::any::Any;
 use std::future::Future;
 use tokio::runtime::Handle;
@@ -26,9 +25,15 @@ use tokio::runtime::Handle;
 /// A task with no BEAM-visible pid passes `None` and keeps log-only behavior.
 pub(crate) struct HostExitRoute {
     /// The BEAM pid to exit abnormally on a panic.
-    pub pid: Pid,
+    pub pid: dreamvm_term::Pid,
     /// The scheduler's host-op effect channel.
     pub host_op_tx: HostOpSender,
+}
+
+impl HostExitRoute {
+    pub(crate) fn new(pid: dreamvm_term::Pid, host_op_tx: HostOpSender) -> Self {
+        Self { pid, host_op_tx }
+    }
 }
 
 /// A panic that escaped a supervised host task.

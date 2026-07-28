@@ -278,7 +278,7 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
         0,
         1,
     );
-    let from = dreamvm_term::Pid::new(reply_pid.clone());
+    let from = dreamvm_term::Pid::external(reply_pid.clone());
 
     // === Round-trip 1: small message, pid + atom payload ===
     //
@@ -306,12 +306,12 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
     //
     // Step 1: ask the echo proc for its own pid via `{From, whoami, Tag}`.
     let whoami_payload = Term::tuple(vec![
-        Term::pid(dreamvm_term::Pid::new(reply_pid.clone())),
+        Term::pid(dreamvm_term::Pid::external(reply_pid.clone())),
         Term::atom(erly_symbols::Atom::from_utf8(b"whoami").expect("atom")),
         Term::int(7),
     ]);
     let whoami_payload = dreamvm_term::OffHeapTerm::detach(&whoami_payload);
-    peer.send_reg("echo", &from, &whoami_payload, None, None)
+    peer.send_reg("echo", &from, &whoami_payload, None)
         .await
         .expect("whoami REG_SEND must flush");
     let whoami_reply = poll_reply(&mut peer)
@@ -348,13 +348,13 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
     // `echo_pid` creation assertions above already proved DREAM decoded the
     // C-BEAM-minted pid with its real creation.
     let deliver_payload = Term::tuple(vec![
-        Term::pid(dreamvm_term::Pid::new(reply_pid.clone())),
+        Term::pid(dreamvm_term::Pid::external(reply_pid.clone())),
         Term::atom(erly_symbols::Atom::from_utf8(b"deliver").expect("atom")),
-        Term::pid(dreamvm_term::Pid::new(reply_pid.clone())),
+        Term::pid(dreamvm_term::Pid::external(reply_pid.clone())),
         Term::int(99),
     ]);
     let deliver_payload = dreamvm_term::OffHeapTerm::detach(&deliver_payload);
-    peer.send_reg("echo", &from, &deliver_payload, None, None)
+    peer.send_reg("echo", &from, &deliver_payload, None)
         .await
         .expect("deliver REG_SEND must flush");
     let delivered = poll_reply(&mut peer)
@@ -447,11 +447,11 @@ async fn echo_round_trip(
     _atom_table: &Arc<AtomTable>,
 ) -> Option<EtfTerm> {
     let payload = Term::tuple(vec![
-        Term::pid(dreamvm_term::Pid::new(reply_pid.clone())),
+        Term::pid(dreamvm_term::Pid::external(reply_pid.clone())),
         msg,
     ]);
     let payload = dreamvm_term::OffHeapTerm::detach(&payload);
-    peer.send_reg("echo", from, &payload, None, None)
+    peer.send_reg("echo", from, &payload, None)
         .await
         .expect("REG_SEND to the C-BEAM echo process must flush");
     poll_reply(peer).await

@@ -41,7 +41,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_node::DreamNode;
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::DistInbox;
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{Pid as DreamPid, Term, VmIdentityDomain};
 use erly_erldist_tokio::{
     AcceptOptions, ConnectOptions, DFlags, DistEvent, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,
@@ -56,8 +56,8 @@ const COOKIE: &str = "c4cwirecookie";
 
 /// A DREAM-minted local pid as the `PidGenerator` stamps it: boot sentinel node
 /// `nonode@nohost`, creation `0`.
-fn local_pid(id: u32) -> DreamPid {
-    DreamPid::new(ErlPid::new("nonode@nohost".parse().unwrap(), id, 0, 0))
+fn local_pid(identity_domain: &VmIdentityDomain, id: u32) -> DreamPid {
+    identity_domain.mint_pid(id, 0).expect("valid local pid")
 }
 
 /// A DREAM `Term` wrapping a local pid, for nesting in a payload.
@@ -142,14 +142,16 @@ async fn registered_local_pid_resolves_on_wire() {
     let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
-    let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = proc_table.identity_domain().clone();
     let node_name = "dream_c4c@127.0.0.1";
 
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name).unwrap(),
         COOKIE,
         atom_table,
         daemon.addr(),
+        identity_domain.clone(),
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -184,7 +186,7 @@ async fn registered_local_pid_resolves_on_wire() {
 
     // DREAM sends a REG_SEND to a registered name on the peer; the From is a
     // freshly minted local pid (nonode@nohost / 0).
-    let from = local_pid(7);
+    let from = local_pid(&identity_domain, 7);
     let msg = Term::int(4242);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
     node.send_reg(&peer_key, "peer_proc", &msg, &from)
@@ -209,7 +211,7 @@ async fn registered_local_pid_resolves_on_wire() {
     assert_eq!(observed.id(), 7);
     assert_eq!(observed.serial(), 0);
 
-    let (tx, _rx) = DistInbox::new();
+    let (tx, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
     let _ = node.poll_all(&tx).await;
     let _ = peer_conn.close().await;
 }
@@ -228,14 +230,16 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
-    let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = proc_table.identity_domain().clone();
     let node_name = "dream_c4c_pl@127.0.0.1";
 
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name).unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         daemon.addr(),
+        identity_domain.clone(),
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -268,9 +272,9 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     // three ways: a MAP VALUE (the Presence shape), a LIST element, and a TUPLE
     // element. Each is a freshly minted local pid (nonode@nohost / 0).
     //   {presence, #{<map_pid> => meta}, [<list_pid>], {tag, <tuple_pid>}}
-    let map_pid = local_pid(21);
-    let list_pid = local_pid(22);
-    let tuple_pid = local_pid(23);
+    let map_pid = local_pid(&identity_domain, 21);
+    let list_pid = local_pid(&identity_domain, 22);
+    let tuple_pid = local_pid(&identity_domain, 23);
     let presence = atom_term(&atom_table, "presence");
     let tag = atom_term(&atom_table, "tag");
     let key = atom_term(&atom_table, "k"); // a non-pid map key, so the pid is the value
@@ -282,7 +286,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
         Term::tuple(vec![tag, pid_term(&tuple_pid)]),
     ]);
 
-    let from = local_pid(20);
+    let from = local_pid(&identity_domain, 20);
     let payload = dreamvm_term::OffHeapTerm::detach(&payload);
     node.send_reg(&peer_key, "peer_proc", &payload, &from)
         .await
@@ -325,7 +329,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     assert_resolved(tp, node_name, creation, "tuple element");
     assert_eq!(tp.id(), 23);
 
-    let (tx, _rx) = DistInbox::new();
+    let (tx, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
     let _ = node.poll_all(&tx).await;
     let _ = peer_conn.close().await;
 }
@@ -362,13 +366,16 @@ async fn pre_registration_local_pid_stays_nonode() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let atom_table = Arc::new(AtomTable::default());
+    let proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = proc_table.identity_domain().clone();
     // DREAM does NOT listen -- it is a non-distributed (client-only) node, so it
     // has no registered identity and `local_identity()` is None.
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse("dream_unreg_c4c@127.0.0.1").unwrap(),
         COOKIE,
         atom_table,
         daemon.addr(),
+        identity_domain.clone(),
     )
     .expect("valid node name");
     assert_eq!(
@@ -384,7 +391,7 @@ async fn pre_registration_local_pid_stays_nonode() {
 
     let mut peer_conn = acceptor.await.expect("acceptor task must not panic");
 
-    let from = local_pid(11);
+    let from = local_pid(&identity_domain, 11);
     let msg = Term::int(99);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
     node.send_reg(&peer, "peer_proc", &msg, &from)

@@ -32,9 +32,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
 use dreamvm_error::Class;
 use dreamvm_host_runtime::PgHostHandle;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{
+    AtomIndex, NodeIdentityReservation, Pid as DreamPid, ReprView, Term, VmIdentityDomain,
+};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 use tokio::runtime::Runtime;
 
 const HOST_NODE: &str = "dream@127.0.0.1";
@@ -76,18 +78,6 @@ fn binary_term(s: &str) -> Term {
     Term::binary(s.as_bytes().to_vec())
 }
 
-fn local_pid(id: u32) -> ErlPid {
-    ErlPid::new(erl_atom(HOST_NODE), id, 0, 1)
-}
-
-fn local_pid_term(id: u32) -> Term {
-    Term::pid(DreamPid::new(local_pid(id)))
-}
-
-fn caller_pid() -> ErlPid {
-    ErlPid::new(erl_atom(HOST_NODE), 100, 0, 1)
-}
-
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -96,13 +86,67 @@ fn runtime() -> Runtime {
         .expect("runtime builds")
 }
 
-fn mk_host(rt: &Runtime) -> (PgHostBifDispatch, PgHostHandle) {
+struct OracleHost {
+    dispatch: PgHostBifDispatch,
+    identity_domain: VmIdentityDomain,
+}
+
+impl OracleHost {
+    fn local_pid(&self, id: u32) -> DreamPid {
+        self.identity_domain
+            .mint_pid(id, 0)
+            .expect("active pg oracle identity domain")
+    }
+
+    fn local_pid_term(&self, id: u32) -> Term {
+        Term::pid(self.local_pid(id))
+    }
+
+    fn caller_pid(&self) -> DreamPid {
+        self.local_pid(100)
+    }
+}
+
+impl std::ops::Deref for OracleHost {
+    type Target = PgHostBifDispatch;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dispatch
+    }
+}
+
+impl std::ops::DerefMut for OracleHost {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.dispatch
+    }
+}
+
+fn mk_host(rt: &Runtime) -> (OracleHost, PgHostHandle) {
     let atom_table = Arc::new(AtomTable::new(256));
-    let (handle, _events, _outbound) =
-        PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom("pg"), rt.handle().clone())
-            .expect("host task spawns");
-    let d = PgHostBifDispatch::new(handle.clone(), atom_table, erl_atom(HOST_NODE));
-    (d, handle)
+    let identity_domain = VmIdentityDomain::new();
+    let incarnation = identity_domain
+        .begin_distribution_incarnation()
+        .expect("reserve pg oracle incarnation");
+    let mut reservation =
+        NodeIdentityReservation::select(NodeName::parse(HOST_NODE).expect("valid pg host node"), 4);
+    identity_domain
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("activate pg oracle identity");
+    let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
+        identity_domain.clone(),
+        COOKIE,
+        erl_atom("pg"),
+        rt.handle().clone(),
+    )
+    .expect("host task spawns");
+    let dispatch = PgHostBifDispatch::new(handle.clone(), atom_table);
+    (
+        OracleHost {
+            dispatch,
+            identity_domain,
+        },
+        handle,
+    )
 }
 
 fn pid_list(term: &Term) -> Vec<ErlPid> {
@@ -115,7 +159,7 @@ fn pid_list(term: &Term) -> Vec<ErlPid> {
                 let ReprView::Pid(p) = c_h.view() else {
                     panic!("list element must be a pid, got {:?}", c_h);
                 };
-                out.push(p.inner().clone());
+                out.push(p.to_erly());
                 cursor = c_t;
             }
             other => panic!("expected a proper list, got {other:?}"),
@@ -174,7 +218,7 @@ fn assert_nolocal(exc: &dreamvm_error::Exception) {
 // load-bearing.
 // ---------------------------------------------------------------------------
 
-fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
+fn run_host_entry(entry: &PgOracleEntry, d: &mut OracleHost) {
     let join = d.lookup("pg", "join", 3).unwrap();
     let leave = d.lookup("pg", "leave", 3).unwrap();
     let get_members = d.lookup("pg", "get_members", 2).unwrap();
@@ -182,43 +226,49 @@ fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
     let which = d.lookup("pg", "which_groups", 1).unwrap();
     let monitor_scope = d.lookup("pg", "monitor_scope", 1).unwrap();
     let demonitor = d.lookup("pg", "demonitor", 2).unwrap();
-    let pid = caller_pid();
+    let pid = d.caller_pid();
 
     match entry.name.as_str() {
         "get_members_joined_group" => {
-            d.dispatch(
-                join,
-                &[atom_term("pg"), atom_term("g"), local_pid_term(1)],
-                &pid,
-            )
-            .expect("join");
+            let member = d.local_pid_term(1);
+            d.dispatch(join, &[atom_term("pg"), atom_term("g"), member], &pid)
+                .expect("join");
             let got = d
                 .dispatch(get_members, &[atom_term("pg"), atom_term("g")], &pid)
                 .expect("get_members");
-            assert_eq!(pid_list(&got), vec![local_pid(1)], "{}", entry.name);
+            assert_eq!(
+                pid_list(&got),
+                vec![d.local_pid(1).to_erly()],
+                "{}",
+                entry.name
+            );
         }
         "get_local_members_joined_group" => {
-            d.dispatch(
-                join,
-                &[atom_term("pg"), atom_term("g"), local_pid_term(1)],
-                &pid,
-            )
-            .expect("join");
+            let member = d.local_pid_term(1);
+            d.dispatch(join, &[atom_term("pg"), atom_term("g"), member], &pid)
+                .expect("join");
             let got = d
                 .dispatch(get_local, &[atom_term("pg"), atom_term("g")], &pid)
                 .expect("get_local_members");
-            assert_eq!(pid_list(&got), vec![local_pid(1)], "{}", entry.name);
+            assert_eq!(
+                pid_list(&got),
+                vec![d.local_pid(1).to_erly()],
+                "{}",
+                entry.name
+            );
         }
         "which_groups_atom_and_binary" => {
+            let atom_member = d.local_pid_term(1);
             d.dispatch(
                 join,
-                &[atom_term("pg"), atom_term("g_atom"), local_pid_term(1)],
+                &[atom_term("pg"), atom_term("g_atom"), atom_member],
                 &pid,
             )
             .expect("join atom group");
+            let binary_member = d.local_pid_term(1);
             d.dispatch(
                 join,
-                &[atom_term("pg"), binary_term("g_bin"), local_pid_term(1)],
+                &[atom_term("pg"), binary_term("g_bin"), binary_member],
                 &pid,
             )
             .expect("join binary group");
@@ -291,28 +341,22 @@ fn run_host_entry(entry: &PgOracleEntry, d: &mut PgHostBifDispatch) {
             assert_eq!(second, atom_term("ok"), "{} (second)", entry.name);
         }
         "leave_joined_member_returns_ok" => {
+            let member = d.local_pid_term(1);
             d.dispatch(
                 join,
-                &[atom_term("pg"), atom_term("g"), local_pid_term(1)],
+                &[atom_term("pg"), atom_term("g"), member.clone()],
                 &pid,
             )
             .expect("join");
             let res = d
-                .dispatch(
-                    leave,
-                    &[atom_term("pg"), atom_term("g"), local_pid_term(1)],
-                    &pid,
-                )
+                .dispatch(leave, &[atom_term("pg"), atom_term("g"), member], &pid)
                 .expect("leave");
             assert_eq!(res, atom_term("ok"), "{}", entry.name);
         }
         "leave_non_member_returns_not_joined" => {
+            let member = d.local_pid_term(1);
             let res = d
-                .dispatch(
-                    leave,
-                    &[atom_term("pg"), atom_term("g2"), local_pid_term(1)],
-                    &pid,
-                )
+                .dispatch(leave, &[atom_term("pg"), atom_term("g2"), member], &pid)
                 .expect("leave non-member");
             assert_eq!(res, atom_term("not_joined"), "{}", entry.name);
         }

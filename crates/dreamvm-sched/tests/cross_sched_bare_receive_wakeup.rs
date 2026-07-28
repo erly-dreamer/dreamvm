@@ -49,11 +49,16 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// A module that receives exactly one message and RETURNS it, so the scheduler's
 /// `Exited(_, Normal, value)` carries the message the process actually consumed.
@@ -103,7 +108,7 @@ fn receive_return_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomI
 
 /// Spawn a `receive_return` process on `sched` and drive until it parks on its
 /// bare `receive` (run queue drained, process `Waiting`, mailbox empty).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = receive_return_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -127,7 +132,7 @@ fn atom_idx(s: &str) -> AtomIndex {
 
 /// Drive `sched` until `pid` exits, returning its normal-exit value. Bounded so a
 /// regression (the target never wakes) fails as a panic rather than hanging.
-fn run_until_exit_value(sched: &mut Scheduler, pid: &ErlPid) -> Term {
+fn run_until_exit_value(sched: &mut Scheduler, pid: &DreamPid) -> Term {
     for _ in 0..64 {
         match sched.run_one() {
             RunResult::Exited(p, _reason, value) if &p == pid => return value,
@@ -150,18 +155,19 @@ fn run_until_exit_value(sched: &mut Scheduler, pid: &ErlPid) -> Term {
 #[test]
 fn bare_receive_process_wakes_on_cross_scheduler_send() {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -169,21 +175,29 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
 
     // P: the bare-receive target on scheduler 0. Q: the sender on scheduler 1.
     let p = spawn_parked_receiver(&mut scheds[SCHED_P], "p");
-    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+    let p_erly = p.clone();
+    placement.lock().unwrap().insert(
+        local_pid_key(&p_erly, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
     let q = spawn_parked_receiver(&mut scheds[SCHED_Q], "q");
-    placement.lock().unwrap().insert(q.clone(), SCHED_Q);
+    let q_erly = q;
+    placement.lock().unwrap().insert(
+        local_pid_key(&q_erly, scheds[SCHED_Q].vm_identity_domain()),
+        SCHED_Q,
+    );
 
     // Each process lives on its own scheduler only.
-    assert!(scheds[SCHED_P].process_table().get(&p).is_some());
-    assert!(scheds[SCHED_P].process_table().get(&q).is_none());
-    assert!(scheds[SCHED_Q].process_table().get(&q).is_some());
-    assert!(scheds[SCHED_Q].process_table().get(&p).is_none());
+    assert!(scheds[SCHED_P].process_table().get(&p_erly).is_some());
+    assert!(scheds[SCHED_P].process_table().get(&q_erly).is_none());
+    assert!(scheds[SCHED_Q].process_table().get(&q_erly).is_some());
+    assert!(scheds[SCHED_Q].process_table().get(&p_erly).is_none());
 
     // Pre-send: P is parked on its bare receive with an empty mailbox.
     {
         let p_proc = scheds[SCHED_P]
             .process_table()
-            .get(&p)
+            .get(&p_erly)
             .expect("P on sched 0");
         assert_eq!(
             p_proc.status,
@@ -203,11 +217,11 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     let payload = Term::atom_indexed(atom_idx("cross_sched_wake"));
     let routed = scheds[SCHED_Q]
         .process_table_mut()
-        .deliver_send(&q, &Term::pid(DreamPid::new(p.clone())), &payload, true)
+        .deliver_send(&q_erly, &Term::pid(p_erly.clone()), &payload, true)
         .expect("deliver_send resolves the target");
     assert_eq!(
         routed.as_ref(),
-        Some(&p),
+        Some(&p_erly),
         "the send must resolve to P (routed onto its home scheduler's inbox)"
     );
 
@@ -216,7 +230,7 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     {
         let p_proc = scheds[SCHED_P]
             .process_table()
-            .get(&p)
+            .get(&p_erly)
             .expect("P on sched 0");
         assert_eq!(
             p_proc.status,

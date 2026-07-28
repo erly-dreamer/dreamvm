@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use erly_symbols::Pid;
+use dreamvm_term::Pid;
 
 /// A resource type that participates in `dreamvm:resource_info` live counts.
 ///

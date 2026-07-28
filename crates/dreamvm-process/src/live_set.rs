@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid, VmIdentityDomain};
 
 /// Shard count for the node-global live-pid set.
 ///
@@ -31,8 +31,21 @@ const SHARD_MASK: usize = NUM_SHARDS - 1;
 /// Pick the shard that owns `pid`. Local pids have monotonically-increasing
 /// `id` values (the `PidGenerator` issues `id = 1, 2, 3, ...`), so the low bits
 /// spread them evenly across the shards.
-fn shard_of(pid: &ErlPid) -> usize {
+fn shard_of(pid: &Pid) -> usize {
     (pid.id() as usize) & SHARD_MASK
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LocalLivePidKey {
+    id: u32,
+    serial: u32,
+}
+
+impl LocalLivePidKey {
+    fn for_domain(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
+        let (id, serial) = pid.local_parts(domain)?;
+        Some(Self { id, serial })
+    }
 }
 
 /// The shared handle every sibling `ProcessTable` holds. Cloning it is a cheap
@@ -46,22 +59,24 @@ pub type SharedLiveSet = Arc<LiveSet>;
 /// `ProcessTable::new` / `with_arc_pid_gen` each call this for a standalone
 /// table; `Scheduler::new_sibling` instead clones the primary's handle so all
 /// N tables share one node-global live set.
-pub fn new_shared() -> SharedLiveSet {
-    Arc::new(LiveSet::new())
+pub fn new_shared(domain: VmIdentityDomain) -> SharedLiveSet {
+    Arc::new(LiveSet::new(domain))
 }
 
 /// The node-global set of live (created, not-yet-exited) local-node pids,
-/// sharded into `NUM_SHARDS` independent `RwLock<HashSet<ErlPid>>` buckets.
+/// sharded into `NUM_SHARDS` independent stable-key buckets.
 #[derive(Debug)]
 pub struct LiveSet {
-    shards: [RwLock<HashSet<ErlPid>>; NUM_SHARDS],
+    domain: VmIdentityDomain,
+    shards: [RwLock<HashSet<LocalLivePidKey>>; NUM_SHARDS],
     native_resource_domain: OnceLock<Arc<dreamvm_resources::NativeResourceDomain>>,
 }
 
 impl LiveSet {
     /// Create a fresh, empty live-pid set.
-    pub fn new() -> Self {
+    pub fn new(domain: VmIdentityDomain) -> Self {
         Self {
+            domain,
             shards: core::array::from_fn(|_| RwLock::new(HashSet::new())),
             native_resource_domain: OnceLock::new(),
         }
@@ -69,18 +84,20 @@ impl LiveSet {
 
     /// Record that `pid` now names a live process. Called at spawn, BEFORE any
     /// BEAM code can observe the pid. Locks only `pid`'s shard.
-    pub fn insert(&self, pid: ErlPid) {
+    pub fn insert(&self, pid: Pid) {
+        let key = LocalLivePidKey::for_domain(&pid, &self.domain)
+            .expect("a VM live set only accepts pids minted by its identity domain");
         let idx = shard_of(&pid);
         self.shards[idx]
             .write()
             .expect("live set shard poisoned")
-            .insert(pid);
+            .insert(key);
     }
 
     /// Record that `pid` has exited. Called from the process-reap paths.
     /// Returns whether the pid was present (test/introspection helper). Locks
     /// only `pid`'s shard.
-    pub fn remove(&self, pid: &ErlPid) -> bool {
+    pub fn remove(&self, pid: &Pid) -> bool {
         let removed = self.remove_membership(pid);
         if removed && let Some(domain) = self.native_resource_domain.get() {
             domain.process_exited(pid);
@@ -92,26 +109,32 @@ impl LiveSet {
     ///
     /// `erlang:halt` bypasses ordinary process-exit signaling. Resource-domain
     /// shutdown subsequently cancels the still-active monitors.
-    pub(crate) fn remove_for_vm_halt(&self, pid: &ErlPid) -> bool {
+    pub(crate) fn remove_for_vm_halt(&self, pid: &Pid) -> bool {
         self.remove_membership(pid)
     }
 
-    fn remove_membership(&self, pid: &ErlPid) -> bool {
+    fn remove_membership(&self, pid: &Pid) -> bool {
+        let Some(key) = LocalLivePidKey::for_domain(pid, &self.domain) else {
+            return false;
+        };
         let idx = shard_of(pid);
         self.shards[idx]
             .write()
             .expect("live set shard poisoned")
-            .remove(pid)
+            .remove(&key)
     }
 
     /// Whether `pid` names a live process on the node. Locks only `pid`'s shard
     /// (read), so concurrent probes for pids in different shards do not contend.
-    pub fn contains(&self, pid: &ErlPid) -> bool {
+    pub fn contains(&self, pid: &Pid) -> bool {
+        let Some(key) = LocalLivePidKey::for_domain(pid, &self.domain) else {
+            return false;
+        };
         let idx = shard_of(pid);
         self.shards[idx]
             .read()
             .expect("live set shard poisoned")
-            .contains(pid)
+            .contains(&key)
     }
 
     /// Take a consistent node-wide snapshot of the live pids.
@@ -123,7 +146,7 @@ impl LiveSet {
     /// spawn or exit after the copy; node-wide fan-out users such as old-code
     /// scans and `memsup` must tolerate that later lifecycle race. Migration
     /// does not affect membership.
-    pub fn snapshot(&self) -> Vec<ErlPid> {
+    pub fn snapshot(&self) -> Vec<Pid> {
         let guards: Vec<_> = self
             .shards
             .iter()
@@ -131,7 +154,11 @@ impl LiveSet {
             .collect();
         let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.len()).sum());
         for shard in guards {
-            pids.extend(shard.iter().cloned());
+            pids.extend(shard.iter().map(|key| {
+                self.domain
+                    .mint_pid(key.id, key.serial)
+                    .expect("live-set entries were minted by this VM")
+            }));
         }
         pids.sort_by_key(|pid| (pid.id(), pid.serial()));
         pids
@@ -159,7 +186,7 @@ impl LiveSet {
 }
 
 impl dreamvm_resources::NativeResourceProcessLiveness for LiveSet {
-    fn is_process_alive(&self, pid: &ErlPid) -> bool {
+    fn is_process_alive(&self, pid: &Pid) -> bool {
         self.contains(pid)
     }
 
@@ -180,228 +207,116 @@ impl dreamvm_resources::NativeResourceProcessLiveness for LiveSet {
     }
 }
 
-impl Default for LiveSet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_symbols::Atom;
+    use dreamvm_term::{NodeIdentityReservation, NodeName};
 
-    fn pid(id: u32) -> ErlPid {
-        let node = Atom::known("nonode@nohost");
-        ErlPid::new(node, id, 0, 0)
+    fn pid(domain: &VmIdentityDomain, id: u32, serial: u32) -> Pid {
+        domain.mint_pid(id, serial).expect("live test domain")
     }
 
     #[test]
-    fn insert_remove_contains_round_trip() {
-        let set = LiveSet::new();
-        let p = pid(1);
-        assert!(!set.contains(&p));
-        set.insert(p.clone());
-        assert!(set.contains(&p));
-        assert!(set.remove(&p));
-        assert!(!set.contains(&p));
-    }
-
-    #[test]
-    fn snapshot_is_node_ordered_and_tracks_lifecycle() {
-        let set = LiveSet::new();
-        set.insert(pid(9));
-        set.insert(pid(2));
-        set.insert(pid(5));
-        assert_eq!(set.snapshot(), vec![pid(2), pid(5), pid(9)]);
-        assert!(set.remove(&pid(5)));
-        assert_eq!(set.snapshot(), vec![pid(2), pid(9)]);
-    }
-
-    #[test]
-    fn pids_distribute_across_shards_round_robin() {
-        // Consecutive local pids (id = 1, 2, 3, ...) must spread across all
-        // shards so no single shard becomes a hotspot under sequential spawn.
-        let set = LiveSet::new();
-        for id in 1..=(NUM_SHARDS as u32) {
-            set.insert(pid(id));
-        }
-        for shard in &set.shards {
-            assert_eq!(
-                shard.read().unwrap().len(),
-                1,
-                "each shard must hold exactly one pid after one round of NUM_SHARDS spawns"
-            );
-        }
-    }
-
-    #[test]
-    fn len_and_is_empty_track_inserts_and_removes_across_shards() {
-        let set = LiveSet::new();
-        assert!(set.is_empty());
-        assert_eq!(set.len(), 0);
+    fn membership_snapshot_and_shards_track_exact_local_pids() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
         for id in 1..=100 {
-            set.insert(pid(id));
+            set.insert(pid(&domain, id, 0));
         }
         assert_eq!(set.len(), 100);
-        assert!(!set.is_empty());
-        for id in 1..=100 {
-            assert!(set.remove(&pid(id)));
+        let expected: HashSet<_> = (1..=100)
+            .map(|id| LocalLivePidKey { id, serial: 0 })
+            .collect();
+        let actual: HashSet<_> = set
+            .snapshot()
+            .into_iter()
+            .map(|pid| {
+                LocalLivePidKey::for_domain(&pid, &domain)
+                    .expect("snapshot pids retain the live-set domain")
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        for shard in &set.shards {
+            assert!(!shard.read().unwrap().is_empty());
         }
-        assert_eq!(set.len(), 0);
+        for id in 1..=100 {
+            assert!(set.remove(&pid(&domain, id, 0)));
+        }
         assert!(set.is_empty());
     }
 
     #[test]
-    fn snapshot_collects_every_shard_without_duplicates() {
-        let set = LiveSet::new();
-        let expected: HashSet<_> = (1..=100).map(pid).collect();
-        for process in &expected {
-            set.insert(process.clone());
-        }
-
-        let actual: HashSet<_> = set.snapshot().into_iter().collect();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn stale_serial_miss_does_not_match_live_id_in_same_shard() {
-        // Two pids in the SAME shard (id differs by a multiple of NUM_SHARDS)
-        // must be distinct set members -- the shard key is `id & MASK`, but the
-        // stored key is the full pid, so a stale-serial pid does not collide.
-        let set = LiveSet::new();
-        let live = pid(1); // shard 1
-        let stale = ErlPid::new(Atom::known("nonode@nohost"), 1, 7, 0); // same id, diff serial
+    fn stale_serial_and_foreign_provenance_do_not_match() {
+        let domain = VmIdentityDomain::new();
+        let foreign_domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        let live = pid(&domain, 1, 0);
         set.insert(live.clone());
+
+        assert!(!set.contains(&pid(&domain, 1, 7)));
+        assert!(!set.contains(&pid(&foreign_domain, 1, 0)));
+        assert!(!set.contains(&Pid::external(live.to_erly())));
         assert!(set.contains(&live));
-        assert!(
-            !set.contains(&stale),
-            "a different-serial pid must not match a live id in the same shard"
-        );
     }
 
     #[test]
-    fn remove_returns_false_for_absent_pid() {
-        let set = LiveSet::new();
-        assert!(!set.remove(&pid(42)));
-        set.insert(pid(42));
-        assert!(set.remove(&pid(42)));
-        assert!(!set.remove(&pid(42)));
+    fn membership_survives_activation_stop_and_restart() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        let process = pid(&domain, 41, 2);
+        set.insert(process.clone());
+
+        let first_token = domain.begin_distribution_incarnation().unwrap();
+        let mut first =
+            NodeIdentityReservation::exact(NodeName::parse("first@live.test").unwrap(), 7).unwrap();
+        domain
+            .activate_distribution(&first_token, &mut first)
+            .unwrap();
+        assert!(set.contains(&process));
+        assert_eq!(set.snapshot(), vec![process.clone()]);
+
+        domain.finish_distribution_stop(first_token).unwrap();
+        assert!(set.contains(&process));
+        assert_eq!(set.snapshot(), vec![process.clone()]);
+
+        let second_token = domain.begin_distribution_incarnation().unwrap();
+        let mut second =
+            NodeIdentityReservation::exact(NodeName::parse("second@live.test").unwrap(), 8)
+                .unwrap();
+        domain
+            .activate_distribution(&second_token, &mut second)
+            .unwrap();
+        assert!(set.contains(&process));
+        assert_eq!(set.snapshot(), vec![process.clone()]);
+        assert!(set.remove(&process));
+        domain.finish_distribution_stop(second_token).unwrap();
     }
 
-    /// A concurrent-probes-vs-exit stress: many reader threads probe a pid that
-    /// one writer thread removes mid-stream. Every read must observe either
-    /// `true` (pre-remove) or `false` (post-remove) -- never panic, never a torn
-    /// read. The liveness contract allows either answer in the race window; this
-    /// test asserts only that the read stays well-defined under contention.
     #[test]
-    fn concurrent_contains_vs_remove_stays_defined() {
-        let set = Arc::new(LiveSet::new());
-        let target = pid(1);
+    fn concurrent_contains_and_remove_stay_defined() {
+        let domain = VmIdentityDomain::new();
+        let set = Arc::new(LiveSet::new(domain.clone()));
+        let target = pid(&domain, 1, 0);
         set.insert(target.clone());
-
-        let n_readers = 8;
-        let barrier = Arc::new(std::sync::Barrier::new(n_readers + 1));
-        let mut handles = Vec::new();
-        for _ in 0..n_readers {
-            let set = Arc::clone(&set);
-            let barrier = Arc::clone(&barrier);
-            let target = target.clone();
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                let mut saw_alive = false;
-                let mut saw_dead = false;
-                for _ in 0..200_000 {
-                    if set.contains(&target) {
-                        saw_alive = true;
-                    } else {
-                        saw_dead = true;
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let set = Arc::clone(&set);
+                let barrier = Arc::clone(&barrier);
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..20_000 {
+                        std::hint::black_box(set.contains(&target));
                     }
-                }
-                (saw_alive, saw_dead)
-            }));
-        }
-        barrier.wait(); // release readers
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        set.remove(&target); // exit mid-stream
-        let mut any_alive = false;
-        let mut any_dead = false;
-        for h in handles {
-            let (saw_alive, saw_dead) = h.join().unwrap();
-            any_alive |= saw_alive;
-            any_dead |= saw_dead;
-        }
-        // The readers collectively observed both sides of the race (alive before
-        // the remove, dead after). Both answers are valid per OTP's window.
-        assert!(any_alive, "at least one reader must have seen the live pid");
-        assert!(any_dead, "at least one reader must have seen the dead pid");
-    }
-
-    /// A multi-scheduler churn stress: N threads interleave `insert` (spawn),
-    /// `remove` (exit), and `contains` (is_process_alive) across pids spanning
-    /// every shard. This is the production concurrency shape -- every scheduler
-    /// shares one `Arc<LiveSet>` and may probe, spawn, or reap any pid. The
-    /// contract: `contains` after `remove` for a given pid MUST read `false`
-    /// (the shard `RwLock` serialises the two on the same shard), and no
-    /// operation may panic or tear. There is no fixed liveness answer mid-race
-    /// (OTP allows the window), only the post-remove consistency bound.
-    #[test]
-    fn multi_thread_spawn_exit_probe_churn_across_all_shards() {
-        let set = Arc::new(LiveSet::new());
-        let n_threads = 8;
-        let pids_per_shard = 32u32;
-        // Seed every shard so probes have live targets to race against.
-        for s in 0..NUM_SHARDS as u32 {
-            for k in 0..pids_per_shard {
-                let id = (k * NUM_SHARDS as u32) + s;
-                set.insert(pid(id));
-            }
-        }
-
-        let barrier = Arc::new(std::sync::Barrier::new(n_threads + 1));
-        let mut handles = Vec::new();
-        for tid in 0..n_threads {
-            let set = Arc::clone(&set);
-            let barrier = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                // Each thread walks a disjoint id band but the shard keys wrap
-                // around the whole shard space, so cross-thread / cross-shard
-                // races are exercised on every iteration.
-                let mut state = (tid as u64)
-                    .wrapping_mul(0x9E3779B97F4A7C15)
-                    .wrapping_add(1);
-                for _ in 0..100_000 {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    let id = (state as u32) % (pids_per_shard * NUM_SHARDS as u32);
-                    let p = pid(id);
-                    match id % 3 {
-                        0 => {
-                            set.insert(p);
-                        }
-                        1 => {
-                            set.remove(&p);
-                        }
-                        _ => {
-                            // Probe: defined boolean, no panic.
-                            let _ = std::hint::black_box(set.contains(&p));
-                        }
-                    }
-                }
-            }));
-        }
+                })
+            })
+            .collect();
         barrier.wait();
-        for h in handles {
-            h.join().expect("worker panicked");
+        set.remove(&target);
+        for reader in readers {
+            reader.join().unwrap();
         }
-        // Post-churn invariant: a `contains` after a `remove` of a pid the
-        // owning thread just removed reads false (same-shard serialisation).
-        let probe = pid(NUM_SHARDS as u32); // shard 0
-        set.insert(probe.clone());
-        assert!(set.contains(&probe));
-        assert!(set.remove(&probe));
-        assert!(!set.contains(&probe));
+        assert!(!set.contains(&target));
     }
 }

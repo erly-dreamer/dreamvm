@@ -45,11 +45,17 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::AtomIndex;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
 
 const SCHED_0: usize = 0;
 const SCHED_1: usize = 1;
+
+type Placement = Arc<Mutex<HashMap<(u32, u32), usize>>>;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// A module whose single 0-arity function parks forever in `receive` -- a live
 /// table entry the liveness query can observe without it self-consuming.
@@ -88,7 +94,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
 }
 
 /// Spawn a parked receiver on `sched` and drive until it parks.
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -107,19 +113,20 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
 }
 
 /// Build an N-scheduler set with an explicit per-pid home placement map.
-fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
+    let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -140,7 +147,10 @@ fn sibling_owned_process_reads_alive_from_other_scheduler() {
 
     // P parks on scheduler 1 (a sibling of the scheduler doing the query).
     let p = spawn_parked_receiver(&mut scheds[SCHED_1], "p");
-    placement.lock().unwrap().insert(p.clone(), SCHED_1);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_1].vm_identity_domain()),
+        SCHED_1,
+    );
 
     // The owner scheduler sees it alive (sanity).
     assert!(
@@ -165,7 +175,10 @@ fn sibling_owned_process_reads_dead_after_exit() {
     let (mut scheds, placement) = n_scheds(2);
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_1], "exit");
-    placement.lock().unwrap().insert(p.clone(), SCHED_1);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_1].vm_identity_domain()),
+        SCHED_1,
+    );
 
     // Alive from the sibling before exit.
     assert!(
@@ -206,7 +219,10 @@ fn liveness_is_consistent_across_scheduler_counts() {
         // whenever n > 1; scheduler 0 itself at n == 1).
         let home = n - 1;
         let p = spawn_parked_receiver(&mut scheds[home], &format!("n{n}"));
-        placement.lock().unwrap().insert(p.clone(), home);
+        placement
+            .lock()
+            .unwrap()
+            .insert(local_pid_key(&p, scheds[home].vm_identity_domain()), home);
 
         // Every scheduler's view must agree the process is alive.
         for (i, s) in scheds.iter().enumerate() {

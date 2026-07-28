@@ -1,20 +1,13 @@
 //! Port identity generator.
 //!
-//! `PortIdGenerator` issues monotonically-increasing local port IDs as
-//! `erly_symbols::Port` values. Identity lives in `erly-symbols`; DREAM wraps
-//! it in `dreamvm_term::Port` for in-VM packing but does not fork the identity
-//! type.
-//!
-//! The creation counter is 0, matching OTP's local-encoding fast path.
-//! Standalone tables use `nonode@nohost`; a VM supplies its actual node name
-//! and shares the resulting generator across its schedulers.
+//! `PortIdGenerator` issues monotonically-increasing numeric port IDs. The
+//! owning [`dreamvm_term::VmIdentityDomain`] turns those numbers into
+//! provenance-bearing port terms; the counter has no node-name authority.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use erly_symbols::{Atom, Port as ErlPort};
-
-/// Generator for local `erly_symbols::Port` identifiers.
+/// Generator for local numeric port identifiers.
 ///
 /// Clones share one atomic sequence, so every scheduler in a VM can allocate
 /// from the same node-wide ID space while retaining its own port table.
@@ -24,34 +17,28 @@ use erly_symbols::{Atom, Port as ErlPort};
 #[derive(Clone)]
 pub struct PortIdGenerator {
     next_id: Arc<AtomicU64>,
-    node: Atom,
 }
 
 impl PortIdGenerator {
-    /// Create a generator for `node`.
-    pub fn new(node: Atom) -> Self {
+    /// Create a generator whose first issued ID is one.
+    pub fn new() -> Self {
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
-            node,
         }
     }
 
-    /// Create a generator for the local `nonode@nohost` node.
-    ///
-    /// Port IDs start at 1 (0 is reserved as a sentinel / unset value in
-    /// several OTP data structures).
-    pub fn local() -> Self {
-        let node = Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid ASCII atom");
-        Self::new(node)
-    }
-
-    /// Issue the next unique `erly_symbols::Port`.
+    /// Issue the next unique numeric port ID.
     ///
     /// Uses `Ordering::Relaxed` because uniqueness depends only on the atomic
     /// modification order; allocating an ID does not publish other state.
-    pub fn next(&self) -> ErlPort {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        ErlPort::new(self.node.clone(), id, 0)
+    pub fn next(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl Default for PortIdGenerator {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -65,36 +52,22 @@ mod tests {
 
     #[test]
     fn ids_are_unique_and_increasing() {
-        let id_gen = PortIdGenerator::local();
+        let id_gen = PortIdGenerator::new();
         let a = id_gen.next();
         let b = id_gen.next();
         let c = id_gen.next();
-        assert!(a.id() < b.id(), "ids must be increasing");
-        assert!(b.id() < c.id(), "ids must be increasing");
+        assert!(a < b, "ids must be increasing");
+        assert!(b < c, "ids must be increasing");
         assert_ne!(a, b);
         assert_ne!(b, c);
     }
 
     #[test]
     fn clones_share_one_id_sequence() {
-        let first = PortIdGenerator::local();
+        let first = PortIdGenerator::new();
         let second = first.clone();
-        assert_eq!(first.next().id(), 1);
-        assert_eq!(second.next().id(), 2);
-        assert_eq!(first.next().id(), 3);
-    }
-
-    #[test]
-    fn node_is_nonode() {
-        let id_gen = PortIdGenerator::local();
-        let p = id_gen.next();
-        assert_eq!(p.node().as_str(), "nonode@nohost");
-    }
-
-    #[test]
-    fn creation_is_zero() {
-        let id_gen = PortIdGenerator::local();
-        let p = id_gen.next();
-        assert_eq!(p.creation(), 0);
+        assert_eq!(first.next(), 1);
+        assert_eq!(second.next(), 2);
+        assert_eq!(first.next(), 3);
     }
 }

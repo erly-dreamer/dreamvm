@@ -55,7 +55,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
 
 // ---------------------------------------------------------------------------
@@ -211,7 +211,7 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
 
 /// Spawn a process that parks immediately (waits forever), so its mailbox
 /// accumulates trace messages without being consumed.
-fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked(sched: &mut Scheduler) -> Pid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
     let at = sched.atom_table();
@@ -632,7 +632,7 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
 
     // [{'_', [], [{enable_trace, BPid, call}]}] -- the 3-arg P form with B's
     // literal pid as the target.
-    let b_term = Term::pid(dreamvm_term::Pid::new(b_pid.clone()));
+    let b_term = Term::pid(b_pid.clone());
     let ms_term = {
         let head = atom("_");
         let guard = Term::nil();

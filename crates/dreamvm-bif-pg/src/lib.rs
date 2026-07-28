@@ -18,13 +18,15 @@
 //! # use dreamvm_atom_table::AtomTable;
 //! # use dreamvm_bif_pg::{PgBifDispatchProd, PgHostBifDispatch, PgScopeProd};
 //! # use dreamvm_host_runtime::PgHostHandle;
-//! # use erly_symbols::Atom;
-//! # fn setup(host: PgHostHandle, remote_scope: PgScopeProd) {
+//! # fn setup(
+//! #     host: PgHostHandle,
+//! #     remote_scope: PgScopeProd,
+//! # ) {
 //! let atom_table = Arc::new(AtomTable::new(256));
-//! let self_node = Atom::from_utf8(b"dream@localhost").unwrap();
 //!
 //! // Mutating BIFs and the merged-overlay reads, backed by the local host.
-//! let host_dispatch = PgHostBifDispatch::new(host, Arc::clone(&atom_table), self_node);
+//! let host_dispatch =
+//!     PgHostBifDispatch::new(host, Arc::clone(&atom_table));
 //!
 //! // Client-only reads against a remote peer's pg server.
 //! let client_dispatch = PgBifDispatchProd::new(Arc::new(remote_scope), atom_table);

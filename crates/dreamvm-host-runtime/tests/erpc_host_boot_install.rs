@@ -23,12 +23,13 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::install_erpc_host;
-use dreamvm_sched::Scheduler;
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -44,7 +45,7 @@ fn runtime() -> Runtime {
 #[test]
 fn install_erpc_host_is_a_live_inert_presence() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let (supervisor_pid, _handle) =
         install_erpc_host(&mut sched, rt.handle()).expect("test process capacity");

@@ -687,18 +687,12 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 ///
 /// This test previously `#[ignore]`'d on an INDEPENDENT residual (#163): the n2
 /// target never died because `kill_target/1` does `Pid ! {self_exit, boom}` with
-/// the target pid the test received over distribution (`creation` = the live
-/// EPMD value), and n2's local process is keyed creation=0 in
-/// `ProcessTable.processes`, so the local send found no match and the message
-/// dropped. That is now fixed at the DECODE BOUNDARY:
-/// `router::normalize_inbound_payload` (reached via `decode_inbound_payload` on
-/// every message/payload arm -- REG_SEND/rex here, and now SPAWN_REQUEST args)
-/// strips a this-node pid's stamped creation back to `0` before the scheduler
-/// looks it up, so the round-tripped pid resolves to the live local process and
-/// the send lands. A genuinely-remote pid keeps its creation (real dist
-/// identity). Covered at the unit level by
-/// `router::collect_spawn_request_strips_nested_this_node_pid_creation` +
-/// `..._preserves_remote_pid_creation`.
+/// the target pid the test received over distribution. The source-erased wire
+/// value was not associated with n2's local process authority, so the send
+/// found no local target and dropped. VM-bound decode now classifies an
+/// exact-current pid as an Internal wrapper before the scheduler looks it up,
+/// so the round-tripped pid resolves through its stable domain-local key. A
+/// stale or genuinely remote incarnation stays External.
 #[test]
 fn dist_remote_link_exit_propagation_matching_c_beam() {
     let Some(otp) = require_otp("dist_exit_link_e2e") else {

@@ -184,13 +184,16 @@ lifecycle, and shutdown behavior.
 An unnamed CLI VM uses the same ownership rule for on-demand distribution.
 Assembly gives each sibling a dormant command endpoint but creates no
 distribution resources. `net_kernel:start/1,2` acquires the listener on the
-primary, publishes identity only after the last recoverable host step, and
-waits for every sibling to install its wire alias and worker capability before
-replying. The dormant distribution-owner gate reads one shared phase atomic
-without touching the endpoint, host-operation sender, or external ingress;
-ordinary scheduler work continues independently. Active siblings publish
-through a nonblocking 64-entry FIFO and retain at most one unsent batch while
-backpressured; ordinary sibling slots stop until that batch is admitted.
+primary, atomically publishes the complete identity snapshot only after the
+last recoverable host step, and waits for every sibling to observe that
+generation and install its worker-operation capability before replying.
+Existing and pending internal identities already follow the shared identity
+domain; there is no per-process-table identity alias to install. The dormant
+distribution-owner gate reads one shared phase atomic without touching the
+endpoint, host-operation sender, or external ingress; ordinary scheduler work
+continues independently. Active siblings publish through a nonblocking
+64-entry FIFO and retain at most one unsent batch while backpressured; ordinary
+sibling slots stop until that batch is admitted.
 
 Bridge construction and dynamic-runtime binding validate their shared VM
 through a purpose-specific scope accessor which does not latch host ingress.
@@ -211,9 +214,10 @@ single-scheduler VM uses the same lifecycle without a bridge.
 For the unnamed CLI owner, `net_kernel:stop/0` first commits by closing
 listener ingress, then applies that same quiescence fence. It drains all worker
 traffic without dispatching ordinary BEAM work, reports peer node-down events,
-clears scheduler-local wire aliases and per-incarnation connect/control
-queues, terminates the native `net_kernel`, resets the shared wire identity,
-releases EPMD, and returns every endpoint to `Dormant`. A later
+settles scheduler-owned old-incarnation work and per-incarnation
+connect/control queues, terminates the native `net_kernel`, consumes the
+lifecycle authority to reset the shared identity domain, releases EPMD, and
+returns every endpoint to `Dormant`. A later
 `net_kernel:start/1,2` creates a fresh incarnation on those endpoints. Any
 failure after listener ingress closes is fail-closed rather than publishing a
 partially reset VM.

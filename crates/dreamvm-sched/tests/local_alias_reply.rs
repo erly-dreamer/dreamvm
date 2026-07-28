@@ -19,8 +19,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_node_substrate::{HostOp, SendDest};
 use dreamvm_process::CompletionSender;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::Pid;
+use dreamvm_term::{OffHeapTerm, Ref as DreamRef, Term};
 use tokio::sync::oneshot;
 
 fn reply_channel() -> (CompletionSender, oneshot::Receiver<OffHeapTerm>) {
@@ -32,8 +31,11 @@ fn reply_channel() -> (CompletionSender, oneshot::Receiver<OffHeapTerm>) {
 }
 
 /// Push a `HostOp::Send` to a local alias ref and pump the drain a few slots.
-fn send_to_local_alias(sched: &mut Scheduler, alias: erly_symbols::Ref, msg: Term) {
-    let from = Pid::new(alias.node().clone(), 1, 0, 0);
+fn send_to_local_alias(sched: &mut Scheduler, alias: DreamRef, msg: Term) {
+    let from = sched
+        .vm_identity_domain()
+        .mint_pid(1, 0)
+        .expect("the synthetic sender fits this scheduler VM");
     sched
         .host_op_sender()
         .send(HostOp::Send {

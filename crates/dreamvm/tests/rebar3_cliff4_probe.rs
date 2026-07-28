@@ -112,7 +112,7 @@ fn compile_to_beam(erlc: &Path, src: &str, module_name: &str, dir: &Path) -> Vec
 
 /// Drive the scheduler until `entry` exits. Returns `Ok(value)` on normal
 /// exit or `Err(desc)` on exception or deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {

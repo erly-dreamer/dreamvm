@@ -11,9 +11,11 @@ use dreamvm_sched::{Scheduler, SchedulerId};
 
 const KEY: &str = "DREAMVM_TEST_PORT_VM_ENV_604f";
 
-fn owner(id: u32) -> erly_symbols::Pid {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
-    erly_symbols::Pid::new(node, id, 0, 0)
+fn owner(scheduler: &Scheduler, id: u32) -> dreamvm_term::Pid {
+    scheduler
+        .vm_identity_domain()
+        .mint_pid(id, 0)
+        .expect("test port owner belongs to the scheduler VM")
 }
 
 fn scheduler(environment: Arc<EnvStore>) -> Scheduler {
@@ -28,9 +30,10 @@ fn open_env_reader(scheduler: &mut Scheduler, owner_id: u32, handle: &tokio::run
         eof: true,
         ..Default::default()
     };
+    let owner = owner(scheduler, owner_id);
     scheduler
         .port_table_mut()
-        .open_port(&config, owner(owner_id), handle)
+        .open_port(&config, owner, handle)
         .expect("open environment reader child");
 }
 

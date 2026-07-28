@@ -2716,7 +2716,8 @@ fn apply_udp_active_mode_inner(
     // First arming: register + spawn reader.
     let handle = tokio_handle()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Udp);
+    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Udp)
+        .ok_or_else(badarg)?;
     socket_delivery::arm(id, mode, owner, Some(rx));
     spawn_udp_reader(inner, tx, socket_delivery::waker(), &handle);
     res.with_value(|us| us.set_delivery_id(id))
@@ -3486,7 +3487,7 @@ mod tests {
 
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
         let pid_inner = erly_symbols::Pid::new(node, 42, 0, 0);
-        let pid_term = Term::pid(dreamvm_term::Pid::new(pid_inner));
+        let pid_term = Term::pid(dreamvm_term::Pid::external(pid_inner));
 
         let result = bif_udp_controlling_process_2_inner(socket_term.clone(), pid_term)
             .expect("must not raise");
@@ -3497,7 +3498,7 @@ mod tests {
 
     fn pid_at(n: u32) -> Pid {
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
-        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+        Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
     /// OTP's `udp_controlling_process/2` rejects a transfer by a process that
@@ -3999,7 +4000,7 @@ mod tests {
         // Create a fake owner pid.
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
         let pid_inner = erly_symbols::Pid::new(node, 99, 0, 0);
-        let owner_pid = dreamvm_term::Pid::new(pid_inner);
+        let owner_pid = dreamvm_term::Pid::external(pid_inner);
 
         // Open a socket and transfer ownership to the fake pid.
         let open_result = bif_udp_open_1_inner(int(0)).expect("open");
@@ -4042,7 +4043,7 @@ mod tests {
         let mk_pid = |n: u32| {
             let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
             let inner = erly_symbols::Pid::new(node, n, 0, 0);
-            dreamvm_term::Pid::new(inner)
+            dreamvm_term::Pid::external(inner)
         };
         let owner_a = mk_pid(200);
         let owner_b = mk_pid(201);
@@ -4078,7 +4079,7 @@ mod tests {
         let vm_a = Arc::new(UdpRegistry::new());
         let vm_b = Arc::new(UdpRegistry::new());
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
-        let owner = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+        let owner = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0));
 
         set_current_udp_registry(Arc::clone(&vm_a));
         let socket_a = rref_of(&bif_udp_open_1_inner(int(0)).expect("VM A open"));

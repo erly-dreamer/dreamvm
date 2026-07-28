@@ -26,7 +26,7 @@ use dreamvm_term::{ReprView, Term};
 
 static LIVE_BADSIG_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
 
-struct BadsigOwnerProbe(mpsc::Sender<erly_symbols::Pid>);
+struct BadsigOwnerProbe(mpsc::Sender<dreamvm_term::Pid>);
 
 impl NifResource for BadsigOwnerProbe {
     const RESOURCE_NAME: &'static str = "port_badsig_owner_probe";
@@ -37,7 +37,7 @@ impl NifResource for BadsigOwnerProbe {
 }
 
 impl OnOwnerDown for BadsigOwnerProbe {
-    fn on_owner_down(&self, owner: &erly_symbols::Pid) {
+    fn on_owner_down(&self, owner: &dreamvm_term::Pid) {
         self.0
             .send(owner.clone())
             .expect("probe receiver remains live");

@@ -22,13 +22,14 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::install_io_host;
 use dreamvm_process::RegName;
-use dreamvm_sched::Scheduler;
 use dreamvm_term::AtomIndex;
 use erly_symbols::Atom;
 use tokio::runtime::Runtime;
@@ -50,7 +51,7 @@ fn runtime() -> Runtime {
 #[test]
 fn install_io_host_registers_group_leader_additively() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let supervisor_pid = install_io_host(&mut sched, rt.handle()).expect("test process capacity");
 

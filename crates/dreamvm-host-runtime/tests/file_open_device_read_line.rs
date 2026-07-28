@@ -28,6 +28,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -36,9 +38,9 @@ use dreamvm_host_runtime::install_file_server_2;
 use dreamvm_mailbox::RecvResult;
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_file_host_core::{FileHostConfig, FileRoot};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -79,7 +81,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("poem.txt"), b"line one\nline two\n").expect("seed file");
 
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // Boot the native erly file host (incl. the FileDeviceDriver) into the
     // scheduler -- the Chain-A streaming path under test.
@@ -111,8 +113,8 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     let open_envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(DreamPid::new(caller_pid.clone())),
-            DreamTerm::reference(DreamRef::new(open_mref.clone())),
+            DreamTerm::pid(caller_pid.clone()),
+            DreamTerm::reference(common::local_ref(&sched, open_mref.clone())),
         ]),
         DreamTerm::tuple(vec![
             atom_term("open"),
@@ -159,8 +161,8 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     let close_reply_as = ErlRef::new(atom(NODE), 0, &[4, 0, 0]).expect("3-word ref");
     let close_req = DreamTerm::tuple(vec![
         atom_term("file_request"),
-        DreamTerm::pid(DreamPid::new(caller_pid.clone())),
-        DreamTerm::reference(DreamRef::new(close_reply_as.clone())),
+        DreamTerm::pid(caller_pid.clone()),
+        DreamTerm::reference(common::local_ref(&sched, close_reply_as.clone())),
         atom_term("close"),
     ]);
     assert!(
@@ -192,7 +194,7 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("poem.txt"), b"line one\n").expect("seed file");
 
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     install_file_server_2(
         &mut sched,
@@ -227,8 +229,8 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
     let open_envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(DreamPid::new(caller_pid.clone())),
-            DreamTerm::reference(DreamRef::new(open_mref.clone())),
+            DreamTerm::pid(caller_pid.clone()),
+            DreamTerm::reference(common::local_ref(&sched, open_mref.clone())),
         ]),
         DreamTerm::tuple(vec![
             atom_term("open"),
@@ -256,16 +258,16 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
 /// as a String. `reply_words` seeds a unique reply-tag ref.
 fn io_get_line(
     sched: &mut Scheduler,
-    caller: &ErlPid,
-    device_pid: &ErlPid,
+    caller: &Pid,
+    device_pid: &Pid,
     reply_words: &[u32; 3],
 ) -> String {
     let reply_as = ErlRef::new(atom(NODE), 0, reply_words).expect("3-word ref");
     // {io_request, From, ReplyAs, {get_line, latin1, ''}}
     let req = DreamTerm::tuple(vec![
         atom_term("io_request"),
-        DreamTerm::pid(DreamPid::new(caller.clone())),
-        DreamTerm::reference(DreamRef::new(reply_as.clone())),
+        DreamTerm::pid(caller.clone()),
+        DreamTerm::reference(common::local_ref(sched, reply_as.clone())),
         DreamTerm::tuple(vec![
             atom_term("get_line"),
             atom_term("latin1"),
@@ -283,7 +285,7 @@ fn io_get_line(
 /// Park `pid` (status `Waiting`) so it stays alive across the poll loop without
 /// being treated as a fresh runnable that the scheduler would try to execute as
 /// bytecode (it has none).
-fn park(sched: &mut Scheduler, pid: &ErlPid) {
+fn park(sched: &mut Scheduler, pid: &Pid) {
     sched
         .process_table_mut()
         .get_mut(pid)
@@ -292,13 +294,15 @@ fn park(sched: &mut Scheduler, pid: &ErlPid) {
 }
 
 /// `{Mref, {ok, DevicePid}}` -> the device pid.
-fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> ErlPid {
+fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> Pid {
     let ReprView::Tuple(pair) = reply.view() else {
         panic!("open reply must be a 2-tuple {{Mref, Reply}}, got {reply:?}");
     };
     assert_eq!(pair.len(), 2, "open reply tuple arity: {pair:?}");
     match pair[0].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), expect_mref, "open reply tag must be the Mref"),
+        ReprView::Ref(r) => {
+            assert_eq!(r.to_erly(), *expect_mref, "open reply tag must be the Mref")
+        }
         other => panic!("open reply tag must be the Mref, got {other:?}"),
     }
     match pair[1].view() {
@@ -309,7 +313,7 @@ fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> ErlPid {
                 ok[0]
             );
             match ok[1].view() {
-                ReprView::Pid(p) => p.inner().clone(),
+                ReprView::Pid(p) => p.clone(),
                 other => panic!("open reply pid slot must be a Pid, got {other:?}"),
             }
         }
@@ -324,7 +328,9 @@ fn assert_open_error(reply: &DreamTerm, expect_mref: &ErlRef, expect_reason: &st
     };
     assert_eq!(pair.len(), 2, "open reply tuple arity: {pair:?}");
     match pair[0].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), expect_mref, "open reply tag must be the Mref"),
+        ReprView::Ref(r) => {
+            assert_eq!(r.to_erly(), *expect_mref, "open reply tag must be the Mref")
+        }
         other => panic!("open reply tag must be the Mref, got {other:?}"),
     }
     let ReprView::Tuple(error) = pair[1].view() else {
@@ -356,8 +362,8 @@ fn extract_io_reply_line(reply: &DreamTerm, expect_reply_as: &ErlRef) -> String 
     );
     match t[1].view() {
         ReprView::Ref(r) => assert_eq!(
-            r.inner(),
-            expect_reply_as,
+            r.to_erly(),
+            *expect_reply_as,
             "io_reply ReplyAs must echo the request's tag"
         ),
         other => panic!("io_reply ReplyAs must be the ref, got {other:?}"),
@@ -377,7 +383,9 @@ fn assert_file_reply_ok(reply: &DreamTerm, expect_reply_as: &ErlRef) {
         t[0]
     );
     match t[1].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), expect_reply_as, "file_reply ReplyAs mismatch"),
+        ReprView::Ref(r) => {
+            assert_eq!(r.to_erly(), *expect_reply_as, "file_reply ReplyAs mismatch")
+        }
         other => panic!("file_reply ReplyAs must be the ref, got {other:?}"),
     }
     assert!(
@@ -412,7 +420,7 @@ fn charlist_to_string(term: &DreamTerm) -> String {
 /// Each iteration runs one slot (draining HostOps + driving the hosts) then
 /// checks the mailbox; a short sleep lets the concurrent tokio drive task make
 /// progress between slots.
-fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched

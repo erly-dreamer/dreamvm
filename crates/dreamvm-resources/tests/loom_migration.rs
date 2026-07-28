@@ -50,7 +50,7 @@ impl MigrationPayload for LoomPayload {
 
 fn test_pid(serial: u32) -> Pid {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-    Pid::new(erly_symbols::Pid::new(node, serial, 0, 0))
+    Pid::external(erly_symbols::Pid::new(node, serial, 0, 0))
 }
 
 fn migrate_sig(pid: u32) -> CrossSchedSignal {
@@ -212,21 +212,22 @@ fn migration_fifo_flush_preserves_per_sender_send_order() {
 #[test]
 fn override_directory_read_sees_old_or_new_home_never_torn() {
     loom::model(|| {
-        let ov = std::sync::Arc::new(MigrationOverride::new());
-        let pid = test_pid(55);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let ov = std::sync::Arc::new(MigrationOverride::new(domain.clone()));
+        let pid = domain.mint_pid(55, 0).expect("test pid");
         const NEW_HOME: usize = 1;
 
         let ov_writer = std::sync::Arc::clone(&ov);
         let pid_w = pid.clone();
         // The victim publishes P -> NEW_HOME when it packs the process.
         let writer = loom::thread::spawn(move || {
-            ov_writer.set(pid_w.inner().clone(), NEW_HOME);
+            ov_writer.set(pid_w, NEW_HOME);
         });
 
         // A sibling reads home_of(P) to route a send, racing the publish.
         let ov_reader = std::sync::Arc::clone(&ov);
         let pid_r = pid.clone();
-        let reader = loom::thread::spawn(move || ov_reader.get(pid_r.inner()));
+        let reader = loom::thread::spawn(move || ov_reader.get(&pid_r));
 
         writer.join().expect("override writer panicked");
         let read = reader.join().expect("override reader panicked");
@@ -242,7 +243,7 @@ fn override_directory_read_sees_old_or_new_home_never_torn() {
 
         // After the writer joins, the entry is definitively visible.
         assert_eq!(
-            ov.get(pid.inner()),
+            ov.get(&pid),
             Some(NEW_HOME),
             "post-publish, the override names the new home"
         );
@@ -306,7 +307,7 @@ fn migration_strand_reply_delivered_regardless_of_inbox_merge_order() {
                 for sig in signals {
                     match sig {
                         CrossSchedSignal::Send { target, msg, .. } => {
-                            let pid = target.inner().id();
+                            let pid = target.id();
                             let n = match msg.view() {
                                 ReprView::Int(i) => i,
                                 other => panic!("expected Int, got {other:?}"),
@@ -318,7 +319,7 @@ fn migration_strand_reply_delivered_regardless_of_inbox_merge_order() {
                             }
                         }
                         CrossSchedSignal::Migrate(p) => {
-                            let pid = p.0.target_pid().inner().id();
+                            let pid = p.0.target_pid().id();
                             resident.insert(pid); // records installed.
                             if let Some(pending) = buffer.remove(&pid) {
                                 delivered.extend(pending); // flush buffered sends.
@@ -347,7 +348,7 @@ fn migration_strand_reply_delivered_regardless_of_inbox_merge_order() {
         for sig in t_rx.drain() {
             match sig {
                 CrossSchedSignal::Send { target, msg, .. } => {
-                    let pid = target.inner().id();
+                    let pid = target.id();
                     let n = match msg.view() {
                         ReprView::Int(i) => i,
                         other => panic!("expected Int, got {other:?}"),
@@ -359,7 +360,7 @@ fn migration_strand_reply_delivered_regardless_of_inbox_merge_order() {
                     }
                 }
                 CrossSchedSignal::Migrate(p) => {
-                    let pid = p.0.target_pid().inner().id();
+                    let pid = p.0.target_pid().id();
                     resident.insert(pid);
                     if let Some(pending) = buffer.remove(&pid) {
                         delivered.extend(pending);

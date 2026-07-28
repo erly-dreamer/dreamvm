@@ -24,6 +24,22 @@ That facade curates this crate's author-facing API and hides most runtime
 plumbing. Direct dependencies on `dreamvm-host-runtime` are for VM assembly,
 host adapters, and focused integration tests.
 
+### Process-group host identity
+
+The optional `PgHostHandle` is bound to one exact active distribution
+incarnation. Runtime assembly first activates the `VmIdentityDomain`, then
+calls `PgHostHandle::spawn_in_domain` with that same domain. The host's
+internal pids, mailboxes, monitors, and registered scope state therefore carry
+the real node name and creation rather than a guessed creation or a second
+identity authority.
+
+A dormant or terminal domain is rejected with a typed error. Every later host
+command atomically verifies that the domain is still in the captured
+incarnation. Distribution restart does not rebind an existing host: teardown
+shuts it down, and assembly creates a fresh host after the new incarnation is
+active. This explicit recreation rule prevents stale local identities from
+being accepted after a node restart.
+
 ## Compile-time capabilities
 
 The crate has two additive feature levels:
@@ -108,16 +124,19 @@ pids from independent VMs are different keys. `CallError`, `SendError`,
 modes for the same reason; a native-only runtime does not produce their
 resolution/evaluation arms and still avoids the BEAM dependency graph.
 
-`ProcessHandle` pairs a canonical pid with the `Node` that created it. This
+`ProcessHandle` retains the exact DREAM pid and the `Node` that created it,
+with `pid()` borrowing that exact identity and `erly_pid()` explicitly
+projecting a canonical value for protocols and diagnostics. This
 prevents equal pid values from independent local VMs being routed through the
-wrong process table. `Node::assume_pid_scope` explicitly asserts that a raw pid
-should be routed through this node; it does not check locality, liveness, or
-reachability. Equality and hashing use both the pid and the identity of that
-private VM scope, so clones are the same key while colliding pids from separate
-VMs remain distinct. A VM can acquire its public distribution name after local
-handles were minted under `nonode@nohost`; destination routing recognizes both
-that internal identity and the live public name as local to the same VM. Calls,
-casts, bare sends, and lifecycle waits are available through the handle.
+wrong process table. `Node::try_assume_pid_scope` explicitly imports a raw pid
+through this node's identity domain; it does not check liveness or
+reachability. Equality, hashing, routing, summaries, and waits use the retained
+identity rather than comparing node-name text. Clones are the same key while
+colliding pids from separate VMs remain distinct. A VM can acquire its public
+distribution name after local handles were minted under `nonode@nohost`; those
+handles remain local and their canonical projection follows the live public
+identity. Calls, casts, bare sends, and lifecycle waits are available through
+the handle.
 `ProcessHandle::wait` returns the exact BEAM monitor reason;
 ordinary host threads can wait indefinitely or apply one deadline to monitor
 registration and exit observation. The handle is an address rather than an
@@ -201,14 +220,18 @@ waits for scheduler acknowledgement. The context is neither cloneable nor
 `Send`/`Sync`, so service state and detached work cannot retain it. Raw `init`
 and typed constructors remain state-only; raw `handle_continue` and typed
 `started` provide the first context-aware callback before mailbox delivery.
+ETF values entering through raw callback sends, replies, timers, and request
+tags are classified against that service's VM throughout the complete nested
+term. Exact-current identities recover local provenance, while stale and
+foreign identities remain external; malformed exact-current identities fail
+before an effect is queued.
 
 Callback monitoring follows the BEAM's asynchronous contract: the context
-mints a canonical monitor ref immediately, queues installation, and reports a
+mints a VM-owned monitor handle immediately, queues installation, and reports a
 missing process through the later `DOWN` message. `demonitor` is the
 idempotent, enqueue-only `demonitor/1` form; it neither reports active state nor
 flushes an existing `DOWN`. The service's monitor set decides ownership; a
-canonical handle minted by another process or VM is not in that set and is a
-no-op, regardless of the node identity carried by the ref. An unnamed
+handle minted by another process or VM is not in that set and is a no-op. An unnamed
 native-only VM rejects remote targets before queueing because it has no
 distribution carrier. Link is deliberately absent: OTP's otherwise
 asynchronous `link/1` retains a synchronous local `noproc` exception, which an
@@ -591,7 +614,11 @@ queued its effect, dropping it abandons only the acknowledgement.
 
 All three contexts also expose scheduler-owned one-shot timers.
 `start_timer` delivers `{timeout, Ref, Message}`; `send_after` delivers the bare
-message. Both accept a local pid or registered name and return the timer ref.
+message. Both accept a local pid or registered name and return a
+`dreamvm_term::Ref` that retains the minting VM. Keep this handle for later
+reads and cancellation: it remains authoritative if the VM's public
+distribution name changes, while its BEAM representation follows the live
+wire identity.
 `read_timer` and `cancel_timer` return the remaining `Duration`, or `None` once
 the timer is inactive. The scheduler clock has millisecond precision: zero is
 immediate, and a nonzero fractional millisecond rounds up so a timer cannot
@@ -628,8 +655,9 @@ same error for child startup and reapply the limit to replacements.
 `InitInterrupted` means an accepted startup ended before reporting
 readiness or a typed initialization failure, usually because the process, its
 supervisor, or its VM stopped.
-`ForeignProcessHandle { pid }` retains the canonical pid from a link parent
-owned by another VM without accidentally addressing an equal local pid.
+`ForeignProcessHandle { pid }` reports the canonical projection of a link
+parent owned by another VM. The rejected handle retains exact provenance, so
+it cannot accidentally address an equal local pid.
 
 ### BEAM runtime plumbing
 
@@ -687,8 +715,9 @@ at the callback boundary that declares `erly_etf::Term`.
   to an owned representation. Heap words do not outlive their process heap.
 - Public destination and call/send error contracts do not change when Cargo
   unifies the additive `beam` feature into a native-only requester.
-- Atoms, pids, refs, and node names use the canonical erly identity types.
-  DREAM wrappers add VM packing without redefining identity.
+- Atoms and node names use the canonical erly identity types. Runtime pids,
+  refs, and ports retain DREAM's local-or-external provenance wrappers and
+  project canonical values only at protocol and diagnostic boundaries.
 - Registered names are bound to the mailbox-backed pid before a public spawn
   reports success. A collision fails the spawn and releases the new process.
 - Dropping a `RustProcess` bridge closes its host input. Host panics are logged

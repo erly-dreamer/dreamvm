@@ -44,7 +44,8 @@ fn make_table() -> ProcessTable {
 }
 
 fn spawn_in(table: &mut ProcessTable) -> Pid {
-    Pid::new(table.spawn(SpawnOpts::default()))
+    let pid = table.spawn(SpawnOpts::default());
+    table.resident_pid(&pid).expect("spawned pid is resident")
 }
 
 fn atom_term(name: &str) -> Term {
@@ -131,7 +132,6 @@ fn monitor_node_2_remote_node_non_distributed_queues_no_message() {
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
-    let caller_erl = caller.inner().clone();
 
     let _ = dispatch(
         &bif_table,
@@ -143,11 +143,7 @@ fn monitor_node_2_remote_node_non_distributed_queues_no_message() {
     )
     .unwrap_err();
 
-    let messages = pt
-        .get(&caller_erl)
-        .expect("caller must exist")
-        .inbox
-        .peek_all();
+    let messages = pt.get(&caller).expect("caller must exist").inbox.peek_all();
     assert!(
         messages.is_empty(),
         "a notalive raise must not queue a nodedown"
@@ -181,7 +177,6 @@ fn monitor_node_2_local_node_no_nodedown() {
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
-    let caller_erl = caller.inner().clone();
 
     let local = Term::atom(pt.local_node().clone());
     let r = dispatch(
@@ -195,11 +190,7 @@ fn monitor_node_2_local_node_no_nodedown() {
     .expect("must not raise");
 
     assert_eq!(r, atom_term("true"));
-    let messages = pt
-        .get(&caller_erl)
-        .expect("caller must exist")
-        .inbox
-        .peek_all();
+    let messages = pt.get(&caller).expect("caller must exist").inbox.peek_all();
     assert!(
         messages.is_empty(),
         "monitoring local node must not queue nodedown"
@@ -273,7 +264,6 @@ fn monitor_node_3_remote_non_distributed_queues_no_message() {
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
-    let caller_erl = caller.inner().clone();
 
     let opts = list_of(&[atom_term("allow_passive_connect")]);
     let _ = dispatch(
@@ -286,11 +276,7 @@ fn monitor_node_3_remote_non_distributed_queues_no_message() {
     )
     .unwrap_err();
 
-    let messages = pt
-        .get(&caller_erl)
-        .expect("caller must exist")
-        .inbox
-        .peek_all();
+    let messages = pt.get(&caller).expect("caller must exist").inbox.peek_all();
     assert!(
         messages.is_empty(),
         "a notalive raise must not queue a nodedown"

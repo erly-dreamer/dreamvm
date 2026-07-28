@@ -406,11 +406,16 @@ fn node_atom() -> Atom {
 #[test]
 fn pid_hashes_id_only() {
     // c:pid(0,42,0) and c:pid(0,42,7) phash identically -- serial not hashed.
-    let p_ser0 = Term::pid(Pid::new(node_atom(), 42, 0, 0).into());
-    let p_ser7 = Term::pid(Pid::new(node_atom(), 42, 7, 0).into());
+    let p_ser0 = Term::pid(dreamvm_term::Pid::external(Pid::new(node_atom(), 42, 0, 0)));
+    let p_ser7 = Term::pid(dreamvm_term::Pid::external(Pid::new(node_atom(), 42, 7, 0)));
     assert_eq!(full(&p_ser0), 2887412555);
     assert_eq!(full(&p_ser7), 2887412555);
 
-    let p_1000 = Term::pid(Pid::new(node_atom(), 1000, 3, 0).into());
+    let p_1000 = Term::pid(dreamvm_term::Pid::external(Pid::new(
+        node_atom(),
+        1000,
+        3,
+        0,
+    )));
     assert_eq!(full(&p_1000), 185375076);
 }

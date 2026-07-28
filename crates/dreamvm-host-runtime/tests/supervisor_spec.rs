@@ -3,6 +3,8 @@
 //! Runtime tests use a real scheduler and Tokio runtime. Builder tests cover
 //! OTP defaults and validation without starting a tree.
 
+mod common;
+
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use std::sync::Arc;
@@ -32,7 +34,7 @@ const NODE: &str = "dream@127.0.0.1";
 
 fn scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
-    let scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let scheduler = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
     scheduler

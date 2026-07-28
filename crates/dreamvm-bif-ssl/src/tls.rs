@@ -4476,7 +4476,10 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
         return false;
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Ssl);
+    let Some(id) = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Ssl)
+    else {
+        return false;
+    };
     socket_delivery::arm(id, mode, owner, Some(rx));
     spawn_tls_socket_reader(inner, tx, socket_delivery::waker(), &handle);
     let _ = res.with_value(|ss| ss.set_delivery_id(id));
@@ -8057,7 +8060,8 @@ fn apply_active_mode(socket_term: &Term, mode: ActiveMode) -> Result<(), Excepti
         Some(owner) if mode.is_active() => {
             let handle = tokio_handle()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Ssl);
+            let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Ssl)
+                .ok_or_else(badarg)?;
             socket_delivery::arm(id, mode, owner, Some(rx));
             spawn_tls_socket_reader(inner, tx, socket_delivery::waker(), &handle);
             res.with_value(|ss| ss.set_delivery_id(id))
@@ -10313,7 +10317,7 @@ mod tests {
     fn pid_term(id: u32) -> Term {
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
         let inner = erly_symbols::Pid::new(node, id, 0, 0);
-        Term::pid(dreamvm_term::Pid::new(inner))
+        Term::pid(dreamvm_term::Pid::external(inner))
     }
 
     fn pid(id: u32) -> dreamvm_term::Pid {
@@ -10472,7 +10476,7 @@ mod tests {
                 let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
-                d.owner.inner() == w.inner()
+                &d.owner == w
             })
             .collect();
         assert_eq!(
@@ -10851,7 +10855,7 @@ mod tests {
                 let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
-                d.owner.inner() == w.inner()
+                &d.owner == w
             })
             .collect();
         assert_eq!(
@@ -10927,7 +10931,7 @@ mod tests {
 
         // A registry with a scheduler-style waker callback that pokes a Notify --
         // the same shape `Scheduler::register_socket_delivery_waker` installs.
-        let registry = SocketDeliveryRegistry::new();
+        let registry = SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
         let notify = Arc::new(tokio::sync::Notify::new());
         let notify_for_waker = Arc::clone(&notify);
         registry.register_waker(Arc::new(move || notify_for_waker.notify_one()));
@@ -16061,7 +16065,7 @@ mod tests {
                 let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
-                d.owner.inner() == w.inner()
+                &d.owner == w
             })
             .collect();
 

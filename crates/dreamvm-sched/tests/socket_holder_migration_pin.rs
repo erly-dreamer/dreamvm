@@ -33,8 +33,14 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::Pid as DreamPid;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
+
+type Placement = Arc<std::sync::Mutex<std::collections::HashMap<(u32, u32), usize>>>;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// The inet `LISTENER_TABLE` is a process-global static shared by every test in
 /// this binary. The two tests below register/scan it, so they must not run
@@ -85,7 +91,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 /// any non-system, non-trap, non-introspecting process regardless of Runnable
 /// vs Waiting) -- exactly as `migration_handoff.rs` migrates one. So the grant
 /// predicate's only reason to DECLINE is the socket-holder pin under test.
-fn spawn_migration_candidate(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_migration_candidate(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -103,22 +109,19 @@ fn spawn_migration_candidate(sched: &mut Scheduler, suffix: &str) -> ErlPid {
     pid
 }
 
-fn build_two_schedulers() -> (
-    Vec<Scheduler>,
-    Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>>,
-) {
-    let placement: Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>> =
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+fn build_two_schedulers() -> (Vec<Scheduler>, Placement) {
+    let placement: Placement = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         2,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -139,18 +142,17 @@ fn socket_holder_now_migrates() {
     let tcp_registry = scheds[VICTIM].tcp_registry();
 
     let p = spawn_migration_candidate(&mut scheds[VICTIM], "holder");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(p.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&p, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
     // Register a REAL listener resource in the live LISTENER_TABLE owned by P.
     // The handle term is kept alive for the duration of the test so the resource
     // is not collected; the table holds its own clone regardless.
-    let listener =
-        dreamvm_bif_inet::test_register_listener_owned(&tcp_registry, DreamPid::new(p.clone()));
+    let listener = dreamvm_bif_inet::test_register_listener_owned(&tcp_registry, p.clone());
     assert!(
-        dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &DreamPid::new(p.clone())),
+        dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &p),
         "sanity: P must own the listener we just registered"
     );
 
@@ -158,7 +160,7 @@ fn socket_holder_now_migrates() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: THIEF,
         });
 
@@ -189,7 +191,7 @@ fn socket_holder_now_migrates() {
     // binary.
     dreamvm_bif_inet::test_close_listener(&tcp_registry, &listener);
     assert!(
-        !dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &DreamPid::new(p.clone())),
+        !dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &p),
         "the listener must be gone from the table after close"
     );
 }
@@ -206,21 +208,21 @@ fn non_socket_holder_is_still_stolen() {
     let tcp_registry = scheds[VICTIM].tcp_registry();
 
     let q = spawn_migration_candidate(&mut scheds[VICTIM], "compute");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(q.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&q, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
     // Q owns NO socket.
     assert!(
-        !dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &DreamPid::new(q.clone())),
+        !dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &q),
         "sanity: the control process owns no socket"
     );
 
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(q.clone()),
+            pid: q.clone(),
             requester_home: THIEF,
         });
 

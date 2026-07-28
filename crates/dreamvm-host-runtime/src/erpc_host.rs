@@ -30,10 +30,11 @@ use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
+use dreamvm_term::Pid as DreamPid;
 use erly_erpc_host_tokio::ErpcHost;
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{SpawnRequest, SubstrateEvent};
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::NodeName;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -63,17 +64,28 @@ pub use erly_erpc_host_tokio::ErpcCall;
 /// `recv().await` returns `None` and the loop ends.
 #[derive(Clone)]
 pub struct ErpcHostHandle {
-    inbound_tx: UnboundedSender<SpawnRequest>,
+    inbound_tx: UnboundedSender<InboundSpawnRequest>,
+}
+
+struct InboundSpawnRequest {
+    peer_node: NodeName,
+    request: SpawnRequest,
 }
 
 impl ErpcHostHandle {
     /// Forward an inbound erpc [`SpawnRequest`] to the drive task.
     ///
+    /// `peer_node` is the admitted distribution connection that carried the
+    /// request. It is retained independently of `request.from`, which is the
+    /// semantic requester placed in the reply frame.
+    ///
     /// Returns `false` if the drive task has already ended (every handle and the
     /// supervisor dropped); the request is then discarded -- the correct degraded
     /// behaviour when the host is shutting down.
-    pub fn forward(&self, request: SpawnRequest) -> bool {
-        self.inbound_tx.send(request).is_ok()
+    pub fn forward(&self, peer_node: NodeName, request: SpawnRequest) -> bool {
+        self.inbound_tx
+            .send(InboundSpawnRequest { peer_node, request })
+            .is_ok()
     }
 }
 
@@ -91,13 +103,13 @@ impl ErpcHostHandle {
 pub struct SupervisedErpcHost {
     /// Kept alive for the process's lifetime so the channel stays open while the
     /// supervisor lives; dropped on exit to (with any handles) close it.
-    _inbound_keepalive: UnboundedSender<SpawnRequest>,
+    _inbound_keepalive: UnboundedSender<InboundSpawnRequest>,
 }
 
 /// The receiver half of the inbound bridge, returned by [`SupervisedErpcHost::new`]
 /// and consumed by [`SupervisedErpcHost::start`].
 pub struct ErpcHostInbound {
-    rx: UnboundedReceiver<SpawnRequest>,
+    rx: UnboundedReceiver<InboundSpawnRequest>,
 }
 
 impl SupervisedErpcHost {
@@ -110,7 +122,7 @@ impl SupervisedErpcHost {
     /// erpc spawn requests (the scheduler dist drain, or the test driver).
     #[must_use]
     pub fn new() -> (Self, ErpcHostInbound, ErpcHostHandle) {
-        let (inbound_tx, rx) = unbounded_channel::<SpawnRequest>();
+        let (inbound_tx, rx) = unbounded_channel::<InboundSpawnRequest>();
         (
             Self {
                 _inbound_keepalive: inbound_tx.clone(),
@@ -131,7 +143,7 @@ impl SupervisedErpcHost {
     /// the decoded [`ErpcCall`] and returns the result `Term`. `runtime` is the
     /// tokio handle the drive task is spawned onto.
     pub fn start<F, Fut>(
-        supervisor_pid: ErlPid,
+        supervisor_pid: DreamPid,
         inbound: ErpcHostInbound,
         wiring: SubstrateWiring,
         handler: F,
@@ -150,10 +162,10 @@ impl SupervisedErpcHost {
 
         // P2 exit-to-peers: the supervisor pid was minted before this task
         // starts, so the watcher can exit it abnormally on a panic.
-        let exit_route = Some(crate::supervise::HostExitRoute {
-            pid: supervisor_pid,
-            host_op_tx: host_op_tx.clone(),
-        });
+        let exit_route = Some(crate::supervise::HostExitRoute::new(
+            supervisor_pid,
+            host_op_tx.clone(),
+        ));
         crate::supervise::spawn_supervised(
             runtime,
             "erpc",
@@ -229,7 +241,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
 pub fn install_erpc_host(
     sched: &mut Scheduler,
     runtime: &Handle,
-) -> Result<(ErlPid, ErpcHostHandle), dreamvm_process::SpawnLimitError> {
+) -> Result<(DreamPid, ErpcHostHandle), dreamvm_process::SpawnLimitError> {
     let (supervised, inbound, handle) = SupervisedErpcHost::new();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
@@ -268,7 +280,7 @@ pub fn install_erpc_host(
 /// `drain_results`; a `RESULT_DRAIN_TICK` timer also drains so a result that
 /// completes between inbound events is delivered without waiting for the next.
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<SpawnRequest>,
+    mut inbound_rx: UnboundedReceiver<InboundSpawnRequest>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -281,7 +293,7 @@ async fn drive(
     loop {
         tokio::select! {
             inbound = inbound_rx.recv() => {
-                let Some(request) = inbound else {
+                let Some(InboundSpawnRequest { peer_node, request }) = inbound else {
                     // Channel closed: supervisor + handles gone. Drain any final
                     // results, then end the loop.
                     let _ = host.drain_results(&mut tx);
@@ -292,9 +304,13 @@ async fn drive(
                 // Accepted or Refused through a SpawnReply operation carrying
                 // the real requester pid. An error is a closed host-operation channel (scheduler
                 // gone); the next recv() then also ends the loop.
+                let request_ref = request.ref_.clone();
+                tx.remember_spawn_request_peer(request_ref.clone(), peer_node);
                 if host.handle_event(&mut tx, SubstrateEvent::SpawnRequest { request: Box::new(request) }).is_err() {
+                    tx.forget_spawn_request_peer(&request_ref);
                     break;
                 }
+                tx.forget_spawn_request_peer(&request_ref);
                 // Eagerly drain in case a handler already completed.
                 let _ = host.drain_results(&mut tx);
             }

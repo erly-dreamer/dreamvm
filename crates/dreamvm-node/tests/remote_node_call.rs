@@ -11,8 +11,9 @@ use dreamvm_host_runtime::{CallError, Node, ProcessSpec, ServiceSpec, ShutdownOu
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_node::{LocalCluster, LocalClusterConfig};
+use dreamvm_term::Pid as DreamPid;
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
 const ALPHA: &str = "call_alpha@127.0.0.1";
 const BETA: &str = "call_beta@127.0.0.1";
@@ -53,8 +54,8 @@ fn atom(value: &str) -> Atom {
     Atom::from_utf8(value.as_bytes()).expect("test atom is valid")
 }
 
-fn wire_pid(node: &str, internal: &Pid) -> Pid {
-    Pid::new(atom(node), internal.id(), internal.serial(), 0)
+fn wire_pid(node: &str, internal: &DreamPid) -> DreamPid {
+    DreamPid::external(ErlPid::new(atom(node), internal.id(), internal.serial(), 0))
 }
 
 #[derive(Clone, Encode, Decode, Request)]
@@ -126,14 +127,15 @@ async fn wait_for_held_calls(expected: usize) {
     }
 }
 
-async fn wait_for_monitor_state(node: &Node, pid: &Pid, expected: bool) {
+async fn wait_for_monitor_state(node: &Node, pid: &DreamPid, expected: bool) {
     let deadline = Instant::now() + OPERATION_TIMEOUT;
     loop {
-        let (tag, monitors): (Atom, Vec<Pid>) = node
+        let pid = pid.to_erly();
+        let (tag, monitors): (Atom, Vec<ErlPid>) = node
             .eval(
                 "remote_call_probe_helper",
                 "monitored_by",
-                std::slice::from_ref(pid),
+                std::slice::from_ref(&pid),
                 OPERATION_TIMEOUT,
             )
             .await
@@ -154,24 +156,25 @@ async fn wait_for_pid_relation(
     node: &Node,
     function: &str,
     tag: &str,
-    target: &Pid,
-    related: &Pid,
+    target: &DreamPid,
+    related: &DreamPid,
     expected: bool,
 ) {
     let deadline = Instant::now() + OPERATION_TIMEOUT;
     loop {
-        let (actual_tag, pids): (Atom, Vec<Pid>) = node
+        let target = target.to_erly();
+        let (actual_tag, pids): (Atom, Vec<ErlPid>) = node
             .eval(
                 "remote_call_probe_helper",
                 function,
-                std::slice::from_ref(target),
+                std::slice::from_ref(&target),
                 OPERATION_TIMEOUT,
             )
             .await
             .expect("inspect the remote process relationship");
         assert_eq!(actual_tag.as_str(), tag);
         let present = pids.iter().any(|pid| {
-            pid.node() == related.node()
+            pid.node() == &related.node_atom()
                 && pid.id() == related.id()
                 && pid.serial() == related.serial()
         });
@@ -284,7 +287,9 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     let crashing = beta
         .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn remote crashing server");
-    let crashing = alpha.assume_pid_scope(wire_pid(BETA, crashing.pid()));
+    let crashing = alpha
+        .try_assume_pid_scope(wire_pid(BETA, crashing.pid()).to_erly())
+        .expect("well-formed remote PID");
     let crashed: Result<i64, CallError> = crashing
         .call(
             ProbeRequest {
@@ -306,7 +311,9 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
         .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn remote held-call server");
     let cancelled_pid = cancelled.pid().clone();
-    let cancelled_remote = alpha.assume_pid_scope(wire_pid(BETA, &cancelled_pid));
+    let cancelled_remote = alpha
+        .try_assume_pid_scope(wire_pid(BETA, &cancelled_pid).to_erly())
+        .expect("well-formed remote PID");
     let task = tokio::spawn(async move {
         cancelled_remote
             .call(
@@ -327,7 +334,9 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
         .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn peer-loss server");
     let disconnected_pid = disconnected.pid().clone();
-    let disconnected_remote = alpha.assume_pid_scope(wire_pid(BETA, &disconnected_pid));
+    let disconnected_remote = alpha
+        .try_assume_pid_scope(wire_pid(BETA, &disconnected_pid).to_erly())
+        .expect("well-formed remote PID");
     let started = Instant::now();
     let call = tokio::task::spawn_blocking(move || {
         disconnected_remote.call_blocking(
@@ -389,7 +398,9 @@ async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() 
         .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn remote wait target");
     let exiting_pid = exiting.pid().clone();
-    let remote = alpha.assume_pid_scope(wire_pid(BETA, &exiting_pid));
+    let remote = alpha
+        .try_assume_pid_scope(wire_pid(BETA, &exiting_pid).to_erly())
+        .expect("well-formed remote PID");
     let wait_task = tokio::spawn({
         let remote = remote.clone();
         async move { remote.wait().await }
@@ -420,7 +431,9 @@ async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() 
         "noproc"
     );
 
-    let unavailable = alpha.assume_pid_scope(Pid::new(atom("missing_peer@127.0.0.1"), 1, 0, 0));
+    let unavailable = alpha
+        .try_assume_pid_scope(ErlPid::new(atom("missing_peer@127.0.0.1"), 1, 0, 0))
+        .expect("well-formed remote PID");
     let noconnection = unavailable
         .wait()
         .await
@@ -437,7 +450,9 @@ async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() 
         .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn cancellation target");
     let cancelled_pid = cancelled.pid().clone();
-    let cancelled_remote = alpha.assume_pid_scope(wire_pid(BETA, &cancelled_pid));
+    let cancelled_remote = alpha
+        .try_assume_pid_scope(wire_pid(BETA, &cancelled_pid).to_erly())
+        .expect("well-formed remote PID");
     let cancelled_task = tokio::spawn(async move { cancelled_remote.wait().await });
     wait_for_monitor_state(&beta, &cancelled_pid, true).await;
     cancelled_task.abort();

@@ -31,6 +31,14 @@ The crate does not own a Tokio runtime, scheduler, process table, application
 supervisor, or cluster topology policy. It provides the coordinator that a
 runtime composition drives.
 
+The optional pg host shares the coordinator's exact VM identity domain.
+`attach_pg_host` validates both VM ownership and the current node/creation,
+rejects a second attachment, and announces peers that connected before the
+host was attached. A listener cannot be replaced in place while a pg host is
+attached because the host owns incarnation-specific pids, mailboxes, and
+monitor state. Final distribution teardown shuts down and detaches the host;
+a later distribution incarnation must create and attach a fresh one.
+
 ## Public surface
 
 The root module is the supported import path:
@@ -166,10 +174,10 @@ Activation is generation-tagged. A transition reserves both its operation and
 rollback generations before sending either, so exhaustion cannot leave a
 partially applied generation. Before an endpoint acknowledges activation, it
 observes the complete node/creation snapshot already published through the
-scheduler set's shared identity domain, installs that scheduler's process-table
-wire alias, and publishes any already-pending worker operations. An older
-activation or quiescence command is an acknowledged no-op rather than a state
-reversal.
+scheduler set's shared identity domain, installs that generation's
+worker-operation capability, and publishes any already-pending worker
+operations. An older activation or quiescence command is an acknowledged no-op
+rather than a state reversal.
 
 Before activation, the owning composition opts the runtime into dynamic
 workers with `DistributionRuntime::bind_dynamic_workers` and the scheduler-set
@@ -229,11 +237,12 @@ This seam does not stop `net_kernel`, close peers, or reset visible node
 identity. Those remain lifecycle decisions for the composition which owns
 `DistributionRuntime`. After successful quiescence, the bridge does provide
 one generation-ordered incarnation-reset command. Each endpoint drains the old
-node-down and cross-scheduler effects and clears its process-table wire alias
-without running an ordinary BEAM slot. The CLI owner uses that command only
-after it has fenced ingress, drained final worker operations, and fanned out
-every peer's node-down. It then resets the primary identity and returns the
-bridge to its inactive state for a later activation.
+node-down and cross-scheduler effects and clears pending per-incarnation
+distribution work without running an ordinary BEAM slot. The CLI owner uses
+that command only after it has fenced ingress, drained final worker operations,
+and fanned out every peer's node-down. It then consumes the lifecycle authority
+to reset the shared identity domain and returns the bridge to its inactive
+state for a later activation.
 
 A compensating activation rollback still cannot retract a live-node identity
 already published by an endpoint. An activation failure after publication, or
@@ -599,7 +608,7 @@ Internal scheduler-set worker-bridge tests additionally cover activation,
 bounded FIFO publication with exact order, no loss or duplication, one retained
 batch, capacity-delayed quiescence acknowledgement, the real primary drain API
 after final-operation quiescence ordering, generation-ordered incarnation reset,
-wire-alias removal and reactivation, stale-generation no-ops, an actual
+shared-identity observation and reactivation, stale-generation no-ops, an actual
 never-active drive, a dropped endpoint, live-endpoint rollback after partial
 activation, receiver lease lifetime and dead-receiver preservation,
 foreign-scheduler rejection, pre-application generation exhaustion, and

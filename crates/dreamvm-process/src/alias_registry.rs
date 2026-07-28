@@ -6,7 +6,7 @@
 //! cannot be resolved correctly by consulting only the receiver table's local
 //! process records.
 //!
-//! Most aliases target an [`ErlPid`] and follow BEAM's `erlang:alias/0,1` and
+//! Most aliases target a [`dreamvm_term::Pid`] and follow BEAM's `erlang:alias/0,1` and
 //! `[alias|Ref]` semantics. The native boundary also uses one-shot channel
 //! aliases to route an off-VM `call` or `eval` reply. Resolving a channel alias
 //! consumes it and hands an off-heap term to [`CompletionSender`]. Channel
@@ -17,8 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_term::Term;
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{Pid, Ref, Term, VmIdentityDomain};
 
 /// The shared handle every sibling `ProcessTable` holds. Cloning it is a cheap
 /// `Arc::clone`; all clones observe one another's writes under the lock.
@@ -29,8 +28,8 @@ pub type SharedAliasRegistry = Arc<RwLock<AliasRegistry>>;
 /// `ProcessTable::new` / `with_arc_pid_gen` each call this for a standalone
 /// table; `Scheduler::new_sibling` instead clones the primary's handle so all
 /// N tables share one node-global alias table.
-pub fn new_shared() -> SharedAliasRegistry {
-    Arc::new(RwLock::new(AliasRegistry::default()))
+pub fn new_shared(domain: VmIdentityDomain) -> SharedAliasRegistry {
+    Arc::new(RwLock::new(AliasRegistry::new(domain)))
 }
 
 /// A one-shot, non-blocking sender for an off-VM completion.
@@ -56,7 +55,7 @@ pub struct CompletionSender {
         Box<dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync>,
     /// Local call-monitor bookkeeping. Keeping the target beside its one-shot
     /// route avoids a second alias-keyed map in [`AliasRegistry`].
-    monitor_target: Option<ErlPid>,
+    monitor_target: Option<Pid>,
 }
 
 impl CompletionSender {
@@ -122,22 +121,58 @@ impl fmt::Debug for CompletionSender {
 pub enum AliasTarget {
     /// An ordinary BEAM alias: the ref resolves to an owning process and a send
     /// delivers to that process's mailbox.
-    Pid(ErlPid),
+    Pid(Pid),
     /// The off-VM completion route: the ref resolves to a waiting operation's
     /// channel and a send hands the term to it. Never BEAM-visible.
     Channel(CompletionSender),
 }
 
-/// The node-global alias table: alias `ErlRef` -> [`AliasTarget`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AliasRefKey {
+    words: [u32; erly_symbols::REF_MAX_IDS],
+    len: u8,
+}
+
+impl AliasRefKey {
+    fn for_domain(alias: &Ref, domain: &VmIdentityDomain) -> Option<Self> {
+        alias.local_parts(domain)?;
+        let normalized_len = alias
+            .ids()
+            .iter()
+            .rposition(|word| *word != 0)
+            .map_or(0, |index| index + 1);
+        let mut words = [0; erly_symbols::REF_MAX_IDS];
+        words[..normalized_len].copy_from_slice(&alias.ids()[..normalized_len]);
+        Some(Self {
+            words,
+            len: normalized_len as u8,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AliasPidKey {
+    id: u32,
+    serial: u32,
+}
+
+impl AliasPidKey {
+    fn for_domain(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
+        let (id, serial) = pid.local_parts(domain)?;
+        Some(Self { id, serial })
+    }
+}
+
+/// The node-global alias table: exact VM-local alias [`Ref`] -> [`AliasTarget`].
 pub struct AliasRegistry {
-    alias_to_target: HashMap<ErlRef, AliasTarget>,
+    domain: VmIdentityDomain,
+    alias_to_target: HashMap<AliasRefKey, (Ref, AliasTarget)>,
     /// Monitored off-VM channel routes indexed by target, so process exit can
     /// complete every operation watching that process without scanning
     /// unrelated aliases. The matching forward edge lives on the channel entry
     /// itself; completion and cancellation therefore do not maintain a second
     /// alias-keyed map.
-    channel_monitors_by_target: HashMap<ErlPid, HashSet<ErlRef>>,
+    channel_monitors_by_target: HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)>,
     /// The subset of live aliases created as *priority aliases*
     /// (`erlang:alias([priority])`, OTP 28+ / EEP-76). A message sent to one of
     /// these via `erlang:send(Alias, Msg, [priority])` is inserted at the head of
@@ -147,35 +182,70 @@ pub struct AliasRegistry {
     /// existing target map -- an ordinary alias behaves byte-identically. Only
     /// `Pid` aliases are ever priority aliases (channel aliases are not
     /// BEAM-visible).
-    priority_aliases: HashSet<ErlRef>,
+    priority_aliases: HashSet<AliasRefKey>,
 }
 
 impl AliasRegistry {
+    /// Create an empty alias registry bound to one VM identity domain.
+    ///
+    /// The binding prevents source-erased local reference and PID fields from
+    /// being accepted as authority in another VM.
+    pub fn new(domain: VmIdentityDomain) -> Self {
+        Self {
+            domain,
+            alias_to_target: HashMap::new(),
+            channel_monitors_by_target: HashMap::new(),
+            priority_aliases: HashSet::new(),
+        }
+    }
+
+    fn alias_key(&self, alias: &Ref) -> Option<AliasRefKey> {
+        AliasRefKey::for_domain(alias, &self.domain)
+    }
+
+    fn pid_key(&self, pid: &Pid) -> Option<AliasPidKey> {
+        AliasPidKey::for_domain(pid, &self.domain)
+    }
+
     /// Record `alias` -> `owner`. A re-insert of the same alias overwrites
     /// (BEAM's `erlang:alias/0` mints a fresh ref each call, so collisions do not
     /// occur in practice; overwrite keeps the op total).
-    pub fn insert(&mut self, alias: ErlRef, owner: ErlPid) {
+    pub fn insert(&mut self, alias: Ref, owner: Pid) {
         self.remove_channel_monitor(&alias);
-        self.alias_to_target.insert(alias, AliasTarget::Pid(owner));
+        let key = self
+            .alias_key(&alias)
+            .expect("an alias registry only accepts its VM's local refs");
+        self.pid_key(&owner)
+            .expect("a process alias owner must belong to the registry VM");
+        self.alias_to_target
+            .insert(key, (alias, AliasTarget::Pid(owner)));
     }
 
     /// Record `alias` -> `owner` AND mark it a *priority alias* (EEP-76). Used by
     /// `erlang:alias([priority])`. A subsequent `erlang:send(alias, Msg,
     /// [priority])` inserts the message ahead of ordinary mailbox traffic.
-    pub fn insert_priority(&mut self, alias: ErlRef, owner: ErlPid) {
+    pub fn insert_priority(&mut self, alias: Ref, owner: Pid) {
         self.remove_channel_monitor(&alias);
+        let key = self
+            .alias_key(&alias)
+            .expect("an alias registry only accepts its VM's local refs");
+        self.pid_key(&owner)
+            .expect("a process alias owner must belong to the registry VM");
         self.alias_to_target
-            .insert(alias.clone(), AliasTarget::Pid(owner));
-        self.priority_aliases.insert(alias);
+            .insert(key.clone(), (alias, AliasTarget::Pid(owner)));
+        self.priority_aliases.insert(key);
     }
 
     /// Record `alias` -> a channel completion route. Off-VM calls, evals, and
     /// waits use these routes instead of a process mailbox. Never a priority
     /// alias (channel aliases are not BEAM-visible).
-    pub fn insert_channel(&mut self, alias: ErlRef, sender: CompletionSender) {
+    pub fn insert_channel(&mut self, alias: Ref, sender: CompletionSender) {
         self.remove_channel_monitor(&alias);
+        let key = self
+            .alias_key(&alias)
+            .expect("a channel alias must belong to the registry VM");
         self.alias_to_target
-            .insert(alias, AliasTarget::Channel(sender));
+            .insert(key, (alias, AliasTarget::Channel(sender)));
     }
 
     /// Record a channel alias and bind its terminal lifetime to `target`.
@@ -183,23 +253,31 @@ impl AliasRegistry {
     /// entry, so exactly one outcome wins.
     pub fn insert_monitored_channel(
         &mut self,
-        alias: ErlRef,
-        target: ErlPid,
+        alias: Ref,
+        target: Pid,
         mut sender: CompletionSender,
     ) {
         self.remove_channel_monitor(&alias);
+        let alias_key = self
+            .alias_key(&alias)
+            .expect("a channel alias must belong to the registry VM");
+        let target_key = self
+            .pid_key(&target)
+            .expect("a monitored channel target must belong to the registry VM");
         sender.monitor_target = Some(target.clone());
         self.alias_to_target
-            .insert(alias.clone(), AliasTarget::Channel(sender));
+            .insert(alias_key.clone(), (alias, AliasTarget::Channel(sender)));
         self.channel_monitors_by_target
-            .entry(target)
-            .or_default()
-            .insert(alias);
+            .entry(target_key)
+            .or_insert_with(|| (target, HashSet::new()))
+            .1
+            .insert(alias_key);
     }
 
     /// Whether `alias` is a live priority alias (created with `[priority]`).
-    pub fn is_priority(&self, alias: &ErlRef) -> bool {
-        self.priority_aliases.contains(alias)
+    pub fn is_priority(&self, alias: &Ref) -> bool {
+        self.alias_key(alias)
+            .is_some_and(|key| self.priority_aliases.contains(&key))
     }
 
     /// Resolve an alias ref to its owner pid, if it is a live *process* alias.
@@ -207,10 +285,11 @@ impl AliasRegistry {
     /// A channel alias (the off-VM completion route) is never a BEAM-visible pid
     /// target, so pid resolution -- send routing, `is_alive` / demonitor liveness
     /// checks -- skips it and answers `None`.
-    pub fn get(&self, alias: &ErlRef) -> Option<ErlPid> {
-        match self.alias_to_target.get(alias) {
-            Some(AliasTarget::Pid(owner)) => Some(owner.clone()),
-            Some(AliasTarget::Channel(_)) | None => None,
+    pub fn get(&self, alias: &Ref) -> Option<Pid> {
+        let key = self.alias_key(alias)?;
+        match self.alias_to_target.get(&key) {
+            Some((_, AliasTarget::Pid(owner))) => Some(owner.clone()),
+            Some((_, AliasTarget::Channel(_))) | None => None,
         }
     }
 
@@ -223,14 +302,15 @@ impl AliasRegistry {
     /// [`Self::get`] and never reaches here. Because taking the sender is the
     /// unregister, a late second completion resolves to nothing and drops
     /// silently.
-    pub fn take_channel(&mut self, alias: &ErlRef) -> Option<CompletionSender> {
-        let mut sender = match self.alias_to_target.remove(alias) {
-            Some(AliasTarget::Channel(sender)) => sender,
-            Some(target @ AliasTarget::Pid(_)) => {
+    pub fn take_channel(&mut self, alias: &Ref) -> Option<CompletionSender> {
+        let key = self.alias_key(alias)?;
+        let mut sender = match self.alias_to_target.remove(&key) {
+            Some((_stored_alias, AliasTarget::Channel(sender))) => sender,
+            Some((stored_alias, target @ AliasTarget::Pid(_))) => {
                 // `take_channel` is also a public total operation. Restore a
                 // process alias unchanged if a caller asks about the wrong
                 // kind of alias.
-                self.alias_to_target.insert(alias.clone(), target);
+                self.alias_to_target.insert(key, (stored_alias, target));
                 return None;
             }
             None => return None,
@@ -240,10 +320,11 @@ impl AliasRegistry {
     }
 
     /// Whether `alias` is currently a live off-VM channel route.
-    pub fn contains_channel(&self, alias: &ErlRef) -> bool {
+    pub fn contains_channel(&self, alias: &Ref) -> bool {
         matches!(
-            self.alias_to_target.get(alias),
-            Some(AliasTarget::Channel(_))
+            self.alias_key(alias)
+                .and_then(|key| self.alias_to_target.get(&key)),
+            Some((_, AliasTarget::Channel(_)))
         )
     }
 
@@ -252,12 +333,13 @@ impl AliasRegistry {
     /// priority-alias flag is cleared with it (a deactivated alias is neither
     /// active nor priority). A channel alias removed here (unalias never targets
     /// one) drops with no pid to report.
-    pub fn remove(&mut self, alias: &ErlRef) -> Option<ErlPid> {
-        self.priority_aliases.remove(alias);
+    pub fn remove(&mut self, alias: &Ref) -> Option<Pid> {
+        let key = self.alias_key(alias)?;
+        self.priority_aliases.remove(&key);
         self.remove_channel_monitor(alias);
-        match self.alias_to_target.remove(alias) {
-            Some(AliasTarget::Pid(owner)) => Some(owner),
-            Some(AliasTarget::Channel(_)) | None => None,
+        match self.alias_to_target.remove(&key) {
+            Some((_, AliasTarget::Pid(owner))) => Some(owner),
+            Some((_, AliasTarget::Channel(_))) | None => None,
         }
     }
 
@@ -266,14 +348,18 @@ impl AliasRegistry {
     /// clears the priority-alias flag for every alias it drops. Channel aliases
     /// have no owning process, so an exit never sweeps them (they unregister on
     /// reply or when the off-VM caller drops).
-    pub fn remove_owned_by(&mut self, owner: &ErlPid) {
+    pub fn remove_owned_by(&mut self, owner: &Pid) {
+        if self.pid_key(owner).is_none() {
+            return;
+        }
         self.priority_aliases.retain(|alias| {
-            matches!(self.alias_to_target.get(alias), Some(AliasTarget::Pid(o)) if o != owner)
+            matches!(self.alias_to_target.get(alias), Some((_, AliasTarget::Pid(o))) if o != owner)
         });
-        self.alias_to_target.retain(|_alias, target| match target {
-            AliasTarget::Pid(o) => o != owner,
-            AliasTarget::Channel(_) => true,
-        });
+        self.alias_to_target
+            .retain(|_alias, (_, target)| match target {
+                AliasTarget::Pid(o) => o != owner,
+                AliasTarget::Channel(_) => true,
+            });
     }
 
     /// Consume every monitored channel alias watching `target`.
@@ -281,39 +367,52 @@ impl AliasRegistry {
     /// The caller invokes the returned senders after releasing the registry
     /// lock. User-owned wakeups therefore never run while the node-global alias
     /// table is locked.
-    pub fn take_channel_monitors(&mut self, target: &ErlPid) -> Vec<CompletionSender> {
+    pub fn take_channel_monitors(&mut self, target: &Pid) -> Vec<CompletionSender> {
+        let Some(target_key) = self.pid_key(target) else {
+            return Vec::new();
+        };
         let aliases = self
             .channel_monitors_by_target
-            .remove(target)
+            .remove(&target_key)
+            .map(|(_, aliases)| aliases)
             .unwrap_or_default();
         let mut senders = Vec::with_capacity(aliases.len());
         for alias in aliases {
-            if let Some(AliasTarget::Channel(sender)) = self.alias_to_target.remove(&alias) {
+            if let Some((_, AliasTarget::Channel(sender))) = self.alias_to_target.remove(&alias) {
                 senders.push(sender);
             }
         }
         senders
     }
 
-    fn remove_channel_monitor(&mut self, alias: &ErlRef) {
-        let target = match self.alias_to_target.get_mut(alias) {
-            Some(AliasTarget::Channel(sender)) => sender.monitor_target.take(),
-            Some(AliasTarget::Pid(_)) | None => None,
+    fn remove_channel_monitor(&mut self, alias: &Ref) {
+        let Some(key) = self.alias_key(alias) else {
+            return;
+        };
+        let target = match self.alias_to_target.get_mut(&key) {
+            Some((_, AliasTarget::Channel(sender))) => sender.monitor_target.take(),
+            Some((_, AliasTarget::Pid(_))) | None => None,
         };
         self.remove_channel_monitor_target(alias, target);
     }
 
-    fn remove_channel_monitor_target(&mut self, alias: &ErlRef, target: Option<ErlPid>) {
+    fn remove_channel_monitor_target(&mut self, alias: &Ref, target: Option<Pid>) {
         let Some(target) = target else { return };
+        let Some(target_key) = self.pid_key(&target) else {
+            return;
+        };
+        let Some(alias_key) = self.alias_key(alias) else {
+            return;
+        };
         let remove_target = self
             .channel_monitors_by_target
-            .get_mut(&target)
-            .is_some_and(|aliases| {
-                aliases.remove(alias);
+            .get_mut(&target_key)
+            .is_some_and(|(_, aliases)| {
+                aliases.remove(&alias_key);
                 aliases.is_empty()
             });
         if remove_target {
-            self.channel_monitors_by_target.remove(&target);
+            self.channel_monitors_by_target.remove(&target_key);
         }
     }
 
@@ -333,16 +432,12 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn node() -> erly_symbols::Atom {
-        "nonode@nohost".parse().expect("valid node atom")
+    fn pid(domain: &VmIdentityDomain, id: u32) -> Pid {
+        domain.mint_pid(id, 0).expect("valid local test pid")
     }
 
-    fn pid(id: u32) -> ErlPid {
-        ErlPid::new(node(), id, 0, 0)
-    }
-
-    fn alias_ref(n: u32) -> ErlRef {
-        ErlRef::new(node(), 0, &[n, 0, 0]).expect("valid ref")
+    fn alias_ref(domain: &VmIdentityDomain, n: u32) -> Ref {
+        domain.mint_ref([n, 0, 0]).expect("valid local test ref")
     }
 
     /// A channel alias is not a *process* alias: pid resolution (the BEAM send /
@@ -350,8 +445,9 @@ mod tests {
     /// it is still a live alias entry.
     #[test]
     fn channel_alias_is_not_a_pid_target() {
-        let mut reg = AliasRegistry::default();
-        let a = alias_ref(1);
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let a = alias_ref(&domain, 1);
         reg.insert_channel(a.clone(), CompletionSender::new(|_term| {}));
         assert_eq!(
             reg.get(&a),
@@ -366,8 +462,9 @@ mod tests {
     #[test]
     fn channel_alias_receives_term_and_unregisters() {
         let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut reg = AliasRegistry::default();
-        let a = alias_ref(2);
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let a = alias_ref(&domain, 2);
 
         let sink_w = Arc::clone(&sink);
         reg.insert_channel(
@@ -392,8 +489,9 @@ mod tests {
     #[test]
     fn late_reply_to_spent_channel_alias_drops_silently() {
         let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut reg = AliasRegistry::default();
-        let a = alias_ref(3);
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let a = alias_ref(&domain, 3);
 
         let sink_w = Arc::clone(&sink);
         reg.insert_channel(
@@ -419,27 +517,33 @@ mod tests {
     /// send path never disturbs a pid alias through the channel arm.
     #[test]
     fn take_channel_leaves_pid_alias_untouched() {
-        let mut reg = AliasRegistry::default();
-        let a = alias_ref(4);
-        reg.insert(a.clone(), pid(10));
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let a = alias_ref(&domain, 4);
+        reg.insert(a.clone(), pid(&domain, 10));
         assert!(
             reg.take_channel(&a).is_none(),
             "a pid alias is not a channel alias"
         );
-        assert_eq!(reg.get(&a), Some(pid(10)), "and it stays registered");
+        assert_eq!(
+            reg.get(&a),
+            Some(pid(&domain, 10)),
+            "and it stays registered"
+        );
     }
 
     /// Process exit sweeps only pid aliases; a channel alias has no owning
     /// process and survives `remove_owned_by`.
     #[test]
     fn remove_owned_by_leaves_channel_aliases() {
-        let mut reg = AliasRegistry::default();
-        let pid_alias = alias_ref(5);
-        let chan_alias = alias_ref(6);
-        reg.insert(pid_alias.clone(), pid(20));
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let pid_alias = alias_ref(&domain, 5);
+        let chan_alias = alias_ref(&domain, 6);
+        reg.insert(pid_alias.clone(), pid(&domain, 20));
         reg.insert_channel(chan_alias.clone(), CompletionSender::new(|_| {}));
 
-        reg.remove_owned_by(&pid(20));
+        reg.remove_owned_by(&pid(&domain, 20));
 
         assert_eq!(reg.get(&pid_alias), None, "the owner's pid alias was swept");
         assert!(
@@ -450,9 +554,10 @@ mod tests {
 
     #[test]
     fn monitored_channel_reply_removes_monitor_index() {
-        let mut reg = AliasRegistry::default();
-        let alias = alias_ref(7);
-        let target = pid(30);
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let alias = alias_ref(&domain, 7);
+        let target = pid(&domain, 30);
         reg.insert_monitored_channel(
             alias.clone(),
             target.clone(),
@@ -471,9 +576,10 @@ mod tests {
     fn monitored_channel_target_exit_wins_once_with_exact_reason() {
         let sink: Arc<Mutex<Vec<Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>>>> =
             Arc::new(Mutex::new(Vec::new()));
-        let mut reg = AliasRegistry::default();
-        let alias = alias_ref(8);
-        let target = pid(31);
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let alias = alias_ref(&domain, 8);
+        let target = pid(&domain, 31);
         let sink_w = Arc::clone(&sink);
         reg.insert_monitored_channel(
             alias.clone(),
@@ -500,19 +606,20 @@ mod tests {
 
     #[test]
     fn replacing_monitored_channel_removes_old_target_index() {
-        let mut reg = AliasRegistry::default();
-        let alias = alias_ref(9);
-        let old_target = pid(32);
+        let domain = VmIdentityDomain::new();
+        let mut reg = AliasRegistry::new(domain.clone());
+        let alias = alias_ref(&domain, 9);
+        let old_target = pid(&domain, 32);
         reg.insert_monitored_channel(
             alias.clone(),
             old_target.clone(),
             CompletionSender::new_monitored(|_| {}),
         );
 
-        reg.insert(alias.clone(), pid(33));
+        reg.insert(alias.clone(), pid(&domain, 33));
 
         assert!(reg.take_channel_monitors(&old_target).is_empty());
-        assert_eq!(reg.get(&alias), Some(pid(33)));
+        assert_eq!(reg.get(&alias), Some(pid(&domain, 33)));
         assert!(reg.channel_monitors_by_target.is_empty());
     }
 }

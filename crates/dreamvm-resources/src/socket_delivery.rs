@@ -77,7 +77,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(loom)]
 use loom::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Term, VmIdentityDomain};
 
 use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 
@@ -367,6 +367,8 @@ impl SocketDeliveryWaker {
 /// [`SocketDeliveryRegistry::drain`] each slot, avoiding the thread-local
 /// entirely on the hot path.
 pub struct SocketDeliveryRegistry {
+    /// Exact VM identity accepted for controlling-process authority.
+    identity_domain: VmIdentityDomain,
     inner: Mutex<RegistryInner>,
     /// Number of registered sockets.
     ///
@@ -407,8 +409,9 @@ struct PendingPassive {
 
 impl SocketDeliveryRegistry {
     /// Create an empty per-VM registry.
-    pub fn new() -> Self {
+    pub fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
+            identity_domain,
             inner: Mutex::new(RegistryInner {
                 next_id: 1,
                 sockets: HashMap::new(),
@@ -420,6 +423,10 @@ impl SocketDeliveryRegistry {
             delivered_total: AtomicU64::new(0),
             drain_burst_high_water: AtomicUsize::new(0),
         }
+    }
+
+    fn accepts_owner(&self, owner: &Pid) -> bool {
+        owner.local_parts(&self.identity_domain).is_some()
     }
 
     /// Total active-mode messages ever delivered across all sockets on this
@@ -463,12 +470,16 @@ impl SocketDeliveryRegistry {
         }
     }
 
-    /// Register a socket for active-mode delivery; returns the registration id.
+    /// Register a socket for active-mode delivery.
     ///
     /// The socket starts `Passive` with no reader task; [`Self::arm`] attaches
     /// the reader channel and the active mode when `setopts({active, _})` is
-    /// issued.
-    pub fn register(&self, owner: Pid, socket_term: Term, kind: SocketKind) -> u64 {
+    /// issued. Returns `None` when `owner` is external or belongs to another
+    /// VM identity domain.
+    pub fn register(&self, owner: Pid, socket_term: Term, kind: SocketKind) -> Option<u64> {
+        if !self.accepts_owner(&owner) {
+            return None;
+        }
         let mut reg = self.inner.lock().expect("socket registry poisoned");
         let id = reg.next_id;
         reg.next_id += 1;
@@ -485,7 +496,7 @@ impl SocketDeliveryRegistry {
         );
         self.registered_count
             .store(reg.sockets.len(), Ordering::Relaxed);
-        id
+        Some(id)
     }
 
     /// Arm (or re-arm) active-mode delivery on a registered socket.
@@ -504,6 +515,9 @@ impl SocketDeliveryRegistry {
         owner: Pid,
         rx: Option<Receiver<SocketMessage>>,
     ) -> bool {
+        if !self.accepts_owner(&owner) {
+            return false;
+        }
         let mut reg = self.inner.lock().expect("socket registry poisoned");
         match reg.sockets.get_mut(&id) {
             Some(s) => {
@@ -523,7 +537,11 @@ impl SocketDeliveryRegistry {
     ///
     /// OTP sends this even for zero or negative updates on an already-passive
     /// socket, so the queue is independent of the active reader registration.
-    pub fn notify_passive(&self, owner: Pid, socket_term: Term, kind: SocketKind) {
+    /// Returns `false` without mutation when `owner` is not local to this VM.
+    pub fn notify_passive(&self, owner: Pid, socket_term: Term, kind: SocketKind) -> bool {
+        if !self.accepts_owner(&owner) {
+            return false;
+        }
         {
             let mut reg = self.inner.lock().expect("socket registry poisoned");
             reg.pending_passive.push_back(PendingPassive {
@@ -535,6 +553,7 @@ impl SocketDeliveryRegistry {
                 .store(reg.pending_passive.len(), Ordering::Relaxed);
         }
         self.waker().wake();
+        true
     }
 
     /// Read the current active mode of a registration, if it exists.
@@ -545,6 +564,9 @@ impl SocketDeliveryRegistry {
 
     /// Refresh just the owner pid (called by `controlling_process/2`).
     pub fn set_owner(&self, id: u64, owner: Pid) -> bool {
+        if !self.accepts_owner(&owner) {
+            return false;
+        }
         let mut reg = self.inner.lock().expect("socket registry poisoned");
         match reg.sockets.get_mut(&id) {
             Some(s) => {
@@ -784,12 +806,6 @@ impl SocketDeliveryRegistry {
     }
 }
 
-impl Default for SocketDeliveryRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // The thread-local scheduler-slot shims and their free-function wrappers use
 // `std::cell::RefCell` which is not instrumented by loom. Under `cfg(loom)`
 // the harness tests the `SocketDeliveryRegistry` struct directly; the shim
@@ -798,8 +814,10 @@ impl Default for SocketDeliveryRegistry {
 thread_local! {
     /// The per-VM socket-delivery registry installed by the Scheduler driving
     /// the current slot. `None` outside a slot (unit tests, daemon pre-slot
-    /// wiring); the free-function shims fall back to [`fallback_registry`] in
-    /// that case so legacy off-slot callers still see a functioning registry.
+    /// wiring); non-authority helpers fall back to [`fallback_registry`] in
+    /// that case. Owner-bearing mutations reject pids outside that fallback's
+    /// isolated identity domain, so production socket registration requires
+    /// an installed VM registry.
     static CURRENT_REGISTRY: RefCell<Option<Arc<SocketDeliveryRegistry>>> =
         const { RefCell::new(None) };
 }
@@ -827,27 +845,30 @@ pub fn current_registry() -> Option<Arc<SocketDeliveryRegistry>> {
     CURRENT_REGISTRY.with(|c| c.borrow().clone())
 }
 
-/// Per-thread fallback for off-slot callers (unit tests, daemon pre-slot
-/// wiring).
+/// Per-thread fallback for off-slot non-authority helpers and tests.
 ///
 /// Cross-VM isolation still holds *between schedulers*: each Scheduler carries
 /// its own `Arc<SocketDeliveryRegistry>` and installs it; only off-slot legacy
-/// paths land here.  The fallback is **per OS thread** rather than
+/// paths land here. The fallback has its own identity domain, so a pid from a
+/// running VM cannot register or retarget a socket through it. It is **per OS
+/// thread** rather than
 /// process-wide so parallel cargo-test threads don't share registration
 /// state -- preserving the implicit isolation `cargo test` parallelism
 /// requires. Off-slot callers on the same OS thread share the fallback, so it
 /// is not an embedding or isolation boundary.
 #[cfg(not(loom))]
+#[doc(hidden)]
 pub fn fallback_registry() -> Arc<SocketDeliveryRegistry> {
     thread_local! {
         static THREAD_FALLBACK: Arc<SocketDeliveryRegistry> =
-            Arc::new(SocketDeliveryRegistry::new());
+            Arc::new(SocketDeliveryRegistry::new(VmIdentityDomain::new()));
     }
     THREAD_FALLBACK.with(Arc::clone)
 }
 
 /// The slot-scoped current registry, or the per-thread fallback when off-slot.
 #[cfg(not(loom))]
+#[doc(hidden)]
 pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
     current_registry().unwrap_or_else(fallback_registry)
 }
@@ -856,7 +877,7 @@ pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
 ///
 /// See [`SocketDeliveryRegistry::register`].
 #[cfg(not(loom))]
-pub fn register(owner: Pid, socket_term: Term, kind: SocketKind) -> u64 {
+pub fn register(owner: Pid, socket_term: Term, kind: SocketKind) -> Option<u64> {
     current_or_fallback().register(owner, socket_term, kind)
 }
 
@@ -871,8 +892,8 @@ pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMe
 /// Queue the immediate passive notification produced by a numeric active-count
 /// update reaching zero.
 #[cfg(not(loom))]
-pub fn notify_passive(owner: Pid, socket_term: Term, kind: SocketKind) {
-    current_or_fallback().notify_passive(owner, socket_term, kind);
+pub fn notify_passive(owner: Pid, socket_term: Term, kind: SocketKind) -> bool {
+    current_or_fallback().notify_passive(owner, socket_term, kind)
 }
 
 /// Read the current active mode of a registration, if it exists.
@@ -1116,9 +1137,20 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    fn test_pid(n: u32) -> Pid {
+    fn test_registry() -> SocketDeliveryRegistry {
+        SocketDeliveryRegistry::new(VmIdentityDomain::new())
+    }
+
+    fn test_pid(registry: &SocketDeliveryRegistry, n: u32) -> Pid {
+        registry
+            .identity_domain
+            .mint_pid(n, 0)
+            .expect("valid local test pid")
+    }
+
+    fn standalone_pid(n: u32) -> Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+        Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
     fn dummy_socket_term() -> Term {
@@ -1129,10 +1161,12 @@ mod tests {
 
     #[test]
     fn passive_socket_buffers_and_delivers_nothing() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let id = reg.register(test_pid(1), dummy_socket_term(), SocketKind::Tcp);
-        reg.arm(id, ActiveMode::Passive, test_pid(1), Some(rx));
+        let id = reg
+            .register(test_pid(&reg, 1), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        reg.arm(id, ActiveMode::Passive, test_pid(&reg, 1), Some(rx));
         tx.send(SocketMessage::Data(b"hello".to_vec())).unwrap();
 
         let delivered = reg.drain();
@@ -1142,10 +1176,12 @@ mod tests {
 
     #[test]
     fn zero_count_is_normalized_to_passive_without_consuming_data() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let owner = test_pid(43);
-        let id = reg.register(owner.clone(), dummy_socket_term(), SocketKind::Tcp);
+        let owner = test_pid(&reg, 43);
+        let id = reg
+            .register(owner.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
         reg.arm(id, ActiveMode::Multi(0), owner.clone(), Some(rx));
         tx.send(SocketMessage::Data(b"queued".to_vec())).unwrap();
 
@@ -1158,9 +1194,9 @@ mod tests {
 
     #[test]
     fn immediate_passive_notification_needs_no_reader_registration() {
-        let reg = SocketDeliveryRegistry::new();
-        let owner = test_pid(41);
-        reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp);
+        let reg = test_registry();
+        let owner = test_pid(&reg, 41);
+        assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp));
 
         let delivered = reg.drain_where(|pid| pid == &owner);
         assert_eq!(delivered.len(), 1);
@@ -1172,9 +1208,9 @@ mod tests {
 
     #[test]
     fn immediate_passive_notification_waits_for_owning_scheduler() {
-        let reg = SocketDeliveryRegistry::new();
-        let owner = test_pid(42);
-        reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Tcp);
+        let reg = test_registry();
+        let owner = test_pid(&reg, 42);
+        assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Tcp));
 
         assert!(reg.drain_where(|_| false).is_empty());
         let delivered = reg.drain_where(|pid| pid == &owner);
@@ -1184,10 +1220,12 @@ mod tests {
 
     #[test]
     fn active_once_delivers_exactly_one_then_reverts() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let id = reg.register(test_pid(2), dummy_socket_term(), SocketKind::Tcp);
-        reg.arm(id, ActiveMode::Once, test_pid(2), Some(rx));
+        let id = reg
+            .register(test_pid(&reg, 2), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        reg.arm(id, ActiveMode::Once, test_pid(&reg, 2), Some(rx));
         tx.send(SocketMessage::Data(b"a".to_vec())).unwrap();
         tx.send(SocketMessage::Data(b"b".to_vec())).unwrap();
 
@@ -1208,10 +1246,12 @@ mod tests {
 
     #[test]
     fn active_multi_counts_down_and_emits_passive() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let id = reg.register(test_pid(3), dummy_socket_term(), SocketKind::Tcp);
-        reg.arm(id, ActiveMode::Multi(2), test_pid(3), Some(rx));
+        let id = reg
+            .register(test_pid(&reg, 3), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        reg.arm(id, ActiveMode::Multi(2), test_pid(&reg, 3), Some(rx));
         tx.send(SocketMessage::Data(b"1".to_vec())).unwrap();
         tx.send(SocketMessage::Data(b"2".to_vec())).unwrap();
         tx.send(SocketMessage::Data(b"3".to_vec())).unwrap();
@@ -1227,10 +1267,12 @@ mod tests {
 
     #[test]
     fn active_true_delivers_all_buffered() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let id = reg.register(test_pid(4), dummy_socket_term(), SocketKind::Tcp);
-        reg.arm(id, ActiveMode::True, test_pid(4), Some(rx));
+        let id = reg
+            .register(test_pid(&reg, 4), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        reg.arm(id, ActiveMode::True, test_pid(&reg, 4), Some(rx));
         for i in 0..5 {
             tx.send(SocketMessage::Data(vec![i])).unwrap();
         }
@@ -1240,10 +1282,12 @@ mod tests {
 
     #[test]
     fn closed_is_terminal() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let id = reg.register(test_pid(5), dummy_socket_term(), SocketKind::Tcp);
-        reg.arm(id, ActiveMode::True, test_pid(5), Some(rx));
+        let id = reg
+            .register(test_pid(&reg, 5), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        reg.arm(id, ActiveMode::True, test_pid(&reg, 5), Some(rx));
         tx.send(SocketMessage::Data(b"x".to_vec())).unwrap();
         tx.send(SocketMessage::Closed).unwrap();
         tx.send(SocketMessage::Data(b"never".to_vec())).unwrap();
@@ -1261,10 +1305,12 @@ mod tests {
 
     #[test]
     fn framing_error_expands_to_error_then_closed() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let id = reg.register(test_pid(6), dummy_socket_term(), SocketKind::Tcp);
-        reg.arm(id, ActiveMode::True, test_pid(6), Some(rx));
+        let id = reg
+            .register(test_pid(&reg, 6), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        reg.arm(id, ActiveMode::True, test_pid(&reg, 6), Some(rx));
         tx.send(SocketMessage::ErrorThenClosed("emsgsize".into()))
             .unwrap();
         tx.send(SocketMessage::Data(b"never".to_vec())).unwrap();
@@ -1285,10 +1331,12 @@ mod tests {
     /// The gauge is monotonic -- a later, smaller burst does not lower it.
     #[test]
     fn drain_burst_high_water_tracks_flood_depth() {
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let (tx, rx) = channel();
-        let id = reg.register(test_pid(20), dummy_socket_term(), SocketKind::Tcp);
-        reg.arm(id, ActiveMode::True, test_pid(20), Some(rx));
+        let id = reg
+            .register(test_pid(&reg, 20), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        reg.arm(id, ActiveMode::True, test_pid(&reg, 20), Some(rx));
 
         // Flood the channel, then drain the whole backlog in one slot.
         let flood = 2000;
@@ -1339,7 +1387,7 @@ mod tests {
         // registry is shared; firing all wakers is what wakes the right owner.)
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         let fired_a = Arc::new(AtomicUsize::new(0));
         let fired_b = Arc::new(AtomicUsize::new(0));
 
@@ -1375,7 +1423,7 @@ mod tests {
         // A registry with no scheduler waker installed (bare-unit / off-slot)
         // must not panic on wake -- the delivery just drains on the next
         // bounded park.
-        let reg = SocketDeliveryRegistry::new();
+        let reg = test_registry();
         reg.waker().wake();
     }
 
@@ -1383,17 +1431,21 @@ mod tests {
     fn two_registries_isolate() {
         // Independent SocketDeliveryRegistry instances must never see each
         // other's registrations -- the cross-VM isolation invariant.
-        let reg_a = SocketDeliveryRegistry::new();
-        let reg_b = SocketDeliveryRegistry::new();
+        let reg_a = test_registry();
+        let reg_b = test_registry();
 
         let (tx_a, rx_a) = channel();
         let (tx_b, rx_b) = channel();
 
-        let id_a = reg_a.register(test_pid(10), dummy_socket_term(), SocketKind::Tcp);
-        let id_b = reg_b.register(test_pid(11), dummy_socket_term(), SocketKind::Tcp);
+        let id_a = reg_a
+            .register(test_pid(&reg_a, 10), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        let id_b = reg_b
+            .register(test_pid(&reg_b, 11), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
 
-        reg_a.arm(id_a, ActiveMode::True, test_pid(10), Some(rx_a));
-        reg_b.arm(id_b, ActiveMode::True, test_pid(11), Some(rx_b));
+        reg_a.arm(id_a, ActiveMode::True, test_pid(&reg_a, 10), Some(rx_a));
+        reg_b.arm(id_b, ActiveMode::True, test_pid(&reg_b, 11), Some(rx_b));
 
         tx_a.send(SocketMessage::Data(b"alpha".to_vec())).unwrap();
         tx_b.send(SocketMessage::Data(b"beta".to_vec())).unwrap();
@@ -1413,6 +1465,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn same_visible_foreign_and_external_owners_are_rejected() {
+        let domain = VmIdentityDomain::new();
+        let reg = SocketDeliveryRegistry::new(domain.clone());
+        let local = domain.mint_pid(21, 4).expect("local owner");
+        let foreign = VmIdentityDomain::new()
+            .mint_pid(21, 4)
+            .expect("foreign owner");
+        let external = Pid::external(local.to_erly());
+
+        assert_eq!(
+            reg.register(foreign.clone(), dummy_socket_term(), SocketKind::Tcp),
+            None
+        );
+        assert_eq!(
+            reg.register(external.clone(), dummy_socket_term(), SocketKind::Tcp),
+            None
+        );
+        assert_eq!(reg.registration_count(), 0);
+
+        let id = reg
+            .register(local.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        assert!(!reg.arm(id, ActiveMode::True, foreign.clone(), None));
+        assert!(!reg.arm(id, ActiveMode::True, external.clone(), None));
+        assert_eq!(reg.active_mode(id), Some(ActiveMode::Passive));
+        assert!(!reg.set_owner(id, foreign));
+        assert!(!reg.set_owner(id, external));
+        assert!(
+            !reg.notify_passive(
+                VmIdentityDomain::new()
+                    .mint_pid(21, 4)
+                    .expect("foreign owner"),
+                dummy_socket_term(),
+                SocketKind::Tcp,
+            )
+        );
+        assert!(reg.drain().is_empty());
+    }
+
+    #[test]
+    fn retained_owner_survives_distribution_activation() {
+        use dreamvm_term::{NodeIdentityReservation, NodeName};
+
+        let domain = VmIdentityDomain::new();
+        let reg = SocketDeliveryRegistry::new(domain.clone());
+        let owner = domain.mint_pid(22, 1).expect("local owner");
+        let (tx, rx) = channel();
+        let id = reg
+            .register(owner.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        assert!(reg.arm(id, ActiveMode::Once, owner.clone(), Some(rx)));
+
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let node = NodeName::parse("sockets@lifecycle.test").unwrap();
+        let mut reservation = NodeIdentityReservation::exact(node.clone(), 19).unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+
+        tx.send(SocketMessage::Data(b"after-activation".to_vec()))
+            .unwrap();
+        let delivered = reg.drain();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].owner, owner);
+        assert_eq!(delivered[0].owner.node_atom().as_str(), node.as_str());
+    }
+
     /// `message_term` builds the active-mode UDP 5-tuple
     /// `{udp, Socket, {A,B,C,D}, Port, Data}` with `Data` shaped by the live
     /// `{mode, _}` flag: a binary in binary mode, a charlist in list mode --
@@ -1425,7 +1545,7 @@ mod tests {
 
         let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4242);
         let mk = |list: bool| PendingDelivery {
-            owner: test_pid(1),
+            owner: standalone_pid(1),
             socket_term: dummy_socket_term(),
             kind: SocketKind::Udp,
             message: SocketMessage::Datagram {
@@ -1491,7 +1611,7 @@ mod tests {
         assert_eq!(chars, b"hi", "list mode delivers the bytes as a charlist");
 
         let with_ancillary = PendingDelivery {
-            owner: test_pid(1),
+            owner: standalone_pid(1),
             socket_term: dummy_socket_term(),
             kind: SocketKind::Udp,
             message: SocketMessage::Datagram {

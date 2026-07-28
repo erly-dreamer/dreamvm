@@ -3,7 +3,7 @@
 use dreamvm_nif::app_env::{AppEnvBootReport, AppEnvKeyStatus, validate_registered_app_env};
 use dreamvm_nif::imports::{ImportBootReport, ImportTargetStatus};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 /// Results from validating the native registrations linked into the final binary.
 #[derive(Debug)]
@@ -46,7 +46,7 @@ pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootRep
 }
 
 fn app_env_status(
-    caller: Option<&erly_symbols::Pid>,
+    caller: Option<&DreamPid>,
     atoms: &dreamvm_atom_table::AtomTable,
     ets: &dreamvm_ets::EtsRegistry,
     app: &str,

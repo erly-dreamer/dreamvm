@@ -2,7 +2,8 @@
 
 use dreamvm_process::PendingWorkLimits;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::Pid;
+use erly_symbols::Atom;
 use tokio::runtime::Handle;
 
 use crate::service_spec::map_typed_boot_error;

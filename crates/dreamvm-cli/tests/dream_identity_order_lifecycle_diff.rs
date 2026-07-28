@@ -7,11 +7,11 @@
 //! them through activation, stop, and same-name restart. Raw runtime pids,
 //! registry owners, node names, and node creations never enter the report.
 //!
-//! The OTP characterization is active. DREAM's dynamic
-//! distribution owner now covers activation, stop/reset, and same-name
-//! restart. The unchanged replay still requires ADR 0040's explicit identity
-//! provenance and collection behavior, so the strict comparison stays
-//! explicitly ignored; `docs/plans/rustler-compatibility.md` owns that gap.
+//! The OTP characterization is active. DREAM's dynamic distribution owner,
+//! flat-map logical view, and ETS topology-preserving ordered set have focused
+//! active lifecycle coverage. The unchanged aggregate replay now reaches DREAM
+//! but times out in the `global`/Mnesia application path, so only that strict
+//! aggregate comparison remains explicitly ignored.
 
 mod support;
 
@@ -302,8 +302,8 @@ fn pinned_otp_29_mutable_identity_ordering_characterization() {
 }
 
 #[test]
-#[ignore = "DREAM replay requires ADR 0040 Internal/External provenance and collection behavior; tracked in docs/plans/rustler-compatibility.md"]
-fn dream_identity_ordering_replay_is_blocked_on_identity_provenance() {
+#[ignore = "aggregate replay times out in the global/Mnesia application path; focused flat-map and ordered-set lifecycle regressions are active"]
+fn dream_identity_ordering_aggregate_replay_requires_global_and_mnesia_support() {
     let otp_root = required_otp_root();
     let script = tempfile("identity-order-lifecycle", ".escript", PROBE);
 

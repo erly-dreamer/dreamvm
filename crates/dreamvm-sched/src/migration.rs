@@ -27,8 +27,6 @@
 use std::sync::Arc;
 
 use crossbeam_deque::Steal;
-use erly_symbols::Pid as ErlPid;
-
 use dreamvm_process::MigratingProcess as LifecycleProcess;
 use dreamvm_resources::cross_sched::MigrationPayload;
 use dreamvm_term::Pid;
@@ -294,7 +292,7 @@ impl StealState {
     /// through `requeue_declined_steal`; a granted request moves both records.
     ///
     /// Returns `None` when the inspected positions yield no candidates.
-    pub fn probe_for_victim(&mut self) -> Option<(usize, Vec<ErlPid>)> {
+    pub fn probe_for_victim(&mut self) -> Option<(usize, Vec<Pid>)> {
         let n = self.n();
         // Bounded probe budget: inspect each sibling at most once. The cursor
         // may point at home, but skipping self must not consume sibling budget.
@@ -336,7 +334,7 @@ impl StealState {
     ///
     /// Returns `None` when this scheduler is not over-full (no push needed) or has
     /// no sibling shorter than itself by the watermark (nowhere beneficial to push).
-    pub fn probe_for_push_target(&mut self) -> Option<(usize, Vec<ErlPid>)> {
+    pub fn probe_for_push_target(&mut self) -> Option<(usize, Vec<Pid>)> {
         let n = self.n();
         let own_depth = lane_depth(&self.stealers[self.home]);
         // Find the shortest sibling (the most beneficial push target).
@@ -381,7 +379,7 @@ fn lane_depth(handles: &StealHandles) -> usize {
 /// checked (so unlike the pull selector there is no per-lane min-backlog
 /// watermark here: the whole-queue imbalance gate already qualified the push).
 /// Returns `None` when every lane is empty (nothing to shed).
-fn select_push_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
+fn select_push_candidates(handles: &StealHandles) -> Option<Vec<Pid>> {
     if let Some(c) = take_push_batch(&handles.normal, |item| item.0.clone()) {
         return Some(c);
     }
@@ -395,12 +393,12 @@ fn select_push_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
 /// [`Stealer`](crossbeam_deque::Stealer) for push rebalancing.
 ///
 /// `extract` maps the lane's item to the pid (the normal lane carries
-/// `(ErlPid, schedule_count)`, the strict lanes a bare `ErlPid`). Returns `None`
+/// `(Pid, schedule_count)`, the strict lanes a bare `Pid`). Returns `None`
 /// when the lane yields nothing (empty or a transient deque race -- stop this pass
 /// and re-check at the next cadence tick rather than spinning).
-fn take_push_batch<T, F>(stealer: &crossbeam_deque::Stealer<T>, extract: F) -> Option<Vec<ErlPid>>
+fn take_push_batch<T, F>(stealer: &crossbeam_deque::Stealer<T>, extract: F) -> Option<Vec<Pid>>
 where
-    F: Fn(&T) -> ErlPid,
+    F: Fn(&T) -> Pid,
 {
     let mut candidates = Vec::new();
     for _ in 0..PUSH_BATCH_CAP {
@@ -423,7 +421,7 @@ where
 /// Lane preference is `normal` -> `high` -> `max` (lowest priority first). A
 /// lane qualifies only if its sampled length exceeds
 /// [`STEAL_MIN_VICTIM_LEN`]. Returns `None` when no lane yields candidates.
-fn select_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
+fn select_candidates(handles: &StealHandles) -> Option<Vec<Pid>> {
     // Lower-priority-first: normal, then high, then max.
     if let Some(c) = steal_from_lane(&handles.normal, |item| item.0.clone()) {
         return Some(c);
@@ -438,13 +436,13 @@ fn select_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
 /// [`Stealer`](crossbeam_deque::Stealer).
 ///
 /// `extract` maps the lane's item type to the pid (the normal lane carries
-/// `(ErlPid, schedule_count)`, the strict lanes carry a bare `ErlPid`). Returns
+/// `(Pid, schedule_count)`, the strict lanes carry a bare `Pid`). Returns
 /// `None` if the lane is at or below the min-backlog watermark; otherwise pops up
 /// to `min(ceil(len/2), STEAL_BATCH_CAP)` items. This removes only run-queue
 /// tokens; the source scheduler still owns the process and task records.
-fn steal_from_lane<T, F>(stealer: &crossbeam_deque::Stealer<T>, extract: F) -> Option<Vec<ErlPid>>
+fn steal_from_lane<T, F>(stealer: &crossbeam_deque::Stealer<T>, extract: F) -> Option<Vec<Pid>>
 where
-    F: Fn(&T) -> ErlPid,
+    F: Fn(&T) -> Pid,
 {
     let len = stealer.len();
     if len <= STEAL_MIN_VICTIM_LEN {
@@ -472,20 +470,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use erly_symbols::Atom;
+    use dreamvm_term::{Pid, VmIdentityDomain};
 
     use super::*;
     use crate::queue::{Priority, PriorityQueue};
 
-    fn make_pid(id: u32) -> ErlPid {
-        ErlPid::new(
-            "nonode@nohost"
-                .parse::<Atom>()
-                .expect("static node name is valid"),
-            id,
-            0,
-            0,
-        )
+    thread_local! {
+        static DOMAIN: VmIdentityDomain = VmIdentityDomain::new();
+    }
+
+    fn make_pid(id: u32) -> Pid {
+        DOMAIN.with(|domain| domain.mint_pid(id, 0).expect("test pid must fit"))
     }
 
     fn state_with_normal_backlog(
@@ -493,9 +488,7 @@ mod tests {
         scheduler_count: usize,
         backlog_home: usize,
     ) -> (StealState, Vec<PriorityQueue>) {
-        let mut queues: Vec<_> = (0..scheduler_count)
-            .map(|_| PriorityQueue::new())
-            .collect();
+        let mut queues: Vec<_> = (0..scheduler_count).map(|_| PriorityQueue::new()).collect();
         for id in 1..=3 {
             queues[backlog_home].enqueue(make_pid(id), Priority::Normal);
         }

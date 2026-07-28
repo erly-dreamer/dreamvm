@@ -36,19 +36,19 @@ use proptest::prelude::*;
 fn make_pid_term(node: &str, id: u32, serial: u32, creation: u32) -> Term {
     let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
     let inner = erly_symbols::Pid::new(node_atom, id, serial, creation);
-    Term::from(Pid::new(inner))
+    Term::from(Pid::external(inner))
 }
 
 fn make_ref_term(node: &str, creation: u32, ids: &[u32]) -> Term {
     let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
     let inner = erly_symbols::Ref::new(node_atom, creation, ids).expect("valid ref");
-    Term::from(Ref::new(inner))
+    Term::from(Ref::external(inner))
 }
 
 fn make_port_term(node: &str, id: u64, creation: u32) -> Term {
     let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
     let inner = erly_symbols::Port::new(node_atom, id, creation);
-    Term::from(Port::new(inner))
+    Term::from(Port::external(inner))
 }
 
 fn make_atom_index(name: &str) -> AtomIndex {

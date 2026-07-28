@@ -557,14 +557,19 @@ fn node_atom() -> Atom {
 fn pid_hashes_id_only() {
     // OTP: c:pid(0, 42, 0) and c:pid(0, 42, 7) both phash2 to 4127019840
     // (full) / 100488000 (masked) -- serial is not hashed.
-    let p_ser0 = Term::pid(Pid::new(node_atom(), 42, 0, 0).into());
-    let p_ser7 = Term::pid(Pid::new(node_atom(), 42, 7, 0).into());
+    let p_ser0 = Term::pid(dreamvm_term::Pid::external(Pid::new(node_atom(), 42, 0, 0)));
+    let p_ser7 = Term::pid(dreamvm_term::Pid::external(Pid::new(node_atom(), 42, 7, 0)));
     assert_eq!(full_hash(&p_ser0), 4127019840);
     assert_eq!(phash2_1(&p_ser0), 100488000);
     // Serial must not change the hash.
     assert_eq!(full_hash(&p_ser7), 4127019840);
 
-    let p_1000 = Term::pid(Pid::new(node_atom(), 1000, 3, 0).into());
+    let p_1000 = Term::pid(dreamvm_term::Pid::external(Pid::new(
+        node_atom(),
+        1000,
+        3,
+        0,
+    )));
     assert_eq!(full_hash(&p_1000), 776224933);
     assert_eq!(phash2_1(&p_1000), 105136293);
 }
@@ -574,7 +579,7 @@ fn ref_hashes_first_id_word_only() {
     // Captured from OTP-29.0.1: a ref with first id word 176016 hashes to
     // 3520065689 (full) / 30404761 (masked). Only ids[0] participates.
     let r = Ref::new(node_atom(), 0, &[176016, 2413297668, 2627827585]).expect("valid ref");
-    let term = Term::reference(r.into());
+    let term = Term::reference(dreamvm_term::Ref::external(r));
     assert_eq!(full_hash(&term), 3520065689);
     assert_eq!(phash2_1(&term), 30404761);
 }
@@ -584,7 +589,7 @@ fn port_hashes_64bit_number() {
     // Captured from OTP-29.0.1: port number 0 hashes to 2167609773 (full) /
     // 20126125 (masked).
     let p = Port::new(node_atom(), 0, 0);
-    let term = Term::port(p.into());
+    let term = Term::port(dreamvm_term::Port::external(p));
     assert_eq!(full_hash(&term), 2167609773);
     assert_eq!(phash2_1(&term), 20126125);
 }

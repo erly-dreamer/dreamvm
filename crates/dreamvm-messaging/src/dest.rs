@@ -2,7 +2,8 @@
 
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_nif::{Encode, OwnedTerm};
-use erly_symbols::{Atom, NodeName, Pid};
+use dreamvm_term::Pid;
+use erly_symbols::{Atom, NodeName};
 
 /// An OTP process destination.
 ///

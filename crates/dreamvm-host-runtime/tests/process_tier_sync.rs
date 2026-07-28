@@ -4,6 +4,8 @@
 //! spawning, registered-name routing, calls and replies, initialization,
 //! timeouts, links, exit propagation, and process-local replies.
 
+mod common;
+
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -42,7 +44,7 @@ fn atom(s: &str) -> Atom {
 
 fn booted_vm() -> SchedulerRuntime {
     #[cfg(feature = "beam")]
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
@@ -50,7 +52,7 @@ fn booted_vm() -> SchedulerRuntime {
 
 fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
     #[cfg(feature = "beam")]
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
     sched.set_max_message_queue_len(cap).unwrap();
@@ -121,9 +123,9 @@ fn install_resolver_fixture(sched: &mut Scheduler, module: &str) {
 }
 
 #[cfg(feature = "beam")]
-fn resolver_name(pid: erly_symbols::Pid) -> OwnedTerm {
+fn resolver_name(pid: DreamPid) -> OwnedTerm {
     OwnedTerm::from_raw(&Term::tuple2(
-        Term::pid(DreamPid::new(pid)),
+        Term::pid(pid),
         Term::atom(atom("resolver_probe")),
     ))
 }
@@ -286,7 +288,7 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
 #[cfg(feature = "beam")]
 #[test]
 fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_resolver_fixture(&mut sched, "global");
     install_resolver_fixture(&mut sched, "fiber_via_registry");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
@@ -616,7 +618,11 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
         .expect("spawn unlink target");
 
     let target_pid = target.pid().clone();
-    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 13, 0, 0);
+    let absent = node
+        .try_assume_pid_scope(erly_symbols::Pid::new(atom(NODE), (1 << 28) - 1 - 13, 0, 0))
+        .expect("the absent PID is valid in this VM's local identity range")
+        .pid()
+        .clone();
     let (armed_tx, armed_rx) = channel();
     let (done_tx, done_rx) = channel();
     let observer = ProcessSpec::fiber(move |fiber| {

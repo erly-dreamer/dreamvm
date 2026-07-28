@@ -31,11 +31,10 @@ use dreamvm_distribution::apply_events_to_table;
 use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
-use erly_symbols::Pid as ErlPid;
 
 /// A fresh table with one parked receiver that holds an active seq_trace token
 /// (label 55), so a PRESERVE-vs-RESET-vs-INSTALL delivery is distinguishable.
-fn table_with_token_holder() -> (ProcessTable, Arc<AtomTable>, ErlPid) {
+fn table_with_token_holder() -> (ProcessTable, Arc<AtomTable>, DreamPid) {
     let at = Arc::new(AtomTable::default());
     let mut table = ProcessTable::new(Arc::clone(&at));
     let pid = table.spawn(SpawnOpts::default());
@@ -52,7 +51,7 @@ fn table_with_token_holder() -> (ProcessTable, Arc<AtomTable>, ErlPid) {
 }
 
 /// The seq_trace token attached to the receiver's head message, consumed.
-fn delivered_token(table: &mut ProcessTable, pid: &ErlPid) -> Option<MsgToken> {
+fn delivered_token(table: &mut ProcessTable, pid: &DreamPid) -> Option<MsgToken> {
     table
         .get_mut(pid)
         .expect("receiver resident")
@@ -62,13 +61,13 @@ fn delivered_token(table: &mut ProcessTable, pid: &ErlPid) -> Option<MsgToken> {
 
 /// A well-formed 5-tuple wire token (`{Flags, Label, Serial, Sender, LastCnt}`)
 /// carrying `label = 77`, the shape a `DOP_SEND_TT` control message embeds.
-fn wire_token(sender: &ErlPid) -> Term {
+fn wire_token(sender: &DreamPid) -> Term {
     let tok = SeqTraceToken {
         label: Term::int(77),
         serial_curr: 3,
         ..Default::default()
     };
-    tok.to_token_tuple(&DreamPid::new(sender.clone()))
+    tok.to_token_tuple(sender)
 }
 
 fn off(term: Term) -> OffHeapTerm {
@@ -84,7 +83,7 @@ fn inbound_tokenless_send_resets_the_receiver_token() {
     let (mut table, at, pid) = table_with_token_holder();
 
     let events = vec![DistEvent::Send {
-        to: DreamPid::new(pid.clone()),
+        to: pid.clone(),
         msg: off(Term::int(1)),
         trace_token: None, // non-`_TT` opcode -> OTP attaches NIL -> RESET
     }];
@@ -109,7 +108,7 @@ fn inbound_tokened_send_installs_the_wire_token() {
     let token_term = wire_token(&pid);
 
     let events = vec![DistEvent::Send {
-        to: DreamPid::new(pid.clone()),
+        to: pid.clone(),
         msg: off(Term::int(2)),
         trace_token: Some(off(token_term)),
     }];
@@ -163,12 +162,14 @@ fn inbound_tokenless_alias_send_resets_the_receiver_token() {
     // Mint a process alias owned by the receiver (the gen_server-reply / Task
     // ref shape); `deliver_external_prio` resolves it and RESETS on the
     // tokenless alias send.
-    let node = table.local_node().clone();
-    let alias = erly_symbols::Ref::new(node, 0, &[9, 0, 0]).expect("valid ref");
+    let alias = table
+        .identity_domain()
+        .mint_ref([9, 0, 0])
+        .expect("valid local alias");
     table.insert_alias(alias.clone(), pid.clone());
 
     let events = vec![DistEvent::AliasSend {
-        alias: dreamvm_term::Ref::new(alias),
+        alias,
         msg: off(Term::int(4)),
         priority: false,
     }];

@@ -2,7 +2,7 @@
 //! `put_map_exact`.
 //!
 //! These are self-contained: each evaluates a source map operand, walks the
-//! sorted-Vec map (the [`Repr::Map`] invariant: entries sorted by key), and
+//! compact flat map, and
 //! either advances, branches to `fail`, or -- when `fail` is
 //! [`Label::NO_FAIL`] -- returns an exception directly as `Err`. None of them
 //! route through the `raise_exc!` catch/try machinery or mutate the loop's
@@ -16,6 +16,24 @@ use smallvec::SmallVec;
 use crate::{
     InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
 };
+
+/// Find one flat-map key without assuming its stored order is still current.
+///
+/// The binary-search arm keeps the common path logarithmic, but validates the
+/// candidate with BEAM exact equality. A miss falls back to an exact-equality
+/// scan, bounded by the 32-entry flat-map limit, because existing order can
+/// become stale when a retained internal identity changes its visible node
+/// incarnation. VM authority is validated at ingress and routing seams, not by
+/// map-key equality.
+#[inline]
+fn flat_map_position(entries: &[(Term, Term)], key: &Term) -> Option<usize> {
+    if let Ok(index) = entries.binary_search_by(|(candidate, _)| candidate.cmp(key))
+        && &entries[index].0 == key
+    {
+        return Some(index);
+    }
+    entries.iter().position(|(candidate, _)| candidate == key)
+}
 
 /// get_map_elements {fail, src, pairs} -- bulk map lookup with all-or-nothing
 /// binding. Each `(key, dst)` is resolved; if any key is absent the whole op
@@ -31,7 +49,8 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
     let map_val = eval_operand(src, process)?;
     match map_val.view() {
         ReprView::Map(sm) => {
-            // Small map (<=32 entries): sorted Vec -- binary_search is O(log n).
+            // Flat map (<=32 entries): binary fast path with a bounded exact
+            // fallback for lifecycle-stale ordering.
             let entries = sm.as_slice();
             // Single-key fast path -- the dominant `#{K := V} = Map` shape. With
             // one binding there is nothing to defer for the all-or-nothing rule,
@@ -39,7 +58,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
             // small malloc per map-match, ~13-20 ns on the term_alloc meter).
             if let [(key_op, dst)] = pairs {
                 let key = eval_operand(key_op, process)?;
-                if let Ok(idx) = entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+                if let Some(idx) = flat_map_position(entries, &key) {
                     let val = entries[idx].1.clone();
                     store_register(*dst, val, process)?;
                     process.ip += 1;
@@ -58,10 +77,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
             // register file). The buffer is stack-inline for the common narrow
             // match, so no per-call `Vec` malloc.
             return get_map_elements_commit(process, module, fail, pairs, &map_val, |key| {
-                entries
-                    .binary_search_by(|(k, _)| k.cmp(key))
-                    .ok()
-                    .map(|idx| entries[idx].1.clone())
+                flat_map_position(entries, key).map(|idx| entries[idx].1.clone())
             });
         }
         ReprView::HamtMap(hamt) => {
@@ -160,12 +176,13 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
     let map_val = eval_operand(src, process)?;
     match map_val.view() {
         ReprView::Map(sm) => {
-            // Small map: sorted Vec -- binary_search is O(log n) per key.
+            // Flat map: validate the binary candidate by equality and fall
+            // back to the bounded exact scan when stored order is stale.
             let entries = sm.as_slice();
             let mut all_found = true;
             for key_op in keys {
                 let key = eval_operand(key_op, process)?;
-                if entries.binary_search_by(|(k, _)| k.cmp(&key)).is_err() {
+                if flat_map_position(entries, &key).is_none() {
                     all_found = false;
                     break;
                 }
@@ -232,20 +249,27 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
     let src_val = eval_operand(src, process)?;
     match src_val.view() {
         ReprView::Map(sm) => {
-            // Small map: sorted Vec -- maintain sort invariant via
-            // binary_search + insert/update in place.
+            // Preserve the stored position of an existing key. A retained
+            // identity can make the flat map's visible order stale after a
+            // node-incarnation change, and OTP preserves that enumeration.
             let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
-                match merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
-                    Ok(idx) => merged[idx].1 = v,
-                    Err(idx) => merged.insert(idx, (k, v)),
+                match flat_map_position(&merged, &k) {
+                    Some(idx) => merged[idx].1 = v,
+                    None => {
+                        // Absence is known only after the exact fallback. Insert
+                        // against current order without moving existing keys.
+                        let idx = merged
+                            .iter()
+                            .position(|(candidate, _)| candidate > &k)
+                            .unwrap_or(merged.len());
+                        merged.insert(idx, (k, v));
+                    }
                 }
             }
-            // SAFETY: binary_search_by + insert into a pre-sorted Vec preserves
-            // strict ascending key order; no duplicate keys are introduced.
-            let new_map = Term::map_from_sorted_unchecked(merged);
+            let new_map = Term::map_from_preserved_pairs(merged);
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
@@ -313,16 +337,17 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
     let src_val = eval_operand(src, process)?;
     match src_val.view() {
         ReprView::Map(sm) => {
-            // Small map: validate all keys exist first (no partial writes), then
-            // update in sorted-Vec order.
+            // Validate all keys against the original map first (no partial
+            // writes), retaining exact positions so update preserves stored
+            // enumeration even when visible ordering is lifecycle-stale.
             let entries = sm.as_slice().to_vec();
-            let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
+            let mut resolved: Vec<(usize, Term)> = Vec::with_capacity(pairs.len());
             let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
-                if entries.binary_search_by(|(ek, _)| ek.cmp(&k)).is_ok() {
-                    resolved.push((k, v));
+                if let Some(index) = flat_map_position(&entries, &k) {
+                    resolved.push((index, v));
                 } else {
                     missing_key = Some(k);
                     break;
@@ -340,15 +365,10 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             } else {
                 let mut merged: Vec<(Term, Term)> = entries;
-                for (k, v) in resolved {
-                    if let Ok(idx) = merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
-                        merged[idx].1 = v;
-                    }
+                for (index, value) in resolved {
+                    merged[index].1 = value;
                 }
-                // SAFETY: put_map_exact replaces existing values only (never
-                // inserts new keys), so in-place updates to a pre-sorted Vec
-                // preserve strict ascending key order.
-                let new_map = Term::map_from_sorted_unchecked(merged);
+                let new_map = Term::map_from_preserved_pairs(merged);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
             }
@@ -433,7 +453,9 @@ mod tests {
     }
 
     use crate::Process;
-    use crate::dispatch::maps::{get_map_elements, has_map_fields, put_map_assoc, put_map_exact};
+    use crate::dispatch::maps::{
+        flat_map_position, get_map_elements, has_map_fields, put_map_assoc, put_map_exact,
+    };
 
     /// Build a minimal `DreamModule` with no instructions and no label offsets.
     /// Sufficient for the happy-path tests (which never call `resolve_label`).
@@ -445,9 +467,9 @@ mod tests {
 
     /// Build a bare `Process` with X-registers initialised to `Nil`.
     fn make_proc() -> Process {
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let inner = erly_symbols::Pid::new(node, 0, 0, 0);
-        let pid = dreamvm_term::Pid::new(inner);
+        let pid = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(0, 0)
+            .expect("test pid");
         Process::new(pid)
     }
 
@@ -465,6 +487,23 @@ mod tests {
             matches!(t.view(), ReprView::HamtMap(_)),
             "expected HamtMap, got {:?}",
             t
+        );
+    }
+
+    #[test]
+    fn flat_lookup_uses_beam_equality_across_domains() {
+        let first = dreamvm_term::VmIdentityDomain::new();
+        let second = dreamvm_term::VmIdentityDomain::new();
+        let first_pid = Term::pid(first.mint_pid(7, 0).expect("first test pid"));
+        let second_pid = Term::pid(second.mint_pid(7, 0).expect("second test pid"));
+        assert_eq!(first_pid.cmp(&second_pid), std::cmp::Ordering::Equal);
+        assert_eq!(first_pid, second_pid);
+
+        let entries = vec![(first_pid, Term::int(1))];
+        assert_eq!(
+            flat_map_position(&entries, &second_pid),
+            Some(0),
+            "map lookup follows BEAM exact equality, not VM routing authority"
         );
     }
 

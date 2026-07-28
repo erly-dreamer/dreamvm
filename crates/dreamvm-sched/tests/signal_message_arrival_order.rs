@@ -209,7 +209,7 @@ fn make_scheduler() -> Scheduler {
 }
 
 /// Run slots until `pid` exits; return its `X[0]` return value.
-fn run_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid) -> Term {
+fn run_until_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid) -> Term {
     for _ in 0..64 {
         match sched.run_one() {
             RunResult::Exited(ref p, _, ref value) if p == pid => return value.clone(),

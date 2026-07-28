@@ -74,7 +74,7 @@ use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_file_host_core::{FileHostConfig, FileRoot};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::Atom;
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -115,7 +115,7 @@ fn runtime() -> Runtime {
 
 /// Park `pid` (status `Waiting`) so the scheduler does not try to run it as
 /// bytecode (it has none) while it waits for device replies.
-fn park(sched: &mut Scheduler, pid: &ErlPid) {
+fn park(sched: &mut Scheduler, pid: &DreamPid) {
     sched
         .process_table_mut()
         .get_mut(pid)
@@ -124,13 +124,13 @@ fn park(sched: &mut Scheduler, pid: &ErlPid) {
 }
 
 /// `{Mref, {ok, DevicePid}}` -> the device pid.
-fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> ErlPid {
+fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &DreamRef) -> DreamPid {
     let ReprView::Tuple(pair) = reply.view() else {
         panic!("open reply must be a 2-tuple {{Mref, Reply}}, got {reply:?}");
     };
     assert_eq!(pair.len(), 2, "open reply tuple arity: {pair:?}");
     match pair[0].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), expect_mref, "open reply tag must be the Mref"),
+        ReprView::Ref(r) => assert_eq!(r, expect_mref, "open reply tag must be the Mref"),
         other => panic!("open reply tag must be the Mref, got {other:?}"),
     }
     match pair[1].view() {
@@ -141,7 +141,7 @@ fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> ErlPid {
                 ok[0]
             );
             match ok[1].view() {
-                ReprView::Pid(p) => p.inner().clone(),
+                ReprView::Pid(p) => p.clone(),
                 other => panic!("open reply pid slot must be a Pid, got {other:?}"),
             }
         }
@@ -153,7 +153,7 @@ fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> ErlPid {
 /// short sleep between slots lets the concurrent tokio device-drive task make
 /// progress; the budget covers the get_until apply round-trip (transient spawn +
 /// run + result route + resume).
-fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> Option<DreamTerm> {
+fn poll_for_reply(sched: &mut Scheduler, caller: &DreamPid, tries: usize) -> Option<DreamTerm> {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched
@@ -176,7 +176,7 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> Optio
 }
 
 /// `{io_reply, ReplyAs, Reply}` -> the `Reply` term.
-fn io_reply_payload(reply: &DreamTerm, expect_reply_as: &ErlRef) -> DreamTerm {
+fn io_reply_payload(reply: &DreamTerm, expect_reply_as: &DreamRef) -> DreamTerm {
     let ReprView::Tuple(t) = reply.view() else {
         panic!("io_reply must be a 3-tuple, got {reply:?}");
     };
@@ -188,8 +188,7 @@ fn io_reply_payload(reply: &DreamTerm, expect_reply_as: &ErlRef) -> DreamTerm {
     );
     match t[1].view() {
         ReprView::Ref(r) => assert_eq!(
-            r.inner(),
-            expect_reply_as,
+            r, expect_reply_as,
             "io_reply ReplyAs must echo the request tag"
         ),
         other => panic!("io_reply ReplyAs must be the ref, got {other:?}"),
@@ -212,8 +211,22 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
     std::fs::write(dir.path().join("terms.consult"), b"{alpha,1}.\n{beta,2}.\n")
         .expect("seed terms.consult");
 
-    let mut sched =
-        Scheduler::with_node(AtomTable::default(), dreamvm::build_bif_table(), Some(NODE));
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let incarnation = sched
+        .process_table()
+        .identity_domain()
+        .begin_distribution_incarnation()
+        .expect("reserve test distribution incarnation");
+    let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+        erly_symbols::NodeName::parse(NODE).expect("valid test node"),
+        0,
+    )
+    .expect("reserve exact test identity");
+    sched
+        .process_table()
+        .identity_domain()
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("activate test distribution identity");
     // The transient get_until applier autoloads `io_lib` / `erl_scan` off the
     // code path; without the stdlib ebin the apply is `undef`.
     for ebin in &ebins {
@@ -238,15 +251,24 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
 
     // The caller process: parks on the open reply and the io_reply.
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller = sched
+        .process_table()
+        .resident_pid(&caller_pid)
+        .expect("caller remains resident");
     park(&mut sched, &caller_pid);
 
     // ---- Open the file through the native host -> a device pid -------------
-    let open_mref = ErlRef::new(atom(NODE), 0, &[1, 0, 0]).expect("3-word ref");
+    let open_mref = sched
+        .process_table()
+        .identity_domain()
+        .mint_ref([1, 0, 0])
+        .expect("3-word ref");
+    let open_mref_key = open_mref.clone();
     let open_envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(DreamPid::new(caller_pid.clone())),
-            DreamTerm::reference(DreamRef::new(open_mref.clone())),
+            DreamTerm::pid(caller.clone()),
+            DreamTerm::reference(open_mref),
         ]),
         DreamTerm::tuple(vec![
             atom_term("open"),
@@ -262,7 +284,7 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
     );
     let open_reply =
         poll_for_reply(&mut sched, &caller_pid, 400).expect("open reply must reach the caller");
-    let device_pid = extract_open_ok_pid(&open_reply, &open_mref);
+    let device_pid = extract_open_ok_pid(&open_reply, &open_mref_key);
     assert!(
         sched.process_table().owns(&device_pid),
         "the device pid must have a live ProcessTable mailbox slot"
@@ -270,12 +292,17 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
 
     // ---- Drive one get_until ----------------------------------------------
     park(&mut sched, &caller_pid);
-    let reply_as = ErlRef::new(atom(NODE), 0, &[2, 0, 0]).expect("3-word ref");
+    let reply_as = sched
+        .process_table()
+        .identity_domain()
+        .mint_ref([2, 0, 0])
+        .expect("3-word ref");
+    let reply_as_key = reply_as.clone();
     // {io_request, From, ReplyAs, {get_until, unicode, '', Mod, Func, Xtra}}
     let get_until_req = DreamTerm::tuple(vec![
         atom_term("io_request"),
-        DreamTerm::pid(DreamPid::new(caller_pid.clone())),
-        DreamTerm::reference(DreamRef::new(reply_as.clone())),
+        DreamTerm::pid(caller),
+        DreamTerm::reference(reply_as),
         DreamTerm::tuple(vec![
             atom_term("get_until"),
             atom_term("unicode"),
@@ -292,7 +319,7 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
 
     let reply = poll_for_reply(&mut sched, &caller_pid, 2000)
         .expect("get_until io_reply must reach the caller (the VM-apply trampoline must resume)");
-    Some(io_reply_payload(&reply, &reply_as))
+    Some(io_reply_payload(&reply, &reply_as_key))
 }
 
 /// Assert `payload` is the OTP-29 `io_lib:get_until/4` result for the first term

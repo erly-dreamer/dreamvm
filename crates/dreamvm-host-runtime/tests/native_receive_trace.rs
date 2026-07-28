@@ -8,6 +8,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use std::process::Command;
@@ -23,7 +25,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -34,7 +36,7 @@ fn atom(name: &str) -> Atom {
 }
 
 fn pid_term(handle: &ProcessHandle) -> Term {
-    Term::pid(DreamPid::new(handle.pid().clone()))
+    Term::pid(handle.pid().clone())
 }
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -46,7 +48,8 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 fn scheduler_with_trace_fixture() -> Scheduler {
-    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler =
+        common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
         .expect("parse trace_events fixture");
     let module: DreamModule = lower(
@@ -140,7 +143,7 @@ fn assert_receive_events(
             .unwrap_or_else(|| panic!("trace event must be a tuple, got {event:?}"));
         assert_eq!(top.len(), 4, "receive trace event is a 4-tuple");
         assert!(matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"));
-        assert!(matches!(top[1].view(), ReprView::Pid(p) if p.inner() == target.pid()));
+        assert!(matches!(top[1].view(), ReprView::Pid(p) if p == target.pid()));
         assert!(matches!(top[2].view(), ReprView::Atom(a) if a.atom().as_str() == "receive"));
 
         let call = top[3]
@@ -234,7 +237,7 @@ fn context_reply_uses_the_native_process_as_trace_sender() {
         .unwrap_or_else(|| panic!("send trace event must be a tuple, got {event:?}"));
     assert_eq!(fields.len(), 5);
     assert!(matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"));
-    assert!(matches!(fields[1].view(), ReprView::Pid(p) if p.inner() == target.pid()));
+    assert!(matches!(fields[1].view(), ReprView::Pid(p) if p == target.pid()));
     assert!(matches!(fields[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"));
     let reply_message = fields[3]
         .as_tuple()
@@ -337,7 +340,9 @@ fn native_gen_server_emits_receive_events_in_enqueue_order() {
     let vm = SchedulerRuntime::spawn_with_handle(scheduler, runtime.handle().clone())
         .expect("scheduler runtime starts");
     let node = vm.node().clone();
-    let target = node.assume_pid_scope(target);
+    let target = node
+        .try_assume_pid_scope(target.to_erly())
+        .expect("spawned target PID belongs to this VM");
     let (tracer, trace_rx) = spawn_trace_sink(&node);
     enable_receive_trace(&node, &target, &tracer);
     exercise_traced_target(target, trace_rx);

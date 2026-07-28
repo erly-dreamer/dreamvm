@@ -1562,7 +1562,15 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
         },
         SpawnOpts::default(),
     );
-    let initial: HashSet<_> = schedulers[0].process_table().iter_pids().collect();
+    let identity_domain = schedulers[0].vm_identity_domain().clone();
+    let initial: HashSet<(u32, u32)> = schedulers[0]
+        .process_table()
+        .iter_pids()
+        .map(|pid| {
+            pid.local_parts(&identity_domain)
+                .expect("an initial process belongs to this VM")
+        })
+        .collect();
 
     for _ in 0..100 {
         if matches!(schedulers[0].run_one(), RunResult::Waiting(pid) if pid == caller) {
@@ -1576,10 +1584,10 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
         // queued code operation nor steal the scheduler-local hook runner.
         let _ = schedulers[1].run_one();
         let _ = schedulers[0].run_one();
-        runner = schedulers[0]
-            .process_table()
-            .iter_pids()
-            .find(|pid| !initial.contains(pid));
+        runner = schedulers[0].process_table().iter_pids().find(|pid| {
+            pid.local_parts(&identity_domain)
+                .is_some_and(|key| !initial.contains(&key))
+        });
         if runner.is_some() {
             break;
         }

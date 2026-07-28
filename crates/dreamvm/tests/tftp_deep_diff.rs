@@ -197,7 +197,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// UDP completions land promptly; generous wall-clock bound (the 1368-block
 /// transfer is large) so a genuine hang still surfaces as a failure rather than
 /// spinning forever.
-fn drive_to_exit_timed(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         match sched.run_one() {

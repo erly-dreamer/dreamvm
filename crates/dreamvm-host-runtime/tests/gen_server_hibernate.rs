@@ -17,6 +17,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use dreamvm_host_runtime::ServiceContext as SvcCtx;
 
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
@@ -37,12 +39,10 @@ use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::Atom;
 use tokio::runtime::Runtime;
-
-const NODE: &str = "dream@127.0.0.1";
 
 /// Fires when the working set's cache is dropped. The ONLY honest way to ask
 /// "did hibernate really free it" -- a callback cannot be trusted to report on
@@ -157,7 +157,7 @@ impl Hibernate for Cached {
 
 // Scheduler-level call helpers.
 
-fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
+fn spawn_caller(sched: &mut Scheduler) -> DreamPid {
     sched.process_table_mut().spawn(SpawnOpts::default())
 }
 
@@ -165,16 +165,16 @@ fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
 /// `gen_server:call` emits.
 fn send_gen_call(
     sched: &mut Scheduler,
-    server: &ErlPid,
-    caller: &ErlPid,
-    mref: &ErlRef,
+    server: &DreamPid,
+    caller: &DreamPid,
+    mref: &DreamRef,
     request: DreamTerm,
 ) {
     let call = DreamTerm::tuple(vec![
         DreamTerm::atom_indexed(AtomIndex::pack(atom("$gen_call"), 0, 0)),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller.clone()),
+            DreamTerm::reference(mref.clone()),
         ]),
         request,
     ]);
@@ -186,8 +186,8 @@ fn send_gen_call(
 
 fn poll_for_reply(
     sched: &mut Scheduler,
-    caller: &ErlPid,
-    mref: &ErlRef,
+    caller: &DreamPid,
+    mref: &DreamRef,
     tries: usize,
 ) -> DreamTerm {
     for _ in 0..tries {
@@ -198,7 +198,7 @@ fn poll_for_reply(
             .expect("caller alive");
         if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
             matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == mref))
+                && matches!(p[0].view(), ReprView::Ref(r) if r == mref))
         }) {
             let ReprView::Tuple(pair) = msg.view() else {
                 unreachable!("matched a 2-tuple")
@@ -210,7 +210,7 @@ fn poll_for_reply(
     panic!("reply never reached the caller within {tries} slots");
 }
 
-fn call_int(sched: &mut Scheduler, server: &ErlPid, request: &str, seq: u32) -> i64 {
+fn call_int(sched: &mut Scheduler, server: &DreamPid, request: &str, seq: u32) -> i64 {
     call_term_int(
         sched,
         server,
@@ -219,9 +219,13 @@ fn call_int(sched: &mut Scheduler, server: &ErlPid, request: &str, seq: u32) -> 
     )
 }
 
-fn call_term_int(sched: &mut Scheduler, server: &ErlPid, request: DreamTerm, seq: u32) -> i64 {
+fn call_term_int(sched: &mut Scheduler, server: &DreamPid, request: DreamTerm, seq: u32) -> i64 {
     let caller = spawn_caller(sched);
-    let mref = ErlRef::new(atom(NODE), 0, &[seq, 0, 0]).expect("ref");
+    let mref = sched
+        .process_table()
+        .identity_domain()
+        .mint_ref([seq, 0, 0])
+        .expect("valid test ref");
     send_gen_call(sched, server, &caller, &mref, request);
     match poll_for_reply(sched, &caller, &mref, 400).view() {
         ReprView::Int(n) => n,

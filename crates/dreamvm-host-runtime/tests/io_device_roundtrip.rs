@@ -21,6 +21,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,8 +32,8 @@ use dreamvm_host_runtime::{IoRequest, IoSink, SubstrateWiring, SupervisedIoHost}
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term as DreamTerm};
+use erly_symbols::Atom;
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -74,7 +76,7 @@ impl IoSink for CaptureSink {
 #[test]
 fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // (1) Spawn the supervisor RustProcess to get the pid group_leader resolves
     //     to (the device pid).
@@ -125,14 +127,18 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
     // {io_request, CallerPid, MRef, {put_chars, unicode, "Ahoy"}} -- exactly what
     // io:put_chars sends to a process's group leader (io.erl::io_request, the
     // chars rendered as a charlist of codepoints).
-    let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
+    let mref = sched
+        .process_table()
+        .identity_domain()
+        .mint_ref([7, 0, 0])
+        .expect("valid test ref");
     let chars = "Ahoy".chars().rev().fold(DreamTerm::nil(), |tail, c| {
         DreamTerm::cons(DreamTerm::int(c as i64), tail)
     });
     let request = DreamTerm::tuple(vec![
         atom_term("io_request"),
-        DreamTerm::pid(dreamvm_term::Pid::new(caller_pid.clone())),
-        DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+        DreamTerm::pid(caller_pid.clone()),
+        DreamTerm::reference(mref.clone()),
         DreamTerm::tuple(vec![atom_term("put_chars"), atom_term("unicode"), chars]),
     ]);
     assert!(
@@ -162,7 +168,7 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         els[0]
     );
     match els[1].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), &mref, "io_reply tag must be the caller's MRef"),
+        ReprView::Ref(r) => assert_eq!(r, &mref, "io_reply tag must be the caller's MRef"),
         other => panic!("io_reply MRef must be the caller's ref, got {other:?}"),
     }
     assert!(
@@ -181,7 +187,7 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
 }
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning it.
-fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &DreamPid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched

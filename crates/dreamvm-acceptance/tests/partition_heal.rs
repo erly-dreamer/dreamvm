@@ -47,8 +47,8 @@ use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::ReprView;
-use erly_symbols::{NodeName, Pid as ErlPid};
+use dreamvm_term::{Pid as DreamPid, ReprView};
+use erly_symbols::NodeName;
 
 use harness::{EpmdGuard, epmd_available};
 
@@ -72,16 +72,23 @@ impl MeshNode {
     async fn start(name: &str, epmd_addr: SocketAddr, cert: &Path, key: &Path, ca: &Path) -> Self {
         let atoms = Arc::new(AtomTable::default());
         let proc_table = ProcessTable::new(Arc::clone(&atoms));
+        let identity_domain = proc_table.identity_domain().clone();
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = NodeName::parse(name).expect("valid node name");
-        let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
-            .expect("valid node name")
-            .with_visibility(true)
-            .with_tls(tls);
+        let mut node = DreamNode::with_epmd_in_domain(
+            name.clone(),
+            COOKIE,
+            Arc::clone(&atoms),
+            epmd_addr,
+            identity_domain.clone(),
+        )
+        .expect("valid node name")
+        .with_visibility(true)
+        .with_tls(tls);
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("mesh node must listen + register with EPMD");
-        let (dist_tx, dist_rx) = DistInbox::new();
+        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
         Self {
             node,
             proc_table,
@@ -93,12 +100,12 @@ impl MeshNode {
     }
 
     /// Spawn a process and return its pid.
-    fn spawn(&mut self) -> ErlPid {
+    fn spawn(&mut self) -> DreamPid {
         self.proc_table.spawn(SpawnOpts::default())
     }
 
     /// Peek at the mailbox of a pid.
-    fn mailbox_of(&self, pid: &ErlPid) -> Vec<dreamvm_term::Term> {
+    fn mailbox_of(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
         self.proc_table
             .get(pid)
             .map(|p| p.inbox.peek_all())

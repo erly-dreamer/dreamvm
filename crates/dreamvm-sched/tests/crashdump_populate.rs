@@ -89,7 +89,7 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
     panic!("factorial did not exit in 2000 slots")
 }
 
-fn scheduler_with_parked_task() -> (Scheduler, erly_symbols::Pid) {
+fn scheduler_with_parked_task() -> (Scheduler, dreamvm_term::Pid) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
     let atom_table = AtomTable::default();

@@ -76,9 +76,9 @@ where
         });
         let counter = dreamvm_term::next_ref_counter();
         let words = dreamvm_term::magic_ref_counter_words(counter);
-        let reference = erly_symbols::Ref::new(capability.local_node().clone(), 0, &words)
-            .expect("three reference words are always valid");
-        let reference = dreamvm_term::Ref::new(reference);
+        let reference = capability
+            .mint_magic_ref(words)
+            .unwrap_or_else(|error| panic!("rustler::ResourceArc allocation failed: {error}"));
         let allocation = if let Some(callback_gate) = capability.callback_allocation_gate() {
             NativeResourceArc::new_from_callback(data, lease, callback_gate, reference)
         } else {
@@ -211,7 +211,7 @@ where
             );
         }
         self.allocation
-            .monitor_process(pid.0.clone(), &pid.1)
+            .monitor_process(&pid.0)
             .map(Monitor::from_native)
     }
 
@@ -440,7 +440,7 @@ mod tests {
     }
 
     struct MonitorLiveness {
-        live: Mutex<HashSet<erly_symbols::Pid>>,
+        live: Mutex<HashSet<dreamvm_term::Pid>>,
         domain: Mutex<Option<Weak<NativeResourceDomain>>>,
     }
 
@@ -452,11 +452,11 @@ mod tests {
             }
         }
 
-        fn insert(&self, pid: erly_symbols::Pid) {
+        fn insert(&self, pid: dreamvm_term::Pid) {
             self.live.lock().unwrap().insert(pid);
         }
 
-        fn exit(&self, pid: &erly_symbols::Pid) {
+        fn exit(&self, pid: &dreamvm_term::Pid) {
             if !self.live.lock().unwrap().remove(pid) {
                 return;
             }
@@ -468,7 +468,7 @@ mod tests {
     }
 
     impl dreamvm_resources::NativeResourceProcessLiveness for MonitorLiveness {
-        fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+        fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
             self.live.lock().unwrap().contains(pid)
         }
 
@@ -479,14 +479,17 @@ mod tests {
 
     struct MonitorCallbackEnv {
         atoms: dreamvm_atom_table::AtomTable,
+        identity_domain: dreamvm_term::VmIdentityDomain,
         pid_domain: dreamvm_bif_traits::LocalPidDomain,
         node: erly_symbols::Atom,
         liveness: Arc<MonitorLiveness>,
     }
 
     impl dreamvm_bif_traits::NifReferenceMint for MonitorCallbackEnv {
-        fn make_ref(&mut self) -> erly_symbols::Ref {
-            erly_symbols::Ref::new(self.node.clone(), 0, &[91, 0, 0]).unwrap()
+        fn make_ref(&mut self) -> dreamvm_term::Ref {
+            self.identity_domain
+                .mint_ref([91, 0, 0])
+                .expect("callback test reference")
         }
     }
 
@@ -507,6 +510,10 @@ mod tests {
 
         fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
             self.pid_domain.clone()
+        }
+
+        fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
+            self.identity_domain.clone()
         }
 
         fn intern_atom(&mut self, name: &str) -> Result<RawTerm, dreamvm_error::Exception> {
@@ -532,19 +539,19 @@ mod tests {
                 .map(|atom| atom.atom().clone())
         }
 
-        fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
-            (pid.node() == &self.node).then(|| pid.clone())
+        fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+            self.pid_domain.contains(pid).then(|| pid.clone())
         }
 
-        fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+        fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
             self.liveness.is_process_alive(pid)
         }
 
-        fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
             None
         }
 
-        fn nif_send(&mut self, _target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
+        fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
             false
         }
     }
@@ -553,6 +560,7 @@ mod tests {
         domain: Arc<NativeResourceDomain>,
         _scheduler: dreamvm_resources::NativeResourceSchedulerLease,
         liveness: Arc<MonitorLiveness>,
+        identity_domain: dreamvm_term::VmIdentityDomain,
         pid_domain: dreamvm_bif_traits::LocalPidDomain,
         node: erly_symbols::Atom,
         set: Arc<NativeResourceSet>,
@@ -561,16 +569,18 @@ mod tests {
 
     impl MonitorHarness {
         fn new(module: &'static str) -> Self {
-            Self::new_in_identity(module, dreamvm_bif_traits::LocalPidDomain::new())
+            Self::new_in_identity(module, dreamvm_term::VmIdentityDomain::new())
         }
 
         fn new_in_identity(
             module: &'static str,
-            pid_domain: dreamvm_bif_traits::LocalPidDomain,
+            identity_domain: dreamvm_term::VmIdentityDomain,
         ) -> Self {
+            let pid_domain =
+                dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone());
             let domain = Arc::new(NativeResourceDomain::new());
             let liveness = Arc::new(MonitorLiveness::new());
-            let node = erly_symbols::Atom::known("resource-monitors@localhost");
+            let node = identity_domain.wire_identity().atom().clone();
             domain.bind_process_liveness(pid_domain.clone(), Arc::clone(&liveness));
             let scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
             let mut transaction = NativeResourceTransaction::new(module, "resource-tests");
@@ -586,11 +596,16 @@ mod tests {
             );
             set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
                 .unwrap();
-            let call = LoadedResourceCallCapability::new(module, Arc::clone(&set), node.clone());
+            let call = LoadedResourceCallCapability::new(
+                module,
+                Arc::clone(&set),
+                identity_domain.clone(),
+            );
             Self {
                 domain,
                 _scheduler: scheduler,
                 liveness,
+                identity_domain,
                 pid_domain,
                 node,
                 set,
@@ -600,7 +615,9 @@ mod tests {
 
         fn pid(&self, id: u32) -> LocalPid {
             LocalPid::bound(
-                erly_symbols::Pid::new(self.node.clone(), id, 0, 0),
+                self.identity_domain
+                    .mint_pid(id, 0)
+                    .expect("resource monitor target id is in range"),
                 self.pid_domain.clone(),
             )
         }
@@ -627,6 +644,7 @@ mod tests {
             self.domain.drain_finalizers(
                 &mut MonitorCallbackEnv {
                     atoms: dreamvm_atom_table::AtomTable::new(64),
+                    identity_domain: self.identity_domain.clone(),
                     pid_domain: self.pid_domain.clone(),
                     node: self.node.clone(),
                     liveness: Arc::clone(&self.liveness),
@@ -674,11 +692,7 @@ mod tests {
         module: &'static str,
         resources: Arc<NativeResourceSet>,
     ) -> LoadedResourceCallCapability {
-        LoadedResourceCallCapability::new(
-            module,
-            resources,
-            erly_symbols::Atom::known("resource-tests@localhost"),
-        )
+        LoadedResourceCallCapability::new(module, resources, dreamvm_term::VmIdentityDomain::new())
     }
 
     fn encode<T: Resource>(
@@ -761,7 +775,7 @@ mod tests {
                 value: AtomicUsize::new(11),
             })
         });
-        let resource_ids = resource.allocation.reference().inner().ids();
+        let resource_ids = resource.allocation.reference().ids();
         assert_eq!(resource_ids.len(), 3);
         assert_ne!(
             resource_ids[1] & (1 << 17),
@@ -853,8 +867,9 @@ mod tests {
             bound_set::<Counter>(&domain, "resource_mod", "counter"),
         );
         let node = erly_symbols::Atom::known("resource-tests@localhost");
-        let reference =
-            dreamvm_term::Ref::new(erly_symbols::Ref::new(node.clone(), 0, &[1, 2, 3]).unwrap());
+        let reference = dreamvm_term::Ref::external(
+            erly_symbols::Ref::new(node.clone(), 0, &[1, 2, 3]).unwrap(),
+        );
         let ordinary = RawTerm::reference(reference.clone());
         let unrelated = RawTerm::magic_reference(reference, MagicPayload::new(Arc::new(Unrelated)));
         let legacy = RawTerm::resource(dreamvm_term::ResourceRef::from_erased(
@@ -1287,7 +1302,7 @@ mod tests {
 
     #[test]
     fn independent_resource_domains_in_one_vm_cannot_collide_monitor_tokens() {
-        let identity = dreamvm_bif_traits::LocalPidDomain::new();
+        let identity = dreamvm_term::VmIdentityDomain::new();
         let first = MonitorHarness::new_in_identity("monitor_domain_first", identity.clone());
         let second = MonitorHarness::new_in_identity("monitor_domain_second", identity);
         let first_target = first.pid(49);

@@ -22,7 +22,14 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
+use erly_symbols::Atom;
 
 const PROFILER_SCHED: usize = 0;
 const WORKER_SCHED: usize = 1;
@@ -52,13 +59,13 @@ fn profile_options() -> Term {
     )
 }
 
-fn is_worker_profile(message: &Term, worker: &ErlPid) -> bool {
+fn is_worker_profile(message: &Term, worker: &DreamPid) -> bool {
     let ReprView::Tuple(elements) = message.view() else {
         return false;
     };
     elements.len() == 5
         && matches!(elements[0].view(), ReprView::Atom(a) if a.atom().as_str() == "profile")
-        && matches!(elements[1].view(), ReprView::Pid(p) if p.inner() == worker)
+        && matches!(elements[1].view(), ReprView::Pid(p) if p == worker)
 }
 
 fn is_sibling_scheduler_profile(message: &Term) -> bool {
@@ -78,17 +85,18 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     let profiler_module = lower_fixture("node_eval_probe", &atoms, &bifs);
     let worker_module = lower_fixture("fairness_balanced", &atoms, &bifs);
 
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(atoms, bifs);
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&PROFILER_SCHED)
         }),
     );
@@ -106,10 +114,10 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         },
         SpawnOpts::default(),
     );
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(profiler.clone(), PROFILER_SCHED);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&profiler, schedulers[PROFILER_SCHED].vm_identity_domain()),
+        PROFILER_SCHED,
+    );
     for _ in 0..16 {
         if matches!(schedulers[PROFILER_SCHED].run_one(), RunResult::Drained) {
             break;
@@ -118,8 +126,10 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
 
     dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
     dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
-        Term::pid(DreamPid::new(profiler.clone())),
+        &profiler,
+        Term::pid(profiler.clone()),
         profile_options(),
+        schedulers[PROFILER_SCHED].process_table_mut(),
     )
     .expect("register the system profiler");
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
@@ -136,10 +146,10 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
         },
         SpawnOpts::default(),
     );
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(worker.clone(), WORKER_SCHED);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&worker, schedulers[WORKER_SCHED].vm_identity_domain()),
+        WORKER_SCHED,
+    );
 
     let mut worker_exited = false;
     for _ in 0..100_000 {
@@ -155,8 +165,13 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     assert!(worker_exited, "the real-BEAM profile worker must exit");
 
     dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(atom("undefined"), Term::nil())
-        .expect("clear the system profiler");
+    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+        &profiler,
+        atom("undefined"),
+        Term::nil(),
+        schedulers[PROFILER_SCHED].process_table_mut(),
+    )
+    .expect("clear the system profiler");
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // Drain scheduler 1's cross-scheduler inbox. `stuck/0` has no receive

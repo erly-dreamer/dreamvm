@@ -62,7 +62,7 @@ fn build_sched() -> Scheduler {
 /// The run queue is empty (a fiber is permanently `TrapWaiting`), so `Drained`
 /// is the STEADY state here, not the end: the fiber's trap is re-polled every
 /// slot regardless. Back off briefly so the 1ms sleep-park can actually expire.
-fn drive_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, budget: usize) -> bool {
+fn drive_until_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid, budget: usize) -> bool {
     for _ in 0..budget {
         match sched.run_one() {
             RunResult::Exited(p, _, _) if &p == pid => return true,

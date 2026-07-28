@@ -81,7 +81,7 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 /// (lowered against the scheduler's atom table so indices match the on-demand
 /// load), and spawn `caller_name:run(arg)`. Returns the scheduler, the entry
 /// pid, and the lowered caller module (re-spawnable by the caller if needed).
-fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, erly_symbols::Pid) {
+fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, dreamvm_term::Pid) {
     // Scheduler first: the caller is lowered against the SAME atom table the
     // scheduler + the auto-load lowering closure use.
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
@@ -131,7 +131,7 @@ enum Outcome {
 /// Drive the scheduler until the entry process exits, raises, or the run queue
 /// drains. Bounded so a regression that wedges (e.g. an infinite auto-load
 /// retry loop) fails the test instead of hanging.
-fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Outcome {
+fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Outcome {
     for _ in 0..200 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return Outcome::Exited(value),

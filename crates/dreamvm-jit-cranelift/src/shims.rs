@@ -2432,8 +2432,8 @@ mod shims_impl {
 
     /// `put_map_assoc {fail, src, dst, [(key, val)]}` -- build a new map from
     /// `src` with each `(key, val)` inserted/updated. JIT handles ONLY the small
-    /// `Map` rep (sorted-Vec binary-search merge -> `map_from_sorted_unchecked`,
-    /// no off-heap); for the `HamtMap` rep (which needs the C1.6 off-heap insert
+    /// `Map` rep (validated binary fast path + bounded exact fallback, preserving
+    /// existing entry order); for the `HamtMap` rep (which needs the C1.6 off-heap insert
     /// discipline) and for a non-map src (badmap/fail), returns 1 to DEOPT -- the
     /// interpreter handles those, and `put_map_assoc` is pure so the re-run is
     /// sound. The pairs are pinned FLAT (`[key_enc, val_enc, ...]`). Mirrors
@@ -2456,12 +2456,23 @@ mod shims_impl {
                 for i in 0..count {
                     let k = unsafe { decode_operand(frame, pairs[2 * i]) };
                     let v = unsafe { decode_operand(frame, pairs[2 * i + 1]) };
-                    match merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
-                        Ok(idx) => merged[idx].1 = v,
-                        Err(idx) => merged.insert(idx, (k, v)),
+                    let binary = merged.binary_search_by(|(candidate, _)| candidate.cmp(&k));
+                    let found = binary
+                        .ok()
+                        .filter(|&index| merged[index].0 == k)
+                        .or_else(|| merged.iter().position(|(candidate, _)| candidate == &k));
+                    match found {
+                        Some(index) => merged[index].1 = v,
+                        None => {
+                            let index = merged
+                                .iter()
+                                .position(|(candidate, _)| candidate > &k)
+                                .unwrap_or(merged.len());
+                            merged.insert(index, (k, v));
+                        }
                     }
                 }
-                let new_map = Term::map_from_sorted_unchecked(merged);
+                let new_map = Term::map_from_preserved_pairs(merged);
                 unsafe { x_write(frame, dst_idx, new_map) };
                 0
             }
@@ -2471,8 +2482,8 @@ mod shims_impl {
 
     /// `put_map_exact {fail, src, dst, [(key, val)]}` -- like `put_map_assoc` but
     /// EVERY key must already exist in `src` (else fail). JIT handles ONLY the
-    /// small `Map` rep: all-or-nothing key validation, then update in place ->
-    /// `map_from_sorted_unchecked`. Returns 1 to DEOPT for `HamtMap` / non-map /
+    /// small `Map` rep: all-or-nothing exact key validation, then update in
+    /// place without changing stored order. Returns 1 to DEOPT for `HamtMap` / non-map /
     /// a missing key (the interpreter handles the off-heap update + the
     /// fail/badkey path; pure, so the re-run is sound). Mirrors the small-`Map`
     /// arm of `dispatch::maps::put_map_exact`.
@@ -2494,12 +2505,17 @@ mod shims_impl {
                 for i in 0..count {
                     let k = unsafe { decode_operand(frame, pairs[2 * i]) };
                     let v = unsafe { decode_operand(frame, pairs[2 * i + 1]) };
-                    match merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
-                        Ok(idx) => merged[idx].1 = v,
-                        Err(_) => return 1, // key absent -> deopt (interp raises/fails)
+                    let binary = merged.binary_search_by(|(candidate, _)| candidate.cmp(&k));
+                    let found = binary
+                        .ok()
+                        .filter(|&index| merged[index].0 == k)
+                        .or_else(|| merged.iter().position(|(candidate, _)| candidate == &k));
+                    match found {
+                        Some(index) => merged[index].1 = v,
+                        None => return 1, // key absent -> deopt (interp raises/fails)
                     }
                 }
-                let new_map = Term::map_from_sorted_unchecked(merged);
+                let new_map = Term::map_from_preserved_pairs(merged);
                 unsafe { x_write(frame, dst_idx, new_map) };
                 0
             }
@@ -2559,9 +2575,14 @@ mod shims_impl {
                 let entries = sm.as_slice();
                 for i in 0..count {
                     let key = unsafe { decode_operand(frame, pairs[2 * i]) };
-                    match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
-                        Ok(idx) => resolved.push(entries[idx].1.clone()),
-                        Err(_) => return 1, // missing key -> fail (no writes)
+                    let binary = entries.binary_search_by(|(candidate, _)| candidate.cmp(&key));
+                    let found = binary
+                        .ok()
+                        .filter(|&index| entries[index].0 == key)
+                        .or_else(|| entries.iter().position(|(candidate, _)| candidate == &key));
+                    match found {
+                        Some(index) => resolved.push(entries[index].1.clone()),
+                        None => return 1, // missing key -> fail (no writes)
                     }
                 }
             }
@@ -2603,7 +2624,12 @@ mod shims_impl {
                 let entries = sm.as_slice();
                 keys.iter().all(|&k_enc| {
                     let key = unsafe { decode_operand(frame, k_enc) };
-                    entries.binary_search_by(|(k, _)| k.cmp(&key)).is_ok()
+                    let binary = entries.binary_search_by(|(candidate, _)| candidate.cmp(&key));
+                    binary
+                        .ok()
+                        .filter(|&index| entries[index].0 == key)
+                        .or_else(|| entries.iter().position(|(candidate, _)| candidate == &key))
+                        .is_some()
                 })
             }
             ReprView::HamtMap(hamt) => keys.iter().all(|&k_enc| {

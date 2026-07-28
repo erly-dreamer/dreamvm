@@ -49,7 +49,7 @@ use std::sync::mpsc;
 use dreamvm_resources::socket_delivery::{
     ActiveMode, SocketDeliveryRegistry, SocketKind, SocketMessage,
 };
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::{Pid, Term, VmIdentityDomain};
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, Ordering};
 
@@ -59,9 +59,8 @@ use loom::sync::atomic::{AtomicBool, Ordering};
 
 /// Construct a minimal `Pid` for test use. The loom model does not execute
 /// any BEAM bytecode, so any syntactically-valid pid is fine.
-fn test_pid(n: u32) -> Pid {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-    Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+fn test_pid(domain: &VmIdentityDomain, n: u32) -> Pid {
+    domain.mint_pid(n, 0).expect("valid local test pid")
 }
 
 /// A `Term` that stands in for a socket resource handle.
@@ -85,7 +84,9 @@ fn dummy_socket_term() -> Term {
 #[test]
 fn concurrent_register_and_drain_delivers_exactly_once() {
     loom::model(|| {
-        let registry = Arc::new(SocketDeliveryRegistry::new());
+        let domain = VmIdentityDomain::new();
+        let owner = test_pid(&domain, 1);
+        let registry = Arc::new(SocketDeliveryRegistry::new(domain));
 
         // Pre-arm a channel outside loom threads so the Sender/Receiver are
         // ready before any concurrent access begins.
@@ -94,11 +95,14 @@ fn concurrent_register_and_drain_delivers_exactly_once() {
 
         let reg_a = Arc::clone(&registry);
         let reg_b = Arc::clone(&registry);
+        let owner_a = owner.clone();
 
         // Thread A: register + arm the pre-loaded channel.
         let h_a = loom::thread::spawn(move || {
-            let id = reg_a.register(test_pid(1), dummy_socket_term(), SocketKind::Tcp);
-            reg_a.arm(id, ActiveMode::True, test_pid(1), Some(rx));
+            let id = reg_a
+                .register(owner_a.clone(), dummy_socket_term(), SocketKind::Tcp)
+                .expect("local owner");
+            reg_a.arm(id, ActiveMode::True, owner_a, Some(rx));
         });
 
         // Thread B: drain -- may race with thread A's register+arm.
@@ -136,16 +140,23 @@ fn concurrent_register_and_drain_delivers_exactly_once() {
 #[test]
 fn concurrent_register_yields_distinct_ids() {
     loom::model(|| {
-        let registry = Arc::new(SocketDeliveryRegistry::new());
+        let domain = VmIdentityDomain::new();
+        let owner_a = test_pid(&domain, 10);
+        let owner_b = test_pid(&domain, 11);
+        let registry = Arc::new(SocketDeliveryRegistry::new(domain));
 
         let reg_a = Arc::clone(&registry);
         let reg_b = Arc::clone(&registry);
 
         let h_a = loom::thread::spawn(move || {
-            reg_a.register(test_pid(10), dummy_socket_term(), SocketKind::Tcp)
+            reg_a
+                .register(owner_a, dummy_socket_term(), SocketKind::Tcp)
+                .expect("local owner")
         });
         let h_b = loom::thread::spawn(move || {
-            reg_b.register(test_pid(11), dummy_socket_term(), SocketKind::Ssl)
+            reg_b
+                .register(owner_b, dummy_socket_term(), SocketKind::Ssl)
+                .expect("local owner")
         });
 
         let id_a = h_a.join().expect("thread A panicked");
@@ -186,13 +197,17 @@ fn concurrent_register_yields_distinct_ids() {
 #[test]
 fn socket_delivery_follows_owner_across_migration_residency_flip() {
     loom::model(|| {
-        let registry = Arc::new(SocketDeliveryRegistry::new());
+        let domain = VmIdentityDomain::new();
+        let owner = test_pid(&domain, 1);
+        let registry = Arc::new(SocketDeliveryRegistry::new(domain));
 
         // One message pending on P's armed active-mode channel.
         let (tx, rx) = mpsc::channel::<SocketMessage>();
         tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
-        let id = registry.register(test_pid(1), dummy_socket_term(), SocketKind::Tcp);
-        registry.arm(id, ActiveMode::True, test_pid(1), Some(rx));
+        let id = registry
+            .register(owner.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .expect("local owner");
+        registry.arm(id, ActiveMode::True, owner.clone(), Some(rx));
 
         // Residency flags: P starts resident on V; the migration flips it to T.
         // The ordered store (V-remove happens-before T-install) mirrors the
@@ -211,17 +226,19 @@ fn socket_delivery_follows_owner_across_migration_residency_flip() {
 
         let reg_v = Arc::clone(&registry);
         let v_v = Arc::clone(&v_owns);
+        let owner_v = owner.clone();
         let h_v = loom::thread::spawn(move || {
             reg_v
-                .drain_where(|o| *o == test_pid(1) && v_v.load(Ordering::Acquire))
+                .drain_where(|o| *o == owner_v && v_v.load(Ordering::Acquire))
                 .len()
         });
 
         let reg_t = Arc::clone(&registry);
         let t_t = Arc::clone(&t_owns);
+        let owner_t = owner.clone();
         let h_t = loom::thread::spawn(move || {
             reg_t
-                .drain_where(|o| *o == test_pid(1) && t_t.load(Ordering::Acquire))
+                .drain_where(|o| *o == owner_t && t_t.load(Ordering::Acquire))
                 .len()
         });
 
@@ -232,7 +249,7 @@ fn socket_delivery_follows_owner_across_migration_residency_flip() {
         // T's next slot after install: P is resident on T, so a plain settle
         // drain catches any message that stayed buffered through the transit
         // window (both schedulers skipped it).
-        let by_settle = registry.drain_where(|o| *o == test_pid(1)).len();
+        let by_settle = registry.drain_where(|o| *o == owner).len();
 
         let total = by_v + by_t + by_settle;
         assert_eq!(

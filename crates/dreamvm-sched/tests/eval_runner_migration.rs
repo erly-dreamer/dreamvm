@@ -19,7 +19,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{CompletionSender, SpawnOpts};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, Scheduler, SchedulerSet};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tokio::sync::oneshot;
 
@@ -111,7 +111,7 @@ fn eval_runner_stays_with_its_completion_route_during_migration() {
     schedulers[OWNER]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(runner.clone()),
+            pid: runner.clone(),
             requester_home: REQUESTER,
         });
 

@@ -59,17 +59,18 @@
 //!    levels, regardless of arrival order.
 
 use dreamvm_sched::queue::{Priority, PriorityQueue};
+use dreamvm_term::Pid;
 use erly_symbols::{Atom, Pid as ErlPid};
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn make_pid(id: u32) -> ErlPid {
+fn make_pid(id: u32) -> Pid {
     let node = "nonode@nohost"
         .parse::<Atom>()
         .expect("static node name is valid");
-    ErlPid::new(node, id, 0, 0)
+    Pid::external(ErlPid::new(node, id, 0, 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -102,7 +103,7 @@ fn ten_cpu_bound_normal_processes_round_robin() {
     let expected_per_proc = rounds / n as usize; // 10 exactly
 
     let mut q = PriorityQueue::new();
-    let pids: Vec<ErlPid> = (0..n).map(make_pid).collect();
+    let pids: Vec<Pid> = (0..n).map(make_pid).collect();
 
     // Seed the queue: each pid enqueued once in order.
     for pid in &pids {
@@ -110,18 +111,18 @@ fn ten_cpu_bound_normal_processes_round_robin() {
     }
 
     // Maintain run counts.
-    let mut run_counts: std::collections::HashMap<ErlPid, usize> =
-        pids.iter().cloned().map(|p| (p, 0)).collect();
+    let mut run_counts: std::collections::HashMap<u32, usize> =
+        pids.iter().map(|pid| (pid.id(), 0)).collect();
 
     for _ in 0..rounds {
         let pid = q.dequeue().expect("queue must not empty during test");
-        *run_counts.get_mut(&pid).expect("pid must be known") += 1;
+        *run_counts.get_mut(&pid.id()).expect("pid must be known") += 1;
         // Re-enqueue after running (model CPU-bound: always runnable).
         q.enqueue(pid, Priority::Normal);
     }
 
     for pid in &pids {
-        let count = run_counts[pid];
+        let count = run_counts[&pid.id()];
         assert_eq!(
             count,
             expected_per_proc,
@@ -172,7 +173,7 @@ fn io_bound_low_priority_deferred_behind_normal_processes() {
     let low_pid = make_pid(0);
     q.enqueue(low_pid.clone(), Priority::Low);
 
-    let normal_pids: Vec<ErlPid> = (1..=normal_count).map(make_pid).collect();
+    let normal_pids: Vec<Pid> = (1..=normal_count).map(make_pid).collect();
     for pid in &normal_pids {
         q.enqueue(pid.clone(), Priority::Normal);
     }
@@ -373,7 +374,7 @@ fn new_process_scheduled_within_existing_queue_depth_slots() {
     let max_slots_before_new_runs = (initial_count + 1) as usize; // K = 6
 
     let mut q = PriorityQueue::new();
-    let initial_pids: Vec<ErlPid> = (0..initial_count).map(make_pid).collect();
+    let initial_pids: Vec<Pid> = (0..initial_count).map(make_pid).collect();
 
     for pid in &initial_pids {
         q.enqueue(pid.clone(), Priority::Normal);

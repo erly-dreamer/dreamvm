@@ -442,10 +442,13 @@ BEAM-capable build, code path, application controller, and BEAM environment.
 
 Local pid values can collide between these VMs. Keep the `ProcessHandle`
 returned by a spawn and use it for calls and sends. The handle remembers its
-VM, so another VM's `Node` rejects it before delivery. `handle.pid()` remains
-available when a protocol or diagnostic needs the canonical BEAM pid.
-`node.assume_pid_scope(pid)` asserts that calls and sends to a raw pid should
-route through that node. It does not check locality, liveness, or reachability.
+VM, so another VM's `Node` rejects it before delivery. `handle.pid()` borrows
+the provenance-preserving DREAM pid; `handle.erly_pid()` explicitly projects
+the canonical BEAM value for a protocol or diagnostic.
+`node.try_assume_pid_scope(pid)?` imports a canonical pid through that node's
+identity domain. It does not check liveness or reachability. A remote pid becomes
+an external identity; an invalid pid claiming the VM's current local identity
+returns an explicit classification error instead of being treated as remote.
 
 Independent `Vm` values do not connect merely because they coexist. Give one
 VM a distribution identity with `VmConfig::named_node`, or declare an

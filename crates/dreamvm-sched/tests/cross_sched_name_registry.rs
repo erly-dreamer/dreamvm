@@ -50,6 +50,13 @@ use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
+
 const SCHED_0: usize = 0;
 const SCHED_1: usize = 1;
 
@@ -90,7 +97,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
 }
 
 /// Spawn a parked receiver on `sched` and drive until it parks.
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -109,29 +116,36 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
 }
 
 /// Build a two-scheduler set, P pinned to scheduler 0, Q to scheduler 1.
-fn two_scheds() -> (Vec<Scheduler>, ErlPid, ErlPid) {
+fn two_scheds() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
     let mut scheds = set.into_schedulers();
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_0], "p");
-    placement.lock().unwrap().insert(p.clone(), SCHED_0);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_0].vm_identity_domain()),
+        SCHED_0,
+    );
     let q = spawn_parked_receiver(&mut scheds[SCHED_1], "q");
-    placement.lock().unwrap().insert(q.clone(), SCHED_1);
+    placement.lock().unwrap().insert(
+        local_pid_key(&q, scheds[SCHED_1].vm_identity_domain()),
+        SCHED_1,
+    );
 
     (scheds, p, q)
 }
@@ -153,11 +167,13 @@ fn inbound_name_monitor_disconnect_before_bind_cancels_worker_target() {
     let peer_atom = Atom::from_utf8(peer.as_str().as_bytes()).unwrap();
     let watcher = ErlPid::new(peer_atom.clone(), 17, 0, 1);
     let ref_ = ErlRef::new(peer_atom, 1, &[91]).unwrap();
+    let monitor_ref = DreamRef::external(ref_.clone());
     scheds[SCHED_0].apply_dist_events(vec![
         DistEvent::MonitorPName {
             name: "dist_worker_target".to_owned(),
-            ref_: DreamRef::new(ref_.clone()),
-            by: DreamPid::new(watcher),
+            ref_: monitor_ref.clone(),
+            by: DreamPid::external(watcher),
+            peer_node: peer.clone(),
         },
         DistEvent::NodeDown {
             node: peer,
@@ -193,7 +209,7 @@ fn inbound_name_monitor_disconnect_before_bind_cancels_worker_target() {
     assert!(
         !target
             .rare_opt()
-            .is_some_and(|rare| rare.monitors_in.contains_key(&ref_)),
+            .is_some_and(|rare| rare.monitors_in.contains_key(&monitor_ref)),
         "ordered node-down cancellation leaves no remote watcher behind"
     );
 }
@@ -318,39 +334,31 @@ fn concurrent_register_whereis_burst_is_consistent() {
     const LOOKUP_THREADS: usize = 4;
     const ROUNDS: usize = 200;
 
-    // Build N=8 schedulers over a shared Environment so register/whereis land on
-    // genuinely different per-scheduler tables -- the registry must still be one
-    // node-global table.
-    const N: usize = 8;
+    // Give the registrar and every lookup thread its own scheduler-owned process
+    // table. The public table operations must still observe one node-global
+    // registry.
+    const N: usize = 1 + LOOKUP_THREADS;
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let set =
-        SchedulerSet::build_with_home_of_no_steal(primary, N, Arc::new(|_pid: &ErlPid| 0usize));
+        SchedulerSet::build_with_home_of_no_steal(primary, N, Arc::new(|_pid: &DreamPid| 0usize));
     let mut scheds = set.into_schedulers();
 
-    // Spawn one live pid per name, each homed on a DIFFERENT scheduler, so a
-    // register on scheduler i and a whereis on scheduler j touch distinct tables.
-    let mut pids: Vec<ErlPid> = Vec::with_capacity(NAMES);
+    // The registrar owns every live pid because register_name deliberately
+    // validates liveness against its scheduler-local process table.
+    let mut pids: Vec<DreamPid> = Vec::with_capacity(NAMES);
     for i in 0..NAMES {
-        let pid = spawn_parked_receiver(&mut scheds[i % N], &format!("burst{i}"));
+        let pid = spawn_parked_receiver(&mut scheds[0], &format!("burst{i}"));
         pids.push(pid);
     }
 
-    // Pull a shared name-registry handle out of each scheduler's table. All
-    // share one node-global registry, so any handle observes every write.
-    let registry = scheds[0].process_table().name_registry_handle();
-    // Sanity: every scheduler's table reports the SAME shared registry.
-    for s in &scheds {
-        assert!(
-            Arc::ptr_eq(&s.process_table().name_registry_handle(), &registry),
-            "all sibling schedulers must share one node-global name registry"
-        );
-    }
+    let mut scheds = scheds.into_iter();
+    let mut registrar = scheds.next().expect("registrar scheduler");
+    let lookup_schedulers: Vec<Scheduler> = scheds.collect();
+    assert_eq!(lookup_schedulers.len(), LOOKUP_THREADS);
 
     let names: Vec<AtomIndex> = (0..NAMES).map(|i| atom(&format!("server_{i}"))).collect();
     let pids = Arc::new(pids);
     let names = Arc::new(names);
-    // `registry` is already an `Arc<RwLock<NameRegistry>>` (SharedNameRegistry).
-
     let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Per-name write generation counter (SeqLock-style). The registrar bumps
     // this BEFORE and AFTER every register/unregister write; the lookup reads
@@ -377,7 +385,6 @@ fn concurrent_register_whereis_burst_is_consistent() {
     {
         let pids = Arc::clone(&pids);
         let names = Arc::clone(&names);
-        let registry = Arc::clone(&registry);
         let registered_mask = Arc::clone(&registered_mask);
         let write_gen = Arc::clone(&write_gen);
         let stop = Arc::clone(&stop);
@@ -390,10 +397,10 @@ fn concurrent_register_whereis_burst_is_consistent() {
                     // concurrent lookup can detect that a write happened and
                     // skip its "continuously registered" invariant check.
                     write_gen[i].bump();
-                    let _ = registry
-                        .write()
-                        .expect("registry poisoned")
-                        .register(names[i].clone(), RegName::Pid(pids[i].clone()));
+                    registrar
+                        .process_table_mut()
+                        .register_name(names[i].clone(), pids[i].clone())
+                        .expect("name starts unregistered");
                     registered_mask[i].set(true);
                     write_gen[i].bump();
                 }
@@ -402,10 +409,10 @@ fn concurrent_register_whereis_burst_is_consistent() {
                     // never expects a name we are about to remove.
                     write_gen[i].bump();
                     registered_mask[i].set(false);
-                    registry
-                        .write()
-                        .expect("registry poisoned")
-                        .unregister(&names[i]);
+                    assert!(
+                        registrar.process_table_mut().unregister_name(&names[i]),
+                        "registered name must be removable"
+                    );
                     write_gen[i].bump();
                 }
             }
@@ -415,10 +422,9 @@ fn concurrent_register_whereis_burst_is_consistent() {
 
     // Lookup threads: continuously whereis every name; if the mask says a name
     // is registered, whereis MUST return its pid (never undefined, never wrong).
-    for _ in 0..LOOKUP_THREADS {
+    for lookup_scheduler in lookup_schedulers {
         let pids = Arc::clone(&pids);
         let names = Arc::clone(&names);
-        let registry = Arc::clone(&registry);
         let registered_mask = Arc::clone(&registered_mask);
         let write_gen = Arc::clone(&write_gen);
         let stop = Arc::clone(&stop);
@@ -435,10 +441,7 @@ fn concurrent_register_whereis_burst_is_consistent() {
                     // be asserted -- skip.
                     let gen_before = write_gen[i].get();
                     let before = registered_mask[i].get();
-                    let seen = registry
-                        .read()
-                        .expect("registry poisoned")
-                        .whereis(&names[i]);
+                    let seen = lookup_scheduler.process_table().whereis_name(&names[i]);
                     let after = registered_mask[i].get();
                     let gen_after = write_gen[i].get();
                     if gen_before != gen_after {

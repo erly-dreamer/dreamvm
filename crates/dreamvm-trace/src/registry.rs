@@ -16,8 +16,8 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 
+use dreamvm_term::Pid as ErlPid;
 use dreamvm_term::{ErasedResource, OffHeapTerm};
-use erly_symbols::Pid as ErlPid;
 
 /// The `MatchSpec` value stored per MFA.
 ///

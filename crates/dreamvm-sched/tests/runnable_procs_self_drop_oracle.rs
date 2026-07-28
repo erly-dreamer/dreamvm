@@ -68,7 +68,7 @@ fn build_sched() -> (Scheduler, DreamModule) {
 /// is woken (Waiting -> Runnable -> scheduled) each time a profile message is
 /// delivered, so it undergoes its OWN runnable transitions -- exactly the case
 /// OTP's `from == receiver` drop suppresses.
-fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked(sched: &mut Scheduler) -> Pid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
     let at = sched.atom_table();
@@ -113,7 +113,7 @@ fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
 
 /// The pid in element 2 of a `{profile, Pid, Activity, Where, Ts}` 5-tuple;
 /// `None` for any other message (scheduler 6-tuples, non-profile messages).
-fn runnable_proc_pid(t: &Term) -> Option<erly_symbols::Pid> {
+fn runnable_proc_pid(t: &Term) -> Option<dreamvm_term::Pid> {
     let ReprView::Tuple(e) = t.view() else {
         return None;
     };
@@ -125,7 +125,7 @@ fn runnable_proc_pid(t: &Term) -> Option<erly_symbols::Pid> {
         return None;
     }
     match e[1].view() {
-        ReprView::Pid(p) => Some(p.inner().clone()),
+        ReprView::Pid(p) => Some(p.clone()),
         _ => None,
     }
 }
@@ -140,10 +140,15 @@ fn system_profile_runnable_procs_drops_self_messages() {
     // current_or_fallback) writes to THIS scheduler's system_profile slot, the
     // same slot the schedule-IN/OUT hooks read via _on.
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    let profiler_term = Term::pid(Pid::new(profiler.clone()));
+    let profiler_term = Term::pid(profiler.clone());
     let options = Term::cons(atom("runnable_procs"), Term::nil());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(profiler_term, options)
-        .expect("system_profile(Profiler, [runnable_procs]) must register");
+    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+        &profiler,
+        profiler_term,
+        options,
+        sched.process_table_mut(),
+    )
+    .expect("system_profile(Profiler, [runnable_procs]) must register");
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // A CPU-bound worker whose runnable transitions generate `{profile, Worker,
@@ -177,8 +182,13 @@ fn system_profile_runnable_procs_drops_self_messages() {
 
     // Clear the profiler so this process-global config does not leak.
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(atom("undefined"), Term::nil())
-        .expect("clearing system_profile must succeed");
+    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+        &profiler,
+        atom("undefined"),
+        Term::nil(),
+        sched.process_table_mut(),
+    )
+    .expect("clearing system_profile must succeed");
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let msgs = sched
@@ -188,9 +198,9 @@ fn system_profile_runnable_procs_drops_self_messages() {
         .inbox
         .peek_all();
 
-    let profile_pids: Vec<erly_symbols::Pid> = msgs.iter().filter_map(runnable_proc_pid).collect();
-    let self_msgs = profile_pids.iter().filter(|p| **p == profiler).count();
-    let worker_msgs = profile_pids.iter().filter(|p| **p == worker).count();
+    let profile_pids: Vec<dreamvm_term::Pid> = msgs.iter().filter_map(runnable_proc_pid).collect();
+    let self_msgs = profile_pids.iter().filter(|p| *p == &profiler).count();
+    let worker_msgs = profile_pids.iter().filter(|p| *p == &worker).count();
 
     // OTP's `from == receiver` drop: a self-registered profiler receives ZERO
     // profile messages about its own runnable transitions.

@@ -50,11 +50,16 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// A module whose single 0-arity function parks forever in `receive` -- a live
 /// table entry with a mailbox + signal queue, never self-consuming. (The
@@ -94,7 +99,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
 }
 
 /// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -114,29 +119,36 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
 
 /// Build a two-scheduler set with P pinned to scheduler 0 and Q to scheduler 1
 /// (steal OFF -> fixed placement). Returns the schedulers plus P and Q.
-fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
+fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
     let mut scheds = set.into_schedulers();
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_P], "p");
-    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
     let q = spawn_parked_receiver(&mut scheds[SCHED_Q], "q");
-    placement.lock().unwrap().insert(q.clone(), SCHED_Q);
+    placement.lock().unwrap().insert(
+        local_pid_key(&q, scheds[SCHED_Q].vm_identity_domain()),
+        SCHED_Q,
+    );
 
     // Sanity: each process lives on its own scheduler, not the other.
     assert!(scheds[SCHED_P].process_table().get(&p).is_some());
@@ -153,7 +165,7 @@ fn atom(s: &str) -> AtomIndex {
 
 /// Whether `msg` is a `{'EXIT', From, _Reason}` tuple (the trap_exit message
 /// form an EXIT signal is converted to).
-fn is_exit_msg_from(msg: &Term, from: &ErlPid) -> bool {
+fn is_exit_msg_from(msg: &Term, from: &DreamPid) -> bool {
     let ReprView::Tuple(t) = msg.view() else {
         return false;
     };
@@ -161,13 +173,13 @@ fn is_exit_msg_from(msg: &Term, from: &ErlPid) -> bool {
         return false;
     }
     let is_exit_tag = matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == "EXIT");
-    let is_from = matches!(t.get(1).map(|e| e.view()), Some(ReprView::Pid(p)) if p.inner() == from);
+    let is_from = matches!(t.get(1).map(|e| e.view()), Some(ReprView::Pid(p)) if p == from);
     is_exit_tag && is_from
 }
 
 /// Whether `msg` is a `{'DOWN', _Ref, process, Pid, _Reason}` tuple (the monitor
 /// DOWN message form).
-fn is_down_msg_for(msg: &Term, watched: &ErlPid) -> bool {
+fn is_down_msg_for(msg: &Term, watched: &DreamPid) -> bool {
     let ReprView::Tuple(t) = msg.view() else {
         return false;
     };
@@ -175,8 +187,7 @@ fn is_down_msg_for(msg: &Term, watched: &ErlPid) -> bool {
         return false;
     }
     let is_down_tag = matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == "DOWN");
-    let is_watched =
-        matches!(t.get(3).map(|e| e.view()), Some(ReprView::Pid(p)) if p.inner() == watched);
+    let is_watched = matches!(t.get(3).map(|e| e.view()), Some(ReprView::Pid(p)) if p == watched);
     is_down_tag && is_watched
 }
 
@@ -202,8 +213,8 @@ fn exit_2_kill_reaches_sibling_scheduler_target() {
 
     // Run the exit/2 primitive on scheduler 0's table (P's home). Q is NOT in
     // this table -- it is sibling-owned.
-    let mut signal_wakeups: Vec<ErlPid> = Vec::new();
-    let p_pid = DreamPid::new(p.clone());
+    let mut signal_wakeups: Vec<DreamPid> = Vec::new();
+    let p_pid = p.clone();
     dreamvm_bif_erlang::do_exit_2(
         &p_pid,
         &q,
@@ -293,7 +304,7 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
         matches!(
             s,
             Signal::Exit { from, link_exit, .. }
-                if from.inner() == &q && *link_exit
+                if from == &q && *link_exit
         )
     });
     let exit_msg_present = p_proc.inbox.message_iter().any(|m| is_exit_msg_from(m, &q));
@@ -319,8 +330,10 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
 fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
     let (mut scheds, p, q) = two_scheds_with_pinned_pair();
 
-    let node = scheds[SCHED_Q].process_table().local_node().clone();
-    let mref = ErlRef::new(node, 0, &[5, 0, 0]).expect("valid ref");
+    let mref = scheds[SCHED_Q]
+        .vm_identity_domain()
+        .mint_ref([5, 0, 0])
+        .expect("the monitor reference fits the scheduler VM");
 
     // Seed the monitor: P (watcher) records monitors_out[ref] = Q on scheduler 0;
     // Q (target) records monitors_in[ref] = P on scheduler 1.
@@ -365,7 +378,7 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
                 object: dreamvm_process::MonitorObject::Pid(pid),
                 ..
             }
-                if ref_id == &mref && pid.inner() == &q
+                if ref_id == &mref && pid == &q
         )
     });
     let down_msg_present = p_proc.inbox.message_iter().any(|m| is_down_msg_for(m, &q));

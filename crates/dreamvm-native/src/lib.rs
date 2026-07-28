@@ -492,12 +492,13 @@ pub mod process {
     //! [`Node`] spawn methods return a VM-scoped [`ProcessHandle`]. Call, cast,
     //! or send through the handle directly, or pass it as a [`NodeDest`] to the
     //! `Node` that created it. Independent local VMs can produce equal canonical
-    //! [`Pid`] values, so `Node` does not accept an unbound raw pid as a
-    //! destination. Use [`Node::assume_pid_scope`] when a trusted protocol
-    //! supplies a raw pid that should be routed through that node. This does
-    //! not check locality, liveness, or reachability. [`ProcessHandle::pid`]
-    //! and the handle's [`Encode`](crate::codec::Encode) implementation expose
-    //! the ordinary BEAM identity for protocols and diagnostics.
+    //! [`ErlPid`] values, so `Node` does not accept an unbound raw pid as a
+    //! destination. Use [`Node::try_assume_pid_scope`] when a trusted protocol
+    //! supplies a raw pid that should be routed through that node. The import
+    //! validates identities that claim to belong to the current VM, but does
+    //! not check liveness or reachability. [`ProcessHandle::pid`]
+    //! borrows the provenance-preserving [`Pid`]; [`ProcessHandle::erly_pid`]
+    //! explicitly projects [`ErlPid`] for protocols and diagnostics.
     //!
     //! [`Node::multi_call`] and [`Node::multi_call_blocking`] return one
     //! ordered [`MultiCallOutcome`] per destination. Each outcome keeps the
@@ -744,7 +745,11 @@ pub mod process {
         MultiCallOutcome as FiberMultiCallOutcome, RecvTimeout as FiberRecvTimeout,
         Timeout as FiberTimeout, UnroutableDest as FiberUnroutableDest,
     };
-    pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
+    pub use dreamvm_term::{Pid, Port, Ref};
+    pub use erly_symbols::{
+        Atom, AtomError, Mfa, MfaParseError, NodeName, Pid as ErlPid, Port as ErlPort,
+        Ref as ErlRef,
+    };
 
     /// ETF-level services and native callback escape hatches.
     ///

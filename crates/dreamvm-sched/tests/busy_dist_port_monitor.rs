@@ -61,7 +61,7 @@ fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex)
 
 /// Spawn a monitor process and register it as the `system_monitor` with the
 /// `busy_dist_port` flag. Returns its pid.
-fn spawn_and_arm_monitor(sched: &mut Scheduler, flag: &str) -> ErlPid {
+fn spawn_and_arm_monitor(sched: &mut Scheduler, flag: &str) -> DreamPid {
     let (module, func_idx) = noop_module(sched.atom_table());
     let mon_pid = sched.spawn(
         module,
@@ -81,14 +81,14 @@ fn spawn_and_arm_monitor(sched: &mut Scheduler, flag: &str) -> ErlPid {
     mon_pid
 }
 
-fn sus_pid() -> ErlPid {
+fn sus_pid() -> DreamPid {
     let node = "a@host".parse::<Atom>().unwrap();
-    ErlPid::new(node, 42, 0, 0)
+    DreamPid::external(ErlPid::new(node, 42, 0, 0))
 }
 
 fn dist_port() -> DreamPort {
     let node = "a@host".parse::<Atom>().unwrap();
-    DreamPort::new(ErlPort::new(node, 7, 0))
+    DreamPort::external(ErlPort::new(node, 7, 0))
 }
 
 /// With `busy_dist_port` armed, a `BusyDistPort` event delivers
@@ -106,7 +106,7 @@ fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
     let sender = sus_pid();
 
     sched.apply_dist_events(vec![DistEvent::BusyDistPort {
-        sus_pid: DreamPid::new(sender.clone()),
+        sus_pid: sender.clone(),
         dist_port: dist_port(),
     }]);
 
@@ -140,7 +140,7 @@ fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
         "element 0 must be the atom `monitor`"
     );
     assert!(
-        matches!(elems[1].view(), ReprView::Pid(p) if *p.inner() == sender),
+        matches!(elems[1].view(), ReprView::Pid(p) if p == &sender),
         "element 1 must be the suspended sender pid"
     );
     assert!(
@@ -168,7 +168,7 @@ fn busy_dist_port_without_flag_is_discarded() {
     let sender = sus_pid();
 
     sched.apply_dist_events(vec![DistEvent::BusyDistPort {
-        sus_pid: DreamPid::new(sender),
+        sus_pid: sender,
         dist_port: dist_port(),
     }]);
 

@@ -1,19 +1,43 @@
 //! Errors surfaced by the host-runtime adapter.
 
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{NodeName, Pid as ErlPid};
 use thiserror::Error;
 
 /// An error from spawning or driving the supervised pg host.
 #[derive(Debug, Error)]
 pub enum HostRuntimeError {
-    /// The node name passed to `PgHostHandle::spawn` is not a valid Erlang node
-    /// name.
-    #[error("invalid host node name `{name}`: {reason}")]
-    InvalidNodeName {
-        /// The offending name.
-        name: String,
-        /// The parse failure detail.
-        reason: String,
+    /// The VM identity domain has not entered a distributed incarnation yet.
+    #[error("cannot start or drive a pg host while the VM identity is dormant")]
+    IdentityDormant,
+
+    /// The VM identity domain has permanently stopped.
+    #[error("cannot start or drive a pg host after the VM identity became terminal")]
+    IdentityTerminal,
+
+    /// A pg host was offered to a different VM identity domain.
+    #[error("pg host belongs to a different VM identity domain")]
+    ForeignIdentityDomain,
+
+    /// The VM restarted distribution after this pg host was created.
+    ///
+    /// The host owns erly mailboxes, monitor tables, and a registered scope
+    /// process whose identities all belong to the bound incarnation. Reusing
+    /// those structures under a new creation would silently make local
+    /// identities stale, so callers must shut the old host down and create a
+    /// new one.
+    #[error(
+        "pg host is bound to {bound_node}/{bound_creation}, but the VM identity is now \
+         {current_node}/{current_creation}; recreate the pg host"
+    )]
+    IdentityIncarnationMismatch {
+        /// Node name under which the host was created.
+        bound_node: NodeName,
+        /// Distribution creation under which the host was created.
+        bound_creation: u32,
+        /// Current VM node name.
+        current_node: NodeName,
+        /// Current VM distribution creation.
+        current_creation: u32,
     },
 
     /// The erly `Node` backing the host failed to build.

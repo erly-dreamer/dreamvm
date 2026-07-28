@@ -1,9 +1,13 @@
 rustler::init!("Elixir.Nif.TermNormal");
 
+fn rebrand<'from, 'to>(term: rustler::Term<'from>, env: rustler::Env<'to>) -> rustler::Term<'to> {
+    term.in_env(env)
+}
+
 #[rustler::nif]
 fn echo(env: rustler::Env<'_>, term: rustler::Term<'_>) -> rustler::Term<'_> {
     assert!(term.get_env() == env);
-    term.in_env(env)
+    rebrand(term, env)
 }
 
 #[rustler::nif]

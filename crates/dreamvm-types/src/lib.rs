@@ -846,7 +846,7 @@ mod tests {
         let ref_inner =
             erly_symbols::Ref::new("nonode@nohost".parse().expect("valid atom"), 0, &[1, 2, 3])
                 .expect("valid ref");
-        let ref_term = Term::from(Ref::new(ref_inner));
+        let ref_term = Term::from(Ref::external(ref_inner));
 
         // Fun (arity 2)
         let atom_idx_for_fun = AtomIndex::pack("mod".parse().expect("valid atom"), 1, 0);
@@ -866,7 +866,7 @@ mod tests {
         // Port
         let port_inner =
             erly_symbols::Port::new("nonode@nohost".parse().expect("valid atom"), 1, 0);
-        let port_term = Term::from(Port::new(port_inner));
+        let port_term = Term::from(Port::external(port_inner));
 
         // Resource
         struct DummyRes;
@@ -885,7 +885,7 @@ mod tests {
         // Pid
         let pid_inner =
             erly_symbols::Pid::new("nonode@nohost".parse().expect("valid atom"), 0, 0, 0);
-        let pid_term = Term::from(Pid::new(pid_inner));
+        let pid_term = Term::from(Pid::external(pid_inner));
 
         // Tuple
         let tuple_term = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);

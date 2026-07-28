@@ -41,8 +41,7 @@ use dreamvm_process::{
     ExitReason, PidGenerator, Process, ProcessStatus, ProcessTable, Signal, SignalDispatch,
     SpawnOpts,
 };
-use dreamvm_term::{Pid, Term};
-use erly_symbols::Atom;
+use dreamvm_term::{Pid, Ref, Term, VmIdentityDomain};
 
 // ---------------------------------------------------------------------------
 // Oracle TOML types
@@ -91,18 +90,19 @@ fn atom_table() -> Arc<AtomTable> {
     Arc::new(AtomTable::default())
 }
 
-fn make_pid() -> Pid {
-    let pid_gen = PidGenerator::local();
-    Pid::new(pid_gen.next())
+fn make_pid(domain: &VmIdentityDomain, pid_gen: &PidGenerator) -> Pid {
+    let number = pid_gen.next();
+    domain
+        .mint_pid(number.id, number.serial)
+        .expect("generated local pid is valid")
 }
 
-fn make_ref(n: u32) -> erly_symbols::Ref {
-    let node: Atom = "nonode@nohost".parse().unwrap();
-    erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
-}
-
-fn make_process(pid: Pid) -> Process {
-    Process::new(pid, SpawnOpts::default())
+fn make_process(domain: &VmIdentityDomain, pid_gen: &PidGenerator) -> Process {
+    Process::new(
+        domain.clone(),
+        make_pid(domain, pid_gen),
+        SpawnOpts::default(),
+    )
 }
 
 /// Count the `Signal::Down` entries queued on `observer_pid` that match the
@@ -115,9 +115,9 @@ fn make_process(pid: Pid) -> Process {
 /// job (layer 7), so the queued signal is the boundary this crate owns.
 fn count_down_signals(
     table: &mut ProcessTable,
-    observer_pid: &erly_symbols::Pid,
-    monitor_ref: &erly_symbols::Ref,
-    target: &erly_symbols::Pid,
+    observer_pid: &Pid,
+    monitor_ref: &Ref,
+    target: &Pid,
 ) -> usize {
     let observer = table
         .get_mut(observer_pid)
@@ -131,7 +131,7 @@ fn count_down_signals(
             ..
         } = &sig
             && ref_id == monitor_ref
-            && pid.inner() == target
+            && pid == target
         {
             count += 1;
         }
@@ -149,6 +149,9 @@ fn count_down_signals(
 
 /// Run the named oracle entry against DREAM's process implementation.
 fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
+    let identity_domain = VmIdentityDomain::new();
+    let pid_gen = PidGenerator::new();
+
     match entry.name.as_str() {
         "spawn_registers_pid_in_table" => {
             let mut table = ProcessTable::new(Arc::clone(at));
@@ -168,8 +171,8 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
         }
 
         "linked_abnormal_exit_kills_non_trapping" => {
-            let mut a = make_process(make_pid());
-            let mut b = make_process(make_pid());
+            let mut a = make_process(&identity_domain, &pid_gen);
+            let mut b = make_process(&identity_domain, &pid_gen);
             let a_pid = a.pid.clone();
             SignalDispatch::link(&mut a, &mut b);
             let died = SignalDispatch::deliver_exit_signal(
@@ -201,8 +204,8 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
         }
 
         "trap_exit_converts_abnormal_exit_to_message" => {
-            let mut a = make_process(make_pid());
-            let mut b = make_process(make_pid());
+            let mut a = make_process(&identity_domain, &pid_gen);
+            let mut b = make_process(&identity_domain, &pid_gen);
             b.flags.trap_exit = true;
             let a_pid = a.pid.clone();
             SignalDispatch::link(&mut a, &mut b);
@@ -237,8 +240,8 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
         }
 
         "normal_exit_silently_consumed_when_trap_exit_false" => {
-            let mut a = make_process(make_pid());
-            let mut b = make_process(make_pid());
+            let mut a = make_process(&identity_domain, &pid_gen);
+            let mut b = make_process(&identity_domain, &pid_gen);
             let a_pid = a.pid.clone();
             SignalDispatch::link(&mut a, &mut b);
             let died = SignalDispatch::deliver_exit_signal(
@@ -286,7 +289,10 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
             let mut table = ProcessTable::new(Arc::clone(at));
             let observer_pid = table.spawn(SpawnOpts::default());
             let target_pid = table.spawn(SpawnOpts::default());
-            let r = make_ref(1);
+            let r = table
+                .identity_domain()
+                .mint_ref([1, 0, 0])
+                .expect("valid local monitor ref");
             table
                 .monitor(&observer_pid, &target_pid, r.clone())
                 .expect("monitor must register");
@@ -316,7 +322,10 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
             let mut table = ProcessTable::new(Arc::clone(at));
             let observer_pid = table.spawn(SpawnOpts::default());
             let target_pid = table.spawn(SpawnOpts::default());
-            let r = make_ref(2);
+            let r = table
+                .identity_domain()
+                .mint_ref([2, 0, 0])
+                .expect("valid local monitor ref");
             let mref = table
                 .monitor(&observer_pid, &target_pid, r.clone())
                 .expect("monitor must register");
@@ -346,8 +355,8 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
         }
 
         "kill_signal_bypasses_trap_exit" => {
-            let a = make_process(make_pid());
-            let mut b = make_process(make_pid());
+            let a = make_process(&identity_domain, &pid_gen);
+            let mut b = make_process(&identity_domain, &pid_gen);
             b.flags.trap_exit = true; // even trapping, a direct kill is lethal
             let a_pid = a.pid.clone();
             let died = SignalDispatch::deliver_exit_signal(
@@ -384,8 +393,8 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
         }
 
         "normal_exit_with_trap_exit_delivers_message" => {
-            let mut a = make_process(make_pid());
-            let mut b = make_process(make_pid());
+            let mut a = make_process(&identity_domain, &pid_gen);
+            let mut b = make_process(&identity_domain, &pid_gen);
             b.flags.trap_exit = true;
             let a_pid = a.pid.clone();
             SignalDispatch::link(&mut a, &mut b);

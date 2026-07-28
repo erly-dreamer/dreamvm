@@ -28,7 +28,7 @@ use crate::{DreamNode, NodeCoordError};
 /// complete operation safe to move to the distribution coordinator thread.
 pub(crate) struct DetachedDistSend {
     target: dreamvm_process::DistSendTarget,
-    from: erly_symbols::Pid,
+    from: DreamPid,
     msg: dreamvm_term::OffHeapTerm,
     trace_token: Option<dreamvm_term::OffHeapTerm>,
 }
@@ -40,8 +40,8 @@ pub(crate) struct DetachedDistSend {
 /// reason before handing the intent to the distribution coordinator.
 pub(crate) struct DetachedDistSpawnLink {
     peer_node: NodeName,
-    requester: erly_symbols::Pid,
-    child: erly_symbols::Pid,
+    requester: DreamPid,
+    child: DreamPid,
     outcome: DetachedDistSpawnLinkOutcome,
 }
 
@@ -101,14 +101,14 @@ pub(crate) fn detach_dist_sends(
     pending
         .into_iter()
         .map(|send| {
-            let from = DreamPid::new(send.from.clone());
+            let from = send.from;
             let trace_token = send
                 .trace_token
                 .as_ref()
                 .map(|token| dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from)));
             DetachedDistSend {
                 target: send.target,
-                from: send.from,
+                from,
                 msg: send.msg,
                 trace_token,
             }
@@ -238,13 +238,13 @@ impl DreamNode {
 
         dreamvm_bif_erlang::lifecycle::update_node_pool_on(
             &scheduler.vm_registries(),
-            self.nodes_with_ids()
+            self.nodes_with_ids_and_creations()
                 .into_iter()
-                .map(|(node, connection_id)| (node.to_string(), connection_id))
+                .map(|(node, connection_id, creation)| (node.to_string(), connection_id, creation))
                 .collect(),
-            self.nodes_hidden_with_ids()
+            self.nodes_hidden_with_ids_and_creations()
                 .into_iter()
-                .map(|(node, connection_id)| (node.to_string(), connection_id))
+                .map(|(node, connection_id, creation)| (node.to_string(), connection_id, creation))
                 .collect(),
         );
 
@@ -360,7 +360,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
             continue;
         }
 
-        let Ok(target_node) = NodeName::parse(pending_monitor.target.node_name()) else {
+        let Ok(target_node) = NodeName::parse(pending_monitor.target.node_atom().as_str()) else {
             scheduler
                 .process_table_mut()
                 .complete_channel_alias_server_down(
@@ -413,7 +413,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         let OffVmRemoteAction::Call(envelope) = &pending_monitor.action else {
             continue;
         };
-        let from = DreamPid::new(pending_monitor.wire_watcher.clone());
+        let from = pending_monitor.wire_watcher.clone();
         let sent = match &pending_monitor.target {
             OffVmRemoteChannelTarget::Pid(pid) => node.send(pid, envelope, Some(&from), None).await,
             OffVmRemoteChannelTarget::Name { node: peer, name } => {
@@ -506,7 +506,8 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
         return;
     }
     let atom_table = scheduler.arc_atom_table();
-    flush_dist_sends(node, detach_dist_sends(pending), &atom_table).await;
+    let pending = detach_dist_sends(pending);
+    flush_dist_sends(node, pending, &atom_table).await;
 }
 
 /// Send a detached batch collected from any scheduler worker.
@@ -521,17 +522,15 @@ pub(crate) async fn flush_dist_sends(
     atom_table: &dreamvm_atom_table::AtomTable,
 ) {
     use dreamvm_process::DistSendTarget;
-    use dreamvm_term::Pid as DreamPid;
-
     for send in pending {
-        let from = DreamPid::new(send.from);
+        let from = send.from;
         match send.target {
             DistSendTarget::Pid(target) => {
                 tracing::trace!(
                     target: "dreamvm_distribution::dist_send",
                     kind = "pid",
                     target_pid = target.id(),
-                    from = from.inner().id(),
+                    from = from.id(),
                     "dist_send",
                 );
                 let res = node
@@ -579,7 +578,7 @@ pub(crate) async fn flush_dist_sends(
                     kind = "reg_name",
                     name = %reg_name,
                     node = %peer_node,
-                    from = from.inner().id(),
+                    from = from.id(),
                     "dist_send",
                 );
                 let res = node.send_reg(&peer_node, &reg_name, &send.msg, &from).await;
@@ -608,12 +607,12 @@ pub(crate) async fn flush_dist_sends(
             // OTP citation: dist.c:1642-1655 (altact/prio emit) + dist.c:1675-1681
             // (alias-send emit), dist.c:2555-2576 / 2579+ (receive).
             DistSendTarget::AliasRef { alias, priority } => {
-                let peer_name = alias.node().as_str().to_owned();
+                let peer_name = alias.node_atom().as_str().to_owned();
                 tracing::trace!(
                     target: "dreamvm_distribution::dist_send",
                     kind = "alias_ref",
                     peer = %peer_name,
-                    from = from.inner().id(),
+                    from = from.id(),
                     priority,
                     "dist_send",
                 );
@@ -640,7 +639,7 @@ pub(crate) async fn flush_dist_sends(
 #[cfg(test)]
 mod detached_send_tests {
     use dreamvm_process::{DistSendTarget, PendingDistSend, SeqTraceToken};
-    use dreamvm_term::{OffHeapTerm, Term};
+    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, VmIdentityDomain};
     use erly_symbols::Pid;
 
     use super::detach_dist_sends;
@@ -649,13 +648,17 @@ mod detached_send_tests {
     fn detached_batch_can_cross_from_a_scheduler_to_the_coordinator() {
         let from = Pid::new("nonode@nohost".parse().unwrap(), 7, 0, 0);
         let target = Pid::new("peer@127.0.0.1".parse().unwrap(), 11, 0, 1);
+        let identity_domain = VmIdentityDomain::new();
+        let from = identity_domain
+            .classify_pid(from, None)
+            .expect("valid local pid");
         let token = SeqTraceToken {
             label: Term::tuple(vec![Term::int(1), Term::int(2)]),
-            sender: Some(dreamvm_term::Pid::new(from.clone())),
+            sender: Some(from.clone()),
             ..SeqTraceToken::default()
         };
         let batch = detach_dist_sends(vec![PendingDistSend {
-            target: DistSendTarget::Pid(target),
+            target: DistSendTarget::Pid(DreamPid::external(target)),
             from,
             msg: OffHeapTerm::detach(&Term::int(42)),
             trace_token: Some(token),
@@ -711,23 +714,19 @@ pub(crate) async fn flush_dist_monitors(
     }
     for entry in pending {
         let result = node
-            .send_monitor_p_named(
-                &entry.target_node,
-                &entry.watcher,
-                &entry.target,
-                entry.ref_.clone(),
-                entry.watched_name.as_ref(),
-            )
+            .send_monitor_p(&entry.watcher, &entry.target, entry.ref_.clone())
             .await;
         let delivered = matches!(result, Ok(true));
         if !delivered {
-            let object = match entry.watched_name {
-                Some(name) => DistMonitorObject::Name(name.as_str().to_owned()),
-                None => DistMonitorObject::Pid(DreamPid::new(entry.target)),
+            let object = match entry.target {
+                dreamvm_process::DistMonitorTarget::Name { name, .. } => {
+                    DistMonitorObject::Name(name.as_str().to_owned())
+                }
+                dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid),
             };
             scheduler.apply_dist_events(vec![DistEvent::MonitorPExit {
-                recipient: DistMonitorRecipient::Process(DreamPid::new(entry.watcher)),
-                ref_: dreamvm_term::Ref::new(entry.ref_),
+                recipient: DistMonitorRecipient::Process(entry.watcher),
+                ref_: entry.ref_,
                 from: object,
                 reason: dreamvm_term::OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known(
                     "noconnection",
@@ -775,21 +774,16 @@ pub(crate) async fn flush_dist_demonitors(
         return;
     }
     for entry in pending {
+        let target_node = entry.target.node_atom();
         match node
-            .send_demonitor_p_named(
-                &entry.target_node,
-                &entry.watcher,
-                &entry.target,
-                &entry.ref_,
-                entry.watched_name.as_ref(),
-            )
+            .send_demonitor_p_target(&entry.watcher, &entry.target, &entry.ref_)
             .await
         {
             Ok(_) => {}
             Err(e) => {
                 tracing::debug!(
                     target: "dreamvm_node::dist_demonitor",
-                    target_node = %entry.target_node,
+                    target_node = %target_node,
                     error = %e,
                     "send_demonitor_p transport error; remote monitors_in may be dirty"
                 );
@@ -844,19 +838,13 @@ pub(crate) async fn flush_dist_links(
 }
 
 /// Queue the local half of a failed remote-link establishment.
-fn deliver_noconnection_link_exit(
-    local: &erly_symbols::Pid,
-    remote: &erly_symbols::Pid,
-    scheduler: &mut Scheduler,
-) {
-    use dreamvm_term::Pid as DreamPid;
-
+fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler: &mut Scheduler) {
     let noconnection = dreamvm_term::Term::atom(
         erly_symbols::Atom::from_utf8(b"noconnection").expect("noconnection is a valid atom"),
     );
     scheduler.apply_dist_events(vec![DistEvent::Exit {
-        to: DreamPid::new(local.clone()),
-        from: DreamPid::new(remote.clone()),
+        to: local.clone(),
+        from: remote.clone(),
         reason: dreamvm_term::OffHeapTerm::detach(&noconnection),
         link_exit: true,
         trace_token: None,
@@ -896,7 +884,7 @@ pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingD
                 node.send_exit2_alias(
                     &entry.target_node,
                     &entry.from,
-                    alias,
+                    &alias,
                     &entry.reason,
                     entry.priority,
                 )
@@ -1053,10 +1041,9 @@ pub(crate) async fn flush_dist_noproc_replies(node: &mut DreamNode, pending: Vec
         let res = node
             .send_monitor_p_exit_noproc(
                 &reply.peer_node,
-                &reply.to,
+                &reply.watched,
                 &reply.watcher,
                 &reply.ref_,
-                reply.watched_name.as_deref(),
             )
             .await;
         match res {
@@ -1178,22 +1165,20 @@ pub(crate) async fn flush_dist_spawn_requests(
 /// `reply_tag`. Absent state is stale and is dropped. Abandoned requests never
 /// reach here: the abandon BIF removes an unflushed request first.
 fn deliver_noconnection_spawn_reply(
-    to: erly_symbols::Pid,
-    request_ref: erly_symbols::Ref,
+    to: DreamPid,
+    request_ref: dreamvm_term::Ref,
     scheduler: &mut Scheduler,
 ) {
     use dreamvm_resources::DistEvent;
-    use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
     // Enter through the same scheduler-owned event path as a wire reply. The
     // requester may have migrated while this async send attempt was in flight,
     // so only apply-time routing may inspect its reply policy or abandonment
     // marker. The event will follow the current owner before those effects run.
     scheduler.dist_inbox_sender().push(DistEvent::SpawnReply {
-        to: DreamPid::new(to.clone()),
-        request_id: DreamRef::new(request_ref),
+        to: to.clone(),
+        request_id: request_ref,
         ok: false,
-        pid: DreamPid::new(to),
+        pid: to,
         error_reason: "noconnection".to_owned(),
         link: false,
         monitor: false,
@@ -1343,16 +1328,34 @@ async fn flush_dist_spawn_link(
 mod tests {
     use super::*;
 
-    /// A throwaway `erly_symbols::Ref` for tests (local node, given low word).
-    fn test_ref(n: u32) -> erly_symbols::Ref {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom");
-        erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
+    /// A throwaway VM-owned reference for tests.
+    fn test_ref(scheduler: &Scheduler, n: u32) -> dreamvm_term::Ref {
+        scheduler
+            .vm_identity_domain()
+            .mint_ref_words(&[n])
+            .expect("valid test reference")
     }
 
     fn new_test_scheduler() -> Scheduler {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_bif_erlang::BifTable;
         Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    fn activate_test_identity(scheduler: &Scheduler, node: &str, creation: u32) {
+        let token = scheduler
+            .vm_identity_domain()
+            .begin_distribution_incarnation()
+            .expect("reserve test distribution incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse(node).expect("valid test node name"),
+            creation,
+        )
+        .expect("reserve test wire identity");
+        scheduler
+            .vm_identity_domain()
+            .activate_distribution(&token, &mut reservation)
+            .expect("activate test distribution identity");
     }
 
     fn lower_monitor_failure_probe(bytes: &[u8], scheduler: &Scheduler) -> dreamvm_ir::DreamModule {
@@ -1394,9 +1397,7 @@ mod tests {
         dreamvm_bif_erlang::lifecycle::seed_live_node(&scheduler.vm_registries(), "dream@host");
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&scheduler.vm_registries(), true);
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&scheduler.vm_registries(), true);
-        scheduler
-            .process_table_mut()
-            .set_wire_node_alias(erly_symbols::Atom::from_utf8(b"dream@host").expect("node atom"));
+        activate_test_identity(&scheduler, "dream@host", 0);
         let module = lower_monitor_failure_probe(bytes, &scheduler);
         let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
         let run = scheduler.atom_table().intern("run").expect("run atom");
@@ -1405,7 +1406,7 @@ mod tests {
             EntryPoint {
                 function: run,
                 args: vec![
-                    Term::pid(DreamPid::new(parent.clone())),
+                    Term::pid(parent.clone()),
                     atom("missing_worker"),
                     atom("peer@host"),
                     atom(alias_mode),
@@ -1434,11 +1435,11 @@ mod tests {
         assert_eq!(ready.len(), 1, "probe must announce one monitor ref");
         let ready = tuple_elements(&ready[0]);
         assert!(matches!(ready[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ready"));
-        assert!(matches!(ready[1].view(), ReprView::Pid(p) if p.inner() == &watcher));
+        assert!(matches!(ready[1].view(), ReprView::Pid(p) if p == &watcher));
         let ReprView::Ref(reference) = ready[2].view() else {
             panic!("ready message must carry the monitor ref");
         };
-        let reference = reference.inner().clone();
+        let reference = reference.clone();
         assert_eq!(
             scheduler.process_table().resolve_alias(&reference),
             Some(watcher.clone()),
@@ -1479,13 +1480,13 @@ mod tests {
         assert_eq!(messages.len(), 2, "ready plus exactly one completion");
         let done = tuple_elements(&messages[1]);
         assert!(matches!(done[0].view(), ReprView::Atom(a) if a.atom().as_str() == "done"));
-        assert!(matches!(done[1].view(), ReprView::Ref(r) if r.inner() == &reference));
+        assert!(matches!(done[1].view(), ReprView::Ref(r) if r == &reference));
         let down = tuple_elements(&done[2]);
         assert_eq!(down.len(), 5);
         assert!(
             matches!(down[0].view(), ReprView::Atom(a) if a.atom().as_str() == "monitor_failed")
         );
-        assert!(matches!(down[1].view(), ReprView::Ref(r) if r.inner() == &reference));
+        assert!(matches!(down[1].view(), ReprView::Ref(r) if r == &reference));
         assert!(matches!(down[2].view(), ReprView::Atom(a) if a.atom().as_str() == "process"));
         let object = tuple_elements(&down[3]);
         assert!(
@@ -1510,14 +1511,15 @@ mod tests {
             .get(&watcher)
             .expect("probe waits for stop after reporting");
         let rare = watcher_process.rare_opt().expect("monitor state allocated");
-        assert!(!rare.monitors_out.contains_key(&reference));
-        assert!(!rare.name_monitors_out.contains_key(&reference));
-        assert!(!rare.alias_monitors_out.contains_key(&reference));
+        let exact_reference = reference.clone();
+        assert!(!rare.monitors_out.contains_key(&exact_reference));
+        assert!(!rare.name_monitors_out.contains_key(&exact_reference));
+        assert!(!rare.alias_monitors_out.contains_key(&exact_reference));
         assert!(
             !scheduler
                 .process_table()
                 .monitor_tags
-                .contains_key(&reference)
+                .contains_key(&exact_reference)
         );
         assert_eq!(
             scheduler.process_table().resolve_alias(&reference),
@@ -1538,11 +1540,14 @@ mod tests {
         use dreamvm_process::{PendingDistLink, ProcessStatus, SpawnOpts, signal_queue::Signal};
 
         let mut scheduler = new_test_scheduler();
-        scheduler
-            .process_table_mut()
-            .set_wire_node_alias(erly_symbols::Atom::known("dream@host"));
+        activate_test_identity(&scheduler, "dream@host", 0);
         let linker = scheduler.process_table_mut().spawn(SpawnOpts::default());
-        let remote = erly_symbols::Pid::new("peer@host".parse().unwrap(), 9, 0, 1);
+        let remote = DreamPid::external(erly_symbols::Pid::new(
+            "peer@host".parse().unwrap(),
+            9,
+            0,
+            1,
+        ));
         let process = scheduler.process_table_mut().get_mut(&linker).unwrap();
         process.status = ProcessStatus::Suspended;
         process.flags.trap_exit = true;
@@ -1577,7 +1582,7 @@ mod tests {
                     reason: dreamvm_process::ExitReason::Abnormal(reason),
                     link_exit: true,
                     ..
-                } if from.inner() == &remote
+                } if from == &remote
                     && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "noconnection"))
             }),
             "failed link signals: {signals:?}"
@@ -1594,15 +1599,15 @@ mod tests {
     #[test]
     fn noconnection_spawn_reply_uses_custom_reply_tag() {
         use dreamvm_process::DistSpawnReplyState;
-        use dreamvm_term::{Ref as DreamRef, ReprView, Term};
+        use dreamvm_term::{ReprView, Term};
 
         let mut scheduler = new_test_scheduler();
         let requester = scheduler.process_table_mut().spawn(Default::default());
 
-        let spawn_ref = test_ref(7);
+        let spawn_ref = test_ref(&scheduler, 7);
         // The custom reply tag `T` -- a distinct ref, as erpc multicall uses.
-        let custom_tag_ref = test_ref(42);
-        let custom_tag = Term::reference(DreamRef::new(custom_tag_ref.clone()));
+        let custom_tag_ref = test_ref(&scheduler, 42);
+        let custom_tag = Term::reference(custom_tag_ref.clone());
 
         // The `{reply, error_only}` + `{reply_tag, T}` + `{monitor, [{tag, T}]}`
         // erpc multicall config: NO_SMSG set (suppress success), the error reply
@@ -1646,8 +1651,7 @@ mod tests {
         // default `spawn_reply` atom.
         match elems[0].view() {
             ReprView::Ref(r) => assert_eq!(
-                r.inner(),
-                &custom_tag_ref,
+                r, &custom_tag_ref,
                 "reply tag must be the recorded custom reply_tag T"
             ),
             other => panic!("reply tag must be the custom reference T, got {other:?}"),
@@ -1655,7 +1659,7 @@ mod tests {
         // Element 1: the spawn ref.
         match elems[1].view() {
             ReprView::Ref(r) => {
-                assert_eq!(r.inner(), &spawn_ref, "element 1 is the spawn ref")
+                assert_eq!(r, &spawn_ref, "element 1 is the spawn ref")
             }
             other => panic!("element 1 must be the spawn ref, got {other:?}"),
         }
@@ -1685,7 +1689,7 @@ mod tests {
     fn noconnection_spawn_reply_without_state_is_dropped() {
         let mut scheduler = new_test_scheduler();
         let requester = scheduler.process_table_mut().spawn(Default::default());
-        let spawn_ref = test_ref(11);
+        let spawn_ref = test_ref(&scheduler, 11);
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
         let _ = scheduler.run_one();
@@ -1703,12 +1707,12 @@ mod tests {
     #[test]
     fn noconnection_spawn_reply_honours_no_emsg_suppression() {
         use dreamvm_process::DistSpawnReplyState;
-        use dreamvm_term::{Ref as DreamRef, Term};
+        use dreamvm_term::Term;
 
         let mut scheduler = new_test_scheduler();
         let requester = scheduler.process_table_mut().spawn(Default::default());
-        let spawn_ref = test_ref(13);
-        let tag = Term::reference(DreamRef::new(test_ref(99)));
+        let spawn_ref = test_ref(&scheduler, 13);
+        let tag = Term::reference(test_ref(&scheduler, 99));
 
         scheduler.process_table_mut().record_dist_spawn_reply_state(
             &requester,
@@ -1754,7 +1758,12 @@ mod tests {
 
         let mut scheduler = new_test_scheduler();
         let requester = scheduler.process_table_mut().spawn(Default::default());
-        let child = erly_symbols::Pid::new("peer@host".parse().unwrap(), 90, 0, 0);
+        let child = DreamPid::external(erly_symbols::Pid::new(
+            "peer@host".parse().unwrap(),
+            90,
+            0,
+            0,
+        ));
         let process = scheduler.process_table_mut().get_mut(&requester).unwrap();
         process.status = dreamvm_process::ProcessStatus::Suspended;
         process.rare_mut().links.insert(child.clone());
@@ -1789,7 +1798,7 @@ mod tests {
                 reason: ExitReason::Abnormal(reason),
                 link_exit: true,
                 ..
-            } if from.inner() == &child
+            } if from == child
                 && matches!(reason.view(), dreamvm_term::ReprView::Atom(atom)
                     if atom.atom().as_str() == "noconnection")
         ));

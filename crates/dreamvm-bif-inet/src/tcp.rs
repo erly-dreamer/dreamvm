@@ -1006,7 +1006,10 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
         return false;
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Tcp);
+    let Some(id) = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Tcp)
+    else {
+        return false;
+    };
     socket_delivery::arm(id, mode, owner, Some(rx));
     // Seed the reader's framing budget before it starts reading.
     inner.arm_budget(mode);
@@ -3978,7 +3981,8 @@ fn apply_active_mode(
         Some(owner) if mode.is_active() => {
             let handle = tokio_handle()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let id = socket_delivery::register(owner.clone(), socket_term.clone(), kind);
+            let id = socket_delivery::register(owner.clone(), socket_term.clone(), kind)
+                .ok_or_else(badarg)?;
             socket_delivery::arm(id, mode, owner, Some(rx));
             // Seed the reader's framing budget before it starts reading.
             inner.arm_budget(mode);
@@ -4861,10 +4865,11 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
         return Err(badarg());
     }
 
-    let mref = fresh_socket_monitor_ref();
+    let registry = crate::monitor::current_or_standalone_monitor_registry();
+    let mref = fresh_socket_monitor_ref(&registry);
     if let Some(watcher) = async_bif::owning_pid_attribution() {
         let key = rref.as_ptr() as usize;
-        crate::monitor::current_or_standalone_monitor_registry().register(
+        let registered = registry.register(
             key,
             &socket_term,
             &mref,
@@ -4877,7 +4882,7 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
         // socket between the first lookup and this point, either its close walk
         // drains the new record or this check observes the closed handle and
         // drains it with `noproc`; the record cannot be silently stranded.
-        if !is_live_socket_resource(&rref) {
+        if registered && !is_live_socket_resource(&rref) {
             notify_socket_down(key, &socket_monitor_reason("noproc"));
         }
     }
@@ -5079,12 +5084,13 @@ pub(crate) fn socket_monitor_reason(name: &str) -> Term {
 /// socket monitor is node-local and never crosses the distribution wire, so the
 /// sentinel node matches the existing inet-crate convention for locally-minted
 /// references.
-fn fresh_socket_monitor_ref() -> Term {
-    let counter = dreamvm_term::next_ref_counter();
-    let ids = dreamvm_term::ref_counter_words(counter);
-    let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
-    let erl_ref = erly_symbols::Ref::new(node, 0, &ids).expect("3-word ref is always valid");
-    Term::reference(dreamvm_term::Ref::new(erl_ref))
+fn fresh_socket_monitor_ref(registry: &crate::monitor::InetMonitorRegistry) -> Term {
+    let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+    let reference = registry
+        .identity_domain()
+        .mint_ref(words)
+        .expect("socket monitor reference words satisfy OTP bounds");
+    Term::reference(reference)
 }
 
 // ---------------------------------------------------------------------------
@@ -6257,7 +6263,7 @@ mod tests {
                 let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
-                d.owner.inner() == w.inner()
+                &d.owner == w
             })
             .collect();
         assert_eq!(deliveries.len(), 1, "active:true must deliver one message");
@@ -7407,9 +7413,13 @@ mod tests {
 
     /// Build a `Repr::Pid` term with the given id (serial 0, creation 0).
     fn pid_term(id: u32) -> Term {
-        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
-        let inner = erly_symbols::Pid::new(node, id, 0, 0);
-        Term::pid(dreamvm_term::Pid::new(inner))
+        let registry = crate::monitor::current_or_standalone_monitor_registry();
+        Term::pid(
+            registry
+                .identity_domain()
+                .mint_pid(id, 0)
+                .expect("valid test pid"),
+        )
     }
 
     /// Read the recorded controlling pid off a socket resource term.
@@ -8121,7 +8131,7 @@ mod tests {
                 let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
-                d.owner.inner() == w.inner()
+                &d.owner == w
             })
             .collect();
         assert_eq!(
@@ -8182,7 +8192,7 @@ mod tests {
                 let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
-                d.owner.inner() == w.inner()
+                &d.owner == w
             })
             .collect();
         assert!(
@@ -9293,7 +9303,7 @@ mod tests {
         let nobody = {
             let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
             // A pid that no test ever uses as a caller, so nothing matches it.
-            dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
+            dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
         };
         let ours = drain_own(&nobody);
         assert!(
@@ -9333,7 +9343,7 @@ mod tests {
         let caller = {
             let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
             let inner = erly_symbols::Pid::new(node, 77777, 0, 0);
-            dreamvm_term::Pid::new(inner)
+            dreamvm_term::Pid::external(inner)
         };
         async_bif::set_current_pid(caller.clone());
 
@@ -9512,7 +9522,7 @@ mod tests {
         let caller = {
             let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
             let inner = erly_symbols::Pid::new(node, 88888, 0, 0);
-            dreamvm_term::Pid::new(inner)
+            dreamvm_term::Pid::external(inner)
         };
         async_bif::set_current_pid(caller.clone());
 
@@ -10555,10 +10565,10 @@ mod tests {
             let ReprView::Pid(w) = worker.view() else {
                 panic!("pid");
             };
-            let w_inner = w.inner().clone();
+            let watcher = w.clone();
             let mut d: Vec<_> = socket_delivery::drain()
                 .into_iter()
-                .filter(|x| x.owner.inner() == &w_inner)
+                .filter(|x| x.owner == watcher)
                 .collect();
             assert_eq!(d.len(), 1, "exactly one active delivery expected");
             let msg = d.remove(0).message;
@@ -10797,7 +10807,7 @@ mod tests {
     /// A throwaway pid term (the closed-handle paths do not gate on the pid).
     fn self_pid_term() -> Term {
         let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
-        Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+        Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
             node, 7, 0, 0,
         )))
     }
@@ -11079,10 +11089,10 @@ mod tests {
         let ReprView::Pid(w) = worker.view() else {
             panic!("worker is a pid");
         };
-        let w_inner = w.inner().clone();
+        let watcher = w.clone();
         let deliveries: Vec<_> = socket_delivery::drain()
             .into_iter()
-            .filter(|d| d.owner.inner() == &w_inner)
+            .filter(|d| d.owner == watcher)
             .collect();
 
         let _ = bif_close_1_inner(client);
@@ -11273,10 +11283,10 @@ mod tests {
         let ReprView::Pid(w) = worker.view() else {
             panic!("pid");
         };
-        let w_inner = w.inner().clone();
+        let watcher = w.clone();
         let d: Vec<_> = socket_delivery::drain()
             .into_iter()
-            .filter(|x| x.owner.inner() == &w_inner)
+            .filter(|x| x.owner == watcher)
             .collect();
         assert_eq!(d.len(), 1, "one frame reassembled across two reads");
         assert_eq!(framed_bin(&d[0]), b"abcde");
@@ -11316,10 +11326,10 @@ mod tests {
         let ReprView::Pid(w) = worker.view() else {
             panic!("pid");
         };
-        let w_inner = w.inner().clone();
+        let watcher = w.clone();
         let d: Vec<_> = socket_delivery::drain()
             .into_iter()
-            .filter(|x| x.owner.inner() == &w_inner)
+            .filter(|x| x.owner == watcher)
             .collect();
         assert_eq!(d.len(), 1, "one line delivered");
         // List mode carries raw bytes (`FramedList`); `message_term` renders the
@@ -11768,7 +11778,8 @@ mod tests {
     /// non-reference raises `badarg`.
     #[test]
     fn inet_cancel_monitor_ref_false_nonref_badarg() {
-        let mref = fresh_socket_monitor_ref();
+        let registry = crate::monitor::current_or_standalone_monitor_registry();
+        let mref = fresh_socket_monitor_ref(&registry);
         let r = bif_inet_cancel_monitor_1_inner(mref).expect("cancel_monitor must not raise");
         assert!(
             matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
@@ -12557,7 +12568,7 @@ mod tests {
                 let ReprView::Pid(w) = worker.view() else {
                     return false;
                 };
-                d.owner.inner() == w.inner()
+                &d.owner == w
             })
             .collect();
 

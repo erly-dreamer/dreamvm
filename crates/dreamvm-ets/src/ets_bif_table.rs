@@ -14,8 +14,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 use crate::registry::{EtsRegistry, TableId, parse_table_options};
 use crate::table::{WriteConcurrency, atom_term, effective_write_concurrency};
@@ -66,7 +65,7 @@ fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Opti
 
 /// Function pointer type for ETS BIFs.
 ///
-/// Carries the calling process's `ErlPid`, the argument slice, and a
+/// Carries the calling process's `DreamPid`, the argument slice, and a
 /// reference to the `RwLock`-wrapped VM `EtsRegistry`.
 ///
 /// Each BIF acquires the appropriate lock internally:
@@ -78,7 +77,7 @@ fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Opti
 ///   these modify `tables`, `named`, or `next_id` and need exclusive access
 ///   to the directory.
 pub type EtsBifFn =
-    fn(caller: &ErlPid, args: &[Term], ets: &RwLock<EtsRegistry>) -> Result<Term, Exception>;
+    fn(caller: &DreamPid, args: &[Term], ets: &RwLock<EtsRegistry>) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
 // EtsBifEntry
@@ -103,7 +102,7 @@ pub struct EtsBifEntry {
 // ---------------------------------------------------------------------------
 
 fn shim_new_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -132,7 +131,7 @@ fn shim_new_2(
 }
 
 fn shim_insert_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -152,7 +151,7 @@ fn shim_insert_2(
 }
 
 fn shim_insert_new_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -166,7 +165,7 @@ fn shim_insert_new_2(
 }
 
 fn shim_all_0(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -184,7 +183,7 @@ fn shim_all_0(
 }
 
 fn shim_lookup_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -220,7 +219,7 @@ fn shim_lookup_2(
 }
 
 fn shim_delete_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -233,7 +232,7 @@ fn shim_delete_1(
 }
 
 fn shim_whereis_1(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -258,7 +257,7 @@ fn shim_whereis_1(
 }
 
 fn shim_delete_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -271,7 +270,7 @@ fn shim_delete_2(
 }
 
 fn shim_delete_object_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -283,7 +282,7 @@ fn shim_delete_object_2(
 }
 
 fn shim_member_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -295,7 +294,7 @@ fn shim_member_2(
 }
 
 fn shim_tab2list_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -307,7 +306,7 @@ fn shim_tab2list_1(
 }
 
 fn shim_first_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -319,7 +318,7 @@ fn shim_first_1(
 }
 
 fn shim_next_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -331,7 +330,7 @@ fn shim_next_2(
 }
 
 fn shim_last_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -343,7 +342,7 @@ fn shim_last_1(
 }
 
 fn shim_prev_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -355,7 +354,7 @@ fn shim_prev_2(
 }
 
 fn shim_first_lookup_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -367,7 +366,7 @@ fn shim_first_lookup_1(
 }
 
 fn shim_last_lookup_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -379,7 +378,7 @@ fn shim_last_lookup_1(
 }
 
 fn shim_next_lookup_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -391,7 +390,7 @@ fn shim_next_lookup_2(
 }
 
 fn shim_prev_lookup_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -403,7 +402,7 @@ fn shim_prev_lookup_2(
 }
 
 fn shim_delete_all_objects_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -415,7 +414,7 @@ fn shim_delete_all_objects_1(
 }
 
 fn shim_info_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -435,7 +434,7 @@ fn shim_info_1(
 }
 
 fn shim_info_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -461,7 +460,7 @@ fn shim_info_2(
 }
 
 fn shim_select_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -473,7 +472,7 @@ fn shim_select_2(
 }
 
 fn shim_select_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -489,7 +488,7 @@ fn shim_select_3(
 }
 
 fn shim_select_1(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -501,7 +500,7 @@ fn shim_select_1(
 }
 
 fn shim_select_reverse_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -513,7 +512,7 @@ fn shim_select_reverse_2(
 }
 
 fn shim_select_reverse_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -529,7 +528,7 @@ fn shim_select_reverse_3(
 }
 
 fn shim_select_reverse_1(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -541,7 +540,7 @@ fn shim_select_reverse_1(
 }
 
 fn shim_slot_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -553,7 +552,7 @@ fn shim_slot_2(
 }
 
 fn shim_select_delete_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -565,7 +564,7 @@ fn shim_select_delete_2(
 }
 
 fn shim_match_delete_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -577,7 +576,7 @@ fn shim_match_delete_2(
 }
 
 fn shim_match_object_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -589,7 +588,7 @@ fn shim_match_object_2(
 }
 
 fn shim_match_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -601,7 +600,7 @@ fn shim_match_2(
 }
 
 fn shim_match_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -617,7 +616,7 @@ fn shim_match_3(
 }
 
 fn shim_match_1(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -629,7 +628,7 @@ fn shim_match_1(
 }
 
 fn shim_match_object_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -645,7 +644,7 @@ fn shim_match_object_3(
 }
 
 fn shim_match_object_1(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -657,7 +656,7 @@ fn shim_match_object_1(
 }
 
 fn shim_select_replace_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -669,7 +668,7 @@ fn shim_select_replace_2(
 }
 
 fn shim_lookup_element_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -717,7 +716,7 @@ fn shim_lookup_element_3(
 }
 
 fn shim_lookup_element_default_4(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -767,24 +766,24 @@ fn shim_lookup_element_default_4(
 }
 
 fn shim_give_away_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
+    let registry = ets.read().expect("ets registry lock poisoned");
     let new_owner = match args[1].view() {
-        ReprView::Pid(p) => p.inner().clone(),
+        ReprView::Pid(p) if p.local_parts(registry.identity_domain()).is_some() => p.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // give_away is &self (only mutates per-table owner field): read lock.
-    ets.read()
-        .expect("ets registry lock poisoned")
+    registry
         .give_away(&args[0], caller, new_owner, args[2].clone())
         .map_err(|e| e.into_exception())
 }
 
 fn shim_update_element_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -796,7 +795,7 @@ fn shim_update_element_3(
 }
 
 fn shim_update_counter_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -808,7 +807,7 @@ fn shim_update_counter_3(
 }
 
 fn shim_update_element_4(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -820,7 +819,7 @@ fn shim_update_element_4(
 }
 
 fn shim_update_counter_4(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -838,7 +837,7 @@ fn shim_update_counter_4(
 }
 
 fn shim_select_count_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -850,7 +849,7 @@ fn shim_select_count_2(
 }
 
 fn shim_rename_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -863,7 +862,7 @@ fn shim_rename_2(
 }
 
 fn shim_take_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -875,7 +874,7 @@ fn shim_take_2(
 }
 
 fn shim_safe_fixtable_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -887,7 +886,7 @@ fn shim_safe_fixtable_2(
 }
 
 fn shim_setopts_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -900,7 +899,7 @@ fn shim_setopts_2(
 }
 
 fn shim_match_spec_compile_1(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -913,7 +912,7 @@ fn shim_match_spec_compile_1(
 }
 
 fn shim_is_compiled_ms_1(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -926,7 +925,7 @@ fn shim_is_compiled_ms_1(
 }
 
 fn shim_match_spec_run_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -938,7 +937,7 @@ fn shim_match_spec_run_2(
 }
 
 fn shim_repair_continuation_2(
-    _caller: &ErlPid,
+    _caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -1006,7 +1005,7 @@ fn flatten_charlist_or_binary(t: &Term) -> Option<String> {
 /// `ets:tab2file/2` -- dump a table to disk in the OTP halt-log format with no
 /// extended info (no trailer), matching OTP's `tab2file/2` default.
 fn shim_tab2file_2(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -1023,7 +1022,7 @@ fn shim_tab2file_2(
 ///
 /// OTP source: `lib/stdlib/src/ets.erl` `tab2file/3` + `parse_ft_options/1`.
 fn shim_tab2file_3(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -1036,7 +1035,7 @@ fn shim_tab2file_3(
 /// build the `erly_ets_snapshot` header, convert objects to `erly_etf::Term`,
 /// and write the halt-log file. The exact inverse of [`shim_file2tab_1`].
 fn tab2file_write(
-    caller: &ErlPid,
+    caller: &DreamPid,
     tab: &Term,
     file: &Term,
     extended_info: &[erly_ets_snapshot::EtsExtendedInfo],
@@ -1289,7 +1288,7 @@ fn undefined_atom() -> erly_symbols::Atom {
 // and `erly-disk-log` / `erly-ets-snapshot` source.
 
 fn shim_file2tab_1(
-    caller: &ErlPid,
+    caller: &DreamPid,
     args: &[Term],
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
@@ -1940,7 +1939,7 @@ impl EtsBifTable {
     pub fn dispatch(
         &self,
         idx: usize,
-        caller: &ErlPid,
+        caller: &DreamPid,
         args: &[Term],
         ets: &RwLock<EtsRegistry>,
     ) -> Result<Term, Exception> {
@@ -2331,13 +2330,14 @@ mod tests {
     // ets:whereis/1 behaviour (OTP `erl_db.c::ets_whereis_1`)
     // -----------------------------------------------------------------------
 
-    fn caller_pid() -> ErlPid {
-        ErlPid::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-            0,
-        )
+    fn test_domain() -> &'static dreamvm_term::VmIdentityDomain {
+        static DOMAIN: std::sync::OnceLock<dreamvm_term::VmIdentityDomain> =
+            std::sync::OnceLock::new();
+        DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
+    }
+
+    fn caller_pid() -> DreamPid {
+        test_domain().mint_pid(1, 0).expect("test caller")
     }
 
     fn atom_arg(name: &str) -> Term {
@@ -2345,7 +2345,7 @@ mod tests {
     }
 
     fn make_ets() -> RwLock<EtsRegistry> {
-        RwLock::new(EtsRegistry::new())
+        RwLock::new(EtsRegistry::new(test_domain().clone()))
     }
 
     #[test]
@@ -2556,7 +2556,7 @@ mod tests {
         let table = EtsBifTable::new();
         let ets = make_ets();
         let caller = caller_pid();
-        let caller_term = Term::pid(dreamvm_term::Pid::new(caller));
+        let caller_term = Term::pid(caller);
 
         let head = atom_arg("$1");
         let guard = Term::tuple(vec![

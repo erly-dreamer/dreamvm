@@ -33,7 +33,7 @@
 use dreamvm_error::Exception;
 use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken};
 use dreamvm_term::{Pid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 use dreamvm_bif_macro::bif;
 
@@ -49,6 +49,11 @@ fn nil() -> Term {
 
 fn bool_term(b: bool) -> Term {
     atom(if b { "true" } else { "false" })
+}
+
+fn local_pid_key(pid: &Pid, table: &ProcessTable) -> Option<Pid> {
+    pid.local_parts(table.identity_domain())?;
+    Some(pid.clone())
 }
 
 /// Read `b` from a Term: accepts the atoms `true` / `false`. Returns None
@@ -119,12 +124,14 @@ fn bif_seq_trace_2(
         if !matches!(value.view(), ReprView::Nil) {
             return Err(Exception::badarg_no_interner());
         }
-        let pid = caller.inner().clone();
+        let Some(pid) = local_pid_key(caller, table) else {
+            return Err(Exception::badarg_no_interner());
+        };
         let Some(proc) = table.get_mut(&pid) else {
             return Err(Exception::badarg_no_interner());
         };
         let prior = match proc.flags.seq_trace_token.take() {
-            Some(token) => token.to_token_tuple(&Pid::new(pid.clone())),
+            Some(token) => token.to_token_tuple(caller),
             None => nil(),
         };
         return Ok(prior);
@@ -186,7 +193,9 @@ fn bif_seq_trace_2(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    let pid = caller.inner().clone();
+    let Some(pid) = local_pid_key(caller, table) else {
+        return Err(Exception::badarg_no_interner());
+    };
     let Some(proc) = table.get_mut(&pid) else {
         return Err(Exception::badarg_no_interner());
     };
@@ -248,7 +257,9 @@ fn bif_seq_trace_info_1(
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let pid = caller.inner().clone();
+    let Some(pid) = local_pid_key(caller, table) else {
+        return Err(Exception::badarg_no_interner());
+    };
     let Some(proc) = table.get(&pid) else {
         return Err(Exception::badarg_no_interner());
     };
@@ -311,8 +322,7 @@ fn bif_seq_trace_print_1(
     term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let pid = caller.inner().clone();
-    Ok(bool_term(do_seq_trace_print(table, &pid, None, term)))
+    Ok(bool_term(do_seq_trace_print(table, caller, None, term)))
 }
 
 /// `erlang:seq_trace_print/2(Label, Term)` -- only emit if the calling
@@ -337,10 +347,9 @@ fn bif_seq_trace_print_2(
     // `have_no_seqtrace` first (-> false), then `EQ(Label, token_label)`. Any
     // term is a valid Label and a mismatch is `false`, never badarg. The label
     // is compared with `=:=`, which is exactly DREAM's `Term: Eq`.
-    let pid = caller.inner().clone();
     Ok(bool_term(do_seq_trace_print(
         table,
-        &pid,
+        caller,
         Some(label),
         term,
     )))
@@ -359,14 +368,17 @@ fn bif_seq_trace_print_2(
 /// SEQ_TRACE_PRINT, NIL, p)`, returning `true`.
 fn do_seq_trace_print(
     table: &mut ProcessTable,
-    pid: &ErlPid,
+    pid: &Pid,
     match_label: Option<Term>,
     msg: Term,
 ) -> bool {
+    let Some(pid_key) = local_pid_key(pid, table) else {
+        return false;
+    };
     // Snapshot whether the print would fire and advance the serial in one
     // borrow, then emit with the (cloned) updated token.
     let token = {
-        let Some(proc) = table.get_mut(pid) else {
+        let Some(proc) = table.get_mut(&pid_key) else {
             return false;
         };
         let Some(token) = proc.flags.seq_trace_token.as_mut() else {
@@ -385,7 +397,7 @@ fn do_seq_trace_print(
         }
         // OTP: `seq_trace_update_serial(p)` runs before `seq_trace_output`.
         // It also stamps the caller as the token's sender.
-        token.update_serial_for_send(&Pid::new(pid.clone()));
+        token.update_serial_for_send(pid);
         token.clone()
     };
     // OTP passes NIL as the receiver for a PRINT event.
@@ -393,7 +405,7 @@ fn do_seq_trace_print(
         table,
         SeqTraceType::Print,
         &token,
-        Term::pid(Pid::new(pid.clone())),
+        Term::pid(pid.clone()),
         nil(),
         msg,
     );
@@ -459,7 +471,7 @@ impl SeqTraceType {
 /// what `seq_trace:set_system_tracer/1` calls.
 ///
 /// OTP source: `erl_trace.c::erts_set_system_seq_tracer` (line 449).
-pub fn set_system_seq_tracer(tracer: Option<ErlPid>) -> Option<ErlPid> {
+pub fn set_system_seq_tracer(tracer: Option<Pid>) -> Option<Pid> {
     let vm = current_or_fallback();
     let mut slot = vm.system_seq_tracer.write().unwrap();
     std::mem::replace(&mut *slot, tracer)
@@ -471,7 +483,7 @@ pub fn set_system_seq_tracer(tracer: Option<ErlPid>) -> Option<ErlPid> {
 /// `seq_trace:get_system_tracer/0` calls (it expects `false` for `None`).
 ///
 /// OTP source: `erl_trace.c::erts_get_system_seq_tracer` (line 476).
-pub fn get_system_seq_tracer() -> Option<ErlPid> {
+pub fn get_system_seq_tracer() -> Option<Pid> {
     let vm = current_or_fallback();
     vm.system_seq_tracer.read().unwrap().clone()
 }
@@ -577,15 +589,18 @@ fn emit_seq_trace_event(
 pub fn emit_seq_trace_send(
     table: &mut ProcessTable,
     token: &SeqTraceToken,
-    sender: &ErlPid,
+    sender: &dreamvm_term::Pid,
     receiver: Term,
     msg: Term,
 ) {
+    let Some(sender) = table.resident_pid(sender) else {
+        return;
+    };
     emit_seq_trace_event(
         table,
         SeqTraceType::Send,
         token,
-        Term::pid(Pid::new(sender.clone())),
+        Term::pid(sender),
         receiver,
         msg,
     );
@@ -608,9 +623,12 @@ pub fn emit_seq_trace_send(
 pub fn emit_seq_trace_receive(
     table: &mut ProcessTable,
     token: &SeqTraceToken,
-    receiver: &ErlPid,
+    receiver: &dreamvm_term::Pid,
     msg: Term,
 ) {
+    let Some(receiver) = table.resident_pid(receiver) else {
+        return;
+    };
     let sender = match &token.sender {
         Some(p) => Term::pid(p.clone()),
         None => atom("undefined"),
@@ -620,7 +638,7 @@ pub fn emit_seq_trace_receive(
         SeqTraceType::Receive,
         token,
         sender,
-        Term::pid(Pid::new(receiver.clone())),
+        Term::pid(receiver),
         msg,
     );
 }
@@ -637,7 +655,7 @@ pub fn emit_seq_trace_receive(
 /// sequential `receive` event using the fields as they arrived.
 pub fn apply_native_receive_semantics(
     table: &mut ProcessTable,
-    receiver: &ErlPid,
+    receiver: &dreamvm_term::Pid,
     msg: &Term,
     token: MsgToken,
 ) {
@@ -670,11 +688,22 @@ mod tests {
     use dreamvm_process::SpawnOpts;
     use std::sync::Arc;
 
-    fn setup() -> (ProcessTable, erly_symbols::Pid) {
+    fn table_in_fresh_domain(atom_table: Arc<AtomTable>) -> ProcessTable {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        ProcessTable::new_in_domain(atom_table, domain)
+    }
+
+    fn setup() -> (ProcessTable, Pid) {
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let pid = table.spawn(SpawnOpts::default());
         (table, pid)
+    }
+
+    fn local_pid(table: &ProcessTable, pid: Pid) -> Pid {
+        table
+            .resident_pid(&pid)
+            .expect("spawned test pid remains resident in its exact VM domain")
     }
 
     /// `seq_trace_info/1` with NO token: OTP's `have_no_seqtrace` branch
@@ -684,7 +713,7 @@ mod tests {
     #[test]
     fn seq_trace_info_no_token_matches_otp() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
 
         // Flags -> {What, false}, even with no token.
         for flag in [
@@ -736,7 +765,7 @@ mod tests {
     #[test]
     fn seq_trace_set_label_then_read_back() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         let prev =
             bif_seq_trace_2_inner(&caller, atom("label"), Term::int(42), &mut table).unwrap();
         // OTP materializes a default token first, so the prior label is the
@@ -755,7 +784,7 @@ mod tests {
     #[test]
     fn seq_trace_set_send_then_print_fires() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         // No print flag set yet -- seq_trace_print/1 must return false.
         let fires = bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
         assert!(matches!(fires.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
@@ -767,7 +796,7 @@ mod tests {
     #[test]
     fn seq_trace_serial_round_trip() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         let serial = serial_tuple(0, 7);
         bif_seq_trace_2_inner(&caller, atom("serial"), serial, &mut table).unwrap();
         let info = bif_seq_trace_info_1_inner(&caller, atom("serial"), &mut table).unwrap();
@@ -790,7 +819,7 @@ mod tests {
     #[test]
     fn seq_trace_unknown_component_returns_badarg() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         let res = bif_seq_trace_2_inner(&caller, atom("nope"), atom("true"), &mut table);
         assert!(res.is_err());
     }
@@ -803,7 +832,7 @@ mod tests {
     #[test]
     fn seq_trace_set_no_token_returns_default_prior_not_nil() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
 
         // label on a fresh process -> prior is 0, NOT [].
         let prev =
@@ -823,7 +852,7 @@ mod tests {
             "strict_monotonic_timestamp",
         ] {
             let (mut t, p) = setup();
-            let c = Pid::new(p);
+            let c = local_pid(&t, p);
             let prev = bif_seq_trace_2_inner(&c, atom(flag), atom("true"), &mut t).unwrap();
             assert!(
                 matches!(prev.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
@@ -833,7 +862,7 @@ mod tests {
 
         // serial on a fresh process -> prior is {0,0}, NOT [].
         let (mut t, p) = setup();
-        let c = Pid::new(p);
+        let c = local_pid(&t, p);
         let prev = bif_seq_trace_2_inner(&c, atom("serial"), serial_tuple(3, 9), &mut t).unwrap();
         match prev.view() {
             ReprView::Tuple(e) => {
@@ -854,7 +883,7 @@ mod tests {
     fn seq_trace_badarg_set_leaves_no_token() {
         // Malformed serial.
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         assert!(
             bif_seq_trace_2_inner(&caller, atom("serial"), atom("notuple"), &mut table).is_err()
         );
@@ -866,7 +895,7 @@ mod tests {
 
         // Non-bool flag value.
         let (mut t, p) = setup();
-        let c = Pid::new(p);
+        let c = local_pid(&t, p);
         assert!(bif_seq_trace_2_inner(&c, atom("send"), atom("notabool"), &mut t).is_err());
         let info = bif_seq_trace_info_1_inner(&c, atom("label"), &mut t).unwrap();
         assert!(
@@ -886,7 +915,7 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         let label = Term::tuple(vec![atom("my"), Term::int(7)]);
 
         bif_seq_trace_2_inner(&caller, atom("label"), label.clone(), &mut table).unwrap();
@@ -901,7 +930,8 @@ mod tests {
 
         // The event carries the tuple label in the `Label` slot.
         let tracer_pid = table.spawn(SpawnOpts::default());
-        set_system_seq_tracer(Some(tracer_pid.clone()));
+        let tracer = local_pid(&table, tracer_pid.clone());
+        set_system_seq_tracer(Some(tracer));
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
         let fired = bif_seq_trace_print_1_inner(&caller, atom("hi"), &mut table).unwrap();
         assert!(matches!(fired.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
@@ -917,7 +947,7 @@ mod tests {
     #[test]
     fn seq_trace_print_2_requires_matching_label() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         bif_seq_trace_2_inner(&caller, atom("label"), Term::int(7), &mut table).unwrap();
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
         // Mismatched label -> false.
@@ -936,7 +966,7 @@ mod tests {
     #[test]
     fn seq_trace_print_2_term_label() {
         let (mut table, pid) = setup();
-        let caller = Pid::new(pid);
+        let caller = local_pid(&table, pid);
         let label = Term::tuple(vec![atom("a"), atom("b")]);
         bif_seq_trace_2_inner(&caller, atom("label"), label.clone(), &mut table).unwrap();
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
@@ -974,18 +1004,18 @@ mod tests {
         // Sender A sets label=42, sends to receiver B. The message in B's
         // mailbox_tokens queue must carry the token with label=42.
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = Pid::new(sender_pid.clone());
+        let sender = local_pid(&table, sender_pid.clone());
 
         // Set label=42 on sender.
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(42), &mut table).unwrap();
 
         // Send a message from sender to receiver.
         let msg = Term::int(99);
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
         table
             .deliver_send(&sender_pid, &to, &msg, false)
             .expect("deliver_send");
@@ -1027,12 +1057,12 @@ mod tests {
         // OTP: `seq_trace_update_serial` increments `seq_trace_clock` on
         // every send (`erl_trace.c:936`).
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = Pid::new(sender_pid.clone());
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let sender = local_pid(&table, sender_pid.clone());
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
 
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(7), &mut table).unwrap();
 
@@ -1077,12 +1107,12 @@ mod tests {
         //
         // OTP source: `emu/msg_instrs.tab:179-199`.
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = Pid::new(sender_pid.clone());
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let sender = local_pid(&table, sender_pid.clone());
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
 
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(55), &mut table).unwrap();
         table
@@ -1123,14 +1153,14 @@ mod tests {
         // OTP: each process's `seq_trace_clock` increments independently on
         // every send (`erl_trace.c:937`).
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let a_pid = table.spawn(SpawnOpts::default());
         let b_pid = table.spawn(SpawnOpts::default());
         let c_pid = table.spawn(SpawnOpts::default());
 
-        let a = Pid::new(a_pid.clone());
-        let to_b = Term::pid(dreamvm_term::Pid::new(b_pid.clone()));
-        let to_c = Term::pid(dreamvm_term::Pid::new(c_pid.clone()));
+        let a = local_pid(&table, a_pid.clone());
+        let to_b = Term::pid(local_pid(&table, b_pid.clone()));
+        let to_c = Term::pid(local_pid(&table, c_pid.clone()));
 
         // A sets label=99 and sends to B (A's send: serial 0->1).
         bif_seq_trace_2_inner(&a, atom("label"), Term::int(99), &mut table).unwrap();
@@ -1178,11 +1208,11 @@ mod tests {
         // A process with no seq_trace token sends a message. The receiver's
         // mailbox_tokens slot must be None (no token attached).
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
         table
             .deliver_send(&sender_pid, &to, &Term::int(42), false)
             .unwrap();
@@ -1235,8 +1265,9 @@ mod tests {
 
         assert_eq!(get_system_seq_tracer(), None, "starts unset");
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
-        let tracer = table.spawn(SpawnOpts::default());
+        let mut table = table_in_fresh_domain(atom_table);
+        let tracer_key = table.spawn(SpawnOpts::default());
+        let tracer = local_pid(&table, tracer_key);
 
         let prev = set_system_seq_tracer(Some(tracer.clone()));
         assert_eq!(prev, None, "prior tracer was None");
@@ -1253,14 +1284,15 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        set_system_seq_tracer(Some(tracer_pid.clone()));
+        let tracer = local_pid(&table, tracer_pid.clone());
+        set_system_seq_tracer(Some(tracer));
 
-        let sender = Pid::new(sender_pid.clone());
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let sender = local_pid(&table, sender_pid.clone());
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
 
         // label=42, send flag on, then send (deliver_send advances the serial).
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(42), &mut table).unwrap();
@@ -1309,14 +1341,15 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        set_system_seq_tracer(Some(tracer_pid.clone()));
+        let tracer = local_pid(&table, tracer_pid.clone());
+        set_system_seq_tracer(Some(tracer));
 
-        let sender = Pid::new(sender_pid.clone());
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let sender = local_pid(&table, sender_pid.clone());
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
         // label set but `send` flag is OFF.
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(7), &mut table).unwrap();
         table
@@ -1343,12 +1376,12 @@ mod tests {
         assert_eq!(get_system_seq_tracer(), None);
 
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = Pid::new(sender_pid.clone());
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let sender = local_pid(&table, sender_pid.clone());
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
         bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(1), &mut table).unwrap();
         table
@@ -1370,14 +1403,15 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        set_system_seq_tracer(Some(tracer_pid.clone()));
+        let tracer = local_pid(&table, tracer_pid.clone());
+        set_system_seq_tracer(Some(tracer));
 
-        let sender = Pid::new(sender_pid.clone());
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let sender = local_pid(&table, sender_pid.clone());
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
         // sender: label=5, send+receive flags on so the propagated token keeps them.
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(5), &mut table).unwrap();
         bif_seq_trace_2_inner(&sender, atom("receive"), atom("true"), &mut table).unwrap();
@@ -1418,12 +1452,13 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let caller_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        set_system_seq_tracer(Some(tracer_pid.clone()));
+        let tracer = local_pid(&table, tracer_pid.clone());
+        set_system_seq_tracer(Some(tracer));
 
-        let caller = Pid::new(caller_pid.clone());
+        let caller = local_pid(&table, caller_pid.clone());
         bif_seq_trace_2_inner(&caller, atom("label"), Term::int(13), &mut table).unwrap();
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
 
@@ -1460,9 +1495,9 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let caller_pid = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_pid.clone());
+        let caller = local_pid(&table, caller_pid.clone());
         // No token at all -> false (OTP have_no_seqtrace).
         let r = bif_seq_trace_print_1_inner(&caller, atom("x"), &mut table).unwrap();
         assert!(matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
@@ -1474,14 +1509,15 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(atom_table);
+        let mut table = table_in_fresh_domain(atom_table);
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        set_system_seq_tracer(Some(tracer_pid.clone()));
+        let tracer = local_pid(&table, tracer_pid.clone());
+        set_system_seq_tracer(Some(tracer));
 
-        let sender = Pid::new(sender_pid.clone());
-        let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
+        let sender = local_pid(&table, sender_pid.clone());
+        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
         bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
         bif_seq_trace_2_inner(&sender, atom("timestamp"), atom("true"), &mut table).unwrap();
         table

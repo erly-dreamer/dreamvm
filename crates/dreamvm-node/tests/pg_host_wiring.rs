@@ -6,11 +6,11 @@
 //! Here we prove the two seams C7 owns, end to end minus the socket:
 //!
 //! 1. **Inbound:** a `DistMessage::RegSend` addressed to the scope name (exactly
-//!    what `data_publisher` on a peer sends) is routed by
-//!    `dreamvm_distribution::route_message` to the scope's registered pid -- the
-//!    supervised pg host process -- whose `handle_message` converts the term to
-//!    ETF and feeds it into `PgHost::handle_peer_message`. We observe the remote
-//!    member appear in the host's `get_members` overlay.
+//!    what `data_publisher` on a peer sends) crosses the retained distribution
+//!    inbox and resolves to the scope's registered pid -- the supervised pg
+//!    host process -- whose `handle_message` converts the term to ETF and feeds
+//!    it into `PgHost::handle_peer_message`. We observe the remote member appear
+//!    in the host's `get_members` overlay.
 //! 2. **Outbound:** `DreamNode::send_pg_protocol` flushes a REG_SEND to the
 //!    scope name on a peer over the pool's connection -- the leg the host's
 //!    `discover` / `local_data` / `update` ride. (Driven here against a peer
@@ -26,15 +26,16 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
-use dreamvm_distribution::{RouteOutcome, route_message};
+use dreamvm_distribution::{apply_events_to_table, collect_dist_events};
 use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
 use dreamvm_node::DreamNode;
 use dreamvm_process::ProcessTable;
+use dreamvm_resources::DistInbox;
 use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, NodeIdentityReservation, ReprView, Term, VmIdentityDomain};
 use erly_erldist_tokio::DistMessage;
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
 use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
@@ -59,6 +60,19 @@ fn remote_pid(node: &str, id: u32) -> ErlPid {
     ErlPid::new(erl_atom(node), id, 0, 1)
 }
 
+fn activate_domain(domain: &VmIdentityDomain, node: &str, requested_creation: u32) {
+    let incarnation = domain
+        .begin_distribution_incarnation()
+        .expect("reserve test distribution incarnation");
+    let mut reservation = NodeIdentityReservation::select(
+        NodeName::parse(node).expect("valid test node"),
+        requested_creation,
+    );
+    domain
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("activate test distribution identity");
+}
+
 /// Decode a DREAM list of pid terms into the underlying pids.
 fn pid_list(term: &Term) -> Vec<ErlPid> {
     let mut out = Vec::new();
@@ -68,7 +82,7 @@ fn pid_list(term: &Term) -> Vec<ErlPid> {
             ReprView::Nil => return out,
             ReprView::Cons(c_h, c_t) => {
                 if let ReprView::Pid(p) = c_h.view() {
-                    out.push(p.inner().clone());
+                    out.push(p.to_erly());
                 }
                 cursor = c_t;
             }
@@ -85,12 +99,17 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
     let rt = runtime();
     let atom_table = Arc::new(AtomTable::new(1024));
     let mut table = ProcessTable::new(Arc::clone(&atom_table));
+    activate_domain(table.identity_domain(), HOST_NODE, 31);
 
     // Spawn the supervised pg host and register the scope name -> its pid, so
     // an inbound REG_SEND to the scope name resolves to it (as the router does).
-    let (handle, _events, _outbound) =
-        PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom(SCOPE), rt.handle().clone())
-            .expect("host task spawns");
+    let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
+        table.identity_domain().clone(),
+        COOKIE,
+        erl_atom(SCOPE),
+        rt.handle().clone(),
+    )
+    .expect("host task spawns");
     handle
         .enable_peer_broadcast()
         .expect("enable_peer_broadcast");
@@ -108,10 +127,12 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
     table
         .register_name(scope_idx, host_pid.clone())
         .expect("register scope name");
+    let (dist_tx, dist_rx) = DistInbox::new_in_domain(table.identity_domain().clone());
 
     // Build the inbound discover + local_data as REG_SEND messages to the scope
     // name -- exactly what a peer `data_publisher` puts on the wire.
     let peer = remote_pid("dream2@127.0.0.1", 10);
+    let peer_node = NodeName::parse("dream2@127.0.0.1").expect("valid peer node");
     let member = remote_pid("dream2@127.0.0.1", 11);
     let discover = EtfTerm::Tuple(vec![
         EtfTerm::Atom(erl_atom("discover")),
@@ -132,17 +153,18 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
     ]);
 
     for msg in [discover, local_data] {
-        let reg_send = Box::new(DistMessage::RegSend {
+        let reg_send = DistMessage::RegSend {
             from: peer.clone(),
             to_name: erl_atom(SCOPE),
             message: msg,
             trace_token: None,
-        });
-        let outcome = route_message(reg_send, &mut table, &atom_table);
+        };
         assert!(
-            matches!(outcome, RouteOutcome::Delivered { .. }),
-            "REG_SEND to the scope name must resolve + deliver, got {outcome:?}"
+            collect_dist_events(&reg_send, &atom_table, &dist_tx, &peer_node).unwrap(),
+            "REG_SEND to the scope name must enter the retained inbox"
         );
+        let outcome = apply_events_to_table(dist_rx.drain(), &mut table, &atom_table);
+        assert_eq!(outcome.delivered, 1, "scope-name delivery must resolve");
         // The scheduler drives the host process: drains its mailbox and calls
         // handle_message, which forwards the term into the host task.
         host.drive(&mut table);
@@ -182,10 +204,16 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
 fn host_bif_get_members_reads_the_inbound_overlay() {
     let rt = runtime();
     let atom_table = Arc::new(AtomTable::new(1024));
+    let identity_domain = VmIdentityDomain::new();
+    activate_domain(&identity_domain, HOST_NODE, 41);
 
-    let (handle, _events, _outbound) =
-        PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom(SCOPE), rt.handle().clone())
-            .expect("host task spawns");
+    let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
+        identity_domain.clone(),
+        COOKIE,
+        erl_atom(SCOPE),
+        rt.handle().clone(),
+    )
+    .expect("host task spawns");
     handle.enable_peer_broadcast().expect("enable");
 
     let peer = remote_pid("dream2@127.0.0.1", 20);
@@ -214,15 +242,16 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
         ]))
         .expect("local_data");
 
-    let mut dispatch =
-        PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table), erl_atom(HOST_NODE));
+    let mut dispatch = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table));
     let get_members = dispatch
         .lookup("pg", "get_members", 2)
         .expect("get_members host BIF");
     let scope_term = Term::atom_indexed(AtomIndex::pack(erl_atom(SCOPE), 0, 0));
     let group_term = Term::atom_indexed(AtomIndex::pack(erl_atom("g"), 0, 0));
 
-    let test_caller = ErlPid::new(erl_atom(HOST_NODE), 1, 0, 1);
+    let test_caller = identity_domain
+        .mint_pid(1, 0)
+        .expect("valid local caller pid");
     let mut members = Term::nil();
     for _ in 0..50 {
         members = dispatch
@@ -265,29 +294,34 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
 
     let atom_table = Arc::new(AtomTable::default());
 
-    // Spawn the host OUTSIDE the runtime: PgHostHandle::spawn runs a setup
-    // block_on internally, which panics if called from within an executor. The
-    // host runs on `rt`; the node work below runs inside `rt.block_on`.
     let rt = runtime();
-    let (handle, _events, outbound) =
-        PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom(SCOPE), rt.handle().clone())
-            .expect("host spawns");
+    let mut node = DreamNode::with_epmd(
+        erly_symbols::NodeName::parse(HOST_NODE).unwrap(),
+        COOKIE,
+        Arc::clone(&atom_table),
+        epmd_addr,
+    )
+    .expect("valid node name")
+    .with_visibility(true);
+    rt.block_on(node.listen("127.0.0.1:0".parse().unwrap()))
+        .expect("activate DREAM distribution before pg host creation");
+
+    // Spawn the host OUTSIDE the runtime: spawn_in_domain runs a setup
+    // block_on internally, which panics if called from within an executor.
+    let (handle, _events, outbound) = PgHostHandle::spawn_in_domain(
+        node.identity_domain().clone(),
+        COOKIE,
+        erl_atom(SCOPE),
+        rt.handle().clone(),
+    )
+    .expect("host spawns");
     handle.enable_peer_broadcast().expect("enable");
     let shutdown_handle = handle.clone();
+    node.attach_pg_host(handle.clone(), outbound)
+        .expect("pg host identity matches DREAM");
 
     rt.block_on(async move {
-        let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
-
         // DREAM hub with an attached pg host (so peer_connected fires on dial).
-        let mut node = DreamNode::with_epmd(
-            erly_symbols::NodeName::parse(HOST_NODE).unwrap(),
-            COOKIE,
-            Arc::clone(&atom_table),
-            epmd_addr,
-        )
-        .expect("valid node name")
-        .with_visibility(true);
-        node.attach_pg_host(handle.clone(), outbound);
         assert!(node.has_pg_host(), "pg host attached");
 
         // An erly acceptor DREAM dials out to.
@@ -318,7 +352,10 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
         let mut peer_conn = out_accept.await.expect("accept task");
 
         // Send a pg `discover` term to the scope name on the peer.
-        let from = DreamPid::new(ErlPid::new(erl_atom(HOST_NODE), 1, 0, 1));
+        let from = node
+            .identity_domain()
+            .mint_pid(1, 0)
+            .expect("local pg sender id is in range");
         let discover = Term::tuple(vec![
             Term::atom_indexed(AtomIndex::pack(erl_atom("discover"), 0, 0)),
             Term::pid(from.clone()),

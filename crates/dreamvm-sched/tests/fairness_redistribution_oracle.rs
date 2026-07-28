@@ -53,8 +53,14 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::Term;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, Term, VmIdentityDomain};
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("fairness oracle only tracks pids owned by this VM")
+}
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -97,18 +103,20 @@ fn balanced_workload_redistributes() {
     // would not reflect where we SEED. The resolver reads this map; the M1
     // override wrapper consults the migration override on top, so a migrated
     // pid's new home is authoritative regardless of a stale entry here.
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
+    let resolver_domain = domain.clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -130,7 +138,7 @@ fn balanced_workload_redistributes() {
         .expect("intern spin");
 
     // Seed all M `spin(SPIN_N)` processes onto scheduler 0 -- the imbalance.
-    let mut seeded: Vec<ErlPid> = Vec::with_capacity(M);
+    let mut seeded: Vec<DreamPid> = Vec::with_capacity(M);
     for _ in 0..M {
         let pid = schedulers[0].spawn(
             module.clone(),
@@ -145,10 +153,13 @@ fn balanced_workload_redistributes() {
     {
         let mut map = placement.lock().expect("placement poisoned");
         for p in &seeded {
-            map.insert(p.clone(), 0);
+            map.insert(local_pid_key(p, &domain), 0);
         }
     }
-    let seeded_set: HashSet<ErlPid> = seeded.iter().cloned().collect();
+    let seeded_set: HashSet<LocalPidKey> = seeded
+        .iter()
+        .map(|pid| local_pid_key(pid, &domain))
+        .collect();
 
     // Drive N schedulers on N real threads until every scheduler has acquired
     // work (redistribution demonstrated) or a wall-clock safety cap (a hang
@@ -240,7 +251,7 @@ fn balanced_workload_redistributes() {
         const TURN_CAP: usize = 20_000;
         for _ in 0..TURN_CAP {
             let all_ran = sched.process_table().iter_pids().all(|pid| {
-                !seeded_set.contains(&pid)
+                !seeded_set.contains(&local_pid_key(&pid, &domain))
                     || sched
                         .process_table()
                         .get(&pid)
@@ -255,12 +266,13 @@ fn balanced_workload_redistributes() {
     }
 
     // ---- Property 1: redistribution (liveness) + no loss / no dup.
-    let mut owner_of: HashMap<ErlPid, usize> = HashMap::new();
+    let mut owner_of: HashMap<LocalPidKey, usize> = HashMap::new();
     for (k, sched) in final_scheds.iter().enumerate() {
         for pid in sched.process_table().iter_pids() {
-            if seeded_set.contains(&pid) {
+            let key = local_pid_key(&pid, &domain);
+            if seeded_set.contains(&key) {
                 assert!(
-                    owner_of.insert(pid.clone(), k).is_none(),
+                    owner_of.insert(key, k).is_none(),
                     "seeded pid {pid:?} appears in more than one table (duplication across migration)"
                 );
             }
@@ -290,7 +302,7 @@ fn balanced_workload_redistributes() {
     // ---- Property 2: no starvation. Every seeded process advanced its reductions.
     for (k, sched) in final_scheds.iter().enumerate() {
         for pid in sched.process_table().iter_pids() {
-            if seeded_set.contains(&pid) {
+            if seeded_set.contains(&local_pid_key(&pid, &domain)) {
                 let reductions = sched
                     .process_table()
                     .get(&pid)
@@ -355,18 +367,20 @@ fn producer_consumer_redistributes_under_push_rebalance() {
     const SPIN_N: i64 = 50_000_000;
     const BURST: i64 = 1_000_000; // large feed so the consumer never drains to empty
 
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
+    let resolver_domain = domain.clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -396,8 +410,11 @@ fn producer_consumer_redistributes_under_push_rebalance() {
     // producer's large `BURST` keeps the consumer's mailbox non-empty for the
     // window, and the producer's CPU-bound spin tail keeps the producer runnable
     // too: the sibling always has a runnable process and never parks.
-    let place = |pid: ErlPid, home: usize| {
-        placement.lock().expect("poisoned").insert(pid, home);
+    let place = |pid: &DreamPid, home: usize| {
+        placement
+            .lock()
+            .expect("poisoned")
+            .insert(local_pid_key(pid, &domain), home);
     };
     for (sib, sched) in schedulers.iter_mut().enumerate().skip(1) {
         let consumer_pid = sched.spawn(
@@ -408,24 +425,21 @@ fn producer_consumer_redistributes_under_push_rebalance() {
             },
             SpawnOpts::default(),
         );
-        place(consumer_pid.clone(), sib);
+        place(&consumer_pid, sib);
         let producer_pid = sched.spawn(
             module.clone(),
             EntryPoint {
                 function: producer.clone(),
-                args: vec![
-                    Term::pid(dreamvm_term::Pid::new(consumer_pid)),
-                    Term::int(BURST),
-                ],
+                args: vec![Term::pid(consumer_pid), Term::int(BURST)],
             },
             SpawnOpts::default(),
         );
-        place(producer_pid, sib);
+        place(&producer_pid, sib);
     }
 
     // Seed the CPU-bound backlog ALL on scheduler 0 (the over-full scheduler that
     // steal-only cannot drain because no sibling idles).
-    let mut backlog: Vec<ErlPid> = Vec::with_capacity(BACKLOG);
+    let mut backlog: Vec<DreamPid> = Vec::with_capacity(BACKLOG);
     for _ in 0..BACKLOG {
         let pid = schedulers[0].spawn(
             module.clone(),
@@ -435,10 +449,13 @@ fn producer_consumer_redistributes_under_push_rebalance() {
             },
             SpawnOpts::default(),
         );
-        place(pid.clone(), 0);
+        place(&pid, 0);
         backlog.push(pid);
     }
-    let backlog_set: HashSet<ErlPid> = backlog.iter().cloned().collect();
+    let backlog_set: HashSet<LocalPidKey> = backlog
+        .iter()
+        .map(|pid| local_pid_key(pid, &domain))
+        .collect();
 
     let stop = Arc::new(AtomicBool::new(false));
     // Shared flag: set by any sibling scheduler thread (index >= 1) the moment it
@@ -529,7 +546,7 @@ fn producer_consumer_redistributes_under_push_rebalance() {
             continue;
         }
         for pid in sched.process_table().iter_pids() {
-            if backlog_set.contains(&pid) {
+            if backlog_set.contains(&local_pid_key(&pid, &domain)) {
                 moved_off_zero += 1;
             }
         }

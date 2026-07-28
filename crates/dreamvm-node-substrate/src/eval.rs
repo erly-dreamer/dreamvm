@@ -25,9 +25,10 @@ use std::sync::{Arc, Mutex};
 use dreamvm_messaging::ReplyScope;
 use dreamvm_process::CompletionSender;
 use dreamvm_term::{
-    OffHeapTerm, Term as DreamTerm, VmIdentityDomain, next_ref_counter, ref_counter_words,
+    OffHeapTerm, Pid, Ref, Term as DreamTerm, TermTransferError, VmIdentityDomain,
+    next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
 };
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use erly_symbols::{Atom, NodeName};
 
 use crate::{HostOp, SendDest};
 
@@ -89,6 +90,8 @@ pub enum EvalDispatchError {
     /// A non-blocking `try_*` operation found the bounded ingress lane full.
     /// Async operations wait for capacity instead of returning this.
     Full,
+    /// A term carried an identity that cannot enter this VM.
+    Transfer(TermTransferError),
 }
 
 impl std::fmt::Display for EvalDispatchError {
@@ -96,11 +99,18 @@ impl std::fmt::Display for EvalDispatchError {
         match self {
             Self::SchedulerGone => write!(f, "eval scheduler ingress channel closed"),
             Self::Full => write!(f, "eval external-ingress lane is full"),
+            Self::Transfer(error) => write!(f, "term transfer into eval VM failed: {error}"),
         }
     }
 }
 
 impl std::error::Error for EvalDispatchError {}
+
+impl From<TermTransferError> for EvalDispatchError {
+    fn from(error: TermTransferError) -> Self {
+        Self::Transfer(error)
+    }
+}
 
 /// A cloneable, `Send` handle an off-VM caller uses to run `M:F(Args)` on
 /// the VM and receive the outcome through a channel alias. Obtain one from
@@ -148,7 +158,7 @@ impl EvalHandle {
         reply_scope: ReplyScope,
     ) -> Self {
         assert!(
-            live_node.domain().same_vm(reply_scope.domain()),
+            reply_scope.belongs_to(live_node.domain()),
             "eval live-node and reply capabilities must share one VM identity"
         );
         Self {
@@ -193,12 +203,12 @@ impl EvalHandle {
         &self.caller
     }
 
-    /// The local node's name atom. Equivalent to `self.caller().node()` (the
+    /// The local node's name atom. Equivalent to `self.caller().node_atom()` (the
     /// synthetic off-VM caller pid is node-local by construction), named so a
     /// locality check reads directly rather than going through the synthetic
     /// caller pid.
-    pub fn node(&self) -> &erly_symbols::Atom {
-        self.caller.node()
+    pub fn node(&self) -> erly_symbols::Atom {
+        self.caller.node_atom()
     }
 
     /// The VM's live public node name.
@@ -217,9 +227,9 @@ impl EvalHandle {
     /// local node. A VM named after construction resolves it through the same
     /// wire alias as existing pids and refs.
     pub fn mint_alias(&self) -> Ref {
-        let counter = next_ref_counter();
-        let words = ref_counter_words(counter);
-        Ref::new(self.node().clone(), 0, &words).expect("3-word local ref is always constructible")
+        self.vm_identity_domain()
+            .mint_ref(ref_counter_words(next_ref_counter()))
+            .expect("a live eval handle mints a valid ordinary reference")
     }
 
     /// Deposit `reply` under `alias`, then queue the eval, waiting for channel
@@ -248,6 +258,7 @@ impl EvalHandle {
         function: Atom,
         args: Vec<OffHeapTerm>,
     ) -> Result<(), EvalDispatchError> {
+        let args = self.transfer_args(args)?;
         let op = self.deposit(alias.clone(), reply, module, function, args);
         let result = self.ingress.send(op).await;
         self.wake();
@@ -272,6 +283,7 @@ impl EvalHandle {
         function: Atom,
         args: Vec<OffHeapTerm>,
     ) -> Result<(), EvalDispatchError> {
+        let args = self.transfer_args(args)?;
         let op = self.deposit(alias.clone(), reply, module, function, args);
         let result = self.ingress.try_send(op);
         self.wake();
@@ -391,6 +403,7 @@ impl EvalHandle {
         dest: SendDest,
         envelope: OffHeapTerm,
     ) -> Result<(), EvalDispatchError> {
+        let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
         let result = self.ingress.send(op).await;
         self.wake();
@@ -413,6 +426,7 @@ impl EvalHandle {
         dest: SendDest,
         envelope: OffHeapTerm,
     ) -> Result<(), EvalDispatchError> {
+        let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
         let result = self.ingress.try_send(op);
         self.wake();
@@ -441,9 +455,10 @@ impl EvalHandle {
     /// with no VM-side effect. The message is delivered only once the future
     /// completes successfully.
     pub async fn send(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
+        let msg = transfer_off_heap_term_to_vm(msg, self.vm_identity_domain())?;
         let result = self
             .ingress
-            .send(HostOp::Send {
+            .send(HostOp::OffVmSend {
                 from: self.caller.clone(),
                 dest,
                 msg,
@@ -468,10 +483,12 @@ impl EvalHandle {
     /// Panics when called from an asynchronous Tokio execution context. Use it
     /// from an ordinary OS thread or DREAM's thread process home.
     pub fn send_blocking(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
-        let result = self.ingress.blocking_send(HostOp::Send {
+        let msg =
+            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&msg), self.vm_identity_domain())?;
+        let result = self.ingress.blocking_send(HostOp::OffVmSend {
             from: self.caller.clone(),
             dest,
-            msg: OffHeapTerm::detach(&msg),
+            msg,
         });
         self.wake();
         result.map_err(|_| EvalDispatchError::SchedulerGone)
@@ -484,10 +501,12 @@ impl EvalHandle {
     /// Returns [`EvalDispatchError::Full`] when the ingress lane is full, or
     /// [`EvalDispatchError::SchedulerGone`] when it has closed.
     pub fn try_send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
-        let result = self.ingress.try_send(HostOp::Send {
+        let msg =
+            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&msg), self.vm_identity_domain())?;
+        let result = self.ingress.try_send(HostOp::OffVmSend {
             from: self.caller.clone(),
             dest,
-            msg: OffHeapTerm::detach(&msg),
+            msg,
         });
         self.wake();
         result.map_err(|e| match e {
@@ -514,6 +533,14 @@ impl EvalHandle {
             dest,
             envelope,
         }
+    }
+
+    fn transfer_args(&self, args: Vec<OffHeapTerm>) -> Result<Vec<OffHeapTerm>, EvalDispatchError> {
+        args.into_iter()
+            .map(|arg| {
+                transfer_off_heap_term_to_vm(arg, self.vm_identity_domain()).map_err(Into::into)
+            })
+            .collect()
     }
 
     fn deposit_wait(&self, alias: Ref, reply: CompletionSender, target: Pid) -> HostOp {
@@ -604,7 +631,7 @@ mod cancellation_guard_tests {
         let (ingress, _ingress_rx) = tokio::sync::mpsc::channel(1);
         let (cleanup, cleanup_rx) = std::sync::mpsc::channel();
         let node = Atom::from_utf8(b"guard@localhost").expect("valid node atom");
-        let caller = Pid::new(node.clone(), 1, 0, 0);
+        let caller = erly_symbols::Pid::new(node.clone(), 1, 0, 0);
         let domain = VmIdentityDomain::new();
         let incarnation = domain.begin_distribution_incarnation().unwrap();
         let mut reservation = dreamvm_term::NodeIdentityReservation::select(
@@ -615,6 +642,9 @@ mod cancellation_guard_tests {
             .activate_distribution(&incarnation, &mut reservation)
             .unwrap();
         drop(incarnation);
+        let caller = domain
+            .classify_pid(caller, None)
+            .expect("the activated test domain classifies its caller");
         let reply_scope = ReplyScope::from_domain(domain.clone());
         (
             EvalHandle::with_live_node(

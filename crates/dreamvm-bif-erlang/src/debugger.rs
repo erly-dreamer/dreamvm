@@ -64,7 +64,8 @@
 
 use std::sync::atomic::Ordering;
 
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::Pid;
+use erly_symbols::Atom;
 
 use crate::vm_registries::{current_or_fallback, with_current_or_fallback};
 
@@ -80,14 +81,16 @@ pub fn attached() -> bool {
 }
 
 /// Register `pid` as the node debugger, returning its freshly minted session
-/// token, or `None` if a live debugger is already registered.
+/// token, or `None` if the registry is occupied.
 ///
 /// OTP's `erl_debugger_register_1` returns `{error, already_exists}` when a
 /// debugger is already registered; the caller maps `None` to that. The session
 /// is a small integer (OTP uses `erts_sched_local_random`); DREAM increments a
 /// monotonic per-VM counter, which is equally opaque to callers and keeps the
 /// token a fixnum. `1` is the first session (never `0`, so a stale `0` can
-/// never be mistaken for a valid token).
+/// never be mistaken for a valid token). The BIF-facing caller checks liveness
+/// and removes a stale registration before reaching this atomic registry
+/// operation.
 pub fn register(pid: Pid) -> Option<u32> {
     let vm = current_or_fallback();
     let mut guard = vm.debugger.write().expect("debugger registry poisoned");
@@ -223,7 +226,7 @@ mod tests {
 
     fn a_pid() -> Pid {
         // A synthetic local pid; the registry never dereferences it.
-        Pid::new(atom("nonode@nohost"), 42, 0, 0)
+        Pid::external(erly_symbols::Pid::new(atom("nonode@nohost"), 42, 0, 0))
     }
 
     /// Run `f` against a fresh per-test `VmRegistries` so each test owns its

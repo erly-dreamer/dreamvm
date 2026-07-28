@@ -1,17 +1,16 @@
 //! Identity-provenance lifecycle characterization for ADR 0040.
 //!
 //! The committed escript runs as real compiled BEAM code under the
-//! `mise.toml`-pinned OTP and, once the prerequisite lands, unchanged under
-//! DREAM. It covers pid, port, reference, and NEW_FUN_EXT creator behavior for
-//! exact-current, stale-incarnation, foreign-node, and oversized exact-current
-//! inputs across distribution stop and same-name restart.
+//! `mise.toml`-pinned OTP. Its focused pid/reference companion runs unchanged
+//! under DREAM and actively covers exact-current decode, stop, stale decode,
+//! and same-name restart. The aggregate fixture additionally covers port,
+//! foreign-node, oversized exact-current, and NEW_FUN_EXT creator behavior.
 //!
 //! The report is semantic and deterministic: runtime identities, host names,
 //! raw creations, and hashes never enter it. OTP's characterization is active.
-//! DREAM replay remains explicitly ignored because DREAM cannot yet represent
-//! Internal versus External identity provenance or the required classification
-//! and collision behavior. The on-demand distribution owner itself now covers
-//! activation, stop/reset, and same-name restart.
+//! DREAM's core replay is active. The unchanged aggregate replay remains
+//! ignored because `erlang:ports/0` exposes no initial DREAM runtime port and
+//! therefore fails before reaching an identity assertion.
 
 mod support;
 
@@ -24,6 +23,7 @@ use dreamvm_test_toolchain::OtpInstallation;
 use support::{dream_bin, tempfile, tool_bin, toolchain_path};
 
 const PROBE: &str = include_str!("fixtures/identity_provenance_lifecycle.escript");
+const CORE_PROBE: &str = include_str!("fixtures/identity_provenance_core_lifecycle.escript");
 const EXPECTED_OTP_CAPTURE: &str =
     include_str!("fixtures/identity_provenance_lifecycle_otp29.report");
 
@@ -295,8 +295,34 @@ fn pinned_otp_29_identity_provenance_lifecycle_characterization() {
 }
 
 #[test]
-#[ignore = "DREAM replay requires ADR 0040 Internal/External wrappers, classification, and collision behavior; tracked in docs/plans/rustler-compatibility.md"]
-fn dream_identity_provenance_replay_is_blocked_on_adr_0040_lifecycle() {
+fn dream_identity_provenance_core_lifecycle_matches_pinned_otp() {
+    let otp_root = required_otp_root();
+    let script = tempfile("identity-provenance-core-lifecycle", ".escript", CORE_PROBE);
+
+    let otp_port = free_port();
+    let otp = {
+        let _epmd = EpmdGuard::start(&otp_root, otp_port);
+        run_otp(&otp_root, otp_port, &script)
+    };
+    otp.assert_success("pinned OTP");
+
+    let dream_port = free_port();
+    let dream = {
+        let _epmd = EpmdGuard::start(&otp_root, dream_port);
+        run_dream(&otp_root, dream_port, &script)
+    };
+    dream.assert_success("DREAM");
+    assert_eq!(
+        dream.report("DREAM"),
+        otp.report("pinned OTP"),
+        "DREAM diverges from pinned OTP's core pid/reference provenance across \
+         exact-current decode, stop, or same-name restart"
+    );
+}
+
+#[test]
+#[ignore = "aggregate replay is blocked before identity assertions because DREAM erlang:ports/0 exposes no initial runtime port; core pid/reference lifecycle replay is active"]
+fn dream_identity_provenance_aggregate_replay_requires_runtime_port_enumeration() {
     let otp_root = required_otp_root();
     let script = tempfile("identity-provenance-lifecycle", ".escript", PROBE);
 

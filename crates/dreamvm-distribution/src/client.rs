@@ -11,7 +11,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{DistSpawnLinkOutcome, DistSpawnReplyAction, ProcessTable};
+use dreamvm_process::{
+    DistMonitorTarget, DistSpawnLinkOutcome, DistSpawnReplyAction, OffVmRemoteChannelTarget,
+    ProcessTable,
+};
 // `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
 use dreamvm_resources::{
@@ -39,10 +42,8 @@ use crate::dist_link_table::{
 };
 use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
-use crate::local_identity::LocalNodeIdentity;
 use crate::router::{
-    RouteOutcome, apply_events_to_table, collect_dist_events_for_recipient, normalize_inbound_pid,
-    normalize_inbound_ref, route_message,
+    apply_events_to_table, collect_dist_events_for_recipient, validate_peer_bound_control_source,
 };
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
@@ -70,107 +71,13 @@ type PendingLocalIdentityReservation = Arc<Mutex<Option<NodeIdentityReservation>
 /// flags), and the acceptor chooses the value from its visibility
 /// configuration.
 ///
-/// Resolve every locally-minted pid/port/ref in an outbound ETF payload to the
-/// registered node + creation, when the node has registered. A no-op when
-/// `local_id` is `None` (a non-distributed node, correctly `nonode@nohost`/0).
-fn resolve_local(term: EtfTerm, local_id: Option<&LocalNodeIdentity>) -> EtfTerm {
-    match local_id {
-        Some(id) => id.resolve(term),
-        None => term,
-    }
-}
-
-fn local_identity_from_atom(node: &Atom, creation: u32) -> LocalNodeIdentity {
-    let name =
-        NodeName::parse(node.as_str()).expect("a handshaked local node atom is a valid node name");
-    LocalNodeIdentity::new(&name, creation)
-}
-
-/// Resolve a bare local sender pid (a control-tuple `From`) to the registered
-/// node + creation, when the node has registered.
-fn resolve_local_pid(pid: ErlPid, local_id: Option<&LocalNodeIdentity>) -> ErlPid {
-    match local_id {
-        Some(id) => id.resolve_pid(pid),
-        None => pid,
-    }
-}
-
-/// Resolve a bare local monitor/alias reference for a control tuple while the
-/// connection table retains its canonical creation-zero key.
-fn resolve_local_ref(ref_: ErlRef, local_id: Option<&LocalNodeIdentity>) -> ErlRef {
-    match local_id {
-        Some(id) => id.resolve_ref(ref_),
-        None => ref_,
-    }
-}
-
-/// Resolve the local `from` pid carried by a reverse `DOP_EXIT` /
-/// `DOP_MONITOR_P_EXIT` to the registered node + creation. Only the `from` is
-/// local-origin; `to` (the remote peer/watcher) and `reason` are left untouched.
-fn resolve_local_from(msg: DistMessage, local_id: Option<&LocalNodeIdentity>) -> DistMessage {
-    let Some(id) = local_id else {
-        return msg;
-    };
-    match msg {
-        DistMessage::Exit {
-            from,
-            to,
-            reason,
-            trace_token,
-        } => DistMessage::Exit {
-            from: id.resolve_pid(from),
-            to,
-            reason,
-            trace_token,
-        },
-        DistMessage::MonitorPExit {
-            from: MonitorTarget::Pid(from),
-            to,
-            ref_,
-            reason,
-        } => DistMessage::MonitorPExit {
-            from: MonitorTarget::Pid(id.resolve_pid(from)),
-            to,
-            ref_,
-            reason,
-        },
-        // The DFLAG_EXIT_PAYLOAD variants carry the same locally-minted
-        // `from` pid as their legacy counterparts and need the same wire
-        // resolution; an unresolved internal pid cannot be correlated with
-        // any link or monitor on the peer.
-        DistMessage::PayloadExit {
-            from,
-            to,
-            reason,
-            trace_token,
-        } => DistMessage::PayloadExit {
-            from: id.resolve_pid(from),
-            to,
-            reason,
-            trace_token,
-        },
-        DistMessage::PayloadMonitorPExit {
-            from: MonitorTarget::Pid(from),
-            to,
-            ref_,
-            reason,
-        } => DistMessage::PayloadMonitorPExit {
-            from: MonitorTarget::Pid(id.resolve_pid(from)),
-            to,
-            ref_,
-            reason,
-        },
-        other => other,
-    }
-}
-
 /// Upgrade a synthesized legacy exit reply to its `DFLAG_EXIT_PAYLOAD` wire
 /// variant at the connection flush boundary.
 ///
-/// Replies synthesized while applying inbound events (`apply_events_to_table`
-/// and the `route_message` fallback) are built in the legacy shape because no
-/// connection is in scope there. The sender picks the negotiated variant at
-/// flush, mirroring OTP's `erts_dsig_send_exit` / `erts_dsig_send_exit2` /
+/// Replies synthesized while applying retained inbound events are built in the
+/// base shape because no connection is in scope there. The sender picks the
+/// negotiated variant at flush, mirroring OTP's `erts_dsig_send_exit` /
+/// `erts_dsig_send_exit2` /
 /// `erts_dsig_send_m_exit`, which consult dflags at the connection. With the
 /// flag clear (or for any non-exit reply) the message passes through
 /// unchanged.
@@ -340,25 +247,6 @@ pub struct PeerConnection {
     conn: DistTransport,
     /// The peer's creation number, negotiated in the handshake.
     pub peer_creation: u32,
-    /// The local node's EPMD-assigned creation for the current incarnation.
-    ///
-    /// Used by [`PeerConnection::route_events`] and
-    /// [`PeerConnection::route_events_to_inbox`] to call
-    /// [`collect_dist_events_for_recipient`] with the live creation needed for stale-pid
-    /// detection.
-    /// `0` means the local node has not yet registered with EPMD (client-only
-    /// mode before the first connect, or a non-distributed VM); in that case
-    /// `normalize_inbound_pid` falls back to accepting all non-zero creations.
-    pub local_creation: u32,
-    /// The local node's name atom, used by [`collect_dist_events_for_recipient`] to identify
-    /// this-node pids/refs/ports nested in an inbound message payload and strip
-    /// their wire creation back to the canonical `0` (the inbound inverse of the
-    /// outbound `LocalNodeIdentity::resolve`). Node identity, not creation
-    /// alone, is the discriminator: a peer's pid can carry a creation equal to
-    /// our incarnation's, so only the node atom reliably says "this is ours".
-    /// `None` for a node with no parseable registered name (the nested
-    /// normalization is then a no-op, identical to the non-distributed case).
-    pub local_node: Option<erly_symbols::Atom>,
     /// The capability flags negotiated during the handshake.
     pub negotiated_flags: DFlags,
     /// Distribution-level link table for this connection: `(local_pid,
@@ -418,7 +306,7 @@ impl PeerConnection {
             .dist_links
             .links_on_nodedown()
             .into_iter()
-            .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
+            .map(|(local, remote)| (local, DreamPid::external(remote)))
             .collect();
         let local_monitors = self
             .local_monitors
@@ -426,18 +314,16 @@ impl PeerConnection {
             .into_iter()
             .map(|entry| {
                 let recipient = match entry.recipient {
-                    DistLocalMonitorRecipient::Process(pid) => {
-                        DistMonitorRecipient::Process(DreamPid::new(pid))
-                    }
+                    DistLocalMonitorRecipient::Process(pid) => DistMonitorRecipient::Process(pid),
                     DistLocalMonitorRecipient::ChannelAlias { .. } => {
                         DistMonitorRecipient::ChannelAlias
                     }
                 };
                 let target = match entry.wire_target {
-                    MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::new(pid)),
+                    MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::external(pid)),
                     MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
                 };
-                (recipient, DreamRef::new(entry.ref_), target)
+                (recipient, entry.ref_, target)
             })
             .collect();
         apply_events_to_table(
@@ -479,7 +365,7 @@ impl PeerConnection {
         // lifetime). `None` local node (bare pre-registration client) yields no
         // dist port -- no `+zdbbl` monitor can meaningfully fire there.
         let dist_port = local_node.as_ref().map(|node| {
-            dreamvm_term::Port::new(erly_symbols::Port::new(
+            dreamvm_term::Port::external(erly_symbols::Port::new(
                 node.clone(),
                 peer_creation as u64,
                 local_creation,
@@ -500,8 +386,6 @@ impl PeerConnection {
         PeerConnection {
             conn,
             peer_creation,
-            local_creation,
-            local_node,
             negotiated_flags,
             dist_links: DistLinkTable::new(),
             dist_monitors: DistMonitorTable::new(),
@@ -700,58 +584,61 @@ impl PeerConnection {
     /// event. Decode failure can therefore fall back to node-down completion.
     /// Matching includes the watcher as well as the ref: OTP routes the signal
     /// to the encoded local watcher before looking up that watcher's monitor.
-    fn monitor_exit_route(&self, message: &DistMessage) -> Option<(ErlRef, DistMonitorRecipient)> {
+    fn monitor_exit_route(
+        &self,
+        message: &DistMessage,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<Option<(DreamRef, DistMonitorRecipient)>, DistError> {
         let (wire_watcher, ref_) = match message {
             DistMessage::MonitorPExit { to, ref_, .. }
             | DistMessage::PayloadMonitorPExit { to, ref_, .. } => (to, ref_),
-            _ => return None,
+            _ => return Ok(None),
         };
-        let ref_ = self.canonical_local_monitor_ref(ref_)?;
-        let recipient = match &self.local_monitors.entry(&ref_)?.recipient {
+        let Some(ref_) = self.canonical_local_monitor_ref(ref_, identity_domain)? else {
+            return Ok(None);
+        };
+        let Some(entry) = self.local_monitors.entry(&ref_) else {
+            return Ok(None);
+        };
+        let recipient = match &entry.recipient {
             DistLocalMonitorRecipient::Process(expected) => {
-                let expected = normalize_inbound_pid(expected.clone(), self.local_creation)?;
-                let actual = normalize_inbound_pid(wire_watcher.clone(), self.local_creation)?;
-                if actual != expected {
-                    return None;
+                let actual = identity_domain.classify_pid(wire_watcher.clone(), None)?;
+                if actual.local_parts(identity_domain).is_none() || &actual != expected {
+                    return Ok(None);
                 }
-                DistMonitorRecipient::Process(expected.into())
+                DistMonitorRecipient::Process(expected.clone())
             }
             DistLocalMonitorRecipient::ChannelAlias {
                 wire_watcher: expected,
             } => {
-                if wire_watcher != expected {
-                    return None;
+                if wire_watcher != &expected.to_erly() {
+                    return Ok(None);
                 }
                 DistMonitorRecipient::ChannelAlias
             }
         };
-        Some((ref_, recipient))
+        Ok(Some((ref_, recipient)))
     }
 
-    /// Map a peer-echoed wire ref back to the connection table's canonical key.
+    /// Classify a peer-echoed wire ref for the connection's local monitor table.
     ///
-    /// Most local refs already carry the live node atom and only need their
-    /// creation stripped. Dynamic/unnamed startup can instead mint the table key
-    /// under `nonode@nohost`; encoding rewrites both its node and creation. In
-    /// that case compare the wire ref against each canonical key after applying
-    /// this connection's live identity.
-    fn canonical_local_monitor_ref(&self, wire_ref: &ErlRef) -> Option<ErlRef> {
-        let normalized = normalize_inbound_ref(
-            wire_ref.clone(),
-            self.local_node.as_ref(),
-            self.local_creation,
-        );
-        if self.local_monitors.contains(&normalized) {
-            return Some(normalized);
+    /// Exact-current values become Internal refs in `identity_domain` and match
+    /// the retained provenance-bearing key. Stale or foreign incarnations stay
+    /// External and cannot acquire local monitor authority through matching
+    /// node text.
+    fn canonical_local_monitor_ref(
+        &self,
+        wire_ref: &ErlRef,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<Option<DreamRef>, DistError> {
+        let classified = identity_domain.classify_ref(wire_ref.clone(), None)?;
+        if classified.local_parts(identity_domain).is_none() {
+            return Ok(None);
         }
-        let local_identity = self
-            .local_node
-            .as_ref()
-            .map(|node| local_identity_from_atom(node, self.local_creation))?;
-        self.local_monitors
-            .refs()
-            .find(|canonical| local_identity.resolve_ref((*canonical).clone()) == *wire_ref)
-            .cloned()
+        Ok(self
+            .local_monitors
+            .contains(&classified)
+            .then_some(classified))
     }
 
     /// Route a batch of gathered events (the `ProcessTable` phase).
@@ -802,7 +689,10 @@ impl PeerConnection {
         for event in events {
             match event {
                 DistEvent::Message(msg) => {
-                    let monitor_exit = self.monitor_exit_route(msg.as_ref());
+                    let peer_node = self.conn.peer_name();
+                    validate_peer_bound_control_source(msg.as_ref(), &peer_node)?;
+                    let monitor_exit =
+                        self.monitor_exit_route(msg.as_ref(), proc_table.identity_domain())?;
                     // Record link/monitor state on `PeerConnection` so the node
                     // coordinator can drive the reverse DOP_EXIT / DOP_MONITOR_P_EXIT
                     // when a local target exits, and the nodedown fan-out when the
@@ -810,39 +700,37 @@ impl PeerConnection {
                     // connection state stays with the connection.
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
-                            // Only record the link when the `to` pid belongs to the
-                            // current node incarnation.  A stale pid (creation != local
-                            // AND creation != 0) cannot name a live process;
-                            // `collect_dist_events` will drop the event, so recording
-                            // it here would insert an entry that is never consumed.
-                            // OTP analogue: `dist.c DOP_LINK` treats a pid with the
-                            // wrong creation as external and replies `noproc` rather
-                            // than inserting into the link table.
-                            if let Some(key) =
-                                normalize_inbound_pid(to.clone(), self.local_creation)
+                            let domain = proc_table.identity_domain();
+                            let key = domain.classify_pid(to.clone(), None)?;
+                            if key.local_parts(domain).is_some()
+                                || to.node() == domain.wire_identity().atom()
                             {
+                                // Same-node stale-incarnation targets are
+                                // deliberately recorded too. The scheduler
+                                // cannot address them as resident processes,
+                                // but OTP still replies with EXIT noproc and
+                                // this exact connection-owned pair supplies
+                                // the wire identities for that reply.
                                 self.dist_links.insert(key, from.clone());
                             }
                         }
                         DistMessage::UnlinkId { from, to, .. } => {
-                            // Removal is idempotent: strip unconditionally so that an
-                            // UNLINK_ID for a pid that `normalize_inbound_pid` would
-                            // reject still clears any stale entry from the table.
-                            let key = crate::router::strip_creation(to.clone());
-                            self.dist_links.remove(&key, from);
+                            let key = proc_table
+                                .identity_domain()
+                                .classify_pid(to.clone(), None)?;
+                            if key.local_parts(proc_table.identity_domain()).is_some() {
+                                self.dist_links.remove(&key, from);
+                            }
                         }
                         DistMessage::MonitorP {
                             from,
                             to: MonitorTarget::Pid(target),
                             ref_,
                         } => {
-                            // Same stale-detection logic as LINK: only record when the
-                            // target pid belongs to the current incarnation.  A stale
-                            // MONITOR_P is forwarded by `collect_dist_events` with a
-                            // noproc reply; there is no dist_monitors entry to clean up.
-                            if let Some(key) =
-                                normalize_inbound_pid(target.clone(), self.local_creation)
-                            {
+                            let key = proc_table
+                                .identity_domain()
+                                .classify_pid(target.clone(), None)?;
+                            if key.local_parts(proc_table.identity_domain()).is_some() {
                                 self.dist_monitors.insert(ref_.clone(), key, from.clone());
                             }
                         }
@@ -871,13 +759,12 @@ impl PeerConnection {
                     // Push to a temporary per-message inbox. A single wire message
                     // produces at most one DreamDistEvent; using the inbox here is
                     // the same event boundary used by the persistent inbox.
-                    let (tx, rx) = DistInbox::new();
+                    let (tx, rx) = DistInbox::new_in_domain(proc_table.identity_domain().clone());
                     let pushed = collect_dist_events_for_recipient(
                         msg.as_ref(),
                         atom_table,
                         &tx,
-                        self.local_node.as_ref(),
-                        self.local_creation,
+                        &peer_node,
                         monitor_exit.clone(),
                     );
                     drop(tx);
@@ -899,7 +786,7 @@ impl PeerConnection {
                                 closed: Some(NodeDownCause::ConnectionClosed),
                             });
                         }
-                        Err(_) => false, // other errors: skip message
+                        Err(error) => return Err(error),
                         Ok(v) => v,
                     };
 
@@ -915,7 +802,7 @@ impl PeerConnection {
                         // reply, or monitor-table mutation). A `Send` to a
                         // dead pid is silently dropped and must NOT inflate
                         // the `routed` metric -- matching legacy
-                        // `RouteOutcome::Dropped` accounting.
+                        // silent-drop accounting.
                         routed += outcome.delivered;
 
                         // Record the dist-side reverse link for every
@@ -944,7 +831,7 @@ impl PeerConnection {
                         // Name lookup happened in apply_events_to_table. Bind
                         // the reserved ref to that exact process now; demonitor
                         // must not repeat the name lookup after a re-registration.
-                        for (_, ref_, target) in outcome.name_monitor_binds {
+                        for (ref_, target) in outcome.name_monitor_binds {
                             self.dist_monitors.bind_named(&ref_, target);
                         }
 
@@ -953,19 +840,13 @@ impl PeerConnection {
                         // connection-owned state, so the action travels in its
                         // outcome rather than lingering in a ProcessTable queue
                         // that this direct path never drains.
-                        let local_id = self
-                            .local_node
-                            .as_ref()
-                            .map(|node| local_identity_from_atom(node, self.local_creation));
                         for action in outcome.spawn_reply_actions {
                             match action {
                                 DistSpawnReplyAction::Demonitor(entry) => {
-                                    self.send_demonitor_p_named(
+                                    self.send_demonitor_p_target(
                                         &entry.watcher,
                                         &entry.target,
                                         &entry.ref_,
-                                        entry.watched_name.as_ref(),
-                                        local_id.as_ref(),
                                     )
                                     .await?;
                                 }
@@ -978,7 +859,6 @@ impl PeerConnection {
                                             &entry.requester,
                                             &entry.child,
                                             &reason,
-                                            local_id.as_ref(),
                                         )
                                         .await?;
                                     }
@@ -1008,32 +888,11 @@ impl PeerConnection {
                                 .await?;
                         }
                     } else {
-                        // Message was skipped (deferred op / conversion error).
-                        // Fall back to the old route_message shim for any message
-                        // type not yet handled by collect_dist_events (e.g.
-                        // AliasSend, AltactSigSend). These return
-                        // RouteOutcome::Skipped and produce no side effects.
-                        // NOTE: SpawnRequest IS collected (router.rs pushes a
-                        // DistEvent::SpawnRequest) and handled by
-                        // apply_events_to_table above -- it never reaches here.
-                        let outcome = route_message(msg, proc_table, atom_table);
-                        match outcome {
-                            RouteOutcome::SignalPushedWithReply { reply, .. }
-                            | RouteOutcome::ReplyOnly { reply } => {
-                                let exit_payload =
-                                    self.negotiated_flags.contains(DFlag::ExitPayload);
-                                self.conn
-                                    .send(select_exit_payload_variants(*reply, exit_payload))
-                                    .await?;
-                                routed += 1;
-                            }
-                            RouteOutcome::Delivered { .. }
-                            | RouteOutcome::SignalPushed { .. }
-                            | RouteOutcome::MonitorRemoved { .. } => {
-                                routed += 1;
-                            }
-                            RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
-                        }
+                        // The event collector is the sole wire-ingress
+                        // classifier. A stale target or benign unsupported
+                        // payload is deliberately skipped here; replaying it
+                        // through the legacy visible-field normalizer could
+                        // remint stale authority against a recycled process.
                     }
                 }
                 DistEvent::Closed { reason } => {
@@ -1138,33 +997,37 @@ impl PeerConnection {
         for event in events {
             match event {
                 DistEvent::Message(msg) => {
-                    let monitor_exit = self.monitor_exit_route(msg.as_ref());
+                    let peer_node = self.conn.peer_name();
+                    validate_peer_bound_control_source(msg.as_ref(), &peer_node)?;
+                    let monitor_exit =
+                        self.monitor_exit_route(msg.as_ref(), inbox.identity_domain())?;
                     // --- Q2: connection-level recording (dist-side, before collect) ---
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
-                            // Stale-pid guard: only record live-incarnation links.
-                            // See the same arm in `route_events` for the full rationale.
-                            if let Some(key) =
-                                normalize_inbound_pid(to.clone(), self.local_creation)
+                            let domain = inbox.identity_domain();
+                            let key = domain.classify_pid(to.clone(), None)?;
+                            if key.local_parts(domain).is_some()
+                                || to.node() == domain.wire_identity().atom()
                             {
+                                // Retain same-node stale targets so the
+                                // queued-noproc drain can remove the exact
+                                // pair and emit EXIT from the stale pid.
                                 self.dist_links.insert(key, from.clone());
                             }
                         }
                         DistMessage::UnlinkId { from, to, .. } => {
-                            // Removal is idempotent; strip unconditionally.
-                            let key = crate::router::strip_creation(to.clone());
-                            self.dist_links.remove(&key, from);
+                            let key = inbox.identity_domain().classify_pid(to.clone(), None)?;
+                            if key.local_parts(inbox.identity_domain()).is_some() {
+                                self.dist_links.remove(&key, from);
+                            }
                         }
                         DistMessage::MonitorP {
                             from,
                             to: MonitorTarget::Pid(target),
                             ref_,
                         } => {
-                            // Stale-pid guard: only record live-incarnation monitors.
-                            // See the same arm in `route_events` for the full rationale.
-                            if let Some(key) =
-                                normalize_inbound_pid(target.clone(), self.local_creation)
-                            {
+                            let key = inbox.identity_domain().classify_pid(target.clone(), None)?;
+                            if key.local_parts(inbox.identity_domain()).is_some() {
                                 self.dist_monitors.insert(ref_.clone(), key, from.clone());
                             }
                         }
@@ -1194,8 +1057,7 @@ impl PeerConnection {
                         msg.as_ref(),
                         atom_table,
                         inbox,
-                        self.local_node.as_ref(),
-                        self.local_creation,
+                        &peer_node,
                         monitor_exit.clone(),
                     );
                     // AtomCapExceeded: close the connection cleanly.
@@ -1213,7 +1075,7 @@ impl PeerConnection {
                                 closed: Some(NodeDownCause::ConnectionClosed),
                             });
                         }
-                        Err(_) => false,
+                        Err(error) => return Err(error),
                         Ok(v) => v,
                     };
 
@@ -1341,7 +1203,7 @@ impl PeerConnection {
     /// fan-out can deliver a local `DOWN { reason: noconnection }` to `watcher`
     /// if this connection drops. (The outbound `monitor/2` dist BIF is a
     /// follow-on; this records the durable connection-level state it needs.)
-    pub fn record_local_monitor(&mut self, ref_: ErlRef, watcher: ErlPid, target: ErlPid) {
+    pub fn record_local_monitor(&mut self, ref_: DreamRef, watcher: DreamPid, target: DreamPid) {
         self.local_monitors.insert(ref_, watcher, target);
     }
 
@@ -1350,9 +1212,9 @@ impl PeerConnection {
     /// This is the focused-test sibling of [`Self::send_channel_monitor_p`].
     pub fn record_local_channel_monitor(
         &mut self,
-        ref_: ErlRef,
-        wire_watcher: ErlPid,
-        target: ErlPid,
+        ref_: DreamRef,
+        wire_watcher: DreamPid,
+        target: DreamPid,
     ) {
         self.local_monitors
             .insert_channel(ref_, wire_watcher, target);
@@ -1367,114 +1229,73 @@ impl PeerConnection {
     /// drives the nodedown fan-out (leg 4) if the peer drops before the target
     /// exits.
     ///
-    /// `local_id` resolves the locally-minted `watcher` pid to the registered
-    /// node + creation before it goes on the wire (the analogue of OTP's
-    /// per-encode `erts_this_node` substitution on internal pids).
-    ///
     /// # Errors
     ///
     /// Returns `Err` if the wire send fails.
     pub async fn send_monitor_p(
         &mut self,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: ErlRef,
-        local_id: Option<&LocalNodeIdentity>,
+        watcher: &DreamPid,
+        target: &DistMonitorTarget,
+        ref_: DreamRef,
     ) -> Result<(), DistError> {
-        self.send_monitor_p_named(watcher, target, ref_, None, local_id)
-            .await
-    }
-
-    /// Send `DOP_MONITOR_P` for either a remote PID or a remote registered name.
-    ///
-    /// When `watched_name` is `Some(Name)`, the wire `Watched` term is the
-    /// registered *name atom* (a `monitor(process, {Name, Node})` puts the
-    /// name on the wire, not a pid), and the connection's node determines
-    /// `Node`. `target` is then the node-derived placeholder pid the BIF
-    /// parked (the ref is the real key in `local_monitors`); recording it
-    /// keeps the nodedown `noconnection` DOWN fan-out uniform. When
-    /// `watched_name` is `None`, this is the plain remote-pid monitor
-    /// (`Watched = target`).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` if the wire send fails.
-    pub async fn send_monitor_p_named(
-        &mut self,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: ErlRef,
-        watched_name: Option<&Atom>,
-        local_id: Option<&LocalNodeIdentity>,
-    ) -> Result<(), DistError> {
-        self.send_monitor_p_for(watcher, target, ref_, watched_name, local_id, false)
-            .await
+        let wire_target = match target {
+            DistMonitorTarget::Pid(pid) => MonitorTarget::Pid(pid.to_erly()),
+            DistMonitorTarget::Name { name, .. } => MonitorTarget::Name(name.clone()),
+        };
+        self.send_monitor_p_for(
+            DistLocalMonitorRecipient::Process(watcher.clone()),
+            wire_target,
+            ref_,
+        )
+        .await
     }
 
     /// Send `DOP_MONITOR_P` whose local completion belongs to a channel alias.
     pub async fn send_channel_monitor_p(
         &mut self,
-        wire_watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: ErlRef,
-        local_id: Option<&LocalNodeIdentity>,
+        wire_watcher: &DreamPid,
+        target: &OffVmRemoteChannelTarget,
+        ref_: DreamRef,
     ) -> Result<(), DistError> {
-        self.send_channel_monitor_p_named(wire_watcher, target, ref_, None, local_id)
-            .await
-    }
-
-    /// Send a pid- or name-target `DOP_MONITOR_P` for an off-VM channel alias.
-    pub async fn send_channel_monitor_p_named(
-        &mut self,
-        wire_watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: ErlRef,
-        watched_name: Option<&Atom>,
-        local_id: Option<&LocalNodeIdentity>,
-    ) -> Result<(), DistError> {
-        self.send_monitor_p_for(wire_watcher, target, ref_, watched_name, local_id, true)
-            .await
+        let wire_target = match target {
+            OffVmRemoteChannelTarget::Pid(pid) => MonitorTarget::Pid(pid.to_erly()),
+            OffVmRemoteChannelTarget::Name { name, .. } => MonitorTarget::Name(name.clone()),
+        };
+        self.send_monitor_p_for(
+            DistLocalMonitorRecipient::ChannelAlias {
+                wire_watcher: wire_watcher.clone(),
+            },
+            wire_target,
+            ref_,
+        )
+        .await
     }
 
     async fn send_monitor_p_for(
         &mut self,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: ErlRef,
-        watched_name: Option<&Atom>,
-        local_id: Option<&LocalNodeIdentity>,
-        channel: bool,
+        recipient: DistLocalMonitorRecipient,
+        target: MonitorTarget,
+        ref_: DreamRef,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
-        let wire_ref = resolve_local_ref(ref_.clone(), local_id);
-        let to = match watched_name {
-            Some(name) => MonitorTarget::Name(name.clone()),
-            None => MonitorTarget::Pid(target.clone()),
-        };
+        let wire_watcher = recipient.wire_watcher();
+        let wire_ref = ref_.to_erly();
         self.conn
             .send(DistMessage::MonitorP {
                 from: wire_watcher.clone(),
-                to,
+                to: target.clone(),
                 ref_: wire_ref,
             })
             .await?;
         // Record after successful send so a send failure leaves no stale entry.
-        match (channel, watched_name) {
-            (true, Some(name)) => {
+        match recipient {
+            DistLocalMonitorRecipient::ChannelAlias { wire_watcher } => {
                 self.local_monitors
-                    .insert_channel_named(ref_, wire_watcher, name.clone())
+                    .insert_channel_target(ref_, wire_watcher, target);
             }
-            (true, None) => self
-                .local_monitors
-                .insert_channel(ref_, wire_watcher, target.clone()),
-            (false, Some(name)) => {
-                self.local_monitors
-                    .insert_named(ref_, watcher.clone(), name.clone())
+            DistLocalMonitorRecipient::Process(watcher) => {
+                self.local_monitors.insert_target(ref_, watcher, target);
             }
-            (false, None) => self
-                .local_monitors
-                .insert(ref_, watcher.clone(), target.clone()),
         }
         Ok(())
     }
@@ -1485,7 +1306,7 @@ impl PeerConnection {
     /// Returns `false` when a same-window `DEMONITOR_P` already removed the
     /// reserved ref. In that case the scheduler-side monitor is cancelled by
     /// its ordered demonitor event and the connection entry must stay absent.
-    pub fn bind_inbound_name_monitor(&mut self, ref_: &ErlRef, target: ErlPid) -> bool {
+    pub fn bind_inbound_name_monitor(&mut self, ref_: &ErlRef, target: DreamPid) -> bool {
         self.dist_monitors.bind_named(ref_, target)
     }
 
@@ -1498,39 +1319,33 @@ impl PeerConnection {
     ///    outstanding remote monitors and calls this for each, so the remote
     ///    target's `monitors_in` is cleaned up rather than holding a stale entry.
     ///
-    /// `local_id` resolves the locally-minted `watcher` pid to the registered
-    /// wire identity.
-    ///
     /// # Errors
     ///
     /// Returns `Err` if the wire send fails. The connection record is removed
     /// only after a successful send.
     pub async fn send_demonitor_p(
         &mut self,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: &ErlRef,
-        local_id: Option<&LocalNodeIdentity>,
+        watcher: &DreamPid,
+        target: &DreamPid,
+        ref_: &DreamRef,
     ) -> Result<(), DistError> {
-        self.send_demonitor_p_named(watcher, target, ref_, None, local_id)
+        self.send_demonitor_p_target(watcher, &DistMonitorTarget::Pid(target.clone()), ref_)
             .await
     }
 
-    /// Send `DOP_DEMONITOR_P`, preserving a registered-name monitor target.
-    pub async fn send_demonitor_p_named(
+    /// Send `DOP_DEMONITOR_P`, projecting the retained target role at the wire.
+    pub async fn send_demonitor_p_target(
         &mut self,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: &ErlRef,
-        watched_name: Option<&Atom>,
-        local_id: Option<&LocalNodeIdentity>,
+        watcher: &DreamPid,
+        target: &DistMonitorTarget,
+        ref_: &DreamRef,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
-        let wire_ref = resolve_local_ref(ref_.clone(), local_id);
-        let wire_target = match watched_name {
-            Some(name) => MonitorTarget::Name(name.clone()),
-            None => MonitorTarget::Pid(target.clone()),
+        let wire_watcher = watcher.to_erly();
+        let wire_ref = ref_.to_erly();
+        let wire_target = match target {
+            DistMonitorTarget::Pid(pid) => MonitorTarget::Pid(pid.to_erly()),
+            DistMonitorTarget::Name { name, .. } => MonitorTarget::Name(name.clone()),
         };
         self.conn
             .send(DistMessage::DemonitorP {
@@ -1571,7 +1386,7 @@ impl PeerConnection {
     /// connection-loss completion to target an alias the caller has cancelled.
     /// Returns `Ok(false)` without sending when the ref is absent or belongs to
     /// an ordinary process monitor.
-    pub async fn rollback_channel_monitor_p(&mut self, ref_: &ErlRef) -> Result<bool, DistError> {
+    pub async fn rollback_channel_monitor_p(&mut self, ref_: &DreamRef) -> Result<bool, DistError> {
         self.ensure_routable()?;
         let Some(entry) = self.local_monitors.entry(ref_).cloned() else {
             return Ok(false);
@@ -1579,16 +1394,12 @@ impl PeerConnection {
         let DistLocalMonitorRecipient::ChannelAlias { wire_watcher } = entry.recipient else {
             return Ok(false);
         };
-        let local_id = self
-            .local_node
-            .as_ref()
-            .map(|node| local_identity_from_atom(node, self.local_creation));
-        let wire_ref = resolve_local_ref(entry.ref_.clone(), local_id.as_ref());
+        let wire_ref = entry.ref_.to_erly();
 
         let result = self
             .conn
             .send(DistMessage::DemonitorP {
-                from: wire_watcher,
+                from: wire_watcher.to_erly(),
                 to: entry.wire_target,
                 ref_: wire_ref,
             })
@@ -1609,28 +1420,24 @@ impl PeerConnection {
     /// peer drops first. The BIF has already recorded the local link half
     /// (`Process.links`) so an inbound `DOP_EXIT` from the peer propagates.
     ///
-    /// `local_id` resolves the locally-minted `local` pid to the registered
-    /// node + creation before it goes on the wire.
-    ///
     /// # Errors
     ///
     /// Returns `Err` if the wire send fails.
     pub async fn send_link(
         &mut self,
-        local: &ErlPid,
-        remote: &ErlPid,
-        local_id: Option<&LocalNodeIdentity>,
+        local: &DreamPid,
+        remote: &DreamPid,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let wire_local = resolve_local_pid(local.clone(), local_id);
+        let wire_remote = remote.to_erly();
         self.conn
             .send(DistMessage::Link {
-                from: wire_local,
-                to: remote.clone(),
+                from: local.to_erly(),
+                to: wire_remote.clone(),
             })
             .await?;
         // Record after a successful send so a send failure leaves no stale entry.
-        self.dist_links.insert(local.clone(), remote.clone());
+        self.dist_links.insert(local.clone(), wire_remote);
         Ok(())
     }
 
@@ -1638,8 +1445,8 @@ impl PeerConnection {
     ///
     /// The target node has already installed its half before sending the reply,
     /// so this is connection bookkeeping only: no second `DOP_LINK` is sent.
-    pub fn bind_spawn_reply_link(&mut self, local: &ErlPid, remote: &ErlPid) {
-        self.dist_links.insert(local.clone(), remote.clone());
+    pub fn bind_spawn_reply_link(&mut self, local: &DreamPid, remote: &DreamPid) {
+        self.dist_links.insert(local.clone(), remote.to_erly());
     }
 
     /// Reject the link created by a successful reply after abandon/requester exit.
@@ -1650,14 +1457,14 @@ impl PeerConnection {
     /// initiator retains no connection link.
     pub async fn send_spawn_link_exit(
         &mut self,
-        requester: &ErlPid,
-        child: &ErlPid,
+        requester: &DreamPid,
+        child: &DreamPid,
         reason: &Term,
-        local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let reason = resolve_local(dream_to_etf(reason)?, local_id);
-        self.dist_links.remove(requester, child);
+        let reason = dream_to_etf(reason)?;
+        let wire_child = child.to_erly();
+        self.dist_links.remove(requester, &wire_child);
         // Pick `DOP_PAYLOAD_EXIT` vs the legacy `DOP_EXIT` from the peer's
         // negotiated `DFLAG_EXIT_PAYLOAD` (the encoder assigns a fixed opcode
         // per variant, so the sender chooses). Mirrors OTP `erts_dsig_send_exit`
@@ -1666,8 +1473,8 @@ impl PeerConnection {
         self.conn
             .send(exit_signal(
                 exit_payload,
-                resolve_local_pid(requester.clone(), local_id),
-                child.clone(),
+                requester.to_erly(),
+                wire_child,
                 reason,
                 None,
             ))
@@ -1683,7 +1490,7 @@ impl PeerConnection {
     /// so the sender, not the codec, selects the variant from the negotiated
     /// flag (see the private `choose_exit2_signal` helper). `exit/2` is NOT link-propagated and
     /// creates no connection-level bookkeeping: it is a one-directional exit
-    /// signal. `local_id` resolves the locally-minted `from` pid.
+    /// signal. The retained local `from` pid projects the current wire identity.
     ///
     /// # Errors
     ///
@@ -1691,20 +1498,19 @@ impl PeerConnection {
     /// wire send fails.
     pub async fn send_exit2(
         &mut self,
-        from: &ErlPid,
-        to: &ErlPid,
+        from: &DreamPid,
+        to: &DreamPid,
         reason: &Term,
-        local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let wire_from = resolve_local_pid(from.clone(), local_id);
-        let reason_etf = resolve_local(dream_to_etf(reason)?, local_id);
+        let wire_from = from.to_erly();
+        let reason_etf = dream_to_etf(reason)?;
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         self.conn
             .send(choose_exit2_signal(
                 exit_payload,
                 wire_from,
-                to.clone(),
+                to.to_erly(),
                 reason_etf,
                 None,
             ))
@@ -1724,8 +1530,8 @@ impl PeerConnection {
     /// `exit/2` is best-effort and always returns `true` to the caller).
     ///
     /// The alias ref names the OWNING peer node and is preserved verbatim (it is
-    /// foreign identity); only `from` and any local terms in `reason` are
-    /// creation-stamped via `resolve_local`.
+    /// foreign identity); the retained `from` and any local identities in the
+    /// DREAM reason term project their current wire identity during encoding.
     ///
     /// # EEP-76 priority
     ///
@@ -1743,22 +1549,21 @@ impl PeerConnection {
     /// Returns `Err` if ETF encoding fails or the wire send fails.
     pub async fn send_exit2_alias(
         &mut self,
-        from: &ErlPid,
-        alias: ErlRef,
+        from: &DreamPid,
+        alias: &DreamRef,
         reason: &Term,
         priority: bool,
-        local_id: Option<&LocalNodeIdentity>,
     ) -> Result<bool, DistError> {
         self.ensure_routable()?;
         if !self.negotiated_flags.contains(DFlag::AltactSig) {
             return Ok(false);
         }
-        let wire_from = resolve_local_pid(from.clone(), local_id);
-        let reason_etf = resolve_local(dream_to_etf(reason)?, local_id);
+        let wire_from = from.to_erly();
+        let reason_etf = dream_to_etf(reason)?;
         self.conn
             .send(DistMessage::AltactSigSend {
                 from: wire_from,
-                to: AltactTarget::Alias(alias),
+                to: AltactTarget::Alias(alias.to_erly()),
                 is_exit: true,
                 prio: priority,
                 payload: reason_etf,
@@ -1775,8 +1580,7 @@ impl PeerConnection {
     /// `Signal::UnlinkAck` drain uses to clear the local link half (keyed on
     /// `id`). Removing the `(local, remote)` pair from `dist_links` here stops
     /// the local linker's later exit from sending a now-stale reverse
-    /// `DOP_EXIT` to a peer it has unlinked from. `local_id` resolves the
-    /// locally-minted `local` pid.
+    /// `DOP_EXIT` to a peer it has unlinked from.
     ///
     /// # Errors
     ///
@@ -1785,21 +1589,20 @@ impl PeerConnection {
     pub async fn send_unlink(
         &mut self,
         id: u64,
-        local: &ErlPid,
-        remote: &ErlPid,
-        local_id: Option<&LocalNodeIdentity>,
+        local: &DreamPid,
+        remote: &DreamPid,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let wire_local = resolve_local_pid(local.clone(), local_id);
+        let wire_remote = remote.to_erly();
         self.conn
             .send(DistMessage::UnlinkId {
                 id,
-                from: wire_local,
-                to: remote.clone(),
+                from: local.to_erly(),
+                to: wire_remote.clone(),
             })
             .await?;
         // Remove the connection-level record after a successful send.
-        self.dist_links.remove(local, remote);
+        self.dist_links.remove(local, &wire_remote);
         Ok(())
     }
 
@@ -1811,24 +1614,22 @@ impl PeerConnection {
     /// connection teardown rather than by reviving the retired relationship.
     pub async fn send_queued_link_noproc(
         &mut self,
-        local: &ErlPid,
-        remote: &ErlPid,
-        local_id: Option<&LocalNodeIdentity>,
+        local: &DreamPid,
+        remote: &DreamPid,
     ) -> Result<bool, DistError> {
         self.ensure_routable()?;
         let noproc = EtfTerm::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
+        let wire_remote = remote.to_erly();
         let Some(message) = self
             .dist_links
-            .take_exit(local, remote, noproc, exit_payload)
+            .take_exit(local, &wire_remote, noproc, exit_payload)
         else {
             return Ok(false);
         };
-        self.conn
-            .send(resolve_local_from(message, local_id))
-            .await?;
+        self.conn.send(message).await?;
         Ok(true)
     }
 
@@ -1837,22 +1638,20 @@ impl PeerConnection {
     /// The monitor table supplies the original watched pid or registered name
     /// and the remote watcher. Removing the ref before transport keeps the
     /// later actual-reason fanout from observing the queued monitor.
-    pub async fn send_queued_monitor_noproc(
-        &mut self,
-        ref_: &ErlRef,
-        local_id: Option<&LocalNodeIdentity>,
-    ) -> Result<bool, DistError> {
+    pub async fn send_queued_monitor_noproc(&mut self, ref_: &DreamRef) -> Result<bool, DistError> {
         self.ensure_routable()?;
         let noproc = EtfTerm::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
-        let Some(message) = self.dist_monitors.take_down(ref_, noproc, exit_payload) else {
+        let wire_ref = ref_.to_erly();
+        let Some(message) = self
+            .dist_monitors
+            .take_down(&wire_ref, noproc, exit_payload)
+        else {
             return Ok(false);
         };
-        self.conn
-            .send(resolve_local_from(message, local_id))
-            .await?;
+        self.conn.send(message).await?;
         Ok(true)
     }
 
@@ -1867,13 +1666,8 @@ impl PeerConnection {
     ///
     /// `{DOP_MONITOR_P_EXIT, Watched, watcher, ref, noproc}`:
     /// `from = Watched`, `to = watcher` (the remote pid that sent the original
-    /// `MONITOR_P`). `Watched` is the *watched name atom* when `watched_name`
-    /// is `Some` (a registered-name monitor) so the watcher delivers the
-    /// immediate `DOWN` as `{Name, Node}`; otherwise it is `to_local_pid` (the
-    /// non-existent watched process) for a pid-target monitor. `local_id`
-    /// resolves a pid-shaped `to_local_pid` (`nonode@nohost` sentinel) to the
-    /// registered node + creation before the frame goes out (a name atom is
-    /// unaffected).
+    /// `MONITOR_P`). `watched` retains whether the original target was a pid or
+    /// registered name; no placeholder pid is manufactured for the name case.
     ///
     /// # Errors
     ///
@@ -1881,38 +1675,35 @@ impl PeerConnection {
     /// error into a peer close exactly as it would for any other send.
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
-        to_local_pid: &ErlPid,
-        watcher: &ErlPid,
-        ref_: &ErlRef,
-        watched_name: Option<&str>,
-        local_id: Option<&LocalNodeIdentity>,
+        watched: &DistMonitorTarget,
+        watcher: &DreamPid,
+        ref_: &DreamRef,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
         let noproc = erly_etf::Term::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
-        // For a name-target monitor the `Watched` slot must be the name atom;
-        // for a pid-target monitor it is the non-existent local pid.
-        let watched = match watched_name {
-            Some(name) => MonitorTarget::Name(
-                erly_symbols::Atom::from_utf8(name.as_bytes())
-                    .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"undefined").unwrap()),
-            ),
-            None => MonitorTarget::Pid(to_local_pid.clone()),
+        let watched = match watched {
+            DistMonitorTarget::Pid(pid) => MonitorTarget::Pid(pid.to_erly()),
+            DistMonitorTarget::Name { name, .. } => MonitorTarget::Name(name.clone()),
         };
         // `erts_dsig_send_m_exit` is `DFLAG_EXIT_PAYLOAD`-conditional
         // (`dist.c:1510`), so this immediate noproc reply picks the
         // `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy variant like every other
         // monitor-death sender.
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
-        let msg = resolve_local_from(
-            monitor_exit_signal(exit_payload, watched, watcher.clone(), ref_.clone(), noproc),
-            local_id,
+        let wire_ref = ref_.to_erly();
+        let msg = monitor_exit_signal(
+            exit_payload,
+            watched,
+            watcher.to_erly(),
+            wire_ref.clone(),
+            noproc,
         );
         self.conn.send(msg).await?;
         // Remove the dist_monitors entry the inbox path inserted optimistically;
         // the monitor can never fire now that noproc was replied.
-        self.dist_monitors.remove(ref_);
+        self.dist_monitors.remove(&wire_ref);
         Ok(())
     }
 
@@ -1932,12 +1723,9 @@ impl PeerConnection {
     /// `DOP_SEND_SENDER_TT` opcode and install the token on the receiving
     /// process via `ERL_MESSAGE_TOKEN`.
     ///
-    /// `local_id` is the registered local-node identity (DREAM's `erts_this_node`
-    /// stand-in). When present, every locally-minted pid/port/ref in the encoded
-    /// payload (and the `from` sender pid) is resolved to the registered node and
-    /// creation before the frame goes out (see [`LocalNodeIdentity`]). `None` (a
-    /// node that has not registered with EPMD) encodes local terms as
-    /// `nonode@nohost` / `0`, the correct shape for a non-distributed node.
+    /// Local identities retain their VM domain and project its current node and
+    /// creation during ETF conversion. No node-text rewrite participates in
+    /// encoding.
     ///
     /// # Errors
     ///
@@ -1950,10 +1738,9 @@ impl PeerConnection {
         to: &ErlPid,
         msg: &OffHeapTerm,
         from: Option<&DreamPid>,
-        local_id: Option<&LocalNodeIdentity>,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
-        let etf_msg = resolve_local(dream_to_etf(msg.as_term())?, local_id);
+        let etf_msg = dream_to_etf(msg.as_term())?;
         crate::router::trace_pg_payload(&etf_msg, "send_term", to.node().as_str(), to.id());
 
         // Serialize the trace token as a DREAM Term 5-tuple, then convert to ETF.
@@ -1964,13 +1751,15 @@ impl PeerConnection {
         //
         // OTP: `seq_trace_update_serial` sets `SEQ_TRACE_TOKEN_SENDER(p) = p->common.id`
         // before building the control tuple (`dist.c:1611-1615`).
-        let etf_token = trace_token.and_then(|token| dream_to_etf(token.as_term()).ok());
+        let etf_token = trace_token
+            .map(|token| dream_to_etf(token.as_term()))
+            .transpose()?;
 
         let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
         {
             DistMessage::SendSender {
-                from: resolve_local_pid(from_pid.inner().clone(), local_id),
+                from: from_pid.to_erly(),
                 to: to.clone(),
                 message: etf_msg,
                 trace_token: etf_token,
@@ -2047,10 +1836,6 @@ impl PeerConnection {
     /// (op 6) opcode is used.  The erly encoder picks the opcode automatically
     /// based on whether `trace_token` is `Some`.
     ///
-    /// `local_id` resolves locally-minted pids/ports/refs (and the `from` sender)
-    /// to the registered node + creation so peers can address replies to the
-    /// sender. See [`PeerConnection::send_term`].
-    ///
     /// # Errors
     ///
     /// Returns `Err` if `to_name` is not a valid atom, ETF encoding fails, or
@@ -2060,10 +1845,9 @@ impl PeerConnection {
         to_name: &str,
         from: &DreamPid,
         msg: &OffHeapTerm,
-        local_id: Option<&LocalNodeIdentity>,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
-        let etf_msg = resolve_local(dream_to_etf(msg)?, local_id);
+        let etf_msg = dream_to_etf(msg)?;
         crate::router::trace_pg_payload(&etf_msg, "send_reg", to_name, 0);
         let name_atom: erly_symbols::Atom = to_name.parse().map_err(|_| {
             DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
@@ -2078,13 +1862,15 @@ impl PeerConnection {
         //
         // OTP: `dist.c:1669-1673` (`erts_dsig_send_reg_msg`): when `send_token`,
         // emits `{DOP_REG_SEND_TT, sender, am_Empty, remote, token}`.
-        let etf_token = trace_token.and_then(|token| dream_to_etf(token.as_term()).ok());
+        let etf_token = trace_token
+            .map(|token| dream_to_etf(token.as_term()))
+            .transpose()?;
 
         // `+zdbbl` back-pressure on the registered-name send path: same model as
         // `send_term`, accumulating producer for plaintext (park on the busy
         // up-crossing) and synchronous flush for TLS.
         let reg_send = DistMessage::RegSend {
-            from: resolve_local_pid(from.inner().clone(), local_id),
+            from: from.to_erly(),
             to_name: name_atom,
             message: etf_msg,
             trace_token: etf_token,
@@ -2099,11 +1885,6 @@ impl PeerConnection {
     /// monitor (carrying the already-ETF-encoded `reason`), then drops the
     /// matching entries. The per-peer half of `DreamNode::exit_local_process`.
     ///
-    /// `local_id` resolves the dying process's `from` pid on the outbound wire.
-    /// The connection tables compare local pids by their VM-owned `(id, serial)`
-    /// identity, so an internal `nonode@nohost` pid and its registered wire
-    /// identity select the same records.
-    ///
     /// # Errors
     ///
     /// Returns `Err` if any of the reverse-exit wire sends fails. The first
@@ -2111,9 +1892,8 @@ impl PeerConnection {
     /// it into a peer close.
     pub async fn notify_local_exit(
         &mut self,
-        local_pid: &ErlPid,
+        local_pid: &DreamPid,
         reason: &EtfTerm,
-        local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
@@ -2125,7 +1905,7 @@ impl PeerConnection {
             .monitors_to_notify(local_pid, reason.clone(), exit_payload);
 
         for msg in exits.into_iter().chain(downs) {
-            self.conn.send(resolve_local_from(msg, local_id)).await?;
+            self.conn.send(msg).await?;
         }
 
         self.dist_links.remove_local(local_pid);
@@ -2152,24 +1932,19 @@ impl PeerConnection {
         &mut self,
         to: &ErlPid,
         request_ref: erly_symbols::Ref,
-        result_pid: Option<ErlPid>,
+        result_pid: Option<DreamPid>,
         error_reason: &str,
         link_setup: bool,
         monitor_setup: bool,
-        local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let to_resolved = match local_id {
-            Some(id) => id.resolve_pid(to.clone()),
-            None => to.clone(),
-        };
         // Bit 0 (link) per `dist.h:185` ERTS_DIST_SPAWN_FLAG_LINK, bit 1
         // (monitor) per `dist.h:186` ERTS_DIST_SPAWN_FLAG_MONITOR. Mirrors the
         // single-peer `route_events` reply encoding in `router.rs`
         // (`u64::from(link_setup) | (u64::from(monitor_setup) << 1)`).
         let flags_raw: u64 = u64::from(link_setup) | (u64::from(monitor_setup) << 1);
         let result = match result_pid {
-            Some(pid) => erly_erldist::SpawnResult::Spawned(pid),
+            Some(pid) => erly_erldist::SpawnResult::Spawned(pid.to_erly()),
             None => {
                 let atom: erly_symbols::Atom = error_reason
                     .parse()
@@ -2180,7 +1955,7 @@ impl PeerConnection {
         self.conn
             .send(DistMessage::SpawnReply {
                 request_id: request_ref,
-                to: to_resolved,
+                to: to.clone(),
                 flags: erly_erldist::SpawnReplyFlags::from_raw(flags_raw),
                 result,
                 trace_token: None,
@@ -2207,16 +1982,15 @@ impl PeerConnection {
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_request(
         &mut self,
-        from: &ErlPid,
-        group_leader: &ErlPid,
+        from: &DreamPid,
+        group_leader: &DreamPid,
         module: &str,
         function: &str,
         arity: u32,
         args: &Term,
-        request_ref: ErlRef,
+        request_ref: DreamRef,
         link: bool,
         monitor: bool,
-        local_id: Option<&LocalNodeIdentity>,
     ) -> Result<bool, DistError> {
         self.ensure_routable()?;
         if !self.negotiated_flags.contains(DFlag::Spawn) {
@@ -2234,13 +2008,13 @@ impl PeerConnection {
             })
         })?;
 
-        let etf_args = resolve_local(dream_to_etf(args)?, local_id);
-        let from_resolved = resolve_local_pid(from.clone(), local_id);
-        let gl_resolved = resolve_local_pid(group_leader.clone(), local_id);
+        let etf_args = dream_to_etf(args)?;
+        let from_resolved = from.to_erly();
+        let gl_resolved = group_leader.to_erly();
 
         self.conn
             .send(DistMessage::SpawnRequest {
-                request_id: request_ref,
+                request_id: request_ref.to_erly(),
                 from: from_resolved,
                 group_leader: gl_resolved,
                 module: module_atom,
@@ -2307,7 +2081,6 @@ impl PeerConnection {
         alias: ErlRef,
         msg: &OffHeapTerm,
         from: &DreamPid,
-        local_id: Option<&LocalNodeIdentity>,
         priority: bool,
     ) -> Result<bool, DistError> {
         self.ensure_routable()?;
@@ -2318,8 +2091,8 @@ impl PeerConnection {
             return Ok(false);
         }
 
-        let etf_msg = resolve_local(dream_to_etf(msg.as_term())?, local_id);
-        let from_resolved = resolve_local_pid(from.inner().clone(), local_id);
+        let etf_msg = dream_to_etf(msg.as_term())?;
+        let from_resolved = from.to_erly();
 
         let wire = match form {
             // EEP-76 priority alias send: DOP_ALTACT_SIG_SEND with
@@ -2641,14 +2414,13 @@ impl DistClient {
         );
     }
 
-    /// Update the local node creation (the EPMD-assigned incarnation counter)
-    /// used in inbound-signal stale-pid detection.
+    /// Update the local node creation advertised by future handshakes.
     ///
     /// The dialer is constructed with a placeholder creation (`1`) before the
     /// node registers with EPMD. Call this after `DreamNode::listen` obtains
     /// the EPMD-assigned creation (`DistListenerHandle::creation`) so that
     /// every `PeerConnection` produced by subsequent `connect_peer` calls
-    /// carries the correct `local_creation` for `normalize_inbound_pid`.
+    /// advertises the correct incarnation counter.
     ///
     /// This also updates the advertised creation in the initiator handshake so
     /// the remote peer sees the correct incarnation counter in the DIST header.
@@ -2956,12 +2728,9 @@ impl DistClient {
     /// control message, and flushes it over the connection to the peer node that
     /// owns `to`.
     ///
-    /// This standalone-dialer path passes no [`LocalNodeIdentity`]: a bare
-    /// standalone `DistClient` used by single-peer tests is not the
-    /// EPMD-registered node, so local terms encode as `nonode@nohost` / `0`.
-    /// The registered identity is threaded from the `DreamNode` coordinator,
-    /// which holds the authoritative EPMD-assigned creation and calls the
-    /// [`PeerConnection`] send primitives directly with it.
+    /// Local identities carry their source VM domain and project its current
+    /// wire identity during ETF conversion. A standalone client that receives
+    /// only External values performs no locality inference.
     ///
     /// # Errors
     ///
@@ -2984,13 +2753,14 @@ impl DistClient {
             .get_mut(&node)
             .ok_or_else(|| DistError::NoConnection { node: node.clone() })?;
 
-        peer.send_term(to, msg, from, None, None).await
+        peer.send_term(to, msg, from, None).await
     }
 
     /// Poll all active connections for incoming messages and route them.
     ///
-    /// Calls `DistConnection::poll()` on each active connection and processes
-    /// any `DistEvent::Message` events via `router::route_message`.
+    /// Calls `DistConnection::poll()` on each active connection, collects
+    /// decoded messages into retained DREAM events, and applies them to the
+    /// supplied process table.
     ///
     /// Returns the number of messages routed (useful for testing).
     ///
@@ -3075,12 +2845,11 @@ impl DistClient {
     /// peer as closed.
     pub async fn notify_local_exit(
         &mut self,
-        local_pid: &ErlPid,
+        local_pid: &DreamPid,
         reason: &EtfTerm,
     ) -> Result<(), DistError> {
         for peer in self.connections.values_mut() {
-            // Standalone-dialer path: no registered identity (see `send`).
-            peer.notify_local_exit(local_pid, reason, None).await?;
+            peer.notify_local_exit(local_pid, reason).await?;
         }
         Ok(())
     }
@@ -3096,6 +2865,17 @@ mod tests {
             .begin_distribution_incarnation()
             .expect("fresh domain reserves a dynamic incarnation");
         (domain, owner)
+    }
+
+    fn distributed_identity(node: &str, creation: u32) -> VmIdentityDomain {
+        let domain = VmIdentityDomain::new();
+        let owner = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation =
+            NodeIdentityReservation::exact(NodeName::parse(node).unwrap(), creation).unwrap();
+        domain
+            .activate_distribution(&owner, &mut reservation)
+            .unwrap();
+        domain
     }
 
     #[test]
@@ -3287,11 +3067,11 @@ mod tests {
         let server_connection = accepted.unwrap();
         let mut peer = connected.unwrap();
 
-        assert_eq!(
-            peer.local_node.as_ref().map(Atom::as_str),
-            Some(assigned.as_str())
-        );
-        assert_eq!(peer.local_creation, 62);
+        let pending = peer
+            .pending_local_identity()
+            .expect("dynamic peer retains the assigned identity until adoption");
+        assert_eq!(pending.node(), &assigned);
+        assert_eq!(pending.creation(), 62);
         assert!(NodeIdentityReservation::exact(assigned.clone(), 62).is_err());
         assert!(matches!(
             peer.backstop_flush(),
@@ -3548,7 +3328,7 @@ mod tests {
     #[tokio::test]
     async fn optimistic_unlink_ack_send_failure_folds_into_clean_nodedown() {
         let (mut peer, server_connection) = connected_test_peer().await;
-        let (inbox, _rx) = DistInbox::new();
+        let (inbox, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
         let atom_table = Arc::new(AtomTable::default());
         let node: Atom = "client@127.0.0.1".parse().unwrap();
         let local = ErlPid::new(node.clone(), 11, 0, 0);
@@ -3618,12 +3398,11 @@ mod tests {
 
         let (mut peer, _server_connection) = connected_test_peer().await;
         let atom_table = Arc::new(AtomTable::default());
-        let mut table = ProcessTable::new(Arc::clone(&atom_table));
-        let requester = table.spawn(SpawnOpts::default());
-        let client_node: Atom = "client@127.0.0.1".parse().unwrap();
         let server_node: Atom = "server@127.0.0.1".parse().unwrap();
-        table.set_wire_node_alias(client_node.clone());
-        let request_ref = ErlRef::new(requester.node().clone(), 0, &[81]).unwrap();
+        let domain = distributed_identity("direct-link-client@127.0.0.1", 1);
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&atom_table), domain.clone());
+        let requester = table.spawn(SpawnOpts::default());
+        let request_ref = domain.mint_ref([81, 0, 0]).unwrap();
         table.record_dist_spawn_reply_state(
             &requester,
             request_ref.clone(),
@@ -3637,19 +3416,10 @@ mod tests {
                 monitor_tag: None,
             },
         );
-        let requester_wire = ErlPid::new(
-            client_node,
-            requester.id(),
-            requester.serial(),
-            peer.local_creation,
-        );
+        let requester_wire = requester.to_erly();
         let child = ErlPid::new(server_node, 82, 0, 2);
-        let request_ref_wire = ErlRef::new(
-            "client@127.0.0.1".parse().unwrap(),
-            peer.local_creation,
-            request_ref.ids(),
-        )
-        .unwrap();
+        let child_identity = DreamPid::external(child.clone());
+        let request_ref_wire = request_ref.to_erly();
 
         let outcome = peer
             .route_events(
@@ -3672,7 +3442,7 @@ mod tests {
             table
                 .get(&requester)
                 .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links.contains(&child))
+                .is_some_and(|rare| rare.links.contains(&child_identity))
         );
         assert!(table.pending_dist_spawn_links.is_empty());
     }
@@ -3686,12 +3456,11 @@ mod tests {
 
         let (mut peer, mut server_connection) = connected_test_peer().await;
         let atom_table = Arc::new(AtomTable::default());
-        let table_node: Atom = "client@127.0.0.1".parse().unwrap();
         let server_node: Atom = "server@127.0.0.1".parse().unwrap();
-        let mut table = ProcessTable::new(Arc::clone(&atom_table));
-        table.set_wire_node_alias(table_node.clone());
-        let requester = ErlPid::new(table.local_node().clone(), 83, 0, 0);
-        let request_ref = ErlRef::new(table.local_node().clone(), 0, &[84]).unwrap();
+        let domain = distributed_identity("direct-cleanup-client@127.0.0.1", 1);
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&atom_table), domain.clone());
+        let requester = domain.mint_pid(83, 0).unwrap();
+        let request_ref = domain.mint_ref([84, 0, 0]).unwrap();
         table.record_dist_spawn_cleanup(
             requester.clone(),
             request_ref.clone(),
@@ -3703,18 +3472,8 @@ mod tests {
                 exit_reason: None,
             },
         );
-        let requester_wire = ErlPid::new(
-            table_node,
-            requester.id(),
-            requester.serial(),
-            peer.local_creation,
-        );
-        let request_ref_wire = ErlRef::new(
-            "client@127.0.0.1".parse().unwrap(),
-            peer.local_creation,
-            request_ref.ids(),
-        )
-        .unwrap();
+        let requester_wire = requester.to_erly();
+        let request_ref_wire = request_ref.to_erly();
         let child = ErlPid::new(server_node, 85, 0, 2);
 
         peer.route_events(
@@ -3759,7 +3518,7 @@ mod tests {
                 ref_,
             } if from.id() == requester.id()
                 && target == &child
-                && ref_.ids() == request_ref.ids()
+                && ref_.ids().first() == request_ref.ids().first()
         ));
         // The test peer negotiated `DFLAG_EXIT_PAYLOAD` (in `DFlags::default()`),
         // so the spawn-link reject exit is the `DOP_PAYLOAD_EXIT` variant.
@@ -3782,10 +3541,18 @@ mod tests {
         table.set_dist_spawn_cleanup_limit(
             DistributedSpawnCleanupLimit::new(1).expect("non-zero test limit"),
         );
-        let requester_node: Atom = "nonode@nohost".parse().expect("valid atom");
-        let requester = ErlPid::new(requester_node.clone(), 90, 0, 0);
-        let first_ref = ErlRef::new(requester_node.clone(), 0, &[91]).expect("valid ref");
-        let overflow_ref = ErlRef::new(requester_node, 0, &[92]).expect("valid ref");
+        let requester = table
+            .identity_domain()
+            .mint_pid(90, 0)
+            .expect("valid requester");
+        let first_ref = table
+            .identity_domain()
+            .mint_ref([91, 0, 0])
+            .expect("valid first ref");
+        let overflow_ref = table
+            .identity_domain()
+            .mint_ref([92, 0, 0])
+            .expect("valid overflow ref");
         let peer_node = peer.peer_name();
         let cleanup = || DistSpawnCleanupState {
             peer_node: peer_node.clone(),
@@ -3819,18 +3586,18 @@ mod tests {
         use std::time::Duration;
 
         let (mut peer, mut server_connection) = connected_test_peer().await;
-        let local_node: Atom = "client@127.0.0.1".parse().unwrap();
         let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
-        let local = ErlPid::new(local_node.clone(), 40, 0, 0);
+        let domain = distributed_identity("queued-client@127.0.0.1", 1);
+        let local = domain.mint_pid(40, 0).unwrap();
         let queued_linker = ErlPid::new(remote_node.clone(), 51, 0, 2);
+        let queued_linker_identity = DreamPid::external(queued_linker.clone());
         let established_linker = ErlPid::new(remote_node.clone(), 52, 0, 2);
         let queued_watcher = ErlPid::new(remote_node.clone(), 53, 0, 2);
         let established_watcher = ErlPid::new(remote_node.clone(), 54, 0, 2);
         let queued_ref = ErlRef::new(remote_node.clone(), 2, &[61]).unwrap();
+        let queued_ref_identity = DreamRef::external(queued_ref.clone());
         let established_ref = ErlRef::new(remote_node, 2, &[62]).unwrap();
         let watched_name: Atom = "queued_name".parse().unwrap();
-        let local_id = LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
-
         peer.dist_links.insert(local.clone(), queued_linker.clone());
         peer.dist_links
             .insert(local.clone(), established_linker.clone());
@@ -3847,22 +3614,18 @@ mod tests {
         );
 
         assert!(
-            peer.send_queued_link_noproc(&local, &queued_linker, Some(&local_id))
+            peer.send_queued_link_noproc(&local, &queued_linker_identity)
                 .await
                 .unwrap()
         );
         assert!(
-            peer.send_queued_monitor_noproc(&queued_ref, Some(&local_id))
+            peer.send_queued_monitor_noproc(&queued_ref_identity)
                 .await
                 .unwrap()
         );
-        peer.notify_local_exit(
-            &local,
-            &EtfTerm::Atom("boom".parse().unwrap()),
-            Some(&local_id),
-        )
-        .await
-        .unwrap();
+        peer.notify_local_exit(&local, &EtfTerm::Atom("boom".parse().unwrap()))
+            .await
+            .unwrap();
 
         let mut messages = Vec::new();
         for _ in 0..8 {
@@ -3915,7 +3678,7 @@ mod tests {
                 to,
                 ref_,
                 reason,
-            } if target.id() == local.id()
+            } if target.id() == local.to_erly().id()
                 && to == &established_watcher
                 && ref_ == &established_ref
                 && is_atom(reason, "boom")
@@ -3929,23 +3692,17 @@ mod tests {
         use std::time::Duration;
 
         let (mut peer, mut server_connection) = connected_test_peer().await;
-        let local_node: Atom = "client@127.0.0.1".parse().unwrap();
         let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
-        let requester = ErlPid::new(local_node, 70, 0, 0);
-        let linked_child = ErlPid::new(remote_node.clone(), 71, 0, 2);
-        let abandoned_child = ErlPid::new(remote_node, 72, 0, 2);
-        let local_id = LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
-
+        let domain = distributed_identity("spawn-reply-client@127.0.0.1", 1);
+        let requester = domain.mint_pid(70, 0).unwrap();
+        let linked_child = DreamPid::external(ErlPid::new(remote_node.clone(), 71, 0, 2));
+        let abandoned_child = DreamPid::external(ErlPid::new(remote_node, 72, 0, 2));
         peer.bind_spawn_reply_link(&requester, &linked_child);
-        peer.notify_local_exit(
-            &requester,
-            &EtfTerm::Atom("shutdown".parse().unwrap()),
-            Some(&local_id),
-        )
-        .await
-        .unwrap();
+        peer.notify_local_exit(&requester, &EtfTerm::Atom("shutdown".parse().unwrap()))
+            .await
+            .unwrap();
         let abandoned = Term::atom("abandoned".parse().unwrap());
-        peer.send_spawn_link_exit(&requester, &abandoned_child, &abandoned, Some(&local_id))
+        peer.send_spawn_link_exit(&requester, &abandoned_child, &abandoned)
             .await
             .unwrap();
 
@@ -3970,14 +3727,88 @@ mod tests {
         assert!(messages.iter().any(|message| matches!(
             message,
             DistMessage::PayloadExit { to, reason, .. }
-                if to == &linked_child && is_atom(reason, "shutdown")
+                if to == &linked_child.to_erly() && is_atom(reason, "shutdown")
         )));
         assert!(messages.iter().any(|message| matches!(
             message,
             DistMessage::PayloadExit { to, reason, .. }
-                if to == &abandoned_child && is_atom(reason, "abandoned")
+                if to == &abandoned_child.to_erly() && is_atom(reason, "abandoned")
         )));
         assert!(peer.dist_links.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_same_node_link_target_receives_exact_wire_noproc() {
+        use std::time::Duration;
+
+        let (mut peer, mut server_connection) = connected_test_peer().await;
+        let atoms = Arc::new(AtomTable::default());
+        let domain = distributed_identity("client@127.0.0.1", 1);
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+        let resident = table.spawn(Default::default());
+        let stale = ErlPid::new(
+            domain.wire_identity().atom().clone(),
+            resident.id(),
+            resident.serial(),
+            0,
+        );
+        let remote = ErlPid::new(Atom::known("server@127.0.0.1"), 71, 0, 2);
+        let (inbox, receiver) = DistInbox::new_in_domain(domain);
+
+        peer.route_events_to_inbox(
+            vec![DistEvent::Message(Box::new(DistMessage::Link {
+                from: remote.clone(),
+                to: stale.clone(),
+            }))],
+            &inbox,
+            &atoms,
+        )
+        .await
+        .expect("stale same-node LINK is a valid noproc operation");
+        apply_events_to_table(receiver.drain(), &mut table, &atoms);
+        let pending = table.take_pending_dist_relationship_noprocs();
+        let [
+            dreamvm_process::PendingDistRelationshipNoproc::Link {
+                local,
+                remote: retained_remote,
+            },
+        ] = pending.as_slice()
+        else {
+            panic!("stale LINK must queue one connection-routed noproc");
+        };
+        assert!(
+            peer.send_queued_link_noproc(local, retained_remote)
+                .await
+                .expect("send stale LINK noproc"),
+            "the optimistic connection record must survive through noproc send"
+        );
+
+        let mut messages = Vec::new();
+        for _ in 0..4 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll stale-link reply")
+            {
+                if let DistEvent::Message(message) = event {
+                    messages.push(*message);
+                }
+            }
+            if !messages.is_empty() {
+                break;
+            }
+        }
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            DistMessage::PayloadExit { from, to, reason, .. }
+                if from == &stale
+                    && to == &remote
+                    && matches!(reason, EtfTerm::Atom(atom) if atom.as_str() == "noproc")
+        )));
+        assert!(
+            table.get(&resident).is_some(),
+            "stale target must not address the colliding resident process"
+        );
     }
 
     #[test]
@@ -4002,13 +3833,16 @@ mod tests {
         let remote_target = ErlPid::new(remote_node, 7, 0, 2);
         let ref_ = ErlRef::new(local_node, 0, &[99]).unwrap();
         let reason = EtfTerm::Atom("normal".parse().unwrap());
+        let canonical_ref = DreamRef::external(ref_.clone());
+        let canonical_watcher = DreamPid::external(expected_watcher.clone());
+        let canonical_target = DreamPid::external(remote_target.clone());
         peer.record_local_channel_monitor(
-            ref_.clone(),
-            expected_watcher.clone(),
-            remote_target.clone(),
+            canonical_ref.clone(),
+            canonical_watcher,
+            canonical_target,
         );
 
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
         peer.route_events_to_inbox(
             vec![DistEvent::Message(Box::new(DistMessage::MonitorPExit {
                 from: MonitorTarget::Pid(remote_target.clone()),
@@ -4022,7 +3856,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            peer.local_monitors.contains(&ref_),
+            peer.local_monitors.contains(&canonical_ref),
             "a ref hit for another watcher must not consume the channel monitor"
         );
         assert!(matches!(
@@ -4030,7 +3864,7 @@ mod tests {
             [DreamDistEvent::MonitorPExit {
                 recipient: DistMonitorRecipient::Process(pid),
                 ..
-            }] if pid.inner().id() == wrong_watcher.id()
+            }] if pid.to_erly().id() == wrong_watcher.id()
         ));
 
         peer.route_events_to_inbox(
@@ -4051,57 +3885,12 @@ mod tests {
                 recipient: DistMonitorRecipient::ChannelAlias,
                 ref_: event_ref,
                 ..
-            }] if event_ref.inner() == &ref_
-        ));
-        assert!(
-            !peer.local_monitors.contains(&ref_),
-            "the matching later completion retires the channel monitor exactly once"
-        );
-    }
-
-    #[tokio::test]
-    async fn monitor_exit_maps_dynamic_sentinel_ref_back_to_canonical_key() {
-        let (mut peer, _server_connection) = connected_test_peer().await;
-        let atom_table = Arc::new(AtomTable::default());
-        let identity = LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
-        let sentinel: Atom = "nonode@nohost".parse().unwrap();
-        let live_node: Atom = "client@127.0.0.1".parse().unwrap();
-        let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
-        let canonical_ref = ErlRef::new(sentinel, 0, &[101, 102]).unwrap();
-        let wire_ref = identity.resolve_ref(canonical_ref.clone());
-        let wire_watcher = ErlPid::new(live_node, 41, 0, 1);
-        let remote_target = ErlPid::new(remote_node, 7, 0, 2);
-        peer.record_local_channel_monitor(
-            canonical_ref.clone(),
-            wire_watcher.clone(),
-            remote_target.clone(),
-        );
-
-        let (tx, rx) = DistInbox::new();
-        peer.route_events_to_inbox(
-            vec![DistEvent::Message(Box::new(DistMessage::MonitorPExit {
-                from: MonitorTarget::Pid(remote_target),
-                to: wire_watcher,
-                ref_: wire_ref,
-                reason: EtfTerm::Atom("normal".parse().unwrap()),
-            }))],
-            &tx,
-            &atom_table,
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(
-            rx.drain().as_slice(),
-            [DreamDistEvent::MonitorPExit {
-                recipient: DistMonitorRecipient::ChannelAlias,
-                ref_,
-                ..
-            }] if ref_.inner() == &canonical_ref
+            }] if event_ref.local_parts(tx.identity_domain()).is_some()
+                && event_ref.ids() == [99, 0, 0]
         ));
         assert!(
             !peer.local_monitors.contains(&canonical_ref),
-            "the live wire ref must retire its sentinel-keyed monitor"
+            "the matching later completion retires the channel monitor exactly once"
         );
     }
 
@@ -4109,30 +3898,21 @@ mod tests {
     async fn monitor_request_and_rollback_share_the_live_wire_ref() {
         use std::time::Duration;
 
-        use dreamvm_term::Ref as DreamRef;
-
         let (mut peer, mut server_connection) = connected_test_peer().await;
-        let local_identity =
-            LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
-        let canonical_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let domain = distributed_identity("monitor-client@127.0.0.1", 1);
         let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
-        let canonical_ref = ErlRef::new(canonical_node.clone(), 0, &[71, 72, 73]).unwrap();
-        let watcher = ErlPid::new(canonical_node, 5, 0, 0);
-        let target = ErlPid::new(remote_node, 9, 0, 2);
+        let canonical_ref = domain.mint_ref([71, 72, 73]).unwrap();
+        let watcher = domain.mint_pid(5, 0).unwrap();
+        let wire_target = ErlPid::new(remote_node, 9, 0, 2);
+        let target = OffVmRemoteChannelTarget::Pid(DreamPid::external(wire_target.clone()));
 
-        peer.send_channel_monitor_p(
-            &watcher,
-            &target,
-            canonical_ref.clone(),
-            Some(&local_identity),
-        )
-        .await
-        .expect("send monitor");
+        peer.send_channel_monitor_p(&watcher, &target, canonical_ref.clone())
+            .await
+            .expect("send monitor");
         peer.send_term(
-            &target,
-            &OffHeapTerm::detach(&Term::reference(DreamRef::new(canonical_ref.clone()))),
+            &wire_target,
+            &OffHeapTerm::detach(&Term::reference(canonical_ref.clone())),
             None,
-            Some(&local_identity),
             None,
         )
         .await
@@ -4170,11 +3950,11 @@ mod tests {
         let request_ref = request_ref.expect("request alias reached peer");
         assert_eq!(monitor_ref, request_ref);
         assert_eq!(monitor_ref.creation(), 1);
+        assert_eq!(monitor_ref, canonical_ref.to_erly());
         assert!(
             peer.local_monitors.contains(&canonical_ref),
-            "the local table remains keyed by the canonical ref"
+            "the local table remains keyed by the provenance-bearing ref"
         );
-        assert!(!peer.local_monitors.contains(&monitor_ref));
 
         assert!(
             peer.rollback_channel_monitor_p(&canonical_ref)

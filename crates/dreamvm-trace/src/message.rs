@@ -12,8 +12,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dreamvm_term::Pid as ErlPid;
 use dreamvm_term::{ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 use crate::flags;
 

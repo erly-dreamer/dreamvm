@@ -81,7 +81,7 @@ fn build_sched() -> (Scheduler, DreamModule) {
 /// Spawn a process that parks immediately (waits forever), so its mailbox
 /// accumulates messages without being consumed (used for both the tracer and
 /// the `Other` link target).
-fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
     let at = sched.atom_table();
@@ -135,7 +135,7 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
     let other_pid = spawn_parked(&mut sched);
 
     let run_fn = sched.atom_table().intern("run").expect("intern");
-    let other_term = Term::pid(DreamPid::new(other_pid.clone()));
+    let other_term = Term::pid(other_pid.clone());
     let tracee_pid = sched.spawn(
         module,
         EntryPoint {

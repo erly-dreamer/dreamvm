@@ -107,7 +107,7 @@ impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
 
 pub(crate) struct NativeResourceDownJob {
     allocation: Arc<dyn ErasedNativeResourceAllocation>,
-    target: erly_symbols::Pid,
+    target: dreamvm_term::Pid,
     pid_domain: dreamvm_bif_traits::LocalPidDomain,
     monitor: NativeResourceMonitor,
 }
@@ -115,7 +115,7 @@ pub(crate) struct NativeResourceDownJob {
 impl NativeResourceDownJob {
     pub(crate) fn new(
         allocation: Arc<dyn ErasedNativeResourceAllocation>,
-        target: erly_symbols::Pid,
+        target: dreamvm_term::Pid,
         pid_domain: dreamvm_bif_traits::LocalPidDomain,
         monitor: NativeResourceMonitor,
     ) -> Self {
@@ -444,15 +444,11 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
 
     /// Monitor one live local process from this resource allocation.
     #[doc(hidden)]
-    pub fn monitor_process(
-        &self,
-        pid: erly_symbols::Pid,
-        pid_domain: &dreamvm_bif_traits::LocalPidDomain,
-    ) -> Option<NativeResourceMonitor> {
+    pub fn monitor_process(&self, pid: &dreamvm_term::Pid) -> Option<NativeResourceMonitor> {
         self.allocation
             .lease()
             .domain()
-            .monitor_process(&self.allocation, pid, pid_domain)
+            .monitor_process(&self.allocation, pid)
     }
 
     /// Remove one exact monitor created by this resource allocation.
@@ -659,7 +655,7 @@ mod tests {
     }
 
     fn reference(id: u32) -> dreamvm_term::Ref {
-        dreamvm_term::Ref::new(
+        dreamvm_term::Ref::external(
             erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[id, 0, 0])
                 .unwrap(),
         )
@@ -792,21 +788,26 @@ mod tests {
 
     struct EmptyCallbackEnv {
         local_node: erly_symbols::Atom,
+        identity_domain: dreamvm_term::VmIdentityDomain,
         pid_domain: dreamvm_bif_traits::LocalPidDomain,
     }
 
     impl Default for EmptyCallbackEnv {
         fn default() -> Self {
+            let identity_domain = dreamvm_term::VmIdentityDomain::new();
             Self {
                 local_node: erly_symbols::Atom::known("resource-binary@localhost"),
-                pid_domain: dreamvm_bif_traits::LocalPidDomain::new(),
+                pid_domain: dreamvm_bif_traits::LocalPidDomain::from_vm_domain(
+                    identity_domain.clone(),
+                ),
+                identity_domain,
             }
         }
     }
 
     impl dreamvm_bif_traits::NifReferenceMint for EmptyCallbackEnv {
-        fn make_ref(&mut self) -> erly_symbols::Ref {
-            erly_symbols::Ref::new(self.local_node.clone(), 0, &[1, 0, 0]).unwrap()
+        fn make_ref(&mut self) -> dreamvm_term::Ref {
+            self.identity_domain.mint_ref([1, 0, 0]).unwrap()
         }
     }
 
@@ -829,6 +830,10 @@ mod tests {
             self.pid_domain.clone()
         }
 
+        fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
+            self.identity_domain.clone()
+        }
+
         fn intern_atom(
             &mut self,
             _name: &str,
@@ -847,19 +852,19 @@ mod tests {
             None
         }
 
-        fn canonical_local_pid(&mut self, _pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        fn canonical_local_pid(&mut self, _pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
             None
         }
 
-        fn is_process_alive(&mut self, _pid: &erly_symbols::Pid) -> bool {
+        fn is_process_alive(&mut self, _pid: &dreamvm_term::Pid) -> bool {
             false
         }
 
-        fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
             None
         }
 
-        fn nif_send(&mut self, _target: &erly_symbols::Pid, _msg: dreamvm_term::Term) -> bool {
+        fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
             false
         }
     }

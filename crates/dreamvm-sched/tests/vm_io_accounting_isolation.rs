@@ -6,14 +6,17 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_port::{PortConfig, PortMessage};
 use dreamvm_sched::{Scheduler, SchedulerId};
+use dreamvm_term::Pid as DreamPid;
 
 fn scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
 }
 
-fn owner(id: u32) -> erly_symbols::Pid {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
-    erly_symbols::Pid::new(node, id, 0, 0)
+fn owner(scheduler: &Scheduler, id: u32) -> DreamPid {
+    scheduler
+        .vm_identity_domain()
+        .mint_pid(id, 0)
+        .expect("valid owner pid in scheduler domain")
 }
 
 #[test]
@@ -41,12 +44,13 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
         eof: true,
         ..Default::default()
     };
+    let a_owner = owner(&a, 1);
     let a_port = a
         .port_table_mut()
-        .open_port(&echo, owner(1), &handle)
+        .open_port(&echo, a_owner, &handle)
         .expect("open /bin/cat for VM A");
     a.port_table_mut()
-        .write(a_port.id(), b"alpha")
+        .write(&a_port, b"alpha")
         .expect("write VM A port");
 
     runtime.block_on(async {
@@ -74,8 +78,9 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
         eof: true,
         ..Default::default()
     };
+    let b_owner = owner(&b, 2);
     b.port_table_mut()
-        .open_port(&output_only, owner(2), &handle)
+        .open_port(&output_only, b_owner, &handle)
         .expect("open output port for VM B");
     runtime.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {

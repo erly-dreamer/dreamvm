@@ -291,16 +291,16 @@ enum StagedSignalKind {
         reason: StagedExitReason,
     },
     Down {
-        ref_id: erly_symbols::Ref,
+        ref_id: Ref,
         object: MonitorObject,
         reason: dreamvm_term::OffHeapTerm,
     },
     Monitor {
-        ref_id: erly_symbols::Ref,
+        ref_id: Ref,
         by: dreamvm_term::Pid,
     },
     Demonitor {
-        ref_id: erly_symbols::Ref,
+        ref_id: Ref,
     },
     Link {
         from: dreamvm_term::Pid,
@@ -322,7 +322,7 @@ enum StagedSignalKind {
         kind: StagedSystemTaskKind,
     },
     AliasMsg {
-        alias: erly_symbols::Ref,
+        alias: dreamvm_term::Ref,
         msg: dreamvm_term::OffHeapTerm,
         token: StagedMsgToken,
         priority: bool,
@@ -419,7 +419,7 @@ impl StagedSignal {
     }
 
     pub(crate) fn down_detached(
-        ref_id: erly_symbols::Ref,
+        ref_id: Ref,
         object: MonitorObject,
         reason: dreamvm_term::OffHeapTerm,
     ) -> Self {
@@ -2023,7 +2023,7 @@ impl Inbox {
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`
     /// (backs `demonitor(Ref, [flush])`'s in-flight-DOWN scrub). Down signals
     /// are never high-priority, so only the arrival-ordered deque is scanned.
-    pub fn flush_down_signal(&mut self, target_ref: &erly_symbols::Ref) {
+    pub fn flush_down_signal(&mut self, target_ref: &Ref) {
         self.debug_assert_signal_floor();
         let pos = (self.signal_floor..self.entries.len()).find(|&i| {
             matches!(
@@ -2068,9 +2068,17 @@ mod tests {
         true
     }
 
+    fn identity_domain() -> &'static dreamvm_term::VmIdentityDomain {
+        use std::sync::OnceLock;
+        static DOMAIN: OnceLock<dreamvm_term::VmIdentityDomain> = OnceLock::new();
+        DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
+    }
+
     fn make_pid() -> Pid {
         let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        Pid::new(SymPid::new(node, 1, 0, 0))
+        identity_domain()
+            .classify_pid(SymPid::new(node, 1, 0, 0), None)
+            .expect("valid local pid")
     }
 
     fn exit_sig(reason: ExitReason, link_exit: bool) -> Signal {
@@ -2088,7 +2096,9 @@ mod tests {
 
     fn ref_n(n: u32) -> Ref {
         let node = "nonode@nohost".parse::<Atom>().expect("atom");
-        Ref::new(erly_symbols::Ref::new(node, 0, &[n]).expect("ref"))
+        identity_domain()
+            .classify_ref(erly_symbols::Ref::new(node, 0, &[n]).expect("ref"), None)
+            .expect("valid local ref")
     }
 
     fn atom(s: &str) -> Term {
@@ -2518,8 +2528,7 @@ mod tests {
 
     #[test]
     fn flush_down_signal_removes_matching_ref() {
-        let node = "nonode@nohost".parse::<Atom>().expect("atom");
-        let r = erly_symbols::Ref::new(node, 0, &[7]).expect("ref");
+        let r = ref_n(7);
         let mut ib = Inbox::new();
         ib.push_signal(Signal::Down {
             ref_id: r.clone(),
@@ -2540,8 +2549,7 @@ mod tests {
         // take_next_queued_signal, flush_down_signal) plus the message-only
         // sweep (which must NOT touch the signal count), asserting the cached
         // `signal_count` equals the ground-truth scan at every step.
-        let node = "nonode@nohost".parse::<Atom>().expect("atom");
-        let down_ref = erly_symbols::Ref::new(node, 0, &[7]).expect("ref");
+        let down_ref = ref_n(7);
         let mut ib = Inbox::new();
         let check = |ib: &Inbox, expect: usize| {
             assert_eq!(ib.signal_len(), ib.scan_signal_len());
@@ -3256,8 +3264,13 @@ mod tests {
         let inbox = Inbox::new();
         let producer = inbox.producer();
         let node = erly_symbols::Atom::known("nonode@nohost");
-        let first = dreamvm_term::Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0));
-        let late = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 2, 0, 0));
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain
+            .classify_pid(erly_symbols::Pid::new(node.clone(), 1, 0, 0), None)
+            .expect("valid local pid");
+        let late = domain
+            .classify_pid(erly_symbols::Pid::new(node, 2, 0, 0), None)
+            .expect("valid local pid");
 
         assert!(producer.stage_relationship_signal(Signal::Link {
             from: first.clone(),
@@ -3283,8 +3296,16 @@ mod tests {
         let producer = inbox.producer();
         let _ = inbox.close_and_take_staged();
         let node = erly_symbols::Atom::known("nonode@nohost");
-        let by = dreamvm_term::Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0));
-        let ref_id = erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref");
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let by = domain
+            .classify_pid(erly_symbols::Pid::new(node.clone(), 1, 0, 0), None)
+            .expect("valid local pid");
+        let ref_id = domain
+            .classify_ref(
+                erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref"),
+                None,
+            )
+            .expect("valid local ref");
 
         assert!(
             !producer.stage_relationship_signal(Signal::Monitor { ref_id, by }),

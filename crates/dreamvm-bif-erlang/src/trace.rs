@@ -16,8 +16,8 @@
 //! OTP's `{trace, ...}` shape by default and produces `{trace_ts, ...}` when a
 //! timestamp flag is active.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use dreamvm_error::Exception;
 use dreamvm_process::{PreparedNifSend, ProcessTable};
@@ -28,7 +28,7 @@ use dreamvm_trace::registry::{
     CallMemoryFrame, CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, SessionMap,
     TraceRegistry, TraceSessionHandle, monotonic_micros,
 };
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Monotonic session ID allocator
@@ -149,7 +149,7 @@ pub fn session_pattern_count_delta(delta: i64) {
 ///
 /// `name` is the session name (an atom in OTP) preserved so
 /// `trace:session_info/1` can report the session as `{Name, Index}`.
-pub fn trace_session_allocate(tracer: Option<ErlPid>, name: Option<String>) -> Term {
+pub fn trace_session_allocate(tracer: Option<DreamPid>, name: Option<String>) -> Term {
     let id = next_session_id();
     // Pre-insert an empty registry so the session is visible immediately,
     // seeding the session-level tracer and name. Compute the OTP weak-ref
@@ -378,6 +378,22 @@ fn term_nil() -> Term {
     Term::nil()
 }
 
+fn local_pid_key(pid: &DreamPid, table: &ProcessTable) -> Result<DreamPid, Exception> {
+    pid.local_parts(table.identity_domain())
+        .ok_or_else(Exception::badarg_no_interner)?;
+    Ok(pid.clone())
+}
+
+pub(crate) fn live_local_pid(table: &ProcessTable, pid: &DreamPid) -> Result<DreamPid, Exception> {
+    table
+        .resident_pid(pid)
+        .ok_or_else(Exception::badarg_no_interner)
+}
+
+fn pid_term(table: &ProcessTable, pid: &DreamPid) -> Term {
+    Term::pid(table.resident_pid(pid).unwrap_or_else(|| pid.clone()))
+}
+
 // ---------------------------------------------------------------------------
 // Flag list parsing
 // ---------------------------------------------------------------------------
@@ -397,8 +413,8 @@ fn term_nil() -> Term {
 /// `notsup` stance, not a silent NOW-timestamp substitution).
 fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
     let mut flags: u32 = 0;
-    let mut tracer: Option<ErlPid> = None;
-    let mut port_tracer: Option<erly_symbols::Port> = None;
+    let mut tracer: Option<DreamPid> = None;
+    let mut port_tracer: Option<dreamvm_term::Port> = None;
     let mut module_tracer: Option<(Atom, Term)> = None;
 
     let mut cur = flag_list.clone();
@@ -423,14 +439,14 @@ fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
                         }
                         match elems[1].view() {
                             ReprView::Pid(p) => {
-                                tracer = Some(p.inner().clone());
+                                tracer = Some(p.clone());
                             }
                             // A port tracer: `dbg:trace_port(ip, ...)`
                             // installs an IP-tracer port as the tracer. OTP
                             // accepts `is_internal_port(tracer)` in the
                             // tracer-validation path (`erl_bif_trace.c`).
                             ReprView::Port(p) => {
-                                port_tracer = Some(p.inner().clone());
+                                port_tracer = Some(p.clone());
                             }
                             _ => return Err(Exception::badarg_no_interner()),
                         }
@@ -494,8 +510,8 @@ fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
 /// `trace_flags::ts_type(flags)`, so no separate `has_timestamp` field is kept.
 struct ParsedTraceFlags {
     flags: u32,
-    tracer: Option<ErlPid>,
-    port_tracer: Option<erly_symbols::Port>,
+    tracer: Option<DreamPid>,
+    port_tracer: Option<dreamvm_term::Port>,
     /// A `{tracer, Module, State}` custom `erl_tracer` module target: the
     /// behaviour module and its immutable `TracerState`. Mutually exclusive
     /// with `tracer` / `port_tracer` in a well-formed flag list.
@@ -523,11 +539,11 @@ struct ParsedTraceFlags {
 /// OTP: the per-tracee `ErtsTracer` carries the port directly; DREAM keeps the
 /// port out of the hot PCB field and in this side map (see
 /// `VmRegistries::port_tracers`).
-fn record_port_tracer(spec: &Term, port: &erly_symbols::Port, how: bool) {
+fn record_port_tracer(spec: &Term, port: &dreamvm_term::Port, how: bool) {
     let ReprView::Pid(p) = spec.view() else {
         return;
     };
-    let tracee = p.inner().clone();
+    let tracee = p.clone();
     let vm = trace_vm();
     let mut map = vm.port_tracers.write().unwrap();
     if how {
@@ -545,7 +561,7 @@ fn record_port_tracer(spec: &Term, port: &erly_symbols::Port, how: bool) {
 /// `dreamvm_port::PortTable::route_trace_to_ip_tracer`) rather than -- or in
 /// addition to -- a process mailbox. Returns the numeric port ID for the
 /// `PortTable` lookup.
-pub fn port_tracer_for(tracee: &ErlPid) -> Option<erly_symbols::Port> {
+pub fn port_tracer_for(tracee: &DreamPid) -> Option<dreamvm_term::Port> {
     let vm = trace_vm();
     let map = vm.port_tracers.read().unwrap();
     map.get(tracee).cloned()
@@ -573,7 +589,7 @@ fn record_module_tracer(spec: &Term, module: Atom, state: &Term, how: bool) {
     let ReprView::Pid(p) = spec.view() else {
         return;
     };
-    let tracee = p.inner().clone();
+    let tracee = p.clone();
     let vm = trace_vm();
     let mut map = vm.module_tracers.write().unwrap();
     if how {
@@ -598,7 +614,7 @@ fn record_module_tracer(spec: &Term, module: Atom, state: &Term, how: bool) {
 /// the `(Tag, TraceTerm, Opts)` shape and handed to the module's callbacks
 /// (via the native-callback-into-BEAM transient applier) rather than delivered
 /// to a process mailbox or IP-tracer port.
-pub fn module_tracer_for(tracee: &ErlPid) -> Option<(Atom, Term)> {
+pub fn module_tracer_for(tracee: &DreamPid) -> Option<(Atom, Term)> {
     let vm = trace_vm();
     let map = vm.module_tracers.read().unwrap();
     map.get(tracee)
@@ -612,11 +628,14 @@ pub fn module_tracer_for(tracee: &ErlPid) -> Option<(Atom, Term)> {
 /// Called scheduler-side when a `Module:enabled(Tag, State, Tracee)` applier
 /// returns `remove`. Clears the side-map association AND the PCB `trace_flags`
 /// / `tracer` so no further events fire for this tracee.
-pub fn remove_module_tracer(table: &mut ProcessTable, tracee: &ErlPid) {
+pub fn remove_module_tracer(table: &mut ProcessTable, tracee: &DreamPid) {
     {
         let vm = trace_vm();
         vm.module_tracers.write().unwrap().remove(tracee);
     }
+    let Some(_) = tracee.local_parts(table.identity_domain()) else {
+        return;
+    };
     if let Some(proc) = table.get_mut(tracee) {
         proc.flags.trace_flags = 0;
         proc.flags.tracer = None;
@@ -678,26 +697,30 @@ pub fn has_module_tracers() -> bool {
 /// -- `is_internal_pid` -> message send, `is_internal_port` -> driver output.
 fn route_trace_event_with_prepared_nif(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     msg: Term,
     prepared_nif_send: Option<&PreparedNifSend>,
 ) {
+    let Some(tracee_identity) = table.resident_pid(tracee) else {
+        return;
+    };
     // A custom `erl_tracer` MODULE wins over the mailbox / port paths: decompose
     // the built process-tracer tuple into the `(Tag, TraceTerm, Opts)` callback
     // shape and queue it for the scheduler's post-slot module-trace drain, which
     // applies `Module:enabled/3` (+ `trace/5`) via the transient BEAM applier.
-    if let Some((module, state)) = module_tracer_for(tracee) {
+    if let Some((module, state)) = module_tracer_for(&tracee_identity) {
         if let Some(intent) = decompose_for_module_tracer(table, tracee, module, state, &msg) {
             PENDING_MODULE_TRACE.with(|q| q.borrow_mut().push(intent));
         }
         return;
     }
-    if let Some(port) = port_tracer_for(tracee) {
+    if let Some(port) = port_tracer_for(&tracee_identity) {
         PENDING_IP_TRACE.with(|q| q.borrow_mut().push((port.id(), msg)));
-    } else if prepared_nif_send
-        .is_some_and(|prepared| table.stage_prepared_nif_send_trace(prepared, tracer, &msg))
-    {
+    } else if prepared_nif_send.is_some_and(|prepared| {
+        tracer.local_parts(table.identity_domain()).is_some()
+            && table.stage_prepared_nif_send_trace(prepared, tracer, &msg)
+    }) {
         // The prepared sibling target is also its tracer. Its reservation owns
         // this trace admission and the payload commit posts one wake for both.
     } else {
@@ -705,11 +728,13 @@ fn route_trace_event_with_prepared_nif(
         // send's receiver is also its tracer). Route through the stable inbox
         // directory so the trace event is delivered and woken wherever that
         // process currently resides.
-        table.deliver_routed(tracer, msg);
+        if tracer.local_parts(table.identity_domain()).is_some() {
+            table.deliver_routed(tracer, msg);
+        }
     }
 }
 
-fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
+fn route_trace_event(table: &mut ProcessTable, tracee: &DreamPid, tracer: &DreamPid, msg: Term) {
     route_trace_event_with_prepared_nif(table, tracee, tracer, msg, None);
 }
 
@@ -749,7 +774,7 @@ pub struct ModuleTraceIntent {
     /// The immutable `TracerState` (`argv[1]` of every callback).
     pub state: Term,
     /// The traced process (`argv[2]` -- the callback `Tracee`).
-    pub tracee: ErlPid,
+    pub tracee: DreamPid,
     /// The trace tag atom (`argv[0]` -- e.g. `send`, `'receive'`, `call`).
     pub tag: Term,
     /// The `TraceTerm` (`argv[3]` of `trace/5`): the 4th element of the OTP
@@ -775,7 +800,7 @@ pub struct ModuleTraceIntent {
 /// every emit helper builds a well-formed one).
 fn decompose_for_module_tracer(
     table: &ProcessTable,
-    tracee: &ErlPid,
+    tracee: &DreamPid,
     module: Atom,
     state: Term,
     msg: &Term,
@@ -825,7 +850,7 @@ fn decompose_for_module_tracer(
 /// TYPE atom (`timestamp` / `strict_monotonic` / `monotonic`), NOT a clock
 /// reading. OTP `send_to_tracer_nif_raw` maps the tracee's ts-type flag to the
 /// atom the tracer receives (`erl_trace.c:3220-3231`).
-fn ts_type_atom(table: &ProcessTable, tracee: &ErlPid) -> Term {
+fn ts_type_atom(table: &ProcessTable, tracee: &DreamPid) -> Term {
     match tracee_ts_type(table, tracee) {
         x if x == trace_flags::TRACE_TS_STRICT_MONOTONIC => atom_named("strict_monotonic"),
         x if x == trace_flags::TRACE_TS_MONOTONIC => atom_named("monotonic"),
@@ -875,12 +900,12 @@ pub fn has_pending_ip_traces() -> bool {
 /// (`apply_trace_spec`) which already holds or can acquire the registry lock.
 fn apply_trace_to_pid(
     table: &mut ProcessTable,
-    pid: &ErlPid,
+    pid: &DreamPid,
     flags: u32,
-    tracer: Option<ErlPid>,
-    caller: &ErlPid,
+    tracer: Option<DreamPid>,
+    caller: &DreamPid,
     how: bool,
-) -> Option<(u32, ErlPid)> {
+) -> Option<(u32, DreamPid)> {
     if let Some(proc) = table.get_mut(pid) {
         let resolved_tracer = tracer.unwrap_or_else(|| caller.clone());
         if how {
@@ -916,8 +941,8 @@ fn apply_trace_spec(
     table: &mut ProcessTable,
     spec: &Term,
     flags: u32,
-    tracer: Option<ErlPid>,
-    caller: &ErlPid,
+    tracer: Option<DreamPid>,
+    caller: &DreamPid,
     how: bool,
     session_id: u64,
 ) -> Result<u32, Exception> {
@@ -938,20 +963,22 @@ fn apply_trace_spec(
     // default session (legacy `erlang:trace/3`) keeps `None` so the per-pid
     // fallback below resolves to the calling process, matching OTP.
     let tracer = match tracer {
-        Some(t) => Some(t),
+        Some(t) => Some(live_local_pid(table, &t)?),
         None if session_id != SESSION_DEFAULT => {
             let vm = trace_vm();
             let map = vm.trace.read().unwrap();
             map.session_tracer(session_id)
+                .map(|pid| live_local_pid(table, &pid))
+                .transpose()?
         }
         None => None,
     };
 
     match spec_name.as_str() {
         "all" | "processes" | "existing" | "existing_processes" => {
-            let pids: Vec<ErlPid> = table.iter_pids().collect();
+            let pids: Vec<DreamPid> = table.iter_pids().collect();
             // Collect (pid, effective_flags, resolved_tracer) for the registry write.
-            let mut updates: Vec<(ErlPid, u32, ErlPid)> = Vec::with_capacity(pids.len());
+            let mut updates: Vec<(DreamPid, u32, DreamPid)> = Vec::with_capacity(pids.len());
             let mut count = 0u32;
             for pid in &pids {
                 if let Some((eff_flags, eff_tracer)) =
@@ -984,14 +1011,14 @@ fn apply_trace_spec(
         _ => {
             // Concrete pid or port (ports not yet wired).
             if let ReprView::Pid(p) = spec.view() {
-                let target = p.inner().clone();
+                let target = local_pid_key(p, table)?;
                 if let Some((eff_flags, eff_tracer)) =
                     apply_trace_to_pid(table, &target, flags, tracer.clone(), caller, how)
                 {
                     let vm = trace_vm();
                     let mut map = vm.trace.write().unwrap();
                     let reg = trace_registry_mut(&mut map, session_id)?;
-                    update_session_tracee(reg, &target, flags, eff_flags, &eff_tracer, how);
+                    update_session_tracee(reg, p, flags, eff_flags, &eff_tracer, how);
                     Ok(1)
                 } else {
                     Ok(0)
@@ -1032,10 +1059,10 @@ fn trace_registry_mut(
 /// whether TRACE_CALLS is set for this specific session.
 fn update_session_tracee(
     reg: &mut TraceRegistry,
-    pid: &ErlPid,
+    pid: &DreamPid,
     flags: u32,
     _eff_pcb_flags: u32,
-    resolved_tracer: &ErlPid,
+    resolved_tracer: &DreamPid,
     how: bool,
 ) {
     if how {
@@ -1062,8 +1089,8 @@ fn update_session_tracee(
 fn update_new_process_flags(
     reg: &mut TraceRegistry,
     flags: u32,
-    tracer: Option<ErlPid>,
-    caller: &ErlPid,
+    tracer: Option<DreamPid>,
+    caller: &DreamPid,
     how: bool,
 ) {
     if how {
@@ -1110,7 +1137,7 @@ pub fn bif_erts_internal_trace_3(
     };
 
     let parsed = parse_flag_list(&flag_list)?;
-    let caller_pid = caller.inner().clone();
+    local_pid_key(caller, table)?;
 
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
@@ -1123,7 +1150,7 @@ pub fn bif_erts_internal_trace_3(
         &pid_port_spec,
         parsed.flags,
         parsed.tracer,
-        &caller_pid,
+        caller,
         how_bool,
         SESSION_DEFAULT,
     )?;
@@ -1164,7 +1191,7 @@ pub fn bif_erts_internal_trace_4(
     };
 
     let parsed = parse_flag_list(&flag_list)?;
-    let caller_pid = caller.inner().clone();
+    local_pid_key(caller, table)?;
 
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
@@ -1177,7 +1204,7 @@ pub fn bif_erts_internal_trace_4(
         &pid_port_spec,
         parsed.flags,
         parsed.tracer,
-        &caller_pid,
+        caller,
         how_bool,
         session_id,
     )?;
@@ -1907,7 +1934,6 @@ pub fn bif_erlang_trace_3(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let parsed = parse_flag_list(&flag_list)?;
-    let caller_pid = caller.inner().clone();
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
     }
@@ -1919,7 +1945,7 @@ pub fn bif_erlang_trace_3(
         &pid_port_spec,
         parsed.flags,
         parsed.tracer,
-        &caller_pid,
+        caller,
         how_bool,
         SESSION_DEFAULT,
     )?;
@@ -1983,7 +2009,7 @@ pub(crate) fn trace_info_body(
 
     match target.view() {
         ReprView::Pid(p) => {
-            let pid = p.inner().clone();
+            let pid = p.clone();
 
             if session_id != SESSION_DEFAULT {
                 // Session-scoped query: read from the session's tracees map,
@@ -2117,7 +2143,7 @@ pub(crate) fn trace_info_session_list(target: &Term) -> Term {
             list.push(("legacy".to_string(), u64::MAX));
             list
         }
-        ReprView::Pid(p) => map.custom_sessions_tracing(p.inner()),
+        ReprView::Pid(p) => map.custom_sessions_tracing(p),
         ReprView::Tuple(elems) if elems.len() == 3 => match parse_mfa_spec(target) {
             Ok((Some(m), Some(f), Some(a))) => {
                 let key = MfaKey {
@@ -2151,7 +2177,11 @@ pub(crate) fn trace_info_session_list(target: &Term) -> Term {
     Term::tuple(vec![atom_named("session"), list])
 }
 
-fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result<Term, Exception> {
+fn trace_info_pid_item(
+    item: &str,
+    flags: u32,
+    tracer: Option<DreamPid>,
+) -> Result<Term, Exception> {
     let value = match item {
         "flags" => {
             let names = trace_flags::flags_to_atoms(flags);
@@ -2162,7 +2192,7 @@ fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result
             list
         }
         "tracer" => match tracer {
-            Some(pid) => Term::pid(DreamPid::new(pid.clone())),
+            Some(pid) => Term::pid(pid),
             None => term_nil(),
         },
         _ => atom_undefined(),
@@ -2252,7 +2282,7 @@ fn trace_info_mfa_item_with_key(
                                     let sec = acc.time_us / 1_000_000;
                                     let usec = acc.time_us % 1_000_000;
                                     Term::tuple(vec![
-                                        Term::pid(DreamPid::new(pid.clone())),
+                                        Term::pid(pid.clone()),
                                         Term::int(acc.count as i64),
                                         Term::int(sec as i64),
                                         Term::int(usec as i64),
@@ -2308,7 +2338,7 @@ fn trace_info_mfa_item_with_key(
                                 .iter()
                                 .map(|(pid, acc)| {
                                     Term::tuple(vec![
-                                        Term::pid(DreamPid::new(pid.clone())),
+                                        Term::pid(pid.clone()),
                                         Term::int(acc.count as i64),
                                         Term::int(acc.words as i64),
                                     ])
@@ -2543,24 +2573,15 @@ pub fn bif_trace_delivered(
     tracee: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    use dreamvm_term::{Ref, next_ref_counter, ref_counter_words};
-    use erly_symbols::Ref as ErlRef;
+    use dreamvm_term::{next_ref_counter, ref_counter_words};
 
     let counter = next_ref_counter();
     let ids = ref_counter_words(counter);
-    // Use the live node atom when distribution is up, else the nonode@nohost
-    // boot sentinel -- same convention as `make_ref/0` and `fresh_ref`.
-    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| {
-        static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-        NONODE
-            .get_or_init(|| {
-                erly_symbols::Atom::from_utf8(b"nonode@nohost")
-                    .expect("nonode@nohost is valid atom")
-            })
-            .clone()
-    });
-    let er = ErlRef::new(node, 0, &ids).expect("valid ref");
-    let ref_term = Term::reference(Ref::new(er));
+    let reference = table
+        .identity_domain()
+        .mint_ref(ids)
+        .map_err(|_| Exception::badarg_no_interner())?;
+    let ref_term = Term::reference(reference);
 
     let msg = Term::tuple(vec![
         atom_named("trace_delivered"),
@@ -2568,8 +2589,7 @@ pub fn bif_trace_delivered(
         ref_term.clone(),
     ]);
 
-    let caller_pid = caller.inner().clone();
-    table.send(&caller_pid, msg);
+    table.send(caller, msg);
 
     Ok(ref_term)
 }
@@ -2599,7 +2619,7 @@ pub fn bif_system_profile_0() -> Result<Term, Exception> {
     match guard.as_ref() {
         None => Ok(atom_undefined()),
         Some((pid, opts)) => Ok(Term::tuple(vec![
-            Term::pid(DreamPid::new(pid.clone())),
+            Term::pid(pid.clone()),
             opts.as_term().clone(),
         ])),
     }
@@ -2675,16 +2695,24 @@ fn canonicalize_system_profile_opts(opts: &Term) -> Result<Term, Exception> {
 /// `erlang:system_profile(ProfilerPid, Options) -> PrevSettings`.
 ///
 /// OTP source: `erlang.erl::system_profile/2`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 2, cost = 1)]
-pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "system_profile",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_system_profile_2(
+    _caller: &DreamPid,
+    profiler_pid: Term,
+    options: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     let vm = trace_vm();
     let mut guard = vm.system_profile.write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((pid, opts)) => Term::tuple(vec![
-            Term::pid(DreamPid::new(pid.clone())),
-            opts.as_term().clone(),
-        ]),
+        Some((pid, opts)) => Term::tuple(vec![Term::pid(pid.clone()), opts.as_term().clone()]),
     };
     // OTP `system_profile_2`: `profiler == undefined` OR an EMPTY option list
     // both CLEAR the profiler (the `am_undefined || list == NIL` arm).
@@ -2699,6 +2727,7 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
     }
     match profiler_pid.view() {
         ReprView::Pid(p) => {
+            let profiler = live_local_pid(table, p)?;
             // Validate + canonicalise BEFORE committing so a bad option leaves
             // the prior profiler untouched (OTP commits only on success).
             let canon = canonicalize_system_profile_opts(&options)?;
@@ -2711,7 +2740,7 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
             // -- the same rule ETS / persistent_term / the timer wheel follow.
             // No-op-shaped under the Box-RAII flip.
             let canon = dreamvm_term::OffHeapTerm::detach(&canon);
-            *guard = Some((p.inner().clone(), canon));
+            *guard = Some((profiler, canon));
             vm.system_profile_active
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2728,7 +2757,7 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
 /// activities and timestamp type from the option list and builds the
 /// `{profile, ...}` messages. Kept here so the `system_profile` store stays a
 /// single source of truth.
-pub fn system_profile_target() -> Option<(ErlPid, Term)> {
+pub fn system_profile_target() -> Option<(DreamPid, Term)> {
     let vm = trace_vm();
     system_profile_target_on(&vm)
 }
@@ -2737,7 +2766,9 @@ pub fn system_profile_target() -> Option<(ErlPid, Term)> {
 /// `&VmRegistries` (the schedule-IN/OUT profile hooks run outside the dispatch
 /// slot where `current_or_fallback()` would read the fallback). Mirrors the
 /// `get_system_monitor_snapshot_on` / `msacc::is_enabled_on` pattern.
-pub fn system_profile_target_on(vm: &crate::vm_registries::VmRegistries) -> Option<(ErlPid, Term)> {
+pub fn system_profile_target_on(
+    vm: &crate::vm_registries::VmRegistries,
+) -> Option<(DreamPid, Term)> {
     vm.system_profile
         .read()
         .unwrap()
@@ -2759,15 +2790,12 @@ const SYSMON_BUSY_DIST_PORT: usize = 1 << 5;
 /// Common implementation for setting/reading the system monitor.
 ///
 /// Called directly by `erts_internal::bif_erts_internal_system_monitor_1`.
-pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
+pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
     let vm = trace_vm();
     let mut guard = vm.system_monitor.write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((p, o)) => Term::tuple(vec![
-            Term::pid(DreamPid::new(p.clone())),
-            o.as_term().clone(),
-        ]),
+        Some((p, o)) => Term::tuple(vec![Term::pid(p.clone()), o.as_term().clone()]),
     };
     let feature_mask = match pid {
         None => {
@@ -2802,7 +2830,7 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
     match guard.as_ref() {
         None => Ok(atom_undefined()),
         Some((pid, opts)) => Ok(Term::tuple(vec![
-            Term::pid(DreamPid::new(pid.clone())),
+            Term::pid(pid.clone()),
             opts.as_term().clone(),
         ])),
     }
@@ -3154,8 +3182,18 @@ pub fn bif_system_monitor_0() -> Result<Term, Exception> {
 /// `erlang:system_monitor(Arg) -> PrevSettings`.
 ///
 /// OTP source: `erlang.erl::system_monitor/1`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 1, cost = 1)]
-pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "system_monitor",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_system_monitor_1(
+    _caller: &DreamPid,
+    arg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     match arg.view() {
         ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
             Ok(set_system_monitor(None, term_nil()))
@@ -3163,7 +3201,7 @@ pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
         ReprView::Tuple(elems) if elems.len() == 2 => {
             if let ReprView::Pid(p) = elems[0].view() {
                 let canon = canonicalize_system_monitor_opts(&elems[1])?;
-                Ok(set_system_monitor(Some(p.inner().clone()), canon))
+                Ok(set_system_monitor(Some(live_local_pid(table, p)?), canon))
             } else {
                 Err(Exception::badarg_no_interner())
             }
@@ -3175,12 +3213,23 @@ pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
 /// `erlang:system_monitor(MonitorPid, Options) -> PrevSettings`.
 ///
 /// OTP source: `erlang.erl::system_monitor/2`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 2, cost = 1)]
-pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "system_monitor",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_system_monitor_2(
+    _caller: &DreamPid,
+    monitor_pid: Term,
+    options: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     match monitor_pid.view() {
         ReprView::Pid(p) => {
             let canon = canonicalize_system_monitor_opts(&options)?;
-            Ok(set_system_monitor(Some(p.inner().clone()), canon))
+            Ok(set_system_monitor(Some(live_local_pid(table, p)?), canon))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -3196,7 +3245,7 @@ pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Ex
 /// emit helper calls this so the timestamp form is sourced from one place --
 /// the PCB flags union, which carries the TS bits set by `erlang:trace/3`.
 #[inline]
-fn tracee_ts_type(table: &ProcessTable, tracee: &ErlPid) -> u32 {
+fn tracee_ts_type(table: &ProcessTable, tracee: &DreamPid) -> u32 {
     table
         .get(tracee)
         .map(|p| trace_flags::ts_type(p.flags.trace_flags))
@@ -3307,7 +3356,7 @@ pub fn any_call_profile_active() -> bool {
 /// activity probe, avoiding three separate registry lookups at every call site.
 #[inline]
 pub fn call_profile_enter(
-    pid: &ErlPid,
+    pid: &DreamPid,
     process_trace_flags: u32,
     now_words: u64,
     module: &str,
@@ -3409,7 +3458,7 @@ pub fn any_call_memory_active() -> bool {
 /// currently-active MFA's accumulator. Shared by [`call_memory_enter`] (flush
 /// previous before advancing) and [`call_memory_return`] (flush then clear).
 /// The `call_memory` analogue of [`call_time_flush_cursor`].
-fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now_words: u64) {
+fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now_words: u64) {
     if let Some(frame) = reg.call_memory_cursors.get(pid).cloned() {
         let allocated = now_words.saturating_sub(frame.entered_words);
         if let Some(acc) = reg
@@ -3453,7 +3502,7 @@ fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now_words: u6
 /// `ERTS_PSD_CALL_MEMORY_BP` slot; the per-process accounting trap is installed
 /// by `erts_set_memory_trace_bif`.
 pub fn maybe_increment_call_memory(
-    pid: &ErlPid,
+    pid: &DreamPid,
     process_trace_flags: u32,
     now_words: u64,
     module: &str,
@@ -3523,7 +3572,7 @@ pub fn maybe_increment_call_memory(
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return` (the
 /// `ERTS_BPF_MEM_TRACE_ACTIVE` arm, `beam_bp.c:1399-1410`).
-pub fn call_memory_return(pid: &ErlPid, now_words: u64, caller: Option<(&str, &str, u32)>) {
+pub fn call_memory_return(pid: &DreamPid, now_words: u64, caller: Option<(&str, &str, u32)>) {
     if !any_call_memory_active() {
         return;
     }
@@ -3588,7 +3637,7 @@ pub fn any_call_time_active() -> bool {
 /// `now - entered` into the currently-active MFA's accumulator. Shared by
 /// `call_time_enter` (flush previous before advancing) and `call_time_return`
 /// (flush then clear). Returns nothing; leaves the cursor in place.
-fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now: u64) {
+fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
     if let Some(frame) = reg.call_time_cursors.get(pid).cloned() {
         let elapsed = now.saturating_sub(frame.entered_us);
         if let Some(acc) = reg
@@ -3628,7 +3677,7 @@ fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now: u64) {
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc`.
 pub fn call_time_enter(
-    pid: &ErlPid,
+    pid: &DreamPid,
     process_trace_flags: u32,
     module: &str,
     function: &str,
@@ -3692,7 +3741,7 @@ pub fn call_time_enter(
 /// `return_to`/exit seam to bound the open interval.
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return`.
-pub fn call_time_return(pid: &ErlPid) {
+pub fn call_time_return(pid: &DreamPid) {
     if !any_call_time_active() {
         return;
     }
@@ -3734,8 +3783,8 @@ pub fn call_time_return(pid: &ErlPid) {
 /// OTP: `erts_call_trace` in `erl_trace.c:1173`.
 pub fn emit_call_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    pcb_tracer: &ErlPid,
+    tracee: &DreamPid,
+    pcb_tracer: &DreamPid,
     module: &str,
     function: &str,
     args_list: Term,
@@ -3774,8 +3823,8 @@ pub fn emit_call_event(
 /// `pam_result`.
 pub fn emit_call_event_ms(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    pcb_tracer: &ErlPid,
+    tracee: &DreamPid,
+    pcb_tracer: &DreamPid,
     module: &str,
     function: &str,
     args_list: Term,
@@ -3802,14 +3851,17 @@ pub fn emit_call_event_ms(
 #[allow(clippy::too_many_arguments)]
 pub fn emit_call_event_ms_silent(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    pcb_tracer: &ErlPid,
+    tracee: &DreamPid,
+    pcb_tracer: &DreamPid,
     module: &str,
     function: &str,
     args_list: Term,
     silent_before: bool,
     eval_ms: &dyn Fn(&Term, &Term) -> CallTraceDecision,
 ) -> CallTraceDecision {
+    let Some(tracee_identity) = table.resident_pid(tracee) else {
+        return CallTraceDecision::suppress();
+    };
     // The arity used for the per-MFA pattern lookup.
     //
     // `args_list` is EITHER the real argument list (the default `call` form)
@@ -3846,7 +3898,7 @@ pub fn emit_call_event_ms_silent(
     // OTP: the session walk happens in `erts_call_trace` via the
     // `ErtsTracerRef` chain on the process; DREAM uses the registry's
     // per-session `tracees` map instead.
-    let emit_targets: Vec<(ErlPid, CallTraceDecision)> = {
+    let emit_targets: Vec<(DreamPid, CallTraceDecision)> = {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
         let mut targets = Vec::new();
@@ -3855,8 +3907,8 @@ pub fn emit_call_event_ms_silent(
             // Resolve the tracer for this session.
             // Priority: per-session tracees map -> PCB tracer (legacy fallback
             // for SESSION_DEFAULT only).
-            let session_tracer: ErlPid =
-                if let Some((session_flags, tracer)) = reg.tracees.get(tracee) {
+            let session_tracer: DreamPid =
+                if let Some((session_flags, tracer)) = reg.tracees.get(&tracee_identity) {
                     if session_flags & TRACE_CALLS == 0 {
                         continue; // This session does not have TRACE_CALLS for this pid.
                     }
@@ -3980,7 +4032,7 @@ pub fn emit_call_event_ms_silent(
         // (`erl_tracer_nif.c:206`: append `match_spec_result` when != am_true).
         let mut elems = vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named("call"),
             mfa_tuple,
         ];
@@ -4009,8 +4061,8 @@ pub fn emit_call_event_ms_silent(
 /// OTP: `erts_trace_return_to` in `erl_trace.c:1038`.
 pub fn emit_return_to_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     module: &str,
     function: &str,
     arity: u32,
@@ -4024,7 +4076,7 @@ pub fn emit_return_to_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named("return_to"),
             mfa,
         ],
@@ -4049,8 +4101,8 @@ pub fn emit_return_to_event(
 /// timestamp flag -- the timestamp variant is O2).
 pub fn emit_return_from_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     module: &str,
     function: &str,
     arity: u32,
@@ -4065,7 +4117,7 @@ pub fn emit_return_from_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named("return_from"),
             mfa,
             ret_val,
@@ -4098,8 +4150,8 @@ pub fn emit_return_from_event(
 #[allow(clippy::too_many_arguments)]
 pub fn emit_exception_from_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     module: &str,
     function: &str,
     arity: u32,
@@ -4116,7 +4168,7 @@ pub fn emit_exception_from_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named("exception_from"),
             mfa,
             class_value,
@@ -4130,12 +4182,12 @@ pub fn emit_exception_from_event(
 // emit_send_event -- called by the interpreter's op_send hook
 // ---------------------------------------------------------------------------
 
-fn build_send_event(table: &ProcessTable, tracee: &ErlPid, msg: Term, to: Term) -> Term {
+fn build_send_event(table: &ProcessTable, tracee: &DreamPid, msg: Term, to: Term) -> Term {
     let ts = tracee_ts_type(table, tracee);
     finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named("send"),
             msg,
             to,
@@ -4150,8 +4202,8 @@ fn build_send_event(table: &ProcessTable, tracee: &ErlPid, msg: Term, to: Term) 
 /// set. OTP: `trace_send` / `trace_send_session` in `erl_trace.c:777`.
 pub fn emit_send_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     msg: Term,
     to: Term,
 ) {
@@ -4173,8 +4225,8 @@ pub fn emit_send_event(
 pub fn emit_prepared_nif_send_event(
     table: &mut ProcessTable,
     prepared: &PreparedNifSend,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     msg: Term,
     to: Term,
 ) {
@@ -4191,10 +4243,13 @@ pub fn emit_prepared_nif_send_event(
 #[doc(hidden)]
 pub fn execute_nif_send(
     table: &mut ProcessTable,
-    caller: &ErlPid,
-    target: &ErlPid,
+    caller: &DreamPid,
+    target: &DreamPid,
     msg: Term,
 ) -> bool {
+    // `prepare_nif_send` is the authority and liveness gate for both resident
+    // and sibling-owned targets. Requiring a resident lookup here would reject
+    // a valid same-VM target before the inbox directory can route it.
     let Some(prepared) = table.prepare_nif_send(caller, target) else {
         return false;
     };
@@ -4211,7 +4266,7 @@ pub fn execute_nif_send(
             caller,
             &tracer,
             msg.clone(),
-            Term::pid(DreamPid::new(target.clone())),
+            Term::pid(target.clone()),
         );
     }
     table.commit_nif_send(prepared, &msg);
@@ -4228,12 +4283,12 @@ pub fn execute_nif_send(
 /// message becomes visible in the mailbox and `TRACE_RECEIVE` is set.
 ///
 /// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c:854`.
-pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
+pub fn emit_recv_event(table: &mut ProcessTable, tracee: &DreamPid, tracer: &DreamPid, msg: Term) {
     let ts = tracee_ts_type(table, tracee);
     let event_msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named("receive"),
             msg,
         ],
@@ -4249,13 +4304,13 @@ pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
 /// expression that later removes a matching message. Keeping this callback in
 /// the trace crate lets [`ProcessTable`] own the visibility point without
 /// depending upward on trace term construction or tracer routing.
-pub fn emit_receive_on_enqueue(table: &mut ProcessTable, receiver: &ErlPid, msg: &Term) {
+pub fn emit_receive_on_enqueue(table: &mut ProcessTable, receiver: &DreamPid, msg: &Term) {
     use dreamvm_trace::flags::TRACE_RECEIVE;
 
     let (trace_flags, tracer) = process_trace_pair(table, receiver);
     if trace_flags & TRACE_RECEIVE != 0
         && let Some(tracer) = tracer
-        && &tracer != receiver
+        && tracer != *receiver
     {
         emit_recv_event(table, receiver, &tracer, msg.clone());
     }
@@ -4273,9 +4328,9 @@ pub fn emit_receive_on_enqueue(table: &mut ProcessTable, receiver: &ErlPid, msg:
 /// OTP: `trace_proc_spawn` in `erl_trace.c:1384`.
 pub fn emit_spawn_event(
     table: &mut ProcessTable,
-    parent: &ErlPid,
-    tracer: &ErlPid,
-    child: &ErlPid,
+    parent: &DreamPid,
+    tracer: &DreamPid,
+    child: &DreamPid,
     module: &str,
     function: &str,
     args: Term,
@@ -4285,9 +4340,9 @@ pub fn emit_spawn_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(parent.clone())),
+            pid_term(table, parent),
             atom_named("spawn"),
-            Term::pid(DreamPid::new(child.clone())),
+            pid_term(table, child),
             mfa,
         ],
         ts,
@@ -4309,9 +4364,9 @@ pub fn emit_spawn_event(
 #[allow(clippy::too_many_arguments)]
 pub fn emit_spawned_event(
     table: &mut ProcessTable,
-    child: &ErlPid,
-    tracer: &ErlPid,
-    parent: &ErlPid,
+    child: &DreamPid,
+    tracer: &DreamPid,
+    parent: &DreamPid,
     module: &str,
     function: &str,
     args: Term,
@@ -4321,9 +4376,9 @@ pub fn emit_spawned_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(child.clone())),
+            pid_term(table, child),
             atom_named("spawned"),
-            Term::pid(DreamPid::new(parent.clone())),
+            pid_term(table, parent),
             mfa,
         ],
         ts,
@@ -4344,14 +4399,19 @@ pub fn emit_spawned_event(
 /// is removed from the table.
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
-pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, reason: Term) {
+pub fn emit_exit_event(
+    table: &mut ProcessTable,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
+    reason: Term,
+) {
     // Read the TS form before the caller removes the process from the table
     // (this helper runs before `exit_process`, so the PCB flags are still live).
     let ts = tracee_ts_type(table, tracee);
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named("exit"),
             reason,
         ],
@@ -4396,8 +4456,8 @@ pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
 ///                 bin_old_vheap_block_size]`
 pub fn emit_gc_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     what: &str,
     heap_words: usize,
 ) {
@@ -4434,7 +4494,7 @@ pub fn emit_gc_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named(what),
             info,
         ],
@@ -4466,8 +4526,8 @@ pub fn emit_gc_event(
 /// OTP: `trace_proc` in `erts/emulator/beam/erl_trace.c:1351`.
 pub fn emit_proc_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     what: &str,
     data: Term,
 ) {
@@ -4475,7 +4535,7 @@ pub fn emit_proc_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named(what),
             data,
         ],
@@ -4499,8 +4559,8 @@ pub fn emit_proc_event(
 /// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
 pub fn emit_sched_event(
     table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
     what: &str,
     mfa: Term,
 ) {
@@ -4508,7 +4568,7 @@ pub fn emit_sched_event(
     let msg = finish_trace_message(
         vec![
             atom_named("trace"),
-            Term::pid(DreamPid::new(tracee.clone())),
+            pid_term(table, tracee),
             atom_named(what),
             mfa,
         ],
@@ -4526,7 +4586,7 @@ pub fn emit_sched_event(
 /// Returns `(0, None)` if the process is not in the table.  The caller can
 /// use this to make a cheap flag check before constructing event terms.
 #[inline]
-pub fn process_trace_pair(table: &ProcessTable, pid: &ErlPid) -> (u32, Option<ErlPid>) {
+pub fn process_trace_pair(table: &ProcessTable, pid: &DreamPid) -> (u32, Option<DreamPid>) {
     match table.get(pid) {
         // `effective_trace_flags` honors the `sensitive` process flag: a
         // sensitive tracee reports zero active trace flags, so every emission
@@ -4797,6 +4857,7 @@ mod tests {
     /// this by swapping the per-thread VM registry.
     struct VmGuard {
         vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+        identity_domain: dreamvm_term::VmIdentityDomain,
         previous: Option<std::sync::Arc<crate::vm_registries::VmRegistries>>,
     }
 
@@ -4805,11 +4866,26 @@ mod tests {
             let previous = crate::vm_registries::current_vm();
             let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
             crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
-            VmGuard { vm, previous }
+            VmGuard {
+                vm,
+                identity_domain: dreamvm_term::VmIdentityDomain::new(),
+                previous,
+            }
         }
 
         fn registries(&self) -> &std::sync::Arc<crate::vm_registries::VmRegistries> {
             &self.vm
+        }
+
+        fn pid(&self, id: u32) -> DreamPid {
+            self.identity_domain
+                .mint_pid(id, 0)
+                .expect("test identity domain remains active")
+        }
+
+        fn process_table(&self) -> dreamvm_process::ProcessTable {
+            let atom_table = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+            dreamvm_process::ProcessTable::new_in_domain(atom_table, self.identity_domain.clone())
         }
     }
 
@@ -4857,7 +4933,7 @@ mod tests {
             atom("call"),
             Term::tuple(vec![
                 atom("tracer"),
-                Term::port(dreamvm_term::Port::new(port.clone())),
+                Term::port(dreamvm_term::Port::external(port.clone())),
             ]),
         );
         let parsed = parse_flag_list(&fl).unwrap();
@@ -5024,17 +5100,12 @@ mod tests {
     // They use a real ProcessTable with two processes so routed delivery can
     // land the message in the tracer's mailbox.
 
-    use dreamvm_atom_table::AtomTable;
     use dreamvm_process::SpawnOpts;
 
-    fn make_table_with_two_pids() -> (
-        dreamvm_process::ProcessTable,
-        erly_symbols::Pid,
-        erly_symbols::Pid,
-    ) {
-        use std::sync::Arc;
-        let atom_table = Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+    fn make_table_with_two_pids(
+        vm: &VmGuard,
+    ) -> (dreamvm_process::ProcessTable, DreamPid, DreamPid) {
+        let mut table = vm.process_table();
         let tracee = table.spawn(SpawnOpts::default());
         let tracer = table.spawn(SpawnOpts::default());
         (table, tracee, tracer)
@@ -5047,8 +5118,9 @@ mod tests {
     /// stay the same length AND positionally aligned at all times).
     fn pop_tracer_msg(
         table: &mut dreamvm_process::ProcessTable,
-        tracer: &erly_symbols::Pid,
+        tracer: &DreamPid,
     ) -> Option<Term> {
+        tracer.local_parts(table.identity_domain())?;
         let msg = table.get(tracer)?.inbox.peek_current().cloned()?;
         table.get_mut(tracer)?.consume_current_message_token();
         Some(msg)
@@ -5057,7 +5129,7 @@ mod tests {
     #[test]
     fn emit_return_to_delivers_correct_shape() {
         let _vm = VmGuard::new();
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         emit_return_to_event(&mut table, &tracee, &tracer, "mymod", "myfun", 2);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
@@ -5075,8 +5147,8 @@ mod tests {
     #[test]
     fn emit_send_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
-        let to_pid = Term::pid(DreamPid::new(tracer.clone()));
+        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
+        let to_pid = Term::pid(tracer.clone());
         emit_send_event(&mut table, &tracee, &tracer, Term::int(42), to_pid);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
@@ -5091,7 +5163,7 @@ mod tests {
     #[test]
     fn emit_recv_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         emit_recv_event(&mut table, &tracee, &tracer, Term::int(99));
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
@@ -5106,7 +5178,7 @@ mod tests {
     #[test]
     fn emit_spawn_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
-        let (mut table, parent, tracer) = make_table_with_two_pids();
+        let (mut table, parent, tracer) = make_table_with_two_pids(&_vm);
         let child = table.spawn(SpawnOpts::default());
         emit_spawn_event(
             &mut table,
@@ -5131,7 +5203,7 @@ mod tests {
     #[test]
     fn emit_exit_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         emit_exit_event(&mut table, &tracee, &tracer, atom("normal"));
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
@@ -5146,7 +5218,7 @@ mod tests {
     #[test]
     fn emit_gc_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 128);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
@@ -5175,7 +5247,7 @@ mod tests {
     #[test]
     fn emit_gc_event_info_proplist_has_otp_keys() {
         let _vm = VmGuard::new();
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 42);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         let info = match msg.view() {
@@ -5332,7 +5404,7 @@ mod tests {
         let mfa = mfa_tuple("cc_mod_profile_enter", "fun_profile_enter", 2);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
-        let (_table, tracee, _tracer) = make_table_with_two_pids();
+        let (_table, tracee, _tracer) = make_table_with_two_pids(&_vm);
         for _ in 0..2 {
             call_profile_enter(
                 &tracee,
@@ -5369,7 +5441,7 @@ mod tests {
         let mfa = mfa_tuple("cc_mod_emit_sep", "fun_emit_sep", 1);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         // Call emit_call_event without calling maybe_increment_call_count first.
         let args = list1(Term::int(99));
         emit_call_event(
@@ -5562,12 +5634,6 @@ mod tests {
         list1(atom("call_time"))
     }
 
-    /// A locally-rooted test pid (`nonode@nohost`, the unit-test node).
-    fn test_pid(id: u32) -> ErlPid {
-        let node = Atom::from_utf8(b"nonode@nohost").unwrap();
-        ErlPid::new(node, id, 0, 0)
-    }
-
     /// `trace_info(Mfa, call_time)` on an enabled-but-uncalled MFA is the empty
     /// list (`[]`), distinct from `false` (not enabled).
     ///
@@ -5610,11 +5676,11 @@ mod tests {
     /// `Count` is `+1` per call-enter (`erts_trace_call_acc`).
     #[test]
     fn call_time_records_count_per_pid() {
-        let _vm = VmGuard::new();
+        let vm = VmGuard::new();
         let mfa = mfa_tuple("ct_mod_count", "go", 0);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
 
-        let pid = test_pid(10);
+        let pid = vm.pid(10);
         for _ in 0..3 {
             call_time_enter(
                 &pid,
@@ -5650,12 +5716,12 @@ mod tests {
     /// two buckets, each with its own count.
     #[test]
     fn call_time_buckets_per_pid() {
-        let _vm = VmGuard::new();
+        let vm = VmGuard::new();
         let mfa = mfa_tuple("ct_mod_multi", "go", 1);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
 
-        let p1 = test_pid(1);
-        let p2 = test_pid(2);
+        let p1 = vm.pid(1);
+        let p2 = vm.pid(2);
         for _ in 0..2 {
             call_time_enter(
                 &p1,
@@ -5699,7 +5765,7 @@ mod tests {
     /// call_count wildcard contract.
     #[test]
     fn call_time_wildcard_observable_per_mfa() {
-        let _vm = VmGuard::new();
+        let vm = VmGuard::new();
         apply_trace_pattern_body(
             &mfa_tuple("_", "_", -1), // {'_','_','_'} wildcard
             &atom("true"),
@@ -5711,7 +5777,7 @@ mod tests {
         let wild = Term::tuple(vec![atom("_"), atom("_"), atom("_")]);
         apply_trace_pattern_body(&wild, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
 
-        let pid = test_pid(7);
+        let pid = vm.pid(7);
         call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_wild", "go", 1);
         call_time_return(&pid);
         call_time_enter(
@@ -5763,11 +5829,11 @@ mod tests {
     /// pause/false/restart contract.
     #[test]
     fn call_time_pause_preserves_false_clears_restart_zeroes() {
-        let _vm = VmGuard::new();
+        let vm = VmGuard::new();
         let mfa = mfa_tuple("ct_pause", "go", 0);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
 
-        let pid = test_pid(3);
+        let pid = vm.pid(3);
         for _ in 0..4 {
             call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_pause", "go", 0);
             call_time_return(&pid);
@@ -5875,12 +5941,12 @@ mod tests {
     /// final return@6, flushing 6-4=2 -> words=6, count=3).
     #[test]
     fn call_memory_records_count_and_words_per_pid() {
-        let _vm = VmGuard::new();
+        let vm = VmGuard::new();
         let mfa = mfa_tuple("cm_mod_count", "go", 0);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
             .unwrap();
 
-        let pid = test_pid(10);
+        let pid = vm.pid(10);
         // Cumulative allocated-word counts at each instrumented call-enter: each
         // call allocated 2 words before the next enter (a cons cell).
         for words in [0u64, 2, 4] {
@@ -5922,12 +5988,12 @@ mod tests {
     /// the call_count / call_time pause contract.
     #[test]
     fn call_memory_pause_preserves_false_clears() {
-        let _vm = VmGuard::new();
+        let vm = VmGuard::new();
         let mfa = mfa_tuple("cm_pause_mod", "fun_pause", 0);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
             .unwrap();
 
-        let pid = test_pid(7);
+        let pid = vm.pid(7);
         for words in 0..4u64 {
             maybe_increment_call_memory(
                 &pid,
@@ -6257,11 +6323,9 @@ mod tests {
     #[test]
     fn destroyed_session_writes_do_not_recreate_registry() {
         let _vm = VmGuard::new();
-        let atom_table = std::sync::Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
-        let caller_pid = table.spawn(SpawnOpts::default());
-        let caller = DreamPid::new(caller_pid.clone());
-        let target = Term::pid(DreamPid::new(caller_pid));
+        let mut table = _vm.process_table();
+        let caller = table.spawn(SpawnOpts::default());
+        let target = Term::pid(caller.clone());
         let session = trace_session_allocate(None, Some("dead_write".into()));
         let sid = session_id_from_term(&session).expect("valid handle");
         assert!(trace_session_free(&session));
@@ -6304,13 +6368,10 @@ mod tests {
     /// `trace_session_smoke.erl::session_info_probe/0`.
     #[test]
     fn session_info_enumerates_matching_sessions() {
-        use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
 
         let _vm = VmGuard::new();
-        let atom_table = Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let mut table = _vm.process_table();
         let worker = table.spawn(SpawnOpts::default());
         let other = table.spawn(SpawnOpts::default());
         let tracer = table.spawn(SpawnOpts::default());
@@ -6357,7 +6418,7 @@ mod tests {
 
         // by-pid: only session A traces the worker, at rank 0.
         assert_eq!(
-            pairs(&Term::pid(DreamPid::new(worker.clone()))),
+            pairs(&pid_term(&table, &worker)),
             vec![("sess_a".to_string(), 0)],
             "session_info(Worker)"
         );
@@ -6379,7 +6440,7 @@ mod tests {
         );
         // untraced: a process no session traces -> [].
         assert_eq!(
-            pairs(&Term::pid(DreamPid::new(other.clone()))),
+            pairs(&pid_term(&table, &other)),
             Vec::<(String, i64)>::new(),
             "session_info(Untraced)"
         );
@@ -6398,12 +6459,15 @@ mod tests {
     /// writes into the process PCB and into the session's `tracees` map.
     fn register_tracee_in_session(
         table: &mut dreamvm_process::ProcessTable,
-        tracee: &erly_symbols::Pid,
+        tracee: &DreamPid,
         session_id: u64,
-        tracer: &erly_symbols::Pid,
+        tracer: &DreamPid,
     ) {
+        let tracee = table
+            .resident_pid(tracee)
+            .expect("registered tracee remains resident in its exact VM domain");
         // Set TRACE_CALLS on the PCB (the union flag).
-        if let Some(proc) = table.get_mut(tracee) {
+        if let Some(proc) = table.get_mut(&tracee) {
             proc.flags.trace_flags |= TRACE_CALLS;
             proc.flags.tracer = Some(tracer.clone());
         }
@@ -6411,8 +6475,7 @@ mod tests {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
         let reg = map.get_or_default_mut(session_id);
-        reg.tracees
-            .insert(tracee.clone(), (TRACE_CALLS, tracer.clone()));
+        reg.tracees.insert(tracee, (TRACE_CALLS, tracer.clone()));
     }
 
     struct IsolatedTraceOutcome {
@@ -6434,10 +6497,9 @@ mod tests {
             "the trace test must execute against the VM it owns"
         );
 
-        let atom_table = std::sync::Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let mut table = vm.process_table();
         let tracee = table.spawn(SpawnOpts::default());
-        let tracer = table.spawn(SpawnOpts::default());
+        let tracer_identity = table.spawn(SpawnOpts::default());
         let session = trace_session_allocate(None, None);
         let sid = session_id_from_term(&session).expect("valid session handle");
         apply_trace_pattern_body(
@@ -6447,7 +6509,7 @@ mod tests {
             sid,
         )
         .unwrap();
-        register_tracee_in_session(&mut table, &tracee, sid, &tracer);
+        register_tracee_in_session(&mut table, &tracee, sid, &tracer_identity);
 
         // Both threads deliberately use colliding local pid numbers. If they
         // share the fallback registry, each sees both sessions and the peer's
@@ -6458,21 +6520,21 @@ mod tests {
         emit_call_event(
             &mut table,
             &tracee,
-            &tracer,
+            &tracer_identity,
             "parallel_trace",
             own_function,
             nil(),
         );
-        let own_event = pop_tracer_msg(&mut table, &tracer).is_some();
+        let own_event = pop_tracer_msg(&mut table, &tracer_identity).is_some();
         emit_call_event(
             &mut table,
             &tracee,
-            &tracer,
+            &tracer_identity,
             "parallel_trace",
             foreign_function,
             nil(),
         );
-        let foreign_event = pop_tracer_msg(&mut table, &tracer).is_some();
+        let foreign_event = pop_tracer_msg(&mut table, &tracer_identity).is_some();
 
         // Keep both sessions live until both observations are complete.
         barrier.wait();
@@ -6540,12 +6602,9 @@ mod tests {
     #[test]
     fn two_sessions_with_different_patterns_each_receive_own_events() {
         let _vm = VmGuard::new();
-        use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
 
-        let atom_table = Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let mut table = _vm.process_table();
         let tracee = table.spawn(SpawnOpts::default());
         let tracer_a = table.spawn(SpawnOpts::default());
         let tracer_b = table.spawn(SpawnOpts::default());
@@ -6627,12 +6686,9 @@ mod tests {
     #[test]
     fn default_and_custom_session_both_fire_when_patterns_match() {
         let _vm = VmGuard::new();
-        use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
 
-        let atom_table = Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let mut table = _vm.process_table();
         let tracee = table.spawn(SpawnOpts::default());
         let tracer_default = table.spawn(SpawnOpts::default());
         let tracer_custom = table.spawn(SpawnOpts::default());
@@ -6745,12 +6801,9 @@ mod tests {
     #[test]
     fn trace_info_3_pid_flags_returns_session_specific_flags() {
         let _vm = VmGuard::new();
-        use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
 
-        let atom_table = Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let mut table = _vm.process_table();
         let tracee = table.spawn(SpawnOpts::default());
         let tracer = table.spawn(SpawnOpts::default());
 
@@ -6759,7 +6812,7 @@ mod tests {
         let sid = session_id_from_term(&session).expect("valid handle");
         register_tracee_in_session(&mut table, &tracee, sid, &tracer);
 
-        let target = Term::pid(DreamPid::new(tracee.clone()));
+        let target = pid_term(&table, &tracee);
         let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
 
         // Must be {flags, [...]} where the list contains at least `call`.
@@ -6858,12 +6911,9 @@ mod tests {
     #[test]
     fn trace_info_3_destroyed_session_returns_undefined() {
         let _vm = VmGuard::new();
-        use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
 
-        let atom_table = Arc::new(AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let mut table = _vm.process_table();
         let tracee = table.spawn(SpawnOpts::default());
 
         let session = trace_session_allocate(None, None);
@@ -6874,7 +6924,7 @@ mod tests {
 
         // After destruction the registry entry is gone; trace_info_body must
         // return {flags, undefined} rather than panicking or returning stale data.
-        let target = Term::pid(DreamPid::new(tracee));
+        let target = pid_term(&table, &tracee);
         let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
 
         if let ReprView::Tuple(elems) = result.view() {
@@ -6985,8 +7035,8 @@ mod tests {
 
     #[test]
     fn system_monitor_feature_bits_follow_canonical_options() {
-        let _vm = VmGuard::new();
-        let pid = test_pid(42);
+        let guard = VmGuard::new();
+        let pid = guard.pid(42);
 
         let busy_only = canonicalize_system_monitor_opts(&Term::cons(atom("busy_port"), nil()))
             .expect("busy_port canonicalizes");

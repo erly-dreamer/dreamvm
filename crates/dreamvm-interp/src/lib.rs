@@ -108,7 +108,7 @@ use dreamvm_process::{
     DebugFuture, ExitDelivery, LocalPidKey, ProcessTable, Signal, SignalDispatch, SystemTaskKind,
 };
 use dreamvm_term::{
-    AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, Port as DreamPort, ReprOwned, ReprView, Term,
+    Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
 };
 use thiserror::Error;
 
@@ -348,7 +348,7 @@ impl TraceCallerContext<'_> {
 /// OTP: `erts_trace_call` in `erl_trace.c`.
 fn maybe_emit_call_trace(
     table: &mut ProcessTable,
-    current_pid: &erly_symbols::Pid,
+    current_pid: &dreamvm_term::Pid,
     module: &str,
     function: &str,
     arity: u32,
@@ -430,9 +430,12 @@ fn maybe_emit_call_trace(
     // of OTP's `c_p->stop[0]` return-address CP (`erl_db_util.c:2879`).
     let caller_mfa = trace_ctx.caller_mfa();
     let process_dump = trace_ctx.backtrace();
-    let env =
-        dreamvm_ets::MatchEnv::for_caller(Term::pid(dreamvm_term::Pid::new(current_pid.clone())))
-            .with_trace_context(caller_mfa, process_dump);
+    let tracee_identity = table
+        .get(current_pid)
+        .map(|process| process.pid.clone())
+        .expect("a running tracee is resident in its process table");
+    let env = dreamvm_ets::MatchEnv::for_caller(Term::pid(tracee_identity))
+        .with_trace_context(caller_mfa, process_dump);
     let eval_ms = |ms_term: &Term, args_list: &Term| -> CallTraceDecision {
         let compiled = match dreamvm_ets::compile_trace_match_spec(ms_term) {
             Ok(c) => c,
@@ -521,7 +524,9 @@ fn maybe_emit_call_trace(
             // name / port targets are a documented bounded residual (the trace
             // dispatch site does not reach the name registry).
             Some(spec) => match spec.view() {
-                ReprView::Pid(p) => Some(p.inner().clone()),
+                ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => {
+                    Some(p.clone())
+                }
                 _ => None,
             },
         };
@@ -542,6 +547,14 @@ fn maybe_emit_call_trace(
 // ---------------------------------------------------------------------------
 // InitArgs -- the parsed command-line flags `init:get_argument/1` reads back.
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum ConfigDescriptor {
+    /// A launch artifact that has not entered this VM's identity domain yet.
+    Artifact(erly_etf::Term),
+    /// A value supplied by a running process and detached from its heap.
+    Vm(OffHeapTerm),
+}
 
 /// The parsed `init:get_argument/1` / `init:get_arguments/0` flag table.
 ///
@@ -601,7 +614,12 @@ pub struct InitArgs {
     /// OTP's application controller stores these in the `init` process after
     /// consuming `-configfd`, so `init:restart/0,1` can reuse the value without
     /// reading a descriptor that has already reached EOF and been closed.
-    config_descriptors: Arc<std::sync::RwLock<HashMap<i32, erly_etf::Term>>>,
+    ///
+    /// CLI launch artifacts remain ETF until their first read into the VM.
+    /// Values supplied by `init:set_configfd/2` stay as detached DREAM terms
+    /// so internal pid/reference and resource identity is not erased by an ETF
+    /// round trip.
+    config_descriptors: Arc<std::sync::RwLock<HashMap<i32, ConfigDescriptor>>>,
 }
 
 impl InitArgs {
@@ -674,11 +692,15 @@ impl InitArgs {
         self.config_descriptors
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend(descriptors);
+            .extend(
+                descriptors
+                    .into_iter()
+                    .map(|(descriptor, term)| (descriptor, ConfigDescriptor::Artifact(term))),
+            );
         self
     }
 
-    fn config_descriptor(&self, descriptor: i32) -> Option<erly_etf::Term> {
+    fn config_descriptor(&self, descriptor: i32) -> Option<ConfigDescriptor> {
         self.config_descriptors
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -686,11 +708,11 @@ impl InitArgs {
             .cloned()
     }
 
-    fn set_config_descriptor(&self, descriptor: i32, config: erly_etf::Term) {
+    fn set_config_descriptor(&self, descriptor: i32, config: OffHeapTerm) {
         self.config_descriptors
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(descriptor, config);
+            .insert(descriptor, ConfigDescriptor::Vm(config));
     }
 
     /// Lookup a flag by name. Returns the list of per-occurrence value
@@ -752,23 +774,23 @@ impl RunningSlotContext {
 ///
 /// The pid is held as a per-slot borrow, not an owned clone: the scheduler
 /// already owns the running pid for the slot's duration, so borrowing it avoids
-/// an Atom-`Arc` bump on every slot (including pure-compute slots that never
+/// a VM-domain `Arc` bump on every slot (including pure-compute slots that never
 /// touch send/receive) and enforces that the identity cannot outlive the slot.
 /// Consumers reach the slot pid at its `'a` lifetime
 /// (`process_jit_current_pid`, the hot receive/send ops); the rare site that
 /// needs an owned pid (`op_send`'s sender identity) clones on demand.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct CurrentProcessSlot<'a> {
     /// Full pid of the running process (node atom + id/serial/creation),
     /// borrowed from the scheduler for the slot's duration.
-    pub pid: &'a erly_symbols::Pid,
+    pub pid: &'a dreamvm_term::Pid,
     /// Packed local table key. Non-optional: a process running a scheduler slot
     /// is always local to this node, so its key is always derivable -- the
     /// "no current process" case is the outer `Option<CurrentProcessSlot>` being
     /// `None` (constructed / non-scheduler contexts), not a missing key. Keeping
     /// this flat lets the hot current-process lookups branch once (present vs
     /// absent), matching the pre-slot `Option<LocalPidKey>` cost.
-    pub key: LocalPidKey,
+    pub key: &'a LocalPidKey,
 }
 
 /// A pending message-wake accumulated during a slot and drained by the
@@ -788,7 +810,7 @@ pub struct CurrentProcessSlot<'a> {
 #[derive(Clone, Debug)]
 pub struct Wake {
     /// The process to (re-)enqueue.
-    pub pid: erly_symbols::Pid,
+    pub pid: dreamvm_term::Pid,
     /// `Some(priority)` iff the delivering path preflipped the target to
     /// `Runnable` and read this priority; `None` leaves the drain to resolve it.
     pub preflipped: Option<dreamvm_process::ProcessPriority>,
@@ -797,7 +819,7 @@ pub struct Wake {
 impl Wake {
     /// A wake whose eligibility the scheduler resolves at drain time.
     #[inline]
-    pub fn plain(pid: erly_symbols::Pid) -> Self {
+    pub fn plain(pid: dreamvm_term::Pid) -> Self {
         Self {
             pid,
             preflipped: None,
@@ -807,7 +829,7 @@ impl Wake {
     /// A wake the delivering path already flipped to `Runnable`, carrying the
     /// priority it read so the drain enqueues without a second table lookup.
     #[inline]
-    pub fn preflipped(pid: erly_symbols::Pid, prio: dreamvm_process::ProcessPriority) -> Self {
+    pub fn preflipped(pid: dreamvm_term::Pid, prio: dreamvm_process::ProcessPriority) -> Self {
         Self {
             pid,
             preflipped: Some(prio),
@@ -866,7 +888,7 @@ pub struct ProcessBifCtx<'a> {
     /// `erts_proc_notify_new_sig` when a non-message signal is enqueued in the
     /// outer queue (`erl_proc_sig_queue.c` signal-enqueue functions call
     /// `erts_proc_notify_new_sig` after inserting into the outer queue).
-    pub signal_wakeups: Vec<erly_symbols::Pid>,
+    pub signal_wakeups: Vec<dreamvm_term::Pid>,
     /// Higher-order `lists:*` BIF dispatch table (v0.4 A4).
     ///
     /// Checked as a third fallback in `CallExt` / `CallExtOnly` when neither
@@ -1101,6 +1123,7 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for ProcessBifCtx<'_> {
             safe,
             self.atom_table,
             self.table.export_lookup().map(|lookup| lookup.as_ref()),
+            self.table.identity_domain(),
         )
     }
 }
@@ -1199,7 +1222,7 @@ impl ProcessBifCtx<'_> {
     /// The returned reference borrows `self`; a caller that must touch the
     /// table mutably in the same statement should `clone()` it first.
     #[inline]
-    fn current_pid<'p>(&'p self, fallback: &'p erly_symbols::Pid) -> &'p erly_symbols::Pid {
+    fn current_pid<'p>(&'p self, fallback: &'p dreamvm_term::Pid) -> &'p dreamvm_term::Pid {
         match &self.current_process {
             Some(slot) => slot.pid,
             None => fallback,
@@ -1210,7 +1233,7 @@ impl ProcessBifCtx<'_> {
     /// then report whether any signals are pending. In the common case (no
     /// staged entries, no signals) this is a single keyed table lookup.
     #[inline]
-    fn ingest_current(&mut self, fallback: &erly_symbols::Pid) -> bool {
+    fn ingest_current(&mut self, fallback: &dreamvm_term::Pid) -> bool {
         match &self.current_process {
             Some(slot) => self.table.ingest_by_local_key_and_check(slot.key),
             None => self.table.ingest_and_check(fallback),
@@ -1221,7 +1244,7 @@ impl ProcessBifCtx<'_> {
     #[inline]
     fn current_process_or(
         &self,
-        fallback: &erly_symbols::Pid,
+        fallback: &dreamvm_term::Pid,
     ) -> Option<&dreamvm_process::Process> {
         match &self.current_process {
             Some(slot) => self.table.get_by_local_key(slot.key),
@@ -1233,7 +1256,7 @@ impl ProcessBifCtx<'_> {
     #[inline]
     fn current_process_mut_or(
         &mut self,
-        fallback: &erly_symbols::Pid,
+        fallback: &dreamvm_term::Pid,
     ) -> Option<&mut dreamvm_process::Process> {
         match &self.current_process {
             Some(slot) => self.table.get_mut_by_local_key(slot.key),
@@ -1249,7 +1272,7 @@ impl ProcessBifCtx<'_> {
     #[inline]
     fn with_current_process_ref<R>(
         &self,
-        fallback: &erly_symbols::Pid,
+        fallback: &dreamvm_term::Pid,
         f: impl FnOnce(&dreamvm_process::Process) -> R,
     ) -> Option<R> {
         self.current_process_or(fallback).map(f)
@@ -1263,7 +1286,7 @@ impl ProcessBifCtx<'_> {
     #[inline]
     fn with_current_process<R>(
         &mut self,
-        fallback: &erly_symbols::Pid,
+        fallback: &dreamvm_term::Pid,
         f: impl FnOnce(&mut dreamvm_process::Process) -> R,
     ) -> Option<R> {
         self.current_process_mut_or(fallback).map(f)
@@ -1292,11 +1315,11 @@ impl ProcessBifCtx<'_> {
     /// `tcp_sync_input/3`).
     fn flush_mailbox_matching<D>(
         &mut self,
-        who: &erly_symbols::Pid,
+        who: &dreamvm_term::Pid,
         decide: D,
     ) -> Result<(usize, usize), InterpError>
     where
-        D: FnMut(&Term) -> SweepAction<erly_symbols::Pid>,
+        D: FnMut(&Term) -> SweepAction<dreamvm_term::Pid>,
     {
         // Materialize any in-flight cross-scheduler sends + apply pending
         // signals before the sweep observes the mailbox, mirroring the receive
@@ -1323,7 +1346,7 @@ fn list_contains_atom(list: &Term, name: &str) -> bool {
 
 /// True when `msg` is a `{'DOWN', Ref, port, _, _}` whose `Ref` is `mref` -- the
 /// shape a `demonitor(Ref, [flush])` sweeps from the caller's mailbox.
-fn is_port_down_for_ref(msg: &Term, mref: &erly_symbols::Ref) -> bool {
+fn is_port_down_for_ref(msg: &Term, mref: &dreamvm_term::Ref) -> bool {
     let ReprView::Tuple(t) = msg.view() else {
         return false;
     };
@@ -1336,7 +1359,7 @@ fn is_port_down_for_ref(msg: &Term, mref: &erly_symbols::Ref) -> bool {
     if !matches!(t[2].view(), ReprView::Atom(a) if a.atom().as_str() == "port") {
         return false;
     }
-    matches!(t[1].view(), ReprView::Ref(r) if r.inner() == mref)
+    matches!(t[1].view(), ReprView::Ref(r) if r == mref)
 }
 
 /// Return the scheduler-current pid carried by a process-aware JIT context.
@@ -1348,7 +1371,7 @@ fn is_port_down_for_ref(msg: &Term, mref: &erly_symbols::Ref) -> bool {
 /// running process is always resident in its own slot, and callers that touch
 /// its state re-borrow it by key (which also confirms residence).
 #[cfg(feature = "unsafe-jit")]
-pub fn process_jit_current_pid<'a>(ctx: &ProcessBifCtx<'a>) -> Option<&'a erly_symbols::Pid> {
+pub fn process_jit_current_pid<'a>(ctx: &ProcessBifCtx<'a>) -> Option<&'a dreamvm_term::Pid> {
     // Re-borrow the slot pid at the ctx's `'a` data lifetime, NOT the anonymous
     // borrow of `*ctx`: the running pid is owned by the scheduler for the whole
     // slot, so the returned reference outlives every subsequent `&mut ctx` the
@@ -1462,7 +1485,7 @@ pub fn process_jit_send(
     use dreamvm_process::FastSend;
     match ctx
         .table
-        .try_deliver_local_pid_user_fast(caller, target_pid.inner(), &msg_term)
+        .try_deliver_local_pid_user_fast(caller, target_pid, &msg_term)
     {
         FastSend::Fallback => return Err(process_jit_unsupported("process-jit-send-full-path")),
         FastSend::DeadDrop => {}
@@ -2461,7 +2484,7 @@ pub struct ReturnTraceMark {
     pub arity: u32,
     /// The tracer pid to deliver `return_from` / `return_to` / `exception_from`
     /// to.
-    pub tracer: erly_symbols::Pid,
+    pub tracer: Pid,
     /// `true` when `{exception_trace}` (not just `{return_trace}`) was set, so
     /// an exception unwinding through this frame emits `exception_from`.
     pub exception: bool,
@@ -2499,7 +2522,7 @@ pub struct PendingExceptionFrom {
     /// Callee arity.
     pub arity: u32,
     /// Tracer pid to deliver `exception_from` to.
-    pub tracer: erly_symbols::Pid,
+    pub tracer: Pid,
     /// Exception class atom (`error` / `exit` / `throw`) at unwind time.
     pub class: Term,
     /// Exception reason term.
@@ -3630,7 +3653,7 @@ struct InitStartedState {
     /// Pids that called `notify_when_started/1` while boot was still in
     /// progress and are parked in `wait_until_started/0`. The daemon delivers
     /// `{init, started}` to each after [`InitStartedGate::mark_started`].
-    subscribers: Vec<erly_symbols::Pid>,
+    subscribers: Vec<Pid>,
 }
 
 impl InitStartedGate {
@@ -3659,7 +3682,7 @@ impl InitStartedGate {
     /// Returns `true` when the caller should receive `started` immediately.
     /// Returns `false` after recording the caller for the eventual
     /// `{init, started}` notification.
-    pub fn notify_when_started(&self, pid: erly_symbols::Pid) -> bool {
+    pub fn notify_when_started(&self, pid: Pid) -> bool {
         let mut state = self.state.lock().expect("init-started gate poisoned");
         if !state.gating || state.started {
             return true;
@@ -3675,7 +3698,7 @@ impl InitStartedGate {
     /// A caller arriving after this transition observes `started` under the
     /// same lock, so there is no lost-wakeup window. A disarmed gate returns an
     /// empty list and remains in the default immediate-answer mode.
-    pub fn mark_started(&self) -> Vec<erly_symbols::Pid> {
+    pub fn mark_started(&self) -> Vec<Pid> {
         let mut state = self.state.lock().expect("init-started gate poisoned");
         if !state.gating {
             return Vec::new();
@@ -3763,10 +3786,18 @@ fn dispatch_init<P: SchedulingPolicy>(
                     erly_symbols::Atom::from_utf8(b"none").expect("atom"),
                 )));
             };
-            Some(
-                dreamvm_etf::etf_to_dream(&config, ctx.atom_table)
-                    .map_err(|_| Exception::badarg_no_interner()),
-            )
+            Some(match config {
+                ConfigDescriptor::Artifact(config) => dreamvm_etf::etf_to_dream_in_domain(
+                    &config,
+                    ctx.atom_table,
+                    ctx.table.identity_domain(),
+                    None,
+                )
+                .map_err(|_| Exception::badarg_no_interner()),
+                ConfigDescriptor::Vm(config) => {
+                    Ok(config.as_term().copy_into(&mut Arena::current()))
+                }
+            })
         }
         // init:set_configfd(Fd, Config) -> ok
         //
@@ -3781,14 +3812,10 @@ fn dispatch_init<P: SchedulingPolicy>(
                 },
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            let config = match dreamvm_etf::dream_to_etf(&args[1]) {
-                Ok(config) => config,
-                Err(_) => return Some(Err(Exception::badarg_no_interner())),
-            };
             let Some(init_args) = ctx.init_args.as_deref() else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            init_args.set_config_descriptor(descriptor, config);
+            init_args.set_config_descriptor(descriptor, OffHeapTerm::detach(&args[1]));
             Some(Ok(ok_atom()))
         }
         // init:script_name() -> string()
@@ -3915,9 +3942,9 @@ fn dispatch_init<P: SchedulingPolicy>(
             let started_atom =
                 || Term::atom(erly_symbols::Atom::from_utf8(b"started").expect("started atom"));
             let notify_now = match args[0].view() {
-                ReprView::Pid(pid) => ctx
-                    .init_started_gate
-                    .notify_when_started(pid.inner().clone()),
+                ReprView::Pid(pid) if pid.local_parts(ctx.table.identity_domain()).is_some() => {
+                    ctx.init_started_gate.notify_when_started(pid.clone())
+                }
                 _ => false,
             };
             if notify_now {
@@ -7796,7 +7823,7 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
 }
 
 struct RuntimeBifCaller<'a> {
-    pid: &'a erly_symbols::Pid,
+    pid: &'a Pid,
     current_slot_reductions: u64,
     /// Exact module generation executing a direct external call instruction.
     ///
@@ -8859,8 +8886,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         args: &[Term],
     ) -> NativeOutcome {
         self.charge_raw_reductions(bif_table.reduction_cost(bif, args));
-        let outcome =
-            with_caught_dispatch(|| bif_table.dispatch_for_process(bif, args, self.pid.inner()));
+        let outcome = with_caught_dispatch(|| bif_table.dispatch_for_process(bif, args, &self.pid));
         self.charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
         outcome
     }
@@ -8883,7 +8909,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             bif_table.dispatch_for_process_with_loaded_resource(
                 bif,
                 args,
-                self.pid.inner(),
+                &self.pid,
                 loaded_resource_call,
             )
         });
@@ -8927,7 +8953,7 @@ fn process_to_priority(p: dreamvm_process::ProcessPriority) -> dreamvm_bif_trait
 fn application_env_value(
     atom_table: &AtomTable,
     ets_registry: &Arc<RwLock<EtsRegistry>>,
-    caller: &erly_symbols::Pid,
+    caller: &Pid,
     app: &'static str,
     key: &'static str,
 ) -> Result<Option<Term>, AppEnvLookupError> {
@@ -8959,8 +8985,15 @@ mod application_env_tests {
     #[test]
     fn native_application_env_reads_the_live_ac_tab_value() {
         let atoms = AtomTable::default();
-        let owner = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 1, 0, 0);
-        let registry = Arc::new(RwLock::new(EtsRegistry::new()));
+        let registry = Arc::new(RwLock::new(EtsRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        )));
+        let owner = registry
+            .read()
+            .unwrap()
+            .identity_domain()
+            .mint_pid(1, 0)
+            .expect("test pid");
         let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
         registry
             .write()
@@ -9019,9 +9052,22 @@ mod application_env_tests {
         use std::error::Error as _;
 
         let atoms = AtomTable::default();
-        let owner = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 1, 0, 0);
-        let caller = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 2, 0, 0);
-        let registry = Arc::new(RwLock::new(EtsRegistry::new()));
+        let registry = Arc::new(RwLock::new(EtsRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        )));
+        let (owner, caller) = {
+            let registry = registry.read().unwrap();
+            (
+                registry
+                    .identity_domain()
+                    .mint_pid(1, 0)
+                    .expect("test owner"),
+                registry
+                    .identity_domain()
+                    .mint_pid(2, 0)
+                    .expect("test caller"),
+            )
+        };
 
         let missing_table =
             application_env_value(&atoms, &registry, &caller, "sample_app", "pool_size")
@@ -9056,8 +9102,15 @@ mod application_env_tests {
         use std::error::Error as _;
 
         let atoms = AtomTable::default();
-        let owner = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 1, 0, 0);
-        let registry = Arc::new(RwLock::new(EtsRegistry::new()));
+        let registry = Arc::new(RwLock::new(EtsRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        )));
+        let owner = registry
+            .read()
+            .unwrap()
+            .identity_domain()
+            .mint_pid(1, 0)
+            .expect("test pid");
         let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
         registry
             .write()
@@ -9170,26 +9223,27 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     // `wants_process` BIFs (`bif_send`, `bif_link`, `bif_monitor_2`, ...) use.
     // Dormant until NIF-2+ consumers construct an `Env`.
 
-    fn self_pid(&self) -> erly_symbols::Pid {
-        self.pid.inner().clone()
+    fn self_pid(&self) -> dreamvm_term::Pid {
+        self.pid.clone()
     }
 
-    fn group_leader(&mut self, ctx: &mut ProcessBifCtx<'_>) -> erly_symbols::Pid {
+    fn group_leader(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_term::Pid {
         ctx.table
-            .get(self.pid.inner())
+            .get(&self.pid)
             .and_then(|process| process.group_leader.clone())
-            .unwrap_or_else(|| self.pid.inner().clone())
+            .unwrap_or_else(|| self.pid.clone())
     }
 
     fn should_yield(&self) -> bool {
         P::YieldStrategy::should_yield(self.fcalls)
     }
 
-    fn make_ref(&mut self, ctx: &mut ProcessBifCtx<'_>) -> erly_symbols::Ref {
-        let counter = dreamvm_term::next_ref_counter();
-        let words = dreamvm_term::ref_counter_words(counter);
-        erly_symbols::Ref::new(ctx.table.local_node().clone(), 0, &words)
-            .expect("fresh process ref: valid node + counter words")
+    fn make_ref(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_term::Ref {
+        ctx.table.mint_ref()
+    }
+
+    fn make_magic_ref(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_term::Ref {
+        ctx.table.mint_magic_ref()
     }
 
     fn local_pid_domain(
@@ -9202,11 +9256,13 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn nif_send(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
-        target: &erly_symbols::Pid,
+        target: &dreamvm_term::Pid,
         msg: Term,
     ) -> bool {
-        let caller = self.pid.inner().clone();
-        dreamvm_bif_erlang::trace::execute_nif_send(ctx.table, &caller, target, msg)
+        if target.local_parts(ctx.table.identity_domain()).is_none() {
+            return false;
+        }
+        dreamvm_bif_erlang::trace::execute_nif_send(ctx.table, &self.pid, target, msg)
     }
 
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
@@ -9242,7 +9298,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         }
         let delivered = ctx
             .table
-            .deliver_send(self.pid.inner(), to, &msg, true)
+            .deliver_send(&self.pid, to, &msg, true)
             .map_err(|_| Exception::badarg_no_interner())?;
 
         // Seq_trace SEND event for the native `env.send` seam. `deliver_send`
@@ -9258,20 +9314,19 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // the receiver's mailbox but dropped the SEND event the two BEAM seams
         // emit. OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND,
         // ...)`.
-        let caller_pid = self.pid.inner().clone();
         if let Some(token) = ctx
             .table
-            .get(&caller_pid)
+            .get(&self.pid)
             .and_then(|p| p.flags.seq_trace_token.clone())
         {
             let receiver = match &delivered {
-                Some(target_pid) => Term::pid(dreamvm_term::Pid::new(target_pid.clone())),
+                Some(target_pid) => Term::pid(target_pid.clone()),
                 None => to.clone(),
             };
             dreamvm_bif_erlang::seq_trace::emit_seq_trace_send(
                 ctx.table,
                 &token,
-                &caller_pid,
+                &self.pid,
                 receiver,
                 msg.clone(),
             );
@@ -9279,28 +9334,25 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         Ok(())
     }
 
-    fn link(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid) -> bool {
-        ctx.table.link(self.pid.inner(), target)
+    fn link(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> bool {
+        if target.local_parts(ctx.table.identity_domain()).is_none() {
+            return false;
+        }
+        ctx.table.link(&self.pid, target)
     }
 
-    fn unlink(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid) -> bool {
-        ctx.table.unlink(self.pid.inner(), target)
+    fn unlink(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> bool {
+        if target.local_parts(ctx.table.identity_domain()).is_none() {
+            return false;
+        }
+        ctx.table.unlink(&self.pid, target)
     }
 
-    fn monitor(
-        &mut self,
-        ctx: &mut ProcessBifCtx<'_>,
-        target: &erly_symbols::Pid,
-    ) -> Option<erly_symbols::Ref> {
-        // Mint a fresh monitor ref on the local node -- the same counter
-        // `make_ref/0` and the hand-written `bif_monitor_2` draw from.
-        let counter = dreamvm_term::next_ref_counter();
-        let words = dreamvm_term::ref_counter_words(counter);
-        let node = ctx.table.local_node().clone();
-        let mref = erly_symbols::Ref::new(node, 0, &words)
-            .expect("fresh monitor ref: valid node + counter words");
+    fn monitor(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> Option<dreamvm_term::Ref> {
+        target.local_parts(ctx.table.identity_domain())?;
+        let mref = ctx.table.mint_ref();
         ctx.table
-            .monitor(self.pid.inner(), target, mref)
+            .monitor(&self.pid, target, mref)
             .map(|dreamvm_process::MonitorRef(r)| r)
     }
 
@@ -9308,7 +9360,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
         target: &Term,
-    ) -> Result<erly_symbols::Ref, Exception> {
+    ) -> Result<dreamvm_term::Ref, Exception> {
         // Only the `{Name, Node}` remote form: extract the two atoms, reject
         // everything else with badarg (a local pid uses `monitor`).
         let dreamvm_term::ReprView::Tuple(elems) = target.view() else {
@@ -9330,19 +9382,11 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         if node_str == local_node_str || node_str == "nonode@nohost" {
             return Err(Exception::badarg_no_interner());
         }
-        // Mint the correlation ref the same way `monitor` does, then route to the
-        // shared `monitor/2` remote-arm setup (queue + bookkeeping + auto-connect).
-        let counter = dreamvm_term::next_ref_counter();
-        let words = dreamvm_term::ref_counter_words(counter);
-        let node = ctx.table.local_node().clone();
-        let mref = erly_symbols::Ref::new(node, 0, &words)
-            .expect("fresh monitor ref: valid node + counter words");
+        // Mint the correlation ref from the exact VM identity domain, then route
+        // to the shared `monitor/2` remote-arm setup.
+        let mref = ctx.table.mint_ref();
         dreamvm_bif_erlang::process::setup_remote_name_monitor(
-            ctx.table,
-            self.pid.inner(),
-            name_idx,
-            node_idx,
-            &mref,
+            ctx.table, &self.pid, name_idx, node_idx, &mref,
         )?;
         Ok(mref)
     }
@@ -9350,19 +9394,22 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn demonitor(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
-        target: &erly_symbols::Pid,
-        mref: &erly_symbols::Ref,
+        target: &Pid,
+        mref: &dreamvm_term::Ref,
         flush: bool,
     ) -> bool {
+        if target.local_parts(ctx.table.identity_domain()).is_none() {
+            return false;
+        }
         ctx.table.demonitor(
-            self.pid.inner(),
+            &self.pid,
             target,
             &dreamvm_process::MonitorRef(mref.clone()),
             flush,
         )
     }
 
-    fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid, reason: Term) {
+    fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid, reason: Term) {
         // Native BIF code uses the same queued exit-signal path as
         // `erlang:exit/2`. Removing the target here would bypass the owning
         // scheduler's ports, ETS, resource-owner, trace, and native-route
@@ -9385,7 +9432,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         delay_ms: u64,
         msg: Term,
         wrapped: bool,
-    ) -> Result<erly_symbols::Ref, Exception> {
+    ) -> Result<dreamvm_term::Ref, Exception> {
         // The wheel + fire path are shared with `erlang:start_timer` verbatim;
         // this is the native ARM entry point. A bad dest maps to `badarg`, the
         // same shape the hand-written timer BIFs raise.
@@ -9397,7 +9444,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn access_timer(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
-        timer_ref: &erly_symbols::Ref,
+        timer_ref: &dreamvm_term::Ref,
         cancel: bool,
     ) -> Option<u64> {
         ctx.table.access_native_timer(timer_ref, cancel)
@@ -9421,7 +9468,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
                 "application environment state is unavailable in this BIF context",
             )));
         };
-        application_env_value(ctx.atom_table, ets_registry, self.pid.inner(), app, key)
+        application_env_value(ctx.atom_table, ets_registry, &self.pid, app, key)
     }
 
     fn intern_atom(&mut self, ctx: &mut ProcessBifCtx<'_>, name: &str) -> Result<Term, Exception> {
@@ -9461,15 +9508,11 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .map(|atom| atom.atom().clone())
     }
 
-    fn canonical_local_pid(
-        &mut self,
-        ctx: &mut ProcessBifCtx<'_>,
-        pid: &erly_symbols::Pid,
-    ) -> Option<erly_symbols::Pid> {
-        ctx.table.canonical_local_pid(pid).map(Cow::into_owned)
+    fn canonical_local_pid(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &Pid) -> Option<Pid> {
+        ctx.table.resident_pid(pid)
     }
 
-    fn is_process_alive(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &erly_symbols::Pid) -> bool {
+    fn is_process_alive(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &Pid) -> bool {
         ctx.table.is_alive_observed(pid)
     }
 
@@ -9477,7 +9520,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
         name: &erly_symbols::Atom,
-        pid: &erly_symbols::Pid,
+        pid: &Pid,
     ) -> Result<(), dreamvm_bif_traits::RegisterError> {
         // OTP `register_2` rejects the `undefined` sentinel before the registry
         // touch (`bif.c`); the registry machinery itself does not, so the guard
@@ -9489,6 +9532,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .atom_table
             .intern(name.as_str())
             .map_err(|_| dreamvm_bif_traits::RegisterError::AtomLimit)?;
+        if pid.local_parts(ctx.table.identity_domain()).is_none() {
+            return Err(dreamvm_bif_traits::RegisterError::NotAlive);
+        }
         ctx.table
             .register_name(name_idx, pid.clone())
             .map_err(|e| match e {
@@ -9508,13 +9554,12 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
         name: &erly_symbols::Atom,
-    ) -> Option<erly_symbols::Pid> {
+    ) -> Option<Pid> {
         let name_idx = ctx.atom_table.existing(name.as_str())?;
         // A port registration reports `None`: the native registry surface
         // addresses processes (BEAM-side `whereis` still returns the port).
         match ctx.table.whereis_name(&name_idx) {
-            // `RegName::Pid` already wraps the canonical `erly_symbols::Pid`.
-            Some(dreamvm_process::RegName::Pid(erl_pid)) => Some(erl_pid),
+            Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
             Some(dreamvm_process::RegName::Port(_)) | None => None,
         }
     }
@@ -9528,7 +9573,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn set_trap_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, on: bool) -> bool {
         // The flag lives on the executing process's `Process` state in the
         // table (`self.pid`), the same object `erlang:process_flag/2` mutates.
-        match ctx.table.get_mut(self.pid.inner()) {
+        match ctx.table.get_mut(&self.pid) {
             Some(proc) => SignalDispatch::process_flag_trap_exit(proc, on),
             None => false,
         }
@@ -9540,7 +9585,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         priority: dreamvm_bif_traits::Priority,
     ) -> dreamvm_bif_traits::Priority {
         let new_prio = priority_to_process(priority);
-        match ctx.table.get_mut(self.pid.inner()) {
+        match ctx.table.get_mut(&self.pid) {
             Some(proc) => {
                 process_to_priority(SignalDispatch::process_flag_priority(proc, new_prio))
             }
@@ -9552,7 +9597,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // Subscribe first (the flag the nodeup/nodedown fan-out replays, plus
         // the native NODES classifier bit), THEN snapshot -- the P4
         // subscribe-then-snapshot order that admits a duplicate but never a gap.
-        if let Some(proc) = ctx.table.get_mut(self.pid.inner()) {
+        if let Some(proc) = ctx.table.get_mut(&self.pid) {
             proc.flags
                 .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
             proc.flags.arm_kernel(dreamvm_bif_traits::KernelMask::NODES);
@@ -9593,8 +9638,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn process_summary(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
-        pid: &erly_symbols::Pid,
+        pid: &Pid,
     ) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        pid.local_parts(ctx.table.identity_domain())?;
         ctx.table.process_summary(pid)
     }
 
@@ -9607,7 +9653,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // to this pid. The scheduler arms the OS watcher (the tokio os:set_signal
         // producer) from the pending-arm request `subscribe_signal` records --
         // the interpreter layer owns no runtime to spawn it here.
-        let pid = self.pid.inner().clone();
+        let pid = self.pid.clone();
         match ctx.table.get_mut(&pid) {
             Some(proc) => proc
                 .flags
@@ -10034,6 +10080,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             //    dispatch. Needs the `ProcessBifCtx` + the caller pid; the
             //    `bif_table` doubles as the BifResolver the code-loading arms
             //    want.
+            let caller_pid = self.pid.clone();
             if let Some(c) = ctx.as_deref_mut()
                 && let Some(rt_dispatch) = dispatch_runtime_bif(
                     &mod_name,
@@ -10043,7 +10090,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     c,
                     bif_table.as_ref(),
                     RuntimeBifCaller {
-                        pid: self.pid.inner(),
+                        pid: &caller_pid,
                         current_slot_reductions: (P::SLOT_BUDGET as i64 - self.fcalls as i64).max(0)
                             as u64,
                         // An external fun / apply reaches the ordinary BIF stub,
@@ -11477,10 +11524,10 @@ fn drain_pending_pdict_writes<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
 ) {
-    let caller_id = process.pid.inner();
+    let caller_id = process.pid.clone();
     let pending: Vec<(Term, Term)> = ctx
         .table
-        .get_mut(caller_id)
+        .get_mut(&caller_id)
         .map(|p| p.drain_pending_pdict_writes())
         .unwrap_or_default();
     for (key, val) in pending {
@@ -11505,8 +11552,8 @@ fn discard_pending_pdict_writes<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
 ) {
-    let caller_id = process.pid.inner();
-    if let Some(p) = ctx.table.get_mut(caller_id) {
+    let caller_id = process.pid.clone();
+    if let Some(p) = ctx.table.get_mut(&caller_id) {
         p.clear_pending_pdict_writes();
     }
 }
@@ -11524,13 +11571,13 @@ impl LoadedResourceCallRoute {
     fn new(
         interception: &'static dreamvm_code_server::nif_interception::ModuleNifInterception,
         resources: Arc<dreamvm_resources::NativeResourceSet>,
-        local_node: erly_symbols::Atom,
+        identity_domain: dreamvm_term::VmIdentityDomain,
     ) -> Self {
         Self {
             capability: dreamvm_resources::LoadedResourceCallCapability::new(
                 interception.module,
                 resources,
-                local_node,
+                identity_domain,
             ),
         }
     }
@@ -11651,7 +11698,7 @@ fn exact_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception =
         linked_resource_call_owner(process_bif_table, idx, target.name.atom().as_str())?;
-    let local_node = ctx.table.local_node().clone();
+    let identity_domain = ctx.table.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -11662,7 +11709,7 @@ fn exact_loaded_resource_call_route(
     Some(LoadedResourceCallRoute::new(
         interception,
         resources,
-        local_node,
+        identity_domain,
     ))
 }
 
@@ -11676,7 +11723,7 @@ fn exact_static_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception =
         linked_static_resource_call_owner(bif_table, bif, target.name.atom().as_str())?;
-    let local_node = ctx.table.local_node().clone();
+    let identity_domain = ctx.table.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -11687,7 +11734,7 @@ fn exact_static_loaded_resource_call_route(
     Some(LoadedResourceCallRoute::new(
         interception,
         resources,
-        local_node,
+        identity_domain,
     ))
 }
 
@@ -11704,7 +11751,7 @@ fn current_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception = linked_resource_call_owner(process_bif_table, idx, module)?;
     let module_atom = ctx.atom_table.by_name(interception.module)?;
-    let local_node = ctx.table.local_node().clone();
+    let identity_domain = ctx.table.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -11716,7 +11763,7 @@ fn current_loaded_resource_call_route(
     Some(LoadedResourceCallRoute::new(
         interception,
         resources,
-        local_node,
+        identity_domain,
     ))
 }
 
@@ -11730,7 +11777,7 @@ fn current_static_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception = linked_static_resource_call_owner(bif_table, bif, module)?;
     let module_atom = ctx.atom_table.by_name(interception.module)?;
-    let local_node = ctx.table.local_node().clone();
+    let identity_domain = ctx.table.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -11742,7 +11789,7 @@ fn current_static_loaded_resource_call_route(
     Some(LoadedResourceCallRoute::new(
         interception,
         resources,
-        local_node,
+        identity_domain,
     ))
 }
 
@@ -11826,7 +11873,7 @@ fn dispatch_process_bif_with_args<P: SchedulingPolicy>(
     process.charge_reductions(scaled_cost);
     match table.kind(idx) {
         Some(ProcessBifKind::Env) => {
-            let caller = process.pid.inner().clone();
+            let caller = process.pid.clone();
             let mut env = dreamvm_bif_traits::Env::new_bif(process, ctx, caller);
             table.dispatch_env(idx, &mut env, args)
         }
@@ -12495,7 +12542,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             process.code_load_epoch = Some(Arc::new(CodeLoadEpoch::new()));
         }
 
-        let trace_pid_guard = TracePidGuard::install(process.pid.inner().id() as u64);
+        let trace_pid_guard = TracePidGuard::install(process.pid.id() as u64);
 
         Self {
             process,
@@ -12630,7 +12677,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // so killing the caller could not discard the only copy of the
             // remaining victim batches. Now that the barrier is complete,
             // apply the signal before the post-purge continuation can execute.
-            let caller = self.process.pid.inner().clone();
+            let caller = self.process.pid.clone();
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                 drain_signals(ctx, &caller)?;
             }
@@ -12643,14 +12690,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // slice returns the internal deferred-build yield, which `run()` maps
         // to the ordinary runnable-process continuation path.
         let deferred_message = {
-            let fallback = self.process.pid.inner();
+            let fallback = self.process.pid.clone();
             self.proc_ctx
                 .as_deref()
-                .and_then(|ctx| ctx.current_process_or(fallback))
+                .and_then(|ctx| ctx.current_process_or(&fallback))
                 .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
         };
         if deferred_message {
-            let caller = self.process.pid.inner().clone();
+            let caller = self.process.pid.clone();
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                 drain_signals(ctx, &caller)?;
             }
@@ -12696,7 +12743,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // built in this process's own arena, and the matched message already
         // lives in this process's heap, so no cross-process homing is needed.
         if self.process.mailbox_await_parked {
-            let fallback = self.process.pid.inner().clone();
+            let fallback = self.process.pid.clone();
             // OBSERVABLE-EXIT interrupt (the A5 promptness contract, extending A2's
             // to the mailbox-await seam). Now that `trap_wants_mailbox` is live,
             // `classify_exit_signal`'s trap arm flips a mailbox-awaiting survivor
@@ -12745,7 +12792,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_deref_mut()
                             .expect("mailbox await requires a process context")
                             .table,
-                        &fallback,
+                        &self.process.pid,
                         &message,
                         token,
                     );
@@ -13058,7 +13105,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                    let caller_erl_pid = self.process.pid.inner().clone();
+                    let caller_erl_pid = self.process.pid.clone();
                     drain_signals(ctx, &caller_erl_pid)?;
                 }
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
@@ -13139,7 +13186,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process.ip = ip;
                         self.process.fcalls = fcalls;
                         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                            let caller_erl_pid = self.process.pid.inner().clone();
+                            let caller_erl_pid = self.process.pid.clone();
                             drain_signals(ctx, &caller_erl_pid)?;
                         }
                     }
@@ -13529,7 +13576,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // converted to a mailbox message, or a normal exit silently consumed)
         // drains harmlessly and the process still Halts with X[0].
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
+            let caller_erl_pid = self.process.pid.clone();
             drain_signals(ctx, &caller_erl_pid)?;
         }
         Ok(DispatchStep::Halt)
@@ -13554,7 +13601,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 tracing::trace!(
                     target: "dreamvm_interp::tail_return",
-                    pid = self.process.pid.inner().id(),
+                    pid = self.process.pid.id(),
                     from = self.cur_module.name.atom().as_str(),
                     to_ip = frame.return_ip,
                     to_mod = frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
@@ -13739,7 +13786,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(handler) = self
             .proc_ctx
             .as_ref()
-            .and_then(|c| c.table.get(self.process.pid.inner()))
+            .and_then(|c| c.table.get(&self.process.pid))
             .and_then(|proc| proc.flags.error_handler.clone())
         else {
             return false;
@@ -14452,7 +14499,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Bif,
         );
         dreamvm_bif_erlang::trace::call_profile_enter(
-            self.process.pid.inner(),
+            &self.process.pid,
             0,
             self.process.alloc_words,
             module_name,
@@ -15336,7 +15383,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .join(", ");
             tracing::trace!(
                 target: "dreamvm_interp::funcinfo",
-                pid = self.process.pid.inner().id(),
+                pid = self.process.pid.id(),
                 cur_module = self.cur_module.name.atom().as_str(),
                 ip = self.process.ip,
                 fi_module = fi_module.atom().as_str(),
@@ -15382,7 +15429,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         use dreamvm_bif_erlang::trace::emit_return_from_event;
         use dreamvm_trace::flags::TRACE_SILENT;
-        let cur_pid = self.process.pid.inner().clone();
+        let cur_pid = self.process.pid.clone();
         let silent = ctx
             .table
             .get(&cur_pid)
@@ -15441,7 +15488,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         use dreamvm_bif_erlang::trace::emit_return_to_event;
         use dreamvm_trace::flags::TRACE_SILENT;
-        let cur_pid = self.process.pid.inner().clone();
+        let cur_pid = self.process.pid.clone();
         let silent = ctx
             .table
             .get(&cur_pid)
@@ -15517,7 +15564,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         use dreamvm_bif_erlang::trace::emit_exception_from_event;
         use dreamvm_trace::flags::TRACE_SILENT;
-        let cur_pid = self.process.pid.inner().clone();
+        let cur_pid = self.process.pid.clone();
         let silent = ctx
             .table
             .get(&cur_pid)
@@ -15579,7 +15626,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // need it. Enable with: DREAM_LOG=dreamvm_interp::return=trace
                 tracing::trace!(
                     target: "dreamvm_interp::return",
-                    pid = self.process.pid.inner().id(),
+                    pid = self.process.pid.id(),
                     from = self.cur_module.name.atom().as_str(),
                     from_ip = self.process.ip,
                     to_ip = frame.return_ip,
@@ -15604,7 +15651,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // this (they accrue at call-enter); this only closes the time
                 // interval. OTP: `erts_call_trace_return` (`beam_bp.c`).
                 if dreamvm_bif_erlang::trace::any_call_time_active() {
-                    dreamvm_bif_erlang::trace::call_time_return(self.process.pid.inner());
+                    dreamvm_bif_erlang::trace::call_time_return(&self.process.pid);
                 }
 
                 // O1: emit `return_from` when this frame was armed by a
@@ -15623,7 +15670,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     use dreamvm_bif_erlang::trace::emit_return_from_event;
                     use dreamvm_trace::flags::TRACE_SILENT;
-                    let cur_pid = self.process.pid.inner().clone();
+                    let cur_pid = self.process.pid.clone();
                     let silent = ctx
                         .table
                         .get(&cur_pid)
@@ -15669,7 +15716,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         )
                     });
                     dreamvm_bif_erlang::trace::call_memory_return(
-                        self.process.pid.inner(),
+                        &self.process.pid,
                         self.process.alloc_words,
                         caller
                             .as_ref()
@@ -15694,7 +15741,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     use dreamvm_bif_erlang::trace::emit_return_to_event;
                     use dreamvm_trace::flags::TRACE_SILENT;
 
-                    let cur_pid = self.process.pid.inner().clone();
+                    let cur_pid = self.process.pid.clone();
                     let silent = ctx
                         .table
                         .get(&cur_pid)
@@ -16046,7 +16093,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let func_name = fi.name.atom().as_str().to_string();
         let callee_arity = fi.arity;
         dreamvm_bif_erlang::trace::call_profile_enter(
-            self.process.pid.inner(),
+            &self.process.pid,
             self.process.trace_flags,
             self.process.alloc_words,
             &mod_name,
@@ -16061,7 +16108,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let call_args: Vec<Term> = (0..callee_arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
-        let cur_pid = self.process.pid.inner().clone();
+        let cur_pid = self.process.pid.clone();
         // The caller frame is the running position `(cur_module, ip)`: the
         // function making this traced call. The `{caller}` and `{process_dump}`
         // actions read it here.
@@ -16354,9 +16401,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(running) = ctx.running_slot {
             return running.pending_introspect;
         }
-        let self_erl = self.process.pid.inner();
+        let self_erl = self.process.pid.clone();
         ctx.table
-            .get(self_erl)
+            .get(&self_erl)
             .is_some_and(|p| !p.pending_introspect_is_empty())
     }
 
@@ -16368,7 +16415,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return running.pending_system_code_checks;
         }
         ctx.table
-            .get(self.process.pid.inner())
+            .get(&self.process.pid)
             .is_some_and(|p| p.has_pending_system_code_checks())
     }
 
@@ -16379,9 +16426,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(running) = ctx.running_slot {
             return running.pending_purge_scan;
         }
-        let self_erl = self.process.pid.inner();
+        let self_erl = self.process.pid.clone();
         ctx.table
-            .get(self_erl)
+            .get(&self_erl)
             .is_some_and(|p| p.rare_opt().is_some_and(|r| r.pending_purge_scan.is_some()))
     }
 
@@ -16392,7 +16439,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(running) = ctx.running_slot {
             return running.pending_hard_purge;
         }
-        ctx.table.get(self.process.pid.inner()).is_some_and(|p| {
+        ctx.table.get(&self.process.pid).is_some_and(|p| {
             p.rare_opt()
                 .and_then(|rare| rare.pending_purge_scan.as_ref())
                 .is_some_and(|scan| scan.is_hard)
@@ -17046,10 +17093,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if let Some(operation) = self.normalized_code_service_operation(func_name, arity) {
             let submission = self.proc_ctx.as_ref().and_then(|ctx| {
-                Some((
-                    ctx.code_service.as_ref()?.clone(),
-                    ctx.current_process.as_ref()?.pid.clone(),
-                ))
+                let caller = ctx
+                    .table
+                    .resident_pid_by_local_key(ctx.current_process.as_ref()?.key)?;
+                Some((ctx.code_service.as_ref()?.clone(), caller))
             });
             if let Some((service, caller)) = submission {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
@@ -17311,20 +17358,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // calling process scans its own frames in-hand at collect time. Each
         // request carries the module-name atom; the target's serve point
         // resolves the old-instance Arc and runs the `is_CP` frame scan.
-        let self_erl = self.process.pid.inner().clone();
+        let self_erl = self.process.pid.clone();
         let requester = self.process.pid.clone();
-        let candidate_pids: Vec<erly_symbols::Pid> = ctx
+        let candidate_pids: Vec<dreamvm_term::Pid> = ctx
             .table
             .live_set_handle()
             .snapshot()
             .into_iter()
-            .filter(|pid| *pid != self_erl)
+            .filter(|pid| pid != &requester)
             .collect();
 
         let mut replies: Vec<(dreamvm_term::Pid, IntrospectReply)> = Vec::new();
         for pid in candidate_pids {
             let reply = IntrospectReply::new();
-            let req_ref = mint_introspect_ref(&requester);
+            let req_ref = ctx.table.mint_ref();
             if queue_check_process_code_request(
                 ctx,
                 &requester,
@@ -17333,7 +17380,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &module_term,
                 &reply,
             ) {
-                replies.push((dreamvm_term::Pid::new(pid), reply));
+                replies.push((pid, reply));
             }
         }
 
@@ -17404,7 +17451,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let atom = |s: &str| {
             Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
         };
-        let self_erl = self.process.pid.inner().clone();
+        let self_erl = self.process.pid.clone();
 
         // Take the parked scan state off this process.
         let mut scan = match self
@@ -17472,7 +17519,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Aggregate the candidate verdicts.
         let true_atom_str = "true";
-        let mut pids_in_old: Vec<erly_symbols::Pid> = Vec::new();
+        let mut pids_in_old: Vec<dreamvm_term::Pid> = Vec::new();
         for (pid, reply) in &scan.replies {
             let verdict = reply.take();
             let is_true = matches!(
@@ -17480,7 +17527,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Some(ReprView::Atom(a)) if a.atom().as_str() == true_atom_str
             );
             if is_true {
-                pids_in_old.push(pid.inner().clone());
+                pids_in_old.push(pid.clone());
             }
         }
 
@@ -17532,7 +17579,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<Term, dreamvm_process::TrapFuture> {
         const MAX_OUTSTANDING_KILLS: usize = 10;
 
-        let self_erl = self.process.pid.inner().clone();
+        let self_erl = self.process.pid.clone();
         let live_set = self
             .proc_ctx
             .as_deref()
@@ -17601,7 +17648,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
             dreamvm_code_server::kill_pids_in_old(ctx.table, std::slice::from_ref(&self_erl));
-            ctx.signal_wakeups.push(self_erl);
+            ctx.signal_wakeups.push(self.process.pid.clone());
         }
         if let Some(server) = &server_arc {
             let mut guard = server.lock().expect("code server lock poisoned");
@@ -17767,7 +17814,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.proc_ctx
                 .as_deref_mut()
                 .and_then(|ctx| match ctx.table.whereis_name(&nk_idx) {
-                    Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+                    Some(dreamvm_process::RegName::Pid(pid)) => ctx.table.resident_pid(&pid),
                     _ => None,
                 });
         if let Some(pid) = already_pid {
@@ -17777,7 +17824,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Term::atom(
                         erly_symbols::Atom::from_utf8(b"already_started").expect("static atom"),
                     ),
-                    Term::pid(dreamvm_term::Pid::new(pid)),
+                    Term::pid(pid),
                 ]),
             ]);
             trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
@@ -17798,15 +17845,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ]);
             return Some(self.finish_intercept_value(value, is_tail));
         };
+        let identity_domain = self
+            .proc_ctx
+            .as_deref()
+            .expect("net_kernel start is process-context bound")
+            .table
+            .identity_domain()
+            .clone();
 
         let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
             let mut rx = rx;
             std::future::poll_fn(move |_cx| {
                 use tokio::sync::oneshot::error::TryRecvError;
                 match rx.try_recv() {
-                    Ok(Ok(pid)) => std::task::Poll::Ready(Ok(Term::tuple(vec![
-                        Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom")),
-                        Term::pid(dreamvm_term::Pid::new(pid)),
+                    Ok(Ok(pid)) if pid.local_parts(&identity_domain).is_some() => {
+                        std::task::Poll::Ready(Ok(Term::tuple(vec![
+                            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom")),
+                            Term::pid(pid),
+                        ])))
+                    }
+                    Ok(Ok(_foreign_pid)) => std::task::Poll::Ready(Ok(Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"internal_error").expect("static atom"),
+                        ),
                     ]))),
                     Ok(Err(reason)) => {
                         let reason_atom = erly_symbols::Atom::from_utf8(reason.as_bytes())
@@ -18234,16 +18296,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn refresh_os_mon_config(&self, running: bool) {
         let env = self.proc_ctx.as_ref().and_then(|ctx| {
             let registry = ctx.ets_registry.as_ref()?;
+            let caller = self.process.pid.clone();
             let get = |key: &'static str| {
-                application_env_value(
-                    ctx.atom_table,
-                    registry,
-                    self.process.pid.inner(),
-                    "os_mon",
-                    key,
-                )
-                .ok()
-                .flatten()
+                application_env_value(ctx.atom_table, registry, &caller, "os_mon", key)
+                    .ok()
+                    .flatten()
             };
             Some(dreamvm_bif_os_mon::OsMonitorEnv {
                 start_cpu_sup: get("start_cpu_sup"),
@@ -18661,7 +18718,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Term::atom_indexed(atoms.intern("kernel").expect("atom cap")),
             Term::atom_indexed(atoms.intern("error_logger_format_depth").expect("atom cap")),
         ]);
-        let caller = self.process.pid.inner().clone();
+        let caller = self.process.pid.clone();
         // `ac_tab` is a `set`: `lookup` returns `[]` (key absent) or
         // `[{Key, Val}]`. Preserve `Val` exactly: OTP distinguishes the atom
         // `unlimited`, every integer (including bignums), and invalid terms.
@@ -18722,7 +18779,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
-        let caller_pid = self.process.pid.inner().clone();
+        let caller_pid = self.process.pid.clone();
         // Borrows `self.cur_module` disjointly from the `self.proc_ctx` borrow
         // below; load_nif keys lifecycle state on this exact code object.
         let caller_module = self.cur_module.as_ref();
@@ -18816,7 +18873,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// non-pid 2nd arg cannot occur here (the shim already raised badarg), so a
     /// failed send is dropped silently as OTP does for a dead recipient.
     fn deliver_ets_give_away_transfer(&mut self, args: &[Term], message: Term) -> Term {
-        let caller = self.process.pid.inner().clone();
+        let caller = self.process.pid.clone();
         if let Some(new_owner) = args.get(1)
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
             && let Ok(Some(target)) = ctx.table.deliver_send(&caller, new_owner, &message, false)
@@ -18901,12 +18958,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Resolve the target to a port id: a literal Port, or a registered atom
         // name whose `whereis` is a port. Anything else is not ours.
-        let port_id = match to_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+        let port = match to_term.view() {
+            ReprView::Port(p) => {
+                p.local_parts(
+                    self.proc_ctx
+                        .as_ref()?
+                        .port_table
+                        .as_ref()?
+                        .identity_domain(),
+                )?;
+                p.clone()
+            }
             ReprView::Atom(name) => {
                 let ctx = self.proc_ctx.as_ref()?;
                 match ctx.table.whereis_name(name) {
-                    Some(dreamvm_process::RegName::Port(port)) => port.id(),
+                    Some(dreamvm_process::RegName::Port(port)) => port,
                     // Registered pid / unregistered name: not a port send.
                     _ => return None,
                 }
@@ -18942,7 +19008,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             dreamvm_bif_erlang::SEND_COST
         };
-        let port_cost = self.dispatch_port_bang_op(port_id, msg_term);
+        let port_cost = match self.dispatch_port_bang_op(&port, msg_term) {
+            Ok(cost) => cost,
+            Err(error) => return Some(Err(error)),
+        };
         self.process
             .charge_raw_reductions(send_cost.saturating_add(port_cost));
         Some(self.finish_intercept_value(ret_term, is_tail))
@@ -19002,7 +19071,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// node()}` for a by-name one (mirroring a by-name process monitor). Any
     /// other target term is `badarg`. Always returns the fresh ref.
     fn do_monitor_port(&mut self, target: Term) -> Result<Term, Exception> {
-        let self_pid = self.process.pid.inner().clone();
+        let self_pid = self.process.pid.clone();
         let ctx = self
             .proc_ctx
             .as_mut()
@@ -19011,9 +19080,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Resolve to a port handle (by-name monitors carry the name for the
         // `{Name, node()}` DOWN object; the resolved port may be absent when the
         // name is unregistered).
-        let (port_opt, name_opt): (Option<erly_symbols::Port>, Option<dreamvm_term::AtomIndex>) =
+        let port_domain = ctx
+            .port_table
+            .as_ref()
+            .expect("monitor(port) intercept verified port table")
+            .identity_domain()
+            .clone();
+        let (port_opt, name_opt): (Option<dreamvm_term::Port>, Option<dreamvm_term::AtomIndex>) =
             match target.view() {
-                ReprView::Port(p) => (Some(p.inner().clone()), None),
+                ReprView::Port(p) => {
+                    p.local_parts(&port_domain)
+                        .ok_or_else(Exception::badarg_no_interner)?;
+                    (Some(p.clone()), None)
+                }
                 ReprView::Atom(name) => {
                     let port = match ctx.table.whereis_name(name) {
                         Some(dreamvm_process::RegName::Port(port)) => Some(port),
@@ -19025,12 +19104,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
 
         // Mint the monitor ref (same counter as `make_ref/0` / `bif_monitor_2`).
-        let counter = dreamvm_term::next_ref_counter();
-        let words = dreamvm_term::ref_counter_words(counter);
+        let mref = ctx.table.mint_ref();
         let node_atom = ctx.table.local_node().clone();
-        let mref = erly_symbols::Ref::new(node_atom.clone(), 0, &words)
-            .expect("fresh port-monitor ref: valid node + counter words");
-        let ref_term = Term::reference(dreamvm_term::Ref::new(mref.clone()));
+        let ref_term = Term::reference(mref.clone());
 
         // The DOWN object: the port handle (by-handle) or `{Name, node()}`
         // (by-name). Built now so it is available for the dead-target DOWN.
@@ -19039,7 +19115,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Term::atom_indexed(name.clone()),
                 Term::atom(node_atom.clone()),
             ]),
-            (None, Some(port)) => Term::port(dreamvm_term::Port::new(port.clone())),
+            (None, Some(port)) => Term::port(port.clone()),
             (None, None) => unreachable!("a by-handle target always has a port"),
         };
 
@@ -19047,7 +19123,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let live_port = port_opt.filter(|p| {
             ctx.port_table
                 .as_ref()
-                .is_some_and(|pt| pt.is_port_open(p.id()))
+                .is_some_and(|pt| pt.is_port_open(p).unwrap_or(false))
         });
 
         match live_port {
@@ -19055,11 +19131,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Record the target half on the port and the origin half on the
                 // caller.
                 if let Some(pt) = ctx.port_table.as_mut() {
-                    pt.add_port_monitor(
-                        port.id(),
+                    let _ = pt.add_port_monitor(
+                        &port,
                         dreamvm_port::PortMonitor {
                             mref: mref.clone(),
-                            observer: self_pid.clone(),
+                            observer: self.process.pid.clone(),
                             name: name_opt.clone(),
                         },
                     );
@@ -19126,8 +19202,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ReprView::Ref(r) = self.process.x_regs[0].view() else {
             return None;
         };
-        let mref = r.inner().clone();
-        let self_pid = self.process.pid.inner().clone();
+        let mref = r.clone();
+        let self_pid = self.process.pid.clone();
 
         // Only ours if this ref is a port monitor the caller holds.
         let port = ctx
@@ -19144,7 +19220,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let ctx = self.proc_ctx.as_mut().expect("verified proc_ctx above");
         if let Some(pt) = ctx.port_table.as_mut() {
-            pt.remove_port_monitor(port.id(), &mref);
+            let _ = pt.remove_port_monitor(&port, &mref);
         }
         if let Some(proc) = ctx.table.get_mut(&self_pid)
             && let Some(rare) = proc.rare_opt_mut()
@@ -19272,8 +19348,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // does -- `{tcp,udp}_sync_input` runs only on the success branch.
         let returned_ok = matches!(ret.view(), ReprView::Atom(a) if a.atom().as_str() == "ok");
         if returned_ok && let ReprView::Pid(new_owner) = new_owner_term.view() {
-            let new_owner = new_owner.inner().clone();
-            let caller = self.process.pid.inner().clone();
+            let ctx = self.proc_ctx.as_ref().expect("ctx checked above");
+            new_owner.local_parts(ctx.table.identity_domain())?;
+            let new_owner = new_owner.clone();
+            let caller = self.process.pid.clone();
             // Forward this socket's queued active-mode messages to the new
             // owner; everything else stays put. Socket identity is term identity.
             // The predicate names the shapes OTP forwards: TCP `tcp_sync_input/3`
@@ -19412,11 +19490,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        let port_id = match args.first().map(Term::view) {
-            Some(ReprView::Port(port)) => port.inner().id(),
+        let port = match args.first().map(Term::view) {
+            Some(ReprView::Port(port)) => {
+                if port.local_parts(port_table.identity_domain()).is_none() {
+                    return raw_result("badarg");
+                }
+                port.clone()
+            }
             _ => return raw_result("badarg"),
         };
-        let is_open = port_table.port_erl_ids().any(|port| port.id() == port_id);
+        let is_open = port_table.is_port_open(&port).unwrap_or(false);
         if !is_open {
             return raw_result("badarg");
         }
@@ -19430,7 +19513,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // OTP tests the busy flag before it inspects the payload. With
         // `nosuspend`, a busy port rejects this command without enqueueing it.
-        if flags.nosuspend && port_table.get(port_id).is_some_and(|port| port.is_busy()) {
+        if flags.nosuspend
+            && port_table
+                .get(&port)
+                .ok()
+                .flatten()
+                .is_some_and(|port| port.is_busy())
+        {
             return Ok(dreamvm_error::NativeOutcome::Return(atom("false")));
         }
 
@@ -19484,7 +19573,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && let Some(dreamvm_process::RegName::Port(port)) =
                 self.proc_ctx.as_ref()?.table.whereis_name(name)
         {
-            *first = Term::port(DreamPort::new(port));
+            *first = Term::port(port);
         }
 
         // The node-global name registry lives with the process table, while
@@ -19492,12 +19581,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // lookup before borrowing the latter so the info arms can expose a
         // registered port's real name.
         let registered_port_name = match args.first().map(Term::view) {
-            Some(ReprView::Port(port)) => self
-                .proc_ctx
-                .as_ref()?
-                .table
-                .name_of_port(port.inner())
-                .map(Term::atom_indexed),
+            Some(ReprView::Port(port)) => {
+                let ctx = self.proc_ctx.as_ref()?;
+                port.local_parts(ctx.table.identity_domain())
+                    .and_then(|_| ctx.table.name_of_port(port))
+                    .map(Term::atom_indexed)
+            }
             _ => None,
         };
 
@@ -19505,9 +19594,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let port_table = ctx.port_table.as_mut()?;
 
         let target_was_open = match args.first().map(Term::view) {
-            Some(ReprView::Port(port)) => port_table
-                .port_erl_ids()
-                .any(|candidate| candidate.id() == port.inner().id()),
+            Some(ReprView::Port(port)) => port_table.is_port_open(port).unwrap_or(false),
             _ => false,
         };
 
@@ -19521,7 +19608,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // here (port + owner) and delivered AFTER the match, once the
         // `port_table` borrow of `ctx` ends, so the owner-mailbox send can
         // reborrow `ctx.table`. See the post-match block below.
-        let mut port_close_link_exit: Option<(erly_symbols::Port, erly_symbols::Pid)> = None;
+        let mut port_close_link_exit: Option<(dreamvm_term::Port, Pid)> = None;
 
         let result: Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> =
             match (func_name, arity) {
@@ -19533,10 +19620,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 //   `erts_ptab_list(BIF_P, &erts_port)`.
                 // The list is unordered (OTP does not guarantee ordering for this BIF).
                 ("ports", 0) if module_name == "erlang" => {
-                    let port_terms: Vec<Term> = port_table
-                        .port_erl_ids()
-                        .map(|erl_port| Term::port(DreamPort::new(erl_port)))
-                        .collect();
+                    let port_terms: Vec<Term> = port_table.port_ids().map(Term::port).collect();
                     let mut list = Term::nil();
                     for pt in port_terms.into_iter().rev() {
                         list = Term::cons(pt, list);
@@ -19548,7 +19632,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // OTP: `erlang.erl:7986` -> `erts_internal:open_port/2` (NIF).
                 // `erts_internal.erl:183`.
                 ("open_port", 2) => {
-                    let owner_pid = self.process.pid.inner().clone();
+                    let owner_pid = self.process.pid.clone();
                     dreamvm_port::ops::open_port(
                         args[0].clone(),
                         args[1].clone(),
@@ -19777,15 +19861,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // preserved/bumped the token instead of resetting it.
         if let Some((closed_port, owner)) = port_close_link_exit {
             ctx.table.unregister_port(&closed_port);
+            let owner_key = owner.clone();
             let trapping = ctx
                 .table
-                .get(&owner)
+                .get(&owner_key)
                 .map(|p| p.flags.trap_exit)
                 .unwrap_or(false);
             if trapping {
                 let msg = dreamvm_port::ops::port_exit_message(&closed_port, "normal");
-                if let Some(target) = ctx.table.deliver_exit_reset(&owner, msg) {
-                    ctx.wakeups.push(Wake::plain(target));
+                if ctx.table.deliver_exit_reset(&owner_key, msg).is_some() {
+                    ctx.wakeups.push(Wake::plain(owner));
                 }
             }
         }
@@ -19927,7 +20012,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// call_time / call_memory breakpoint share the same entry trap).
     fn count_apply_call_entry(&self, module_name: &str, func_name: &str, arity: u32) {
         dreamvm_bif_erlang::trace::call_profile_enter(
-            self.process.pid.inner(),
+            &self.process.pid,
             self.process.trace_flags,
             self.process.alloc_words,
             module_name,
@@ -20457,6 +20542,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// list-of-keys form ([`Self::process_info_self_list`]) can serve each
     /// element against the same live snapshot.
     fn process_info_self_single(&self, key: &Term) -> Option<Term> {
+        let self_erl = self.process.pid.clone();
         // `garbage_collection_info` needs the layer-6 heap counters; gather them
         // from this process's own `Process` (reachable via `proc_ctx.table`). The
         // other exec-state keys ignore the snapshot. `None` when no proc-ctx is
@@ -20465,12 +20551,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let proc_reductions = self
             .proc_ctx
             .as_deref()
-            .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
+            .and_then(|ctx| ctx.table.get(&self_erl))
             .map(|p| p.reductions);
         let gc_info = self
             .proc_ctx
             .as_deref()
-            .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
+            .and_then(|ctx| ctx.table.get(&self_erl))
             .map(|p| p.gc_info_snapshot());
         // Live reductions = cumulative slot-folded counter + in-flight spend of
         // the current slot (`SLOT_BUDGET - fcalls`, clamped). OTP-faithful
@@ -20482,7 +20568,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let sensitive = self
             .proc_ctx
             .as_deref()
-            .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
+            .and_then(|ctx| ctx.table.get(&self_erl))
             .is_some_and(|p| p.flags.sensitive);
         process_info_self_exec_state(
             key,
@@ -20594,7 +20680,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn serve_pending_introspect(&mut self) {
         // Owned copy: the `self` destructure below moves out `self.process`,
         // which would conflict with an immutable `self.process.pid` borrow.
-        let self_erl = self.process.pid.inner().clone();
+        let self_erl = self.process.pid.clone();
         // Clone the code-server handle up front: the `CheckProcessCode` op
         // resolves the OLD-instance `Arc<DreamModule>` from it, and cloning the
         // `Arc` releases the `ctx` borrow before the per-request loop reborrows
@@ -20729,7 +20815,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// execution state. This uses the same old-generation resolver and frame
     /// scanner as `erlang:check_process_code/{2,3}` and code purge.
     fn serve_pending_system_code_checks(&mut self) {
-        let self_erl = self.process.pid.inner().clone();
+        let self_erl = self.process.pid.clone();
         let code_server = self
             .proc_ctx
             .as_deref()
@@ -20852,8 +20938,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if process_info_targets_self(&self.process.x_regs[0], &self.process.pid) {
             return None;
         }
-        let target_erl = match self.process.x_regs[0].view() {
-            ReprView::Pid(p) => p.inner().clone(),
+        let target = match self.process.x_regs[0].view() {
+            ReprView::Pid(p) => p.clone(),
             _ => return None,
         };
         // Map execution-state keys such as current_stacktrace, dictionary,
@@ -20906,6 +20992,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let caller = self.process.pid.clone();
         let target_pid_term = self.process.x_regs[0].clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
+        target.local_parts(ctx.table.identity_domain())?;
 
         // Locality decides the transport. A local target's record
         // is in THIS table, so layer-6 keys are read here and the request parks
@@ -20914,13 +21001,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // table, so layer-6 keys must be carried to the owner (`OwnerLayer6` /
         // `OwnerResolve`) and the request routed cross-scheduler, with the reply
         // resumed via a `introspect_reply_waiters` slot (the io_reply mechanism).
-        let target_is_local = ctx.table.home_is_local(&target_erl);
+        let target_is_local = ctx.table.home_is_local(&target);
 
         if target_is_local {
             // ---- LOCAL target (every N=1 case + a co-homed N>1 pair) ----
             // Only trap for a live target; a dead/exiting/unknown target falls
             // through so the generic BIF returns OTP's `undefined`.
-            if !ctx.table.is_alive(&target_erl) {
+            if !ctx.table.is_alive(&target) {
                 return None;
             }
             // Single-key: a layer-6 key returns `None` -> generic BIF reads the
@@ -20972,11 +21059,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 (None, None) => return None,
             };
 
-            let req_ref = mint_introspect_ref(&self.process.pid);
+            let req_ref = ctx.table.mint_ref();
             let reply = dreamvm_resources::cross_sched::IntrospectReply::new();
             let requester = self.process.pid.clone();
             if ctx.table.push_pending_introspect(
-                &target_erl,
+                &target,
                 dreamvm_process::PendingIntrospect {
                     requester,
                     req_ref,
@@ -20984,7 +21071,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     reply: reply.clone(),
                 },
             ) {
-                ctx.wakeups.push(Wake::plain(target_erl));
+                ctx.wakeups.push(Wake::plain(target.clone()));
             } else {
                 // Lost the race (alive a moment ago, gone now): no trap, fall
                 // through to the generic BIF (-> undefined).
@@ -20998,7 +21085,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // sibling target (consult the node-global live set, the same source
         // `is_process_alive/1` uses); a dead/remote-node/unknown target falls
         // through so the generic BIF returns OTP's `undefined`.
-        if !ctx.table.is_alive_observed(&target_erl) {
+        if !ctx.table.is_alive_observed(&target) {
             return None;
         }
 
@@ -21027,7 +21114,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         };
 
-        let req_ref = mint_introspect_ref(&self.process.pid);
+        let req_ref = ctx.table.mint_ref();
         let requester = self.process.pid.clone();
 
         // Register the requester-side reply slot (the io_reply mechanism), keyed by
@@ -21035,11 +21122,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // back; this scheduler's drain fills the slot; the trap future resolves.
         let slot: std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::OffHeapTerm>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
-        if let Some(self_proc) = ctx.table.get_mut(caller.inner()) {
+        if let Some(self_proc) = ctx.table.get_mut(&caller) {
             self_proc
                 .rare_mut()
                 .introspect_reply_waiters
-                .insert(req_ref.inner().clone(), std::sync::Arc::clone(&slot));
+                .insert(req_ref.clone(), std::sync::Arc::clone(&slot));
         } else {
             // The caller is mid-dispatch so it must be in its own table; if not,
             // bail to the generic BIF rather than trap with no resume path.
@@ -21050,17 +21137,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // raced away), drop the slot and fall through to the generic BIF.
         let routed = ctx.table.try_route_cross_sched(
             dreamvm_resources::cross_sched::CrossSchedSignal::IntrospectRequest {
-                target: dreamvm_term::Pid::new(target_erl.clone()),
+                target,
                 requester: requester.clone(),
                 req_ref: req_ref.clone(),
                 items,
             },
         );
         if !routed {
-            if let Some(self_proc) = ctx.table.get_mut(caller.inner())
+            if let Some(self_proc) = ctx.table.get_mut(&caller)
                 && let Some(r) = self_proc.rare_opt_mut()
             {
-                r.introspect_reply_waiters.remove(req_ref.inner());
+                r.introspect_reply_waiters.remove(&req_ref);
             }
             return None;
         }
@@ -21175,8 +21262,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             || Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true is a valid atom"));
 
         // Validate Pid + Module (OTP raises badarg for a non-pid / non-atom).
-        let target_erl = match self.process.x_regs[0].view() {
-            ReprView::Pid(p) => p.inner().clone(),
+        let target = match self.process.x_regs[0].view() {
+            ReprView::Pid(p) => p.clone(),
             _ => {
                 return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
             }
@@ -21204,6 +21291,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         let ctx = self.proc_ctx.as_deref_mut()?;
+        target.local_parts(ctx.table.identity_domain())?;
         let Some(server_arc) = ctx.code_server.clone() else {
             // No code server wired -> no old generation observable -> false.
             self.process
@@ -21223,8 +21311,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         // Self: the caller's frames are in hand -- serve synchronously.
-        let self_erl = self.process.pid.inner().clone();
-        if target_erl == self_erl {
+        if target == self.process.pid {
             let scan = scan_process_code(self.process, &self.cur_module, &old);
             self.process.charge_raw_reductions(scan.reductions);
             let verdict = if scan.has_live_frame {
@@ -21236,7 +21323,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         // Dead / unknown target -> false (OTP `!rp`).
-        if !ctx.table.is_alive_observed(&target_erl) {
+        if !ctx.table.is_alive_observed(&target) {
             return Some(self.finish_intercept_value(false_atom(), is_tail));
         }
 
@@ -21244,13 +21331,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // owning scheduler, then trap until that owner self-reports. This is the
         // same single-candidate primitive used by purge's VM-wide fan-out.
         use dreamvm_resources::cross_sched::IntrospectReply;
-        let req_ref = mint_introspect_ref(&self.process.pid);
+        let req_ref = ctx.table.mint_ref();
         let reply = IntrospectReply::new();
         let requester = self.process.pid.clone();
         if !queue_check_process_code_request(
             ctx,
             &requester,
-            &target_erl,
+            &target,
             &req_ref,
             &module_term,
             &reply,
@@ -21573,14 +21660,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         resume_ip: usize,
     ) -> Option<DispatchStep> {
         let (debugger_pid, session) = dreamvm_bif_erlang::debugger::registered()?;
-        let worker = self.process.pid.inner().clone();
+        let worker = self.process.pid.clone();
         if worker == debugger_pid {
             // The debugger hit its own breakpoint: OTP returns `abort` and the
             // pure-Erlang body runs on without suspending. Fall through.
             return None;
         }
 
-        let worker_pid_term = Term::pid(dreamvm_term::Pid::new(worker.clone()));
+        let worker_pid_term = Term::pid(worker.clone());
         let resume = Term::fun(FunClosure {
             module: bp_resume_marker_module(),
             function: bp_resume_marker_func(),
@@ -21591,7 +21678,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             old_uniq: 0,
             new_uniq: None,
             kind: dreamvm_term::FunKind::External,
-            creator: Some(dreamvm_term::Pid::new(worker.clone())),
+            creator: Some(worker),
         });
         let event = Term::tuple(vec![
             Term::atom(erly_symbols::Atom::from_utf8(b"breakpoint").expect("static atom")),
@@ -21607,11 +21694,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ]);
 
         let ctx = self.proc_ctx.as_mut()?;
+        debugger_pid.local_parts(ctx.table.identity_domain())?;
         if !ctx.table.send(&debugger_pid, envelope) {
             // Debugger vanished between the gate and delivery: fall through.
             return None;
         }
-        ctx.wakeups.push(Wake::plain(debugger_pid));
+        ctx.wakeups.push(Wake::plain(debugger_pid.clone()));
 
         Some(DispatchStep::Wait { resume_ip })
     }
@@ -22346,7 +22434,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     trace_label,
                     module_name,
                     func_name,
-                    u64::from(self.process.pid.inner().id()),
+                    u64::from(self.process.pid.id()),
                     &self.process.x_regs[..arg_count],
                 );
                 discard_pending_pdict_writes(self.process, ctx);
@@ -22387,9 +22475,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             && arity == 3
                             && let ReprView::Ref(r) = self.process.x_regs[0].view()
                         {
-                            let alias = r.inner().clone();
+                            let alias = r.clone();
                             let ctx = self.proc_ctx.as_ref().expect("checked above");
-                            let pid = self.process.pid.inner().clone();
+                            let pid = self.process.pid.clone();
                             let is_alias = ctx
                                 .table
                                 .get(&pid)
@@ -22433,8 +22521,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             || module_name == "erlang")
                             && func_name == "trace";
                         if is_trace_bif {
-                            let cur = self.process.pid.inner();
-                            if let Some(p) = ctx.table.get(cur) {
+                            let cur = self.process.pid.clone();
+                            if let Some(p) = ctx.table.get(&cur) {
                                 self.process.trace_flags = p.flags.trace_flags;
                             }
                         }
@@ -22564,14 +22652,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         } else {
                             0
                         };
-                        let caller_erl = self.process.pid.inner().clone();
+                        let caller = self.process.pid.clone();
                         return Handled(
-                            match ctx.ets_bif_table.unwrap().dispatch(
-                                ets_idx,
-                                &caller_erl,
-                                &args,
-                                ets,
-                            ) {
+                            match ctx
+                                .ets_bif_table
+                                .unwrap()
+                                .dispatch(ets_idx, &caller, &args, ets)
+                            {
                                 Ok(result) => {
                                     let result = if func_name == "give_away" {
                                         self.deliver_ets_give_away_transfer(&args, result)
@@ -22619,7 +22706,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let args: Vec<Term> = (0..arg_count)
                         .map(|i| self.process.x_regs[i].clone())
                         .collect();
-                    let caller_erl = self.process.pid.inner().clone();
+                    let caller = self.process.pid.clone();
                     let (snapshot, fold_kind) = match ctx.ets_registry.as_ref() {
                         Some(ets) => {
                             let kind = ho_table.kind(ho_idx);
@@ -22627,10 +22714,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let guard = ets.read().expect("ets registry lock poisoned");
                             match kind {
                                 dreamvm_ets::FoldKind::Left => {
-                                    (guard.snapshot_foldl(tid, &caller_erl), EtsFoldKind::Left)
+                                    (guard.snapshot_foldl(tid, &caller), EtsFoldKind::Left)
                                 }
                                 dreamvm_ets::FoldKind::Right => {
-                                    (guard.snapshot_foldr(tid, &caller_erl), EtsFoldKind::Right)
+                                    (guard.snapshot_foldr(tid, &caller), EtsFoldKind::Right)
                                 }
                             }
                         }
@@ -22819,7 +22906,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Chain B (f): call_count + call trace event (unconditional count
         // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
         dreamvm_bif_erlang::trace::call_profile_enter(
-            self.process.pid.inner(),
+            &self.process.pid,
             self.process.trace_flags,
             self.process.alloc_words,
             module_name,
@@ -22829,7 +22916,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.trace_flags != 0
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
-            let cur_pid = self.process.pid.inner().clone();
+            let cur_pid = self.process.pid.clone();
             let trace_ctx = TraceCallerContext {
                 cur_module: &self.cur_module,
                 cur_ip: self.process.ip,
@@ -22870,8 +22957,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && func_name == "trace"
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
-                    let cur = self.process.pid.inner();
-                    if let Some(p) = ctx.table.get(cur) {
+                    let cur = self.process.pid.clone();
+                    if let Some(p) = ctx.table.get(&cur) {
                         self.process.trace_flags = p.flags.trace_flags;
                     }
                 }
@@ -22908,7 +22995,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Bif,
         );
         dreamvm_bif_erlang::trace::call_profile_enter(
-            self.process.pid.inner(),
+            &self.process.pid,
             self.process.trace_flags,
             self.process.alloc_words,
             module_name,
@@ -22922,7 +23009,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.x_regs[0].clone(),
                 self.process.x_regs[1].clone(),
             ];
-            let cur_pid = self.process.pid.inner().clone();
+            let cur_pid = self.process.pid.clone();
             let trace_ctx = TraceCallerContext {
                 cur_module: &self.cur_module,
                 cur_ip: self.process.ip,
@@ -23284,7 +23371,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.save_calls_depth.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
-            let cur_pid = self.process.pid.inner().clone();
+            let cur_pid = self.process.pid.clone();
             if let Some(proc) = ctx.table.get_mut(&cur_pid) {
                 proc.push_last_call(dest.module.clone(), dest.function.clone(), dest_arity);
             }
@@ -23478,7 +23565,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (OTP beam_bp.c::do_session_breakpoint);
                 // emit_call_event gated on TRACE_CALLS.
                 dreamvm_bif_erlang::trace::call_profile_enter(
-                    self.process.pid.inner(),
+                    &self.process.pid,
                     self.process.trace_flags,
                     self.process.alloc_words,
                     module_name,
@@ -23495,7 +23582,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let call_args: Vec<Term> = (0..dest.arity as usize)
                         .map(|i| self.process.x_regs[i].clone())
                         .collect();
-                    let cur_pid = self.process.pid.inner().clone();
+                    let cur_pid = self.process.pid.clone();
                     // The caller frame is the
                     // running `(cur_module, ip)`
                     // making this cross-module
@@ -23798,7 +23885,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // unconditionally (OTP beam_bp.c model);
                 // call_time/call_memory and emit gated on TRACE_CALLS.
                 dreamvm_bif_erlang::trace::call_profile_enter(
-                    self.process.pid.inner(),
+                    &self.process.pid,
                     self.process.trace_flags,
                     self.process.alloc_words,
                     module_name,
@@ -23810,7 +23897,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let call_args: Vec<Term> = (0..dest.arity as usize)
                         .map(|i| self.process.x_regs[i].clone())
                         .collect();
-                    let cur_pid = self.process.pid.inner().clone();
+                    let cur_pid = self.process.pid.clone();
                     let trace_ctx = TraceCallerContext {
                         cur_module: &self.cur_module,
                         cur_ip: self.process.ip,
@@ -25085,8 +25172,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let v = peek_operand(src, self.process)?;
         #[cfg(feature = "unsafe-arena")]
         if leak_poison_enabled() {
-            let self_id = ((self.process.pid.inner().id() as u64) << 32)
-                | self.process.pid.inner().serial() as u64;
+            let self_id = ((self.process.pid.id() as u64) << 32) | self.process.pid.serial() as u64;
             let func = self
                 .cur_module
                 .function_at_ip(self.process.ip)
@@ -25739,25 +25825,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// charge separately.
     ///
     /// OTP: `bif.c:2541-2593` (`do_send` port branch) + `io.c::erts_port_command`.
-    fn dispatch_port_bang_op(&mut self, port_id: u64, msg_term: Term) -> u32 {
-        let caller_pid = self.process.pid.inner().clone();
+    fn dispatch_port_bang_op(
+        &mut self,
+        port: &dreamvm_term::Port,
+        msg_term: Term,
+    ) -> Result<u32, InterpError> {
+        let caller_pid = self.process.pid.clone();
         let Some(ctx) = self.proc_ctx.as_mut() else {
-            return 0;
+            return Ok(0);
         };
         let Some(port_table) = ctx.port_table.as_mut() else {
-            return 0;
+            return Ok(0);
         };
         let handle = tokio::runtime::Handle::current();
         let result =
-            dreamvm_port::dispatch_bang_op(port_id, &caller_pid, msg_term, port_table, &handle);
+            dreamvm_port::dispatch_bang_op(port, &caller_pid, msg_term, port_table, &handle)
+                .map_err(|_| InterpError::Exception(Exception::badarg_no_interner()))?;
         use dreamvm_port::BangOpResult;
-        match result {
+        Ok(match result {
             BangOpResult::Connected { port, old_owner } => {
                 // OTP: `set_port_connected` bang-op path, io.c line 2349:
                 // `deliver_result(prt, prt->common.id, from, am_connected)`
                 // -> `{Port, connected}` to the old owner.
                 let ack = dreamvm_port::port_connected_message(&port);
-                let old_owner_term = Term::pid(dreamvm_term::Pid::new(old_owner.clone()));
+                let old_owner_term = Term::pid(old_owner);
                 if let Ok(Some(target)) =
                     ctx.table
                         .deliver_send(&caller_pid, &old_owner_term, &ack, false)
@@ -25770,7 +25861,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ctx.table.unregister_port(&port);
                 // OTP: `{Port, closed}` delivered to owner on bang-op close.
                 let closed_msg = dreamvm_port::ops::port_closed_message(&port);
-                let owner_term = Term::pid(dreamvm_term::Pid::new(owner.clone()));
+                let owner_term = Term::pid(owner);
                 if let Ok(Some(target)) =
                     ctx.table
                         .deliver_send(&caller_pid, &owner_term, &closed_msg, false)
@@ -25791,7 +25882,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Dropped: dead port, silent per OTP.
             BangOpResult::CommandWritten => Self::PORT_OPERATION_REDUCTIONS,
             BangOpResult::Dropped => 0,
-        }
+        })
     }
 
     /// send -- send X[1] to X[0]; requires ProcessBifCtx.
@@ -25816,7 +25907,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // implements erlang:trace semantics for BEAM-side tracers.
         trace_send(
             "Send",
-            u64::from(self.process.pid.inner().id()),
+            u64::from(self.process.pid.id()),
             &to_term,
             &msg_term,
         );
@@ -25831,7 +25922,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
             use dreamvm_trace::flags::TRACE_SEND;
 
-            let cur_pid = self.process.pid.inner().clone();
+            let cur_pid = self.process.pid.clone();
             let (tf, tracer) = process_trace_pair(ctx.table, &cur_pid);
             if tf & TRACE_SEND != 0
                 && let Some(tracer_pid) = tracer
@@ -25854,9 +25945,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP's `do_send` -- so the BIF path (`try_intercept_send`) reuses
             // `dispatch_port_bang_op` too.
             let _ = ctx;
-            if let ReprView::Port(p) = to_term.view() {
-                let port_id = p.inner().id();
-                let port_cost = self.dispatch_port_bang_op(port_id, msg_term.clone());
+            if let ReprView::Port(p) = to_term.view()
+                && ctx
+                    .port_table
+                    .as_ref()
+                    .is_some_and(|table| p.local_parts(table.identity_domain()).is_some())
+            {
+                let port_cost = self.dispatch_port_bang_op(p, msg_term.clone())?;
                 self.process
                     .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST.saturating_add(port_cost));
                 // Return msg per BEAM `!` semantics.
@@ -25882,18 +25977,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // does not pin `ctx` across the mutable delivery calls below; equals
             // `self.process.pid` for a real scheduler slot, and falls back to it
             // in constructed contexts.
-            let caller = ctx.current_pid(self.process.pid.inner()).clone();
+            let fallback = self.process.pid.clone();
+            let caller = ctx.current_pid(&fallback).clone();
             let target_was_atom = matches!(to_term.view(), ReprView::Atom(_));
 
             if self.process.trace_flags == 0
                 && let ReprView::Pid(target_pid) = to_term.view()
             {
                 use dreamvm_process::FastSend;
-                match ctx.table.try_deliver_local_pid_user_fast(
-                    &caller,
-                    target_pid.inner(),
-                    &msg_term,
-                ) {
+                match ctx
+                    .table
+                    .try_deliver_local_pid_user_fast(&caller, target_pid, &msg_term)
+                {
                     // A rarer semantic is in play; fall through to the full
                     // `deliver_send` seam below.
                     FastSend::Fallback => {}
@@ -25946,14 +26041,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // resolved local pid when known, else the original target term
             // (a remote pid or registered name).
             // OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND, ...)`.
-            let caller_pid = caller.clone();
+            let caller_pid = self.process.pid.clone();
             let sender_token = ctx
                 .table
-                .get(&caller_pid)
+                .get(&caller)
                 .and_then(|p| p.flags.seq_trace_token.clone());
             if let Some(token) = sender_token {
                 let receiver_term = match &delivered {
-                    Some(target_pid) => Term::pid(dreamvm_term::Pid::new(target_pid.clone())),
+                    Some(target_pid) => Term::pid(target_pid.clone()),
                     None => to_term.clone(),
                 };
                 dreamvm_bif_erlang::seq_trace::emit_seq_trace_send(
@@ -26042,7 +26137,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // real identity, so this pid only ever serves as the constructed-context
         // fallback. The borrow ends before `store_register` reborrows `self.process`
         // mutably.
-        let caller_erl_pid = self.process.pid.inner();
+        let caller_erl_pid = self.process.pid.clone();
 
         // ---- Signal drain ----
         //
@@ -26053,7 +26148,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `Err(Exception)` here, bypassing any catch/try frames -- an
         // exit-signal termination is not a catchable in-code exception.
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            drain_signals(ctx, caller_erl_pid)?;
+            drain_signals(ctx, &caller_erl_pid)?;
         }
 
         // Single mailbox lookup on the receive hot path: peek the message at
@@ -26061,7 +26156,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let peeked = if let Some(ctx) = self.proc_ctx.as_mut() {
             // Peek the save-pointer message through the current-process handle
             // (read-only borrow; the clone lives on until remove_message).
-            ctx.with_current_process_ref(caller_erl_pid, |proc| proc.inbox.peek_current().cloned())
+            ctx.with_current_process_ref(&caller_erl_pid, |proc| proc.inbox.peek_current().cloned())
                 .flatten()
         } else {
             None
@@ -26078,7 +26173,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 && let Some(peeked_ref) = extract_alias_reply_ref(&msg)
                 && let Some(ctx) = self.proc_ctx.as_ref()
             {
-                let pid = self.process.pid.inner().clone();
+                let pid = self.process.pid.clone();
                 if let Some(proc) = ctx.current_process_or(&pid)
                     && proc
                         .rare_opt()
@@ -26103,7 +26198,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if dreamvm_resources::alias_trace::enabled()
                 && let Some(ctx) = self.proc_ctx.as_ref()
             {
-                let pid = self.process.pid.inner().clone();
+                let pid = self.process.pid.clone();
                 if let Some(proc) = ctx.current_process_or(&pid)
                     && proc
                         .rare_opt()
@@ -26112,7 +26207,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let sp = proc.inbox.save_ptr();
                     let shape = alias_trace_term_shape(&msg);
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
-                    let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+                    let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
                         r.alias_monitors_out.keys().cloned().collect()
                     });
                     for r in &held {
@@ -26149,9 +26244,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // identity), and `self.process` / `self.proc_ctx` are disjoint fields, so
         // the shared borrow coexists with ctx's `&mut`. Drops one node-atom
         // `Arc<str>` refcount bump+drop per scanned non-matching message.
-        let caller_erl_pid = self.process.pid.inner();
+        let caller_erl_pid = self.process.pid.clone();
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            ctx.with_current_process(caller_erl_pid, |proc| proc.inbox.advance_save());
+            ctx.with_current_process(&caller_erl_pid, |proc| proc.inbox.advance_save());
         }
         // Charge 1 reduction per scanned non-matching message.
         //
@@ -26177,7 +26272,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // read inside this block, so the shared borrow coexists with ctx's
             // `&mut` (disjoint Dispatcher fields). Drops one node-atom `Arc<str>`
             // refcount bump+drop per consumed message.
-            let caller_erl_pid = self.process.pid.inner();
+            let caller_erl_pid = self.process.pid.clone();
 
             // Alias-reply timeline consume: X[0] holds the matched message
             // (LoopRec stored it there). If it is a `{[alias|Ref], _}` gen:call
@@ -26193,7 +26288,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_ref()
                     .map(|s| s.scheduler_id)
                     .unwrap_or(0);
-                if let Some(proc) = ctx.current_process_or(caller_erl_pid) {
+                if let Some(proc) = ctx.current_process_or(&caller_erl_pid) {
                     let sp = proc.inbox.save_ptr();
                     let len = proc.inbox.entry_count();
                     dreamvm_resources::alias_trace::record_consume(&alias, sched, sp, len);
@@ -26208,7 +26303,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // did NOT run -- that is the leaked-alias exit path.
             if dreamvm_resources::alias_trace::enabled()
                 && let Some(down_ref) = extract_down_ref(&self.process.x_regs[0])
-                && let Some(proc) = ctx.current_process_or(caller_erl_pid)
+                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
                 && proc
                     .rare_opt()
                     .is_some_and(|r| r.alias_monitors_out.contains_key(&down_ref))
@@ -26227,7 +26322,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // each held alias so the orphaned ref's owner's consume sequence is
             // reconstructable.
             if dreamvm_resources::alias_trace::enabled()
-                && let Some(proc) = ctx.current_process_or(caller_erl_pid)
+                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
                 && proc
                     .rare_opt()
                     .is_some_and(|r| !r.alias_monitors_out.is_empty())
@@ -26243,7 +26338,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ),
                     },
                 };
-                let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+                let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
                     r.alias_monitors_out.keys().cloned().collect()
                 });
                 let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
@@ -26265,7 +26360,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the remove -- the mint->pre-park mis-removal seam. Emit a loud,
             // pruning-immune line keyed on the mis-removing pid + its held aliases.
             if dreamvm_resources::alias_trace::enabled()
-                && let Some(proc) = ctx.current_process_or(caller_erl_pid)
+                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
             {
                 let matched_shape = alias_trace_term_shape(&self.process.x_regs[0]);
                 let to_remove = proc.inbox.peek_current();
@@ -26277,7 +26372,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if matched_shape != remove_shape || matched_is_reply != remove_is_reply {
                     let sp = proc.inbox.save_ptr();
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
-                    let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+                    let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
                         r.alias_monitors_out.keys().cloned().collect()
                     });
                     // Decisive datum: the ref of the DOWN/alias message being
@@ -26320,7 +26415,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // `msg_instrs.tab:200`), whereas `apply_inbound_seq_trace_token`
             // rewrites `serial_prev` for the NEXT send. Capture-then-install.
             let (arrived_token, armed_timer) = ctx
-                .with_current_process(caller_erl_pid, |proc| {
+                .with_current_process(&caller_erl_pid, |proc| {
                     // Consume the matched message AND its token in lockstep: a
                     // selective receive that skips K messages leaves the save
                     // pointer at K, so the matched message is `mailbox[K]` and
@@ -26383,7 +26478,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
                     ctx.table,
                     &token,
-                    caller_erl_pid,
+                    &self.process.pid,
                     msg,
                 );
             }
@@ -26434,13 +26529,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(ctx) = self.proc_ctx.as_ref() else {
             return;
         };
-        let pid = self.process.pid.inner().clone();
+        let pid = self.process.pid.clone();
         if let Some(proc) = ctx.table.get(&pid)
             && proc
                 .rare_opt()
                 .is_some_and(|r| !r.alias_monitors_out.is_empty())
         {
-            let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+            let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
                 r.alias_monitors_out.keys().cloned().collect()
             });
             let mfa = Self::alias_trace_mfa_at(&self.cur_module, ip);
@@ -26465,7 +26560,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Dispatcher fields let the shared `self.process` borrow coexist with
             // ctx's `&mut`, dropping one node-atom `Arc<str>` refcount churn per
             // receive park.
-            drain_signals(ctx, self.process.pid.inner())?;
+            let caller = self.process.pid.clone();
+            drain_signals(ctx, &caller)?;
         }
         let resume_ip = resolve_label(&self.cur_module, *start)?;
         // Save self.cur_module so the self.process resumes in the correct module
@@ -26873,17 +26969,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Borrow (not clone) the caller pid -- disjoint Dispatcher fields;
             // drops the node-atom `Arc<str>` churn on the receive-timeout park.
-            drain_signals(ctx, self.process.pid.inner())?;
+            let caller = self.process.pid.clone();
+            drain_signals(ctx, &caller)?;
         }
         let has_msg = start_scans_mailbox
             && if let Some(ctx) = self.proc_ctx.as_mut() {
                 // Keyed current-process peek (was a full-pid `get_mut` that
                 // re-hashed the node atom): does a matching message already sit
                 // at the save pointer?
-                ctx.with_current_process_ref(self.process.pid.inner(), |p| {
-                    p.inbox.peek_current().is_some()
-                })
-                .unwrap_or(false)
+                let caller = self.process.pid.clone();
+                ctx.with_current_process_ref(&caller, |p| p.inbox.peek_current().is_some())
+                    .unwrap_or(false)
             } else {
                 false
             };
@@ -26903,7 +26999,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // the first message before raising (`wait.src`).
                 _ => {
                     if let Some(ctx) = self.proc_ctx.as_mut()
-                        && let Some(proc) = ctx.current_process_mut_or(self.process.pid.inner())
+                        && let Some(proc) = {
+                            let caller = self.process.pid.clone();
+                            ctx.current_process_mut_or(&caller)
+                        }
                     {
                         proc.inbox.reset_save();
                     }
@@ -26940,7 +27039,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let already_armed = self
                         .proc_ctx
                         .as_mut()
-                        .and_then(|ctx| ctx.current_process_or(self.process.pid.inner()))
+                        .and_then(|ctx| {
+                            let caller = self.process.pid.clone();
+                            ctx.current_process_or(&caller)
+                        })
                         .map(|p| p.receive_timer.is_some())
                         .unwrap_or(false);
                     if already_armed {
@@ -26975,7 +27077,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         self.alias_trace_receive_event("rcv-timeout", self.process.ip);
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
+            let caller_erl_pid = self.process.pid.clone();
             if let Some(proc) = ctx.current_process_mut_or(&caller_erl_pid) {
                 proc.inbox.reset_save();
             }
@@ -27490,9 +27592,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && closure.function.atom().as_str() == BP_RESUME_MARKER
         {
             if let Some(worker) = closure.env.first().and_then(|t| match t.view() {
-                ReprView::Pid(p) => Some(p.inner().clone()),
+                ReprView::Pid(p) => Some(p.clone()),
                 _ => None,
             }) && let Some(ctx) = self.proc_ctx.as_mut()
+                && worker.local_parts(ctx.table.identity_domain()).is_some()
             {
                 ctx.wakeups.push(Wake::plain(worker));
             }
@@ -29101,11 +29204,10 @@ fn call_function_inner<P: SchedulingPolicy>(
                 arity,
             })?;
 
-    let node = "nonode@nohost"
-        .parse::<erly_symbols::Atom>()
-        .expect("static node name is a valid atom");
-    let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
-    let pid = Pid::new(inner_pid);
+    let identity_domain = dreamvm_term::VmIdentityDomain::new();
+    let pid = identity_domain
+        .mint_pid(0, 0)
+        .expect("the standalone process pid satisfies OTP bounds");
 
     let mut process = ProcessImpl::<P>::new(pid);
     process.set_args(args);
@@ -29212,7 +29314,7 @@ enum DrainOutcome {
 /// message and return its `Ref`. Used to test whether a gen:call owner leaves its
 /// receive via the DOWN branch (consuming the DOWN as a message) without the
 /// `{alias,demonitor}` auto-deactivation running. Only called under the trace gate.
-fn extract_down_ref(term: &Term) -> Option<erly_symbols::Ref> {
+fn extract_down_ref(term: &Term) -> Option<dreamvm_term::Ref> {
     use dreamvm_term::ReprView;
     let ReprView::Tuple(elems) = term.view() else {
         return None;
@@ -29225,7 +29327,7 @@ fn extract_down_ref(term: &Term) -> Option<erly_symbols::Ref> {
         _ => return None,
     }
     if let ReprView::Ref(r) = elems[1].view() {
-        Some(r.inner().clone())
+        Some(r.clone())
     } else {
         None
     }
@@ -29265,7 +29367,7 @@ fn alias_trace_term_shape(term: &Term) -> String {
     }
 }
 
-fn extract_alias_reply_ref(term: &Term) -> Option<erly_symbols::Ref> {
+fn extract_alias_reply_ref(term: &Term) -> Option<dreamvm_term::Ref> {
     use dreamvm_term::ReprView;
     let ReprView::Tuple(elems) = term.view() else {
         return None;
@@ -29283,11 +29385,7 @@ fn extract_alias_reply_ref(term: &Term) -> Option<erly_symbols::Ref> {
         return None;
     }
     if let ReprView::Ref(r) = tail.view() {
-        // `dreamvm_term::Ref` is a transparent wrapper over the canonical
-        // `erly_symbols::Ref` (ADR 0004); `.inner()` is the same identity the
-        // `Signal::AliasMsg` alias carries, so stage/convert/consume key on the
-        // same ref.
-        Some(r.inner().clone())
+        Some(r.clone())
     } else {
         None
     }
@@ -29295,7 +29393,7 @@ fn extract_alias_reply_ref(term: &Term) -> Option<erly_symbols::Ref> {
 
 fn drain_signals(
     ctx: &mut ProcessBifCtx<'_>,
-    caller_erl_pid: &erly_symbols::Pid,
+    caller_erl_pid: &dreamvm_term::Pid,
 ) -> Result<(), InterpError> {
     // Combined ingest + signal check: folds cross-scheduler staged entries
     // into the inbox AND reports whether any signals need draining, all in
@@ -29343,7 +29441,7 @@ fn drain_signals(
         // receiver-side event AFTER the slot settles (with the post-fold
         // save_ptr / mailbox length). `(ref, converted)`; only built while the
         // trace gate is on.
-        let mut alias_trace_capture: Option<(erly_symbols::Ref, bool)> = None;
+        let mut alias_trace_capture: Option<(dreamvm_term::Ref, bool)> = None;
         let mut deferred_yield_reductions = None;
 
         let outcome = match signal {
@@ -29425,15 +29523,15 @@ fn drain_signals(
                 let ignored = if link_exit {
                     let unlinking = proc
                         .rare_opt()
-                        .is_some_and(|r| r.links_unlinking.contains_key(from.inner()));
-                    let had_link = proc.rare_mut().links.remove(from.inner());
-                    link_prio = proc.rare_mut().priority_links.remove(from.inner());
+                        .is_some_and(|r| r.links_unlinking.contains_key(&from));
+                    let had_link = proc.rare_mut().links.remove(&from);
+                    link_prio = proc.rare_mut().priority_links.remove(&from);
                     if !had_link || unlinking {
                         // Stale or severed link: the signal has no effect. The
                         // peer is now dead, so no UnlinkAck will ever arrive;
                         // drop the in-flight unlink bookkeeping too.
                         if let Some(r) = proc.rare_opt_mut() {
-                            r.links_unlinking.remove(from.inner());
+                            r.links_unlinking.remove(&from);
                         }
                         true
                     } else {
@@ -29703,22 +29801,32 @@ fn drain_signals(
                     // before converting THIS message. A `demonitor` (gen:call) or
                     // `explicit_unalias` alias is left untouched here -- their reply
                     // is delivered without deactivating the alias.
-                    let reply_demonitor_target = ctx
+                    let reply_demonitor = ctx
                         .current_process_or(caller_erl_pid)
                         .and_then(|proc| proc.rare_opt())
-                        .filter(|r| {
-                            matches!(
-                                r.alias_monitors_out.get(&alias),
-                                Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor)
-                            )
-                        })
-                        .and_then(|r| r.monitors_out.get(&alias).cloned());
-                    if let Some(target) = reply_demonitor_target {
+                        .and_then(|r| {
+                            r.alias_monitors_out
+                                .iter()
+                                .find(|(candidate, mode)| {
+                                    *candidate == &alias
+                                        && matches!(
+                                            mode,
+                                            dreamvm_process::AliasMonitorMode::ReplyDemonitor
+                                        )
+                                })
+                                .and_then(|(candidate, _)| {
+                                    r.monitors_out
+                                        .get(candidate)
+                                        .cloned()
+                                        .map(|target| (candidate.clone(), target))
+                                })
+                        });
+                    if let Some((alias_ref, target)) = reply_demonitor {
                         ctx.table.remove_alias(&alias);
                         ctx.table.demonitor(
                             caller_erl_pid,
                             &target,
-                            &dreamvm_process::MonitorRef(alias.clone()),
+                            &dreamvm_process::MonitorRef(alias_ref),
                             false,
                         );
                     }
@@ -29742,8 +29850,7 @@ fn drain_signals(
             }
             Signal::Monitor { ref_id, by } => {
                 if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    let observer_erl_pid = by.inner().clone();
-                    proc.rare_mut().monitors_in.insert(ref_id, observer_erl_pid);
+                    proc.rare_mut().monitors_in.insert(ref_id, by);
                 }
                 DrainOutcome::Discard
             }
@@ -29762,8 +29869,7 @@ fn drain_signals(
             }
             Signal::Link { from } => {
                 if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    let from_erl_pid = from.inner().clone();
-                    proc.rare_mut().links.insert(from_erl_pid);
+                    proc.rare_mut().links.insert(from);
                 }
                 DrainOutcome::Discard
             }
@@ -29779,7 +29885,6 @@ fn drain_signals(
                 //
                 // The `from` process keeps the link live on its side until the ack
                 // arrives; an exit during the window still propagates.
-                let from_erl_pid = from.inner().clone();
                 let self_pid_for_ack: Option<dreamvm_term::Pid> = ctx
                     .current_process_or(caller_erl_pid)
                     .map(|p| p.pid.clone());
@@ -29790,11 +29895,11 @@ fn drain_signals(
                     // OTP: `if (llnk && !((ErtsILink *) llnk)->unlinking)`.
                     let initiator_unlinking_back = proc
                         .rare_opt()
-                        .is_some_and(|r| r.links_unlinking.contains_key(&from_erl_pid));
+                        .is_some_and(|r| r.links_unlinking.contains_key(&from));
                     if !initiator_unlinking_back {
-                        proc.rare_mut().links.remove(&from_erl_pid);
+                        proc.rare_mut().links.remove(&from);
                         // Clear any EEP-76 priority-link mark with the link.
-                        proc.rare_mut().priority_links.remove(&from_erl_pid);
+                        proc.rare_mut().priority_links.remove(&from);
                     }
                 }
                 // Send the ack back to `from` (the original unlink initiator).
@@ -29809,10 +29914,10 @@ fn drain_signals(
                 // cross-scheduler seam first; at N=1 (or a self-owned initiator)
                 // this falls through to the local path.
                 if let Some(self_pid) = self_pid_for_ack.clone()
-                    && !ctx.table.home_is_local(&from_erl_pid)
+                    && !ctx.table.home_is_local(&from)
                     && ctx.table.try_route_cross_sched(
                         dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
-                            target: dreamvm_term::Pid::new(from_erl_pid.clone()),
+                            target: from.clone(),
                             from: self_pid,
                             id,
                         },
@@ -29820,9 +29925,9 @@ fn drain_signals(
                 {
                     // Routed to the initiator's home scheduler; nothing more here.
                 } else if let Some(self_pid) = self_pid_for_ack
-                    && ctx.table.is_alive(&from_erl_pid)
+                    && ctx.table.is_alive(&from)
                 {
-                    let needs_wake = if let Some(from_proc) = ctx.table.get_mut(&from_erl_pid) {
+                    let needs_wake = if let Some(from_proc) = ctx.table.get_mut(&from) {
                         from_proc.push_signal(Signal::UnlinkAck { from: self_pid, id });
                         from_proc.status == dreamvm_process::ProcessStatus::Waiting
                     } else {
@@ -29838,7 +29943,7 @@ fn drain_signals(
                     // instead so the drain sees a Waiting receiver and
                     // performs the flip + pool.wake atomically.
                     if needs_wake {
-                        ctx.signal_wakeups.push(from_erl_pid);
+                        ctx.signal_wakeups.push(from);
                     }
                 }
                 DrainOutcome::Discard
@@ -29855,18 +29960,17 @@ fn drain_signals(
                 // A stale ack (id mismatch or no pending entry) is silently discarded.
                 // This guards against replays: e.g. the unlinker linked again after
                 // receiving the ack, so the old ack must not remove the new link.
-                let from_erl_pid = from.inner().clone();
                 if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
                     let pending_id = proc
                         .rare_opt()
-                        .and_then(|r| r.links_unlinking.get(&from_erl_pid).copied());
+                        .and_then(|r| r.links_unlinking.get(&from).copied());
                     if pending_id == Some(id) {
-                        proc.rare_mut().links.remove(&from_erl_pid);
+                        proc.rare_mut().links.remove(&from);
                         if let Some(r) = proc.rare_opt_mut() {
-                            r.links_unlinking.remove(&from_erl_pid);
+                            r.links_unlinking.remove(&from);
                         }
                         // Clear any EEP-76 priority-link mark with the link.
-                        proc.rare_mut().priority_links.remove(&from_erl_pid);
+                        proc.rare_mut().priority_links.remove(&from);
                     }
                     // Else: stale ack (id mismatch or no pending entry); discard.
                 }
@@ -29878,7 +29982,7 @@ fn drain_signals(
                 // signal carries no reply reference at the dist level (the
                 // NIL ref from `dist.c:2882`), so no ack is generated here.
                 if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    proc.group_leader = Some(new_leader.into_inner());
+                    proc.group_leader = Some(new_leader);
                 }
                 DrainOutcome::Discard
             }
@@ -31560,17 +31664,6 @@ fn serve_introspect_items(
 /// and so must route through the introspection signal": shared by the
 /// single-key cross-process intercept and the [`serve_introspect_key_list`]
 /// list-form serve point, so the two paths classify keys identically.
-/// Mint a fresh correlation ref for a cross-process introspection request (the
-/// same 3-word shape as `erlang:make_ref/0`). Used as both the parked request's
-/// `req_ref` and the requester-side `introspect_reply_waiters` slot key.
-fn mint_introspect_ref(self_pid: &Pid) -> dreamvm_term::Ref {
-    let counter = dreamvm_term::next_ref_counter();
-    let words = dreamvm_term::ref_counter_words(counter);
-    let node = self_pid.inner().node().clone();
-    let r = erly_symbols::Ref::new(node, 0, &words).expect("3-word ids array is a valid ref");
-    dreamvm_term::Ref::new(r)
-}
-
 /// Queue one old-code frame scan on the target's current owning scheduler.
 ///
 /// A co-resident target gets the existing in-table poll-cell request. A sibling
@@ -31582,13 +31675,18 @@ fn mint_introspect_ref(self_pid: &Pid) -> dreamvm_term::Ref {
 fn queue_check_process_code_request(
     ctx: &mut ProcessBifCtx<'_>,
     requester: &Pid,
-    target: &erly_symbols::Pid,
+    target: &Pid,
     req_ref: &dreamvm_term::Ref,
     module: &Term,
     reply: &dreamvm_resources::cross_sched::IntrospectReply,
 ) -> bool {
     use dreamvm_resources::cross_sched::{CrossSchedSignal, IntrospectItems};
-
+    let Some(_) = requester.local_parts(ctx.table.identity_domain()) else {
+        return false;
+    };
+    let Some(_) = target.local_parts(ctx.table.identity_domain()) else {
+        return false;
+    };
     let make_local_request = || dreamvm_process::PendingIntrospect {
         requester: requester.clone(),
         req_ref: req_ref.clone(),
@@ -31607,18 +31705,18 @@ fn queue_check_process_code_request(
         return false;
     }
 
-    let Some(requester_process) = ctx.table.get_mut(requester.inner()) else {
+    let Some(requester_process) = ctx.table.get_mut(requester) else {
         return false;
     };
     requester_process
         .rare_mut()
         .introspect_reply_waiters
-        .insert(req_ref.inner().clone(), reply.routed_waiter_slot());
+        .insert(req_ref.clone(), reply.routed_waiter_slot());
 
     let routed = ctx
         .table
         .try_route_cross_sched(CrossSchedSignal::CheckProcessCode {
-            target: dreamvm_term::Pid::new(target.clone()),
+            target: target.clone(),
             requester: requester.clone(),
             req_ref: req_ref.clone(),
             module: dreamvm_term::OffHeapTerm::detach(module),
@@ -31631,10 +31729,10 @@ fn queue_check_process_code_request(
     // resident here after the first local admission attempt. Remove the routed
     // waiter before retrying the local path so exactly one transport owns the
     // correlation ref.
-    if let Some(requester_process) = ctx.table.get_mut(requester.inner())
+    if let Some(requester_process) = ctx.table.get_mut(requester)
         && let Some(rare) = requester_process.rare_opt_mut()
     {
-        rare.introspect_reply_waiters.remove(req_ref.inner());
+        rare.introspect_reply_waiters.remove(req_ref);
     }
     if ctx
         .table
@@ -32610,7 +32708,7 @@ mod tests {
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.current_process = Some(CurrentProcessSlot {
             pid: &caller,
-            key: caller_key,
+            key: &caller_key,
         });
 
         assert_eq!(process_jit_current_pid(&ctx), Some(&caller));
@@ -33469,7 +33567,9 @@ mod tests {
 
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = process_table
+            .resident_pid(&caller_erl_pid)
+            .expect("spawned caller must remain resident");
 
         let process_bif_table = ProcessBifTable::new();
         let init_args = InitArgs::new();
@@ -33810,6 +33910,9 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl = process_table.spawn(SpawnOpts::default());
+        let caller = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
         let idx = process_bif_table
             .lookup(
@@ -33855,27 +33958,27 @@ mod tests {
             ))
         };
 
-        let mut full = Process::new(Pid::new(caller_erl.clone()));
+        let mut full = Process::new(caller.clone());
         assert!(call(&mut full, 100));
         assert_eq!(4000 - full.fcalls, 4001, "descriptor + 100% body charge");
 
-        let mut split = Process::new(Pid::new(caller_erl.clone()));
+        let mut split = Process::new(caller.clone());
         assert!(!call(&mut split, 90));
         assert!(call(&mut split, 10));
         assert_eq!(4000 - split.fcalls, 4002);
 
-        let mut quarters = Process::new(Pid::new(caller_erl.clone()));
+        let mut quarters = Process::new(caller.clone());
         assert!(!call(&mut quarters, 25));
         assert!(!call(&mut quarters, 25));
         assert!(!call(&mut quarters, 25));
         assert!(call(&mut quarters, 25));
         assert_eq!(4000 - quarters.fcalls, 4004);
 
-        let mut minimum = Process::new(Pid::new(caller_erl.clone()));
+        let mut minimum = Process::new(caller.clone());
         assert!(!call(&mut minimum, 1));
         assert_eq!(4000 - minimum.fcalls, 41);
 
-        let mut clamped = Process::new(Pid::new(caller_erl.clone()));
+        let mut clamped = Process::new(caller.clone());
         assert!(!call(&mut clamped, 0));
         assert_eq!(4000 - clamped.fcalls, 41, "release OTP clamps low to 1%");
         assert!(call(&mut clamped, 101));
@@ -33892,7 +33995,7 @@ mod tests {
                 1,
             )
             .expect("fallible Rustler Env NIF registration");
-        let mut fallible = Process::new(Pid::new(caller_erl.clone()));
+        let mut fallible = Process::new(caller);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         assert!(!returned_bool(dispatch_process_bif_with_args(
             fallible_idx,
@@ -33994,7 +34097,10 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let pre_activation_caller = process_table.spawn(SpawnOpts::default());
-        let mut pre_activation = Process::new(Pid::new(pre_activation_caller));
+        let pre_activation_caller = process_table
+            .resident_pid(&pre_activation_caller)
+            .expect("spawned caller must remain resident");
+        let mut pre_activation = Process::new(pre_activation_caller);
         pre_activation.dispatch_module = Some(Arc::clone(&module));
         pre_activation.x_regs[0] = Term::int(1);
         pre_activation.ip = module
@@ -34054,7 +34160,10 @@ mod tests {
             attach_test_native_resources(&mut server, &module)
         };
         let caller = process_table.spawn(SpawnOpts::default());
-        let mut process = Process::new(Pid::new(caller));
+        let caller = process_table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
+        let mut process = Process::new(caller);
         // Mirror Scheduler::run_one's first-slot ownership handoff. The
         // dispatcher must retain this exact Arc so code-server generation
         // attachments remain distinguishable after an upgrade.
@@ -34067,7 +34176,7 @@ mod tests {
             .expect("local_consume/1 entry label");
         let starting_reductions = process.fcalls;
 
-        let expected_local_node = process_table.local_node().clone();
+        let expected_identity_domain = process_table.identity_domain().clone();
         take_loaded_resource_route_observation();
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&code_server));
@@ -34083,7 +34192,13 @@ mod tests {
         let observed = take_loaded_resource_route_observation()
             .expect("the real local NIF body must see its loaded-resource capability");
         assert!(Arc::ptr_eq(observed.resources(), &expected_resources));
-        assert_eq!(observed.local_node(), &expected_local_node);
+        assert!(
+            observed
+                .mint_magic_ref(dreamvm_term::magic_ref_counter_words(1))
+                .expect("test magic-ref words")
+                .local_parts(&expected_identity_domain)
+                .is_some()
+        );
 
         match result.view() {
             ReprView::Tuple(fields) if fields.len() == 2 => {
@@ -34188,7 +34303,10 @@ mod tests {
         drop(ctx);
 
         let old_caller = process_table.spawn(SpawnOpts::default());
-        let mut old_process = Process::new(Pid::new(old_caller));
+        let old_caller = process_table
+            .resident_pid(&old_caller)
+            .expect("spawned caller must remain resident");
+        let mut old_process = Process::new(old_caller);
         old_process.dispatch_module = Some(Arc::clone(&module));
         old_process.x_regs[0] = Term::int(1);
         old_process.ip = module
@@ -34277,8 +34395,11 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
-        let expected_local_node = process_table.local_node().clone();
-        let mut process = Process::new(Pid::new(caller));
+        let expected_identity_domain = process_table.identity_domain().clone();
+        let caller = process_table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
+        let mut process = Process::new(caller);
         process.dispatch_module = Some(Arc::clone(&driver));
         process.x_regs[0] = Term::int(1);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -34300,7 +34421,13 @@ mod tests {
         let observed =
             take_loaded_resource_route_observation().expect("shared MFA body resource capability");
         assert!(Arc::ptr_eq(observed.resources(), &expected_resources));
-        assert_eq!(observed.local_node(), &expected_local_node);
+        assert!(
+            observed
+                .mint_magic_ref(dreamvm_term::magic_ref_counter_words(2))
+                .expect("test magic-ref words")
+                .local_parts(&expected_identity_domain)
+                .is_some()
+        );
     }
 
     /// Process-BIF wrapper policy marks only the exact Rustler-authored owner;
@@ -34495,7 +34622,10 @@ mod tests {
         );
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let pid = process_table.spawn(SpawnOpts::default());
-        let mut process = Process::new(Pid::new(pid));
+        let pid = process_table
+            .resident_pid(&pid)
+            .expect("spawned process must remain resident");
+        let mut process = Process::new(pid);
         process.bif_table = Some(Arc::new(bif_table.clone()));
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&server));
@@ -34694,12 +34824,12 @@ mod tests {
         // code may synchronously enter another DREAM VM on the same thread.
         // VM 1's exact capability must neither activate VM 2 nor become VM 2's
         // resource route merely because the BEAM module name matches.
-        let local_node = ctx.table.local_node().clone();
+        let identity_domain = ctx.table.identity_domain().clone();
         let foreign_unready = dreamvm_resources::with_loaded_resource_call(
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
                 Arc::clone(&target_resources),
-                local_node.clone(),
+                identity_domain.clone(),
             )),
             || process.apply_fun_inner(&normal_fun, &[], Some(&mut ctx)),
         )
@@ -34733,7 +34863,7 @@ mod tests {
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
                 Arc::clone(&target_resources),
-                local_node,
+                identity_domain,
             )),
             || process.apply_fun_inner(&normal_fun, &[], Some(&mut ctx)),
         )
@@ -34852,7 +34982,10 @@ mod tests {
         );
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let pid = process_table.spawn(SpawnOpts::default());
-        let mut process = Process::new(Pid::new(pid));
+        let pid = process_table
+            .resident_pid(&pid)
+            .expect("spawned process must remain resident");
+        let mut process = Process::new(pid);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.module_table = Some(Arc::new(std::collections::HashMap::from([(
             target_name,
@@ -34950,8 +35083,11 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
-        let expected_local_node = process_table.local_node().clone();
-        let mut process = Process::new(Pid::new(caller));
+        let expected_identity_domain = process_table.identity_domain().clone();
+        let caller = process_table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
+        let mut process = Process::new(caller);
         process.bif_table = Some(Arc::clone(&bif_table));
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&code_server));
@@ -34988,7 +35124,13 @@ mod tests {
             observed_current.resources(),
             &current_resources,
         ));
-        assert_eq!(observed_current.local_node(), &expected_local_node);
+        assert!(
+            observed_current
+                .mint_magic_ref(dreamvm_term::magic_ref_counter_words(3))
+                .expect("test magic-ref words")
+                .local_parts(&expected_identity_domain)
+                .is_some()
+        );
 
         // The transition moved the resource-bearing generation to old. A true
         // local NIF interception keeps exact old authority, but a fresh
@@ -35045,7 +35187,7 @@ mod tests {
         let outer_capability = dreamvm_resources::LoadedResourceCallCapability::new(
             __DREAM_RUSTLER_MODULE,
             Arc::clone(&current_resources),
-            expected_local_node.clone(),
+            expected_identity_domain.clone(),
         );
         dreamvm_resources::with_loaded_resource_call(Some(outer_capability), || {
             for (idx, module) in [
@@ -35104,7 +35246,7 @@ mod tests {
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
                 Arc::clone(&current_resources),
-                expected_local_node.clone(),
+                expected_identity_domain.clone(),
             )),
             || process.apply_fun_inner(&same_target_fun, &[Term::int(1)], Some(&mut ctx)),
         );
@@ -35145,7 +35287,7 @@ mod tests {
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
                 Arc::clone(&current_resources),
-                ctx.table.local_node().clone(),
+                ctx.table.identity_domain().clone(),
             )),
             || process.apply_fun_inner(&same_target_fun, &[Term::int(1)], Some(&mut ctx)),
         );
@@ -35168,7 +35310,7 @@ mod tests {
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
                 Arc::clone(&current_resources),
-                expected_local_node,
+                expected_identity_domain,
             )),
             || process.apply_fun_inner(&cross_target_fun, &[], Some(&mut ctx)),
         );
@@ -35295,8 +35437,11 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
-        let local_node = process_table.local_node().clone();
-        let mut process = Process::new(Pid::new(caller));
+        let identity_domain = process_table.identity_domain().clone();
+        let caller = process_table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
+        let mut process = Process::new(caller);
         process.bif_table = Some(Arc::clone(&bif_table));
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&first_server));
@@ -35367,7 +35512,7 @@ mod tests {
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
                 Arc::clone(&first_resources),
-                local_node.clone(),
+                identity_domain.clone(),
             )),
             || process.apply_fun_inner(&read_fun, std::slice::from_ref(&old_term), Some(&mut ctx)),
         )
@@ -35449,7 +35594,10 @@ mod tests {
         // is contained by the generated Rustler NIF boundary.
         let mut second_process_table = ProcessTable::new(Arc::clone(&second_atom_table));
         let second_caller = second_process_table.spawn(SpawnOpts::default());
-        let mut second_process = Process::new(Pid::new(second_caller));
+        let second_caller = second_process_table
+            .resident_pid(&second_caller)
+            .expect("spawned caller must remain resident");
+        let mut second_process = Process::new(second_caller);
         second_process.bif_table = Some(Arc::clone(&bif_table));
         let mut second_ctx = ProcessBifCtx::for_test(
             &mut second_process_table,
@@ -35632,6 +35780,12 @@ mod tests {
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl = process_table.spawn(SpawnOpts::default());
         let target_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
+        let target_pid = process_table
+            .resident_pid(&target_erl)
+            .expect("spawned target must remain resident");
         let process_bif_table = ProcessBifTable::new();
 
         let idx = process_bif_table
@@ -35643,9 +35797,9 @@ mod tests {
             "the table must report the Env pole so the dispatch site routes it to dispatch_env"
         );
 
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid);
         let message = args_list_from_slice(&(0..7).map(Term::int).collect::<Vec<_>>());
-        let args = [Term::pid(Pid::new(target_erl.clone())), message];
+        let args = [Term::pid(target_pid), message];
         let fcalls_before = process.fcalls;
 
         let (outcome, mailbox_len) = {
@@ -35742,13 +35896,19 @@ mod tests {
         let caller = process_table.spawn(SpawnOpts::default());
         let group_leader = process_table.spawn(SpawnOpts::default());
         let logger = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
+        let logger_pid = process_table
+            .resident_pid(&logger)
+            .expect("spawned logger must remain resident");
         process_table
             .get_mut(&caller)
             .expect("caller alive")
             .group_leader = Some(group_leader.clone());
         let logger_name = atom_table.intern("logger").expect("intern logger");
         process_table
-            .register_name(logger_name, logger.clone())
+            .register_name(logger_name, logger_pid)
             .expect("register logger");
 
         let process_bif_table = ProcessBifTable::new();
@@ -35756,7 +35916,7 @@ mod tests {
             .lookup("prim_file", "list_dir", 1)
             .expect("prim_file:list_dir/1 Env registration");
         assert_eq!(process_bif_table.kind(idx), Some(ProcessBifKind::Env));
-        let mut process = Process::new(Pid::new(caller.clone()));
+        let mut process = Process::new(caller_pid);
         let path = Term::binary(dir.path().as_os_str().as_bytes().to_vec());
         let outcome = {
             let mut ctx =
@@ -35794,11 +35954,9 @@ mod tests {
         assert!(matches!(tail.view(), ReprView::Nil));
         assert!(matches!(raw.view(), ReprView::Binary(bytes) if bytes == raw_name));
 
+        assert!(matches!(map_value(&event[4], "pid").view(), ReprView::Pid(pid) if pid == &caller));
         assert!(
-            matches!(map_value(&event[4], "pid").view(), ReprView::Pid(pid) if pid.inner() == &caller)
-        );
-        assert!(
-            matches!(map_value(&event[4], "gl").view(), ReprView::Pid(pid) if pid.inner() == &group_leader)
+            matches!(map_value(&event[4], "gl").view(), ReprView::Pid(pid) if pid == &group_leader)
         );
         assert!(matches!(map_value(&event[4], "time").view(), ReprView::Int(n) if n > 0));
         let legacy = map_value(&event[4], "error_logger");
@@ -35815,11 +35973,14 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
         let idx = process_bif_table
             .lookup("dreamvm_test", "process_echo", 1)
             .expect("a #[bif(wants_process)] must register into the process-BIF table");
-        let mut process = Process::new(Pid::new(caller));
+        let mut process = Process::new(caller_pid);
         let argument = args_list_from_slice(&(0..11).map(Term::int).collect::<Vec<_>>());
         let fcalls_before = process.fcalls;
 
@@ -35854,8 +36015,14 @@ mod tests {
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl = process_table.spawn(SpawnOpts::default());
         let target_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
+        let target_pid = process_table
+            .resident_pid(&target_erl)
+            .expect("spawned target must remain resident");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid.clone());
 
         // Env borrows `process` + `ctx` (which borrows the table); collect the
         // verb results inside the borrow scope, then assert on the table after.
@@ -35875,19 +36042,19 @@ mod tests {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid.clone());
             let self_pid = env.self_pid();
             let first_ref = env.make_ref();
             let second_ref = env.make_ref();
-            let linked = env.link(&target_erl);
-            let mref = env.monitor(&target_erl);
+            let linked = env.link(&target_pid);
+            let mref = env.monitor(&target_pid);
             let latin1 = env
                 .intern_atom_latin1(&[0xe9])
                 .expect("Latin-1 atom must be admitted");
             let existing = env.existing_atom_latin1(&[0xe9]);
-            let canonical = env.canonical_local_pid(&caller_erl);
-            let remote_local = env.canonical_local_pid(&remote);
-            let alive = env.is_process_alive(&target_erl);
+            let canonical = env.canonical_local_pid(&caller_pid);
+            let remote_local = env.canonical_local_pid(&Pid::external(remote));
+            let alive = env.is_process_alive(&target_pid);
             (
                 self_pid,
                 first_ref,
@@ -35904,7 +36071,7 @@ mod tests {
 
         assert_eq!(self_pid, caller_erl, "self_pid must report the caller pid");
         assert_eq!(
-            first_ref.node(),
+            first_ref.node_atom(),
             process_table.local_node(),
             "env.make_ref must use the calling VM's canonical local identity"
         );
@@ -35916,7 +36083,7 @@ mod tests {
         assert_eq!(first_ref.ids().len(), 3, "ordinary refs use three id words");
         assert_eq!(latin1.as_str(), "é");
         assert_eq!(existing.as_ref(), Some(&latin1));
-        assert_eq!(canonical.as_ref(), Some(&caller_erl));
+        assert_eq!(canonical.as_ref(), Some(&caller_pid));
         assert_eq!(remote_local, None, "remote pids are not local capabilities");
         assert!(alive, "the live target must be observed as alive");
         assert!(linked, "env.link must establish the link");
@@ -35957,26 +36124,32 @@ mod tests {
         let caller_erl = process_table.spawn(SpawnOpts::default());
         let target_erl = process_table.spawn(SpawnOpts::default());
         let dead_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
+        let target_pid = process_table
+            .resident_pid(&target_erl)
+            .expect("spawned target must remain resident");
+        let dead_pid = process_table
+            .resident_pid(&dead_erl)
+            .expect("spawned target must remain resident");
         process_table.exit_process(&dead_erl, ExitReason::Normal);
         let registered_idx = atom_table.intern("env_send_registered").expect("intern");
         process_table
-            .register_name(registered_idx.clone(), target_erl.clone())
+            .register_name(registered_idx.clone(), target_pid.clone())
             .expect("register");
         let unregistered_idx = atom_table.intern("env_send_nobody_home").expect("intern");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid.clone());
 
         let (to_unregistered, to_registered, to_dead) = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid.clone());
             let to_unregistered = env.send(&Term::atom_indexed(unregistered_idx), Term::int(1));
             let to_registered = env.send(&Term::atom_indexed(registered_idx.clone()), Term::int(2));
-            let to_dead = env.send(
-                &Term::pid(dreamvm_term::Pid::new(dead_erl.clone())),
-                Term::int(3),
-            );
+            let to_dead = env.send(&Term::pid(dead_pid), Term::int(3));
             (to_unregistered, to_registered, to_dead)
         };
 
@@ -35995,7 +36168,7 @@ mod tests {
         assert!(
             matches!(
                 process_table.whereis_name(&registered_idx),
-                Some(RegName::Pid(p)) if p == target_erl
+                Some(RegName::Pid(p)) if p == target_pid
             ),
             "the registration must survive the sends"
         );
@@ -36015,8 +36188,14 @@ mod tests {
         let caller_erl = process_table.spawn(SpawnOpts::default());
         let receiver_erl = process_table.spawn(SpawnOpts::default());
         let tracer_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
+        let receiver_pid = process_table
+            .resident_pid(&receiver_erl)
+            .expect("spawned receiver must remain resident");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid.clone());
 
         // Arm the caller's token (label 42, send flag on) on the TABLE entry:
         // both `deliver_send` and the emit read `table.get(caller).flags`.
@@ -36033,12 +36212,11 @@ mod tests {
         let prev_tracer =
             dreamvm_bif_erlang::seq_trace::set_system_seq_tracer(Some(tracer_erl.clone()));
 
-        let to = Term::pid(dreamvm_term::Pid::new(receiver_erl.clone()));
+        let to = Term::pid(receiver_pid);
         {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
             env.send(&to, Term::int(99)).expect("env.send delivers");
         }
 
@@ -36103,7 +36281,7 @@ mod tests {
         let mut receiver_table = ProcessTable::with_arc_pid_gen_in_domain(
             process_table.arc_pid_gen(),
             std::sync::Arc::clone(&atom_table),
-            process_table.local_pid_domain(),
+            process_table.identity_domain().clone(),
         );
         let receiver = receiver_table.spawn(SpawnOpts::default());
         // A process may trace to the receiver itself. This is the case that
@@ -36112,9 +36290,10 @@ mod tests {
         // directly observable in one mailbox.
         let process_tracer = receiver.clone();
         let sequence_tracer = process_table.spawn(SpawnOpts::default());
-        let directory = std::sync::Arc::new(InboxDirectory::new());
+        let directory =
+            std::sync::Arc::new(InboxDirectory::new(process_table.identity_domain().clone()));
         directory.set(
-            receiver.clone(),
+            &receiver,
             1,
             receiver_table
                 .get(&receiver)
@@ -36132,7 +36311,13 @@ mod tests {
         );
         process_table.install_inbox_directory(directory);
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller.clone()));
+        let caller_pid = process_table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
+        let receiver_pid = receiver_table
+            .resident_pid(&receiver)
+            .expect("spawned receiver must remain resident");
+        let mut process = Process::new(caller_pid.clone());
         let token = SeqTraceToken {
             label: Term::int(42),
             serial_prev: 6,
@@ -36152,14 +36337,15 @@ mod tests {
         let delivered = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller.clone());
-            env.nif_send(&receiver, Term::int(99))
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid.clone());
+            env.nif_send(&receiver_pid, Term::int(99))
         };
         assert!(delivered);
         assert!(
             matches!(
                 b_rx.drain().as_slice(),
-                [CrossSchedSignal::Wake { target }] if target.inner() == &receiver
+                [CrossSchedSignal::Wake { target }] if target == &receiver_pid
             ),
             "the reserved trace and payload share one sibling wake"
         );
@@ -36214,18 +36400,28 @@ mod tests {
         let caller = table.spawn(SpawnOpts::default());
         let target = table.spawn(SpawnOpts::default());
         let tracer = table.spawn(SpawnOpts::default());
+        let caller_pid = table
+            .resident_pid(&caller)
+            .expect("spawned caller must remain resident");
+        let target_pid = table
+            .resident_pid(&target)
+            .expect("spawned target must remain resident");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller.clone()));
+        let mut process = Process::new(caller_pid.clone());
         {
             let caller_process = table.get_mut(&caller).unwrap();
             caller_process.flags.trace_flags = TRACE_SEND;
             caller_process.flags.tracer = Some(tracer.clone());
         }
 
-        let ghost = erly_symbols::Pid::new(table.local_node().clone(), 99_999, 0, 0);
+        let ghost = table
+            .identity_domain()
+            .mint_pid(99_999, 0)
+            .expect("valid unallocated local pid");
         {
             let mut ctx = ProcessBifCtx::for_test(&mut table, &process_bif_table, &atom_table);
-            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller.clone());
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid.clone());
             assert!(!env.nif_send(&ghost, Term::int(1)));
         }
         assert!(table.get(&tracer).unwrap().inbox.message_is_empty());
@@ -36236,8 +36432,8 @@ mod tests {
             .transition_to_exiting(ExitStatusReason { is_normal: true });
         {
             let mut ctx = ProcessBifCtx::for_test(&mut table, &process_bif_table, &atom_table);
-            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller.clone());
-            assert!(!env.nif_send(&target, Term::int(2)));
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
+            assert!(!env.nif_send(&target_pid, Term::int(2)));
         }
         assert!(
             table.get(&tracer).unwrap().inbox.message_is_empty(),
@@ -36257,14 +36453,17 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid.clone());
 
         // The local node is `nonode@nohost`; `worker@host` is remote.
         let remote_node = erly_symbols::Atom::from_utf8(b"worker@host").unwrap();
         let name = erly_symbols::Atom::from_utf8(b"planner").unwrap();
         let name_node = Term::tuple2(Term::atom(name), Term::atom(remote_node.clone()));
-        let remote_pid = Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+        let remote_pid = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
             remote_node.clone(),
             3,
             0,
@@ -36274,8 +36473,7 @@ mod tests {
         {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
             env.send(&name_node, Term::int(1))
                 .expect("remote `{Name, Node}` send is accepted");
             env.send(&remote_pid, Term::int(2))
@@ -36309,8 +36507,11 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid.clone());
 
         let planner = erly_symbols::Atom::from_utf8(b"planner").unwrap();
         let local_node = process_table.local_node().as_str().to_owned();
@@ -36327,8 +36528,7 @@ mod tests {
         let (non_tuple_err, local_err, remote_err) = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
             (
                 env.monitor_name(&not_a_tuple).is_err(),
                 env.monitor_name(&local_target).is_err(),
@@ -36357,21 +36557,23 @@ mod tests {
         // Seed the VM node pool (what `erlang:nodes(connected)` reads); nextest's
         // process-per-test isolation keeps this global from leaking across tests.
         dreamvm_bif_erlang::lifecycle::update_node_pool(
-            vec![("worker@host".to_owned(), 1)],
-            vec![("hidden@host".to_owned(), 2)],
+            vec![("worker@host".to_owned(), 1, 11)],
+            vec![("hidden@host".to_owned(), 2, 12)],
         );
 
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid.clone());
 
         let snapshot = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
             env.monitor_nodes()
         };
 
@@ -36404,14 +36606,16 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller_erl.clone()));
+        let mut process = Process::new(caller_pid.clone());
 
         {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
             env.trap_signal(dreamvm_bif_traits::Sig::Winch);
         }
 
@@ -36633,7 +36837,9 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = process_table
+            .resident_pid(&caller_erl_pid)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
         for (index, argument) in args.iter().enumerate() {
@@ -36685,6 +36891,132 @@ mod tests {
                 .expect("intercept")
                 .expect("updated cached term");
         assert_eq!(updated.as_int(), Some(99));
+    }
+
+    #[test]
+    fn init_get_configfd_classifies_artifact_identities_in_the_receiving_vm() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = process_table
+            .resident_pid(&caller_erl_pid)
+            .expect("spawned caller must remain resident");
+        let domain = process_table.identity_domain().clone();
+
+        let exact_pid = domain.mint_pid(17, 3).expect("exact-current pid");
+        let exact_ref = domain
+            .mint_ref([19, 0, 0])
+            .expect("exact-current reference");
+        let exact_erly_pid = exact_pid.to_erly();
+        let exact_erly_ref = exact_ref.to_erly();
+        let stale_creation = exact_erly_pid.creation().wrapping_add(1);
+        let stale_pid =
+            erly_symbols::Pid::new(exact_erly_pid.node().clone(), 23, 5, stale_creation);
+        let stale_ref =
+            erly_symbols::Ref::new(exact_erly_ref.node().clone(), stale_creation, &[29, 0, 0])
+                .expect("stale reference");
+        let foreign_node = erly_symbols::Atom::from_utf8(b"foreign@configfd.test").unwrap();
+        let foreign_pid = erly_symbols::Pid::new(foreign_node.clone(), 31, 7, 11);
+        let foreign_ref =
+            erly_symbols::Ref::new(foreign_node, 11, &[37, 0, 0]).expect("foreign reference");
+        let artifact = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Pid(exact_erly_pid),
+            erly_etf::Term::Reference(exact_erly_ref),
+            erly_etf::Term::Pid(stale_pid.clone()),
+            erly_etf::Term::Reference(stale_ref.clone()),
+            erly_etf::Term::Pid(foreign_pid.clone()),
+            erly_etf::Term::Reference(foreign_ref.clone()),
+        ]);
+        let init_args = InitArgs::new().with_config_descriptors([(8, artifact)]);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+        process.x_regs[0] = Term::int(8);
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.init_args = Some(Arc::new(init_args));
+
+        let found = dispatch_init(&mut process, &mut ctx, "get_configfd", 1)
+            .expect("intercept")
+            .expect("decode cached artifact");
+        let fields = found.as_tuple().expect("artifact tuple");
+
+        assert_eq!(
+            fields[0].as_pid().and_then(|pid| pid.local_parts(&domain)),
+            Some((17, 3)),
+            "an exact-current artifact pid recovers VM-local provenance"
+        );
+        assert_eq!(
+            fields[1]
+                .as_reference()
+                .and_then(|reference| reference.local_parts(&domain)),
+            Some([19, 0, 0].as_slice()),
+            "an exact-current artifact reference recovers VM-local provenance"
+        );
+        assert!(matches!(fields[2].view(), ReprView::Pid(pid)
+                if pid.local_parts(&domain).is_none() && pid.to_erly() == stale_pid));
+        assert!(matches!(fields[3].view(), ReprView::Ref(reference)
+                if reference.local_parts(&domain).is_none() && reference.to_erly() == stale_ref));
+        assert!(matches!(fields[4].view(), ReprView::Pid(pid)
+                if pid.local_parts(&domain).is_none() && pid.to_erly() == foreign_pid));
+        assert!(matches!(fields[5].view(), ReprView::Ref(reference)
+                if reference.local_parts(&domain).is_none() && reference.to_erly() == foreign_ref));
+    }
+
+    #[test]
+    fn init_set_configfd_preserves_vm_identity_and_resource_provenance() {
+        use dreamvm_term::resource::{ErasedResource, ResourceRef};
+        use std::any::Any;
+
+        struct ConfigResource;
+        impl ErasedResource for ConfigResource {
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn force_close(&self) {}
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(17, 3).expect("internal pid");
+        let reference = domain.mint_ref([19, 0, 0]).expect("internal ref");
+        let resource = ResourceRef::from_erased(Arc::new(ConfigResource), "test::ConfigResource");
+        let binary = Term::binary(vec![0xde, 0xad, 0xbe, 0xef]);
+        let config = Term::tuple(vec![
+            Term::pid(pid.clone()),
+            Term::reference(reference.clone()),
+            Term::resource(resource.clone()),
+            binary.clone(),
+        ]);
+        let init_args = InitArgs::new();
+
+        call_dispatch_init_with_args_and_init_args(
+            "set_configfd",
+            &[Term::int(7), config],
+            &init_args,
+        )
+        .expect("intercept")
+        .expect("set cached VM term");
+        let found =
+            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(7)], &init_args)
+                .expect("intercept")
+                .expect("get cached VM term");
+        let fields = found.as_tuple().expect("stored tuple");
+
+        assert_eq!(fields[0].as_pid(), Some(&pid));
+        assert!(fields[0].as_pid().expect("pid").is_internal());
+        assert_eq!(fields[1].as_reference(), Some(&reference));
+        assert!(fields[1].as_reference().expect("reference").is_internal());
+        assert!(
+            fields[2].as_resource().expect("resource").ptr_eq(&resource),
+            "configfd retention must preserve the resource allocation"
+        );
+        assert_eq!(fields[3], binary);
     }
 
     /// Walk a `[[char()]]` Term and convert to a `Vec<String>`.
@@ -36769,7 +37101,9 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = process_table
+            .resident_pid(&caller_erl_pid)
+            .expect("spawned caller must remain resident");
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
         let mut halt: Option<i32> = None;
@@ -37098,8 +37432,15 @@ mod tests {
 
     /// Make a test Pid.
     fn test_pid() -> Pid {
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        Pid::new(erly_symbols::Pid::new(node, 0, 0, 0))
+        dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(0, 0)
+            .expect("test pid")
+    }
+
+    fn resident_test_pid(table: &dreamvm_process::ProcessTable, pid: &Pid) -> Pid {
+        table
+            .resident_pid(pid)
+            .expect("spawned test process must remain resident")
     }
 
     /// Convenience: run call_function with all the wiring.
@@ -37110,6 +37451,41 @@ mod tests {
         let module = load_module(bytes, &atom_table, &bif_table);
         let func_atom = atom_table.intern(function).expect("intern must succeed");
         call_function(&module, func_atom, args, &bif_table)
+    }
+
+    /// Test-only single-process runner for fixtures that call an Env/process BIF.
+    ///
+    /// The public `call_function*` conveniences deliberately omit
+    /// `ProcessBifCtx`. This harness installs a process and table in one exact
+    /// VM domain so real BEAM such as `erlang:make_ref/0` exercises its
+    /// production `#[bif(wants_env = true)]` registration.
+    fn call_function_with_process_bifs_for_test(
+        module: &DreamModule,
+        function: AtomIndex,
+        args: &[Term],
+        bif_table: &BifTable,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<Term, InterpError> {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let arity = args.len() as u32;
+        let entry_ip = module.resolve_function(&function, arity).ok_or_else(|| {
+            InterpError::FunctionNotFound {
+                name: function,
+                arity,
+            }
+        })?;
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let mut process = Process::new(caller);
+        process.set_args(args);
+        process.ip = entry_ip;
+        let mut ctx =
+            ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table.as_ref());
+
+        dispatch_loop::<LatencyPolicy>(&mut process, module, bif_table, Some(&mut ctx), false)
     }
 
     // -----------------------------------------------------------------------
@@ -39062,10 +39438,7 @@ mod tests {
             .unwrap();
         let entry_ip = *module.label_offsets.get(&func_ir.entry).unwrap();
 
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
-        let pid = Pid::new(inner_pid);
-        let mut process = Process::new(pid);
+        let mut process = Process::new(test_pid());
         process.set_args(&[Term::from(5i64)]);
         process.ip = entry_ip;
 
@@ -39199,10 +39572,7 @@ mod tests {
             .expect("fact/1 must be in the factorial fixture");
         let entry_ip = *module.label_offsets.get(&func_ir.entry).unwrap();
 
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
-        let pid = Pid::new(inner_pid);
-        let mut process = Process::new(pid);
+        let mut process = Process::new(test_pid());
         process.set_args(&[Term::from(20i64)]);
         process.ip = entry_ip;
 
@@ -39846,7 +40216,9 @@ mod tests {
         // Process; bif_self_0 returns it.
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = process_table
+            .resident_pid(&caller_erl_pid)
+            .expect("spawned caller must remain resident");
 
         let bif_table = BifTable::new();
         let process_bif_table = ProcessBifTable::new();
@@ -43470,16 +43842,22 @@ mod tests {
     // sentinel and the receive falls through to the timeout arm.
     #[test]
     fn fixture_recv_marker_reserve_empty_queue_times_out() {
-        let atom_table = make_atom_table();
+        let atom_table = Arc::new(make_atom_table());
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("recv_marker_test");
         // Load must succeed (no IrError::UnsupportedOpcode for recv_marker_*).
-        let module = load_module(bytes, &atom_table, &bif_table);
+        let module = load_module(bytes, atom_table.as_ref(), &bif_table);
         let func_name = atom_table.intern("recv_with_timeout").unwrap();
         // Execution drives the recv_marker_reserve/_bind/_use sequence followed
         // by a `receive ... after 0 -> timeout end` over an empty mailbox. That
         // confirms the empty-marker path does not corrupt the receive scan.
-        let result = call_function(&module, func_name, &[], &bif_table);
+        let result = call_function_with_process_bifs_for_test(
+            &module,
+            func_name,
+            &[],
+            &bif_table,
+            &atom_table,
+        );
         match result {
             Ok(term) => {
                 let is_timeout =
@@ -43852,10 +44230,16 @@ mod tests {
             let mut process_table = ProcessTable::new(Arc::clone(atom_table));
             let sender = process_table.spawn(SpawnOpts::default());
             let target = process_table.spawn(SpawnOpts::default());
+            let sender_pid = process_table
+                .resident_pid(&sender)
+                .expect("spawned sender must remain resident");
+            let target_pid = process_table
+                .resident_pid(&target)
+                .expect("spawned target must remain resident");
             let bif_table = BifTable::new();
             let process_bif_table = ProcessBifTable::new();
-            let mut process = Process::new(Pid::new(sender));
-            process.x_regs[0] = Term::pid(Pid::new(target.clone()));
+            let mut process = Process::new(sender_pid);
+            process.x_regs[0] = Term::pid(target_pid);
             process.x_regs[1] = Term::from(7i64);
             process.ip = 0;
             let budget = process.fcalls;
@@ -43879,9 +44263,12 @@ mod tests {
         fn failed_cost(module: &DreamModule, atom_table: &Arc<AtTable>) -> i32 {
             let mut process_table = ProcessTable::new(Arc::clone(atom_table));
             let sender = process_table.spawn(SpawnOpts::default());
+            let sender = process_table
+                .resident_pid(&sender)
+                .expect("spawned sender must remain resident");
             let bif_table = BifTable::new();
             let process_bif_table = ProcessBifTable::new();
-            let mut process = Process::new(Pid::new(sender));
+            let mut process = Process::new(sender);
             process.x_regs[0] = Term::atom_indexed(atom_table.intern("not_registered").unwrap());
             process.x_regs[1] = Term::from(7i64);
             process.ip = 0;
@@ -43931,14 +44318,20 @@ mod tests {
         // The running process (sender) and a separate target process.
         let sender_erl_pid = process_table.spawn(SpawnOpts::default());
         let target_erl_pid = process_table.spawn(SpawnOpts::default());
+        let sender_pid = process_table
+            .resident_pid(&sender_erl_pid)
+            .expect("spawned sender must remain resident");
+        let target_pid = process_table
+            .resident_pid(&target_erl_pid)
+            .expect("spawned target must remain resident");
         process_table
-            .register_name(reg_name.clone(), target_erl_pid.clone())
+            .register_name(reg_name.clone(), target_pid)
             .expect("register_name must succeed");
 
         let bif_table = BifTable::new();
         let process_bif_table = ProcessBifTable::new();
 
-        let mut process = Process::new(Pid::new(sender_erl_pid));
+        let mut process = Process::new(sender_pid);
         // X[0] = registered name atom; X[1] = the message.
         process.x_regs[0] = Term::atom_indexed(reg_name);
         process.x_regs[1] = Term::from(7i64);
@@ -43983,11 +44376,14 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let sender_erl_pid = process_table.spawn(SpawnOpts::default());
+        let sender_pid = process_table
+            .resident_pid(&sender_erl_pid)
+            .expect("spawned sender must remain resident");
 
         let bif_table = BifTable::new();
         let process_bif_table = ProcessBifTable::new();
 
-        let mut process = Process::new(Pid::new(sender_erl_pid));
+        let mut process = Process::new(sender_pid);
         process.x_regs[0] = Term::atom_indexed(unreg_name); // never registered
         process.x_regs[1] = Term::from(1i64);
         process.ip = 0;
@@ -44029,9 +44425,15 @@ mod tests {
         // The executing process (self) and a target process, both alive.
         let self_erl = process_table.spawn(SpawnOpts::default());
         let target_erl = process_table.spawn(SpawnOpts::default());
+        let self_pid = process_table
+            .resident_pid(&self_erl)
+            .expect("spawned process must remain resident");
+        let target_pid = process_table
+            .resident_pid(&target_erl)
+            .expect("spawned target must remain resident");
 
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(self_erl.clone()));
+        let mut process = Process::new(self_pid.clone());
 
         let pterm = Arc::new(PersistentTermTable::new());
         let cfg_key = Term::atom(erly_symbols::Atom::from_utf8(b"cfg").unwrap());
@@ -44060,38 +44462,37 @@ mod tests {
 
         // --- name registry ---------------------------------------------------
         assert_eq!(
-            BifProcess::register_name(&mut process, &mut ctx, &name, &target_erl),
+            BifProcess::register_name(&mut process, &mut ctx, &name, &target_pid),
             Ok(()),
             "a fresh registration succeeds"
         );
         assert_eq!(
             BifProcess::whereis_name(&mut process, &mut ctx, &name),
-            Some(target_erl.clone()),
+            Some(target_pid.clone()),
             "whereis resolves the registered name to its pid"
         );
         assert_eq!(
-            BifProcess::register_name(&mut process, &mut ctx, &name, &self_erl),
+            BifProcess::register_name(&mut process, &mut ctx, &name, &self_pid),
             Err(RegisterError::NameTaken),
             "re-registering a taken name fails with NameTaken"
         );
         let alias = erly_symbols::Atom::from_utf8(b"my_worker_alias").unwrap();
         assert_eq!(
-            BifProcess::register_name(&mut process, &mut ctx, &alias, &target_erl),
+            BifProcess::register_name(&mut process, &mut ctx, &alias, &target_pid),
             Err(RegisterError::AlreadyRegistered),
             "a pid that already holds a name cannot take a second"
         );
         let undefined = erly_symbols::Atom::from_utf8(b"undefined").unwrap();
         assert_eq!(
-            BifProcess::register_name(&mut process, &mut ctx, &undefined, &self_erl),
+            BifProcess::register_name(&mut process, &mut ctx, &undefined, &self_pid),
             Err(RegisterError::ReservedName),
             "the `undefined` sentinel is reserved (OTP register_2 guard)"
         );
-        let dead = erly_symbols::Pid::new(
-            "nonode@nohost".parse::<erly_symbols::Atom>().unwrap(),
-            999_999,
-            0,
-            0,
-        );
+        let dead = ctx
+            .table
+            .identity_domain()
+            .mint_pid(999_999, 0)
+            .expect("valid unallocated local pid");
         assert_eq!(
             BifProcess::register_name(
                 &mut process,
@@ -44292,9 +44693,12 @@ mod tests {
         let run_and_top_frame = |atom_table: &Arc<AtTable>, module: &DreamModule| -> Term {
             let mut process_table = ProcessTable::new(Arc::clone(atom_table));
             let sender = process_table.spawn(SpawnOpts::default());
+            let sender = process_table
+                .resident_pid(&sender)
+                .expect("spawned sender must remain resident");
             let bif_table = BifTable::new();
             let process_bif_table = ProcessBifTable::new();
-            let mut process = Process::new(Pid::new(sender));
+            let mut process = Process::new(sender);
             process.ip = 0;
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table);
@@ -44540,19 +44944,13 @@ mod tests {
     }
 
     /// Construct a synthetic Pid for use as a signal sender in B.9 tests.
-    fn make_signal_sender_pid() -> dreamvm_term::Pid {
-        let node = "nonode@nohost"
-            .parse::<erly_symbols::Atom>()
-            .expect("valid atom");
-        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 42, 0, 0))
+    fn make_signal_sender_pid(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Pid {
+        domain.mint_pid(42, 0).expect("valid test pid")
     }
 
     /// Construct a synthetic monitor reference for use in B.9 tests.
-    fn make_monitor_ref() -> erly_symbols::Ref {
-        let node = "nonode@nohost"
-            .parse::<erly_symbols::Atom>()
-            .expect("valid atom");
-        erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref")
+    fn make_monitor_ref(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Ref {
+        domain.mint_ref([1, 0, 0]).expect("valid ref")
     }
 
     /// A Kill signal in the signal queue kills the process at `LoopRec` BEFORE
@@ -44586,9 +44984,10 @@ mod tests {
         }
 
         // Pre-load a Kill signal into the signal queue.
+        let signal_sender = make_signal_sender_pid(process_table.identity_domain());
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.push_signal(Signal::Exit {
-                from: make_signal_sender_pid(),
+                from: signal_sender,
                 reason: ExitReason::Kill,
                 link_exit: false,
                 normal_kills: false,
@@ -44597,7 +44996,7 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -44656,9 +45055,10 @@ mod tests {
         // trap_exit remains false (default): an abnormal exit kills the process.
 
         // Queue an abnormal exit signal carrying the atom `die`.
+        let signal_sender = make_signal_sender_pid(process_table.identity_domain());
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.push_signal(Signal::Exit {
-                from: make_signal_sender_pid(),
+                from: signal_sender,
                 reason: ExitReason::Abnormal(Term::atom_indexed(die_idx.clone())),
                 link_exit: false,
                 normal_kills: false,
@@ -44667,7 +45067,7 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -44722,8 +45122,8 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let sender_pid = make_signal_sender_pid();
-        let mon_ref = make_monitor_ref();
+        let sender_pid = make_signal_sender_pid(process_table.identity_domain());
+        let mon_ref = make_monitor_ref(process_table.identity_domain());
         let reason = Term::from(42i64);
 
         // Mailbox is EMPTY. Only a Down signal is pending.
@@ -44736,7 +45136,7 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.rare_mut()
                 .monitors_out
-                .insert(mon_ref.clone(), sender_pid.inner().clone());
+                .insert(mon_ref.clone(), sender_pid.clone());
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
                 object: dreamvm_process::MonitorObject::Pid(sender_pid.clone()),
@@ -44744,7 +45144,7 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -44814,8 +45214,8 @@ mod tests {
 
         // The wire DOP_MONITOR_P_EXIT carries the resolved remote pid, but the
         // watcher must report `{Name, Node}` (the name-monitor object).
-        let resolved_pid = make_signal_sender_pid();
-        let mon_ref = make_monitor_ref();
+        let resolved_pid = make_signal_sender_pid(process_table.identity_domain());
+        let mon_ref = make_monitor_ref(process_table.identity_domain());
         let reason = Term::from(42i64);
         let name_idx = atom_table.intern("some_server").unwrap();
         let node_idx = atom_table.intern("n2@127.0.0.1").unwrap();
@@ -44825,8 +45225,7 @@ mod tests {
             // monitors_out entry (so the Down survives the demonitor gate) and
             // the name_monitors_out override (so the object is `{Name, Node}`).
             let r = proc.rare_mut();
-            r.monitors_out
-                .insert(mon_ref.clone(), resolved_pid.inner().clone());
+            r.monitors_out.insert(mon_ref.clone(), resolved_pid.clone());
             r.name_monitors_out
                 .insert(mon_ref.clone(), (name_idx.clone(), node_idx.clone()));
             proc.push_signal(Signal::Down {
@@ -44839,7 +45238,7 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -44981,7 +45380,7 @@ mod tests {
         }
 
         // Queue an Exit signal with abnormal reason 99.
-        let sender = make_signal_sender_pid();
+        let sender = make_signal_sender_pid(process_table.identity_domain());
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.push_signal(Signal::Exit {
                 from: sender.clone(),
@@ -44993,7 +45392,7 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -45059,8 +45458,8 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let target = make_signal_sender_pid();
-        let mref = make_monitor_ref();
+        let target = make_signal_sender_pid(process_table.identity_domain());
+        let mref = make_monitor_ref(process_table.identity_domain());
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             // A prior ORDINARY message already in the mailbox.
@@ -45068,7 +45467,7 @@ mod tests {
             // Priority monitor: origin record + priority mark, then the DOWN.
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), target.inner().clone());
+                r.monitors_out.insert(mref.clone(), target.clone());
                 r.priority_monitors_out.insert(mref.clone());
             }
             proc.push_signal(Signal::Down {
@@ -45109,14 +45508,14 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let target = make_signal_sender_pid();
-        let mref = make_monitor_ref();
+        let target = make_signal_sender_pid(process_table.identity_domain());
+        let mref = make_monitor_ref(process_table.identity_domain());
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.push_with_token(Term::from(1i64), None);
             proc.rare_mut()
                 .monitors_out
-                .insert(mref.clone(), target.inner().clone());
+                .insert(mref.clone(), target.clone());
             // No priority mark.
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
@@ -45161,8 +45560,8 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let target = make_signal_sender_pid();
-        let mref = make_monitor_ref();
+        let target = make_signal_sender_pid(process_table.identity_domain());
+        let mref = make_monitor_ref(process_table.identity_domain());
 
         // Establish a `{alias, demonitor}` monitor exactly as `monitor/3` does:
         // an origin monitor, a node-global alias entry pointing at the caller, and
@@ -45171,7 +45570,7 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), target.inner().clone());
+                r.monitors_out.insert(mref.clone(), target.clone());
                 r.alias_monitors_out
                     .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
@@ -45227,8 +45626,8 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let target = make_signal_sender_pid();
-        let mref = make_monitor_ref();
+        let target = make_signal_sender_pid(process_table.identity_domain());
+        let mref = make_monitor_ref(process_table.identity_domain());
 
         // `{alias, explicit_unalias}`: alias entry + origin monitor, but NO
         // deactivate-on-DOWN mark.
@@ -45236,7 +45635,7 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.rare_mut()
                 .monitors_out
-                .insert(mref.clone(), target.inner().clone());
+                .insert(mref.clone(), target.clone());
             // Deliberately NOT inserted into alias_monitors_out.
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
@@ -45271,7 +45670,7 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let owner = process_table.spawn(SpawnOpts::default());
 
-        let mref = make_monitor_ref();
+        let mref = make_monitor_ref(process_table.identity_domain());
         process_table.insert_alias(mref.clone(), owner.clone());
         let reply = Term::from(7777i64);
         if let Some(proc) = process_table.get_mut(&owner) {
@@ -45312,8 +45711,8 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let owner = process_table.spawn(SpawnOpts::default());
 
-        let server = make_signal_sender_pid();
-        let mref = make_monitor_ref();
+        let server = make_signal_sender_pid(process_table.identity_domain());
+        let mref = make_monitor_ref(process_table.identity_domain());
 
         // `gen:call` shape: a `{alias, demonitor}` monitor on the server, its
         // node-global alias entry, and the deactivate-on-DOWN mark.
@@ -45322,7 +45721,7 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&owner) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), server.inner().clone());
+                r.monitors_out.insert(mref.clone(), server.clone());
                 r.alias_monitors_out
                     .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
@@ -45384,14 +45783,14 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let owner = process_table.spawn(SpawnOpts::default());
 
-        let server = make_signal_sender_pid();
-        let mref = make_monitor_ref();
+        let server = make_signal_sender_pid(process_table.identity_domain());
+        let mref = make_monitor_ref(process_table.identity_domain());
         process_table.insert_alias(mref.clone(), owner.clone());
         let reply = Term::from(7777i64);
         if let Some(proc) = process_table.get_mut(&owner) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), server.inner().clone());
+                r.monitors_out.insert(mref.clone(), server.clone());
                 r.alias_monitors_out
                     .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
@@ -45444,15 +45843,15 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let owner = process_table.spawn(SpawnOpts::default());
 
-        let server = make_signal_sender_pid();
-        let mref = make_monitor_ref();
+        let server = make_signal_sender_pid(process_table.identity_domain());
+        let mref = make_monitor_ref(process_table.identity_domain());
         process_table.insert_alias(mref.clone(), owner.clone());
         let reply1 = Term::from(7001i64);
         let reply2 = Term::from(7002i64);
         if let Some(proc) = process_table.get_mut(&owner) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), server.inner().clone());
+                r.monitors_out.insert(mref.clone(), server.clone());
                 // reply_demonitor, NOT plain demonitor: deactivates on the first
                 // delivered message too.
                 r.alias_monitors_out.insert(
@@ -45521,7 +45920,7 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let peer = make_signal_sender_pid();
+        let peer = make_signal_sender_pid(process_table.identity_domain());
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             SignalDispatch::process_flag_trap_exit(proc, true);
@@ -45529,8 +45928,8 @@ mod tests {
             // Priority link: active link + priority mark, then the link-EXIT.
             {
                 let r = proc.rare_mut();
-                r.links.insert(peer.inner().clone());
-                r.priority_links.insert(peer.inner().clone());
+                r.links.insert(peer.clone());
+                r.priority_links.insert(peer.clone());
             }
             proc.push_signal(Signal::Exit {
                 from: peer.clone(),
@@ -45563,7 +45962,7 @@ mod tests {
         assert!(
             !proc
                 .rare_opt()
-                .is_some_and(|r| r.priority_links.contains(peer.inner())),
+                .is_some_and(|r| r.priority_links.contains(&peer)),
             "priority-link mark must clear with the delivered link-EXIT"
         );
     }
@@ -45586,7 +45985,7 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let peer = make_signal_sender_pid();
+        let peer = make_signal_sender_pid(process_table.identity_domain());
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             SignalDispatch::process_flag_trap_exit(proc, true);
@@ -45634,7 +46033,7 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let peer = make_signal_sender_pid();
+        let peer = make_signal_sender_pid(process_table.identity_domain());
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             SignalDispatch::process_flag_trap_exit(proc, true);
@@ -45677,12 +46076,12 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
 
-        let peer = make_signal_sender_pid();
+        let peer = make_signal_sender_pid(process_table.identity_domain());
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             SignalDispatch::process_flag_trap_exit(proc, true);
             proc.push_with_token(Term::from(1i64), None);
-            proc.rare_mut().links.insert(peer.inner().clone());
+            proc.rare_mut().links.insert(peer.clone());
             // No priority mark.
             proc.push_signal(Signal::Exit {
                 from: peer.clone(),
@@ -45764,11 +46163,11 @@ mod tests {
         let run = |link_exit: bool| -> bool {
             let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
             let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-            let sender = make_signal_sender_pid();
+            let sender = make_signal_sender_pid(process_table.identity_domain());
 
             if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
                 SignalDispatch::process_flag_trap_exit(proc, true);
-                proc.rare_mut().links.insert(sender.inner().clone());
+                proc.rare_mut().links.insert(sender.clone());
                 proc.push_signal(Signal::Exit {
                     from: sender.clone(),
                     reason: ExitReason::Abnormal(Term::from(7i64)),
@@ -45779,7 +46178,7 @@ mod tests {
                 });
             }
 
-            let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+            let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
             process.ip = 0;
 
             let mut ctx =
@@ -45798,7 +46197,7 @@ mod tests {
                 .get(&caller_erl_pid)
                 .expect("process alive")
                 .rare_opt()
-                .is_some_and(|r| r.links.contains(sender.inner()))
+                .is_some_and(|r| r.links.contains(&sender))
         };
 
         assert!(
@@ -45839,15 +46238,13 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let sender = make_signal_sender_pid();
+        let sender = make_signal_sender_pid(process_table.identity_domain());
 
         // Receiver does NOT trap exits and has an EMPTY link set: `sender` is
         // not linked. Queue a link-propagated abnormal exit from it.
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             assert!(
-                !proc
-                    .rare_opt()
-                    .is_some_and(|r| r.links.contains(sender.inner())),
+                !proc.rare_opt().is_some_and(|r| r.links.contains(&sender)),
                 "precondition: sender must not be in the receiver's link set"
             );
             proc.push_signal(Signal::Exit {
@@ -45860,7 +46257,7 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -45929,7 +46326,7 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let sender = make_signal_sender_pid();
+        let sender = make_signal_sender_pid(process_table.identity_domain());
 
         // Receiver does NOT trap exits. It IS still linked to `sender` (the link
         // is not deleted until the ack drains) but has an `links_unlinking`
@@ -45937,10 +46334,8 @@ mod tests {
         // the async ack is in flight. Queue a link-propagated KILL from sender
         // (its death walking back over the link).
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.rare_mut().links.insert(sender.inner().clone());
-            proc.rare_mut()
-                .links_unlinking
-                .insert(sender.inner().clone(), 1);
+            proc.rare_mut().links.insert(sender.clone());
+            proc.rare_mut().links_unlinking.insert(sender.clone(), 1);
             proc.push_signal(Signal::Exit {
                 from: sender.clone(),
                 reason: ExitReason::Kill,
@@ -45951,7 +46346,7 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -45986,15 +46381,13 @@ mod tests {
         );
         // The stale link is cleaned up (the peer is dead).
         assert!(
-            !proc
-                .rare_opt()
-                .is_some_and(|r| r.links.contains(sender.inner())),
+            !proc.rare_opt().is_some_and(|r| r.links.contains(&sender)),
             "the dead peer's link must be removed after the dropped kill"
         );
         // The in-flight unlink bookkeeping is cleared (no ack will ever arrive).
         assert!(
             proc.rare_opt()
-                .is_none_or(|r| !r.links_unlinking.contains_key(sender.inner())),
+                .is_none_or(|r| !r.links_unlinking.contains_key(&sender)),
             "the links_unlinking entry must be cleared once the peer is dead"
         );
     }
@@ -46182,7 +46575,7 @@ mod tests {
 
             let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
             let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-            let sender = make_signal_sender_pid();
+            let sender = make_signal_sender_pid(process_table.identity_domain());
 
             let reason = match reason_kind {
                 MatrixReason::Normal => ExitReason::Normal,
@@ -46201,7 +46594,7 @@ mod tests {
                 // the signal if absent). These cells exercise the active-link
                 // path, so install the link before queuing the signal.
                 if *link_exit {
-                    proc.rare_mut().links.insert(sender.inner().clone());
+                    proc.rare_mut().links.insert(sender.clone());
                 }
                 proc.push_signal(Signal::Exit {
                     from: sender.clone(),
@@ -46213,7 +46606,7 @@ mod tests {
                 });
             }
 
-            let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+            let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
             process.ip = 0;
 
             let mut ctx =
@@ -46346,22 +46739,23 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
 
-    fn run_wait_timeout_with_setup<F>(
+    fn run_wait_timeout_with_setup<F, T>(
         timeout: Operand,
         setup: F,
     ) -> (
         Result<Term, InterpError>,
         dreamvm_process::ProcessTable,
-        erly_symbols::Pid,
+        Pid,
+        T,
     )
     where
-        F: FnOnce(&mut dreamvm_process::ProcessTable, &erly_symbols::Pid),
+        F: FnOnce(&mut dreamvm_process::ProcessTable, &Pid) -> T,
     {
         use dreamvm_bif_erlang::ProcessBifTable;
         use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -46373,16 +46767,16 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        setup(&mut process_table, &caller_erl_pid);
+        let setup_value = setup(&mut process_table, &caller_erl_pid);
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
         let result = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx)).run()
         };
-        (result, process_table, caller_erl_pid)
+        (result, process_table, caller_erl_pid, setup_value)
     }
 
     #[test]
@@ -46418,7 +46812,7 @@ mod tests {
 
     #[test]
     fn wait_timeout_no_clause_ignores_queued_message() {
-        let (result, mut process_table, caller_erl_pid) =
+        let (result, mut process_table, caller_erl_pid, ()) =
             run_wait_timeout_with_setup(lit!(Term::from(50i64)), |table, caller| {
                 table
                     .get_mut(caller)
@@ -46452,16 +46846,16 @@ mod tests {
     fn wait_timeout_no_clause_drains_signal_before_parking() {
         use dreamvm_process::signal_queue::Signal;
 
-        let sender = make_signal_sender_pid();
-        let sender_for_signal = sender.clone();
-        let (result, process_table, caller_erl_pid) =
+        let (result, process_table, caller_erl_pid, sender) =
             run_wait_timeout_with_setup(lit!(Term::from(50i64)), |table, caller| {
+                let sender = make_signal_sender_pid(table.identity_domain());
                 table
                     .get_mut(caller)
                     .expect("caller process exists")
                     .push_signal(Signal::Link {
-                        from: sender_for_signal,
+                        from: sender.clone(),
                     });
+                sender
             });
 
         match result {
@@ -46485,8 +46879,7 @@ mod tests {
             "signal queue must be drained before parking"
         );
         assert!(
-            proc.rare_opt()
-                .is_some_and(|r| r.links.contains(sender.inner())),
+            proc.rare_opt().is_some_and(|r| r.links.contains(&sender)),
             "Link signal must be applied during the drain"
         );
     }
@@ -46503,10 +46896,9 @@ mod tests {
         // staged Link is never applied and the `links.contains` assertion fails.
         use dreamvm_process::signal_queue::Signal;
 
-        let sender = make_signal_sender_pid();
-        let sender_for_signal = sender.clone();
-        let (result, process_table, caller_erl_pid) =
+        let (result, process_table, caller_erl_pid, sender) =
             run_wait_timeout_with_setup(lit!(Term::from(50i64)), |table, caller| {
+                let sender = make_signal_sender_pid(table.identity_domain());
                 // Stage through the producer end -- the cross-scheduler path --
                 // instead of pushing straight into the inner deque.
                 table
@@ -46515,8 +46907,9 @@ mod tests {
                     .inbox
                     .producer()
                     .stage_signal(Signal::Link {
-                        from: sender_for_signal,
+                        from: sender.clone(),
                     });
+                sender
             });
 
         assert!(
@@ -46532,8 +46925,7 @@ mod tests {
             "the ingested signal must be drained before parking"
         );
         assert!(
-            proc.rare_opt()
-                .is_some_and(|r| r.links.contains(sender.inner())),
+            proc.rare_opt().is_some_and(|r| r.links.contains(&sender)),
             "a producer-staged Link must be ingested and applied during the drain"
         );
     }
@@ -46779,8 +47171,9 @@ mod tests {
         );
 
         let process_bifs = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller.clone()));
-        process.x_regs[0] = Term::pid(Pid::new(caller));
+        let caller_pid = resident_test_pid(&process_table, &caller);
+        let mut process = Process::new(caller_pid.clone());
+        process.x_regs[0] = Term::pid(caller_pid);
         process.x_regs[1] = Term::atom_indexed(queried_module);
         let budget = process.fcalls;
         let bifs = BifTable::new();
@@ -47969,7 +48362,7 @@ mod tests {
             proc.push_with_token(Term::atom_indexed(go), None);
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         // First slot: must yield (NON_MATCHING=5000 > SLOT_BUDGET=4000).
@@ -48103,7 +48496,7 @@ mod tests {
             proc.push_with_token(Term::atom_indexed(go), Some(go_token));
         }
 
-        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         // Run the selective receive to completion (skips the 3 integers, matches
@@ -48192,14 +48585,9 @@ mod tests {
         ctx
     }
 
-    /// Helper: make a test ERL PID without requiring a ProcessTable.
-    fn test_owner_pid() -> erly_symbols::Pid {
-        erly_symbols::Pid::new(
-            "nonode@nohost".parse::<erly_symbols::Atom>().unwrap(),
-            99,
-            0,
-            0,
-        )
+    /// Helper: make a test PID in the same authority domain as both registries.
+    fn test_owner_pid(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Pid {
+        domain.mint_pid(99, 0).expect("test owner pid")
     }
 
     /// `erts_internal:ets_raw_first/1` on an empty table returns `'$end_of_table'`.
@@ -48209,8 +48597,10 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let reg = Arc::new(RwLock::new(EtsRegistry::new()));
-        let owner_erl = test_owner_pid();
+        let reg = Arc::new(RwLock::new(EtsRegistry::new(
+            process_table.identity_domain().clone(),
+        )));
+        let owner_erl = test_owner_pid(process_table.identity_domain());
 
         // Create an empty set table (anonymous: name is just an atom used as Tid term).
         let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test").unwrap());
@@ -48257,8 +48647,10 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let reg = Arc::new(RwLock::new(EtsRegistry::new()));
-        let owner_erl = test_owner_pid();
+        let reg = Arc::new(RwLock::new(EtsRegistry::new(
+            process_table.identity_domain().clone(),
+        )));
+        let owner_erl = test_owner_pid(process_table.identity_domain());
 
         let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test_pop").unwrap());
         let table_opts = TableOptions {
@@ -48315,8 +48707,10 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(atom_table.clone());
         let ets_bif_table = EtsBifTable::new();
-        let reg = Arc::new(RwLock::new(EtsRegistry::new()));
-        let owner_erl = test_owner_pid();
+        let reg = Arc::new(RwLock::new(EtsRegistry::new(
+            process_table.identity_domain().clone(),
+        )));
+        let owner_erl = test_owner_pid(process_table.identity_domain());
 
         let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_next_test").unwrap());
         let table_opts = TableOptions {
@@ -48648,7 +49042,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -48715,7 +49109,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -48784,7 +49178,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -48860,7 +49254,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -48948,7 +49342,7 @@ mod tests {
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(Pid::new(caller));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller));
         let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
         let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
         let bif_resolver = BifTable::new();
@@ -49001,7 +49395,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -49093,7 +49487,7 @@ mod tests {
         let export_registry = Arc::new(ExportRegistry::new());
         process_table.set_export_lookup(export_registry.clone());
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -49160,7 +49554,7 @@ mod tests {
         let export_registry = Arc::new(ExportRegistry::new());
         process_table.set_export_lookup(export_registry.clone());
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -49250,7 +49644,8 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let export_registry = Arc::new(ExportRegistry::new());
         process_table.set_export_lookup(export_registry.clone());
-        let caller_pid = Pid::new(process_table.spawn(SpawnOpts::default()));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
         let code_server = Arc::new(std::sync::Mutex::new(CodeServer::new()));
@@ -50040,7 +50435,7 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid.clone());
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
 
         // Build the process bound to the spawned pid.
         let mut process = Process::new(caller_pid.clone());
@@ -50302,7 +50697,7 @@ mod tests {
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid.clone());
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
 
         let mut process = Process::new(caller_pid.clone());
         process.ip = 0;
@@ -50703,7 +51098,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -50782,7 +51177,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -50895,7 +51290,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -51085,7 +51480,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -51184,7 +51579,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
@@ -51337,7 +51732,7 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = Pid::new(caller_erl_pid);
+        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 

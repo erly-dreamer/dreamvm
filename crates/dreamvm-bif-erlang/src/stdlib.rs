@@ -16,6 +16,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::{
     Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
     extra_reductions::charge_extra_reductions,
@@ -31,6 +32,59 @@ use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 /// this bound and raises `badarg` when it is exceeded, rather than attempting
 /// an enormous allocation. DREAM mirrors that cap.
 const ERTS_MAX_TUPLE_SIZE: i64 = (1 << 24) - 1;
+
+#[cfg(test)]
+struct TestReferenceProcess {
+    domain: dreamvm_term::VmIdentityDomain,
+    next_ref: u32,
+}
+
+#[cfg(test)]
+impl dreamvm_bif_traits::BifProcess for TestReferenceProcess {
+    type Ctx<'a> = ();
+
+    fn set_exception(&mut self, _exc: Exception) {}
+
+    fn charge_reductions(&mut self, _cost: u32) {}
+
+    fn apply_fun(
+        &mut self,
+        _fun_term: &Term,
+        _args: &[Term],
+        _ctx: Option<&mut Self::Ctx<'_>>,
+    ) -> Result<Term, Exception> {
+        Err(Exception::badarg_no_interner())
+    }
+
+    fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> dreamvm_term::Ref {
+        let id = self.next_ref;
+        self.next_ref += 1;
+        self.domain
+            .mint_ref([id, 0, 0])
+            .expect("test reference id is valid")
+    }
+
+    fn make_magic_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> dreamvm_term::Ref {
+        let id = self.next_ref;
+        self.next_ref += 1;
+        self.domain
+            .mint_magic_ref([id, 1 << 17, 0])
+            .expect("test magic-reference id is valid")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_reference_env<R>(f: impl FnOnce(&mut dyn EnvOps) -> R) -> R {
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let caller = domain.mint_pid(1, 0).expect("test caller pid is valid");
+    let mut process = TestReferenceProcess {
+        domain,
+        next_ref: 1,
+    };
+    let mut ctx = ();
+    let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller);
+    f(&mut env)
+}
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -486,6 +540,20 @@ pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
 // erlang:map_get/2
 // ---------------------------------------------------------------------------
 
+/// Flat-map lookup with the ordinary binary-search fast path and OTP's
+/// bounded exact-equality scan when lifecycle changed a retained identity
+/// key's visible ordering.
+fn flat_map_get<'a>(entries: &'a [(Term, Term)], key: &Term) -> Option<&'a Term> {
+    if let Ok(index) = entries.binary_search_by(|(candidate, _)| candidate.cmp(key))
+        && &entries[index].0 == key
+    {
+        return Some(&entries[index].1);
+    }
+    entries
+        .iter()
+        .find_map(|(candidate, value)| (candidate == key).then_some(value))
+}
+
 /// `erlang:map_get/2` -- return the value associated with a key in a map.
 ///
 /// Raises `error:{badkey, Key}` if the key is not present.
@@ -496,10 +564,9 @@ pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_get", arity = 2, cost = 1)]
 pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
     match map.view() {
-        ReprView::Map(sm) => match sm.binary_search_by(|(k, _)| k.cmp(&key)) {
-            Ok(idx) => Ok(sm[idx].1.clone()),
-            Err(_) => Err(Exception::badkey_no_interner(key)),
-        },
+        ReprView::Map(sm) => flat_map_get(sm.as_slice(), &key)
+            .cloned()
+            .ok_or_else(|| Exception::badkey_no_interner(key)),
         ReprView::HamtMap(hamt) => match hamt.get(&key) {
             Some(v) => Ok(v.clone()),
             None => Err(Exception::badkey_no_interner(key)),
@@ -522,7 +589,7 @@ pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
 pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
     match map.view() {
         ReprView::Map(sm) => {
-            let found = sm.binary_search_by(|(k, _)| k.cmp(&key)).is_ok();
+            let found = flat_map_get(sm.as_slice(), &key).is_some();
             Ok(bool_term(found))
         }
         ReprView::HamtMap(hamt) => Ok(bool_term(hamt.contains_key(&key))),
@@ -759,24 +826,13 @@ pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "node", arity = 1, cost = 1)]
 pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
     let node = match term.view() {
-        ReprView::Pid(p) => p.inner().node().clone(),
-        ReprView::Port(p) => p.inner().node().clone(),
-        ReprView::Ref(r) => r.inner().node().clone(),
+        ReprView::Pid(p) => p.node_atom(),
+        ReprView::Port(p) => p.node_atom(),
+        ReprView::Ref(r) => r.node_atom(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    // Mirror `node/0` and `term_to_binary`'s pid-rewrite: a locally-minted
-    // term carries the `nonode@nohost` sentinel even after an on-demand
-    // `net_kernel:start` (the pid generator stays `nonode@nohost` so existing
-    // local pids keep `home_is_local` locality), while the live node atom
-    // carries the started name. Resolve the sentinel against the seeded live
-    // node so `node(LocalPid)` reflects the started name, matching OTP's
-    // local-pid retag. When distribution is not started `live_node` is absent
-    // and the sentinel is returned verbatim (OTP reports `nonode@nohost` too).
-    if node.as_str() == "nonode@nohost"
-        && let Some(live) = crate::lifecycle::live_node_atom()
-    {
-        return Ok(Term::atom(live));
-    }
+    // Internal wrappers project their owning identity domain's current node.
+    // External wrappers retain their imported node incarnation.
     Ok(Term::atom(node))
 }
 
@@ -1606,13 +1662,18 @@ pub fn bif_system_flag_2(
                     // ports are v0.6-OUT here (single-tenant; the pid tracer is
                     // what `seq_trace:set_system_tracer/1` installs in practice).
                     let new_tracer = match value.view() {
-                        ReprView::Pid(p) => Some(p.inner().clone()),
+                        ReprView::Pid(p)
+                            if p.local_parts(table.identity_domain()).is_some()
+                                && table.is_alive_observed(p) =>
+                        {
+                            Some(p.clone())
+                        }
                         ReprView::Atom(a) if a.atom().as_str() == "false" => None,
                         _ => return Err(Exception::badarg_no_interner()),
                     };
                     let prev = crate::seq_trace::set_system_seq_tracer(new_tracer);
                     Ok(match prev {
-                        Some(pid) => Term::pid(dreamvm_term::Pid::new(pid)),
+                        Some(pid) => Term::pid(pid),
                         None => atom_false(),
                     })
                 }
@@ -1855,49 +1916,19 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 /// since OTP 24). OTP limits the first word to 18 bits, keeps counter bits
 /// 18..31 in word one, and puts the high 32 bits in word two.
 ///
-/// The node atom is `LIVE_NODE_ATOM` when distribution is up (seeded by
-/// `dreamvm-cli::daemon_cmd` via `seed_live_node`), otherwise the
-/// `nonode@nohost` boot sentinel. On a distributed node,
-/// `dreamvm-distribution::local_identity::resolve` also rewrites the node +
-/// creation at wire-encode time (the `nonode@nohost` sentinel path and the
-/// `creation == 0 && node == live` path both handled), mirroring OTP's
-/// `erts_this_node` substitution in `enc_term` (`external.c` `REF_DEF` arm).
-/// On a non-distributed node the sentinel is preserved -- matching OTP
-/// (`erts_this_node` = `am_Noname` / creation 0 before `setnode`).
+/// The returned wrapper retains the current VM's identity domain. Its node and
+/// creation project from that domain at observation or wire-encoding time.
 ///
 /// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "make_ref", arity = 0, cost = 1)]
-pub fn bif_make_ref_0() -> Result<Term, Exception> {
-    Ok(Term::reference(dreamvm_term::Ref::new(mint_local_ref())))
-}
-
-/// Mint a fresh local reference -- the `erlang:make_ref/0` value, unwrapped.
-///
-/// Shared with `erlang:prepare_loading/2`, whose OTP handle is likewise a
-/// reference (`-opaque prepared_code() :: reference()`).
-pub(crate) fn mint_local_ref() -> erly_symbols::Ref {
-    // One atomic increment yields a globally unique 64-bit value. Map it into
-    // OTP's three ID words; this is a pure presentation transform of an
-    // already-unique number, so there is no carry race.
-    let counter = dreamvm_term::next_ref_counter();
-    let ids = dreamvm_term::ref_counter_words(counter);
-
-    // Use the live node atom when distribution is up; fall back to the
-    // nonode@nohost boot sentinel for a non-distributed node.
-    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| {
-        static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-        NONODE
-            .get_or_init(|| {
-                erly_symbols::Atom::from_utf8(b"nonode@nohost")
-                    .expect("nonode@nohost is valid atom")
-            })
-            .clone()
-    });
-
-    // OTP's `NEWER_REFERENCE_EXT` uses three words for ordinary refs since OTP
-    // 24 (five words are for alias-pid-refs only).
-    erly_symbols::Ref::new(node, 0, &ids)
-        .expect("3-element ids array is valid ref (1 <= 3 <= REF_MAX_IDS)")
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "make_ref",
+    arity = 0,
+    cost = 1,
+    wants_env = true
+)]
+pub fn bif_make_ref_0(env: &mut dyn EnvOps) -> Result<Term, Exception> {
+    Ok(Term::reference(env.make_ref()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2827,8 +2858,19 @@ fn atom_term(name: &str) -> Term {
 /// raises `badarg` rather than fabricating a binary.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2` (line ~3912).
-#[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info", arity = 2, cost = 1)]
-pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "fun_info",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_fun_info_2(
+    _caller: &dreamvm_term::Pid,
+    fun_term: Term,
+    item: Term,
+    table: &mut dreamvm_process::ProcessTable,
+) -> Result<Term, Exception> {
     let closure = match fun_term.view() {
         ReprView::Fun(c) => c,
         _ => return Err(Exception::badarg_no_interner()),
@@ -2838,7 +2880,7 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    match fun_info_value(closure, key.as_str()) {
+    match fun_info_value(closure, key.as_str(), table) {
         Some(val) => Ok(Term::tuple(vec![item, val])),
         None => Err(Exception::badarg_no_interner()),
     }
@@ -2856,7 +2898,11 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
 /// key list and drops the `undefined`-valued entries.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2`.
-fn fun_info_value(closure: &dreamvm_term::FunClosure, key: &str) -> Option<Term> {
+fn fun_info_value(
+    closure: &dreamvm_term::FunClosure,
+    key: &str,
+    table: &dreamvm_process::ProcessTable,
+) -> Option<Term> {
     use dreamvm_term::FunKind;
 
     let is_local = matches!(closure.kind, FunKind::Local);
@@ -2906,10 +2952,12 @@ fn fun_info_value(closure: &dreamvm_term::FunClosure, key: &str) -> Option<Term>
                 // DREAM returns the same constant regardless of which process
                 // created the fun; the actual `creator` field is for ETF
                 // encoding (NEW_FUN_EXT) only, not for fun_info/2.
-                let nonode = erly_symbols::Atom::from_utf8(b"nonode@nohost")
-                    .expect("nonode@nohost is a valid atom literal");
-                let init_pid = erly_symbols::Pid::new(nonode, 0, 0, 0);
-                Term::pid(dreamvm_term::Pid::new(init_pid))
+                Term::pid(
+                    table
+                        .identity_domain()
+                        .mint_pid(0, 0)
+                        .expect("the init pid fields are valid"),
+                )
             } else {
                 undefined()
             }
@@ -2961,8 +3009,18 @@ fn fun_info_value(closure: &dreamvm_term::FunClosure, key: &str) -> Option<Term>
 /// even though `fun_info/2` answers it.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::fun_info/1` + `fun_info_1/3`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info", arity = 1, cost = 1)]
-pub fn bif_fun_info_1(fun_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "fun_info",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_fun_info_1(
+    _caller: &dreamvm_term::Pid,
+    fun_term: Term,
+    table: &mut dreamvm_process::ProcessTable,
+) -> Result<Term, Exception> {
     let closure = match fun_term.view() {
         ReprView::Fun(c) => c,
         _ => return Err(Exception::badarg_no_interner()),
@@ -2985,7 +3043,7 @@ pub fn bif_fun_info_1(fun_term: Term) -> Result<Term, Exception> {
 
     let mut acc = Term::nil();
     for key in KEYS {
-        let val = fun_info_value(closure, key)
+        let val = fun_info_value(closure, key, table)
             .expect("fun_info/1 iterates only known keys, fun_info_value must answer");
         if is_atom_named_val(&val, "undefined") {
             continue;
@@ -5221,16 +5279,30 @@ pub fn bif_load_nif_2(_path: Term, _load_info: Term) -> Result<Term, Exception> 
 /// OTP source: `erts/emulator/beam/erl_bif_code.c:prepare_loading_2` (also
 /// mirrored in `erts/emulator/beam/beam_load.c`): calls `erts_alloc_loader_state`,
 /// validates the BEAM binary, then returns the loader state as an opaque term.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "prepare_loading", arity = 2, cost = 10)]
-pub fn bif_prepare_loading(module: Term, beam_binary: Term) -> Result<Term, Exception> {
-    prepare_loading_impl(&module, &beam_binary)
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "prepare_loading",
+    arity = 2,
+    cost = 10,
+    wants_env = true
+)]
+pub fn bif_prepare_loading(
+    env: &mut dyn EnvOps,
+    module: Term,
+    beam_binary: Term,
+) -> Result<Term, Exception> {
+    prepare_loading_impl(env, &module, &beam_binary)
 }
 
 /// The shared body of `erlang:prepare_loading/2` and
 /// `erts_internal:prepare_loading/2` (OTP's `erlang.erl` delegates the former to
 /// the latter; DREAM registers both natively, so they share one implementation
 /// rather than two copies that could drift).
-pub(crate) fn prepare_loading_impl(module: &Term, beam_binary: &Term) -> Result<Term, Exception> {
+pub(crate) fn prepare_loading_impl(
+    env: &mut dyn EnvOps,
+    module: &Term,
+    beam_binary: &Term,
+) -> Result<Term, Exception> {
     // Validate: first arg must be atom, second must be binary.
     let ReprView::Atom(module_idx) = module.view() else {
         return Err(Exception::badarg_no_interner());
@@ -5251,11 +5323,11 @@ pub(crate) fn prepare_loading_impl(module: &Term, beam_binary: &Term) -> Result<
 
     // Mint the handle (the same 3-word local ref `erlang:make_ref/0` builds) and
     // stash the validated image under it.
-    let handle = mint_local_ref();
+    let handle = env.make_ref();
     crate::vm_registries::current_or_fallback()
         .prepared_code
         .stash(handle.clone(), module_atom, bytes);
-    Ok(Term::reference(dreamvm_term::Ref::new(handle)))
+    Ok(Term::reference(handle))
 }
 
 // ---------------------------------------------------------------------------
@@ -5305,7 +5377,7 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
     };
     crate::vm_registries::current_or_fallback()
         .prepared_code
-        .peek(r.inner())
+        .peek(r)
         .map(|(_module, beam)| beam)
         .ok_or_else(Exception::badarg_no_interner)
 }
@@ -6348,8 +6420,12 @@ mod os_signal_watcher_tests {
         let runtime_b = runtime();
         let watchers_a = OsSignalWatchers::new();
         let watchers_b = OsSignalWatchers::new();
-        let inbox_a = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new());
-        let inbox_b = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new());
+        let inbox_a = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        let inbox_b = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         arm(&runtime_a, &watchers_a, Arc::clone(&inbox_a));
         arm(&runtime_b, &watchers_b, Arc::clone(&inbox_b));
 
@@ -7181,7 +7257,10 @@ mod phase4_iter_tests {
         let mut table =
             dreamvm_process::ProcessTable::new_with_spawn_defaults(atom_table, spawn_defaults);
         let pid = table.spawn(dreamvm_process::SpawnOpts::default());
-        bif_system_flag_2_inner(&dreamvm_term::Pid::new(pid), flag, value, &mut table)
+        let caller = table
+            .resident_pid(&pid)
+            .expect("spawned pid belongs to this process table");
+        bif_system_flag_2_inner(&caller, flag, value, &mut table)
     }
 
     fn sysflag_on_vm(
@@ -7202,9 +7281,12 @@ mod phase4_iter_tests {
             std::sync::Arc::clone(&vm.spawn_defaults),
         );
         let pid = table.spawn(dreamvm_process::SpawnOpts::default());
+        let caller = table
+            .resident_pid(&pid)
+            .expect("spawned pid belongs to this process table");
         crate::vm_registries::set_current_vm(vm);
         let _clear = ClearVm;
-        bif_system_flag_2_inner(&dreamvm_term::Pid::new(pid), flag, value, &mut table)
+        bif_system_flag_2_inner(&caller, flag, value, &mut table)
     }
     fn bin(s: &str) -> Term {
         Term::binary(s.as_bytes().to_vec())
@@ -7670,16 +7752,17 @@ mod phase4_iter_tests {
     fn with_pool<F: FnOnce()>(visible: Vec<String>, hidden: Vec<String>, f: F) {
         let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
         crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
-        // Convert to (name, connection_id) pairs; use sequential IDs for tests.
-        let vis: Vec<(String, u64)> = visible
+        // Convert to (name, connection_id, creation) tuples; use sequential
+        // connection IDs and stable nonzero creations for tests.
+        let vis: Vec<(String, u64, u32)> = visible
             .into_iter()
             .enumerate()
-            .map(|(i, n)| (n, (i + 1) as u64))
+            .map(|(i, n)| (n, (i + 1) as u64, 11))
             .collect();
-        let hid: Vec<(String, u64)> = hidden
+        let hid: Vec<(String, u64, u32)> = hidden
             .into_iter()
             .enumerate()
-            .map(|(i, n)| (n, (i + 1001) as u64))
+            .map(|(i, n)| (n, (i + 1001) as u64, 12))
             .collect();
         crate::lifecycle::update_node_pool(vis, hid);
         f();
@@ -9226,6 +9309,77 @@ mod phase4_iter_tests {
         assert!(r.is_err(), "integer flag must be badarg");
     }
 
+    #[test]
+    fn sequential_tracer_requires_a_live_pid_from_the_current_vm() {
+        use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
+        let mut table = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let caller_key = table.spawn(SpawnOpts::default());
+        let caller = table.resident_pid(&caller_key).expect("caller is resident");
+        let tracer_key = table.spawn(SpawnOpts::default());
+        let tracer = table.resident_pid(&tracer_key).expect("tracer is resident");
+
+        assert!(
+            bif_system_flag_2_inner(
+                &caller,
+                atom("sequential_tracer"),
+                Term::pid(tracer.clone()),
+                &mut table,
+            )
+            .is_ok()
+        );
+        assert!(
+            bif_system_flag_2_inner(
+                &caller,
+                atom("sequential_tracer"),
+                Term::pid(dreamvm_term::Pid::external(tracer.to_erly())),
+                &mut table,
+            )
+            .is_err(),
+            "an exact-visible external pid must not acquire tracer authority"
+        );
+
+        let mut foreign_table =
+            ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let foreign_key = foreign_table.spawn(SpawnOpts::default());
+        let foreign = foreign_table
+            .resident_pid(&foreign_key)
+            .expect("foreign tracer is resident in its own table");
+        assert!(
+            bif_system_flag_2_inner(
+                &caller,
+                atom("sequential_tracer"),
+                Term::pid(foreign),
+                &mut table,
+            )
+            .is_err(),
+            "an internal pid from another VM domain must be rejected"
+        );
+
+        table.exit_process(&tracer, ExitReason::Normal);
+        assert!(
+            bif_system_flag_2_inner(
+                &caller,
+                atom("sequential_tracer"),
+                Term::pid(tracer),
+                &mut table,
+            )
+            .is_err(),
+            "a dead local pid must not remain eligible as the sequential tracer"
+        );
+
+        let _ = bif_system_flag_2_inner(
+            &caller,
+            atom("sequential_tracer"),
+            atom("false"),
+            &mut table,
+        );
+        crate::vm_registries::clear_current_vm();
+    }
+
     /// `erlang:system_flag(reset_seq_trace, true)` (what
     /// `seq_trace:reset_trace/0` calls) clears every process's seq_trace token
     /// and returns `true`. OTP `bif.c::system_flag_2` `am_reset_seq_trace`.
@@ -9242,13 +9396,12 @@ mod phase4_iter_tests {
 
         // reset_seq_trace -> true, token cleared. The flag VALUE is ignored by
         // OTP on this arm, so any value works.
-        let ret = bif_system_flag_2_inner(
-            &dreamvm_term::Pid::new(pid.clone()),
-            atom("reset_seq_trace"),
-            atom("true"),
-            &mut table,
-        )
-        .unwrap();
+        let caller = table
+            .resident_pid(&pid)
+            .expect("spawned pid belongs to this process table");
+        let ret =
+            bif_system_flag_2_inner(&caller, atom("reset_seq_trace"), atom("true"), &mut table)
+                .unwrap();
         assert_eq!(ret, atom("true"), "reset_seq_trace returns true");
         assert!(
             table.get(&pid).unwrap().flags.seq_trace_token.is_none(),

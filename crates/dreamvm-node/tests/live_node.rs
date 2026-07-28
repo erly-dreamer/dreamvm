@@ -10,7 +10,7 @@
 //! `DreamNode::poll_all` drives the receive loop so an inbound REG_SEND from
 //! the peer resolves against that name table and lands in the local mailbox.
 //!
-//! REG_SEND resolution lives in `dreamvm_distribution::router::route_message`
+//! REG_SEND resolution lives in DREAM's retained distribution collect/apply path
 //! (the `RegSend` arm calls `ProcessTable::whereis_name`); this test exercises
 //! the full path end-to-end against a real peer rather than a constructed
 //! `DistMessage`.
@@ -103,7 +103,7 @@ async fn dream_node_connects_and_routes_reg_send() {
     // give a manually-driven peer send time to arrive, then report what landed.
     //
     // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
     let mut routed = 0usize;
     for _ in 0..5 {
         routed += node

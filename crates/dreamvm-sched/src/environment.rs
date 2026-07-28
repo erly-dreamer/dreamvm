@@ -30,8 +30,8 @@ use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
-use crate::module_registry::ModuleRegistry;
 use crate::autoload::AutoloadCoordinator;
+use crate::module_registry::ModuleRegistry;
 
 // ---------------------------------------------------------------------------
 // AtomicBootMode -- atomic wrapper for BootMode
@@ -547,6 +547,9 @@ impl Environment {
     /// Called once from `Scheduler::build`. The atom table, BIF tables, and
     /// registries are all pre-built by the caller; this just bundles them
     /// together under the `Environment` seam.
+    // These are distinct pre-built VM services. A construction options bag
+    // would only obscure their ownership and add another assembly type.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
@@ -557,6 +560,7 @@ impl Environment {
         ets_registry: EtsRegistry,
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
+        identity_domain: dreamvm_term::VmIdentityDomain,
     ) -> Self {
         // Process-aware BIFs: `ProcessBifTable` collects the entire
         // `ProcessBifRegistration` inventory linked into this binary -- both
@@ -596,22 +600,26 @@ impl Environment {
             code_load_epoch: Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
-            autoload: Mutex::new(AutoloadCoordinator::new()),
-            code_operations: Arc::new(Mutex::new(
-                crate::code_service::CodeOperationQueue::new(),
-            )),
+            autoload: Mutex::new(AutoloadCoordinator::new(identity_domain.clone())),
+            code_operations: Arc::new(Mutex::new(crate::code_service::CodeOperationQueue::new())),
             code_operation_pending: Arc::new(AtomicBool::new(false)),
             persistent_term_table: Arc::new(PtTable::new()),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,
             logging_backend,
-            socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
-            resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
+            socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new(
+                identity_domain.clone(),
+            )),
+            resource_owner_registry: Arc::new(ResourceOwnerRegistry::new(identity_domain.clone())),
             native_message_inbox: Arc::new(NativeMessageInbox::new()),
             udp_registry: Arc::new(dreamvm_bif_inet::UdpRegistry::new()),
             tcp_registry: Arc::new(dreamvm_bif_inet::TcpRegistry::new()),
-            inet_monitor_registry: Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new()),
-            prim_socket_registry: Arc::new(dreamvm_bif_inet::PrimSocketRegistry::new()),
+            inet_monitor_registry: Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new_in_domain(
+                identity_domain.clone(),
+            )),
+            prim_socket_registry: Arc::new(dreamvm_bif_inet::PrimSocketRegistry::new(
+                identity_domain.clone(),
+            )),
             tls_registry: Arc::new(dreamvm_bif_ssl::TlsRegistry::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             init_started_gate: Arc::new(dreamvm_interp::InitStartedGate::new()),
@@ -623,7 +631,7 @@ impl Environment {
             scheduler_count: AtomicU32::new(1),
             // Empty until the first cross-table migration registers an entry.
             // At N=1 it stays empty forever -- the byte-identical fast path.
-            migration_override: Arc::new(MigrationOverride::new()),
+            migration_override: Arc::new(MigrationOverride::new(identity_domain)),
             // Zero until the first steal-on-idle migration installs.
             migration_count: AtomicU64::new(0),
             // No scheduler is active until one picks up work under an attached

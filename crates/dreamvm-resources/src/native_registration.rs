@@ -64,7 +64,7 @@ pub type NativeResourceDown = fn(
     &dyn Any,
     &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
     NativeResourceTypeLease,
-    erly_symbols::Pid,
+    dreamvm_term::Pid,
     dreamvm_bif_traits::LocalPidDomain,
     NativeResourceMonitor,
 );
@@ -80,6 +80,26 @@ pub struct NativeResourceMonitor {
     serial: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LocalNativeResourcePid {
+    id: u32,
+    serial: u32,
+}
+
+impl LocalNativeResourcePid {
+    fn from_pid(
+        pid: &dreamvm_term::Pid,
+        domain: &dreamvm_bif_traits::LocalPidDomain,
+    ) -> Option<Self> {
+        if !domain.contains(pid) {
+            return None;
+        }
+        let id = pid.id();
+        let serial = pid.serial();
+        Some(Self { id, serial })
+    }
+}
+
 /// VM-wide process-liveness view used by Rustler resource monitors.
 ///
 /// The process crate implements this for its shared live-pid set. Binding also
@@ -89,7 +109,7 @@ pub struct NativeResourceMonitor {
 #[doc(hidden)]
 pub trait NativeResourceProcessLiveness: Send + Sync {
     /// Whether `pid` still names a live process in this VM.
-    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool;
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool;
 
     /// Install the one resource domain that receives successful removals.
     fn bind_native_resource_domain(&self, domain: Weak<NativeResourceDomain>);
@@ -553,8 +573,7 @@ impl NativeResourceDomain {
     pub(crate) fn monitor_process(
         &self,
         allocation: &Arc<dyn ErasedNativeResourceAllocation>,
-        pid: erly_symbols::Pid,
-        pid_domain: &dreamvm_bif_traits::LocalPidDomain,
+        pid: &dreamvm_term::Pid,
     ) -> Option<NativeResourceMonitor> {
         let mut state = self
             .finalizers
@@ -563,10 +582,8 @@ impl NativeResourceDomain {
         if state.lifecycle != NativeResourceDomainLifecycle::Running || state.schedulers == 0 {
             return None;
         }
-        let bound_domain = state.pid_domain.as_ref()?;
-        if !bound_domain.same_vm(pid_domain) {
-            return None;
-        }
+        let bound_domain = state.pid_domain.clone()?;
+        let target_key = LocalNativeResourcePid::from_pid(pid, &bound_domain)?;
         let liveness = state.process_liveness.as_ref()?.upgrade()?;
         allocation.lease().registration.down_callback()?;
 
@@ -580,7 +597,9 @@ impl NativeResourceDomain {
         if reserve_finalizer_locked(&mut state).is_err() {
             return None;
         }
-        if reserve_monitor_indexes_locked(&mut state, allocation.allocation_key(), &pid).is_err() {
+        if reserve_monitor_indexes_locked(&mut state, allocation.allocation_key(), target_key)
+            .is_err()
+        {
             release_reservation_locked(&mut state);
             return None;
         }
@@ -590,14 +609,11 @@ impl NativeResourceDomain {
                 allocation: Arc::downgrade(allocation),
                 allocation_key: allocation.allocation_key(),
                 target: pid.clone(),
-                pid_domain: pid_domain.clone(),
+                target_key,
+                pid_domain: bound_domain,
             },
         );
-        state
-            .by_target
-            .entry(pid.clone())
-            .or_default()
-            .push(monitor);
+        state.by_target.entry(target_key).or_default().push(monitor);
         state
             .by_allocation
             .entry(allocation.allocation_key())
@@ -613,7 +629,7 @@ impl NativeResourceDomain {
         // domain. Holding the domain lock here means a dead-before-registration
         // target rolls back and returns failure, while a successful observation
         // guarantees a later exit finds the monitor.
-        if !liveness.is_process_alive(&pid) {
+        if !liveness.is_process_alive(pid) {
             remove_monitor_locked(&mut state, monitor);
             self.monitors_active
                 .store(!state.monitors.is_empty(), Ordering::Release);
@@ -663,7 +679,7 @@ impl NativeResourceDomain {
             let Some(entry) = state.monitors.remove(&monitor) else {
                 continue;
             };
-            remove_monitor_from_target_locked(&mut state, &entry.target, monitor);
+            remove_monitor_from_target_locked(&mut state, entry.target_key, monitor);
             release_reservation_locked(&mut state);
         }
         self.monitors_active
@@ -677,7 +693,7 @@ impl NativeResourceDomain {
     /// job; if final allocation drop already won, the monitor is silently
     /// removed, matching ERTS's destructor-vs-exit race.
     #[doc(hidden)]
-    pub fn process_exited(&self, pid: &erly_symbols::Pid) {
+    pub fn process_exited(&self, pid: &dreamvm_term::Pid) {
         if !self.monitors_active.load(Ordering::Acquire) {
             return;
         }
@@ -685,7 +701,14 @@ impl NativeResourceDomain {
             .finalizers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let monitors = state.by_target.remove(pid).unwrap_or_default();
+        let Some(target_key) = state
+            .pid_domain
+            .as_ref()
+            .and_then(|domain| LocalNativeResourcePid::from_pid(pid, domain))
+        else {
+            return;
+        };
+        let monitors = state.by_target.remove(&target_key).unwrap_or_default();
         let mut queued = false;
         for monitor in monitors {
             let Some(entry) = state.monitors.remove(&monitor) else {
@@ -751,7 +774,7 @@ struct NativeResourceFinalizerState {
     pid_domain: Option<dreamvm_bif_traits::LocalPidDomain>,
     process_liveness: Option<Weak<dyn NativeResourceProcessLiveness>>,
     monitors: HashMap<NativeResourceMonitor, NativeResourceMonitorEntry>,
-    by_target: HashMap<erly_symbols::Pid, Vec<NativeResourceMonitor>>,
+    by_target: HashMap<LocalNativeResourcePid, Vec<NativeResourceMonitor>>,
     by_allocation: HashMap<NativeResourceAllocationKey, Vec<NativeResourceMonitor>>,
     notifiers: Vec<(u64, Weak<tokio::sync::Notify>)>,
     next_notifier: usize,
@@ -781,7 +804,8 @@ impl Default for NativeResourceFinalizerState {
 struct NativeResourceMonitorEntry {
     allocation: Weak<dyn ErasedNativeResourceAllocation>,
     allocation_key: NativeResourceAllocationKey,
-    target: erly_symbols::Pid,
+    target: dreamvm_term::Pid,
+    target_key: LocalNativeResourcePid,
     pid_domain: dreamvm_bif_traits::LocalPidDomain,
 }
 
@@ -809,13 +833,13 @@ impl NativeResourceAuxJob {
 fn reserve_monitor_indexes_locked(
     state: &mut NativeResourceFinalizerState,
     allocation: NativeResourceAllocationKey,
-    target: &erly_symbols::Pid,
+    target: LocalNativeResourcePid,
 ) -> Result<(), NativeResourceFinalizerAdmissionError> {
     state
         .monitors
         .try_reserve(1)
         .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)?;
-    if !state.by_target.contains_key(target) {
+    if !state.by_target.contains_key(&target) {
         state
             .by_target
             .try_reserve(1)
@@ -823,7 +847,7 @@ fn reserve_monitor_indexes_locked(
     }
     state
         .by_target
-        .entry(target.clone())
+        .entry(target)
         .or_default()
         .try_reserve(1)
         .map_err(|_| NativeResourceFinalizerAdmissionError::Storage)?;
@@ -845,24 +869,24 @@ fn remove_monitor_locked(state: &mut NativeResourceFinalizerState, monitor: Nati
     let Some(entry) = state.monitors.remove(&monitor) else {
         return;
     };
-    remove_monitor_from_target_locked(state, &entry.target, monitor);
+    remove_monitor_from_target_locked(state, entry.target_key, monitor);
     remove_monitor_from_allocation_locked(state, entry.allocation_key, monitor);
     release_reservation_locked(state);
 }
 
 fn remove_monitor_from_target_locked(
     state: &mut NativeResourceFinalizerState,
-    target: &erly_symbols::Pid,
+    target: LocalNativeResourcePid,
     monitor: NativeResourceMonitor,
 ) {
-    let remove_key = if let Some(monitors) = state.by_target.get_mut(target) {
+    let remove_key = if let Some(monitors) = state.by_target.get_mut(&target) {
         monitors.retain(|candidate| *candidate != monitor);
         monitors.is_empty()
     } else {
         false
     };
     if remove_key {
-        state.by_target.remove(target);
+        state.by_target.remove(&target);
     }
 }
 
@@ -1512,6 +1536,29 @@ mod tests {
     struct First;
     struct Second;
 
+    #[test]
+    fn native_monitor_target_keys_reject_same_visible_foreign_and_external_pids() {
+        let local_vm = dreamvm_term::VmIdentityDomain::new();
+        let foreign_vm = dreamvm_term::VmIdentityDomain::new();
+        let local_domain = dreamvm_bif_traits::LocalPidDomain::from_vm_domain(local_vm.clone());
+        let local = local_vm.mint_pid(17, 0).expect("local pid");
+        let foreign = foreign_vm.mint_pid(17, 0).expect("foreign pid");
+        let external = dreamvm_term::Pid::external(local.to_erly());
+
+        assert_eq!(
+            LocalNativeResourcePid::from_pid(&local, &local_domain),
+            Some(LocalNativeResourcePid { id: 17, serial: 0 })
+        );
+        assert_eq!(
+            LocalNativeResourcePid::from_pid(&foreign, &local_domain),
+            None
+        );
+        assert_eq!(
+            LocalNativeResourcePid::from_pid(&external, &local_domain),
+            None
+        );
+    }
+
     fn bound_set<T: Send + Sync + 'static>(
         domain: &Arc<NativeResourceDomain>,
         module: &'static str,
@@ -1632,7 +1679,7 @@ mod tests {
             _value: &dyn Any,
             _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
             _lease: NativeResourceTypeLease,
-            _pid: erly_symbols::Pid,
+            _pid: dreamvm_term::Pid,
             _pid_domain: dreamvm_bif_traits::LocalPidDomain,
             _monitor: NativeResourceMonitor,
         ) {

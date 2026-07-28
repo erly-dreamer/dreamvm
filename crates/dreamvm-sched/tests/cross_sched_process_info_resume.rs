@@ -50,11 +50,18 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
+
+type Placement = Arc<Mutex<HashMap<(u32, u32), usize>>>;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// A module whose single 0-arity `loop/0` parks forever in `receive` -- a live
 /// target with a mailbox + signal queue, never self-consuming. (The
@@ -134,23 +141,24 @@ fn probe_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
 /// Build an N-scheduler set with explicit placement (steal OFF -> fixed
 /// placement). The caller P will be pinned to scheduler 0; the target to a
 /// sibling. Defaults to N=2.
-fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
+fn two_scheds() -> (Vec<Scheduler>, Placement) {
     n_scheds(2)
 }
 
-fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+fn n_scheds(n: usize) -> (Vec<Scheduler>, Placement) {
+    let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -159,19 +167,16 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
 
 /// Spawn the parked `loop/0` receiver on scheduler 1 (the target Q) and drive
 /// until it parks.
-fn spawn_target_q(
-    scheds: &mut [Scheduler],
-    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
-) -> ErlPid {
+fn spawn_target_q(scheds: &mut [Scheduler], placement: &Placement) -> DreamPid {
     spawn_target_on(scheds, placement, SCHED_Q)
 }
 
 /// Spawn the parked `loop/0` receiver on `target_sched` and drive until it parks.
 fn spawn_target_on(
     scheds: &mut [Scheduler],
-    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    placement: &Placement,
     target_sched: usize,
-) -> ErlPid {
+) -> DreamPid {
     let (module, func) = recv_loop_module(scheds[target_sched].atom_table(), "q");
     let q = scheds[target_sched].spawn(
         module,
@@ -181,7 +186,11 @@ fn spawn_target_on(
         },
         SpawnOpts::default(),
     );
-    placement.lock().unwrap().insert(q.clone(), target_sched);
+    let q = q;
+    placement.lock().unwrap().insert(
+        local_pid_key(&q, scheds[target_sched].vm_identity_domain()),
+        target_sched,
+    );
     for _ in 0..16 {
         if let RunResult::Drained = scheds[target_sched].run_one() {
             break;
@@ -194,21 +203,25 @@ fn spawn_target_on(
 /// schedulers until P exits; return P's exit value (the `process_info` reply).
 fn run_probe(
     scheds: &mut [Scheduler],
-    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    placement: &Placement,
     suffix: &str,
-    target: &ErlPid,
+    target: &DreamPid,
     key: Term,
 ) -> Term {
     let (module, func) = probe_module(scheds[SCHED_P].atom_table(), suffix);
+    let target = target.clone();
     let p = scheds[SCHED_P].spawn(
         module,
         EntryPoint {
             function: func,
-            args: vec![Term::pid(DreamPid::new(target.clone())), key],
+            args: vec![Term::pid(target), key],
         },
         SpawnOpts::default(),
     );
-    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
 
     // Drive EVERY scheduler: P traps (request routes to the target's home), the
     // target's scheduler serves it (off-slot for a parked receiver) + routes the

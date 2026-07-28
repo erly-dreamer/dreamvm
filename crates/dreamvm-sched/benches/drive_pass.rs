@@ -39,8 +39,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, Term};
 
 /// A minimal native process: consumes each message, replies nothing. The drive
 /// pass charges it one reduction per message regardless of body.
@@ -61,7 +60,7 @@ fn fresh_scheduler() -> Scheduler {
 }
 
 /// A scheduler with `N_HOSTS` installed `Sink` hosts; returns their pids too.
-fn scheduler_with_hosts() -> (Scheduler, Vec<ErlPid>) {
+fn scheduler_with_hosts() -> (Scheduler, Vec<DreamPid>) {
     let mut sched = fresh_scheduler();
     let mut pids = Vec::with_capacity(N_HOSTS);
     for _ in 0..N_HOSTS {

@@ -56,7 +56,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
-use erly_symbols::{Pid as ErlPid, Port as ErlPort};
+use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
 
 // ---------------------------------------------------------------------------
 // PacketMode
@@ -452,18 +452,20 @@ pub struct Port {
     /// VM-owned I/O aggregate captured before any background work is spawned.
     io_accounting: Arc<IoAccounting>,
 
-    /// The canonical port identifier (wraps `erly_symbols::Port`).
-    pub id: ErlPort,
+    /// The VM-owned port identifier.
+    pub id: DreamPort,
 
-    /// The owning process's full `erly_symbols::Pid`.
+    /// The VM-owned process currently connected to this port.
     ///
-    /// Stored as the canonical identity type so that:
+    /// Stored as a provenance-carrying DREAM wrapper so that:
     /// - `port_info(Port, connected)` can return the Pid term without needing
     ///   scheduler context to reconstruct it from a raw numeric `u64`.
     /// - `{connect, NewPid}` ownership transfer can update the field directly.
     /// - `close_ports_for_owner` can match by equality rather than integer
     ///   comparison.
-    pub owner_pid: ErlPid,
+    /// - distribution activation updates its canonical projection without
+    ///   invalidating the retained local authority.
+    pub owner_pid: DreamPid,
 
     /// The program name / path (for `port_info(name)`).
     pub name: String,
@@ -594,8 +596,8 @@ impl Port {
     /// setup fails.
     pub fn spawn(
         config: &PortConfig,
-        id: ErlPort,
-        owner_pid: ErlPid,
+        id: DreamPort,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         data_notify: Arc<Notify>,
     ) -> Result<Self, std::io::Error> {
@@ -613,8 +615,8 @@ impl Port {
     /// Spawn a child process, sharing a table-level pending-message counter.
     pub(crate) fn spawn_with_pending_counter(
         config: &PortConfig,
-        id: ErlPort,
-        owner_pid: ErlPid,
+        id: DreamPort,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         signals: PortDeliverySignals,
         environment: &EnvStore,
@@ -1031,8 +1033,8 @@ impl Port {
         read: R,
         write: Box<dyn AsyncWrite + Send + Unpin>,
         config: &PortConfig,
-        id: ErlPort,
-        owner_pid: ErlPid,
+        id: DreamPort,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         data_notify: Arc<Notify>,
     ) -> Self
@@ -1057,8 +1059,8 @@ impl Port {
         read: R,
         write: Box<dyn AsyncWrite + Send + Unpin>,
         config: &PortConfig,
-        id: ErlPort,
-        owner_pid: ErlPid,
+        id: DreamPort,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         data_notify: Arc<Notify>,
         io_accounting: Arc<IoAccounting>,
@@ -1082,8 +1084,8 @@ impl Port {
         read: R,
         write: Box<dyn AsyncWrite + Send + Unpin>,
         config: &PortConfig,
-        id: ErlPort,
-        owner_pid: ErlPid,
+        id: DreamPort,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         signals: PortDeliverySignals,
     ) -> Self
@@ -1201,8 +1203,8 @@ impl Port {
         in_fd: i64,
         out_fd: i64,
         config: &PortConfig,
-        id: ErlPort,
-        owner_pid: ErlPid,
+        id: DreamPort,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         data_notify: Arc<Notify>,
     ) -> Result<Self, std::io::Error> {
@@ -1222,8 +1224,8 @@ impl Port {
         in_fd: i64,
         out_fd: i64,
         config: &PortConfig,
-        id: ErlPort,
-        owner_pid: ErlPid,
+        id: DreamPort,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         signals: PortDeliverySignals,
     ) -> Result<Self, std::io::Error> {
@@ -1492,7 +1494,7 @@ impl Port {
     /// that delivery is handled by the BIF caller, not here).
     ///
     /// OTP: `erlang:port_connect(Port, Pid)` and `erts_port_connect`.
-    pub fn connect(&mut self, new_owner: ErlPid) {
+    pub fn connect(&mut self, new_owner: DreamPid) {
         self.owner_pid = new_owner;
     }
 
@@ -1911,14 +1913,20 @@ mod tests {
         rt.handle().clone()
     }
 
-    fn make_port_id(n: u64) -> ErlPort {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        ErlPort::new(node, n, 0)
+    fn test_domain() -> dreamvm_term::VmIdentityDomain {
+        use std::sync::OnceLock;
+        static DOMAIN: OnceLock<dreamvm_term::VmIdentityDomain> = OnceLock::new();
+        DOMAIN
+            .get_or_init(dreamvm_term::VmIdentityDomain::new)
+            .clone()
     }
 
-    fn test_owner() -> ErlPid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        ErlPid::new(node, 1, 0, 0)
+    fn make_port_id(n: u64) -> DreamPort {
+        test_domain().mint_port(n).expect("valid test port")
+    }
+
+    fn test_owner() -> DreamPid {
+        test_domain().mint_pid(1, 0).expect("valid test pid")
     }
 
     fn raw_config(program: &str, args: Vec<String>) -> PortConfig {
@@ -3031,7 +3039,7 @@ mod tests {
 
         // Force the on-slot trap path so `write` spawns the (stalled) future
         // instead of `block_on`-ing it, which would hang the test thread.
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(test_owner());
         let out = {
             let _guard = handle.enter();
             port.write(b"12345678")
@@ -3074,7 +3082,7 @@ mod tests {
             notify,
         );
 
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(test_owner());
         let _ = {
             let _guard = handle.enter();
             port.write(&vec![0u8; 1_000_000])
@@ -3128,7 +3136,7 @@ mod tests {
 
         // A new sender arriving while the port is busy must suspend (case (b)):
         // its write future parks on the busy notify and does not resolve.
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(test_owner());
         let trap = {
             let _g = handle.enter();
             port.write(b"hi")
@@ -3158,7 +3166,7 @@ mod tests {
     fn drained_port_resumes_suspended_sender() {
         let (handle, mut port) = busy_sink_port(44);
 
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(test_owner());
         let trap = {
             let _g = handle.enter();
             port.write(b"hi")

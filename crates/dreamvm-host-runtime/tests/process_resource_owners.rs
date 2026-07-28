@@ -1,5 +1,7 @@
 //! Resource-owner lifecycle through every native process home.
 
+mod common;
+
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -13,7 +15,8 @@ use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, SpawnError};
 use dreamvm_node_substrate::query_kill_process;
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
 use dreamvm_sched::Scheduler;
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::Pid;
+use erly_symbols::Atom;
 
 static LIVE_PROBES: AtomicUsize = AtomicUsize::new(0);
 
@@ -40,7 +43,7 @@ impl OnOwnerDown for OwnerProbe {
 
 fn booted_scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
-    let scheduler = Scheduler::with_node(
+    let scheduler = common::scheduler_on_node(
         AtomTable::default(),
         BifTable::new(),
         Some("resource-owners@127.0.0.1"),

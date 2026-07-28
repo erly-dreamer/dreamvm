@@ -298,11 +298,13 @@ unbounded worker drain. Once no ordinary slot can run, the primary performs
 one final old-incarnation network drive across every outbound operation class.
 `net_kernel:stop/0` then closes and joins the native host's drive and pending
 connect-reply tasks, fans node-down through every scheduler, clears residual
-outbound work and each wire alias, terminates the host process, resets the
-VM-visible name and creation, releases EPMD, and returns the worker owner to
-`Dormant`. Only after that complete reset does the trapped caller receive
-`ok`; a later start creates a fresh runtime and host. A statically named live
-node returns `{error, not_allowed}`, while a dormant owner returns
+outbound and other old-incarnation work, terminates the host process, consumes
+the lifecycle authority to reset the shared `VmIdentityDomain`, releases EPMD,
+and returns the worker owner to `Dormant`. Internal identities follow that
+atomic node-and-creation lifecycle; they are not rewritten during start or
+stop. Only after that complete reset does the trapped caller receive `ok`; a
+later start creates a fresh runtime and host. A statically named live node
+returns `{error, not_allowed}`, while a dormant owner returns
 `{error, not_found}`. At `+S 1:1` no worker bridge exists; the primary performs
 the same lifecycle directly. Static configured boot, embedded named boot, and
 on-demand boot all inject the scheduler set's identity domain into
@@ -317,9 +319,14 @@ shared VM identity becomes terminal only when the final scheduler owner is
 released. Retained identity projections keep the last complete snapshot, but
 cannot reactivate distribution.
 
-Locally minted identities retain their internal `nonode@nohost` stamp for
-process routing; `node/1`, ETF serialization, and the distribution encoder
-resolve that stamp to the live node name at observable boundaries. See the
+Locally minted identities belong to the VM that created them; they are not
+classified as local by comparing node-name text. A new VM starts
+non-distributed as `nonode@nohost`. When distribution starts, `DreamNode`
+publishes the complete registered node name and creation as one VM-wide
+snapshot. Existing and newly minted local pids, ports, and references then
+report that live identity through `node/1`, ETF serialization, and
+distribution without being rebuilt or losing their source-VM ownership. See
+the
 [on-demand distribution differential](../../crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs).
 
 The daemon and cluster probes create their Tokio runtimes at the application

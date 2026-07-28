@@ -26,9 +26,22 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_term::AtomIndex;
+use dreamvm_term::{AtomIndex, Pid, Port};
 
-use crate::table::{NameRegError, RegName};
+use crate::table::NameRegError;
+
+/// Proven-local registry identity admitted only after the owning process table
+/// validates the wrapper against its VM identity domain.
+///
+/// Retaining the wrapper is deliberate: a registration can outlive a node
+/// naming transition, and reclassifying source-erased visible fields later
+/// would lose the already-proven local provenance. Registered-name operations
+/// are cold, so the wrapper clone is the pragmatic representation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RegisteredId {
+    Pid(Pid),
+    Port(Port),
+}
 
 /// The shared handle every sibling `ProcessTable` holds. Cloning it is a cheap
 /// `Arc::clone`; all clones observe one another's writes under the lock.
@@ -49,12 +62,12 @@ pub struct NameRegistry {
     /// Forward map: registered name -> target (pid or port).
     ///
     /// OTP: the `process_reg` hash keyed by atom name.
-    name_to_id: HashMap<AtomIndex, RegName>,
+    name_to_id: HashMap<AtomIndex, RegisteredId>,
     /// Reverse map: target -> registered name.
     ///
     /// Enforces the single-name-per-target invariant and lets process-exit
     /// cleanup find a dying pid's name without scanning `name_to_id`.
-    id_to_name: HashMap<RegName, AtomIndex>,
+    id_to_name: HashMap<RegisteredId, AtomIndex>,
 }
 
 impl NameRegistry {
@@ -65,7 +78,11 @@ impl NameRegistry {
     ///
     /// OTP: `erts_register_name` (`hash_put` returns the existing entry when
     /// the name is taken).
-    pub fn register(&mut self, name: AtomIndex, id: RegName) -> Result<(), NameRegError> {
+    pub(crate) fn register(
+        &mut self,
+        name: AtomIndex,
+        id: RegisteredId,
+    ) -> Result<(), NameRegError> {
         if self.name_to_id.contains_key(&name) {
             return Err(NameRegError::NameAlreadyRegistered);
         }
@@ -91,7 +108,7 @@ impl NameRegistry {
 
     /// Remove the registration held by `id` (a dying pid/port), returning the
     /// freed name if any. Used by process-exit / halt cleanup.
-    pub fn unregister_id(&mut self, id: &RegName) -> Option<AtomIndex> {
+    pub(crate) fn unregister_id(&mut self, id: &RegisteredId) -> Option<AtomIndex> {
         if let Some(name) = self.id_to_name.remove(id) {
             self.name_to_id.remove(&name);
             Some(name)
@@ -103,12 +120,12 @@ impl NameRegistry {
     /// Look up the target registered under `name`.
     ///
     /// OTP: `erts_whereis_name_to_id` (returns `am_undefined` when not found).
-    pub fn whereis(&self, name: &AtomIndex) -> Option<RegName> {
+    pub(crate) fn whereis(&self, name: &AtomIndex) -> Option<RegisteredId> {
         self.name_to_id.get(name).cloned()
     }
 
     /// The name `id` is registered under, if any (reverse lookup).
-    pub fn name_of(&self, id: &RegName) -> Option<AtomIndex> {
+    pub(crate) fn name_of(&self, id: &RegisteredId) -> Option<AtomIndex> {
         self.id_to_name.get(id).cloned()
     }
 

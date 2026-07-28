@@ -1,50 +1,293 @@
-//! In-VM wrappers over `erly_symbols` identity types.
-//!
-//! These wrappers carry DREAM-specific in-VM layout while delegating identity
-//! semantics to the canonical `erly-symbols` types. Equality, ordering, and
-//! hashing are defined on the wrapped canonical value.
-//!
-//! Each wrapper is `#[repr(transparent)]` over its inner type because
-//! the layouts match and the wrappers add no fields.
+//! In-VM identities with explicit local or external provenance.
 
 pub use erly_symbols::NodeName;
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 
-/// In-VM wrapper around `erly_symbols::Pid`.
+use crate::{ExternalNodeLease, VmIdentityDomain};
+
+#[derive(Clone)]
+enum IdentityOrigin {
+    Internal(VmIdentityDomain),
+    External(ExternalNodeLease),
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<IdentityOrigin>() == 16);
+    assert!(std::mem::align_of::<IdentityOrigin>() == 8);
+    assert!(std::mem::size_of::<Pid>() == 24);
+    assert!(std::mem::align_of::<Pid>() == 8);
+    assert!(std::mem::size_of::<Port>() == 24);
+    assert!(std::mem::align_of::<Port>() == 8);
+    assert!(std::mem::size_of::<Ref>() == 40);
+    assert!(std::mem::align_of::<Ref>() == 8);
+};
+
+impl IdentityOrigin {
+    fn with_node_creation<R>(&self, f: impl FnOnce(&erly_symbols::Atom, u32) -> R) -> R {
+        match self {
+            Self::Internal(domain) => {
+                domain.with_wire_identity(|wire| f(wire.atom(), wire.creation()))
+            }
+            Self::External(lease) => f(lease.node_atom(), lease.creation()),
+        }
+    }
+
+    fn node_creation(&self) -> (erly_symbols::Atom, u32) {
+        self.with_node_creation(|node, creation| (node.clone(), creation))
+    }
+
+    fn same_identity_space(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Internal(left), Self::Internal(right)) => left.same_vm(right),
+            (Self::External(left), Self::External(right)) => left.same_lease(right),
+            _ => false,
+        }
+    }
+
+    fn local(&self, domain: &VmIdentityDomain) -> bool {
+        matches!(
+            self,
+            Self::Internal(owner)
+                if owner.same_vm(domain) && owner.accepts_local_identity()
+        )
+    }
+
+    fn is_internal(&self) -> bool {
+        matches!(self, Self::Internal(_))
+    }
+
+    fn internal_domain(&self) -> Option<&VmIdentityDomain> {
+        match self {
+            Self::Internal(domain) => Some(domain),
+            Self::External(_) => None,
+        }
+    }
+}
+
+/// A process identity stored in a DREAM term.
 ///
-/// Identity semantics delegate to the canonical `erly_symbols::Pid`.
-/// Runtime APIs use this wrapper when a pid is stored in a [`crate::Term`].
-/// Process-table APIs use `erly_symbols::Pid` directly. Convert between the
-/// two with [`Pid::new`], [`Pid::inner`], or the `From` implementations.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(transparent)]
-pub struct Pid(erly_symbols::Pid);
+/// Internal pids retain their source VM and follow its distribution identity.
+/// External pids retain the exact node incarnation carried by their canonical
+/// value.
+#[derive(Clone)]
+pub struct Pid {
+    origin: IdentityOrigin,
+    id: u32,
+    serial: u32,
+}
+
+/// Opaque lifecycle-stable key for one exact VM-local process identity.
+///
+/// Private fields prevent membership keys from becoming a route back to VM
+/// minting or node-lifecycle authority.
+#[doc(hidden)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LocalPidIdentityKey {
+    domain: VmIdentityDomain,
+    id: u32,
+    serial: u32,
+}
 
 impl Pid {
-    /// Construct an in-VM `Pid` from a canonical `erly_symbols::Pid`.
-    pub fn new(inner: erly_symbols::Pid) -> Self {
-        Self(inner)
+    /// Numeric process identifier.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        self.id
     }
 
-    /// The canonical pid.
-    pub fn inner(&self) -> &erly_symbols::Pid {
-        &self.0
+    /// Numeric process serial.
+    #[must_use]
+    pub const fn serial(&self) -> u32 {
+        self.serial
     }
 
-    /// Unwrap to the canonical pid.
-    pub fn into_inner(self) -> erly_symbols::Pid {
-        self.0
+    /// Current BEAM node atom represented by this identity.
+    #[must_use]
+    pub fn node_atom(&self) -> erly_symbols::Atom {
+        self.origin.with_node_creation(|node, _| node.clone())
+    }
+
+    /// Current BEAM node creation represented by this identity.
+    #[must_use]
+    pub fn creation(&self) -> u32 {
+        self.origin.with_node_creation(|_, creation| creation)
+    }
+    /// Whether this PID retains VM-local provenance.
+    ///
+    /// This does not grant access to the owning domain. Code that needs local
+    /// authority must already hold a [`VmIdentityDomain`] and use
+    /// [`Self::local_parts`] to validate this PID against it.
+    #[must_use]
+    pub fn is_internal(&self) -> bool {
+        self.origin.is_internal()
+    }
+
+    /// Return an opaque stable key when this is a VM-local pid.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn exact_local_identity_key(&self) -> Option<LocalPidIdentityKey> {
+        let IdentityOrigin::Internal(domain) = &self.origin else {
+            return None;
+        };
+        Some(LocalPidIdentityKey {
+            domain: domain.clone(),
+            id: self.id,
+            serial: self.serial,
+        })
+    }
+
+    pub(crate) fn internal_domain(&self) -> Option<&VmIdentityDomain> {
+        self.origin.internal_domain()
+    }
+
+    pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
+        self.origin = IdentityOrigin::External(lease);
+        self
+    }
+
+    pub(crate) fn external_reusing(
+        value: erly_symbols::Pid,
+        lease: Option<&ExternalNodeLease>,
+    ) -> Self {
+        match lease.filter(|lease| lease.matches(value.node(), value.creation())) {
+            Some(lease) => Self::external_with_lease(value, lease.clone()),
+            None => Self::external(value),
+        }
+    }
+
+    /// Mint a pid owned by `domain`.
+    #[doc(hidden)]
+    #[must_use]
+    pub(crate) fn from_internal(domain: VmIdentityDomain, id: u32, serial: u32) -> Self {
+        Self {
+            origin: IdentityOrigin::Internal(domain),
+            id,
+            serial,
+        }
+    }
+
+    /// Import a canonical pid whose source representation is unknown or
+    /// external to the receiving VM.
+    #[must_use]
+    pub fn external(value: erly_symbols::Pid) -> Self {
+        let lease = ExternalNodeLease::acquire_atom(value.node().clone(), value.creation());
+        Self::external_with_lease(value, lease)
+    }
+
+    /// Import a pid while reusing a retained lease for the same node incarnation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn external_with_lease(value: erly_symbols::Pid, lease: ExternalNodeLease) -> Self {
+        assert!(
+            lease.matches(value.node(), value.creation()),
+            "an external pid lease must match its canonical node incarnation"
+        );
+        Self {
+            origin: IdentityOrigin::External(lease),
+            id: value.id(),
+            serial: value.serial(),
+        }
+    }
+
+    /// Project the current canonical BEAM value.
+    #[must_use]
+    pub fn to_erly(&self) -> erly_symbols::Pid {
+        let (node, creation) = self.origin.node_creation();
+        erly_symbols::Pid::new(node, self.id, self.serial, creation)
+    }
+
+    /// Borrow canonical pid fields without allocating an owned projection.
+    #[doc(hidden)]
+    pub fn with_erly_parts<R>(&self, f: impl FnOnce(&erly_symbols::Atom, u32, u32, u32) -> R) -> R {
+        self.origin
+            .with_node_creation(|node, creation| f(node, self.id, self.serial, creation))
+    }
+
+    /// Return compact local fields only when this pid belongs to `domain`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn local_parts(&self, domain: &VmIdentityDomain) -> Option<(u32, u32)> {
+        self.origin.local(domain).then_some((self.id, self.serial))
+    }
+
+    /// Whether this External pid retains `lease`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retains_external_lease(&self, lease: &ExternalNodeLease) -> bool {
+        matches!(&self.origin, IdentityOrigin::External(held) if held.same_lease(lease))
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn beam_heap_words(&self) -> u64 {
+        if self.origin.is_internal() { 0 } else { 4 }
     }
 }
 
-impl From<erly_symbols::Pid> for Pid {
-    fn from(p: erly_symbols::Pid) -> Self {
-        Self(p)
+impl fmt::Debug for Pid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Pid").field(&self.to_erly()).finish()
     }
 }
 
-impl From<Pid> for erly_symbols::Pid {
-    fn from(p: Pid) -> Self {
-        p.0
+impl fmt::Display for Pid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.with_erly_parts(|node, id, serial, _| write!(f, "<{node}.{id}.{serial}>"))
+    }
+}
+
+impl PartialEq for Pid {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.serial == other.serial
+            && (self.origin.same_identity_space(&other.origin)
+                || self.origin.with_node_creation(|left_node, left_creation| {
+                    other
+                        .origin
+                        .with_node_creation(|right_node, right_creation| {
+                            left_node == right_node && left_creation == right_creation
+                        })
+                }))
+    }
+}
+
+impl Eq for Pid {}
+
+impl Hash for Pid {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.serial.hash(state);
+        self.id.hash(state);
+    }
+}
+
+impl Ord for Pid {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.serial
+            .cmp(&other.serial)
+            .then_with(|| self.id.cmp(&other.id))
+            .then_with(|| {
+                if self.origin.same_identity_space(&other.origin) {
+                    Ordering::Equal
+                } else {
+                    self.origin.with_node_creation(|left_node, left_creation| {
+                        other
+                            .origin
+                            .with_node_creation(|right_node, right_creation| {
+                                left_node
+                                    .cmp(right_node)
+                                    .then_with(|| left_creation.cmp(&right_creation))
+                            })
+                    })
+                }
+            })
+    }
+}
+
+impl PartialOrd for Pid {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -142,83 +385,534 @@ pub fn magic_ref_counter_words(counter: u64) -> [u32; 3] {
     words
 }
 
-/// In-VM wrapper around `erly_symbols::Ref`.
+/// A reference identity stored in a DREAM term.
+#[derive(Clone)]
+pub struct Ref {
+    origin: IdentityOrigin,
+    ids: [u32; erly_symbols::REF_MAX_IDS],
+    len: u8,
+}
+
+/// Opaque lifecycle-stable key for one exact VM-local reference.
 ///
-/// Identity semantics delegate to the canonical `erly_symbols::Ref`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[repr(transparent)]
-pub struct Ref(erly_symbols::Ref);
+/// The fields are private so retaining this key never exposes the embedded VM
+/// domain's minting or node-lifecycle authority.
+#[doc(hidden)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LocalRefIdentityKey {
+    domain: VmIdentityDomain,
+    ids: [u32; erly_symbols::REF_MAX_IDS],
+}
 
 impl Ref {
-    /// Construct an in-VM `Ref` from a canonical `erly_symbols::Ref`.
-    pub fn new(inner: erly_symbols::Ref) -> Self {
-        Self(inner)
+    /// Current BEAM node atom represented by this identity.
+    #[must_use]
+    pub fn node_atom(&self) -> erly_symbols::Atom {
+        self.origin.with_node_creation(|node, _| node.clone())
     }
 
-    /// The canonical ref.
-    pub fn inner(&self) -> &erly_symbols::Ref {
-        &self.0
+    /// Current BEAM node creation represented by this identity.
+    #[must_use]
+    pub fn creation(&self) -> u32 {
+        self.origin.with_node_creation(|_, creation| creation)
+    }
+    /// Whether this reference retains VM-local provenance.
+    ///
+    /// This is classification only. Validate against an explicitly held
+    /// [`VmIdentityDomain`] before exercising local authority.
+    #[must_use]
+    pub fn is_internal(&self) -> bool {
+        self.origin.is_internal()
     }
 
-    /// Unwrap to the canonical ref.
-    pub fn into_inner(self) -> erly_symbols::Ref {
-        self.0
+    /// Return an opaque stable key when this is a VM-local reference.
+    ///
+    /// The key supports cloning, equality, and hashing, but exposes no fields
+    /// and therefore cannot be used to recover identity-domain authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn exact_local_identity_key(&self) -> Option<LocalRefIdentityKey> {
+        let IdentityOrigin::Internal(domain) = &self.origin else {
+            return None;
+        };
+        Some(LocalRefIdentityKey {
+            domain: domain.clone(),
+            ids: self.ids,
+        })
+    }
+
+    pub(crate) fn internal_domain(&self) -> Option<&VmIdentityDomain> {
+        self.origin.internal_domain()
+    }
+
+    pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
+        self.origin = IdentityOrigin::External(lease);
+        self
+    }
+
+    pub(crate) fn external_reusing(
+        value: erly_symbols::Ref,
+        lease: Option<&ExternalNodeLease>,
+    ) -> Self {
+        match lease.filter(|lease| lease.matches(value.node(), value.creation())) {
+            Some(lease) => Self::external_with_lease(value, lease.clone()),
+            None => Self::external(value),
+        }
+    }
+
+    /// Mint a reference owned by `domain`.
+    #[doc(hidden)]
+    #[must_use]
+    pub(crate) fn from_internal(domain: VmIdentityDomain, ids: &[u32]) -> Self {
+        Self::from_parts(IdentityOrigin::Internal(domain), ids)
+    }
+
+    /// Import a canonical reference whose source representation is unknown or
+    /// external to the receiving VM.
+    #[must_use]
+    pub fn external(value: erly_symbols::Ref) -> Self {
+        let lease = ExternalNodeLease::acquire_atom(value.node().clone(), value.creation());
+        Self::external_with_lease(value, lease)
+    }
+
+    /// Import a reference while reusing a retained lease for the same node incarnation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn external_with_lease(value: erly_symbols::Ref, lease: ExternalNodeLease) -> Self {
+        assert!(
+            lease.matches(value.node(), value.creation()),
+            "an external reference lease must match its canonical node incarnation"
+        );
+        Self::from_parts(IdentityOrigin::External(lease), value.ids())
+    }
+
+    fn from_parts(origin: IdentityOrigin, ids: &[u32]) -> Self {
+        assert!(
+            !ids.is_empty() && ids.len() <= erly_symbols::REF_MAX_IDS,
+            "reference word count must be in 1..=5"
+        );
+        let mut stored = [0; erly_symbols::REF_MAX_IDS];
+        stored[..ids.len()].copy_from_slice(ids);
+        Self {
+            origin,
+            ids: stored,
+            len: ids.len() as u8,
+        }
+    }
+
+    /// The encoded reference words.
+    #[must_use]
+    pub fn ids(&self) -> &[u32] {
+        &self.ids[..usize::from(self.len)]
+    }
+
+    /// Project the current canonical BEAM value.
+    #[must_use]
+    pub fn to_erly(&self) -> erly_symbols::Ref {
+        let (node, creation) = self.origin.node_creation();
+        erly_symbols::Ref::new(node, creation, self.ids())
+            .expect("DREAM reference storage preserves the canonical word bound")
+    }
+
+    /// Borrow canonical reference fields without allocating an owned projection.
+    #[doc(hidden)]
+    pub fn with_erly_parts<R>(&self, f: impl FnOnce(&erly_symbols::Atom, u32, &[u32]) -> R) -> R {
+        self.origin
+            .with_node_creation(|node, creation| f(node, creation, self.ids()))
+    }
+
+    /// Return encoded words only when this reference belongs to `domain`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn local_parts(&self, domain: &VmIdentityDomain) -> Option<&[u32]> {
+        self.origin.local(domain).then_some(self.ids())
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn beam_heap_words(&self) -> u64 {
+        if self.origin.is_internal() {
+            if self.ids().len() == 5 { 4 } else { 3 }
+        } else {
+            4 + (self.ids().len() as u64 / 2)
+        }
+    }
+
+    fn normalized_ids(&self) -> &[u32] {
+        let len = self
+            .ids()
+            .iter()
+            .rposition(|word| *word != 0)
+            .map_or(0, |index| index + 1);
+        &self.ids[..len]
     }
 }
 
-impl From<erly_symbols::Ref> for Ref {
-    fn from(r: erly_symbols::Ref) -> Self {
-        Self(r)
+impl fmt::Debug for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Ref").field(&self.to_erly()).finish()
     }
 }
 
-impl From<Ref> for erly_symbols::Ref {
-    fn from(r: Ref) -> Self {
-        r.0
+impl fmt::Display for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.with_erly_parts(|node, _, ids| {
+            write!(f, "#Ref<{node}")?;
+            for word in ids {
+                write!(f, ".{word}")?;
+            }
+            f.write_str(">")
+        })
     }
 }
 
-/// In-VM wrapper around `erly_symbols::Port`.
-///
-/// Identity semantics delegate to the canonical `erly_symbols::Port`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(transparent)]
-pub struct Port(erly_symbols::Port);
+impl PartialEq for Ref {
+    fn eq(&self, other: &Self) -> bool {
+        self.normalized_ids() == other.normalized_ids()
+            && (self.origin.same_identity_space(&other.origin)
+                || self.origin.with_node_creation(|left_node, left_creation| {
+                    other
+                        .origin
+                        .with_node_creation(|right_node, right_creation| {
+                            left_node == right_node && left_creation == right_creation
+                        })
+                }))
+    }
+}
+
+impl Eq for Ref {}
+
+impl Hash for Ref {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.normalized_ids().hash(state);
+    }
+}
+
+impl Ord for Ref {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let origin_order = if self.origin.same_identity_space(&other.origin) {
+            Ordering::Equal
+        } else {
+            self.origin.with_node_creation(|left_node, left_creation| {
+                other
+                    .origin
+                    .with_node_creation(|right_node, right_creation| {
+                        left_node
+                            .cmp(right_node)
+                            .then_with(|| left_creation.cmp(&right_creation))
+                    })
+            })
+        };
+        origin_order.then_with(|| {
+            self.normalized_ids()
+                .len()
+                .cmp(&other.normalized_ids().len())
+                .then_with(|| {
+                    self.normalized_ids()
+                        .iter()
+                        .rev()
+                        .cmp(other.normalized_ids().iter().rev())
+                })
+        })
+    }
+}
+
+impl PartialOrd for Ref {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A port identity stored in a DREAM term.
+#[derive(Clone)]
+pub struct Port {
+    origin: IdentityOrigin,
+    id: u64,
+}
 
 impl Port {
-    /// Construct an in-VM `Port` from a canonical `erly_symbols::Port`.
-    pub fn new(inner: erly_symbols::Port) -> Self {
-        Self(inner)
+    /// Numeric port identifier.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
     }
 
-    /// The canonical port.
-    pub fn inner(&self) -> &erly_symbols::Port {
-        &self.0
+    /// Current BEAM node atom represented by this identity.
+    #[must_use]
+    pub fn node_atom(&self) -> erly_symbols::Atom {
+        self.origin.with_node_creation(|node, _| node.clone())
     }
 
-    /// Unwrap to the canonical port.
-    pub fn into_inner(self) -> erly_symbols::Port {
-        self.0
+    /// Current BEAM node creation represented by this identity.
+    #[must_use]
+    pub fn creation(&self) -> u32 {
+        self.origin.with_node_creation(|_, creation| creation)
+    }
+    /// Whether this port retains VM-local provenance.
+    ///
+    /// This is classification only. Validate against an explicitly held
+    /// [`VmIdentityDomain`] before exercising local authority.
+    #[must_use]
+    pub fn is_internal(&self) -> bool {
+        self.origin.is_internal()
+    }
+
+    pub(crate) fn internal_domain(&self) -> Option<&VmIdentityDomain> {
+        self.origin.internal_domain()
+    }
+
+    pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
+        self.origin = IdentityOrigin::External(lease);
+        self
+    }
+
+    pub(crate) fn external_reusing(
+        value: erly_symbols::Port,
+        lease: Option<&ExternalNodeLease>,
+    ) -> Self {
+        match lease.filter(|lease| lease.matches(value.node(), value.creation())) {
+            Some(lease) => Self::external_with_lease(value, lease.clone()),
+            None => Self::external(value),
+        }
+    }
+
+    /// Mint a port owned by `domain`.
+    #[doc(hidden)]
+    #[must_use]
+    pub(crate) fn from_internal(domain: VmIdentityDomain, id: u64) -> Self {
+        Self {
+            origin: IdentityOrigin::Internal(domain),
+            id,
+        }
+    }
+
+    /// Import a canonical port whose source representation is unknown or
+    /// external to the receiving VM.
+    #[must_use]
+    pub fn external(value: erly_symbols::Port) -> Self {
+        let lease = ExternalNodeLease::acquire_atom(value.node().clone(), value.creation());
+        Self::external_with_lease(value, lease)
+    }
+
+    /// Import a port while reusing a retained lease for the same node incarnation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn external_with_lease(value: erly_symbols::Port, lease: ExternalNodeLease) -> Self {
+        assert!(
+            lease.matches(value.node(), value.creation()),
+            "an external port lease must match its canonical node incarnation"
+        );
+        Self {
+            origin: IdentityOrigin::External(lease),
+            id: value.id(),
+        }
+    }
+
+    /// Project the current canonical BEAM value.
+    #[must_use]
+    pub fn to_erly(&self) -> erly_symbols::Port {
+        let (node, creation) = self.origin.node_creation();
+        erly_symbols::Port::new(node, self.id, creation)
+    }
+
+    /// Borrow canonical port fields without allocating an owned projection.
+    #[doc(hidden)]
+    pub fn with_erly_parts<R>(&self, f: impl FnOnce(&erly_symbols::Atom, u64, u32) -> R) -> R {
+        self.origin
+            .with_node_creation(|node, creation| f(node, self.id, creation))
+    }
+
+    /// Return the numeric key only when this port belongs to `domain`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn local_parts(&self, domain: &VmIdentityDomain) -> Option<u64> {
+        self.origin.local(domain).then_some(self.id)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn beam_heap_words(&self) -> u64 {
+        if self.origin.is_internal() { 0 } else { 4 }
     }
 }
 
-impl From<erly_symbols::Port> for Port {
-    fn from(p: erly_symbols::Port) -> Self {
-        Self(p)
+impl fmt::Debug for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Port").field(&self.to_erly()).finish()
     }
 }
 
-impl From<Port> for erly_symbols::Port {
-    fn from(p: Port) -> Self {
-        p.0
+impl fmt::Display for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.with_erly_parts(|node, id, _| write!(f, "#Port<{node}.{id}>"))
+    }
+}
+
+impl PartialEq for Port {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && (self.origin.same_identity_space(&other.origin)
+                || self.origin.with_node_creation(|left_node, left_creation| {
+                    other
+                        .origin
+                        .with_node_creation(|right_node, right_creation| {
+                            left_node == right_node && left_creation == right_creation
+                        })
+                }))
+    }
+}
+
+impl Eq for Port {}
+
+impl Hash for Port {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Ord for Port {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let origin_order = if self.origin.same_identity_space(&other.origin) {
+            Ordering::Equal
+        } else {
+            self.origin.with_node_creation(|left_node, left_creation| {
+                other
+                    .origin
+                    .with_node_creation(|right_node, right_creation| {
+                        left_node
+                            .cmp(right_node)
+                            .then_with(|| left_creation.cmp(&right_creation))
+                    })
+            })
+        };
+        origin_order.then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for Port {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::{MagicPayload, NodeIdentityReservation, Term, VmIdentityRuntimeOwner};
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::{HashMap, HashSet};
+    use std::hash::Hasher;
     use std::sync::Arc;
+
+    fn term_hash(term: &Term) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        term.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn activate(domain: &VmIdentityDomain, name: &str, creation: u32) {
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let node = NodeName::parse(name).unwrap();
+        let mut reservation = NodeIdentityReservation::exact(node, creation).unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+    }
+
+    #[test]
+    fn identity_hashes_stay_stable_across_activation_and_mixed_origins() {
+        let domain = VmIdentityDomain::new();
+        let _owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let pid = domain.mint_pid(7, 2).unwrap();
+        let port = domain.mint_port(9).unwrap();
+        let reference = domain.mint_ref([11, 0, 0]).unwrap();
+        let terms = [
+            Term::pid(pid.clone()),
+            Term::port(port.clone()),
+            Term::reference(reference.clone()),
+        ];
+        let before = terms.each_ref().map(term_hash);
+        let lookup: HashMap<Term, usize> = terms
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, term)| (term, index))
+            .collect();
+
+        activate(&domain, "hash-lifecycle@identity.test", 91);
+        let after = terms.each_ref().map(term_hash);
+        assert_eq!(before, after);
+        for (index, term) in terms.iter().enumerate() {
+            assert_eq!(lookup.get(term), Some(&index));
+        }
+
+        let external_pid = Pid::external(pid.to_erly());
+        let external_port = Port::external(port.to_erly());
+        let external_ref = Ref::external(reference.to_erly());
+        assert_eq!(pid, external_pid);
+        assert_eq!(port, external_port);
+        assert_eq!(reference, external_ref);
+        assert_eq!(
+            term_hash(&Term::pid(pid)),
+            term_hash(&Term::pid(external_pid))
+        );
+        assert_eq!(
+            term_hash(&Term::port(port)),
+            term_hash(&Term::port(external_port))
+        );
+        assert_eq!(
+            term_hash(&Term::reference(reference)),
+            term_hash(&Term::reference(external_ref))
+        );
+    }
+
+    #[test]
+    fn two_domains_and_unequal_incarnations_intentionally_hash_collide() {
+        let first = VmIdentityDomain::new();
+        let second = VmIdentityDomain::new();
+        let first_pid = first.mint_pid(5, 1).unwrap();
+        let second_pid = second.mint_pid(5, 1).unwrap();
+        assert_eq!(first_pid, second_pid);
+
+        let stale = Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("peer@identity.test"),
+            5,
+            1,
+            4,
+        ));
+        let newer = Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("peer@identity.test"),
+            5,
+            1,
+            5,
+        ));
+        assert_ne!(stale, newer);
+        assert_eq!(term_hash(&Term::pid(stale)), term_hash(&Term::pid(newer)));
+    }
+
+    #[test]
+    fn ordinary_and_magic_reference_views_share_the_same_hash_stream() {
+        let domain = VmIdentityDomain::new();
+        let words = magic_ref_counter_words(77);
+        let reference = domain.mint_magic_ref(words).unwrap();
+        let ordinary = Term::reference(reference.clone());
+        let magic = Term::magic_reference(reference, MagicPayload::new(Arc::new(77_u64)));
+        assert_eq!(ordinary, magic);
+        assert_eq!(term_hash(&ordinary), term_hash(&magic));
+    }
+
+    #[test]
+    fn local_reference_keys_normalize_trailing_zero_words_like_reference_equality() {
+        let domain = VmIdentityDomain::new();
+        let short = domain.mint_ref_words(&[17]).unwrap();
+        let padded = domain.mint_ref_words(&[17, 0, 0]).unwrap();
+
+        assert_eq!(short, padded);
+        assert!(
+            short.exact_local_identity_key() == padded.exact_local_identity_key(),
+            "equal local references must produce the same routing key"
+        );
+    }
 
     fn counter_from_words(words: [u32; 3]) -> u64 {
         (u64::from(words[2]) << 32)

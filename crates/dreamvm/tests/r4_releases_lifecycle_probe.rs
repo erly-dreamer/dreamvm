@@ -142,7 +142,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. The driver does a few `gen:call`
 /// monitors (application:load/get_key) so processes park in receive-wait;
 /// tolerate transient `Drained` until a long consecutive run signals a deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {

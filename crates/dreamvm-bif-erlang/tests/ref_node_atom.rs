@@ -14,23 +14,20 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, VmRegistries, lifecycle::seed_live_node, vm_registries};
 use dreamvm_error::NativeOutcome;
-use dreamvm_process::{PidGenerator, ProcessTable};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_process::ProcessTable;
+use dreamvm_term::{
+    NodeIdentityReservation, NodeName, OffHeapTerm, ReprView, Term, VmIdentityDomain,
+};
 use dreamvm_timer::{DeliveryKind, TimerWheel};
-use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// Extract the node-atom string from a `Repr::Ref` term, panicking otherwise.
 fn ref_node(t: &Term) -> String {
     match t.view() {
-        ReprView::Ref(r) => r.inner().node().as_str().to_string(),
+        ReprView::Ref(r) => r.to_erly().node().as_str().to_string(),
         other => panic!("expected Repr::Ref, got {other:?}"),
     }
 }
@@ -76,11 +73,11 @@ fn make_ref_carries_live_node_after_dist_up() {
 // TimerWheel -- per-instance node atom (no global state involved)
 // ---------------------------------------------------------------------------
 
-/// `TimerWheel::new()` mints timer refs with `nonode@nohost`.
+/// A timer wheel bound to a non-distributed VM mints `nonode@nohost` refs.
 #[test]
 fn timer_ref_default_node_is_nonode() {
     let dest = Term::int(0); // placeholder; timer wheel doesn't validate dest type
-    let mut w = TimerWheel::new();
+    let mut w = TimerWheel::new_in_domain(VmIdentityDomain::new());
     let r = w.start(
         0,
         1000,
@@ -89,18 +86,27 @@ fn timer_ref_default_node_is_nonode() {
         DeliveryKind::Bare,
     );
     assert_eq!(
-        r.node().as_str(),
+        r.node_atom().as_str(),
         "nonode@nohost",
-        "TimerWheel::new() must mint refs with nonode@nohost"
+        "a non-distributed VM domain must mint refs with nonode@nohost"
     );
 }
 
-/// `TimerWheel::with_node(live_atom)` mints timer refs with the live atom.
+/// A timer wheel shares the live identity published through its VM domain.
 #[test]
-fn timer_ref_with_node_carries_live_atom() {
-    let live = atom("timernode@host");
+fn timer_ref_in_distributed_domain_carries_live_atom() {
+    let domain = VmIdentityDomain::new();
+    let token = domain
+        .begin_distribution_incarnation()
+        .expect("begin timer test incarnation");
+    let mut reservation =
+        NodeIdentityReservation::exact(NodeName::parse("timernode@host").unwrap(), 1)
+            .expect("reserve timer test identity");
+    domain
+        .activate_distribution(&token, &mut reservation)
+        .expect("activate timer test identity");
     let dest = Term::int(0);
-    let mut w = TimerWheel::with_node(live);
+    let mut w = TimerWheel::new_in_domain(domain);
     let r = w.start(
         0,
         1000,
@@ -109,20 +115,27 @@ fn timer_ref_with_node_carries_live_atom() {
         DeliveryKind::Bare,
     );
     assert_eq!(
-        r.node().as_str(),
+        r.node_atom().as_str(),
         "timernode@host",
-        "TimerWheel::with_node(live) must mint refs with the live atom"
+        "a timer wheel must mint refs through its VM's live identity"
     );
 }
 
-/// `ProcessTable::with_pid_gen` propagates the pid-generator's node atom into
-/// the `TimerWheel` it creates -- so a named scheduler's timer refs carry the
-/// live node atom.
+/// `ProcessTable::new_in_domain` shares its live VM identity with the
+/// `TimerWheel` it creates, so a distributed scheduler's timer refs carry the
+/// current node atom.
 #[test]
-fn process_table_with_pid_gen_seeds_timer_wheel_node() {
-    let live_node = atom("sched@host");
-    let pid_gen = PidGenerator::new(live_node.clone());
-    let mut table = ProcessTable::with_pid_gen(pid_gen, Arc::new(AtomTable::default()));
+fn process_table_domain_seeds_timer_wheel_node() {
+    let domain = VmIdentityDomain::new();
+    let owner = domain
+        .begin_distribution_incarnation()
+        .expect("fresh scheduler test domain");
+    let mut reservation = NodeIdentityReservation::exact(NodeName::parse("sched@host").unwrap(), 1)
+        .expect("reserve scheduler test identity");
+    domain
+        .activate_distribution(&owner, &mut reservation)
+        .expect("activate scheduler test identity");
+    let mut table = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain);
 
     let value = Term::int(0);
     let timer_ref = table.timers_mut().start(
@@ -133,8 +146,8 @@ fn process_table_with_pid_gen_seeds_timer_wheel_node() {
         DeliveryKind::Bare,
     );
     assert_eq!(
-        timer_ref.node().as_str(),
+        timer_ref.node_atom().as_str(),
         "sched@host",
-        "ProcessTable::with_pid_gen must seed the timer wheel with the live node atom"
+        "ProcessTable's VM domain must seed the timer wheel with the live node atom"
     );
 }

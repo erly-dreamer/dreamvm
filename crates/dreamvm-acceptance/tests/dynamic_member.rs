@@ -61,7 +61,7 @@ use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
-use dreamvm_term::ReprView;
+use dreamvm_term::{Pid as DreamPid, ReprView};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
@@ -86,12 +86,6 @@ fn erl_atom(name: &str) -> ErlAtom {
     ErlAtom::from_utf8(name.as_bytes()).expect("valid atom")
 }
 
-/// A local-pid shaped for `node` that the pg host will treat as a local member
-/// (pid.node() == host node name, creation 1 matches the host node config).
-fn local_member(node: &str, id: u32) -> ErlPid {
-    ErlPid::new(erl_atom(node), id, 0, 1)
-}
-
 // ---------------------------------------------------------------------------
 // MeshPgNode -- TLS DreamNode + pg scope
 // ---------------------------------------------------------------------------
@@ -113,15 +107,10 @@ struct MeshPgNode {
 }
 
 impl MeshPgNode {
-    /// Build a TLS-dist mesh node + pg scope (sync portion only).
+    /// Build a listening TLS-dist mesh node + incarnation-bound pg scope.
     ///
-    /// Constructs the `DreamNode`, process table, and pg host handle. Does NOT
-    /// bind the dist listener (that is async -- call `listen_and_register`
-    /// from within a `block_on` context afterward).
-    ///
-    /// `PgHostHandle::spawn` calls `block_on` internally and MUST be called
-    /// from outside any async context. This two-phase init pattern mirrors
-    /// `pg_cross_node_convergence.rs`'s `build_pg_node`.
+    /// Listener activation and `spawn_in_domain` both use `block_on`, so this
+    /// constructor must be called outside any async context.
     fn build(
         node_name: &str,
         epmd_addr: SocketAddr,
@@ -131,13 +120,35 @@ impl MeshPgNode {
         runtime: &tokio::runtime::Handle,
     ) -> Self {
         let atoms = Arc::new(AtomTable::default());
-        let mut proc_table = ProcessTable::new(Arc::clone(&atoms));
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let mut proc_table =
+            ProcessTable::new_in_domain(Arc::clone(&atoms), identity_domain.clone());
+
+        let tls = DistTlsConfig::mutual_auth(cert, key, ca);
+        let name = NodeName::parse(node_name).expect("valid node name");
+        let mut node = DreamNode::with_epmd_in_domain(
+            name.clone(),
+            COOKIE,
+            Arc::clone(&atoms),
+            epmd_addr,
+            identity_domain.clone(),
+        )
+        .expect("valid node name")
+        .with_visibility(true)
+        .with_tls(tls);
+        runtime
+            .block_on(node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap()))
+            .expect("mesh node must listen + register with EPMD");
 
         // Spawn the pg host task (block_on-safe outside async).
         let scope_atom = erl_atom(SCOPE);
-        let (pg, _events, outbound) =
-            PgHostHandle::spawn(node_name, COOKIE, scope_atom.clone(), runtime.clone())
-                .expect("pg host task spawns");
+        let (pg, _events, outbound) = PgHostHandle::spawn_in_domain(
+            identity_domain.clone(),
+            COOKIE,
+            scope_atom.clone(),
+            runtime.clone(),
+        )
+        .expect("pg host task spawns");
         pg.enable_peer_broadcast().expect("enable_peer_broadcast");
 
         // Supervised host process: registered under the scope name so inbound
@@ -151,16 +162,10 @@ impl MeshPgNode {
             .register_name(scope_idx, host_pid)
             .expect("register scope name");
 
-        // Build the TLS-dist DreamNode, attach the pg host.
-        let tls = DistTlsConfig::mutual_auth(cert, key, ca);
-        let name = NodeName::parse(node_name).expect("valid node name");
-        let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
-            .expect("valid node name")
-            .with_visibility(true)
-            .with_tls(tls);
-        node.attach_pg_host(pg.clone(), outbound);
+        node.attach_pg_host(pg.clone(), outbound)
+            .expect("pg host shares the node's exact identity");
 
-        let (dist_tx, dist_rx) = DistInbox::new();
+        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
 
         Self {
             node,
@@ -174,22 +179,20 @@ impl MeshPgNode {
         }
     }
 
-    /// Bind the dist listener and register with EPMD (async -- must be called
-    /// from within a `block_on` / `async` context). Phase 2 of init.
-    async fn listen_and_register(&mut self) {
+    fn local_member(&self, id: u32) -> DreamPid {
         self.node
-            .listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .await
-            .expect("mesh node must listen + register with EPMD");
+            .identity_domain()
+            .mint_pid(id, 0)
+            .expect("active mesh identity mints the pg member")
     }
 
     /// Spawn a bare process (for monitor_nodes subscriber).
-    fn spawn(&mut self) -> ErlPid {
+    fn spawn(&mut self) -> DreamPid {
         self.proc_table.spawn(SpawnOpts::default())
     }
 
     /// Peek at the mailbox of a pid.
-    fn mailbox_of(&self, pid: &ErlPid) -> Vec<dreamvm_term::Term> {
+    fn mailbox_of(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
         self.proc_table
             .get(pid)
             .map(|p| p.inbox.peek_all())
@@ -301,8 +304,8 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     };
     let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
 
-    // One tokio runtime for the whole test: PgHostHandle::spawn calls block_on
-    // internally, which requires being called from OUTSIDE an async context.
+    // One tokio runtime for the whole test. Node listener activation and pg
+    // host setup use block_on and therefore run outside an async context.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -313,23 +316,14 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     let pki = ClusterPki::generate("dynamic-member", NODE_NAMES.len());
 
     // --- Step 1: Boot a 3-node cluster. ---
-    // Build the sync portion (PgHostHandle::spawn uses block_on internally
-    // and MUST run outside any async context -- same constraint as
-    // pg_cross_node_convergence.rs). The async listen/register step follows
-    // inside block_on once the pg host tasks are all spawned.
+    // Build the listening nodes outside async: each pg host binds only after
+    // the node's exact distribution incarnation is active.
     let (c0, k0, ca) = leaf_paths(&pki, 0);
     let mut n1 = MeshPgNode::build(NODE_NAMES[0], epmd_addr, c0, k0, ca, rt.handle());
     let (c1, k1, _) = leaf_paths(&pki, 1);
     let mut n2 = MeshPgNode::build(NODE_NAMES[1], epmd_addr, c1, k1, ca, rt.handle());
     let (c2, k2, _) = leaf_paths(&pki, 2);
     let mut n3 = MeshPgNode::build(NODE_NAMES[2], epmd_addr, c2, k2, ca, rt.handle());
-
-    // Bind listeners + EPMD registration (async phase of init).
-    rt.block_on(async {
-        n1.listen_and_register().await;
-        n2.listen_and_register().await;
-        n3.listen_and_register().await;
-    });
 
     // Form the 3-node mesh: n1-n2, n1-n3, n2-n3.
     rt.block_on(async {
@@ -408,7 +402,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     // --- Step 3: n1 joins a pg member BEFORE n4 connects. ---
     // This exercises the sync-on-connect (local_data reply to n4's discover):
     // n4 must see this member after the cluster forms.
-    let n1_member = local_member(NODE_NAMES[0], 101);
+    let n1_member = n1.local_member(101);
     n1.pg
         .join(EtfTerm::Atom(erl_atom(GROUP)), vec![n1_member.clone()])
         .expect("n1 joins its pg member");
@@ -422,13 +416,11 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     });
 
     // --- Step 4: Boot n4 with its own pg scope + member. ---
-    // Build is sync (PgHostHandle::spawn must run outside async context);
-    // listen_and_register is async (runs inside block_on).
+    // Build remains outside async for the incarnation-bound pg setup.
     let (c3, k3, _) = leaf_paths(&pki, 3);
     let mut n4 = MeshPgNode::build(NODE_NAMES[3], epmd_addr, c3, k3, ca, rt.handle());
-    rt.block_on(async { n4.listen_and_register().await });
 
-    let n4_member = local_member(NODE_NAMES[3], 401);
+    let n4_member = n4.local_member(401);
     n4.pg
         .join(EtfTerm::Atom(erl_atom(GROUP)), vec![n4_member.clone()])
         .expect("n4 joins its pg member");
@@ -492,7 +484,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
             n4.pump().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         });
-        if n4.members().contains(&n1_member) {
+        if n4.members().contains(&n1_member.to_erly()) {
             pg_n4_sees_n1 = true;
             break;
         }
@@ -514,7 +506,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
             n4.pump().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         });
-        if n1.members().contains(&n4_member) {
+        if n1.members().contains(&n4_member.to_erly()) {
             pg_n1_sees_n4 = true;
             break;
         }
@@ -576,7 +568,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
             n1.pump().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         });
-        if !n1.members().contains(&n4_member) {
+        if !n1.members().contains(&n4_member.to_erly()) {
             pg_n4_gone_from_n1 = true;
             break;
         }
@@ -590,7 +582,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
 
     // Sanity: n1 still has its own local member (only n4's remote entry is gone).
     assert!(
-        n1.members().contains(&n1_member),
+        n1.members().contains(&n1_member.to_erly()),
         "n1's own local pg member must survive n4's disconnect: {:?}",
         n1.members()
     );

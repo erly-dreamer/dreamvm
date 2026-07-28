@@ -276,11 +276,11 @@ fn net_kernel_second_start_reports_already_started() {
 // A pid minted BEFORE net_kernel:start carries the non-distributed identity;
 // after the node comes up, OTP's `node/1` of that pre-start pid reports the
 // started name (OTP tags local pids with a node *index* and updates index 0's
-// name on start, so the retag is observable without rewriting the pid). DREAM
-// keeps the pid generator at `nonode@nohost` for locality, so `node/1`
-// resolves the sentinel against the seeded live node to match OTP. This case
-// captures a pre-start pid (`P0`) and the worker's own pre-start `self()`, then
-// asserts both report the started name after the start, byte-matching OTP.
+// name on start, so the retag is observable without rewriting the pid). DREAM's
+// Internal pid retains its VM domain, and `node/1` projects that domain's
+// complete current wire snapshot. This case captures a pre-start pid (`P0`)
+// and the worker's own pre-start `self()`, then asserts both report the started
+// name after the start, byte-matching OTP.
 // ---------------------------------------------------------------------------
 
 #[test]

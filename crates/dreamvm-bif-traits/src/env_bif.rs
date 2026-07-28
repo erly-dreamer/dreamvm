@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use dreamvm_error::{AppEnvLookupError, Exception, NativeOutcome};
-use dreamvm_term::Term;
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use dreamvm_term::{Pid, Ref, Term};
+use erly_symbols::{Atom, NodeName};
 
 use crate::pole::Pole;
 use crate::{
@@ -43,6 +43,9 @@ pub trait EnvOps: NifExternalTermDecoder {
     fn should_yield(&self) -> bool;
     /// See [`Env::make_ref`].
     fn make_ref(&mut self) -> Ref;
+    /// VM-internal opaque-object reference minting seam.
+    #[doc(hidden)]
+    fn make_magic_ref(&mut self) -> Ref;
     /// Rustler compatibility seam; see [`Env::local_pid_domain`]. Native code
     /// should carry canonical pids and use [`Self::send`].
     #[doc(hidden)]
@@ -169,6 +172,10 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
     #[inline]
     fn make_ref(&mut self) -> Ref {
         Env::make_ref(self)
+    }
+    #[inline]
+    fn make_magic_ref(&mut self) -> Ref {
+        Env::make_magic_ref(self)
     }
     #[inline]
     fn local_pid_domain(&mut self) -> LocalPidDomain {

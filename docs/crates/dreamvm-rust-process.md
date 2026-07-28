@@ -20,7 +20,7 @@ APIs and by DREAM's Rust implementations of OTP services.
   return zero or more terms to its driver, and observe a fatal VM-side exit
   through `handle_exit`.
 - `spawn_rust_process` admits a native process to a `ProcessTable`, assigns a
-  canonical `erly_symbols::Pid`, and returns its typed host. It returns
+  VM-owned `dreamvm_term::Pid`, and returns its typed host. It returns
   `SpawnLimitError` without allocating a pid or resource when the configured
   process limit is full.
 - `RustProcessHost` drives one concrete implementation. Its direct `drive`
@@ -33,7 +33,13 @@ APIs and by DREAM's Rust implementations of OTP services.
 ## Runtime contract
 
 Native processes use the same pid generator and process table as bytecode
-processes. Messages sent to their pid enter a normal DREAM mailbox. The
+processes. The returned pid and the host's retained pid preserve their
+`VmIdentityDomain` provenance; they cannot accidentally authorize a
+same-number process in another VM. An external pid with identical visible BEAM
+fields is likewise not local authority. Message consumption validates the
+wrapper before touching the mailbox, and a host cannot be driven or exited
+through another VM's process table. Messages sent to their pid enter a normal
+DREAM mailbox. The
 scheduler drives each registered host, charges one reduction for each message
 removed from that mailbox, and owns the complete exit cleanup across process,
 port, ETS, native-route, and resource-owner state.
@@ -93,6 +99,7 @@ semantics.
 The crate tests cover:
 
 - guarded spawn, process-limit rejection, and capacity recovery after exit;
+- rejection of foreign and external same-visible pids without mailbox mutation;
 - mailbox arrival order and reply collection;
 - normal exit, link propagation, monitor delivery, and resource closure;
 - contained callback panics and bounded exit reasons;
@@ -105,7 +112,9 @@ hosted services that use this adapter.
 ## Dependencies and boundaries
 
 - `dreamvm-process` owns process records, mailboxes, admission, and lifecycle.
-- `dreamvm-term` and `erly-symbols` supply terms and canonical pid identity.
+- `dreamvm-term` supplies terms and provenance-bearing VM pid identity;
+  `erly-symbols` remains the explicit canonical projection used at BEAM
+  boundaries.
 - `dreamvm-resources` owns the typed resource wrapper and panic-dispatch guard.
 - `dreamvm-gc` owns `ForceCloseResourceDropHook`.
 - `dreamvm-bif-erlang` supplies BEAM receive-trace behavior when the `beam`

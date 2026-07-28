@@ -148,12 +148,12 @@ pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 #[doc(hidden)]
 pub use table::PreparedNifSend;
 pub use table::{
-    DistExitTarget, DistSendTarget, DistSpawnCleanupRegistry, DistSpawnCleanupState,
-    DistSpawnLinkOutcome, DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput,
-    DistSpawnReplyOutcome, DistSpawnReplyState, FastSend, LocalPidKey, MigratingProcess,
-    NameRegError, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
-    PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
-    PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
+    DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
+    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOutcome, DistSpawnReplyAction,
+    DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyState, FastSend, LocalPidKey,
+    MigratingProcess, NameRegError, OffVmRemoteAction, OffVmRemoteChannelTarget,
+    PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
+    PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
     PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
     PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
     ProcessTable, RegName, SendError, SpawnLimitError,

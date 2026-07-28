@@ -24,9 +24,9 @@ evidence attached to every Rustler row.
 D2-VM, both D2-process slices, D2-resource, and scheduler-owned custom resource
 destructors are integrated. Resource monitoring/down callbacks and safe
 resource-backed binaries are complete in the current R3 slice. The next
-bounded restart point is the remaining identity-provenance work; it does not
-reopen implicitly. AOT and generated NIF-cost work are independent programs
-whose status is owned by their own plans.
+bounded restart point is the remaining identity-provenance evidence and
+`LOCAL_EXT` work; it does not reopen implicitly. AOT and generated NIF-cost
+work are independent programs whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
 
@@ -54,9 +54,9 @@ whose status is owned by their own plans.
     tests prove isolation and cleanup. The same-source nested proof runs
     `maps:update_with/3` with `&Native.dirty_vm_error/1`, so an atom-returning
     dirty Rustler body must retain the exact-VM handoff through the outer
-    continuation. Current local-node/reference behavior may be used only where
-    it matches today's VM model; it must be recorded as migration debt to ADR
-    0040 rather than claimed as final per-VM provenance.
+    continuation. The core identity wrappers now retain exact per-VM
+    provenance; the still-open ADR 0040 collection and terminal evidence must
+    not be inferred from this Rustler-specific proof.
 - [ ] Resume the remaining Rustler program in this order, with a review and
   green integration boundary between capability families:
   1. [x] D2-VM.
@@ -67,15 +67,15 @@ whose status is owned by their own plans.
      - [x] scheduler-owned custom destructors and ordinary `Drop`;
      - [x] `down` callbacks and monitoring/demonitoring; and
      - [x] safe resource-backed binaries.
-  6. [ ] Complete ADR 0040's identity-provenance program after the validated
-     dynamic-distribution start owner prerequisite:
+  6. [ ] Close ADR 0040's remaining collection, connection-ownership, and
+     terminal evidence after the wrapper foundation:
      - [x] integrate the start-only multi-scheduler owner, worker activation,
        serving, boot handoff, and quiesced final drain;
      - [x] add the narrow on-demand owner lifecycle for
        `net_kernel:stop/0`, system-only worker reset, peer node-down, and
        same-name restart; and
-     - [ ] complete Internal/External provenance, collection parity,
-       collision leases, and terminal lifecycle through ADR 0040.
+     - [ ] complete collection parity, connection-scoped retained state, and
+       the terminal lifecycle matrix through ADR 0040.
   7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
      distribution stack-safety work.
   8. [x] Finish realistic ports and unchanged-dependency certification.
@@ -245,9 +245,10 @@ whose status is owned by their own plans.
   `binary:referenced_byte_size/1`, `binary:copy/1` release behavior, and
   same-source stock-Rustler/DREAM evidence. Keep the unsafe unchecked helper
   declined.
-- [ ] Replace value-based local-identity heuristics with ADR 0040's explicit
-  Internal/External provenance before completing `LOCAL_EXT` or deleting the
-  normalization walks.
+- [x] Replace value-based local-identity heuristics with ADR 0040's explicit
+  Internal/External wrappers and delete the recursive distribution/BIF
+  normalization walks. `LOCAL_EXT` and terminal evidence remain separate
+  unchecked work below.
   - [ ] Pin mutable internal-pid ordering before choosing a DREAM collection
     policy. Run one compiled escript unchanged on pinned OTP and DREAM through
     a private EPMD; cover flat-map order, lookup, exact/coercing rebuild
@@ -256,12 +257,20 @@ whose status is owned by their own plans.
     same-name restart.
     - [x] Keep the pinned-OTP 29.0.1 characterization active and deterministic:
       project runtime pids to semantic labels and raw creations to predicates.
-    - [ ] Complete the direct DREAM replay. The multi-scheduler distribution
-      owner now covers activation, stop/reset, and same-name restart, removing
-      the earlier lifecycle prerequisite. Keep the temporary `#[ignore]` until
-      ADR 0040's explicit Internal/External provenance and collection behavior
-      run that owner through the same fixture. A permanent skip or a
-      DREAM-only expected value is not an acceptable completion.
+    - [x] Replace ETS `ordered_set`'s lifecycle-mutable `BTreeMap` keys with a
+      private topology-preserving AVL. Retain OTP's physical traversal and
+      reusable traversal-cursor behavior across activation, stop, and restart;
+      current-comparator lookup/update/delete may temporarily miss a row that
+      physical traversal still reports. Pin successful and failed mutations,
+      first/last/next/prev sequences, cursor reset, and AVL balance/size
+      invariants without silently rebuilding.
+    - [ ] Complete the aggregate direct DREAM replay. The multi-scheduler
+      distribution owner, lifecycle-stale flat-map logical Eq/Ord/Hash view,
+      and ETS topology-preserving ordered set have focused active coverage.
+      The unchanged aggregate fixture now reaches DREAM but times out in its
+      `global`/Mnesia application path; keep that precise temporary `#[ignore]`
+      until those applications can complete the same fixture. A permanent skip
+      or a DREAM-only expected value is not an acceptable completion.
     - [x] Extend the pinned-OTP evidence to the actual arbitrary-term registry
       and Mnesia rather than inferring either from flat maps or ETS. `global`
       is the relevant registry: it retains lookup and mutation behavior in its
@@ -279,42 +288,39 @@ whose status is owned by their own plans.
       predicates only. OTP's `NEW_FUN_EXT` encoder uses the init pid and its
       decoder validates then discards the creator, so stale/foreign creators do
       not change the decoded fun while an oversized exact-current creator still
-      raises `badarg`. Keep the direct DREAM replay ignored until the wrapper
-      and mutable lifecycle prerequisites land; this evidence does not complete
-      the aggregate ADR item or the known-source two-VM matrix.
+      raises `badarg`. The focused pid/reference DREAM replay is active across
+      exact-current decode, stop, stale decode, and same-name restart. The
+      unchanged aggregate port/fun replay remains ignored because DREAM's
+      `erlang:ports/0` exposes no initial runtime port, so it cannot yet reach
+      the identity assertions. This does not complete the aggregate ADR item or
+      the separate known-source two-VM matrix.
   - [x] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
     re-export the existing `LocalPidDomain` so Rustler and core identities share
     one source-VM token rather than parallel domains. Rebase the existing
     `ReplyScope`, `LiveNodeIdentity`, and `VmScopeId` same-VM checks onto that
     token without erasing their purpose-specific wrappers.
-  - [ ] Give the DREAM pid, port, and reference wrappers private Internal and
+  - [x] Give the DREAM pid, port, and reference wrappers private Internal and
     External representations while keeping `erly-symbols` canonical and
     excluding provenance from BEAM Eq/Ord/Hash. Make one coordinated API cut,
     migrate all in-repository callers, and delete ambiguous constructors rather
     than retaining deprecated aliases or requiring a version bump.
-    - [ ] Reconcile `Scheduler::with_node`'s named, creation-zero internal
-      identities with the still non-distributed VM domain. The legacy
-      scheduler constructor currently mints storage identities as `name@host`/`0`
-      while the public domain correctly remains `nonode@nohost`/`0` until a
-      real distribution owner acts; current domain-derived locality can
-      therefore reject the scheduler's own pid as a timer destination. The
-      Internal wrapper and domain-validated locality migration owns this
-      distinction. Do not fabricate distribution activation or reserve a
-      public node/creation pair merely to make the two representations compare
-      equal.
+    - [x] Reconcile `Scheduler::with_node` with the non-distributed VM domain.
+      Scheduler-local identities are minted as Internal wrappers from that
+      domain and follow its lifecycle; construction does not fabricate
+      distribution activation or reserve a public node/creation pair.
   - [ ] Complete VM-domain runtime and lifecycle integration.
     - [x] Inject one domain into every scheduler/process/port table and node
       service at construction; remove allocate-then-replace assembly seams.
     - [x] Harden the current shared reference sequence so it issues
       `u64::MAX` once and then fails loudly before reuse. This closes the
       allocator-wrap prerequisite without claiming that the still-open
-      VM-domain lifecycle and provenance gates have landed.
+      collection and terminal-evidence gates have landed.
     - [x] Map that shared `u64` through OTP 29's three-word reference layout:
       low 18 bits in word zero, remaining low-32 counter bits in word one, and
       high 32 bits in word two. Timer thread ids and magic/resource markers use
       OTP's reserved word-one fields, with boundary and concurrent-nonreuse
-      tests. This is numeric/wire parity only; per-domain ownership remains in
-      the unchecked lifecycle and provenance work below.
+      tests. This is numeric/wire parity; collection and terminal behavior
+      remain in the unchecked evidence below.
     - [x] Keep source ownership stable while the atomically observed current
       wire name/creation follows OTP's non-distributed -> distributed ->
       stopped -> restarted -> terminal lifecycle; listener-only shutdown must
@@ -325,14 +331,12 @@ whose status is owned by their own plans.
         owner. Pre-existing primary and sibling handles observe that shared
         snapshot, and production exposes no name-only domain mutation. This
         substep certifies start-time publication; the following substep closes
-        the on-demand stop/restart owner. Collision leases and wrapper
-        provenance remain open.
+        the on-demand stop/restart owner.
       - [x] Reset the complete wire snapshot to
         `nonode@nohost`/creation `0` after the on-demand owner has closed
-        ingress, quiesced workers, reported peer node-down, and cleared every
-        scheduler-local wire alias. Same-name restart publishes a fresh
-        snapshot before reactivating those workers. Collision leases and
-        wrapper provenance remain open.
+        ingress, quiesced workers, reported peer node-down, and settled every
+        scheduler's old-incarnation distribution work. Same-name restart
+        publishes a fresh snapshot before reactivating those workers.
       - [x] Replace unrestricted snapshot mutation with typed
         non-distributed/distributed/terminal transitions. Static listeners
         commit before accept, a dynamic NameMe client adopts the exact
@@ -344,30 +348,42 @@ whose status is owned by their own plans.
         pre-publication binds release their reservation. All runtime-owner
         acquisitions for one domain share one last-drop group, and the last
         scheduler owner terminalizes retained projections. This does not claim
-        the still-open collision registry/lease or wrapper provenance work.
+        the still-open terminal differential matrix.
     - [x] Avoid node/creation pairs retained by active or Terminal domains and
       live peer connections during activation. Static activation clamps to
       `4` and advances; dynamic NameMe reserves the immutable proposal before
       the challenge reply or rejects it. Reservations roll back on every
       pre-publication failure, and each connection retains one peer lease
-      through standalone maps and the unified pool. Decoded identity values
-      join the registry with the explicit wrapper work below.
-  - [ ] Convert every local pid, port, reference, monitor/timer/alias/request,
+      through standalone maps and the unified pool. Decoded External identities
+      retain the corresponding lease in their wrappers.
+  - [x] Convert every local pid, port, reference, monitor/timer/alias/request,
     magic-resource reference, and local-fun creator mint to explicit Internal
     construction.
-  - [ ] Keep raw ETF decode External; add explicit VM-context classification to
+  - [x] Keep raw ETF decode External; add explicit VM-context classification to
     direct and generic decode so source-erased exact-current node-name/creation
     values internalize and stale/foreign values remain External.
-  - [ ] Preserve the source domain through clone, detach, destination copy, and
+  - [x] Preserve the source domain through clone, detach, destination copy, and
     retained Rustler terms; known-source cross-VM ingress externalizes and stays
     External even on an exact visible match, never rebinding to the destination
     VM.
-  - [ ] Route ProcessTable, port, monitor, timer, alias, scheduler, and
+  - [x] Route ProcessTable, port, monitor, timer, alias, scheduler, and
     local-node operations with DREAM wrappers or domain-validated local keys
     before projecting a canonical erly identity.
-  - [ ] Make ordinary ETF, `external_size`, iovec, Rust entry points, and
+    - [x] Replace pending registered-name monitor placeholder pids with one
+      typed `DistMonitorTarget` carrying either a pid or `{node, name}`.
+    - [x] Carry the inbound distribution peer separately from the semantic
+      requester for spawn replies; a third-node requester does not identify
+      the connection that delivered the request.
+    - [ ] Consolidate per-process `monitors_out` / `name_monitors_out` state
+      behind one typed pid-or-name monitor target.
+    - [x] Scope inbound registered-name monitor bindings by both peer and
+      reference, matching OTP's per-connection ownership.
+    - [ ] Replace spawn-reply boolean/placeholder/parallel-error carriers with
+      one typed accepted-or-refused outcome so retained state cannot
+      contradict itself.
+  - [x] Make ordinary ETF, `external_size`, iovec, Rust entry points, and
     distribution encode project from provenance; remove both recursive
-    identity-rewrite walks only after all entry points use the same policy.
+    identity-rewrite walks after all entry points use the same policy.
   - [ ] Preserve the one-word `Term`, boxed-payload size guard, allocation
     posture, and same-domain key fast paths; add two-VM, stale-creation,
     oversized-exact-current, fun-creator, deep-container, net-kernel restart,
@@ -408,25 +424,26 @@ whose status is owned by their own plans.
   in wire order, successful flips (including `on_load` and delete) promote,
   purge never does, entries are per VM and monotonic, and visibility remains
   distinct from callability. Two separate gaps remain: VM-local `LOCAL_EXT`
-  depends on ADR 0040 provenance, while ordinary `NEWER_REFERENCE_EXT` decode
-  does not yet recover a Rustler resource allocation from its weak
-  magic-reference association. Own that payload-recovery work after
+  must build on the now-complete ADR 0040 wrapper foundation, while ordinary
+  `NEWER_REFERENCE_EXT` decode does not yet recover a Rustler resource
+  allocation from its weak magic-reference association. Own that
+  payload-recovery work after
   D2-resource establishes the retained generation/lease path; do not infer a
   payload from reference identity alone.
   - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.
-  - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary after the ADR
-    0040 identity-provenance foundation above is complete.
+  - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary on ADR 0040's
+    completed identity-provenance wrapper foundation.
   - [ ] Complete the default-unbounded ETF stack-safety program before removing
     the remaining default depth ceilings. The
     structural scanner, direct decoder mechanics, deep `Term` destruction,
     exact equality/ordering/hashing, flat sizing, structural clone/copy, direct
     encoding, safe-export walking, generic conversion, and the display-only
-    DREAM-to-erly formatting bridge are iterative. VM-local identity validation
-    and the temporary distribution normalization walks remain under the
-    separate `LOCAL_EXT` and identity-provenance program above. Do not treat
-    direct-codec completion as completion of that broader program.
+    DREAM-to-erly formatting bridge are iterative. The identity rewrite walks
+    are gone; `LOCAL_EXT`, the separate erly/distribution decoder ceiling, and
+    terminal identity evidence remain under their explicit rows. Do not treat
+    direct-codec completion as completing those programs.
     - [x] Replace recursive direct ETF container construction with explicit
       build frames while retaining the public legacy construction ceiling.
     - [x] Make deep `Term` destruction, exact equality/ordering/hashing, and flat
@@ -451,10 +468,10 @@ whose status is owned by their own plans.
       retain only HAMT display's required sorted pair vector.
     - [x] Remove DREAM's default BIF/NIF depth policy and private direct-decoder
       ceiling while retaining explicit caller-selected depth and size bounds.
-      This direct codec does not pass through distribution normalization.
-    - [ ] Complete VM-local identity provenance and delete the temporary
-      recursive distribution normalization walks before removing the separate
-      erly/distribution decoder ceiling.
+      This direct codec already uses boundary projection rather than an
+      identity-rewrite walk.
+    - [ ] Remove the separate erly/distribution decoder ceiling now that
+      VM-local identity provenance and rewrite-walk removal are complete.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,

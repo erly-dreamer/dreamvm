@@ -33,10 +33,14 @@
 //! with `unsafe-arena` on; the flag round-trip is checked in every build.
 
 use dreamvm_process::{MsgToken, PidGenerator, Process, SpawnOpts};
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::{Term, VmIdentityDomain};
 
-fn make_pid() -> Pid {
-    Pid::new(PidGenerator::local().next())
+fn make_process(domain: &VmIdentityDomain, pid_gen: &PidGenerator, opts: SpawnOpts) -> Process {
+    let number = pid_gen.next();
+    let pid = domain
+        .mint_pid(number.id, number.serial)
+        .expect("generated local pid is valid");
+    Process::new(domain.clone(), pid, opts)
 }
 
 /// A three-element integer list `[a, b, c]` -- three cons cells, so it is a
@@ -55,14 +59,17 @@ fn list3(a: i64, b: i64, c: i64) -> Term {
 /// test below.
 #[test]
 fn spawn_opt_message_queue_data_sets_the_flag() {
-    let default = Process::new(make_pid(), SpawnOpts::default());
+    let domain = VmIdentityDomain::new();
+    let pid_gen = PidGenerator::new();
+    let default = make_process(&domain, &pid_gen, SpawnOpts::default());
     assert!(
         !default.flags.message_queue_data_off_heap,
         "default mailbox mode is on_heap"
     );
 
-    let off = Process::new(
-        make_pid(),
+    let off = make_process(
+        &domain,
+        &pid_gen,
         SpawnOpts {
             message_queue_data_off_heap: Some(true),
             ..SpawnOpts::default()
@@ -73,8 +80,9 @@ fn spawn_opt_message_queue_data_sets_the_flag() {
         "spawn_opt {{message_queue_data, off_heap}} sets the flag"
     );
 
-    let on = Process::new(
-        make_pid(),
+    let on = make_process(
+        &domain,
+        &pid_gen,
         SpawnOpts {
             message_queue_data_off_heap: Some(false),
             ..SpawnOpts::default()
@@ -91,7 +99,9 @@ fn spawn_opt_message_queue_data_sets_the_flag() {
 /// contrast against.
 #[test]
 fn on_heap_message_is_a_gc_root() {
-    let mut p = Process::new(make_pid(), SpawnOpts::default());
+    let domain = VmIdentityDomain::new();
+    let pid_gen = PidGenerator::new();
+    let mut p = make_process(&domain, &pid_gen, SpawnOpts::default());
     p.push_msg_token(list3(1, 2, 3), MsgToken::Undefined);
     assert_eq!(
         p.inbox.roots_mut().count(),
@@ -123,9 +133,13 @@ mod arena {
     /// does grow it and IS a root. Same message, opposite residency.
     #[test]
     fn off_heap_message_bypasses_the_young_region_and_the_rootset() {
+        let domain = VmIdentityDomain::new();
+        let pid_gen = PidGenerator::new();
+
         // off_heap: the message lands in a fragment, not the young region.
-        let mut off = Process::new(
-            make_pid(),
+        let mut off = make_process(
+            &domain,
+            &pid_gen,
             SpawnOpts {
                 message_queue_data_off_heap: Some(true),
                 ..SpawnOpts::default()
@@ -150,7 +164,7 @@ mod arena {
         );
 
         // on_heap: the same message grows the young region and is a root.
-        let mut on = Process::new(make_pid(), SpawnOpts::default());
+        let mut on = make_process(&domain, &pid_gen, SpawnOpts::default());
         let young_before = on.heap.young_len();
         on.push_msg_token(list3(1, 2, 3), MsgToken::Undefined);
         assert!(
@@ -174,9 +188,12 @@ mod arena {
     /// dangle across the collection (the arc-A hazard).
     #[test]
     fn messages_survive_a_receiver_minor_gc_in_both_modes() {
+        let domain = VmIdentityDomain::new();
+        let pid_gen = PidGenerator::new();
         for off_heap in [false, true] {
-            let mut p = Process::new(
-                make_pid(),
+            let mut p = make_process(
+                &domain,
+                &pid_gen,
                 SpawnOpts {
                     message_queue_data_off_heap: Some(off_heap),
                     ..SpawnOpts::default()
@@ -202,8 +219,11 @@ mod arena {
     /// the real oracle here; the logical assertions guard the plumbing.
     #[test]
     fn off_heap_message_is_freed_on_consume() {
-        let mut p = Process::new(
-            make_pid(),
+        let domain = VmIdentityDomain::new();
+        let pid_gen = PidGenerator::new();
+        let mut p = make_process(
+            &domain,
+            &pid_gen,
             SpawnOpts {
                 message_queue_data_off_heap: Some(true),
                 ..SpawnOpts::default()
@@ -240,7 +260,9 @@ mod arena {
     /// survive the GC value-preserved.
     #[test]
     fn runtime_switch_keeps_pre_switch_message_rooted() {
-        let mut p = Process::new(make_pid(), SpawnOpts::default());
+        let domain = VmIdentityDomain::new();
+        let pid_gen = PidGenerator::new();
+        let mut p = make_process(&domain, &pid_gen, SpawnOpts::default());
 
         // Delivered while on_heap: a young-region root.
         p.push_msg_token(list3(1, 2, 3), MsgToken::Undefined);

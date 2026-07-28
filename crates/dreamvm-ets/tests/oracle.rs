@@ -28,14 +28,21 @@ use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::NativeOutcome;
 use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
 use dreamvm_ets::{parse_table_options, term_to_list, vec_to_list};
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as ErlPid, ReprView, Term, VmIdentityDomain};
 use num_bigint::BigInt as NumBigInt;
 use serde::Deserialize;
 
 fn make_pid(id: u32) -> ErlPid {
-    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-    ErlPid::new(node, id, 0, 0)
+    test_domain().mint_pid(id, 0).expect("test pid")
+}
+
+fn test_domain() -> &'static VmIdentityDomain {
+    static DOMAIN: std::sync::OnceLock<VmIdentityDomain> = std::sync::OnceLock::new();
+    DOMAIN.get_or_init(VmIdentityDomain::new)
+}
+
+fn new_registry() -> EtsRegistry {
+    EtsRegistry::new(test_domain().clone())
 }
 
 fn atom_term(s: &str) -> Term {
@@ -81,7 +88,7 @@ fn cons(head: Term, tail: Term) -> Term {
 #[test]
 fn oracle_new_set_member_false_on_fresh() {
     // OTP: T = ets:new(t,[]), false = ets:member(T, 1).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -99,7 +106,7 @@ fn oracle_new_set_member_false_on_fresh() {
 fn oracle_new_bag_allows_multiple_per_key() {
     // OTP: T = ets:new(b,[bag]), ets:insert(T,{1,a}), ets:insert(T,{1,b}),
     //       2 = length(ets:lookup(T, 1)).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::Bag,
@@ -120,7 +127,7 @@ fn oracle_new_bag_allows_multiple_per_key() {
 #[test]
 fn oracle_new_ordered_set_first_is_smallest_key() {
     // OTP: T = ets:new(os,[ordered_set]), insert 3,1,2 -> first = 1.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::OrderedSet,
@@ -142,7 +149,7 @@ fn oracle_new_ordered_set_first_is_smallest_key() {
 #[test]
 fn oracle_insert_and_lookup_set() {
     // OTP: [{42, hello}] = ets:lookup(T, 42) after insert.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -158,7 +165,7 @@ fn oracle_insert_and_lookup_set() {
 #[test]
 fn oracle_insert_overwrites_same_key_in_set() {
     // OTP: [{1, new}] = ets:lookup(T, 1) after inserting {1,old} then {1,new}.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -200,7 +207,7 @@ fn oracle_insert_new_duplicate_batch_uses_table_collision_rules() {
 
     for (table_type, expected_objects) in expected {
         for read_concurrency in [false, true] {
-            let mut registry = EtsRegistry::new();
+            let mut registry = new_registry();
             let owner = make_pid(1);
             let id = registry
                 .new_table(
@@ -244,7 +251,7 @@ fn oracle_insert_invalid_batch_inserts_nothing() {
         TableType::DuplicateBag,
     ] {
         for read_concurrency in [false, true] {
-            let mut registry = EtsRegistry::new();
+            let mut registry = new_registry();
             let owner = make_pid(1);
             let id = registry
                 .new_table(
@@ -280,7 +287,7 @@ fn oracle_insert_invalid_batch_inserts_nothing() {
 #[test]
 fn oracle_lookup_missing_key_returns_empty_list() {
     // OTP: [] = ets:lookup(T, no_such_key).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -292,7 +299,7 @@ fn oracle_lookup_missing_key_returns_empty_list() {
 
 #[test]
 fn oracle_member_false_before_insert() {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -304,7 +311,7 @@ fn oracle_member_false_before_insert() {
 
 #[test]
 fn oracle_member_true_after_insert() {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -322,7 +329,7 @@ fn oracle_member_true_after_insert() {
 
 #[test]
 fn oracle_delete_key_removes_entry() {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -342,7 +349,7 @@ fn oracle_delete_key_removes_entry() {
 #[test]
 fn oracle_lookup_element_returns_nth_element() {
     // OTP: second = ets:lookup_element(T, elem_key, 3).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -363,7 +370,7 @@ fn oracle_lookup_element_returns_nth_element() {
 #[test]
 fn oracle_lookup_element_bad_pos_raises_badarg() {
     // OTP: raises error:badarg when pos > tuple_size.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -378,7 +385,7 @@ fn oracle_lookup_element_bad_pos_raises_badarg() {
 #[test]
 fn oracle_ordered_set_next_traversal() {
     // OTP: 1 = first, 2 = next(T, 1), '$end_of_table' = next(T, 2).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::OrderedSet,
@@ -401,7 +408,7 @@ fn oracle_ordered_set_next_traversal() {
 
 #[test]
 fn oracle_first_on_empty_table() {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("e"), TableOptions::default(), owner.clone())
@@ -532,7 +539,7 @@ fn oracle_write_concurrency_info_matrix() {
                         let opts = parsed.unwrap_or_else(|e| {
                             panic!("cell {ty:?}/{access:?}/{o:?}: unexpected parse error {e:?}")
                         });
-                        let mut reg = EtsRegistry::new();
+                        let mut reg = new_registry();
                         let owner = make_pid(1);
                         let tid = reg
                             .new_table(atom_term("wc"), opts, owner.clone())
@@ -591,7 +598,7 @@ fn oracle_write_concurrency_explicit_locks_are_reduced() {
         ]);
         let opts = parse_table_options(&opts_list)
             .unwrap_or_else(|e| panic!("N={requested}: unexpected parse error {e:?}"));
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = reg
             .new_table(atom_term("wc"), opts, owner.clone())
@@ -651,7 +658,7 @@ fn ordered_set_tid(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
 fn oracle_first_lookup_next_lookup_ordered_set_forward() {
     // OTP: {a,[{a,1}]} = first_lookup, {b,[{b,2}]} = next_lookup(.,a),
     //      '$end_of_table' = next_lookup(.,c).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_tid(&mut reg, &owner);
     for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
@@ -682,7 +689,7 @@ fn oracle_first_lookup_next_lookup_ordered_set_forward() {
 fn oracle_last_lookup_prev_lookup_ordered_set_reverse() {
     // OTP: {c,[{c,3}]} = last_lookup, {b,[{b,2}]} = prev_lookup(.,c),
     //      '$end_of_table' = prev_lookup(.,a).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_tid(&mut reg, &owner);
     for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
@@ -711,7 +718,7 @@ fn oracle_last_lookup_prev_lookup_ordered_set_reverse() {
 
 #[test]
 fn oracle_first_lookup_empty_is_end_of_table() {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_tid(&mut reg, &owner);
     assert_eq!(
@@ -727,7 +734,7 @@ fn oracle_first_lookup_empty_is_end_of_table() {
 #[test]
 fn oracle_first_lookup_set_wraps_single_object_in_list() {
     // OTP: {k,[{k,42}]} = ets:first_lookup(T) on a set table.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("s"), TableOptions::default(), owner.clone())
@@ -747,7 +754,7 @@ fn oracle_first_lookup_set_wraps_single_object_in_list() {
 #[test]
 fn oracle_first_lookup_bag_returns_all_objects() {
     // OTP: {a,[{a,1},{a,2}]} = ets:first_lookup(T) on a bag table.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::Bag,
@@ -776,7 +783,7 @@ fn oracle_first_lookup_bag_returns_all_objects() {
 fn oracle_delete_all_objects_clears_and_keeps_table() {
     // OTP: true = delete_all_objects, then size 0, first '$end_of_table',
     //      and a fresh insert is visible (the table survives).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_tid(&mut reg, &owner);
     for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
@@ -807,7 +814,7 @@ fn oracle_delete_all_objects_clears_and_keeps_table() {
 #[test]
 fn oracle_tab2list_length() {
     // OTP: 2 = length(ets:tab2list(T)) after 2 inserts.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -825,7 +832,7 @@ fn oracle_tab2list_length() {
 #[test]
 fn oracle_info_size_zero_on_new_table() {
     // OTP: 0 = ets:info(T, size).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -837,7 +844,7 @@ fn oracle_info_size_zero_on_new_table() {
 
 #[test]
 fn oracle_info_type_set() {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -854,7 +861,7 @@ fn oracle_info_type_set() {
 
 #[test]
 fn oracle_info_type_ordered_set() {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::OrderedSet,
@@ -872,7 +879,7 @@ fn oracle_info_type_ordered_set() {
 #[test]
 fn oracle_select_match_all() {
     // OTP: 3 = length(ets:select(T, [{{'_','_'},[],['$_']}])).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -895,7 +902,7 @@ fn oracle_select_match_all() {
 #[test]
 fn oracle_select_with_guard_filters() {
     // OTP: 2 = length(ets:select(T, [{{'$1','_'},[{'>','$1',3}],['$_']}])).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -923,7 +930,7 @@ fn oracle_select_map_pattern_subset_match_and_body_construct() {
     //   ets:select(T, [{{'$1', #{role=>admin, age=>'$2'}}, [], [{{'$1','$2'}}]}])
     //     -> [{1,30},{3,40}]  (subset map head binds the value sub-pattern,
     //        the double-tuple-wrap body constructs {Key, Age}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -987,7 +994,7 @@ fn oracle_select_is_integer_guard_matches_bignum() {
     // stored as Repr::BigInt, so the guard must accept BigInt or the row is
     // silently dropped (BEAM divergence). OTP source: erl_db_util.c
     // matchIsInteger -> is_integer(term).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -1024,7 +1031,7 @@ fn oracle_select_is_number_guard_matches_bignum() {
     // OTP 29.0.1: `is_number/1` is true for bignums; verified live:
     // is_number(1 bsl 65) is `true`. Same eager-demote reasoning as
     // is_integer. OTP source: erl_db_util.c matchIsNumber -> is_number(term).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -1080,7 +1087,7 @@ fn oracle_select_is_record_guard_matches_tag_and_size() {
     // (erl_db_util.c line 671); erl_bif_op.c is_record_3 tuple arm
     // (line 325): exact-arity + first-element-tag test. An atom Size selects
     // the native-record arm, which is false for every tuple record.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = is_record_table(&mut reg, &owner);
 
@@ -1124,7 +1131,7 @@ fn oracle_select_is_record_2arity_guard_raises_badarg() {
     // guard_tab[] has no is_record/2 entry (erlang:match_spec_test reports
     // "Function is_record/2 does_not_exist."), even though the call form
     // erlang:is_record/2 exists and returns true for {foo,1,2}.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = is_record_table(&mut reg, &owner);
 
@@ -1152,7 +1159,7 @@ fn oracle_select_is_record_runtime_badarg_is_guard_fail() {
     //   [] = ets:select(T, [{'$1',[{is_record,'$1',foo,3.0}],['$1']}]).
     // OTP source: db_prog_match matchCatch semantics -- a guard BIF error
     // becomes guard-fail.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = is_record_table(&mut reg, &owner);
 
@@ -1234,7 +1241,7 @@ fn oracle_select_body_type_tests_return_booleans() {
     //   [true]             = ets:select(T, [{{'_','$2','_'},[],[{is_integer,'$2'}]}]),
     //   [true,true,true]   = ets:select(T, [{'$1',[],[{is_tuple,'$1'}]}]),
     //   [false,false,false] = ets:select(T, [{'$1',[],[{is_list,'$1'}]}]).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = body_lift_table(&mut reg, &owner);
 
@@ -1285,7 +1292,7 @@ fn oracle_select_body_comparisons_return_booleans() {
     //   [false,false,false] = ets:select(T, [{'$1',[],[{'=:=',1,1.0}]}]),
     //   [true,true,true]    = ets:select(T, [{'$1',[],[{'<',1,{element,1,'$1'}}]}]),
     //   [true]  = ets:select(T, [{{'_','$2','_'},[],[{'>=','$2',1}]}]).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = body_lift_table(&mut reg, &owner);
 
@@ -1333,7 +1340,7 @@ fn oracle_select_body_logical_forms_return_booleans() {
     //   [false,false,true] = [{'andalso',{is_tuple,'$1'},{is_record,'$1',foo,3}}]
     //   [false,true,true]  = [{'orelse',{is_record,'$1',foo,3},{is_record,'$1',baz,1}}]
     //   [true,false,true]  = [{'xor',{is_record,'$1',foo,3},{is_record,'$1',bar,2}}]
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = body_lift_table(&mut reg, &owner);
 
@@ -1390,7 +1397,7 @@ fn oracle_select_body_value_bifs_unchanged() {
     //   [2,1,3]       = [{size,'$1'}] body,
     //   [true,true,true] = guard [{'==',{is_tuple,'$1'},true}], body [true]
     //     (a boolean form is legal as a comparison OPERAND in guard position).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = body_lift_table(&mut reg, &owner);
 
@@ -1456,7 +1463,7 @@ fn oracle_select_is_integer3_range_form() {
     //   ets:select(T, [{{'$1'},[{is_integer,'$1',1,10}],['$1']}]) keeps 5,
     //   drops 0, 11, 5.0 (float X -> false), and a non-integer bound
     //   (is_integer,'$1',a,10) drops every row (badarg -> guard-fail).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -1495,7 +1502,7 @@ fn oracle_select_is_bitstring_guard() {
     // deterministic; under term order <<>> sorts before <<1,2>>. (DREAM's
     // byte-granular Repr::Binary agrees with is_binary on every term DREAM can
     // build; the sub-byte-bitstring split is deferred.)
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::OrderedSet,
@@ -1529,7 +1536,7 @@ fn oracle_select_map_get_present_and_guard_fail() {
     //   guard [{'==',{map_get,nope,'$1'},42}] over the same row -> [] (badkey
     //     -> guard-fail);
     //   guard [{'==',{map_get,k,'$1'},42}] -> [ok] (present).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -1575,7 +1582,7 @@ fn oracle_select_node_self_and_node_of_pid() {
     // OTP 29.0.1: body [{node}] returns the local node; [{node,'$1'}] over a
     // pid returns that pid's node; in DREAM the select caller is the owner, so
     // node/0 resolves to nonode@nohost (the owner pid's node).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -1584,7 +1591,7 @@ fn oracle_select_node_self_and_node_of_pid() {
     let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
     let tid = id.to_term();
     // Store a pid so node/1 has a node container to read.
-    let stored_pid = Term::pid(dreamvm_term::Pid::new(make_pid(7)));
+    let stored_pid = Term::pid(make_pid(7));
     reg.insert(&tid, &owner, tuple(vec![stored_pid.clone()]))
         .unwrap();
 
@@ -1618,9 +1625,9 @@ fn oracle_select_self_returns_caller_pid() {
     // OTP 29.0.1: body [{self}] returns the calling process's pid; a guard
     // [{'==','$1',{self}}] filters to the row equal to the caller. In DREAM's
     // select the caller is the owner, so {self} == owner's pid term.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(3);
-    let owner_pid_term = Term::pid(dreamvm_term::Pid::new(owner.clone()));
+    let owner_pid_term = Term::pid(owner.clone());
     let opts = TableOptions {
         access: AccessMode::Public,
         ..TableOptions::default()
@@ -1630,7 +1637,7 @@ fn oracle_select_self_returns_caller_pid() {
     // Two rows: one holding the owner's pid, one holding a different pid.
     reg.insert(&tid, &owner, tuple(vec![owner_pid_term.clone()]))
         .unwrap();
-    let other_pid_term = Term::pid(dreamvm_term::Pid::new(make_pid(99)));
+    let other_pid_term = Term::pid(make_pid(99));
     reg.insert(&tid, &owner, tuple(vec![other_pid_term]))
         .unwrap();
 
@@ -1667,7 +1674,7 @@ fn oracle_select_min_max_arithmetic_order() {
     // mixed int/float TIE the FIRST argument wins:
     //   min(3,5)=3, max(3,5)=5, min(a,1)=1, max(a,1)=a,
     //   min(1,1.0)=1, min(1.0,1)=1.0, max(1,1.0)=1.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -1717,7 +1724,7 @@ fn oracle_select_binary_part_2_and_3() {
     //   binary_part(<<1,2,3,4>>,3,-2)=<<2,3>> (negative len counts backward);
     //   binary_part(<<1,2,3,4>>,{1,2})=<<2,3>> (the /2 PosLen-tuple form);
     //   an out-of-bounds range raises badarg -> guard-fail (empty result).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -1850,7 +1857,7 @@ fn oracle_select_guard_element_requires_exactly_true() {
     //   [] = guard [5]
     //   [true] = guard ['$2']             -- only the row whose value is 'true'
     //   [true,false,5,[1,2]] = guard [{hd,{const,[true]}}]
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = truth_semantics_table(&mut reg, &owner);
 
@@ -1884,7 +1891,7 @@ fn oracle_select_guard_element_requires_exactly_true() {
 fn oracle_select_guard_not_operand_is_expression_strict_boolean() {
     // OTP 29.0.1: [false] = guard [{'not','$2'}] -- compiles (the operand is
     // an expression), and not_1 selects only the row whose value is 'false'.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = truth_semantics_table(&mut reg, &owner);
 
@@ -1904,7 +1911,7 @@ fn oracle_select_guard_and_or_evaluate_all_operands() {
     //   [] = guard [{'or',true,5}]
     //   [] = select with guard [{'or',{is_tuple,'$1'},{hd,'$1'}}]  (head '$1')
     //   [true] = guard [{'and','$2',true}]
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = truth_semantics_table(&mut reg, &owner);
 
@@ -1947,7 +1954,7 @@ fn oracle_select_guard_and_or_are_variadic() {
     //   all rows = guard [{'and',true,true,true}] / [{'and',true}] /
     //              [{'or',false,false,true}]
     //   {'EXIT',{badarg,_}} = guard [{'and'}]
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = truth_semantics_table(&mut reg, &owner);
 
@@ -1995,7 +2002,7 @@ fn oracle_select_guard_andalso_orelse_short_circuit_strict_nonlast() {
     //   [] = guard [{'andalso',5,true}]             (non-last must be bool)
     //   [] = guard [{'andalso',true,5}]             (passthrough 5 != 'true')
     //   [] = guard [{'andthen',true,5}]             (andalso synonym)
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = truth_semantics_table(&mut reg, &owner);
 
@@ -2035,7 +2042,7 @@ fn oracle_select_body_andalso_orelse_last_operand_passthrough() {
     //   [true x4]     = [{'orelse',true,5}]
     //   [42,42,42,42] = [{'andalso',true,true,42}]  -- variadic
     //   [false x4]    = [{'orelse',false}]     -- single operand
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = truth_semantics_table(&mut reg, &owner);
     let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
@@ -2087,7 +2094,7 @@ fn oracle_select_guard_xor_strict_boolean_arity_2() {
     // guard-fail, three operands is compile badarg:
     //   [false] = guard [{'xor','$2',true}]
     //   {'EXIT',{badarg,_}} = guard [{'xor',true,false,false}]
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = truth_semantics_table(&mut reg, &owner);
 
@@ -2114,7 +2121,7 @@ fn oracle_select_guard_xor_strict_boolean_arity_2() {
 #[test]
 fn oracle_match_returns_bindings() {
     // OTP: [[mval]] = ets:match(T, {mkey, '$1'}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2137,7 +2144,7 @@ fn oracle_match_returns_bindings() {
 #[test]
 fn oracle_delete_object_removes_specific_object() {
     // OTP: [{dk, 2}] = ets:lookup(T, dk) after delete_object({dk, 1}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::Bag,
@@ -2160,7 +2167,7 @@ fn oracle_delete_object_removes_specific_object() {
 #[test]
 fn oracle_delete_table_by_owner_returns_true() {
     // OTP: true = ets:delete(T) when called by the owner.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2177,7 +2184,7 @@ fn oracle_delete_table_by_owner_returns_true() {
 #[test]
 fn oracle_delete_no_such_table_raises_badarg() {
     // OTP: ets:delete(9999999) raises error:badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let bad_tid = Term::int(9_999_999);
     let result = reg.delete(&bad_tid, &owner);
@@ -2188,7 +2195,7 @@ fn oracle_delete_no_such_table_raises_badarg() {
 #[test]
 fn oracle_bag_deduplicates_identical_objects() {
     // OTP: [{1,a}] = ets:lookup(T,1) after inserting {1,a} twice into a bag.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::Bag,
@@ -2209,7 +2216,7 @@ fn oracle_bag_deduplicates_identical_objects() {
 #[test]
 fn oracle_insert_non_tuple_raises_badarg() {
     // OTP: ets:insert(T, oops) raises error:badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2225,7 +2232,7 @@ fn oracle_insert_non_tuple_raises_badarg() {
 #[test]
 fn oracle_give_away_transfer_message_shape() {
     // OTP: give_away/3 sends {'ETS-TRANSFER', Tid, FromPid, Data} to new owner.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let new_owner = make_pid(2);
     let id = reg
@@ -2304,7 +2311,7 @@ fn oracle_lookup_element_4_returns_default_on_missing_key() {
     // OTP: ets:lookup_element(T, 99, 1, fallback) = fallback when 99 absent.
     // Source: erts/emulator/beam/erl_db.c::ets_lookup_element_4 (line 2972);
     // DB_ERROR_BADKEY branch returns Default.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2319,7 +2326,7 @@ fn oracle_lookup_element_4_returns_default_on_missing_key() {
 #[test]
 fn oracle_lookup_element_4_returns_element_when_key_found() {
     // OTP: ets:lookup_element(T, 1, 2, fallback) = hello after insert({1, hello}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2337,7 +2344,7 @@ fn oracle_lookup_element_4_returns_element_when_key_found() {
 fn oracle_update_element_returns_true_on_existing_key() {
     // OTP: ets:update_element(T, 1, {2, new}) = true when key exists.
     // Source: erl_db.c::do_update_element DB_ERROR_NONE -> BIF_RET(am_true).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2364,7 +2371,7 @@ fn oracle_update_element_returns_true_on_existing_key() {
 fn oracle_update_element_returns_false_on_missing_key() {
     // OTP: ets:update_element(T, 99, {2, new}) = false when key absent.
     // Source: erl_db.c::do_update_element DB_ERROR_BADKEY -> BIF_RET(am_false).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2378,7 +2385,7 @@ fn oracle_update_element_returns_false_on_missing_key() {
 #[test]
 fn oracle_update_element_list_form_updates_multiple_fields() {
     // OTP: [{key, 77, 88}] after [{2,77},{3,88}] update.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2401,7 +2408,7 @@ fn oracle_update_element_list_form_updates_multiple_fields() {
 fn oracle_update_element_bag_raises_badarg() {
     // OTP: ets:update_element on a bag table raises error:badarg.
     // Source: erl_db.c::do_update_element "!(DB_SET|DB_ORDERED_SET)" check.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::Bag,
@@ -2419,7 +2426,7 @@ fn oracle_update_element_bag_raises_badarg() {
 fn oracle_update_counter_plain_incr_increments_counter() {
     // OTP: 5 = ets:update_counter(T, 1, 5) after insert({1, 0}).
     // Source: erl_db.c::do_update_counter plain integer form (line ~1526).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2440,7 +2447,7 @@ fn oracle_update_counter_plain_incr_increments_counter() {
 fn oracle_update_counter_tuple_op_increments_specified_field() {
     // OTP: 90 = ets:update_counter(T, key, {2, -10}) after insert({key, 100}).
     // Source: erl_db.c::do_update_counter {Pos, Incr} tuple branch.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2460,7 +2467,7 @@ fn oracle_update_counter_warp_wraps_when_threshold_exceeded() {
     // OTP: 0 = ets:update_counter(T, 1, {2, 5, 10, 0}) after insert({1, 8}).
     // 8 + 5 = 13 > 10, so wraps to 0.
     // Source: erl_db.c::do_update_counter warp logic (line ~1630).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2477,7 +2484,7 @@ fn oracle_update_counter_warp_wraps_when_threshold_exceeded() {
 fn oracle_update_counter_missing_key_raises_badarg() {
     // OTP: ets:update_counter(T, missing, 1) raises error:badarg.
     // Source: erl_db.c::do_update_counter DB_ERROR_BADPARAM on missing key.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2491,7 +2498,7 @@ fn oracle_update_counter_missing_key_raises_badarg() {
 fn oracle_update_counter_4_inserts_default_on_missing_key() {
     // OTP: 3 = ets:update_counter(T, 42, 3, {42, 0}); [{42,3}] = ets:lookup(T,42).
     // Source: ets_update_counter_4 (line 1715) inserts default then increments.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2520,7 +2527,7 @@ fn oracle_update_counter_4_default_key_element_overridden_with_lookup_key() {
     //
     // Source: erl_db_hash.c::db_lookup_dbterm_hash -- `htop[keypos] = key`
     // in the `obj != THE_NON_VALUE` (default-insert) branch.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2561,7 +2568,7 @@ fn oracle_update_counter_4_default_with_custom_keypos_overridden() {
     //   T = ets:new(t, [set, {keypos, 2}]),
     //   1 = ets:update_counter(T, k, {3, 1}, {val, placeholder, 0}),
     //   [{val, k, 1}] = ets:tab2list(T).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::Set,
@@ -2595,7 +2602,7 @@ fn oracle_update_counter_4_default_shorter_than_keypos_is_badarg() {
     // OTP 29.0.1:
     //   T = ets:new(t, [set, {keypos, 2}]),
     //   {error, badarg} = (catch ets:update_counter(T, k, {3,1}, {onlyone})).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::Set,
@@ -2620,7 +2627,7 @@ fn oracle_foldl_sums_values() {
     // OTP: 60 = ets:foldl(fun({_,V},Acc) -> Acc+V end, 0, T)
     //           after inserting {1,10},{2,20},{3,30}.
     // Source: lib/stdlib/src/ets.erl::foldl/3 (line 2487).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2647,7 +2654,7 @@ fn oracle_foldl_sums_values() {
 #[test]
 fn oracle_foldl_empty_table_returns_acc0() {
     // OTP: seed = ets:foldl(fun(_, A) -> A end, seed, T) on empty table.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2669,7 +2676,7 @@ fn oracle_foldr_sums_values() {
     // OTP: 20 = ets:foldr(fun({_,V},Acc) -> Acc+V end, 0, T)
     //           after inserting {1,5},{2,15}.
     // Source: lib/stdlib/src/ets.erl::foldr/3 (line 2529).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: TableType::OrderedSet,
@@ -2707,7 +2714,7 @@ fn oracle_update_counter_int_overflow_promotes_to_bigint() {
     // Verified against OTP 29.0.1.
     // Source: db_add_counter (erl_db_util.c lines 3206-3251) uses bignum
     // arithmetic; there is no wrapping.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2728,7 +2735,7 @@ fn oracle_update_counter_bigint_incr_accepted() {
     //      after ets:insert(T, {1, 0}).
     // Verified against OTP 29.0.1.
     // Source: do_update_counter line 1576: `if (is_big(incr))` is valid.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2749,7 +2756,7 @@ fn oracle_update_counter_bigint_field_accepted() {
     //      after ets:insert(T, {1, 1 bsl 65}).
     // Verified against OTP 29.0.1.
     // Source: do_update_counter line 1594: `if (is_big(oldcnt))` is valid.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2772,7 +2779,7 @@ fn oracle_update_counter_bigint_result_exceeds_threshold_wraps() {
     // Result = i64::MAX + 3 (a bigint) > i64::MAX (threshold) -> wraps to 0.
     // Verified against OTP 29.0.1.
     // Source: do_update_counter lines 1643-1649: CMP(newcnt, threshold) > 0.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -2852,7 +2859,7 @@ fn oracle_select3_batches_ordered_set_then_end_of_table() {
     //      {[{1,10},{2,20}], C1} = ets:select(T, [{'_',[],['$_']}], 2),
     //      {[{3,30},{4,40}], C2} = ets:select(C1),
     //      {[{5,50}], '$end_of_table'} = ets:select(C2).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "f");
     for i in 1i64..=5 {
@@ -2887,7 +2894,7 @@ fn oracle_select3_batches_ordered_set_then_end_of_table() {
 fn oracle_select3_limit_ge_size_then_end_of_table() {
     // OTP: limit >= size returns the whole table in one batch; select/1 on the
     //      continuation returns '$end_of_table'.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "f");
     for i in 1i64..=4 {
@@ -2912,7 +2919,7 @@ fn oracle_select3_limit_ge_size_then_end_of_table() {
 fn oracle_select3_no_match_returns_end_of_table() {
     // OTP: a spec that matches nothing returns '$end_of_table' directly
     //      (not {[], Cont}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "f");
     for i in 1i64..=4 {
@@ -2934,7 +2941,7 @@ fn oracle_select3_no_match_returns_end_of_table() {
 #[test]
 fn oracle_select3_nonpositive_limit_raises_badarg() {
     // OTP: ets:select(T, MS, 0) raises error:badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "f");
     let ms = list(vec![tuple(vec![
@@ -2952,7 +2959,7 @@ fn oracle_select3_tracker_online_list_not_in_guard() {
     // with not_in('$1', [RepA]) == [{'not', {'=:=', '$1', {RepA}}}] and
     // RepA = {nodea, 111} (a {name, vsn} replica ref).
     // Verified against OTP 29.0.1: online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
     let rep_a = tuple(vec![atom_term("nodea"), int(111)]);
@@ -2998,7 +3005,7 @@ fn oracle_select_tracker_tracked_values_or_guard_and_body_tuple() {
     // not_in('$3', [RepA, RepB]) == [{'not', {'or', {'=:=','$3',{RepA}}, {'=:=','$3',{RepB}}}}]
     // body [{{'$1','$2'}}] builds the {key, meta} pair.
     // Verified against OTP 29.0.1: tracked_values_result=[{k2,m2}].
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
     let rep_a = tuple(vec![atom_term("nodea"), int(111)]);
@@ -3056,7 +3063,7 @@ fn oracle_select_delete_tracker_values_spec_returns_count_and_deletes() {
     // OTP (state.ex:571): 1 = :ets.select_delete(values,
     //   [{{{topic, pid, key}, :_, :_}, [], [true]}]).
     // Verified against OTP 29.0.1: select_delete_count=1, the matched row gone.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
     let target_key = tuple(vec![
@@ -3107,7 +3114,7 @@ fn oracle_select_delete_tracker_values_spec_returns_count_and_deletes() {
 fn oracle_select_delete_false_body_deletes_nothing() {
     // OTP: a body that yields a non-`true` value deletes nothing (count 0).
     // Verified against OTP 29.0.1: select_delete_false_body_count=0.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "v");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -3133,7 +3140,7 @@ fn oracle_select_delete_pids_spec_duplicate_bag() {
     // OTP (state.ex:572): 1 = :ets.select_delete(pids,
     //   [{{pid, topic, key}, [], [true]}]) on the duplicate_bag pids table.
     // Verified against OTP 29.0.1: pids_remaining=[{pidB,topicY,keyY}].
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "pids");
     reg.insert(
@@ -3175,7 +3182,7 @@ fn oracle_match_delete_tracker_pids_pattern_duplicate_bag() {
     // OTP (state.ex:358,516): :ets.match_delete(pids, Pattern) deletes all
     //   objects matching Pattern, returns true.
     // Verified against OTP 29.0.1: match_delete_remaining=[{pidB,t3,k3}].
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "pids");
     reg.insert(
@@ -3209,7 +3216,7 @@ fn oracle_match_delete_whole_pid_pattern() {
     //   stored objects are {pid, topic, key}; a bare-atom pattern matches none
     //   (no tuple equals the atom), so the table is unchanged but true is
     //   returned. Models the leave path's whole-key match_delete.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "pids");
     reg.insert(
@@ -3237,7 +3244,7 @@ fn oracle_match_delete_whole_pid_pattern() {
 fn oracle_guard_arith_eq_coerces_int_float() {
     // OTP: [matched] = ets:select(T, [{{'$1','_'}, [{'==','$1',1.0}], [matched]}])
     //      after insert {1, a}. `==` is arithmetic: 1 == 1.0 is true.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "t");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -3257,7 +3264,7 @@ fn oracle_guard_arith_eq_coerces_int_float() {
 fn oracle_guard_exact_eq_does_not_coerce_int_float() {
     // OTP: [] = ets:select(T, [{{'$1','_'}, [{'=:=','$1',1.0}], [matched]}])
     //      after insert {1, a}. `=:=` is exact: 1 =:= 1.0 is false.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "t");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -3277,7 +3284,7 @@ fn oracle_guard_exact_eq_does_not_coerce_int_float() {
 fn oracle_guard_cross_type_number_lt_atom() {
     // OTP: number < atom in BEAM term order. {'<','$1','$2'} with $1=1, $2=a
     //      is true. Verifies the guard `<` uses BEAM total term order.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "t");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -3297,7 +3304,7 @@ fn oracle_guard_cross_type_number_lt_atom() {
 fn oracle_guard_cross_type_atom_lt_tuple() {
     // OTP: atom < tuple in BEAM term order. {'<','$2',{{x}}} with $2=a is true.
     // `{{x}}` is the constant-tuple ctor for the 1-tuple {x}.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "t");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -3328,7 +3335,7 @@ fn oracle_guard_cross_type_atom_lt_tuple() {
 /// Run `[{ {'$1','_'}, [{Op, '$1', Rhs}], [matched] }]` over a single-row
 /// ordered_set `{1, a}`; returns true iff the row is selected.
 fn select_cmp_row(op: &str, rhs: Term) -> bool {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "t");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -3404,7 +3411,7 @@ fn oracle_guard_comparators_cross_type_term_order_preserved() {
 fn oracle_bare_tuple_in_expr_position_raises_badarg() {
     // OTP: a bare {'$1','$2'} body raises badarg ("tuples are written
     // {{ ... }}"). DREAM must reject it -- compile fails -> select BadArg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "t");
     reg.insert(&tid, &owner, tuple(vec![int(1), int(2)]))
@@ -3424,7 +3431,7 @@ fn oracle_bare_tuple_in_expr_position_raises_badarg() {
 fn oracle_double_brace_tuple_ctor_in_expr_position_builds_tuple() {
     // OTP: [{2,1}] = ets:select(T, [{{'$1','$2'}, [], [{{'$2','$1'}}]}])
     //      after insert {1, 2}. The {{'$2','$1'}} ctor builds the swap tuple.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "t");
     reg.insert(&tid, &owner, tuple(vec![int(1), int(2)]))
@@ -3444,7 +3451,7 @@ fn oracle_double_brace_tuple_ctor_in_expr_position_builds_tuple() {
 fn oracle_select3_empty_table_returns_end_of_table() {
     // OTP: ets:select(EmptyTable, MS, 10) = '$end_of_table'.
     // Verified against OTP 29.0.1: select3_empty='$end_of_table'.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: AccessMode::Public,
@@ -3473,7 +3480,7 @@ fn oracle_select_count_returns_matching_count() {
     //       ets:insert(T,{3,a}),
     //       2 = ets:select_count(T, [{{'_',a},[],[true]}]).
     // Verified against OTP 29.0.1.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3499,7 +3506,7 @@ fn oracle_select_count_returns_matching_count() {
 #[test]
 fn oracle_select_count_empty_table_returns_zero() {
     // OTP: 0 = ets:select_count(EmptyTab, [{_, [], [true]}]).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3518,7 +3525,7 @@ fn oracle_select_count_empty_table_returns_zero() {
 fn oracle_select_count_false_body_counts_nothing() {
     // OTP: body must evaluate to `true` to be counted; [false] body -> 0.
     // OTP source: erl_db_hash.c::select_count_on_match_res line 2700.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3544,7 +3551,7 @@ fn oracle_rename_named_table_changes_lookup() {
     // OTP: T = ets:new(old, [named_table]), new = ets:rename(old, new),
     //       undefined = ets:whereis(old), new = ets:info(new, name).
     // Verified against OTP 29.0.1.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         named_table: true,
@@ -3571,7 +3578,7 @@ fn oracle_rename_named_table_changes_lookup() {
 #[test]
 fn oracle_rename_non_atom_new_name_raises_badarg() {
     // OTP: ets:rename(T, 42) -> error:badarg (non-atom new name).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3583,7 +3590,7 @@ fn oracle_rename_non_atom_new_name_raises_badarg() {
 #[test]
 fn oracle_rename_to_duplicate_name_raises_error() {
     // OTP: ets:rename(T1, T2name) raises when T2name is already a named table.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         named_table: true,
@@ -3606,7 +3613,7 @@ fn oracle_take_removes_and_returns_objects() {
     // OTP: T = ets:new(t,[]), ets:insert(T,{k,1}),
     //       [{k,1}] = ets:take(T,k), [] = ets:lookup(T,k).
     // Verified against OTP 29.0.1.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3627,7 +3634,7 @@ fn oracle_take_removes_and_returns_objects() {
 #[test]
 fn oracle_take_missing_key_returns_empty_list() {
     // OTP: [] = ets:take(T, missing_key).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3642,7 +3649,7 @@ fn oracle_take_bag_removes_all_objects_for_key() {
     // OTP: T = ets:new(b,[bag,public]),
     //       ets:insert(T,{1,a}), ets:insert(T,{1,b}),
     //       [{1,a},{1,b}] = lists:sort(ets:take(T,1)), [] = ets:lookup(T,1).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         table_type: dreamvm_ets::TableType::Bag,
@@ -3675,7 +3682,7 @@ fn oracle_take_bag_removes_all_objects_for_key() {
 #[test]
 fn oracle_safe_fixtable_true_returns_true() {
     // OTP: true = ets:safe_fixtable(T, true).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3688,7 +3695,7 @@ fn oracle_safe_fixtable_true_returns_true() {
 #[test]
 fn oracle_safe_fixtable_false_returns_true() {
     // OTP: true = ets:safe_fixtable(T, false).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3703,7 +3710,7 @@ fn oracle_safe_fixtable_false_returns_true() {
 #[test]
 fn oracle_safe_fixtable_non_boolean_raises_badarg() {
     // OTP: ets:safe_fixtable(T, maybe) -> error:badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3722,7 +3729,7 @@ fn oracle_safe_fixtable_non_boolean_raises_badarg() {
 #[test]
 fn oracle_setopts_heir_none_clears_heir() {
     // OTP: true = ets:setopts(T, {heir, none}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3736,7 +3743,7 @@ fn oracle_setopts_heir_none_clears_heir() {
 #[test]
 fn oracle_setopts_protection_public_changes_access() {
     // OTP: true = ets:setopts(T, {protection, public}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         access: dreamvm_ets::AccessMode::Private,
@@ -3758,7 +3765,7 @@ fn oracle_setopts_protection_public_changes_access() {
 #[test]
 fn oracle_setopts_bad_option_raises_badarg() {
     // OTP: ets:setopts(T, {unknown_option, foo}) -> error:badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3771,7 +3778,7 @@ fn oracle_setopts_bad_option_raises_badarg() {
 #[test]
 fn oracle_setopts_by_non_owner_raises_error() {
     // OTP: only the table owner may call setopts/2.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let other = make_pid(2);
     let opts = TableOptions {
@@ -3793,7 +3800,7 @@ fn oracle_match_spec_compile_returns_reference() {
     // OTP 29.0.1: CMS = ets:match_spec_compile([{{'_','$1'},[],[foo]}]),
     //   is_reference(CMS) =:= true.
     // N5: DREAM mints an opaque reference (was {'$dream_ms', Spec}).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let spec = list(vec![tuple(vec![
         tuple(vec![atom_term("_"), atom_term("$1")]),
         nil(),
@@ -3813,7 +3820,7 @@ fn oracle_match_spec_compile_returns_reference() {
 #[test]
 fn oracle_match_spec_compile_bad_spec_raises_badarg() {
     // OTP: ets:match_spec_compile(not_a_list) -> error:badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     assert!(reg.match_spec_compile(&atom_term("not_a_list")).is_err());
 }
 
@@ -3824,7 +3831,7 @@ fn oracle_match_spec_run_resolves_reference_handle() {
     // run semantics.
     // OTP 29.0.1: CMS = ets:match_spec_compile([{{'$1','_'},[],['$1']}]),
     //   [a] = ets:match_spec_run([{a,1}], CMS).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let caller = make_pid(1);
     let head = tuple(vec![atom_term("$1"), atom_term("_")]);
     let spec = list(vec![tuple(vec![head, nil(), list(vec![atom_term("$1")])])]);
@@ -3843,11 +3850,11 @@ fn oracle_is_compiled_ms_false_for_fabricated_reference() {
     // A reference that did NOT come from match_spec_compile/1 is not a
     // compiled MS. A user cannot forge OTP's magic ref either; N5 mirrors
     // that by recognising only references the registry minted.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     // make_ref-style fabricated reference (not in the compiled_ms table).
     let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
     let fab = erly_symbols::Ref::new(node, 0, &[7, 0, 0]).unwrap();
-    let fab_term = Term::reference(dreamvm_term::Ref::new(fab));
+    let fab_term = Term::reference(dreamvm_term::Ref::external(fab));
     assert!(
         !reg.is_compiled_ms(&fab_term),
         "a fabricated reference must not be a compiled MS"
@@ -3870,7 +3877,7 @@ fn oracle_is_compiled_ms_false_for_fabricated_reference() {
 fn oracle_new_anonymous_tid_is_a_reference() {
     // OTP 29.0.1: is_reference(ets:new(t, [])) =:= true,
     //   is_integer(ets:new(t, [])) =:= false.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3892,7 +3899,7 @@ fn oracle_named_table_tid_is_the_atom_name_in_all_and_returns() {
     // listing are the atom NAME (not the tid). Only the underlying
     // ets:whereis/1 surfaces the reference. This pins the named/anonymous
     // asymmetry N5 must preserve.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
         named_table: true,
@@ -3917,7 +3924,7 @@ fn oracle_reference_tid_resolves_for_every_op() {
     // The reference tid `ets:new/2` returns must be usable for every
     // `ets:*` op (insert/lookup/member/info/delete), matching OTP where the
     // returned ref is the table handle.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -3949,7 +3956,7 @@ fn oracle_reference_tid_resolves_for_every_op() {
 fn oracle_distinct_tables_get_distinct_reference_tids() {
     // Two tables created back to back have distinct reference tids
     // (OTP mints a fresh ref per table; term ordering distinguishes them).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let a = reg
         .new_table(atom_term("a"), TableOptions::default(), owner.clone())
@@ -3969,7 +3976,7 @@ fn oracle_match_spec_run_applies_compiled_ms() {
     // Verified against OTP 29.0.1:
     //   CMS = ets:match_spec_compile([{{'$1','_'},[],[{{'$1',found}}]}]),
     //   [{foo,found}] = ets:match_spec_run([{foo,bar}], CMS).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let caller = make_pid(1);
     // Build spec: [{{'$1','_'},[],[{{'$1',found}}]}]
     // Body {{...}} ctor: arity-1 tuple wrapping the inner tuple.
@@ -3995,7 +4002,7 @@ fn oracle_match_spec_run_filters_non_matching() {
     // OTP: items that don't match are excluded.
     // CMS = ets:match_spec_compile([{{a,'_'},[],[matched]}]),
     // [matched] = ets:match_spec_run([{a,1},{b,2}], CMS).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let caller = make_pid(1);
     let head = tuple(vec![atom_term("a"), atom_term("_")]);
     let spec = list(vec![tuple(vec![
@@ -4016,7 +4023,7 @@ fn oracle_match_spec_run_filters_non_matching() {
 #[test]
 fn oracle_match_spec_run_invalid_cms_raises_badarg() {
     // ets:match_spec_run([], not_a_compiled_ms) -> error:badarg.
-    let reg = EtsRegistry::new();
+    let reg = new_registry();
     let caller = make_pid(1);
     assert!(
         reg.match_spec_run(&nil(), &caller, &atom_term("not_a_cms"))
@@ -4032,7 +4039,7 @@ fn oracle_match_spec_run_invalid_cms_raises_badarg() {
 fn oracle_repair_continuation_returns_cont_unchanged() {
     // OTP: ets:repair_continuation(Cont, MS) = Cont (when Cont is already valid).
     // DREAM continuations are pure terms; repair is a no-op.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
@@ -4062,7 +4069,7 @@ fn oracle_repair_continuation_returns_cont_unchanged() {
 #[test]
 fn oracle_repair_continuation_end_of_table_passes_through() {
     // OTP: repair_continuation('$end_of_table', MS) = '$end_of_table'.
-    let reg = EtsRegistry::new();
+    let reg = new_registry();
     let ms = list(vec![tuple(vec![
         atom_term("_"),
         nil(),
@@ -4076,7 +4083,7 @@ fn oracle_repair_continuation_end_of_table_passes_through() {
 #[test]
 fn oracle_repair_continuation_bad_cont_raises_badarg() {
     // ets:repair_continuation(bad_term, MS) -> error:badarg.
-    let reg = EtsRegistry::new();
+    let reg = new_registry();
     let ms = list(vec![tuple(vec![
         atom_term("_"),
         nil(),
@@ -4141,7 +4148,7 @@ fn oracle_select_body_list_substitutes_bound_vars() {
     //   [[a,1]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$1','$2']]}]),
     //   [[1,foo]] = ets:select(T, [{{'$1','$2','$3'}, [], [['$2',foo]]}]),
     //   [[[1]]]   = ets:select(T, [{{'$1','$2','$3'}, [], [[['$2']]]}]).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = list_ctor_table(&mut reg, &owner);
 
@@ -4175,7 +4182,7 @@ fn oracle_select_body_improper_list_substitutes_both_ends() {
     // OTP 29.0.1 (row {a,1,2}):
     //   [[1|2]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$2'|'$3']]}]),
     //   [[1|foo]] = ets:select(T, [{{'$1','$2','$3'}, [], [['$2'|foo]]}]).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = list_ctor_table(&mut reg, &owner);
 
@@ -4198,7 +4205,7 @@ fn oracle_select_body_list_element_evaluates_calls() {
     //   [[2]]     = ets:select(T, [{{'$1','$2','$3'}, [], [[{'+','$2',1}]]}]),
     //   [[{1,2}]] = ets:select(T, [{{'$1','$2','$3'}, [], [[{{'$2','$3'}}]]}]),
     //   [[{x,y}]] = ets:select(T, [{{'$1','$2','$3'}, [], [[{const,{x,y}}]]}]).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = list_ctor_table(&mut reg, &owner);
 
@@ -4234,7 +4241,7 @@ fn oracle_select_guard_list_construction_compares_values() {
     // OTP 29.0.1 (row {a,1,2}):
     //   [a] = ets:select(T, [{{'$1','$2','$3'}, [{'==',['$2'],[1]}], ['$1']}]).
     // The guard builds [1] from ['$2'] and compares to the literal [1].
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = list_ctor_table(&mut reg, &owner);
 
@@ -4257,7 +4264,7 @@ fn oracle_select_body_list_with_bare_tuple_element_raises_badarg() {
     // OTP 29.0.1: body [[{'$1','$2'}]] -> error:badarg. The bare tuple inside
     // the list is rejected by dmc_list's recursive dmc_expr (tuples are
     // written {{ ... }}). DREAM must raise from select, not silently accept.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = list_ctor_table(&mut reg, &owner);
 
@@ -4273,7 +4280,7 @@ fn oracle_select_body_list_with_bare_tuple_element_raises_badarg() {
 fn oracle_select_body_list_with_unbound_var_raises_badarg() {
     // OTP 29.0.1: body [['$5']] over a head binding $1..$3 -> error:badarg.
     // The unbound-var check must recurse into list elements.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = list_ctor_table(&mut reg, &owner);
 
@@ -4349,7 +4356,7 @@ fn oracle_match3_paginates_ordered_set_short_last_page() {
     //   {[[3,30],[4,40]], C2} = ets:match(C1),
     //   {[[5,50]], '$end_of_table'} = ets:match(C2).
     // The third page is SHORT (1 < Limit), so the cont slot is '$end_of_table'.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "m");
     for i in 1i64..=5 {
@@ -4400,7 +4407,7 @@ fn oracle_match3_paginates_ordered_set_short_last_page() {
 fn oracle_match3_full_last_page_then_end_of_table() {
     // OTP 29.0.1, size 4, Limit 2 (even split): the second page is FULL, so it
     // carries a real continuation; match/1 on it then yields '$end_of_table'.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "m4");
     for i in 1i64..=4 {
@@ -4437,7 +4444,7 @@ fn oracle_match3_full_last_page_then_end_of_table() {
 fn oracle_match3_limit_ge_size_one_page() {
     // OTP 29.0.1: Limit >= size returns the whole table in one (short) page,
     // with '$end_of_table' in the cont slot.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "mge");
     for i in 1i64..=3 {
@@ -4460,7 +4467,7 @@ fn oracle_match3_limit_ge_size_one_page() {
 #[test]
 fn oracle_match3_no_match_returns_end_of_table() {
     // OTP 29.0.1: a pattern that matches nothing returns '$end_of_table'.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "mnm");
     reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -4476,7 +4483,7 @@ fn oracle_match3_no_match_returns_end_of_table() {
 fn oracle_match_object3_paginates_full_objects() {
     // OTP 29.0.1: match_object/3 pages full objects (not binding lists), same
     // continuation contract as match/3.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "mo");
     for i in 1i64..=5 {
@@ -4533,7 +4540,7 @@ fn oracle_select_replace_doubles_non_key_field() {
     //   MS=[{{'$1','$2','$3'},[],[{{'$1',{'*','$2',2}, '$3'}}]}],
     //   5 = ets:select_replace(T, MS),
     //   second field doubled, key + third field unchanged.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "sr");
     for i in 1i64..=5 {
@@ -4572,7 +4579,7 @@ fn oracle_select_replace_doubles_non_key_field() {
 fn oracle_select_replace_change_key_raises_badarg_and_leaves_table() {
     // OTP 29.0.1: a body that changes the key raises badarg WITHOUT updating
     // any object. Spec: [{{'$1','$2'},[],[{{ {'+','$1',100}, '$2'}}]}].
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srk");
     for i in 1i64..=3 {
@@ -4607,7 +4614,7 @@ fn oracle_select_replace_change_key_raises_badarg_and_leaves_table() {
 fn oracle_select_replace_key_change_badarg_on_empty_table() {
     // OTP 29.0.1: the key-preservation check is STATIC (db_match_keeps_key), so
     // a key-changing spec raises badarg even against an empty table.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "sre");
     let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
@@ -4631,7 +4638,7 @@ fn oracle_select_replace_key_change_by_float_representation_raises_badarg() {
     //   T=ets:new(t,[set]), ets:insert(T,{1,a}),
     //   catch ets:select_replace(T,[{{'$1','$2'},[],[{{1.0,'$2'}}]}]) -> badarg,
     //   ets:tab2list(T) -> [{1,a}].
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srf");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -4654,7 +4661,7 @@ fn oracle_select_replace_key_change_by_float_representation_raises_badarg() {
 #[test]
 fn oracle_select_replace_key_preserving_empty_table_returns_zero() {
     // OTP 29.0.1: a key-preserving spec on an empty table returns 0.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srz");
     let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
@@ -4667,7 +4674,7 @@ fn oracle_select_replace_key_preserving_empty_table_returns_zero() {
 fn oracle_select_replace_guard_filters_count() {
     // OTP 29.0.1: only rows passing the guard are replaced; count = matched.
     //   [{{'$1','$2'},[{'>','$1',3}],[{{'$1',999}}]}] over keys 1..5 -> count 2.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srg");
     for i in 1i64..=5 {
@@ -4693,7 +4700,7 @@ fn oracle_select_replace_guard_filters_count() {
 fn oracle_select_replace_different_arity_allowed() {
     // OTP 29.0.1: the replacement need NOT keep the arity -- only the key.
     //   {1,a,b} -> {1,a} is allowed (count 1).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "sra");
     reg.insert(
@@ -4715,7 +4722,7 @@ fn oracle_select_replace_different_arity_allowed() {
 #[test]
 fn oracle_select_replace_whole_object_body_allowed() {
     // OTP 29.0.1: a '$_' body (return the whole object unchanged) keeps the key.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srw");
     reg.insert(&tid, &owner, tuple(vec![int(1), int(2)]))
@@ -4732,7 +4739,7 @@ fn oracle_select_replace_whole_object_body_allowed() {
 #[test]
 fn oracle_select_replace_bag_raises_badarg() {
     // OTP 29.0.1: bag tables are unsupported -> badarg (cause => table_type).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = bag_table(&mut reg, &owner, "srb");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -4749,7 +4756,7 @@ fn oracle_select_replace_bag_raises_badarg() {
 #[test]
 fn oracle_select_replace_duplicate_bag_allowed() {
     // OTP 29.0.1: duplicate_bag IS supported (only `bag` is rejected).
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "srd");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
@@ -4771,7 +4778,7 @@ fn oracle_select_replace_exact_key_check_rejects_float_promotion() {
     // literal 1.0 is not syntactically equal to the bound '$1' (it is a
     // constant key that does not match). Spec:
     //   [{{'$1','$2'},[],[{{1.0,'$2'}}]}] over {1,x} -> badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srf");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("x")]))
@@ -4790,7 +4797,7 @@ fn oracle_select_replace_multi_clause_sums_counts() {
     // OTP 29.0.1: a multi-clause spec replaces per matching clause; the count
     // is the total replaced. Each clause must keep the key.
     //   [{{1,'$2'},[],[{{1,a}}]}, {{3,'$2'},[],[{{3,c}}]}] over keys 1..3 -> 2.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srm");
     for i in 1i64..=3 {
@@ -4817,7 +4824,7 @@ fn oracle_select_replace_const_body_same_key_allowed_diff_key_badarg() {
     // matches the head's, and is badarg otherwise.
     //   [{{1,'$2'},[],[{const,{1,new}}]}] -> count 1 ({1,new}).
     //   [{{1,'$2'},[],[{const,{2,new}}]}] -> badarg.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "src");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("old")]))
@@ -4857,7 +4864,7 @@ fn oracle_select_replace_element_keypos_dollar_underscore_keeps_key() {
     // OTP 29.0.1: a body key of {element, KeyPos, '$_'} extracts the original
     // object's key, so the key is preserved.
     //   [{{'$1','$2'},[],[{{ {element,1,'$_'}, changed}}]}] -> count 1.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "sre1");
     reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("old")]))
@@ -4878,7 +4885,7 @@ fn oracle_select_replace_nested_tuple_key_preserved() {
     // OTP 29.0.1: a compound key (a tuple) is preserved when re-emitted via the
     // bound head variable.
     //   T={{a,b},v}, [{{'$1','$2'},[],[{{'$1',changed}}]}] -> count 1.
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srn");
     let key = tuple(vec![atom_term("a"), atom_term("b")]);
@@ -5122,7 +5129,7 @@ mod error_info_cause {
 
     #[test]
     fn lookup_on_missing_table_has_cause_id() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         let owner = make_pid(1);
         let err = reg
             .lookup(&atom_term("no_such_tab"), &owner, int(1))
@@ -5132,7 +5139,7 @@ mod error_info_cause {
 
     #[test]
     fn lookup_element_missing_key_has_cause_badkey() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         let err = reg.lookup_element(&tid, &owner, int(99), 1).unwrap_err();
@@ -5142,7 +5149,7 @@ mod error_info_cause {
     #[test]
     fn lookup_element_out_of_range_pos_has_no_cause() {
         // OTP: position past tuple arity -> badarg with NO cause.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -5153,7 +5160,7 @@ mod error_info_cause {
 
     #[test]
     fn update_counter_missing_key_has_cause_badkey() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         let err = reg
@@ -5164,7 +5171,7 @@ mod error_info_cause {
 
     #[test]
     fn update_counter_on_bag_has_cause_table_type() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = bag_table(&mut reg, &owner, "t");
         reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -5177,7 +5184,7 @@ mod error_info_cause {
 
     #[test]
     fn update_counter_position_is_keypos_has_cause_keypos() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -5192,7 +5199,7 @@ mod error_info_cause {
 
     #[test]
     fn update_counter_position_out_of_range_has_cause_position() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -5207,7 +5214,7 @@ mod error_info_cause {
 
     #[test]
     fn update_element_position_is_keypos_has_cause_keypos() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -5219,7 +5226,7 @@ mod error_info_cause {
 
     #[test]
     fn update_element_position_out_of_range_has_cause_position() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -5233,7 +5240,7 @@ mod error_info_cause {
     fn update_element_on_bag_has_no_cause() {
         // OTP: update_element on a bag is a plain badarg with NO cause
         // (unlike update_counter, which uses `table_type`).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = bag_table(&mut reg, &owner, "t");
         reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
@@ -5245,7 +5252,7 @@ mod error_info_cause {
 
     #[test]
     fn give_away_to_current_owner_has_cause_owner() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = set_table(&mut reg, &owner, "t");
         // Give the table to its own owner.
@@ -5257,7 +5264,7 @@ mod error_info_cause {
 
     #[test]
     fn give_away_from_non_owner_has_cause_not_owner() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let tid = set_table(&mut reg, &owner, "t");
@@ -5269,7 +5276,7 @@ mod error_info_cause {
 
     #[test]
     fn named_table_duplicate_has_cause_already_exists() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let opts = TableOptions {
             named_table: true,
@@ -5286,7 +5293,7 @@ mod error_info_cause {
 
     #[test]
     fn protected_table_write_from_non_owner_has_cause_access() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let opts = TableOptions {

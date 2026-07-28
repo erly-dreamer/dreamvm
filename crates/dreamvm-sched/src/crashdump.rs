@@ -133,7 +133,8 @@ impl CrashDumpHandle {
         }
 
         dump.schedulers.sort_by_key(|scheduler| scheduler.id);
-        dump.processes.sort_by(|left, right| left.pid.cmp(&right.pid));
+        dump.processes
+            .sort_by(|left, right| left.pid.cmp(&right.pid));
         dump.ports.sort_by(|left, right| left.id.cmp(&right.id));
 
         let processes = (received > 0).then(|| {
@@ -200,7 +201,9 @@ impl CrashDumpHandle {
                 }
             }
         }
-        snapshot.modules.sort_by(|left, right| left.name.cmp(&right.name));
+        snapshot
+            .modules
+            .sort_by(|left, right| left.name.cmp(&right.name));
 
         if deadline.is_none_or(|end| Instant::now() < end)
             && let Ok(ets) = self.inner.env.ets_registry.try_read()
@@ -383,14 +386,20 @@ impl Scheduler {
     /// Index live interpreter locations once for the process snapshot.
     ///
     /// `ProcessSnapshot` carries the rendered pid used by the dump schema,
-    /// while the task pool is keyed by `ErlPid`. Building this map formats each
-    /// pid once and keeps the full snapshot linear in the process count.
+    /// while the task pool is keyed by VM-domain pid identity. Building this
+    /// map formats each pid once and keeps the full snapshot linear in the
+    /// process count.
     pub(super) fn crashdump_current_functions(&self) -> HashMap<String, String> {
         self.kernel
             .table
             .iter_pids()
             .filter_map(|pid| {
-                let task = self.pool.get_task(&pid)?;
+                let resident_pid = self
+                    .kernel
+                    .table
+                    .get(&pid)
+                    .map(|process| process.pid.clone())?;
+                let task = self.pool.get_task(&resident_pid)?;
                 let module = task
                     .interp
                     .dispatch_module

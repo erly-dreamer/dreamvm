@@ -61,23 +61,29 @@ use crate::{Scheduler, SchedulerId};
 
 use dreamvm_process::inbox_directory::InboxDirectory;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, Sender as CrossSchedSender};
+use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
+#[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 
-/// Resolve a pid to its zero-based default scheduler index.
+/// Resolve a VM-owned pid to its zero-based default scheduler index.
 ///
-/// The production resolver is `pid.id() % n`. This is a placement default, not
-/// an authoritative residency lookup: the scheduler set consults its shared
-/// override directory after a process moves or starts somewhere else.
+/// The production resolver is `pid.id() % n`, but only after `pid` proves it
+/// belongs to `domain`. External and foreign-VM pids return `None`; scheduler
+/// placement must never infer local authority from visible node text.
 ///
-/// At `n == 1`, every pid resolves to index `0`.
+/// This is a placement default, not an authoritative residency lookup: the
+/// scheduler set consults its shared override directory after a process moves
+/// or starts somewhere else.
+///
+/// At `n == 1`, every pid owned by `domain` resolves to index `0`.
 ///
 /// # Panics
 ///
 /// Panics when `n` is zero.
 #[inline]
-pub fn home_index(pid: &ErlPid, n: usize) -> usize {
+pub fn home_index(pid: &DreamPid, domain: &VmIdentityDomain, n: usize) -> Option<usize> {
     debug_assert!(n >= 1, "scheduler count must be >= 1");
-    (pid.id() as usize) % n
+    pid.local_parts(domain).map(|(id, _)| (id as usize) % n)
 }
 
 /// An owned, fully wired set of BEAM schedulers for one VM.
@@ -128,11 +134,15 @@ impl SchedulerSet {
         // Processes may predate sibling wiring, so the production builders
         // publish overrides for existing residents whose actual owner differs
         // from the base resolver. Custom-resolver builders own that agreement.
+        let domain = primary.vm_identity_domain().clone();
         Self::build_inner(
             primary,
             total,
             online,
-            Arc::new(move |pid: &ErlPid| home_index(pid, total)),
+            Arc::new(move |pid: &DreamPid| {
+                home_index(pid, &domain, total)
+                    .expect("scheduler placement only accepts pids owned by this VM")
+            }),
             true,
             true,
         )
@@ -140,10 +150,10 @@ impl SchedulerSet {
 
     /// Build an all-online scheduler set with a custom base-home resolver.
     ///
-    /// `home_of` maps a pid to a zero-based scheduler index. The scheduler set
-    /// wraps it with the migration override directory, but it does not publish
-    /// initial overrides for processes that already exist. The caller must make
-    /// the resolver agree with that initial placement.
+    /// `home_of` maps a VM-domain pid to a zero-based scheduler index. The
+    /// scheduler set wraps it with the migration override directory, but it
+    /// does not publish initial overrides for processes that already exist.
+    /// The caller must make the resolver agree with that initial placement.
     ///
     /// This constructor is primarily useful for deterministic routing tests and
     /// custom low-level runtime assembly. Normal runtimes use [`Self::build`].
@@ -155,7 +165,7 @@ impl SchedulerSet {
     pub fn build_with_home_of(
         primary: Scheduler,
         n: usize,
-        home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+        home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     ) -> Self {
         // The custom resolver owns initial placement, so no automatic residency
         // overrides are published. Migration still writes later overrides.
@@ -176,7 +186,7 @@ impl SchedulerSet {
     pub fn build_with_home_of_no_steal(
         primary: Scheduler,
         n: usize,
-        home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+        home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     ) -> Self {
         // Custom initial placement; migration support remains available to
         // explicitly routed control work, but balancing is not installed.
@@ -187,7 +197,7 @@ impl SchedulerSet {
         primary: Scheduler,
         n: usize,
         online: usize,
-        home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+        home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
         enable_steal: bool,
         publish_residency: bool,
     ) -> Self {
@@ -204,9 +214,10 @@ impl SchedulerSet {
         // re-homing. Exit cleanup removes stale entries.
         let override_dir = primary.migration_override();
         let pure_resolver = Arc::clone(&home_of);
-        let home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync> = Arc::new(move |pid: &ErlPid| {
-            override_dir.get(pid).unwrap_or_else(|| pure_resolver(pid))
-        });
+        let home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync> =
+            Arc::new(move |pid: &DreamPid| {
+                override_dir.get(pid).unwrap_or_else(|| pure_resolver(pid))
+            });
 
         let mut schedulers = Vec::with_capacity(n);
         schedulers.push(primary);
@@ -285,11 +296,15 @@ impl SchedulerSet {
 
         // Use the production base resolver, with actual residency taking
         // precedence after migration or explicit placement.
-        let pure: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync> =
-            Arc::new(move |pid: &ErlPid| home_index(pid, n));
+        let domain = primary.vm_identity_domain().clone();
+        let pure: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync> =
+            Arc::new(move |pid: &DreamPid| {
+                home_index(pid, &domain, n)
+                    .expect("scheduler placement only accepts pids owned by this VM")
+            });
         let override_dir = primary.migration_override();
-        let home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync> =
-            Arc::new(move |pid: &ErlPid| override_dir.get(pid).unwrap_or_else(|| pure(pid)));
+        let home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync> =
+            Arc::new(move |pid: &DreamPid| override_dir.get(pid).unwrap_or_else(|| pure(pid)));
 
         // Build schedulers 2 through n, then lend all workers to the common
         // wiring routine while retaining ownership in their original containers.
@@ -399,7 +414,7 @@ impl SchedulerSet {
 /// routine.
 fn wire_schedulers(
     schedulers: &mut [Scheduler],
-    home_of: &Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    home_of: &Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     enable_steal: bool,
     publish_residency: bool,
     n: usize,
@@ -415,7 +430,7 @@ fn wire_schedulers(
 /// on the direct local path.
 fn wire_scheduler_refs(
     scheds: &mut [&mut Scheduler],
-    home_of: &Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    home_of: &Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     enable_steal: bool,
     publish_residency: bool,
     n: usize,
@@ -428,26 +443,17 @@ fn wire_scheduler_refs(
         .collect();
     let dist_routes: Vec<_> = scheds
         .iter()
-        .map(|scheduler| {
-            (
-                scheduler.dist_inbox_sender(),
-                scheduler.dist_inbox_notify(),
-            )
-        })
+        .map(|scheduler| (scheduler.dist_inbox_sender(), scheduler.dist_inbox_notify()))
         .collect();
-    let notifies: Vec<Arc<tokio::sync::Notify>> = scheds
-        .iter()
-        .map(|s| s.scheduler_inbox_notify())
-        .collect();
+    let notifies: Vec<Arc<tokio::sync::Notify>> =
+        scheds.iter().map(|s| s.scheduler_inbox_notify()).collect();
     let query_senders: Vec<_> = scheds
         .iter()
         .map(|scheduler| scheduler.substrate_query_sender())
         .collect();
     let stealers: Vec<StealHandles> = scheds.iter().map(|s| s.pool_stealers()).collect();
-    let host_op_senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>> = scheds
-        .iter()
-        .map(|s| s.raw_host_op_sender())
-        .collect();
+    let host_op_senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>> =
+        scheds.iter().map(|s| s.raw_host_op_sender()).collect();
     let quiescence_wakes: Vec<_> = scheds
         .iter()
         .map(|scheduler| scheduler.quiescence_wake_handle())
@@ -463,10 +469,8 @@ fn wire_scheduler_refs(
     // signals resolve through it without mutably borrowing the owning process
     // table, and the producer remains stable when the process migrates.
     // Scheduler-control traffic continues to use the per-scheduler inboxes.
-    let inbox_directory = Arc::new(InboxDirectory::new());
-    let dist_spawn_cleanup = scheds[0]
-        .process_table()
-        .dist_spawn_cleanup_registry();
+    let inbox_directory = Arc::new(InboxDirectory::new(scheds[0].vm_identity_domain().clone()));
+    let dist_spawn_cleanup = scheds[0].process_table().dist_spawn_cleanup_registry();
     scheds[0]
         .process_table()
         .set_dist_spawn_cleanup_scheduler_shards(n);
@@ -480,11 +484,12 @@ fn wire_scheduler_refs(
         for (i, sched) in scheds.iter_mut().enumerate() {
             sched.install_dist_inbox_routes(Arc::clone(&dist_routes));
             sched.install_substrate_query_router(i, query_senders.clone(), notifies.clone());
+            let host_resolver = Arc::clone(home_of);
             sched.install_host_op_router(
                 i,
                 host_op_senders.clone(),
                 notifies.clone(),
-                Arc::clone(home_of),
+                Arc::new(move |pid: &DreamPid| host_resolver(pid)),
                 Arc::clone(&cross_sched_activity),
                 quiescence_wakes.clone(),
             );
@@ -493,7 +498,7 @@ fn wire_scheduler_refs(
             sched.install_cross_sched_outbox(
                 i,
                 senders_for_i,
-                Box::new(move |pid: &ErlPid| resolver(pid)),
+                Box::new(move |pid: &DreamPid| resolver(pid)),
             );
             sched
                 .process_table_mut()
@@ -505,10 +510,10 @@ fn wire_scheduler_refs(
             sched
                 .process_table_mut()
                 .install_inbox_directory(Arc::clone(&inbox_directory));
-            let existing_pids: Vec<ErlPid> = sched.process_table().iter_pids().collect();
+            let existing_pids: Vec<DreamPid> = sched.process_table().iter_pids().collect();
             for pid in existing_pids {
                 if let Some(proc) = sched.process_table().get(&pid) {
-                    inbox_directory.set(pid, i, proc.inbox.producer());
+                    inbox_directory.set(&proc.pid, i, proc.inbox.producer());
                 }
             }
             // Wake a destination after queueing scheduler-control traffic so a
@@ -536,10 +541,18 @@ fn wire_scheduler_refs(
             // residents need no override, keeping the common lookup inexpensive.
             if publish_residency {
                 let override_dir = sched.migration_override();
+                let domain = sched.vm_identity_domain().clone();
                 let existing: Vec<_> = sched.process_table().iter_pids().collect();
                 for pid in existing {
-                    if home_index(&pid, n) != i {
-                        override_dir.set(pid, i);
+                    let Some(pid_term) = sched
+                        .process_table()
+                        .get(&pid)
+                        .map(|process| process.pid.clone())
+                    else {
+                        continue;
+                    };
+                    if home_index(&pid_term, &domain, n) != Some(i) {
+                        override_dir.set(pid_term, i);
                     }
                 }
             }
@@ -561,11 +574,31 @@ mod tests {
 
     #[test]
     fn home_index_is_pid_id_modulo_n() {
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let p = ErlPid::new(node, 7, 0, 0);
-        assert_eq!(home_index(&p, 1), 0, "one scheduler always has index 0");
-        assert_eq!(home_index(&p, 4), 3, "7 % 4 == 3");
-        assert_eq!(home_index(&p, 3), 1, "7 % 3 == 1");
+        let domain = VmIdentityDomain::new();
+        let p = domain.mint_pid(7, 0).expect("valid local pid");
+        assert_eq!(
+            home_index(&p, &domain, 1),
+            Some(0),
+            "one scheduler always has index 0"
+        );
+        assert_eq!(home_index(&p, &domain, 4), Some(3), "7 % 4 == 3");
+        assert_eq!(home_index(&p, &domain, 3), Some(1), "7 % 3 == 1");
+    }
+
+    #[test]
+    fn home_index_rejects_external_and_foreign_domain_pids() {
+        let domain = VmIdentityDomain::new();
+        let foreign_domain = VmIdentityDomain::new();
+        let external = DreamPid::external(ErlPid::new(
+            "remote@host".parse().expect("valid node"),
+            7,
+            0,
+            1,
+        ));
+        let foreign = foreign_domain.mint_pid(7, 0).expect("valid foreign pid");
+
+        assert_eq!(home_index(&external, &domain, 4), None);
+        assert_eq!(home_index(&foreign, &domain, 4), None);
     }
 
     #[test]
@@ -620,8 +653,8 @@ mod tests {
     #[test]
     fn scheduler_siblings_share_configured_dist_spawn_cleanup_budget() {
         let mut primary = primary();
-        let limit = dreamvm_process::DistributedSpawnCleanupLimit::new(17)
-            .expect("non-zero cleanup limit");
+        let limit =
+            dreamvm_process::DistributedSpawnCleanupLimit::new(17).expect("non-zero cleanup limit");
         primary
             .process_table_mut()
             .set_dist_spawn_cleanup_limit(limit);
@@ -634,9 +667,7 @@ mod tests {
             assert_eq!(scheduler.process_table().dist_spawn_cleanup_limit(), limit);
             assert!(Arc::ptr_eq(
                 &shared,
-                &scheduler
-                    .process_table()
-                    .dist_spawn_cleanup_registry()
+                &scheduler.process_table().dist_spawn_cleanup_registry()
             ));
         }
     }
@@ -644,17 +675,15 @@ mod tests {
     #[test]
     fn cleanup_quarantine_waits_for_every_scheduler_nodedown_shard() {
         use dreamvm_process::{DistSpawnCleanupState, DistributedSpawnCleanupLimit};
-        use erly_symbols::{Atom, NodeName, Ref};
+        use erly_symbols::NodeName;
 
         let mut primary = primary();
-        primary
-            .process_table_mut()
-            .set_dist_spawn_cleanup_limit(
-                DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
-            );
+        primary.process_table_mut().set_dist_spawn_cleanup_limit(
+            DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
+        );
         let set = SchedulerSet::build(primary, 3);
-        let local: Atom = "nonode@nohost".parse().expect("valid local atom");
-        let requester = ErlPid::new(local.clone(), 1, 0, 0);
+        let domain = set.schedulers[0].vm_identity_domain().clone();
+        let requester = domain.mint_pid(1, 0).expect("valid local pid");
         let peer = NodeName::parse("peer@host").expect("valid peer node");
         let cleanup = || DistSpawnCleanupState {
             peer_node: peer.clone(),
@@ -665,14 +694,16 @@ mod tests {
         };
         assert!(set.schedulers[0].process_table().record_dist_spawn_cleanup(
             requester.clone(),
-            Ref::new(local.clone(), 0, &[1]).expect("valid ref"),
+            domain.mint_ref([1, 0, 0]).expect("valid local ref"),
             cleanup(),
         ));
-        assert!(!set.schedulers[1].process_table().record_dist_spawn_cleanup(
-            requester,
-            Ref::new(local, 0, &[2]).expect("valid ref"),
-            cleanup(),
-        ));
+        assert!(
+            !set.schedulers[1].process_table().record_dist_spawn_cleanup(
+                requester,
+                domain.mint_ref([2, 0, 0]).expect("valid local ref"),
+                cleanup(),
+            )
+        );
 
         for scheduler in set.schedulers.iter().take(2) {
             scheduler
@@ -688,9 +719,11 @@ mod tests {
         set.schedulers[2]
             .process_table()
             .drop_dist_spawn_cleanup_for_node(&peer);
-        assert!(!set.schedulers[0]
-            .process_table()
-            .dist_spawn_cleanup_peer_quarantined(&peer));
+        assert!(
+            !set.schedulers[0]
+                .process_table()
+                .dist_spawn_cleanup_peer_quarantined(&peer)
+        );
     }
 
     #[test]
@@ -699,38 +732,37 @@ mod tests {
             DistSpawnCleanupState, DistSpawnReplyState, DistributedSpawnCleanupLimit, SpawnOpts,
         };
         use dreamvm_term::{OffHeapTerm, Term};
-        use erly_symbols::{Atom, NodeName, Ref};
+        use erly_symbols::NodeName;
 
         let mut primary = primary();
-        primary
-            .process_table_mut()
-            .set_dist_spawn_cleanup_limit(
-                DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
-            );
+        primary.process_table_mut().set_dist_spawn_cleanup_limit(
+            DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
+        );
         let mut set = SchedulerSet::build(primary, 2);
         let requester = set.schedulers[0]
             .process_table_mut()
             .spawn(SpawnOpts::default());
-        let request_ref =
-            Ref::new(requester.node().clone(), 0, &[10]).expect("valid request ref");
+        let domain = set.schedulers[0].vm_identity_domain().clone();
+        let request_ref = domain.mint_ref([10, 0, 0]).expect("valid request ref");
         let peer = NodeName::parse("peer@host").expect("valid peer node");
-        assert!(set.schedulers[0]
-            .process_table_mut()
-            .record_dist_spawn_reply_state(
-                &requester,
-                request_ref.clone(),
-                DistSpawnReplyState {
-                    peer_node: peer.clone(),
-                    reply_tag: OffHeapTerm::detach(&Term::from(0i64)),
-                    no_smsg: false,
-                    no_emsg: false,
-                    link: true,
-                    monitor: true,
-                    monitor_tag: None,
-                },
-            ));
+        assert!(
+            set.schedulers[0]
+                .process_table_mut()
+                .record_dist_spawn_reply_state(
+                    &requester,
+                    request_ref.clone(),
+                    DistSpawnReplyState {
+                        peer_node: peer.clone(),
+                        reply_tag: OffHeapTerm::detach(&Term::from(0i64)),
+                        no_smsg: false,
+                        no_emsg: false,
+                        link: true,
+                        monitor: true,
+                        monitor_tag: None,
+                    },
+                )
+        );
 
-        let local: Atom = "nonode@nohost".parse().expect("valid local atom");
         let cleanup = || DistSpawnCleanupState {
             peer_node: peer.clone(),
             link: true,
@@ -739,15 +771,17 @@ mod tests {
             exit_reason: None,
         };
         assert!(set.schedulers[0].process_table().record_dist_spawn_cleanup(
-            ErlPid::new(local.clone(), 100, 0, 0),
-            Ref::new(local.clone(), 0, &[11]).expect("valid ref"),
+            domain.mint_pid(100, 0).expect("valid local pid"),
+            domain.mint_ref([11, 0, 0]).expect("valid local ref"),
             cleanup(),
         ));
-        assert!(!set.schedulers[0].process_table().record_dist_spawn_cleanup(
-            ErlPid::new(local.clone(), 101, 0, 0),
-            Ref::new(local, 0, &[12]).expect("valid ref"),
-            cleanup(),
-        ));
+        assert!(
+            !set.schedulers[0].process_table().record_dist_spawn_cleanup(
+                domain.mint_pid(101, 0).expect("valid local pid"),
+                domain.mint_ref([12, 0, 0]).expect("valid local ref"),
+                cleanup(),
+            )
+        );
 
         let migrating = set.schedulers[0]
             .process_table_mut()
@@ -761,19 +795,25 @@ mod tests {
                 .process_table()
                 .drop_dist_spawn_cleanup_for_node(&peer);
         }
-        assert!(set.schedulers[0]
-            .process_table()
-            .dist_spawn_cleanup_peer_quarantined(&peer));
+        assert!(
+            set.schedulers[0]
+                .process_table()
+                .dist_spawn_cleanup_peer_quarantined(&peer)
+        );
 
         set.schedulers[1]
             .process_table_mut()
-            .install_migrated(requester.clone(), migrating);
-        assert!(!set.schedulers[1]
-            .process_table()
-            .has_dist_spawn_reply_state(&requester, &request_ref));
-        assert!(!set.schedulers[0]
-            .process_table()
-            .dist_spawn_cleanup_peer_quarantined(&peer));
+            .install_migrated(migrating);
+        assert!(
+            !set.schedulers[1]
+                .process_table()
+                .has_dist_spawn_reply_state(&requester, &request_ref)
+        );
+        assert!(
+            !set.schedulers[0]
+                .process_table()
+                .dist_spawn_cleanup_peer_quarantined(&peer)
+        );
     }
 
     #[test]
@@ -790,9 +830,11 @@ mod tests {
     fn n4_set_routes_a_sibling_owned_send_off_the_local_table() {
         // Each process table uses the same base resolver after wiring.
         let set = SchedulerSet::build(primary(), 4);
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         // id 6 homes on scheduler index 2 (6 % 4 == 2).
-        let pid = ErlPid::new(node, 6, 0, 0);
+        let pid = set.schedulers[0]
+            .vm_identity_domain()
+            .mint_pid(6, 0)
+            .expect("valid local pid");
         assert!(
             !set.schedulers[0].process_table().home_is_local(&pid),
             "scheduler 0 does not own pid id 6 (homes on 2)"
@@ -820,14 +862,19 @@ mod tests {
             prim.process_table().has_cross_sched_outbox(),
             "the borrowed primary gets the cross-scheduler outbox installed"
         );
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let pid = ErlPid::new(node.clone(), 6, 0, 0); // 6 % 4 == 2 -> not home on the primary
+        let pid = prim
+            .vm_identity_domain()
+            .mint_pid(6, 0)
+            .expect("valid local pid"); // 6 % 4 == 2 -> not home on the primary
         assert!(
             !prim.process_table().home_is_local(&pid),
             "primary does not own pid id 6 (homes on sibling index 2) after wiring"
         );
         // A pid assigned to the primary stays local (id 8 % 4 == 0).
-        let local = ErlPid::new(node, 8, 0, 0);
+        let local = prim
+            .vm_identity_domain()
+            .mint_pid(8, 0)
+            .expect("valid local pid");
         assert!(
             prim.process_table().home_is_local(&local),
             "primary owns pid id 8 (8 % 4 == 0)"

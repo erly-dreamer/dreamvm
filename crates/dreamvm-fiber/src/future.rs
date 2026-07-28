@@ -37,7 +37,7 @@ use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult};
 use dreamvm_error::Exception;
 use dreamvm_nif::OwnedTerm;
-use dreamvm_term::Term;
+use dreamvm_term::{Term, VmIdentityDomain};
 
 use crate::channel;
 use crate::handle::Fiber;
@@ -108,6 +108,10 @@ pub struct FiberFuture {
     /// Filled by runtime assembly after the process pid is live and before the
     /// coroutine's first poll constructs its public `Fiber` handle.
     resource_owner: Arc<OnceLock<dreamvm_resources::ResourceOwner>>,
+    /// Filled by runtime assembly before the first poll. The coroutine uses it
+    /// to mint local timer and monitor references without recovering authority
+    /// from its public process identity.
+    identity_domain: Arc<OnceLock<VmIdentityDomain>>,
 }
 
 /// The knobs `ProcessSpec::fiber`'s spawn factory sets when it wraps a body as a
@@ -145,6 +149,7 @@ impl FiberFuture {
             label,
             on_pre_ack_fault: None,
             resource_owner: Arc::new(OnceLock::new()),
+            identity_domain: Arc::new(OnceLock::new()),
         }
     }
 
@@ -177,11 +182,18 @@ impl FiberFuture {
         let stack = DefaultStack::new(stack_bytes)?;
         let resource_owner = Arc::new(OnceLock::new());
         let body_resource_owner = Arc::clone(&resource_owner);
+        let identity_domain = Arc::new(OnceLock::new());
+        let body_identity_domain = Arc::clone(&identity_domain);
         let coroutine = Coroutine::with_stack(stack, move |yielder, ()| -> FiberOutcome {
             // The first resume carries `Resume::Start` (no verb parked yet):
             // consume it, then run the body with a Fiber over this yielder.
             let _ = channel::take_resume();
-            let mut fiber = Fiber::new(yielder, on_init_ack, body_resource_owner);
+            let mut fiber = Fiber::new(
+                yielder,
+                on_init_ack,
+                body_resource_owner,
+                body_identity_domain,
+            );
             body(&mut fiber)
         });
         Ok(Self {
@@ -190,7 +202,24 @@ impl FiberFuture {
             label,
             on_pre_ack_fault,
             resource_owner,
+            identity_domain,
         })
+    }
+
+    /// Return the runtime-only hook that installs this fiber's VM identity.
+    ///
+    /// The scheduler calls it before the first poll. The public fiber handle
+    /// can then mint exact local references without recovering minting
+    /// authority from `self_pid()`.
+    #[doc(hidden)]
+    pub fn identity_domain_setter(&self) -> impl FnOnce(VmIdentityDomain) + Send + 'static {
+        let slot = Arc::clone(&self.identity_domain);
+        move |domain| {
+            assert!(
+                slot.set(domain).is_ok(),
+                "fiber identity domain installed more than once"
+            );
+        }
     }
 
     /// Return the runtime-only hook that installs this fiber's process owner.

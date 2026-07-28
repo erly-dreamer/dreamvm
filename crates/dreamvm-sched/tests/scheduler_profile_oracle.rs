@@ -63,7 +63,7 @@ fn build_sched() -> (Scheduler, DreamModule) {
 
 /// Spawn a process that parks immediately (an infinite `receive`), so its
 /// mailbox accumulates the profile messages without being consumed.
-fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked(sched: &mut Scheduler) -> dreamvm_term::Pid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
 
     let at = sched.atom_table();
@@ -156,10 +156,15 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
     // scheduler's system_profile slot, the same slot the schedule-IN/OUT hooks
     // read via _on.
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    let profiler_term = Term::pid(dreamvm_term::Pid::new(profiler.clone()));
+    let profiler_term = Term::pid(profiler.clone());
     let options = Term::cons(atom("scheduler"), Term::nil());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(profiler_term, options)
-        .expect("system_profile(Profiler, [scheduler]) must register");
+    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+        &profiler,
+        profiler_term,
+        options,
+        sched.process_table_mut(),
+    )
+    .expect("system_profile(Profiler, [scheduler]) must register");
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // A CPU-bound countdown that spans many scheduler slots (20_000 recursions
@@ -193,8 +198,13 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
 
     // Clear the profiler so this process-global config does not leak.
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(atom("undefined"), Term::nil())
-        .expect("clearing system_profile must succeed");
+    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+        &profiler,
+        atom("undefined"),
+        Term::nil(),
+        sched.process_table_mut(),
+    )
+    .expect("clearing system_profile must succeed");
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let msgs = sched

@@ -115,7 +115,7 @@ impl AtomLowerer for TableLowerer<'_> {
 /// last 60 run_one() results to aid investigation.
 fn drive_entry(
     sched: &mut Scheduler,
-    entry: &erly_symbols::Pid,
+    entry: &dreamvm_term::Pid,
     max_slots: usize,
 ) -> dreamvm_term::Term {
     let mut last_results: std::collections::VecDeque<String> = std::collections::VecDeque::new();

@@ -23,6 +23,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -31,8 +33,8 @@ use dreamvm_host_runtime::{SubstrateWiring, SupervisedGlobalHost};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -59,16 +61,17 @@ fn runtime() -> Runtime {
 /// Build `{'$gen_call', {CallerPid, Mref}, Request}` and send it to the server.
 fn send_gen_call(
     sched: &mut Scheduler,
-    server: &ErlPid,
-    caller: &ErlPid,
+    server: &Pid,
+    caller: &Pid,
     mref: &ErlRef,
     request: DreamTerm,
 ) {
+    let mref_identity = common::local_ref(sched, mref.clone());
     let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller.clone()),
+            DreamTerm::reference(mref_identity),
         ]),
         request,
     ]);
@@ -80,12 +83,7 @@ fn send_gen_call(
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning the
 /// `{Mref, Reply}` reply's `Reply` element.
-fn poll_for_reply(
-    sched: &mut Scheduler,
-    caller: &ErlPid,
-    mref: &ErlRef,
-    tries: usize,
-) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched
@@ -105,7 +103,7 @@ fn poll_for_reply(
                 assert_eq!(pair.len(), 2, "reply tuple arity");
                 match pair[0].view() {
                     ReprView::Ref(r) => {
-                        assert_eq!(r.inner(), mref, "reply tag is the caller's Mref")
+                        assert_eq!(r.to_erly(), *mref, "reply tag is the caller's Mref")
                     }
                     other => panic!("reply tag must be the bare Mref, got {other:?}"),
                 }
@@ -120,7 +118,7 @@ fn poll_for_reply(
 #[test]
 fn global_register_whereis_roundtrip_with_authoritative_liveness() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // Spawn the supervisor RustProcess to get the pid global_name_server resolves to.
     let (supervised, inbound) = SupervisedGlobalHost::new();
@@ -178,7 +176,7 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
         DreamTerm::tuple(vec![
             atom_term("register"),
             atom_term("my_service"),
-            DreamTerm::pid(dreamvm_term::Pid::new(svc_pid.clone())),
+            DreamTerm::pid(svc_pid.clone()),
         ]),
     );
     let _ = host.drive(sched.process_table_mut());
@@ -206,8 +204,7 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
     let reply2 = poll_for_reply(&mut sched, &caller_pid, &mref2, 300);
     match reply2.view() {
         ReprView::Pid(p) => assert_eq!(
-            p.inner(),
-            &svc_pid,
+            p, &svc_pid,
             "whereis_name(my_service) must resolve to the registered pid"
         ),
         other => panic!("whereis_name must return the pid, got {other:?}"),
@@ -235,7 +232,7 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
         DreamTerm::tuple(vec![
             atom_term("register"),
             atom_term("my_service"),
-            DreamTerm::pid(dreamvm_term::Pid::new(other_pid.clone())),
+            DreamTerm::pid(other_pid),
         ]),
     );
     let _ = host.drive(sched.process_table_mut());

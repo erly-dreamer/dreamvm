@@ -55,7 +55,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 use dreamvm_trace::flags as trace_flags;
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -81,7 +81,7 @@ fn build_sched(fixture: &str) -> (Scheduler, DreamModule) {
 
 /// Spawn a process that parks forever, accumulating its mailbox -- used as the
 /// tracer so we can read back the trace messages it received.
-fn spawn_parked_tracer(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked_tracer(sched: &mut Scheduler) -> Pid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
     let at = sched.atom_table();
@@ -203,8 +203,7 @@ fn register_events(msgs: &[Term]) -> Vec<((u32, u32), String)> {
         let ReprView::Atom(name) = e[3].view() else {
             continue;
         };
-        let pid = p.inner();
-        out.push(((pid.id(), pid.serial()), name.atom().as_str().to_string()));
+        out.push(((p.id(), p.serial()), name.atom().as_str().to_string()));
     }
     out
 }
@@ -256,8 +255,7 @@ fn spawned_events(msgs: &[Term]) -> Vec<((u32, u32), String)> {
         let ReprView::Pid(p) = e[1].view() else {
             continue;
         };
-        let pid = p.inner();
-        out.push(((pid.id(), pid.serial()), render_term(&e[4])));
+        out.push(((p.id(), p.serial()), render_term(&e[4])));
     }
     out
 }

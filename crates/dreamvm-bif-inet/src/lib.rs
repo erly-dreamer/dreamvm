@@ -22,10 +22,12 @@
 //!     set_current_prim_socket_registry, set_current_tcp_registry,
 //!     set_current_udp_registry,
 //! };
+//! use dreamvm_term::VmIdentityDomain;
 //!
 //! set_current_tcp_registry(Arc::new(TcpRegistry::new()));
 //! set_current_udp_registry(Arc::new(UdpRegistry::new()));
-//! set_current_prim_socket_registry(Arc::new(PrimSocketRegistry::new()));
+//! let identity_domain = VmIdentityDomain::new();
+//! set_current_prim_socket_registry(Arc::new(PrimSocketRegistry::new(identity_domain)));
 //! ```
 //!
 //! ## Classic and modern socket APIs

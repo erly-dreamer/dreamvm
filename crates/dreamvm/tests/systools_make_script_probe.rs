@@ -146,7 +146,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 
 /// Drive the scheduler until `entry` exits. `make_script` does file I/O +
 /// (potentially) a few gen-server-mediated reads; tolerate transient `Drained`.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {

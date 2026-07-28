@@ -40,10 +40,9 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream;
 use dreamvm_ets::{AccessMode, EtsRegistry, TableOptions, TableType};
-use dreamvm_term::Term;
+use dreamvm_term::{Pid, Term};
 use erly_app_resource::App;
 use erly_config::SysConfig;
-use erly_symbols::Pid as ErlPid;
 
 /// Error converting a parsed config value into a DREAM term while seeding.
 #[derive(Debug, thiserror::Error)]
@@ -179,7 +178,7 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
 pub fn seed_app_env(
     ets: &mut EtsRegistry,
     atoms: &AtomTable,
-    controller_pid: &ErlPid,
+    controller_pid: &Pid,
     app: &App,
 ) -> Result<(), SeedError> {
     let app_name = app.name.as_str();
@@ -385,7 +384,7 @@ fn render_value(term: &erly_etf::Term) -> String {
 pub fn seed_sys_config(
     ets: &mut EtsRegistry,
     atoms: &AtomTable,
-    controller_pid: &ErlPid,
+    controller_pid: &Pid,
     config: &SysConfig,
 ) -> Result<usize, SeedError> {
     let mut seeded = 0usize;
@@ -409,7 +408,7 @@ pub fn seed_sys_config(
 fn put_env(
     ets: &mut EtsRegistry,
     atoms: &AtomTable,
-    controller_pid: &ErlPid,
+    controller_pid: &Pid,
     app: &str,
     key: Term,
     val: Term,
@@ -429,7 +428,7 @@ fn put_env(
 ///
 /// Returns the atom term `ac_tab` which can be used as a `tid` by
 /// `EtsRegistry::insert` (named-table resolution).
-fn ensure_ac_tab(ets: &mut EtsRegistry, atoms: &AtomTable, controller_pid: &ErlPid) -> Term {
+fn ensure_ac_tab(ets: &mut EtsRegistry, atoms: &AtomTable, controller_pid: &Pid) -> Term {
     let name_term = atom_term(atoms, "ac_tab");
     if ets.get_by_name("ac_tab").is_none() {
         // Create with the OTP shape: `[set, public, named_table,
@@ -460,21 +459,25 @@ mod tests {
     use erly_config::parse_sys_config;
 
     use super::*;
-    use erly_symbols::{Atom, Pid as ErlPid};
 
-    fn controller_pid() -> ErlPid {
-        ErlPid::new(Atom::from_utf8(b"nonode@nohost").unwrap(), 0, 0, 0)
+    fn controller_pid(ets: &EtsRegistry) -> Pid {
+        ets.identity_domain()
+            .mint_pid(0, 0)
+            .expect("test controller pid")
     }
 
     fn setup() -> (EtsRegistry, AtomTable) {
-        (EtsRegistry::new(), AtomTable::default())
+        (
+            EtsRegistry::new(dreamvm_term::VmIdentityDomain::new()),
+            AtomTable::default(),
+        )
     }
 
     /// Look up an env value directly from ac_tab for test assertions.
     fn get_env_from_ets(
         ets: &EtsRegistry,
         atoms: &AtomTable,
-        controller_pid: &ErlPid,
+        controller_pid: &Pid,
         app: &str,
         key: &str,
     ) -> Option<Term> {
@@ -694,8 +697,8 @@ mod tests {
 
     #[test]
     fn sys_config_seeds_into_ac_tab_observable_via_lookup() {
-        let pid = controller_pid();
         let (mut ets, atoms) = setup();
+        let pid = controller_pid(&ets);
         let cfg = parse_sys_config(b"[{myapp, [{port, 8080}, {host, localhost}]}].").unwrap();
         let n = seed_sys_config(&mut ets, &atoms, &pid, &cfg).unwrap();
         assert_eq!(n, 2);
@@ -708,8 +711,8 @@ mod tests {
 
     #[test]
     fn sys_config_overrides_app_env() {
-        let pid = controller_pid();
         let (mut ets, atoms) = setup();
+        let pid = controller_pid(&ets);
         // Seed .app env first.
         let app = erly_app_resource::App {
             name: "myapp".parse().unwrap(),

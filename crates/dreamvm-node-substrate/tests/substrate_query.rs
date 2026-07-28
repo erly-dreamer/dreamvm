@@ -32,7 +32,7 @@ use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Regi
 use dreamvm_node_substrate::{BreakInfoKind, DreamSubstrateTx, SubstrateQuery, query_kill_process};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::AtomIndex;
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
 use erly_node_substrate::NodeSubstrate;
 use erly_symbols::Atom;
 
@@ -47,7 +47,7 @@ fn break_info_value(rendered: &str, label: &str) -> u64 {
         .unwrap_or_else(|_| panic!("{label} is not an integer in break info:\n{rendered}"))
 }
 
-fn spawn_parked_receiver(scheduler: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked_receiver(scheduler: &mut Scheduler) -> dreamvm_term::Pid {
     let module_name = scheduler
         .atom_table()
         .intern("substrate_query_receiver")
@@ -98,10 +98,31 @@ fn spawn_parked_receiver(scheduler: &mut Scheduler) -> erly_symbols::Pid {
     pid
 }
 
+fn scheduler() -> Scheduler {
+    Scheduler::new(AtomTable::default(), BifTable::new())
+}
+
+fn named_scheduler() -> Scheduler {
+    let scheduler = scheduler();
+    let domain = scheduler.vm_identity_domain();
+    let incarnation = domain
+        .begin_distribution_incarnation()
+        .expect("fresh scheduler accepts a distribution incarnation");
+    let mut reservation = dreamvm_term::NodeIdentityReservation::select(
+        erly_symbols::NodeName::parse(NODE).expect("valid test node"),
+        0,
+    );
+    domain
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("test node activation succeeds");
+    drop(incarnation);
+    scheduler
+}
+
 /// A control message from the test (main thread) to the scheduler worker thread.
 enum Ctl {
     /// Reap the named pid (drive its `exit_process`), then ack.
-    Kill(erly_symbols::Pid, std::sync::mpsc::Sender<()>),
+    Kill(DreamPid, std::sync::mpsc::Sender<()>),
     /// Stop the worker loop.
     Stop,
 }
@@ -113,7 +134,7 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     let (ctl_tx, ctl_rx) = channel::<Ctl>();
 
     let worker = std::thread::spawn(move || {
-        let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+        let mut sched = scheduler();
 
         // Spawn a real process in the table the Tx does not know about, and
         // register a name directly in the table (not via the Tx). The push-only
@@ -172,7 +193,7 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     // resolves the pid. ---
     assert_eq!(
         tx.whereis(&name),
-        Some(live_pid.clone()),
+        Some(live_pid.to_erly()),
         "authoritative whereis must resolve a name registered directly in the \
          table (the push-only snapshot would miss it)"
     );
@@ -181,7 +202,7 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     // spawned it, so the snapshot has no record -- the authoritative query reads
     // the table and returns true. ---
     assert!(
-        tx.is_process_alive(&live_pid),
+        tx.is_process_alive(&live_pid.to_erly()),
         "authoritative is_process_alive must read the live table (true)"
     );
 
@@ -195,7 +216,7 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     ack_rx.recv().expect("kill ack");
 
     assert!(
-        !tx.is_process_alive(&live_pid),
+        !tx.is_process_alive(&live_pid.to_erly()),
         "after the scheduler reaps the pid, the authoritative query must read \
          false -- the death a push-only snapshot can never see"
     );
@@ -225,7 +246,7 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
     let (stop_tx, stop_rx) = channel::<()>();
 
     let worker = std::thread::spawn(move || {
-        let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+        let mut sched = scheduler();
         // Two live processes, one carrying a directly-registered name.
         let named_pid = sched.process_table_mut().spawn(SpawnOpts::default());
         let _other = sched.process_table_mut().spawn(SpawnOpts::default());
@@ -270,9 +291,9 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
     // process_summary(pid): a typed lens on the named process -- real fields,
     // the registered name resolved.
     let summary = tx
-        .process_summary(&named_pid)
+        .process_summary(&named_pid.to_erly())
         .expect("a live process has a summary");
-    assert_eq!(summary.pid, named_pid);
+    assert_eq!(summary.pid, named_pid.to_erly());
     assert_eq!(summary.registered_name.as_ref(), Some(&name));
     assert_eq!(
         summary.message_queue_len, 0,
@@ -294,7 +315,7 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
 
 #[test]
 fn pid_queries_follow_the_target_to_its_resident_scheduler() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 1));
     let mut schedulers = set.into_schedulers();
 
@@ -374,12 +395,16 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
 
 #[test]
 fn shared_name_queries_are_node_wide_without_pid_routing() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 1));
     let mut schedulers = set.into_schedulers();
-    let sibling_pid = schedulers[1]
+    let sibling_key = schedulers[1]
         .process_table_mut()
         .spawn(SpawnOpts::default());
+    let sibling_pid = schedulers[1]
+        .process_table()
+        .resident_pid(&sibling_key)
+        .expect("spawned sibling process remains resident");
     let name = Atom::from_utf8(b"sibling_registered").expect("valid atom");
     schedulers[1]
         .process_table_mut()
@@ -423,7 +448,7 @@ fn shared_name_queries_are_node_wide_without_pid_routing() {
 
 #[test]
 fn memory_query_aggregates_every_scheduler_table() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
@@ -474,7 +499,7 @@ fn memory_query_aggregates_every_scheduler_table() {
 
 #[test]
 fn memory_query_does_not_return_a_partial_total_after_sibling_shutdown() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");
@@ -500,7 +525,7 @@ fn memory_query_does_not_return_a_partial_total_after_sibling_shutdown() {
 
 #[test]
 fn process_break_queries_aggregate_every_scheduler_table_in_otp_order() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
@@ -587,7 +612,7 @@ fn process_break_queries_aggregate_every_scheduler_table_in_otp_order() {
 
 #[test]
 fn process_break_queries_do_not_return_partial_lists_after_sibling_shutdown() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");
@@ -629,7 +654,7 @@ fn process_break_queries_do_not_return_partial_lists_after_sibling_shutdown() {
 
 #[test]
 fn system_info_sums_process_totals_without_multiplying_shared_state() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
@@ -681,7 +706,7 @@ fn system_info_sums_process_totals_without_multiplying_shared_state() {
 
 #[test]
 fn system_info_does_not_return_partial_totals_after_sibling_shutdown() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");
@@ -707,7 +732,7 @@ fn system_info_does_not_return_partial_totals_after_sibling_shutdown() {
 
 #[test]
 fn ets_and_port_break_views_follow_their_node_wide_ownership() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = named_scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
@@ -750,20 +775,22 @@ fn ets_and_port_break_views_follow_their_node_wide_ownership() {
         .spawn(SpawnOpts::default());
     let first_port = schedulers[0]
         .port_table_mut()
-        .register_ram_file(false, first_owner);
+        .register_ram_file(false, first_owner)
+        .expect("the primary table accepts its VM-owned process");
     let second_port = schedulers[1]
         .port_table_mut()
-        .register_ram_file(false, second_owner);
+        .register_ram_file(false, second_owner)
+        .expect("the sibling table accepts its VM-owned process");
     assert_ne!(
         first_port, second_port,
         "sibling port tables must share one VM-wide ID sequence"
     );
     assert_eq!(
-        first_port.node().as_str(),
+        first_port.node_atom().as_str(),
         NODE,
         "port identities must carry the VM's configured node name"
     );
-    assert_eq!(second_port.node(), first_port.node());
+    assert_eq!(second_port.node_atom(), first_port.node_atom());
 
     let (port_reply, port_rx) = channel();
     schedulers[0]
@@ -796,7 +823,7 @@ fn ets_and_port_break_views_follow_their_node_wide_ownership() {
 
 #[test]
 fn ets_and_port_break_views_fail_after_sibling_shutdown() {
-    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let primary = named_scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let stopped = schedulers.pop().expect("second scheduler");

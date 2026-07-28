@@ -366,7 +366,7 @@ impl GenServer for ReplyThenExit {
 fn scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
     {
-        Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE))
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE))
     }
     #[cfg(not(feature = "beam"))]
     {
@@ -484,7 +484,7 @@ async fn server_exit_completes_call_with_the_exact_reason() {
     let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
         .expect("scheduler runtime starts");
     let baseline = vm.quiesce_state().expect("scheduler running");
-    let handle = vm.node().assume_pid_scope(pid);
+    let handle = vm.node().scope_identity(pid);
 
     let result: Result<i64, CallError> = vm
         .node()
@@ -535,7 +535,7 @@ async fn reply_wins_when_the_server_exits_after_sending_it() {
 
     let after_exit: Result<i64, CallError> = vm
         .node()
-        .assume_pid_scope(pid)
+        .scope_identity(pid)
         .call(Hold, Duration::from_secs(5))
         .await;
     let Err(CallError::ServerDown(reason)) = after_exit else {
@@ -590,7 +590,7 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
         .expect("blocking multi-call sender poisoned") = Some(envelope_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<BlockingDeferredServer>(
@@ -678,7 +678,7 @@ async fn blocking_multi_call_preserves_input_order_after_out_of_order_replies() 
         .expect("ordered immediate sender poisoned") = Some(immediate_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<OrderedDeferredServer>(
@@ -745,7 +745,7 @@ async fn blocking_multi_call_reports_vm_stop_while_a_reply_is_pending() {
         .expect("shutdown multi-call sender poisoned") = Some(envelope_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<ShutdownMultiCallServer>(
@@ -790,7 +790,7 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
         .expect("deferred-call sender poisoned") = Some(envelope_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<DeferredServer>(

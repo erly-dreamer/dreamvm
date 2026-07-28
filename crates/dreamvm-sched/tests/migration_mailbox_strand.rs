@@ -45,18 +45,26 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_process::{DistSpawnReplyState, ExitReason, MsgToken, ProcessStatus};
+use dreamvm_process::{
+    DistMonitorTarget, DistSpawnReplyState, ExitReason, MsgToken, ProcessStatus,
+};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
 
 fn off(term: Term) -> OffHeapTerm {
     OffHeapTerm::detach(&term)
 }
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::Pid as ErlPid;
 
 const VICTIM: usize = 0;
 const THIEF: usize = 1;
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
 
 /// A module whose single 0-arity function parks forever in `receive` -- a live
 /// table entry with a mailbox, never self-consuming. (The `migration_handoff.rs`
@@ -96,7 +104,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 }
 
 /// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -156,7 +164,7 @@ fn recv_consume_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
 }
 
 /// Spawn a CONSUMING receiver on `sched` and drive until it parks (Waiting).
-fn spawn_parked_consumer(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_consumer(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_consume_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -176,19 +184,20 @@ fn spawn_parked_consumer(sched: &mut Scheduler, suffix: &str) -> ErlPid {
 
 /// Build two schedulers over a shared environment with an explicit placement
 /// resolver (the M1 override wrapper is layered on top by `build_with_home_of`).
-fn two_schedulers() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
+fn two_schedulers() -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>>) {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -204,10 +213,10 @@ fn reply_send_racing_ahead_of_migrate_handoff_is_not_stranded() {
 
     // Seed P on the victim, parked (Waiting) with an empty mailbox.
     let p = spawn_parked_receiver(&mut scheds[VICTIM], "p");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(p.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&p, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
     // The losing interleaving: the reply Send for P reaches the thief's inbox
     // AHEAD of the Migrate handoff. We construct that order directly. The victim's
@@ -221,7 +230,7 @@ fn reply_send_racing_ahead_of_migrate_handoff_is_not_stranded() {
     scheds[THIEF]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
-            target: DreamPid::new(p.clone()),
+            target: p.clone(),
             msg: off(Term::from(42i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
@@ -233,7 +242,7 @@ fn reply_send_racing_ahead_of_migrate_handoff_is_not_stranded() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -294,10 +303,10 @@ fn reply_send_buffered_across_passes_until_migrate_installs() {
     let (mut scheds, placement) = two_schedulers();
 
     let p = spawn_parked_receiver(&mut scheds[VICTIM], "p2");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(p.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&p, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
     // Open the migration window WITHOUT yet routing the Migrate handoff: publish
     // the override (P -> THIEF) directly, the same write the victim does just
@@ -311,7 +320,7 @@ fn reply_send_buffered_across_passes_until_migrate_installs() {
     scheds[THIEF]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
-            target: DreamPid::new(p.clone()),
+            target: p.clone(),
             msg: off(Term::from(7i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
@@ -328,7 +337,7 @@ fn reply_send_buffered_across_passes_until_migrate_installs() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -364,31 +373,34 @@ fn reply_send_buffered_across_passes_until_migrate_installs() {
 fn send_to_dead_pid_homed_here_is_dropped_not_buffered() {
     // Single placement: a pid that resolves to THIEF by the explicit resolver but
     // was never spawned and has no override -- a "dead/absent pid homed here".
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         2,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&THIEF)
         }),
     );
     let mut scheds = set.into_schedulers();
 
-    let node = scheds[THIEF].process_table().local_node().clone();
-    let ghost = ErlPid::new(node, 4_242, 0, 0);
+    let ghost = scheds[THIEF]
+        .vm_identity_domain()
+        .mint_pid(4_242, 0)
+        .expect("scheduler-owned test pid");
     // No override entry for `ghost`: the discriminator must NOT buffer it.
     assert!(scheds[THIEF].migration_override().get(&ghost).is_none());
 
     scheds[THIEF]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
-            target: DreamPid::new(ghost.clone()),
+            target: ghost.clone(),
             msg: off(Term::from(99i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
@@ -436,10 +448,10 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
         ProcessStatus::Waiting,
         "the receiver must be parked (Waiting) before the strand",
     );
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(p.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&p, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
     // Losing interleaving: the reply Send lands on the thief AHEAD of the Migrate
     // handoff (the replier won the inbox lock), so it is buffered against the
@@ -447,7 +459,7 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
     scheds[THIEF]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
-            target: DreamPid::new(p.clone()),
+            target: p.clone(),
             msg: off(Term::from(42i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
@@ -458,7 +470,7 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -498,7 +510,7 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
 /// Assert a consuming receiver `p` woke, consumed its reply, and exited off `sched`
 /// -- the re-arm observable. A still-resident `p` is a failure: the wakeup was lost
 /// and the reply is stranded in its mailbox.
-fn assert_consumed_and_exited(sched: &Scheduler, p: &ErlPid, ctx: &str) {
+fn assert_consumed_and_exited(sched: &Scheduler, p: &DreamPid, ctx: &str) {
     match sched.process_table().get(p) {
         None => { /* consumed + returned + exited: the scan was re-armed */ }
         Some(proc) => {
@@ -541,10 +553,10 @@ fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
     let (mut scheds, placement) = two_schedulers();
 
     let p = spawn_parked_consumer(&mut scheds[VICTIM], "prod_stale");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(p.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&p, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
     // A sender resolves the owner's home NOW: capture the migration-stable producer
     // + the resolved (soon-stale) home, exactly as `deliver_cross_sched_via_producer`
@@ -563,7 +575,7 @@ fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -587,9 +599,7 @@ fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
     producer.stage_message_token(Term::from(42i64), MsgToken::Nil, false);
     scheds[stale_home]
         .cross_sched_inbox_sender()
-        .send(CrossSchedSignal::Wake {
-            target: DreamPid::new(p.clone()),
-        });
+        .send(CrossSchedSignal::Wake { target: p.clone() });
 
     // Drive the STALE home first (forward-on-miss must re-route the Wake to the
     // thief), then the thief (which ingests the producer + wakes + consumes).
@@ -612,15 +622,15 @@ fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
 fn stale_distribution_shard_forwards_after_migration() {
     let (mut scheds, placement) = two_schedulers();
     let p = spawn_parked_receiver(&mut scheds[VICTIM], "dist_stale_owner");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(p.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&p, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -634,7 +644,7 @@ fn stale_distribution_shard_forwards_after_migration() {
     // handoff. The victim's dist drain must re-resolve and forward this exact
     // event to THIEF.
     scheds[VICTIM].dist_inbox_sender().push(DistEvent::Send {
-        to: DreamPid::new(p.clone()),
+        to: p.clone(),
         msg: off(Term::from(73i64)),
         trace_token: None,
     });
@@ -663,13 +673,15 @@ fn stale_distribution_shard_forwards_after_migration() {
 fn distributed_spawn_reply_state_follows_requester_migration() {
     let (mut scheds, placement) = two_schedulers();
     let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_reply");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(requester.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&requester, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
-    let request_ref =
-        ErlRef::new(requester.node().clone(), 0, &[801, 0, 0]).expect("valid spawn request ref");
+    let request_ref = scheds[VICTIM]
+        .vm_identity_domain()
+        .mint_ref([801, 0, 0])
+        .expect("valid spawn request ref");
     let custom_tag = Term::atom_indexed(
         scheds[VICTIM]
             .atom_table()
@@ -695,7 +707,7 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(requester.clone()),
+            pid: requester.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -703,16 +715,21 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
         let _ = scheds[THIEF].run_one();
     }
 
-    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 41, 0, 0);
+    let child = DreamPid::external(ErlPid::new(
+        "peer@host".parse().expect("valid peer node"),
+        41,
+        0,
+        0,
+    ));
     // Deliberately choose the stale shard. Both the event and the requester's
     // pending reply state must converge on the new owner.
     scheds[VICTIM]
         .dist_inbox_sender()
         .push(DistEvent::SpawnReply {
-            to: DreamPid::new(requester.clone()),
-            request_id: DreamRef::new(request_ref.clone()),
+            to: requester.clone(),
+            request_id: request_ref.clone(),
             ok: true,
-            pid: DreamPid::new(child.clone()),
+            pid: child.clone(),
             error_reason: String::new(),
             link: true,
             monitor: false,
@@ -734,9 +751,9 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
         matches!(parts[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "migrated_spawn_reply"),
         "the process-owned custom reply tag survives migration"
     );
-    assert!(matches!(parts[1].view(), ReprView::Ref(r) if r.inner() == &request_ref));
+    assert!(matches!(parts[1].view(), ReprView::Ref(r) if r == &request_ref));
     assert!(matches!(parts[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
-    assert!(matches!(parts[3].view(), ReprView::Pid(pid) if pid.inner() == &child));
+    assert!(matches!(parts[3].view(), ReprView::Pid(pid) if pid == &child));
     let process = scheds[THIEF]
         .process_table()
         .get(&requester)
@@ -765,8 +782,10 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
 fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
     let (mut scheds, _) = two_schedulers();
     let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_flags");
-    let request_ref =
-        ErlRef::new(requester.node().clone(), 0, &[804, 0, 0]).expect("valid spawn request ref");
+    let request_ref = scheds[VICTIM]
+        .vm_identity_domain()
+        .mint_ref([804, 0, 0])
+        .expect("valid spawn request ref");
     let reply_tag = Term::atom_indexed(
         scheds[VICTIM]
             .atom_table()
@@ -789,14 +808,19 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
             },
         );
 
-    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 44, 0, 0);
+    let child = DreamPid::external(ErlPid::new(
+        "peer@host".parse().expect("valid peer node"),
+        44,
+        0,
+        0,
+    ));
     scheds[VICTIM]
         .dist_inbox_sender()
         .push(DistEvent::SpawnReply {
-            to: DreamPid::new(requester.clone()),
-            request_id: DreamRef::new(request_ref.clone()),
+            to: requester.clone(),
+            request_id: request_ref.clone(),
             ok: true,
-            pid: DreamPid::new(child.clone()),
+            pid: child.clone(),
             error_reason: String::new(),
             link: true,
             monitor: true,
@@ -807,6 +831,7 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
         .process_table()
         .get(&requester)
         .expect("requester remains resident");
+    let request_ref_term = request_ref.clone();
     assert_eq!(
         process.inbox.message_len(),
         1,
@@ -820,7 +845,7 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
     assert!(
         process
             .rare_opt()
-            .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref))
+            .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref_term))
     );
     assert!(
         scheds[VICTIM]
@@ -836,13 +861,15 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
 fn distributed_spawn_abandonment_follows_requester_migration() {
     let (mut scheds, placement) = two_schedulers();
     let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_abandon");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(requester.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&requester, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
-    let request_ref =
-        ErlRef::new(requester.node().clone(), 0, &[802, 0, 0]).expect("valid spawn request ref");
+    let request_ref = scheds[VICTIM]
+        .vm_identity_domain()
+        .mint_ref([802, 0, 0])
+        .expect("valid spawn request ref");
     let reply_tag = Term::atom_indexed(
         scheds[VICTIM]
             .atom_table()
@@ -865,7 +892,7 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(requester.clone()),
+            pid: requester.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -873,14 +900,19 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
         let _ = scheds[THIEF].run_one();
     }
 
-    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 42, 0, 0);
+    let child = DreamPid::external(ErlPid::new(
+        "peer@host".parse().expect("valid peer node"),
+        42,
+        0,
+        0,
+    ));
     scheds[THIEF]
         .dist_inbox_sender()
         .push(DistEvent::SpawnReply {
-            to: DreamPid::new(requester.clone()),
-            request_id: DreamRef::new(request_ref.clone()),
+            to: requester.clone(),
+            request_id: request_ref.clone(),
             ok: true,
-            pid: DreamPid::new(child.clone()),
+            pid: child.clone(),
             error_reason: String::new(),
             link: true,
             monitor: true,
@@ -891,11 +923,12 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
         .process_table()
         .get(&requester)
         .expect("migrated requester remains resident");
+    let request_ref_term = request_ref.clone();
     assert!(process.inbox.message_is_empty(), "late reply stays silent");
     assert!(
         process
             .rare_opt()
-            .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref)),
+            .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref_term)),
         "late reply cannot install the abandoned monitor"
     );
     assert!(
@@ -923,13 +956,15 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
 fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
     let (mut scheds, placement) = two_schedulers();
     let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_exit");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(requester.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&requester, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
-    let request_ref =
-        ErlRef::new(requester.node().clone(), 0, &[803, 0, 0]).expect("valid spawn request ref");
+    let request_ref = scheds[VICTIM]
+        .vm_identity_domain()
+        .mint_ref([803, 0, 0])
+        .expect("valid spawn request ref");
     let reply_tag = Term::atom_indexed(
         scheds[VICTIM]
             .atom_table()
@@ -955,7 +990,7 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(requester.clone()),
+            pid: requester.clone(),
             requester_home: THIEF,
         });
     let _ = scheds[VICTIM].run_one();
@@ -991,16 +1026,21 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
         "post-exit cleanup is VM-shared, not tied to the former owner"
     );
 
-    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 43, 0, 0);
+    let child = DreamPid::external(ErlPid::new(
+        "peer@host".parse().expect("valid peer node"),
+        43,
+        0,
+        0,
+    ));
     // Deliberately deliver to the former owner after the pid's live-directory
     // entry disappeared. The shared cleanup registry makes either shard exact.
     scheds[VICTIM]
         .dist_inbox_sender()
         .push(DistEvent::SpawnReply {
-            to: DreamPid::new(requester.clone()),
-            request_id: DreamRef::new(request_ref.clone()),
+            to: requester.clone(),
+            request_id: request_ref.clone(),
             ok: true,
-            pid: DreamPid::new(child.clone()),
+            pid: child.clone(),
             error_reason: String::new(),
             link: true,
             monitor: true,
@@ -1021,7 +1061,7 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
     ));
     let demonitors = &scheds[VICTIM].process_table().pending_dist_demonitors;
     assert_eq!(demonitors.len(), 1);
-    assert_eq!(demonitors[0].target, child);
+    assert_eq!(demonitors[0].target, DistMonitorTarget::Pid(child));
     assert_eq!(demonitors[0].ref_, request_ref);
 }
 
@@ -1047,7 +1087,7 @@ fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
     placement
         .lock()
         .expect("placement poisoned")
-        .insert(p.clone(), THIEF);
+        .insert(local_pid_key(&p, scheds[THIEF].vm_identity_domain()), THIEF);
 
     // Sender resolves the owner's home NOW (THIEF): capture producer + stale home.
     let producer = scheds[THIEF]
@@ -1063,7 +1103,7 @@ fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
     scheds[THIEF]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: VICTIM,
         });
     let _ = scheds[THIEF].run_one();
@@ -1088,9 +1128,7 @@ fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
     producer.stage_message_token(Term::from(7i64), MsgToken::Nil, false);
     scheds[stale_home]
         .cross_sched_inbox_sender()
-        .send(CrossSchedSignal::Wake {
-            target: DreamPid::new(p.clone()),
-        });
+        .send(CrossSchedSignal::Wake { target: p.clone() });
 
     // Drive the left home (forward-on-miss -> VICTIM), then the current home.
     let _ = scheds[stale_home].run_one();

@@ -4,12 +4,19 @@
 //! `ets:insert_new/2` as the atomic insert-if-absent primitive.
 
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
-use dreamvm_term::{ReprOwned, ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as ErlPid, ReprOwned, ReprView, Term, VmIdentityDomain};
 
 fn make_pid(id: u32) -> ErlPid {
-    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-    ErlPid::new(node, id, 0, 0)
+    test_domain().mint_pid(id, 0).expect("test pid")
+}
+
+fn test_domain() -> &'static VmIdentityDomain {
+    static DOMAIN: std::sync::OnceLock<VmIdentityDomain> = std::sync::OnceLock::new();
+    DOMAIN.get_or_init(VmIdentityDomain::new)
+}
+
+fn new_registry() -> EtsRegistry {
+    EtsRegistry::new(test_domain().clone())
 }
 
 fn atom_term(s: &str) -> Term {
@@ -56,7 +63,7 @@ fn list_to_vec(t: &Term) -> Vec<Term> {
 #[test]
 fn insert_new_inserts_when_keys_are_fresh() {
     let owner = make_pid(1);
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let id = reg
         .new_table(
             atom_term("t1"),
@@ -83,7 +90,7 @@ fn insert_new_inserts_when_keys_are_fresh() {
 #[test]
 fn insert_new_rejects_existing_key_and_inserts_nothing() {
     let owner = make_pid(1);
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let id = reg
         .new_table(
             atom_term("t2"),
@@ -137,7 +144,7 @@ fn insert_new_accepts_internal_duplicate_in_batch_last_wins() {
     // Verified against OTP 29.0.1:
     //   ets:insert_new(S, [{7,70},{7,77}]) -> true, tab=[{7,77}]
     let owner = make_pid(1);
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let id = reg
         .new_table(
             atom_term("t3"),
@@ -185,7 +192,7 @@ fn insert_new_internal_duplicate_in_batch_blocked_only_by_table_membership() {
     //   true = ets:insert_new(S, [{b,2},{b,3}]),  %% b absent -> ok, last wins
     //   [{a,1},{b,3}] = lists:sort(ets:tab2list(S)).
     let owner = make_pid(1);
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let id = reg
         .new_table(
             atom_term("t3b"),
@@ -236,7 +243,7 @@ fn insert_new_bag_internal_duplicate_keys_keeps_distinct_objects() {
     //   true = ets:insert_new(B, [{x,1},{x,2}]),
     //   [{x,1},{x,2}] = ets:tab2list(B).
     let owner = make_pid(1);
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let id = reg
         .new_table(
             atom_term("bnew"),
@@ -271,7 +278,7 @@ fn insert_new_bag_internal_duplicate_keys_keeps_distinct_objects() {
 #[test]
 fn all_table_terms_returns_named_atom_and_anon_tid() {
     let owner = make_pid(1);
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     let named_id = reg
         .new_table(
             atom_term("a_named_table"),

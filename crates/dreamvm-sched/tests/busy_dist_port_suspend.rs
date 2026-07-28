@@ -31,7 +31,7 @@ use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
-use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort};
+use erly_symbols::{Atom, Port as ErlPort};
 
 fn make_scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
@@ -60,7 +60,7 @@ fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex)
 }
 
 /// Spawn a resident, schedulable process and return its (erly) pid.
-fn spawn_sender(sched: &mut Scheduler) -> ErlPid {
+fn spawn_sender(sched: &mut Scheduler) -> DreamPid {
     let (module, func_idx) = noop_module(sched.atom_table());
     sched.spawn(
         module,
@@ -74,10 +74,10 @@ fn spawn_sender(sched: &mut Scheduler) -> ErlPid {
 
 fn dist_port(id: u64) -> DreamPort {
     let node = "peer@host".parse::<Atom>().unwrap();
-    DreamPort::new(ErlPort::new(node, id, 0))
+    DreamPort::external(ErlPort::new(node, id, 0))
 }
 
-fn status(sched: &Scheduler, pid: &ErlPid) -> ProcessStatus {
+fn status(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
     sched
         .process_table()
         .get(pid)
@@ -100,7 +100,7 @@ fn suspend_dist_sender_parks_then_resume_releases() {
 
     // Busy up-crossing that stayed busy: park the sender.
     sched.apply_dist_events(vec![DistEvent::SuspendDistSender {
-        sus_pid: DreamPid::new(sender.clone()),
+        sus_pid: sender.clone(),
         dist_port: port.clone(),
     }]);
     assert_eq!(
@@ -135,11 +135,11 @@ fn resume_dist_senders_wakes_all_parked_on_the_port() {
 
     sched.apply_dist_events(vec![
         DistEvent::SuspendDistSender {
-            sus_pid: DreamPid::new(a.clone()),
+            sus_pid: a.clone(),
             dist_port: port.clone(),
         },
         DistEvent::SuspendDistSender {
-            sus_pid: DreamPid::new(b.clone()),
+            sus_pid: b.clone(),
             dist_port: port.clone(),
         },
     ]);
@@ -163,7 +163,7 @@ fn resume_of_another_port_leaves_the_sender_parked() {
     let other = dist_port(2);
 
     sched.apply_dist_events(vec![DistEvent::SuspendDistSender {
-        sus_pid: DreamPid::new(sender.clone()),
+        sus_pid: sender.clone(),
         dist_port: busy.clone(),
     }]);
     sched.apply_dist_events(vec![DistEvent::ResumeDistSenders { dist_port: other }]);
@@ -222,11 +222,11 @@ fn async_dist_sender_is_not_suspended_by_busy_dist_port() {
     // Same busy up-crossing drives BOTH senders' park.
     sched.apply_dist_events(vec![
         DistEvent::SuspendDistSender {
-            sus_pid: DreamPid::new(async_sender.clone()),
+            sus_pid: async_sender.clone(),
             dist_port: port.clone(),
         },
         DistEvent::SuspendDistSender {
-            sus_pid: DreamPid::new(plain_sender.clone()),
+            sus_pid: plain_sender.clone(),
             dist_port: port.clone(),
         },
     ]);

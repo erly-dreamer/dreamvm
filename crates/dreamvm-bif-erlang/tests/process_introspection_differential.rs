@@ -22,15 +22,13 @@
 //! OTP probe outputs are quoted inline at each assertion so the next reader can
 //! see the oracle without re-running escript. Method per ADR 0008.
 //!
-//! The pure-`BIF_REGISTRY` BIFs (`fun_info`) are driven through the registry
-//! shim; the `wants_process` BIFs (`process_flag`, `spawn_opt`, `process_info`)
-//! are driven through the `ProcessBifTable`, both matching the established
-//! `exc_bifs.rs` / `process_bifs.rs` patterns.
+//! The process-aware BIFs are driven through the `ProcessBifTable`, matching
+//! the established `process_bifs.rs` pattern.
 
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BIF_REGISTRY, ProcessBifTable, process_info_single_key};
+use dreamvm_bif_erlang::{ProcessBifTable, process_info_single_key};
 use dreamvm_process::{ProcessStatus, ProcessTable, SpawnOpts};
 use dreamvm_term::{FunClosure, FunKind, Pid, ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
@@ -57,16 +55,8 @@ fn make_table() -> ProcessTable {
 }
 
 fn spawn_in(table: &mut ProcessTable) -> Pid {
-    Pid::new(table.spawn(SpawnOpts::default()))
-}
-
-/// Drive a pure (non-process) registry BIF and unwrap its `Term` result.
-fn call_pure(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    let entry = BIF_REGISTRY
-        .iter()
-        .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
-        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"));
-    (entry.func)(args).into_sync_result()
+    let pid = table.spawn(SpawnOpts::default());
+    table.resident_pid(&pid).expect("spawned pid is resident")
 }
 
 /// Drive a `wants_process` BIF through the `ProcessBifTable`.
@@ -84,6 +74,13 @@ fn call_proc(
     bif_table
         .dispatch(idx, caller, args, table)
         .into_sync_result()
+}
+
+fn call_fun_info(arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
+    let bif_table = ProcessBifTable::new();
+    let mut table = make_table();
+    let caller = spawn_in(&mut table);
+    call_proc(&bif_table, "fun_info", arity, &caller, args, &mut table)
 }
 
 /// Collect a proper list of `{Key, Value}` 2-tuples into a `Vec<(key_name, value)>`.
@@ -171,8 +168,7 @@ fn external_fun() -> Term {
 fn fun_info_1_local_key_order_drops_undefined() {
     use dreamvm_term::ReprView;
 
-    let pairs =
-        proplist_pairs(&call_pure("fun_info", 1, &[local_fun()]).expect("fun_info/1 local"));
+    let pairs = proplist_pairs(&call_fun_info(1, &[local_fun()]).expect("fun_info/1 local"));
     assert_eq!(
         keys(&pairs),
         vec![
@@ -201,7 +197,7 @@ fn fun_info_1_local_key_order_drops_undefined() {
     assert_eq!(map["env"], Term::nil());
     // `pid` must be the init PID <0.0.0> (OTP erts_init_process_id).
     let pid_inner = match map["pid"].view() {
-        ReprView::Pid(p) => p.inner().clone(),
+        ReprView::Pid(p) => p.to_erly().clone(),
         other => panic!("pid must be a Pid term, got {other:?}"),
     };
     assert_eq!(pid_inner.id(), 0, "init pid id");
@@ -222,8 +218,7 @@ fn fun_info_1_local_key_order_drops_undefined() {
 // for an external fun and drops out.
 #[test]
 fn fun_info_1_external_key_order_is_five_keys() {
-    let pairs =
-        proplist_pairs(&call_pure("fun_info", 1, &[external_fun()]).expect("fun_info/1 external"));
+    let pairs = proplist_pairs(&call_fun_info(1, &[external_fun()]).expect("fun_info/1 external"));
     assert_eq!(
         keys(&pairs),
         vec!["module", "name", "arity", "env", "type"],
@@ -240,7 +235,7 @@ fn fun_info_1_external_key_order_is_five_keys() {
 // fun_info/1 on a non-fun is badarg (OTP `fun_info(Fun) -> badarg_with_info`).
 #[test]
 fn fun_info_1_non_fun_is_badarg() {
-    let err = call_pure("fun_info", 1, &[int(42)]).unwrap_err();
+    let err = call_fun_info(1, &[int(42)]).unwrap_err();
     assert_eq!(err.value, atom_term("badarg"));
 }
 
@@ -266,8 +261,7 @@ fn fun_info_2_pid_is_always_init_pid_for_local_funs() {
     use dreamvm_term::ReprView;
 
     // Local fun with no creator -- still must return <0.0.0>.
-    let result =
-        call_pure("fun_info", 2, &[local_fun(), atom_term("pid")]).expect("fun_info/2 pid");
+    let result = call_fun_info(2, &[local_fun(), atom_term("pid")]).expect("fun_info/2 pid");
     // Shape: {pid, <0.0.0>}
     let elems = match result.view() {
         ReprView::Tuple(e) if e.len() == 2 => e.to_vec(),
@@ -283,7 +277,7 @@ fn fun_info_2_pid_is_always_init_pid_for_local_funs() {
         other => panic!("fun_info/2 pid must return a Pid term, got {other:?}"),
     };
     // OTP <0.0.0>: nonode@nohost, id=0, serial=0, creation=0.
-    let inner = pid_val.inner();
+    let inner = pid_val.to_erly();
     assert_eq!(inner.id(), 0, "init pid id must be 0");
     assert_eq!(inner.serial(), 0, "init pid serial must be 0");
     assert_eq!(
@@ -296,8 +290,7 @@ fn fun_info_2_pid_is_always_init_pid_for_local_funs() {
 // External funs return `undefined` for the pid key -- not the init pid.
 #[test]
 fn fun_info_2_pid_is_undefined_for_external_funs() {
-    let result =
-        call_pure("fun_info", 2, &[external_fun(), atom_term("pid")]).expect("fun_info/2 pid ext");
+    let result = call_fun_info(2, &[external_fun(), atom_term("pid")]).expect("fun_info/2 pid ext");
     let elems = match result.view() {
         ReprView::Tuple(e) if e.len() == 2 => e.to_vec(),
         other => panic!("expected {{pid, _}}, got {other:?}"),
@@ -1187,7 +1180,7 @@ fn process_info_hibernated_current_function_is_hibernate_3() {
     // Spawn a target and manually put it into Hibernated status to simulate
     // the state the interpreter leaves after running erlang:hibernate/3.
     let target = spawn_in(&mut pt);
-    pt.get_mut(target.inner()).unwrap().status = ProcessStatus::Hibernated;
+    pt.get_mut(&target).unwrap().status = ProcessStatus::Hibernated;
 
     let res = call_proc(
         &bt,
@@ -1258,7 +1251,7 @@ fn spawn_opt_message_queue_data_off_heap_applied() {
     )
     .expect("spawn_opt/4 [{message_queue_data, off_heap}] must not raise");
     let child_pid = match child_term.view() {
-        ReprView::Pid(p) => Pid::new(p.inner().clone()),
+        ReprView::Pid(p) => p.clone(),
         _ => panic!("spawn_opt must return a pid, got {child_term:?}"),
     };
 
@@ -1308,7 +1301,7 @@ fn spawn_opt_max_heap_size_applied() {
     )
     .expect("spawn_opt/4 [{max_heap_size, 100000}]");
     let child_pid = match child_term.view() {
-        ReprView::Pid(p) => Pid::new(p.inner().clone()),
+        ReprView::Pid(p) => p.clone(),
         _ => panic!("spawn_opt must return a pid"),
     };
 
@@ -1366,7 +1359,7 @@ fn spawn_opt_fullsweep_after_applied() {
     )
     .expect("spawn_opt/4 [{fullsweep_after, 5}]");
     let child_pid = match child_term.view() {
-        ReprView::Pid(p) => Pid::new(p.inner().clone()),
+        ReprView::Pid(p) => p.clone(),
         _ => panic!("spawn_opt must return a pid"),
     };
 
@@ -1727,7 +1720,7 @@ fn process_info_monitors_named_returns_name_node_tuple() {
     // Target process registered under a local name.
     let target = spawn_in(&mut pt);
     let name_idx = atom_idx("test_reg_proc");
-    pt.register_name(name_idx, target.inner().clone())
+    pt.register_name(name_idx, target.clone())
         .expect("register_name must succeed for a live local process");
 
     // Watcher calls monitor(process, test_reg_proc).
@@ -1841,7 +1834,11 @@ fn process_info_dead_pid_returns_undefined() {
         .parse::<erly_symbols::Atom>()
         .expect("static atom");
     let dead = erly_symbols::Pid::new(node, 99999, 99999, 0);
-    let dead_term = Term::pid(Pid::new(dead));
+    let dead_term = Term::pid(
+        pt.identity_domain()
+            .mint_pid(dead.id(), dead.serial())
+            .expect("test pid fields are valid"),
+    );
 
     // /2 single-key form.
     let r2 = call_proc(
@@ -2037,8 +2034,8 @@ fn process_info_monitored_by_shape_is_pid_list() {
     // The element must be a pid (the watcher's pid), not an atom or tuple.
     match head.view() {
         ReprView::Pid(p) => assert_eq!(
-            p.inner(),
-            watcher.inner(),
+            p.to_erly(),
+            watcher.to_erly(),
             "monitored_by entry must be the watcher's pid"
         ),
         other => panic!("monitored_by entry must be a pid (OTP: [pid()]); got {other:?}"),

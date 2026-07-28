@@ -72,9 +72,11 @@ mod encode;
 mod error;
 
 pub use codec::{
-    DecodeLimits, binary_to_term, binary_to_term_used, binary_to_term_used_trusted_with_hooks,
-    binary_to_term_used_with_opts, binary_to_term_with_opts, intern_atoms, prescan_atoms_safe,
-    term_to_binary, term_to_binary_opts,
+    DecodeLimits, binary_to_term, binary_to_term_in_domain, binary_to_term_used,
+    binary_to_term_used_trusted_with_hooks, binary_to_term_used_trusted_with_hooks_in_domain,
+    binary_to_term_used_with_opts, binary_to_term_used_with_opts_in_domain,
+    binary_to_term_with_opts, intern_atoms, prescan_atoms_safe, term_to_binary,
+    term_to_binary_opts,
 };
 // Rustler's NIF decoder needs a prevalidated one-term prefix and exact
 // consumed-length semantics. Keep these adapter-only hooks out of ordinary
@@ -83,11 +85,12 @@ pub use codec::{
 #[doc(hidden)]
 pub use codec::{
     binary_to_term_used_structurally_validated_trusted_with_hooks,
+    binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain,
     external_term_prefix_len_with_opts,
 };
 pub use conv::{
-    dream_to_etf, dream_to_etf_for_format, etf_to_dream, etf_to_dream_unindexed,
-    etf_to_dream_with_atom,
+    dream_to_etf, dream_to_etf_for_format, etf_to_dream, etf_to_dream_in_domain,
+    etf_to_dream_unindexed, etf_to_dream_with_atom,
 };
 /// Re-exported from `erly-etf`: the ETF `minor_version` selector for
 /// [`term_to_binary_opts`].

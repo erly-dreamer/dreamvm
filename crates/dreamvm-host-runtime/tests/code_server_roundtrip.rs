@@ -8,6 +8,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,9 +20,9 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_code_host_core::ModuleEntry;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -65,7 +67,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     let entry = arith_entry();
     let beam_bytes = entry.object_code.clone();
 
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // Spawn the supervisor RustProcess to get the pid code_server resolves to.
     let (supervised, inbound) = SupervisedCodeHost::new();
@@ -115,7 +117,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     // (code_server.erl:162).
     let request = DreamTerm::tuple(vec![
         atom_term("code_call"),
-        DreamTerm::pid(dreamvm_term::Pid::new(caller_pid.clone())),
+        DreamTerm::pid(caller_pid.clone()),
         DreamTerm::tuple(vec![atom_term("get_object_code"), atom_term("arith")]),
     ]);
     assert!(
@@ -190,7 +192,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
 #[test]
 fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let (supervised, inbound) = SupervisedCodeHost::new();
     let (supervisor_pid, mut host) =
@@ -228,8 +230,8 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller_pid.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller_pid.clone()),
+            DreamTerm::reference(common::local_ref(&sched, mref.clone())),
         ]),
         atom_term("all_loaded"),
     ]);
@@ -247,7 +249,7 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     };
     assert_eq!(pair.len(), 2, "reply tuple arity: {pair:?}");
     match pair[0].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), &mref, "reply tag must be the caller's Mref"),
+        ReprView::Ref(r) => assert_eq!(r.to_erly(), mref, "reply tag must be the caller's Mref"),
         other => panic!("reply tag must be the bare Mref, got {other:?}"),
     }
     // [{arith, Filename}] -- a one-element proper list of a 2-tuple.
@@ -270,7 +272,7 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
 }
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning it.
-fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched
@@ -294,7 +296,7 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> Dream
 
 /// Run scheduler slots until the given pid exits normally, returning its
 /// top-level return value.
-fn run_for_exit_value(sched: &mut Scheduler, pid: &ErlPid, tries: usize) -> DreamTerm {
+fn run_for_exit_value(sched: &mut Scheduler, pid: &dreamvm_term::Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         match sched.run_one() {
             RunResult::Exited(exited, _, value) if &exited == pid => return value,

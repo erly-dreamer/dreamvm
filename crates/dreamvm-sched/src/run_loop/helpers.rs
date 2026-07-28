@@ -4,10 +4,11 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_process::{ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable};
+use dreamvm_process::{
+    DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable,
+};
 use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
-use dreamvm_term::{AtomIndex, ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // SchedAtomLowerer: AtomTable -> dreamvm_ir::AtomLowerer adapter (D1b)
@@ -50,7 +51,7 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
 /// process from the table.
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
-pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &ErlPid, reason: Term) {
+pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &DreamPid, reason: Term) {
     use dreamvm_bif_erlang::trace::{emit_exit_event, process_trace_pair};
     use dreamvm_trace::flags::TRACE_PROCS;
 
@@ -90,10 +91,10 @@ pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &ErlPid, reas
 /// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
 pub(super) fn sched_trace_hook(
     table: &ProcessTable,
-    pid: &ErlPid,
+    pid: &DreamPid,
     module: &DreamModule,
     ip: usize,
-) -> Option<(ErlPid, bool, Term)> {
+) -> Option<(DreamPid, bool, Term)> {
     use dreamvm_bif_erlang::trace::process_trace_pair;
     use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
@@ -227,7 +228,7 @@ pub(super) fn make_proplist(pairs: &[(&str, Term)], atom_table: &AtomTable) -> T
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_gc_monitor_messages(
     table: &mut ProcessTable,
-    subject_pid: &ErlPid,
+    subject_pid: &DreamPid,
     atom_table: &AtomTable,
     snap: &dreamvm_trace::message::SystemMonitorSnapshot,
     young_words: usize,
@@ -240,7 +241,10 @@ pub(super) fn emit_gc_monitor_messages(
         None => return,
     };
 
-    let pid_term = Term::pid(dreamvm_term::Pid::new(subject_pid.clone()));
+    let Some(subject_pid) = table.resident_pid(subject_pid) else {
+        return;
+    };
+    let pid_term = Term::pid(subject_pid);
 
     // Heap stat pairs shared by large_heap and long_gc messages.
     //
@@ -385,11 +389,11 @@ pub(super) fn build_long_schedule_msg(
 /// (`erl_trace.c:1747-1761`, `:1889`, `:1914`).
 pub(super) fn check_long_msgq(
     proc: &mut dreamvm_process::Process,
-    pid: &ErlPid,
+    pid: &DreamPid,
     on: usize,
     off: usize,
     atom_table: &AtomTable,
-) -> Option<(ErlPid, Term)> {
+) -> Option<(DreamPid, Term)> {
     if on == 0 {
         // long_message_queue disabled: clear any armed state and bail.
         proc.flags.msgq_mon_high = false;
@@ -415,7 +419,7 @@ pub(super) fn check_long_msgq(
         return None;
     };
 
-    let pid_term = Term::pid(dreamvm_term::Pid::new(pid.clone()));
+    let pid_term = Term::pid(proc.pid.clone());
     let lmq_atom = atom_table
         .intern("long_message_queue")
         .expect("atom table cap");
@@ -450,7 +454,7 @@ pub(super) fn check_long_msgq(
 /// (`erl_trace.c:1928-1953`) -> `monitor_generic(p, am_busy_port|
 /// am_busy_dist_port, spec)` -> `TUPLE4(am_monitor, p->common.id, tag, Port)`.
 pub fn build_busy_port_monitor_msg(
-    sus_pid: &ErlPid,
+    sus_pid: &DreamPid,
     port: Term,
     dist: bool,
     atom_table: &AtomTable,
@@ -458,7 +462,7 @@ pub fn build_busy_port_monitor_msg(
     let tag = if dist { "busy_dist_port" } else { "busy_port" };
     let tag_atom = atom_table.intern(tag).expect("atom table cap");
     let mon_atom = atom_table.intern("monitor").expect("atom table cap");
-    let pid_term = Term::pid(dreamvm_term::Pid::new(sus_pid.clone()));
+    let pid_term = Term::pid(sus_pid.clone());
     Term::tuple(vec![
         Term::atom_indexed(mon_atom),
         pid_term,
@@ -482,9 +486,7 @@ pub(super) fn build_port_monitor_down_msg(
     atom_table: &AtomTable,
 ) -> Term {
     let object = match down.object {
-        dreamvm_port::PortDownObject::Handle(port) => {
-            Term::port(dreamvm_term::Port::new(port))
-        }
+        dreamvm_port::PortDownObject::Handle(port) => Term::port(port),
         dreamvm_port::PortDownObject::Name(name) => Term::tuple(vec![
             Term::atom_indexed(name),
             Term::atom(local_node.clone()),
@@ -492,7 +494,7 @@ pub(super) fn build_port_monitor_down_msg(
     };
     Term::tuple(vec![
         Term::atom_indexed(atom_table.intern("DOWN").expect("atom table cap")),
-        Term::reference(dreamvm_term::Ref::new(down.mref)),
+        Term::reference(down.mref),
         Term::atom_indexed(atom_table.intern("port").expect("atom table cap")),
         object,
         Term::atom_indexed(atom_table.intern("normal").expect("atom table cap")),
@@ -513,7 +515,10 @@ pub(super) fn build_port_monitor_down_msg(
 /// wake step will silently leave the monitor process blocked even
 /// though it has mail -- the `send`-without-status-flip pattern does
 /// not self-document its precondition.
-pub(super) fn deliver_monitor_msg(table: &mut ProcessTable, mon_pid: &ErlPid, msg: Term) {
+pub(super) fn deliver_monitor_msg(table: &mut ProcessTable, mon_pid: &DreamPid, msg: Term) {
+    if mon_pid.local_parts(table.identity_domain()).is_none() {
+        return;
+    }
     // Enqueue message only; caller must trigger the wakeup separately.
     table.send(mon_pid, msg);
 }
@@ -608,7 +613,7 @@ pub(super) fn apply_nodeup_to_subscribers(
         None => Term::atom_indexed(undefined_atom_idx.clone()),
     };
 
-    let subscribers: Vec<(ErlPid, Vec<MonitorNodesOpts>)> = table
+    let subscribers: Vec<(DreamPid, Vec<MonitorNodesOpts>)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
@@ -751,19 +756,46 @@ pub(super) fn apply_nodedown_to_table(
     // example by a spawn reply) before coordinator bookkeeping observed them.
     // Passing the shared snapshot to every shard prevents a duplicate linked
     // exit while preserving that narrow race backstop.
-    let connection_links: std::collections::HashSet<_> = connection_link_pairs
+    let identity_domain = table.identity_domain().clone();
+    let mut connection_links: Vec<((u32, u32), dreamvm_term::Pid)> = connection_link_pairs
         .iter()
-        .map(|(local, remote)| (local.inner().clone(), remote.inner().clone()))
+        .filter_map(|(local, remote)| {
+            local
+                .local_parts(&identity_domain)
+                .map(|key| (key, remote.clone()))
+        })
         .collect();
-    for (key, remote_pid) in table
-        .remote_link_pairs(node.as_str())
-        .into_iter()
-        .filter(|pair| !connection_links.contains(pair))
+    connection_links.sort_by(|(local_a, remote_a), (local_b, remote_b)| {
+        local_a.cmp(local_b).then_with(|| remote_a.cmp(remote_b))
+    });
+    connection_links.dedup();
+    for (key, remote_pid) in
+        table
+            .remote_link_pairs(node.as_str())
+            .into_iter()
+            .filter(|(local, remote)| {
+                let local_key = local
+                    .local_parts(&identity_domain)
+                    .expect("a recorded local distribution link belongs to this VM");
+                connection_links
+                    .binary_search_by(|(candidate_local, candidate_remote)| {
+                        candidate_local
+                            .cmp(&local_key)
+                            .then_with(|| candidate_remote.cmp(remote))
+                    })
+                    .is_err()
+            })
     {
-        // `local_pid` / `remote_pid` are `dreamvm_term::Pid` wrappers; `.into_inner()`
-        // unwraps to `erly_symbols::Pid` which is the ProcessTable key type.
+        let Some(key_id) = table.local_pid_key(&key) else {
+            continue;
+        };
+        let Some(wakeup) = table.resident_pid_by_local_key(&key_id) else {
+            continue;
+        };
         let signal = Signal::Exit {
-            from: dreamvm_term::Pid::new(remote_pid),
+            // The process-side relationship table retains the exact remote
+            // identity wrapper; node matching selected this teardown set.
+            from: remote_pid,
             reason: ExitReason::Abnormal(reason_atom.clone()),
             link_exit: true,
             normal_kills: false,
@@ -772,19 +804,25 @@ pub(super) fn apply_nodedown_to_table(
             // priority_links, not carried on the nodedown teardown signal.
             priority: false,
         };
-        if let Some(proc) = table.get_mut(&key) {
+        if let Some(proc) = table.get_mut_by_local_key(&key_id) {
             proc.push_signal(signal);
-            table.pending_wakeups.push(key);
+            table.pending_wakeups.push(wakeup);
         }
     }
 
     // 2. Local-origin monitors -> Signal::Down { reason: noconnection }
     for (recipient, ref_, remote_target) in local_monitors {
         let DistMonitorRecipient::Process(watcher) = recipient else {
-            table.complete_channel_alias_server_down(ref_.inner(), reason_atom.clone());
+            if ref_.local_parts(table.identity_domain()).is_some() {
+                table.complete_channel_alias_server_down(&ref_, reason_atom.clone());
+            }
             continue;
         };
-        let key = watcher.into_inner();
+        if watcher.local_parts(table.identity_domain()).is_none()
+            || ref_.local_parts(table.identity_domain()).is_none()
+        {
+            continue;
+        }
         let object = match remote_target {
             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
             DistMonitorObject::Name(name) => {
@@ -797,13 +835,13 @@ pub(super) fn apply_nodedown_to_table(
             }
         };
         let signal = Signal::Down {
-            ref_id: ref_.into_inner(),
+            ref_id: ref_,
             object,
             reason: reason_atom.clone(),
         };
-        if let Some(proc) = table.get_mut(&key) {
+        if let Some(proc) = table.get_mut(&watcher) {
             proc.push_signal(signal);
-            table.pending_wakeups.push(key);
+            table.pending_wakeups.push(watcher);
         }
     }
 
@@ -821,7 +859,7 @@ pub(super) fn apply_nodedown_to_table(
     // one, far too late and for the wrong incarnation.
     //
     // Fix: at nodedown time, drain any `PendingDistMonitor` entries whose
-    // `target_node` matches the dead peer. Each stale entry is resolved as an
+    // typed target belongs to the dead peer. Each stale entry is resolved as an
     // immediate `noconnection` DOWN via the signal queue -- the same path
     // committed local-origin monitors take in step 2 above. The entry is never
     // forwarded to the new connection, so no phantom is created.
@@ -835,30 +873,29 @@ pub(super) fn apply_nodedown_to_table(
     // to a wire connection.
     let (stale_pending, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending_dist_monitors)
         .into_iter()
-        .partition(|e| &e.target_node == node);
+        .partition(|e| e.target.node_atom().as_str() == node.as_str());
     table.pending_dist_monitors = keep;
     for entry in stale_pending {
-        let key = entry.watcher.clone();
-        let object = match entry.watched_name {
-            Some(name) => {
+        let object = match entry.target {
+            DistMonitorTarget::Name { name, node } => {
                 let (Ok(name), Ok(node)) = (
                     atom_table.intern(name.as_str()),
-                    atom_table.intern(entry.target_node.as_str()),
+                    atom_table.intern(node.as_str()),
                 ) else {
                     continue;
                 };
                 MonitorObject::Name { name, node }
             }
-            None => MonitorObject::Pid(dreamvm_term::Pid::new(entry.target)),
+            DistMonitorTarget::Pid(pid) => MonitorObject::Pid(pid),
         };
         let signal = Signal::Down {
             ref_id: entry.ref_,
             object,
             reason: reason_atom.clone(),
         };
-        if let Some(proc) = table.get_mut(&key) {
+        if let Some(proc) = table.get_mut(&entry.watcher) {
             proc.push_signal(signal);
-            table.pending_wakeups.push(key);
+            table.pending_wakeups.push(entry.watcher);
         }
     }
 
@@ -868,7 +905,7 @@ pub(super) fn apply_nodedown_to_table(
     let (stale_monitors, keep): (Vec<_>, Vec<_>) =
         std::mem::take(&mut table.pending_off_vm_remote_channel_monitors)
             .into_iter()
-            .partition(|monitor| monitor.target.node_name() == node.as_str());
+            .partition(|monitor| monitor.target.node_atom().as_str() == node.as_str());
     table.pending_off_vm_remote_channel_monitors = keep;
     for monitor in stale_monitors {
         table.complete_channel_alias_server_down(&monitor.ref_, reason_atom.clone());
@@ -941,7 +978,7 @@ pub(super) fn apply_nodedown_subscriber_messages(
         return;
     };
 
-    let subscribers: Vec<(ErlPid, Vec<MonitorNodesOpts>)> = table
+    let subscribers: Vec<(DreamPid, Vec<MonitorNodesOpts>)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {

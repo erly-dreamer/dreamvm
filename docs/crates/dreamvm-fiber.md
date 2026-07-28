@@ -38,6 +38,12 @@ stays `TrapWaiting` while its coroutine is alive. Completion returns through
 the ordinary bytecode `Return` path, so normal and abnormal exits use the same
 process teardown as BEAM code.
 
+Fiber-facing pids and references are provenance-preserving `dreamvm-term`
+identities. `self_pid`, send/call destinations, monitor references, and
+scatter/gather results keep that identity through a suspension; canonical
+`erly-symbols` values are projections used only at process-table and
+distribution boundaries.
+
 The scheduler installs a small per-poll channel before polling a fiber. A
 suspending method records what it needs, yields the coroutine, and lets the
 scheduler apply that request while it owns the process table. On the next poll,

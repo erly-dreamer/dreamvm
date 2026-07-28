@@ -20,7 +20,7 @@ use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::{AtomIndex, Pid, Term};
 
 /// Synthetic trapping BIF: returns `NativeOutcome::Trap(future)` where the future
 /// resolves immediately to `Ok(Term::int(42))`. No captures; fits `fn(&[Term])`.
@@ -75,7 +75,7 @@ fn trap_bif_module(atoms: &AtomTable) -> (DreamModule, AtomIndex) {
 
 /// Drive `run_one` up to `max_slots` times; return the process exit value
 /// if it exits within budget, else panic.
-fn drive_to_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, max_slots: usize) -> Term {
+fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, max_slots: usize) -> Term {
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(p, _, val) if p == *pid => return val,

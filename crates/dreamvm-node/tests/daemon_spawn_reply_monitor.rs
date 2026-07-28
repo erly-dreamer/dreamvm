@@ -45,6 +45,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_erldist_tokio::{
     ConnectOptions, DistConnection, DistEvent, DistMessage, MonitorTarget, connect,
 };
@@ -176,12 +177,13 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
     let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
     let node_name = "dream_dsm@127.0.0.1";
     let peer_node = "peer_dsm@127.0.0.1";
     let (mut node, mut initiator) =
         accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table)).await;
+    let mut proc_table =
+        ProcessTable::new_in_domain(Arc::clone(&atom_table), node.identity_domain().clone());
 
     // The remote requester (lives on the initiator's node) + the local child the
     // spawn produced. The child must be a real local process so `exit_local_process`
@@ -195,8 +197,8 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
     let sent = node
         .send_spawn_reply(
             &NodeName::parse(peer_node).unwrap(),
-            &requester,
-            request_ref.clone(),
+            &DreamPid::external(requester.clone()),
+            DreamRef::external(request_ref.clone()),
             Some(child.clone()),
             "",
             false, // link_setup
@@ -238,12 +240,13 @@ async fn daemon_spawn_reply_link_and_monitor_sets_both_flags() {
     let daemon = EpmdGuard::start();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
     let node_name = "dream_dslm@127.0.0.1";
     let peer_node = "peer_dslm@127.0.0.1";
     let (mut node, mut initiator) =
         accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table)).await;
+    let mut proc_table =
+        ProcessTable::new_in_domain(Arc::clone(&atom_table), node.identity_domain().clone());
 
     let requester = erly_symbols::Pid::new(peer_node.parse().unwrap(), 101, 0, 0);
     let child = proc_table.spawn(SpawnOpts::default());
@@ -252,8 +255,8 @@ async fn daemon_spawn_reply_link_and_monitor_sets_both_flags() {
     let sent = node
         .send_spawn_reply(
             &NodeName::parse(peer_node).unwrap(),
-            &requester,
-            request_ref.clone(),
+            &DreamPid::external(requester.clone()),
+            DreamRef::external(request_ref.clone()),
             Some(child.clone()),
             "",
             true, // link_setup

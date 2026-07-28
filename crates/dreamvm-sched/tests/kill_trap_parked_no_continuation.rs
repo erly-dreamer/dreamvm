@@ -159,12 +159,12 @@ fn watcher_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
 
 fn sender_pid(n: u32) -> dreamvm_term::Pid {
     let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-    dreamvm_term::Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    dreamvm_term::Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
 }
 
 /// Spawn watcher + victim, drive until the victim is trap-parked, and return
 /// `(scheduler, victim, watcher)`.
-fn park_a_victim(trap_exit: bool) -> (Scheduler, erly_symbols::Pid, erly_symbols::Pid) {
+fn park_a_victim(trap_exit: bool) -> (Scheduler, dreamvm_term::Pid, dreamvm_term::Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_park());
 
     let w_atoms = AtomTable::default();
@@ -184,7 +184,7 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, erly_symbols::Pid, erly_symbols
         v_mod,
         EntryPoint {
             function: v_fun,
-            args: vec![Term::pid(dreamvm_term::Pid::new(watcher.clone()))],
+            args: vec![Term::pid(watcher.clone())],
         },
         SpawnOpts::default(),
     );
@@ -224,7 +224,7 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, erly_symbols::Pid, erly_symbols
 /// watcher is reaped -- so a post-hoc "is the watcher still there" probe is
 /// ambiguous. Delivery is observed at the moment it happens: a queued message,
 /// or a watcher that woke out of its `receive` (it consumes and returns).
-fn drive_and_watch(sched: &mut Scheduler, watcher: &erly_symbols::Pid) -> bool {
+fn drive_and_watch(sched: &mut Scheduler, watcher: &dreamvm_term::Pid) -> bool {
     for _ in 0..400 {
         if let Some(p) = sched.process_table().get(watcher)
             && (p.inbox.message_len() > 0 || !matches!(p.status, ProcessStatus::Waiting))

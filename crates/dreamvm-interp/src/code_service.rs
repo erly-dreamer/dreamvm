@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use dreamvm_code_server::LoadedFilename;
 use dreamvm_process::TrapFuture;
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::Pid;
+use erly_symbols::Atom;
 
 /// A prepared input for `code:atomic_load/1`.
 #[doc(hidden)]

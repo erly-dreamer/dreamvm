@@ -233,7 +233,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. Polls on a tight cadence so async
 /// UDP completions land promptly; generous wall-clock bound so a genuine hang
 /// still surfaces as a failure rather than spinning forever.
-fn drive_to_exit_timed(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match sched.run_one() {

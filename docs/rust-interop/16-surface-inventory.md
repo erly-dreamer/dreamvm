@@ -50,7 +50,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:rust/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (197 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (200 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -204,7 +204,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (77 items)
+### `dreamvm_native::process` -- tier `experimental` (80 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -219,6 +219,9 @@ The named modules below remain the complete facade.
 | `ChildType` | `dreamvm-host-runtime` |
 | `CompileError` | `dreamvm-host-runtime` |
 | `DetachedReplyError` | `dreamvm-host-runtime` |
+| `ErlPid` | `erly-symbols` |
+| `ErlPort` | `erly-symbols` |
+| `ErlRef` | `erly-symbols` |
 | `EvalError` | `dreamvm-host-runtime` |
 | `ExitReason` | `dreamvm-host-runtime` |
 | `ExitReasonExt` | `dreamvm-host-runtime` |
@@ -244,8 +247,8 @@ The named modules below remain the complete facade.
 | `PendingWorkLimit` | `dreamvm-host-runtime` |
 | `PendingWorkLimitError` | `dreamvm-host-runtime` |
 | `PendingWorkLimits` | `dreamvm-host-runtime` |
-| `Pid` | `erly-symbols` |
-| `Port` | `erly-symbols` |
+| `Pid` | `dreamvm-term` |
+| `Port` | `dreamvm-term` |
 | `ProcessEffectError` | `dreamvm-host-runtime` |
 | `ProcessHandle` | `dreamvm-host-runtime` |
 | `ProcessHome` | `dreamvm-host-runtime` |
@@ -254,7 +257,7 @@ The named modules below remain the complete facade.
 | `ProcessMonitor` | `dreamvm-host-runtime` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |
-| `Ref` | `erly-symbols` |
+| `Ref` | `dreamvm-term` |
 | `RegisteredNameOwner` | `dreamvm-host-runtime` |
 | `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |

@@ -76,7 +76,7 @@ fn lower_fixture(
 fn run_until_registered_process_parked(
     sched: &mut Scheduler,
     registered_name: &str,
-) -> erly_symbols::Pid {
+) -> dreamvm_term::Pid {
     let name = sched
         .atom_table()
         .intern(registered_name)
@@ -102,7 +102,7 @@ fn run_until_registered_process_parked(
 
 /// Run `run_one` until `driver` exits, returning its exit value (the
 /// `code:soft_purge` verdict).
-fn run_until_exit(sched: &mut Scheduler, driver: &erly_symbols::Pid) -> Term {
+fn run_until_exit(sched: &mut Scheduler, driver: &dreamvm_term::Pid) -> Term {
     let mut consecutive_drains = 0;
     for _ in 0..5_000 {
         match sched.run_one() {
@@ -144,7 +144,7 @@ fn run_soft_purge_driver(sched: &mut Scheduler, module: &DreamModule, mod_atom: 
 fn run_check_process_code_driver(
     sched: &mut Scheduler,
     module: &DreamModule,
-    target: &erly_symbols::Pid,
+    target: &dreamvm_term::Pid,
     mod_atom: Term,
 ) -> Term {
     let cpc_fn = sched
@@ -155,7 +155,7 @@ fn run_check_process_code_driver(
         module.clone(),
         EntryPoint {
             function: cpc_fn,
-            args: vec![Term::pid(dreamvm_term::Pid::new(target.clone())), mod_atom],
+            args: vec![Term::pid(target.clone()), mod_atom],
         },
         SpawnOpts::default(),
     );
@@ -197,7 +197,7 @@ fn stage_two_version_with_parked_old_process(
     Scheduler,
     DreamModule,
     dreamvm_term::AtomIndex,
-    erly_symbols::Pid,
+    dreamvm_term::Pid,
 ) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
@@ -258,13 +258,13 @@ fn stage_two_version_with_parked_old_worker() -> (
     Scheduler,
     DreamModule,
     dreamvm_term::AtomIndex,
-    erly_symbols::Pid,
+    dreamvm_term::Pid,
 ) {
     stage_two_version_with_parked_old_process("bootstrap", "purge_live_frame_worker")
 }
 
 /// Send `stop` to the parked worker and drive until it exits the old frames.
-fn release_and_drain_worker(sched: &mut Scheduler, worker: &erly_symbols::Pid) {
+fn release_and_drain_worker(sched: &mut Scheduler, worker: &dreamvm_term::Pid) {
     {
         let stop = sched.atom_table().intern("stop").expect("intern stop");
         let stop_term = Term::atom_indexed(stop);

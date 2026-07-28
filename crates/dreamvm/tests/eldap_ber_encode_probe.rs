@@ -281,7 +281,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 }
 
 /// Drive the scheduler until `entry` exits, returning its result Term.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
@@ -452,7 +452,7 @@ run(Port) when is_integer(Port) ->
 /// Drive the scheduler until `entry` exits, polling on a tight cadence so the
 /// async gen_tcp connect result (refusal) is delivered promptly. Generous
 /// wall-clock bound so a genuine hang still surfaces.
-fn drive_to_exit_timed(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match sched.run_one() {

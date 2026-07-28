@@ -1,5 +1,7 @@
 //! Public process lifecycle waits use monitor semantics, not liveness polling.
 
+mod common;
+
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
@@ -7,6 +9,7 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, WaitError};
+#[cfg(not(feature = "beam"))]
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
@@ -16,7 +19,7 @@ fn atom(name: &str) -> Atom {
 
 fn runtime() -> SchedulerRuntime {
     #[cfg(feature = "beam")]
-    let scheduler = Scheduler::with_node(
+    let scheduler = common::scheduler_on_node(
         AtomTable::default(),
         BifTable::new(),
         Some("wait@127.0.0.1"),

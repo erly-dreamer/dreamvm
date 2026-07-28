@@ -12,12 +12,12 @@
 //! # Quick start
 //!
 //! ```
-//! use dreamvm_term::{OffHeapTerm, Term};
+//! use dreamvm_term::{OffHeapTerm, Term, VmIdentityDomain};
 //! use dreamvm_timer::{DeliveryKind, TimerWheel};
 //!
 //! let destination = Term::int(7);
 //! let message = Term::int(42);
-//! let mut timers = TimerWheel::new();
+//! let mut timers = TimerWheel::new_in_domain(VmIdentityDomain::new());
 //! let timer_ref = timers.start(
 //!     1_000,
 //!     250,
@@ -85,11 +85,9 @@
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
-
-use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::{Atom, Ref as ErlRef};
-
 use std::sync::OnceLock;
+
+use dreamvm_term::{OffHeapTerm, Ref, Term, VmIdentityDomain};
 
 /// What the process runtime should do when a timer expires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,10 +123,25 @@ pub struct FiredTimer {
     /// Timer payload.
     pub msg: Term,
     /// Reference used to read or cancel the timer.
-    pub timer_ref: ErlRef,
+    pub timer_ref: Ref,
     /// Delivery behavior selected when the timer was armed.
     pub kind: DeliveryKind,
 }
+
+/// Why a caller-supplied timer reference could not be installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerRefError {
+    /// The reference was not minted by this timer wheel's VM.
+    ForeignIdentity,
+}
+
+impl std::fmt::Display for TimerRefError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("timer reference was not minted by this VM")
+    }
+}
+
+impl std::error::Error for TimerRefError {}
 
 #[derive(Debug, Clone)]
 struct LiveTimer {
@@ -144,7 +157,7 @@ struct LiveTimer {
 struct HeapSlot {
     deadline: u64,
     seq: u64,
-    timer_ref: ErlRef,
+    timer_ref: Ref,
 }
 
 impl Ord for HeapSlot {
@@ -174,28 +187,13 @@ pub struct TimerWheel {
     /// Min-heap of `(deadline, seq, ref)`, soonest deadline on top.
     heap: BinaryHeap<Reverse<HeapSlot>>,
     /// Live timers keyed by ref. Absence from this map means cancelled/fired.
-    entries: HashMap<ErlRef, LiveTimer>,
+    entries: HashMap<Ref, LiveTimer>,
     /// Monotone insertion counter; FIFO tiebreak among equal deadlines.
     seq: u64,
-    /// Node atom baked into every freshly-minted timer ref.
-    ///
-    /// `nonode@nohost` on a non-distributed VM (the boot sentinel).
-    /// Named VMs supply their node atom when constructing the wheel.
-    node_atom: Atom,
+    /// VM authority that mints every fresh Internal timer reference.
+    identity_domain: VmIdentityDomain,
     /// `0`-based home index stamped into freshly minted timer references.
     arming_home: Option<u16>,
-}
-
-impl Default for TimerWheel {
-    fn default() -> Self {
-        Self {
-            heap: BinaryHeap::new(),
-            entries: HashMap::new(),
-            seq: 0,
-            node_atom: nonode_atom().clone(),
-            arming_home: None,
-        }
-    }
 }
 
 /// Returns the scheduler that armed a timer reference.
@@ -204,7 +202,7 @@ impl Default for TimerWheel {
 /// second id word. Zero means no routing stamp, as used by a single-scheduler
 /// VM. Other DREAM reference sources currently use zero and therefore return
 /// `None`.
-pub fn arming_home_of_ref(r: &ErlRef) -> Option<usize> {
+pub fn arming_home_of_ref(r: &Ref) -> Option<usize> {
     const THREAD_ID_MASK: u32 = (1 << 16) - 1;
 
     match r.ids().get(1).copied().map(|word| word & THREAD_ID_MASK) {
@@ -213,31 +211,16 @@ pub fn arming_home_of_ref(r: &ErlRef) -> Option<usize> {
     }
 }
 
-/// Boot-sentinel node atom embedded in locally minted timer references.
-fn nonode_atom() -> &'static Atom {
-    static NODE: OnceLock<Atom> = OnceLock::new();
-    NODE.get_or_init(|| {
-        "nonode@nohost"
-            .parse::<Atom>()
-            .expect("static node name is valid")
-    })
-}
-
 impl TimerWheel {
-    /// Create an empty wheel with the `nonode@nohost` boot sentinel.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create an empty wheel that stamps `node` onto newly minted timer refs.
-    ///
-    /// Use the process table's node identity. A VM that starts as
-    /// `nonode@nohost` keeps that identity for local timer lookup even if
-    /// distribution starts later; outbound encoding applies the live identity.
-    pub fn with_node(node: Atom) -> Self {
+    /// Create an empty wheel inside an established VM identity domain.
+    #[doc(hidden)]
+    pub fn new_in_domain(identity_domain: VmIdentityDomain) -> Self {
         Self {
-            node_atom: node,
-            ..Self::default()
+            heap: BinaryHeap::new(),
+            entries: HashMap::new(),
+            seq: 0,
+            identity_domain,
+            arming_home: None,
         }
     }
 
@@ -296,7 +279,7 @@ impl TimerWheel {
 
     /// Register a one-shot timer firing `delay_ms` after `now`.
     ///
-    /// Returns the freshly-minted [`ErlRef`] that identifies the timer for
+    /// Returns the freshly-minted [`Ref`] that identifies the timer for
     /// later cancel / read. `kind` controls the message shape on expiry:
     /// [`DeliveryKind::Wrapped`] delivers `{timeout, Ref, Msg}` (`start_timer`
     /// shape); [`DeliveryKind::Bare`] delivers the raw `Msg` (`send_after`
@@ -309,7 +292,7 @@ impl TimerWheel {
         dest: OffHeapTerm,
         msg: OffHeapTerm,
         kind: DeliveryKind,
-    ) -> ErlRef {
+    ) -> Ref {
         let deadline = now.saturating_add(delay_ms);
         self.start_abs(deadline, dest, msg, kind)
     }
@@ -325,14 +308,14 @@ impl TimerWheel {
         dest: OffHeapTerm,
         msg: OffHeapTerm,
         kind: DeliveryKind,
-    ) -> ErlRef {
+    ) -> Ref {
         let r = self.fresh_timer_ref();
         self.start_abs_with_ref(r.clone(), deadline, dest, msg, kind);
         r
     }
 
     /// Register a one-shot timer at `now + delay_ms` keyed by a **caller-supplied**
-    /// `ErlRef`, rather than a freshly-minted one.
+    /// [`Ref`], rather than a freshly-minted one.
     ///
     /// Rust processes and fibers use this when they must retain the reference
     /// before the owning scheduler applies the arm request. A later registration
@@ -342,15 +325,19 @@ impl TimerWheel {
     /// If `now + delay_ms` exceeds `u64`, the deadline is clamped to `u64::MAX`.
     pub fn start_with_ref(
         &mut self,
-        r: ErlRef,
+        r: Ref,
         now: u64,
         delay_ms: u64,
         dest: OffHeapTerm,
         msg: OffHeapTerm,
         kind: DeliveryKind,
-    ) {
+    ) -> Result<(), TimerRefError> {
+        if r.local_parts(&self.identity_domain).is_none() {
+            return Err(TimerRefError::ForeignIdentity);
+        }
         let deadline = now.saturating_add(delay_ms);
         self.start_abs_with_ref(r, deadline, dest, msg, kind);
+        Ok(())
     }
 
     /// Insert a timer entry keyed by `r` with an absolute deadline -- the shared
@@ -358,7 +345,7 @@ impl TimerWheel {
     /// [`start_with_ref`](Self::start_with_ref) (caller-supplied ref).
     fn start_abs_with_ref(
         &mut self,
-        r: ErlRef,
+        r: Ref,
         deadline: u64,
         dest: OffHeapTerm,
         msg: OffHeapTerm,
@@ -391,7 +378,8 @@ impl TimerWheel {
     ///
     /// Non-destructive: backs `read_timer`. Saturates at 0 for a past-due
     /// timer that has not yet been swept by [`TimerWheel::expire`].
-    pub fn read(&self, r: &ErlRef, now: u64) -> Option<u64> {
+    pub fn read(&self, r: &Ref, now: u64) -> Option<u64> {
+        r.local_parts(&self.identity_domain)?;
         self.entries
             .get(r)
             .map(|live| live.deadline.saturating_sub(now))
@@ -401,7 +389,8 @@ impl TimerWheel {
     /// `None` if the ref is not a live timer.
     ///
     /// The heap slot is removed lazily when it reaches the root.
-    pub fn cancel(&mut self, r: &ErlRef, now: u64) -> Option<u64> {
+    pub fn cancel(&mut self, r: &Ref, now: u64) -> Option<u64> {
+        r.local_parts(&self.identity_domain)?;
         self.entries
             .remove(r)
             .map(|live| live.deadline.saturating_sub(now))
@@ -457,12 +446,13 @@ impl TimerWheel {
     }
 
     /// Mint a fresh timer ref using the wheel's configured node and scheduler.
-    fn fresh_timer_ref(&self) -> ErlRef {
+    fn fresh_timer_ref(&self) -> Ref {
         let counter = dreamvm_term::next_ref_counter();
         let thread_id = self.arming_home.map(|home| home + 1).unwrap_or(0);
         let words = dreamvm_term::ref_counter_words_with_thread_id(counter, thread_id);
-        ErlRef::new(self.node_atom.clone(), 0, &words)
-            .expect("fresh_timer_ref: ErlRef::new must succeed with valid inputs")
+        self.identity_domain
+            .mint_ref(words)
+            .expect("fresh_timer_ref: VM-owned reference words satisfy OTP bounds")
     }
 }
 
@@ -806,11 +796,20 @@ mod virtual_clock_tests {
 mod tests {
     use super::*;
     use dreamvm_term::{Pid, ReprView};
-    use erly_symbols::Pid as ErlPid;
+    use erly_symbols::{Atom, Pid as ErlPid};
+
+    fn timer_wheel() -> TimerWheel {
+        TimerWheel::new_in_domain(VmIdentityDomain::new())
+    }
 
     /// A pid destination `Term` for tests.
     fn pid(id: u32) -> Term {
-        Term::pid(Pid::new(ErlPid::new(nonode_atom().clone(), id, 0, 0)))
+        Term::pid(Pid::external(ErlPid::new(
+            Atom::known("nonode@nohost"),
+            id,
+            0,
+            0,
+        )))
     }
 
     fn int_msg(n: i64) -> Term {
@@ -819,7 +818,7 @@ mod tests {
 
     /// Convenience: start a wrapped (start_timer-style) timer. Detaches the
     /// dest/msg off-heap the way the BIF call site does.
-    fn start_wrapped(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> ErlRef {
+    fn start_wrapped(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> Ref {
         w.start(
             now,
             delay,
@@ -830,7 +829,7 @@ mod tests {
     }
 
     /// Convenience: start a bare (send_after-style) timer.
-    fn start_bare(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> ErlRef {
+    fn start_bare(w: &mut TimerWheel, now: u64, delay: u64, dest: Term, msg: Term) -> Ref {
         w.start(
             now,
             delay,
@@ -844,7 +843,7 @@ mod tests {
     fn arming_home_round_trips_through_the_minted_ref() {
         // Default (N=1) wheel: no home stamp -> the word-one thread field is 0 and
         // `arming_home_of_ref` reads "no home" (byte-identical mint shape).
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         assert_eq!(w.arming_home(), None);
         let r0 = start_wrapped(&mut w, 0, 100, pid(1), int_msg(9));
         assert_eq!(
@@ -856,7 +855,7 @@ mod tests {
 
         // N>1 wheel homed on scheduler 3: the mint stamps `home + 1` in OTP's
         // one-based thread-id field, and `arming_home_of_ref` recovers 3.
-        let mut w3 = TimerWheel::new();
+        let mut w3 = timer_wheel();
         w3.set_arming_home(3);
         let r3 = start_wrapped(&mut w3, 0, 100, pid(1), int_msg(9));
         assert_eq!(
@@ -867,7 +866,7 @@ mod tests {
         assert_eq!(arming_home_of_ref(&r3), Some(3));
 
         // Home 0 must NOT collide with the "no home" sentinel: it stamps 1.
-        let mut w0 = TimerWheel::new();
+        let mut w0 = timer_wheel();
         w0.set_arming_home(0);
         let r = start_wrapped(&mut w0, 0, 100, pid(1), int_msg(9));
         assert_eq!(arming_home_of_ref(&r), Some(0));
@@ -882,12 +881,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "scheduler home must fit")]
     fn arming_home_rejects_an_unrepresentable_reference_word() {
-        TimerWheel::new().set_arming_home(u16::MAX as usize);
+        timer_wheel().set_arming_home(u16::MAX as usize);
     }
 
     #[test]
     fn start_then_expire_delivers_the_entry() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_wrapped(&mut w, 1_000, 500, pid(7), int_msg(42));
         assert_eq!(w.len(), 1);
 
@@ -908,7 +907,7 @@ mod tests {
 
     #[test]
     fn expire_drains_all_due_in_deadline_order() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         // Register out of deadline order.
         let _r_late = start_wrapped(&mut w, 0, 300, pid(1), int_msg(3));
         let _r_early = start_wrapped(&mut w, 0, 100, pid(1), int_msg(1));
@@ -930,7 +929,7 @@ mod tests {
 
     #[test]
     fn equal_deadline_timers_fire_in_insertion_order() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         for payload in [1, 2, 3] {
             start_bare(&mut w, 0, 100, pid(1), int_msg(payload));
         }
@@ -948,7 +947,7 @@ mod tests {
 
     #[test]
     fn read_is_non_destructive_and_returns_remaining() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_wrapped(&mut w, 1_000, 500, pid(1), int_msg(0));
 
         assert_eq!(w.read(&r, 1_000), Some(500));
@@ -961,7 +960,7 @@ mod tests {
 
     #[test]
     fn cancel_returns_remaining_and_removes() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_wrapped(&mut w, 1_000, 500, pid(1), int_msg(0));
 
         assert_eq!(w.cancel(&r, 1_200), Some(300));
@@ -972,7 +971,7 @@ mod tests {
 
     #[test]
     fn cancel_after_fire_returns_none() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_wrapped(&mut w, 0, 100, pid(1), int_msg(0));
         let fired = w.expire(100);
         assert_eq!(fired.len(), 1);
@@ -983,10 +982,10 @@ mod tests {
 
     #[test]
     fn read_or_cancel_unknown_ref_returns_none() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         // Mint a ref that was never registered with this wheel, simulating an
         // unknown ref. Use a separate wheel to get a ref without registering.
-        let mut other = TimerWheel::new();
+        let mut other = timer_wheel();
         let r = other.start(
             0,
             0,
@@ -1000,7 +999,7 @@ mod tests {
 
     #[test]
     fn cancelled_timer_is_not_redelivered_by_expire() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_wrapped(&mut w, 0, 100, pid(1), int_msg(0));
         assert_eq!(w.cancel(&r, 50), Some(50));
         // The heap still holds a tombstone; expire must skip it.
@@ -1010,7 +1009,7 @@ mod tests {
 
     #[test]
     fn replacing_a_live_caller_supplied_ref_supersedes_its_old_heap_slot() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_bare(&mut w, 0, 10, pid(1), int_msg(1));
         w.start_with_ref(
             r.clone(),
@@ -1019,7 +1018,8 @@ mod tests {
             OffHeapTerm::detach(&pid(1)),
             OffHeapTerm::detach(&int_msg(2)),
             DeliveryKind::Bare,
-        );
+        )
+        .expect("the replacement ref belongs to this timer wheel's VM");
 
         assert_eq!(w.len(), 1);
         assert_eq!(w.next_deadline(), Some(20));
@@ -1032,7 +1032,7 @@ mod tests {
 
     #[test]
     fn reusing_a_cancelled_ref_does_not_revive_its_tombstone() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_bare(&mut w, 0, 10, pid(1), int_msg(1));
         assert_eq!(w.cancel(&r, 0), Some(10));
         w.start_with_ref(
@@ -1042,7 +1042,8 @@ mod tests {
             OffHeapTerm::detach(&pid(1)),
             OffHeapTerm::detach(&int_msg(2)),
             DeliveryKind::Bare,
-        );
+        )
+        .expect("the reused ref belongs to this timer wheel's VM");
 
         assert!(w.expire(10).is_empty());
         assert_eq!(w.read(&r, 10), Some(10));
@@ -1054,7 +1055,7 @@ mod tests {
 
     #[test]
     fn next_deadline_skips_tombstones_and_reports_soonest() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r_soon = start_wrapped(&mut w, 0, 100, pid(1), int_msg(0));
         let _r_later = start_wrapped(&mut w, 0, 500, pid(1), int_msg(1));
         assert_eq!(w.next_deadline(), Some(100));
@@ -1070,7 +1071,7 @@ mod tests {
         // in deadline order and reports its kind so the process table can
         // resume (rather than deliver) the target. The payload is unused for
         // this kind; `Repr::Nil` is the placeholder the table ignores.
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = w.start_abs(
             100,
             OffHeapTerm::detach(&pid(1)),
@@ -1090,7 +1091,7 @@ mod tests {
 
     #[test]
     fn zero_delay_fires_on_next_expire() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let _r = start_wrapped(&mut w, 1_000, 0, pid(1), int_msg(9));
         let fired = w.expire(1_000);
         assert_eq!(fired.len(), 1, "delay_ms=0 is due immediately");
@@ -1098,7 +1099,7 @@ mod tests {
 
     #[test]
     fn start_abs_uses_absolute_deadline() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let _r = w.start_abs(
             1_500,
             OffHeapTerm::detach(&pid(1)),
@@ -1119,7 +1120,7 @@ mod tests {
     /// uses it to decide the message shape.
     #[test]
     fn send_after_bare_delivery_kind_is_preserved() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_bare(&mut w, 0, 100, pid(3), int_msg(99));
         let fired = w.expire(100);
         assert_eq!(fired.len(), 1);
@@ -1136,7 +1137,7 @@ mod tests {
 
     #[test]
     fn send_after_cancel_works_same_as_start_timer() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let r = start_bare(&mut w, 1_000, 500, pid(4), int_msg(0));
         assert_eq!(w.cancel(&r, 1_200), Some(300));
         assert!(w.is_empty());
@@ -1144,7 +1145,7 @@ mod tests {
 
     #[test]
     fn wrapped_and_bare_timers_can_coexist() {
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let _rw = start_wrapped(&mut w, 0, 100, pid(1), int_msg(1));
         let _rb = start_bare(&mut w, 0, 100, pid(2), int_msg(2));
         let fired = w.expire(100);
@@ -1178,10 +1179,10 @@ mod tests {
         // shadow model: the set of live (ref -> deadline) timers we expect. Any
         // lost cancel (a cancelled timer that later fires), double-fire (a ref in
         // two expire batches), or read that disagrees with the model is caught.
-        let mut w = TimerWheel::new();
+        let mut w = timer_wheel();
         let mut rng = Lcg(0xDEADBEEF);
-        let mut live: HashMap<ErlRef, u64> = HashMap::new();
-        let mut ever_fired: std::collections::HashSet<ErlRef> = std::collections::HashSet::new();
+        let mut live: HashMap<Vec<u32>, (Ref, u64)> = HashMap::new();
+        let mut ever_fired: std::collections::HashSet<Vec<u32>> = std::collections::HashSet::new();
         let mut now: u64 = 0;
 
         for _ in 0..20_000 {
@@ -1195,32 +1196,35 @@ mod tests {
                         OffHeapTerm::detach(&int_msg(0)),
                         DeliveryKind::Bare,
                     );
+                    let key = r.ids().to_vec();
                     assert!(
-                        !ever_fired.contains(&r),
+                        !ever_fired.contains(&key),
                         "a freshly-minted ref must never collide with an already-fired ref"
                     );
                     assert!(
-                        live.insert(r, deadline).is_none(),
+                        live.insert(key, (r, deadline)).is_none(),
                         "minted ref must be unique"
                     );
                 }
                 // Cancel a live (or already-dead) timer and check the return.
                 1 => {
-                    if let Some(r) = live.keys().next().cloned() {
-                        let expect = live[&r].saturating_sub(now);
+                    if let Some(key) = live.keys().next().cloned() {
+                        let (r, deadline) = live.get(&key).expect("selected ref must be live");
+                        let r = r.clone();
+                        let expect = deadline.saturating_sub(now);
                         assert_eq!(
                             w.cancel(&r, now),
                             Some(expect),
                             "cancel of a live timer returns its remaining ms"
                         );
-                        live.remove(&r);
+                        live.remove(&key);
                         // Second cancel of the same ref is a no-op.
                         assert_eq!(w.cancel(&r, now), None, "double-cancel returns None");
                     }
                 }
                 // Read a live timer; the wheel must not lie about remaining time.
                 2 => {
-                    if let Some((r, deadline)) = live.iter().next() {
+                    if let Some((r, deadline)) = live.values().next() {
                         assert_eq!(
                             w.read(r, now),
                             Some(deadline.saturating_sub(now)),
@@ -1234,16 +1238,18 @@ mod tests {
                     let fired = w.expire(now);
                     for fired in fired {
                         let r = fired.timer_ref;
+                        let key = r.ids().to_vec();
                         // Fired timers must have been live and actually due.
                         let deadline = live
-                            .remove(&r)
+                            .remove(&key)
+                            .map(|(_, deadline)| deadline)
                             .expect("expire must only fire refs we believe are live (no lost cancel / phantom fire)");
                         assert!(
                             deadline <= now,
                             "a fired timer must be at or past its deadline"
                         );
                         assert!(
-                            ever_fired.insert(r),
+                            ever_fired.insert(key),
                             "a timer must never fire twice (no double-fire)"
                         );
                     }
@@ -1269,8 +1275,9 @@ mod tests {
         );
         for fired in drained {
             let r = fired.timer_ref;
-            assert!(live.remove(&r).is_some(), "drained ref was live");
-            assert!(ever_fired.insert(r), "no double-fire in the final drain");
+            let key = r.ids().to_vec();
+            assert!(live.remove(&key).is_some(), "drained ref was live");
+            assert!(ever_fired.insert(key), "no double-fire in the final drain");
         }
         assert!(live.is_empty(), "no live timer left unaccounted for");
         assert!(w.is_empty(), "wheel is fully drained");
@@ -1287,9 +1294,9 @@ mod tests {
         let handles: Vec<_> = (0..THREADS)
             .map(|t| {
                 std::thread::spawn(move || {
-                    let mut w = TimerWheel::new();
+                    let mut w = timer_wheel();
                     let mut rng = Lcg(0x1000 + t as u64);
-                    let mut minted: Vec<ErlRef> = Vec::with_capacity(PER_THREAD);
+                    let mut minted: Vec<Ref> = Vec::with_capacity(PER_THREAD);
                     let mut now: u64 = 0;
                     for _ in 0..PER_THREAD {
                         let r = w.start_abs(
@@ -1319,14 +1326,14 @@ mod tests {
             })
             .collect();
 
-        let mut all: std::collections::HashSet<ErlRef> = std::collections::HashSet::new();
+        let mut all: std::collections::HashSet<Vec<u32>> = std::collections::HashSet::new();
         let mut total = 0usize;
         for h in handles {
             let refs = h.join().expect("stress thread must not panic");
             total += refs.len();
             for r in refs {
                 assert!(
-                    all.insert(r),
+                    all.insert(r.ids().to_vec()),
                     "two concurrently-minted timer refs collided -- the shared ref \
                      counter is not race-free"
                 );

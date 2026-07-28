@@ -14,7 +14,7 @@ use dreamvm_bif_traits::ExportLookup;
 use dreamvm_error::Exception;
 use dreamvm_etf::DecodeLimits;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{FunKind, Pid, ReprView, Term};
+use dreamvm_term::{FunKind, Pid, ReprView, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 use smallvec::SmallVec;
 
@@ -187,79 +187,11 @@ pub(crate) fn parse_t2b_option_list(opts: &Term) -> Result<T2bOptions, Exception
     Ok(parsed)
 }
 
-/// Apply the `nonode@nohost` -> live-node-atom rewrite to a term, if warranted.
+/// Encode `term` to ETF bytes with optional zlib compression according to
+/// `opts`.
 ///
-/// This is called after `term_to_binary` collects the raw ETF bytes but before
-/// emitting the result, so it operates on the term tree rather than the bytes.
-/// Returns a clone of `term` with any `nonode@nohost` Pid node atoms replaced
-/// by the live node name (when a distributed node is running).
-///
-/// DREAM implements this as a term-level rewrite rather than a byte-level
-/// patch to stay in the clean domain of `Term` operations; the ETF encoding
-/// then faithfully encodes the corrected term.
-fn rewrite_nonode_pids(term: &Term) -> Term {
-    let live = match crate::lifecycle::live_node_atom() {
-        Some(n) => n,
-        None => return term.clone(), // non-distributed, no rewrite needed
-    };
-    static NONODE: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let nonode = NONODE.get_or_init(|| {
-        erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid")
-    });
-    rewrite_pids_inner(term, nonode, &live)
-}
-
-fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symbols::Atom) -> Term {
-    match term.view() {
-        ReprView::Pid(p) => {
-            if p.inner().node() == nonode {
-                // Re-stamp the Pid with the live node name.
-                let old = p.inner();
-                let new_erl =
-                    erly_symbols::Pid::new(live.clone(), old.id(), old.serial(), old.creation());
-                Term::pid(dreamvm_term::Pid::new(new_erl))
-            } else {
-                term.clone()
-            }
-        }
-        ReprView::Tuple(elems) => Term::tuple(
-            elems
-                .iter()
-                .map(|e| rewrite_pids_inner(e, nonode, live))
-                .collect(),
-        ),
-        ReprView::Cons(cell_h, cell_t) => {
-            let h = rewrite_pids_inner(cell_h, nonode, live);
-            let t = rewrite_pids_inner(cell_t, nonode, live);
-            Term::cons(h, t)
-        }
-        ReprView::Map(sm) => Term::map_from_pairs(
-            sm.iter()
-                .map(|(k, v)| {
-                    (
-                        rewrite_pids_inner(k, nonode, live),
-                        rewrite_pids_inner(v, nonode, live),
-                    )
-                })
-                .collect(),
-        ),
-        ReprView::HamtMap(hamt) => Term::map_from_pairs(
-            hamt.iter()
-                .map(|(k, v)| {
-                    (
-                        rewrite_pids_inner(k, nonode, live),
-                        rewrite_pids_inner(v, nonode, live),
-                    )
-                })
-                .collect(),
-        ),
-        // All other shapes carry no Pid nodes to rewrite.
-        _ => term.clone(),
-    }
-}
-
-/// Encode `term` to ETF bytes, applying the nonode rewrite and optional zlib
-/// compression according to `opts`.
+/// Provenance-bearing local identities project their owning VM's current wire
+/// identity during ETF conversion. No node-text rewrite is required here.
 ///
 /// Format (compressed):
 /// ```text
@@ -272,8 +204,7 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
 ///
 /// OTP source: `external.c` `erts_term_to_binary_simple`.
 pub(crate) fn encode_term(term: &Term, opts: &T2bOptions) -> Result<Vec<u8>, Exception> {
-    let rewritten = rewrite_nonode_pids(term);
-    let bytes = dreamvm_etf::term_to_binary_opts(&rewritten, opts.minor_version)
+    let bytes = dreamvm_etf::term_to_binary_opts(term, opts.minor_version)
         .map_err(|_| Exception::badarg_no_interner())?;
     let level = match opts.compression {
         None | Some(0) => return Ok(bytes),
@@ -632,12 +563,14 @@ pub fn bif_binary_to_term_1(
             lookup.stage_etf_export_entries(&[(module, function, arity)]);
         }
     };
-    dreamvm_etf::binary_to_term_used_trusted_with_hooks(
+    dreamvm_etf::binary_to_term_used_trusted_with_hooks_in_domain(
         bytes,
         table.atom_table(),
         DecodeLimits::default(),
         &mut admit,
         &mut stage,
+        table.identity_domain(),
+        None,
     )
     .map(|(term, _used)| term)
     .map_err(|error| match error {
@@ -749,24 +682,29 @@ pub fn bif_binary_to_term_2(
                 lookup.stage_etf_export_entries(&[(module, function, arity)]);
             }
         };
-        dreamvm_etf::binary_to_term_used_trusted_with_hooks(
+        dreamvm_etf::binary_to_term_used_trusted_with_hooks_in_domain(
             bytes,
             table.atom_table(),
             limits,
             &mut admit,
             &mut stage,
+            table.identity_domain(),
+            None,
         )
         .map_err(|error| match error {
             dreamvm_etf::EtfError::AtomTableCapExceeded => Exception::system_limit_no_interner(),
             _ => Exception::badarg_no_interner(),
         })?
-    } else if used {
-        dreamvm_etf::binary_to_term_used_with_opts(bytes, true, table.atom_table(), limits)
-            .map_err(|_| Exception::badarg_no_interner())?
     } else {
-        let term = dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
-            .map_err(|_| Exception::badarg_no_interner())?;
-        (term, 0)
+        dreamvm_etf::binary_to_term_used_with_opts_in_domain(
+            bytes,
+            true,
+            table.atom_table(),
+            limits,
+            table.identity_domain(),
+            None,
+        )
+        .map_err(|_| Exception::badarg_no_interner())?
     };
 
     if safe
@@ -958,6 +896,7 @@ pub fn decode_nif_external_term(
     safe: bool,
     atom_table: &dreamvm_atom_table::AtomTable,
     export_lookup: Option<&dyn ExportLookup>,
+    identity_domain: &VmIdentityDomain,
 ) -> Option<(Term, usize)> {
     // OTP's `erts_decode_ext_size` recognizes one version-prefixed ordinary
     // term, but does not enter the COMPRESSED_EXT arm used by the Erlang BIF.
@@ -973,7 +912,15 @@ pub fn decode_nif_external_term(
     // admission. ERTS performs the same no-side-effect sizing pass, then its
     // decoder admits atoms and export stubs together in wire order.
     let (decoded, used) = if safe {
-        dreamvm_etf::binary_to_term_used_with_opts(prefix, true, atom_table, limits).ok()?
+        dreamvm_etf::binary_to_term_used_with_opts_in_domain(
+            prefix,
+            true,
+            atom_table,
+            limits,
+            identity_domain,
+            None,
+        )
+        .ok()?
     } else {
         let mut admit = |atom: &Atom| atom_table.intern(atom.as_str()).is_ok();
         let mut stage = |module: Atom, function: Atom, arity: u32| {
@@ -981,8 +928,12 @@ pub fn decode_nif_external_term(
                 lookup.stage_etf_export_entries(&[(module, function, arity)]);
             }
         };
-        dreamvm_etf::binary_to_term_used_structurally_validated_trusted_with_hooks(
-            prefix, &mut admit, &mut stage,
+        dreamvm_etf::binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain(
+            prefix,
+            &mut admit,
+            &mut stage,
+            identity_domain,
+            None,
         )
         .ok()?
     };
@@ -1001,10 +952,89 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::ProcessTable;
-    use dreamvm_term::{Pid, Port, Ref};
+    use dreamvm_term::{NodeIdentityReservation, NodeName, Pid, Port, Ref};
     use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
     use super::*;
+
+    fn decode_nif_test(
+        data: &[u8],
+        safe: bool,
+        atom_table: &AtomTable,
+        export_lookup: Option<&dyn ExportLookup>,
+    ) -> Option<(Term, usize)> {
+        super::decode_nif_external_term(
+            data,
+            safe,
+            atom_table,
+            export_lookup,
+            &VmIdentityDomain::new(),
+        )
+    }
+
+    #[test]
+    fn nif_external_term_decode_classifies_exact_current_identities_in_both_modes() {
+        let domain = VmIdentityDomain::new();
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::exact(
+            NodeName::parse("nif-current@identity.test").unwrap(),
+            11,
+        )
+        .unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+
+        let current = Atom::known("nif-current@identity.test");
+        let exact = ErlPid::new(current.clone(), 41, 2, 11);
+        let stale = ErlPid::new(current, 42, 3, 10);
+        let foreign = ErlPid::new(Atom::known("nif-foreign@identity.test"), 43, 4, 7);
+        let exact_port = ErlPort::new(Atom::known("nif-current@identity.test"), 51, 11);
+        let exact_ref = ErlRef::new(Atom::known("nif-current@identity.test"), 11, &[61]).unwrap();
+        let source = Term::tuple(vec![
+            Term::pid(Pid::external(exact)),
+            Term::pid(Pid::external(stale.clone())),
+            Term::pid(Pid::external(foreign.clone())),
+            Term::port(Port::external(exact_port)),
+            Term::reference(Ref::external(exact_ref)),
+        ]);
+        let bytes = dreamvm_etf::term_to_binary(&source).unwrap();
+        let atoms = AtomTable::default();
+        atoms.intern("nif-current@identity.test").unwrap();
+        atoms.intern("nif-foreign@identity.test").unwrap();
+
+        for safe in [false, true] {
+            let (decoded, used) =
+                super::decode_nif_external_term(&bytes, safe, &atoms, None, &domain).unwrap();
+            assert_eq!(used, bytes.len());
+            let ReprView::Tuple(fields) = decoded.view() else {
+                panic!("decoded tuple");
+            };
+            assert!(matches!(
+                fields[0].view(),
+                ReprView::Pid(pid) if pid.local_parts(&domain) == Some((41, 2))
+            ));
+            assert!(matches!(
+                fields[1].view(),
+                ReprView::Pid(pid)
+                    if pid.local_parts(&domain).is_none() && pid.to_erly() == stale
+            ));
+            assert!(matches!(
+                fields[2].view(),
+                ReprView::Pid(pid)
+                    if pid.local_parts(&domain).is_none() && pid.to_erly() == foreign
+            ));
+            assert!(matches!(
+                fields[3].view(),
+                ReprView::Port(port) if port.local_parts(&domain) == Some(51)
+            ));
+            assert!(matches!(
+                fields[4].view(),
+                ReprView::Ref(reference)
+                    if reference.local_parts(&domain) == Some(&[61, 0, 0][..])
+            ));
+        }
+    }
 
     /// Build a minimal `ProcessTable` for tests that exercise the
     /// `wants_process`-gated `binary_to_term/2` inner function.
@@ -1020,28 +1050,29 @@ mod tests {
         }
     }
 
-    /// A dummy caller pid for process-context tests.
-    fn dummy_pid() -> Pid {
-        let erl = ErlPid::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            0,
-            0,
-            0,
-        );
-        Pid::new(erl)
+    /// A process table and provenance-bearing caller for process-context tests.
+    fn proc_context() -> (ProcessTable, Pid) {
+        let mut table = make_proc_table();
+        let pid = spawn_caller(&mut table);
+        (table, pid)
+    }
+
+    fn spawn_caller(table: &mut ProcessTable) -> Pid {
+        let key = table.spawn(dreamvm_process::SpawnOpts::default());
+        table
+            .resident_pid(&key)
+            .expect("spawned caller belongs to this process table")
     }
 
     /// Call `bif_binary_to_term_1_inner` with a fresh process table.
     fn bif_binary_to_term_1_inner(bin: Term) -> Result<Term, Exception> {
-        let pid = dummy_pid();
-        let mut pt = make_proc_table();
+        let (mut pt, pid) = proc_context();
         super::bif_binary_to_term_1_inner(&pid, bin, &mut pt)
     }
 
     /// Call `bif_binary_to_term_2_inner` with a fresh process table.
     fn b2t_2(bin: Term, opts: Term) -> Result<Term, Exception> {
-        let pid = dummy_pid();
-        let mut pt = make_proc_table();
+        let (mut pt, pid) = proc_context();
         bif_binary_to_term_2_inner(&pid, bin, opts, &mut pt)
     }
 
@@ -1076,7 +1107,7 @@ mod tests {
     fn nif_decoder_accepts_one_term_with_trailing_bytes_and_reports_exact_prefix() {
         let atoms = AtomTable::default();
         let data = [131, 97, 42, 131, 97, 99];
-        let (decoded, used) = decode_nif_external_term(&data, true, &atoms, None).unwrap();
+        let (decoded, used) = decode_nif_test(&data, true, &atoms, None).unwrap();
         assert_eq!(decoded, Term::from(42_i64));
         assert_eq!(used, 3);
     }
@@ -1088,7 +1119,7 @@ mod tests {
         data.resize(DecodeLimits::default().max_size_bytes + 1, 0);
 
         for safe in [true, false] {
-            let (decoded, used) = decode_nif_external_term(&data, safe, &atoms, None).unwrap();
+            let (decoded, used) = decode_nif_test(&data, safe, &atoms, None).unwrap();
             assert_eq!(decoded, Term::from(42_i64));
             assert_eq!(used, 3);
         }
@@ -1101,7 +1132,7 @@ mod tests {
         let mut data = vec![131, 97, 42];
         data.extend_from_slice(&small_utf8_atom_etf(trailing_name));
 
-        let (_, used) = decode_nif_external_term(&data, false, &atoms, None).unwrap();
+        let (_, used) = decode_nif_test(&data, false, &atoms, None).unwrap();
         assert_eq!(used, 3);
         assert!(atoms.by_name(trailing_name).is_none());
     }
@@ -1111,14 +1142,14 @@ mod tests {
         let atoms = AtomTable::default();
         let bytes = small_utf8_atom_etf("nif_decoder_novel_atom_xyzzy");
 
-        assert!(decode_nif_external_term(&bytes, true, &atoms, None).is_none());
-        let (decoded, used) = decode_nif_external_term(&bytes, false, &atoms, None).unwrap();
+        assert!(decode_nif_test(&bytes, true, &atoms, None).is_none());
+        let (decoded, used) = decode_nif_test(&bytes, false, &atoms, None).unwrap();
         assert!(
             matches!(decoded.view(), ReprView::Atom(atom) if atom.atom().as_str() == "nif_decoder_novel_atom_xyzzy")
         );
         assert_eq!(used, bytes.len());
         assert!(atoms.by_name("nif_decoder_novel_atom_xyzzy").is_some());
-        assert!(decode_nif_external_term(&bytes, true, &atoms, None).is_some());
+        assert!(decode_nif_test(&bytes, true, &atoms, None).is_some());
     }
 
     #[test]
@@ -1144,9 +1175,9 @@ mod tests {
         let symbol = |name: &str| erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap();
         let index = |name: &str| AtomIndex::pack(symbol(name), 0, 0);
 
-        let pid = Term::pid(Pid::new(ErlPid::new(symbol(names[1]), 1, 0, 0)));
-        let port = Term::port(Port::new(ErlPort::new(symbol(names[2]), 2, 0)));
-        let reference = Term::reference(Ref::new(
+        let pid = Term::pid(Pid::external(ErlPid::new(symbol(names[1]), 1, 0, 0)));
+        let port = Term::port(Port::external(ErlPort::new(symbol(names[2]), 2, 0)));
+        let reference = Term::reference(Ref::external(
             ErlRef::new(symbol(names[3]), 0, &[3, 0, 0]).unwrap(),
         ));
         let local_fun = Term::fun(FunClosure {
@@ -1159,7 +1190,7 @@ mod tests {
             old_uniq: 0,
             new_uniq: Some(Box::new([0; 16])),
             kind: FunKind::Local,
-            creator: Some(Pid::new(ErlPid::new(symbol(names[5]), 4, 0, 0))),
+            creator: Some(Pid::external(ErlPid::new(symbol(names[5]), 4, 0, 0))),
         });
         let external_fun = Term::fun(FunClosure {
             module: index(names[7]),
@@ -1185,14 +1216,14 @@ mod tests {
         )]);
         let bytes = dreamvm_etf::term_to_binary(&nested).unwrap();
 
-        assert!(decode_nif_external_term(&bytes, true, &atoms, None).is_none());
+        assert!(decode_nif_test(&bytes, true, &atoms, None).is_none());
         for name in names {
             assert!(
                 atoms.by_name(name).is_none(),
                 "safe decoding must not admit {name}"
             );
         }
-        assert!(decode_nif_external_term(&bytes, false, &atoms, None).is_some());
+        assert!(decode_nif_test(&bytes, false, &atoms, None).is_some());
         for name in names {
             assert!(
                 atoms.by_name(name).is_some(),
@@ -1209,7 +1240,7 @@ mod tests {
         let mut malformed = vec![131, 104, 2];
         malformed.extend_from_slice(&atom_bytes[1..]);
         // The tuple declares a second child but carries none.
-        assert!(decode_nif_external_term(&malformed, false, &atoms, None).is_none());
+        assert!(decode_nif_test(&malformed, false, &atoms, None).is_none());
         assert!(atoms.by_name(name).is_none());
     }
 
@@ -1226,8 +1257,8 @@ mod tests {
             panic!("expected binary");
         };
         assert_eq!(bytes.get(1), Some(&80));
-        assert!(decode_nif_external_term(bytes, true, &atoms, None).is_none());
-        assert!(decode_nif_external_term(bytes, false, &atoms, None).is_none());
+        assert!(decode_nif_test(bytes, true, &atoms, None).is_none());
+        assert!(decode_nif_test(bytes, false, &atoms, None).is_none());
     }
 
     #[test]
@@ -1253,8 +1284,8 @@ mod tests {
         map_bytes.extend_from_slice(nested);
 
         for bytes in [&tuple_bytes, &list_bytes, &map_bytes] {
-            assert!(decode_nif_external_term(bytes, true, &atoms, None).is_none());
-            assert!(decode_nif_external_term(bytes, false, &atoms, None).is_none());
+            assert!(decode_nif_test(bytes, true, &atoms, None).is_none());
+            assert!(decode_nif_test(bytes, false, &atoms, None).is_none());
         }
     }
 
@@ -1263,11 +1294,11 @@ mod tests {
         let table = proc_table_with_lists_exports();
         let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
         assert!(
-            decode_nif_external_term(EXPORT_EXT_LISTS_REVERSE_1, true, table.atom_table(), lookup,)
+            decode_nif_test(EXPORT_EXT_LISTS_REVERSE_1, true, table.atom_table(), lookup,)
                 .is_some()
         );
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1276,7 +1307,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 false,
                 table.atom_table(),
@@ -1285,7 +1316,7 @@ mod tests {
             .is_some()
         );
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1297,7 +1328,7 @@ mod tests {
             .expect("test registry installed")
             .commit_etf_export_entries(&[]);
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1309,11 +1340,11 @@ mod tests {
 
     #[test]
     fn bif_and_nif_round_trip_export_ext_arity_256() {
-        let pid = dummy_pid();
         let mut table = proc_table_with_lists_exports();
+        let pid = spawn_caller(&mut table);
         let lookup = Arc::clone(table.export_lookup().expect("test registry installed"));
 
-        let (nif_term, _) = decode_nif_external_term(
+        let (nif_term, _) = decode_nif_test(
             EXPORT_EXT_LISTS_MODULE_INFO_256,
             false,
             table.atom_table(),
@@ -1338,7 +1369,7 @@ mod tests {
 
         lookup.commit_etf_export_entries(&[]);
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_256,
                 true,
                 table.atom_table(),
@@ -1368,9 +1399,9 @@ mod tests {
             b'_', b'i', b'n', b'f', b'o', 119, 2, b'o', b'k',
         ]);
 
-        assert!(decode_nif_external_term(&malformed, false, table.atom_table(), lookup).is_none());
+        assert!(decode_nif_test(&malformed, false, table.atom_table(), lookup).is_none());
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1382,7 +1413,7 @@ mod tests {
             .expect("test registry installed")
             .commit_etf_export_entries(&[]);
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1407,9 +1438,9 @@ mod tests {
         nested.extend_from_slice(b"outer_fun");
         nested.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
 
-        assert!(decode_nif_external_term(&nested, false, table.atom_table(), lookup).is_none());
+        assert!(decode_nif_test(&nested, false, table.atom_table(), lookup).is_none());
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1421,7 +1452,7 @@ mod tests {
             .expect("test registry installed")
             .commit_etf_export_entries(&[]);
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1440,13 +1471,13 @@ mod tests {
         truncated.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
         // The outer tuple promises a second child, but the bytes end after the
         // valid first export. OTP's sizing pass rejects this before decoding.
-        assert!(decode_nif_external_term(&truncated, false, table.atom_table(), lookup).is_none());
+        assert!(decode_nif_test(&truncated, false, table.atom_table(), lookup).is_none());
 
         lookup
             .expect("test registry installed")
             .commit_etf_export_entries(&[]);
         assert!(
-            decode_nif_external_term(
+            decode_nif_test(
                 EXPORT_EXT_LISTS_MODULE_INFO_3,
                 true,
                 table.atom_table(),
@@ -1459,8 +1490,8 @@ mod tests {
     #[test]
     fn trusted_bif_arity_one_and_empty_options_share_export_staging() {
         for use_arity_two in [false, true] {
-            let pid = dummy_pid();
             let mut table = proc_table_with_lists_exports();
+            let pid = spawn_caller(&mut table);
             let trusted = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
             if use_arity_two {
                 bif_binary_to_term_2_inner(&pid, trusted, Term::nil(), &mut table)
@@ -1507,8 +1538,8 @@ mod tests {
 
     #[test]
     fn trusted_bif_structural_truncation_does_not_stage_an_earlier_export() {
-        let pid = dummy_pid();
         let mut table = proc_table_with_lists_exports();
+        let pid = spawn_caller(&mut table);
         let mut truncated = vec![131, 104, 2];
         truncated.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
 
@@ -1532,8 +1563,8 @@ mod tests {
 
     #[test]
     fn trusted_bif_admits_atoms_only_until_a_semantic_failure() {
-        let pid = dummy_pid();
         let mut table = make_proc_table();
+        let pid = spawn_caller(&mut table);
         let mut bytes = vec![131, 104, 3, 119, 22];
         bytes.extend_from_slice(b"ordered_atom_first_xyz");
         bytes.push(113);
@@ -1601,8 +1632,8 @@ mod tests {
             .name("deep-default-bif-nif-etf".into())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let pid = dummy_pid();
                 let mut table = make_proc_table();
+                let pid = spawn_caller(&mut table);
                 let decoded = super::bif_binary_to_term_1_inner(
                     &pid,
                     Term::binary(valid.clone()),
@@ -1622,12 +1653,12 @@ mod tests {
 
                 let atoms = AtomTable::default();
                 for safe in [true, false] {
-                    let (decoded, used) = decode_nif_external_term(&valid, safe, &atoms, None)
+                    let (decoded, used) = decode_nif_test(&valid, safe, &atoms, None)
                         .expect("Rustler's safe and trusted defaults accept deep ETF");
                     assert_eq!(used, valid.len());
                     drop(decoded);
                     assert!(
-                        decode_nif_external_term(&truncated, safe, &atoms, None).is_none(),
+                        decode_nif_test(&truncated, safe, &atoms, None).is_none(),
                         "deep truncation remains a bounded malformed-input failure"
                     );
                 }
@@ -1994,8 +2025,8 @@ mod tests {
     fn b2t_2_accepts_safe_for_known_atom() {
         // safe must accept a payload whose atom is already in the process table.
         // Pre-intern "ok" before encoding.
-        let pid = dummy_pid();
         let mut pt = make_proc_table();
+        let pid = spawn_caller(&mut pt);
         pt.atom_table().intern("ok").unwrap();
         let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
         assert!(bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok());
@@ -2109,7 +2140,7 @@ mod tests {
     #[test]
     fn non_safe_decode_reports_atom_table_capacity() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::new(0)));
-        let pid = dummy_pid();
+        let pid = spawn_caller(&mut table);
         let bin = bif_term_to_binary_1_inner(atom("new_atom")).unwrap();
 
         let error = super::bif_binary_to_term_1_inner(&pid, bin, &mut table).unwrap_err();
@@ -2120,8 +2151,8 @@ mod tests {
     /// byte count; the safe atom-gate still rejects a novel atom.
     #[test]
     fn b2t_2_used_with_safe() {
-        let pid = dummy_pid();
         let mut pt = make_proc_table();
+        let pid = spawn_caller(&mut pt);
         pt.atom_table().intern("ok").unwrap();
         let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
         let ReprView::Binary(plain) = bin.view() else {
@@ -2324,8 +2355,8 @@ mod tests {
     /// `[safe]` decodes an EXPORT_EXT whose MFA has an active export entry.
     #[test]
     fn b2t_2_safe_accepts_loaded_export_ext_fun() {
-        let pid = dummy_pid();
         let mut pt = proc_table_with_lists_exports();
+        let pid = spawn_caller(&mut pt);
         let bin = Term::binary(EXPORT_EXT_LISTS_REVERSE_1.to_vec());
         let out = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt)
             .expect("[safe] must accept fun lists:reverse/1 -- a loaded export");
@@ -2342,8 +2373,8 @@ mod tests {
     /// passes; only the active-code-index check can reject.
     #[test]
     fn b2t_2_safe_rejects_unloaded_export_ext_fun() {
-        let pid = dummy_pid();
         let mut pt = proc_table_with_lists_exports();
+        let pid = spawn_caller(&mut pt);
         let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
         let result = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt);
         assert!(
@@ -2492,8 +2523,8 @@ mod tests {
             .stack_size(128 * 1024)
             .spawn(move || {
                 for (bytes, accepted) in [(active, true), (inactive, false)] {
-                    let pid = dummy_pid();
                     let mut table = proc_table_with_lists_exports();
+                    let pid = spawn_caller(&mut table);
                     let result = bif_binary_to_term_2_inner(
                         &pid,
                         Term::binary(bytes),
@@ -2520,15 +2551,10 @@ mod tests {
             .spawn(move || {
                 let table = proc_table_with_lists_exports();
                 let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+                assert!(decode_nif_test(&active, true, table.atom_table(), lookup).is_some());
+                assert!(decode_nif_test(&inactive, true, table.atom_table(), lookup).is_none());
                 assert!(
-                    decode_nif_external_term(&active, true, table.atom_table(), lookup).is_some()
-                );
-                assert!(
-                    decode_nif_external_term(&inactive, true, table.atom_table(), lookup).is_none()
-                );
-                assert!(
-                    decode_nif_external_term(&inactive, false, table.atom_table(), lookup)
-                        .is_some(),
+                    decode_nif_test(&inactive, false, table.atom_table(), lookup).is_some(),
                     "trusted Rustler decoding accepts inactive exports at deep nesting"
                 );
             })
@@ -2541,8 +2567,8 @@ mod tests {
     /// -- the export-entry gate is `[safe]`-only.
     #[test]
     fn b2t_2_non_safe_decodes_unloaded_export_ext_fun() {
-        let pid = dummy_pid();
         let mut pt = proc_table_with_lists_exports();
+        let pid = spawn_caller(&mut pt);
         let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
         let out = bif_binary_to_term_2_inner(&pid, bin, list(vec![]), &mut pt)
             .expect("non-[safe] must decode fun lists:module_info/3 unchanged");
@@ -2564,8 +2590,8 @@ mod tests {
     /// table, so the `[safe]` step would always reject.
     #[test]
     fn non_safe_decode_interns_atom_for_later_safe_decode() {
-        let pid = dummy_pid();
         let mut pt = make_proc_table();
+        let pid = spawn_caller(&mut pt);
         let bin = bif_term_to_binary_1_inner(atom("novel_then_safe_xyzzy")).unwrap();
 
         // [safe] up front rejects -- the atom is not yet in the node table.
@@ -2591,8 +2617,8 @@ mod tests {
 
     #[test]
     fn non_safe_decode_interns_atom_from_compressed_payload() {
-        let pid = dummy_pid();
         let mut pt = make_proc_table();
+        let pid = spawn_caller(&mut pt);
         let name = "compressed_novel_then_safe_xyzzy";
         let mut elems = Vec::new();
         for _ in 0..256 {
@@ -2632,8 +2658,8 @@ mod tests {
     /// OTP source: same as above -- `erts_atom_get` succeeds for known atoms.
     #[test]
     fn b2t_2_safe_accepts_known_atom() {
-        let pid = dummy_pid();
         let mut pt = make_proc_table();
+        let pid = spawn_caller(&mut pt);
         // Pre-intern the atom into the process table.
         pt.atom_table().intern("pre_interned_atom").unwrap();
         let bin = bif_term_to_binary_1_inner(atom("pre_interned_atom")).unwrap();
@@ -2704,19 +2730,19 @@ mod tests {
     /// A test `Pid` term (`nonode@nohost`, id=1, serial=0, creation=0).
     fn test_pid() -> Term {
         let erl_pid = ErlPid::new(nonode(), 1, 0, 0);
-        Term::pid(Pid::new(erl_pid))
+        Term::pid(Pid::external(erl_pid))
     }
 
     /// A test `Ref` term (`nonode@nohost`, creation=0, ids=[42, 0, 0]).
     fn test_ref() -> Term {
         let erl_ref = ErlRef::new(nonode(), 0, &[42, 0, 0]).expect("valid ref construction");
-        Term::reference(Ref::new(erl_ref))
+        Term::reference(Ref::external(erl_ref))
     }
 
     /// A test `Port` term (`nonode@nohost`, id=7, creation=0).
     fn test_port() -> Term {
         let erl_port = ErlPort::new(nonode(), 7, 0);
-        Term::port(Port::new(erl_port))
+        Term::port(Port::external(erl_port))
     }
 
     #[test]

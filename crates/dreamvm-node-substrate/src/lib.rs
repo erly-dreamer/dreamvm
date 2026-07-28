@@ -24,17 +24,29 @@
 //! use std::sync::mpsc;
 //!
 //! use dreamvm_atom_table::AtomTable;
-//! use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
+//! use dreamvm_messaging::ReplyScope;
+//! use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, LiveNodeIdentity};
 //! use dreamvm_process::PidGenerator;
+//! use dreamvm_term::VmIdentityDomain;
 //! use erly_etf::Term as EtfTerm;
 //! use erly_node_substrate::{NodeSubstrate, SendTarget};
 //! use erly_symbols::Atom;
 //!
 //! let atoms = Arc::new(AtomTable::default());
-//! let node = Atom::from_utf8(b"example@localhost").expect("valid node atom");
-//! let pid_gen = Arc::new(PidGenerator::new(node));
+//! let pid_gen = Arc::new(PidGenerator::new());
+//! let identity_domain = VmIdentityDomain::new();
 //! let (tx, _rx) = mpsc::channel();
-//! let mut substrate = DreamSubstrateTx::new(HostOpSender::without_wake(tx), pid_gen, atoms);
+//! let host_ops = HostOpSender::new(
+//!     tx,
+//!     Arc::new(tokio::sync::Notify::new()),
+//!     ReplyScope::from_domain(identity_domain.clone()),
+//!     LiveNodeIdentity::from_domain(identity_domain),
+//! );
+//! let mut substrate = DreamSubstrateTx::new(
+//!     host_ops,
+//!     pid_gen,
+//!     atoms,
+//! );
 //!
 //! // `send` converts the ETF payload into a DREAM term and queues a
 //! // `HostOp::Send` for the scheduler drain.
@@ -103,15 +115,18 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_etf::etf_to_dream;
+use dreamvm_etf::etf_to_dream_in_domain;
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
+use dreamvm_term::{
+    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, VmIdentityDomain,
+    next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
+};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
     SpawnResponse, TimerError,
 };
-use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 
 use dreamvm_messaging::ReplyTo;
 pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
@@ -171,6 +186,10 @@ pub enum SubstrateError {
     #[error("term conversion across the etf boundary failed: {0}")]
     TermConversion(String),
 
+    /// A DREAM term originated in another VM and could not be transferred.
+    #[error("term transfer into the substrate VM failed: {0}")]
+    TermTransfer(#[from] dreamvm_term::TermTransferError),
+
     /// A timer owner did not belong to this VM.
     #[error("timer owner is not a local pid")]
     InvalidTimerOwner,
@@ -206,18 +225,23 @@ pub struct DreamSubstrateTx {
     tx: HostOpSender,
     /// The node pid generator (shared), for `local_pid` / `is_local_pid`.
     pid_gen: Arc<PidGenerator>,
+    /// The VM identity retained by every local pid and reference this seam mints.
+    identity_domain: VmIdentityDomain,
     /// The shared node atom table, for etf -> DREAM term conversion.
     atom_table: Arc<AtomTable>,
     /// Snapshot of the host's own registered names, for `whereis`.
-    own_names: Mutex<HashMap<Atom, Pid>>,
+    own_names: Mutex<HashMap<Atom, DreamPid>>,
     /// The host's own self-pid (the first `spawn_local` / `spawn_local_named`
     /// pid), used as the distribution `From` for [`HostOp::Send`]. `None`
     /// until the host spawns itself; a send issued earlier uses a node-local
     /// sentinel origin.
-    self_pid: Mutex<Option<Pid>>,
+    self_pid: Mutex<Option<DreamPid>>,
     /// Composite native processes whose exit is settled by their owning host
     /// before the scheduler publishes DOWN.
-    controlled_exits: Mutex<HashMap<Pid, Arc<dyn HostExitControl>>>,
+    controlled_exits: Mutex<HashMap<DreamPid, Arc<dyn HostExitControl>>>,
+    /// Distribution peer retained between an inbound erpc spawn request and
+    /// erly's synchronous accept/refuse reply callback.
+    pending_spawn_peers: HashMap<Ref, NodeName>,
     /// The authoritative-read query channel, or `None` for a push-only host.
     ///
     /// `Some` for a host (global) that needs an authoritative
@@ -239,6 +263,14 @@ pub struct DreamSubstrateTx {
 pub struct HostMailbox;
 
 impl DreamSubstrateTx {
+    /// Borrow the VM identity domain used to classify source-erased protocol
+    /// values at adapter boundaries.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
+    }
+
     /// Build a push-only substrate handle around the scheduler's `HostOp`
     /// channel, the node pid generator, and the shared atom table.
     ///
@@ -247,13 +279,16 @@ impl DreamSubstrateTx {
     /// return empty values. Use [`Self::with_query`] when behavior depends on
     /// authoritative VM state.
     pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
+        let identity_domain = tx.identity_domain().clone();
         Self {
             tx,
             pid_gen,
+            identity_domain,
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
             controlled_exits: Mutex::new(HashMap::new()),
+            pending_spawn_peers: HashMap::new(),
             query_tx: None,
         }
     }
@@ -272,6 +307,7 @@ impl DreamSubstrateTx {
         self_pid: Pid,
     ) -> Self {
         let substrate = Self::new(tx, pid_gen, atom_table);
+        let self_pid = substrate.import_source_erased_pid(self_pid);
         substrate.record_self_pid(&self_pid);
         substrate
     }
@@ -293,15 +329,36 @@ impl DreamSubstrateTx {
         pid_gen: Arc<PidGenerator>,
         atom_table: Arc<AtomTable>,
     ) -> Self {
+        let identity_domain = tx.identity_domain().clone();
         Self {
             tx,
             pid_gen,
+            identity_domain,
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
             controlled_exits: Mutex::new(HashMap::new()),
+            pending_spawn_peers: HashMap::new(),
             query_tx: Some(query_tx),
         }
+    }
+
+    /// Retain the distribution peer that carried one erpc spawn request.
+    ///
+    /// The erly host's reply callback carries the semantic requester and
+    /// request reference, but neither is transport authority. The host-runtime
+    /// adapter records the admitted connection here immediately before
+    /// dispatch and removes any unconsumed entry after dispatch returns.
+    #[doc(hidden)]
+    pub fn remember_spawn_request_peer(&mut self, request_ref: Ref, peer_node: NodeName) {
+        self.pending_spawn_peers.insert(request_ref, peer_node);
+    }
+
+    /// Drop an unconsumed carrying-peer entry after dispatch fails or the
+    /// connection that admitted it is pruned.
+    #[doc(hidden)]
+    pub fn forget_spawn_request_peer(&mut self, request_ref: &Ref) {
+        self.pending_spawn_peers.remove(request_ref);
     }
 
     /// Route exit requests for `pid` through a composite native host.
@@ -310,6 +367,7 @@ impl DreamSubstrateTx {
     /// cannot publish the nested supervisor's DOWN before its descendants have
     /// been released.
     pub fn register_controlled_exit(&self, pid: Pid, control: Arc<dyn HostExitControl>) {
+        let pid = self.import_source_erased_pid(pid);
         self.controlled_exits
             .lock()
             .expect("controlled_exits mutex poisoned")
@@ -318,10 +376,11 @@ impl DreamSubstrateTx {
 
     /// Remove a composite exit route after the process's DOWN is observed.
     pub fn unregister_controlled_exit(&self, pid: &Pid) {
+        let pid = self.import_source_erased_pid(pid.clone());
         self.controlled_exits
             .lock()
             .expect("controlled_exits mutex poisoned")
-            .remove(pid);
+            .remove(&pid);
     }
 
     /// Record the host's self-pid the first time it spawns, for outbound
@@ -329,7 +388,7 @@ impl DreamSubstrateTx {
     /// repeat: the first spawn is the host's own pid (`with_substrate` spawns
     /// itself before any other `spawn_local`); later child spawns do not
     /// reassign it.
-    fn record_self_pid(&self, pid: &Pid) {
+    fn record_self_pid(&self, pid: &DreamPid) {
         let mut slot = self.self_pid.lock().expect("self_pid mutex poisoned");
         if slot.is_none() {
             *slot = Some(pid.clone());
@@ -338,12 +397,32 @@ impl DreamSubstrateTx {
 
     /// The sender for an outbound host effect: the host's recorded self-pid,
     /// or a node-local sentinel if the host has not spawned yet.
-    fn send_from(&self) -> Pid {
+    fn send_from(&self) -> DreamPid {
         self.self_pid
             .lock()
             .expect("self_pid mutex poisoned")
             .clone()
-            .unwrap_or_else(|| Pid::new(self.pid_gen.node().clone(), 0, 0, 0))
+            .unwrap_or_else(|| {
+                self.identity_domain
+                    .mint_pid(0, 0)
+                    .expect("a live substrate mints its local sentinel")
+            })
+    }
+
+    /// Reconstitute a canonical identity at this deliberately source-erased,
+    /// trusted host seam. Exact current-node values regain local provenance;
+    /// every other value remains external.
+    fn import_source_erased_pid(&self, pid: Pid) -> DreamPid {
+        self.identity_domain
+            .classify_pid(pid, None)
+            .expect("a trusted source-erased substrate pid must satisfy DREAM identity bounds")
+    }
+
+    /// Reconstitute a reference returned through the source-erased erly seam.
+    fn import_source_erased_ref(&self, reference: Ref) -> DreamRef {
+        self.identity_domain.classify_ref(reference, None).expect(
+            "a trusted source-erased substrate reference must satisfy DREAM identity bounds",
+        )
     }
 
     /// Queue a [`HostOp`] for the scheduler drain, mapping a closed channel to
@@ -362,10 +441,10 @@ impl DreamSubstrateTx {
     ) -> Result<(), SubstrateError> {
         let (target, msg) = dreamvm_messaging::runtime::into_unscoped_reply_term(reply_to, reply)
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
-        let msg = OffHeapTerm::detach(&msg);
+        let msg = transfer_off_heap_term_to_vm(OffHeapTerm::detach(&msg), &self.identity_domain)?;
         if let Some(pid) = target.as_pid() {
-            let pid = pid.inner().clone();
-            return if self.is_local_pid(&pid) {
+            let pid = pid.clone();
+            return if pid.local_parts(&self.identity_domain).is_some() {
                 self.push(HostOp::Reply {
                     from: self.send_from(),
                     to: pid,
@@ -380,8 +459,8 @@ impl DreamSubstrateTx {
             };
         }
         if let Some(alias) = target.as_reference() {
-            let alias_ref = alias.inner().clone();
-            let dest = if alias_ref.node() == self.pid_gen.node() {
+            let alias_ref = alias.clone();
+            let dest = if alias_ref.local_parts(&self.identity_domain).is_some() {
                 SendDest::LocalAliasRef { alias_ref }
             } else {
                 SendDest::AliasRef { alias_ref }
@@ -400,10 +479,13 @@ impl DreamSubstrateTx {
     /// Exit a process with an already encoded DREAM reason.
     #[doc(hidden)]
     pub fn exit_term(&mut self, to: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
+        let to = self.import_source_erased_pid(to);
+        let reason =
+            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reason), &self.identity_domain)?;
         self.push(HostOp::Exit {
             from: self.send_from(),
             to,
-            reason: OffHeapTerm::detach(&reason),
+            reason,
             ack: None,
         })
     }
@@ -411,10 +493,10 @@ impl DreamSubstrateTx {
     /// Mark a callback-requested hosted-service exit before cleanup effects.
     #[doc(hidden)]
     pub fn begin_hosted_exit(&mut self, pid: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
-        self.push(HostOp::BeginHostedExit {
-            pid,
-            reason: OffHeapTerm::detach(&reason),
-        })
+        let pid = self.import_source_erased_pid(pid);
+        let reason =
+            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reason), &self.identity_domain)?;
+        self.push(HostOp::BeginHostedExit { pid, reason })
     }
 
     /// ETF-boundary form of [`Self::begin_hosted_exit`].
@@ -435,10 +517,10 @@ impl DreamSubstrateTx {
         pid: Pid,
         reason: DreamTerm,
     ) -> Result<(), SubstrateError> {
-        self.push(HostOp::CompleteHostedExit {
-            pid,
-            reason: OffHeapTerm::detach(&reason),
-        })
+        let pid = self.import_source_erased_pid(pid);
+        let reason =
+            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reason), &self.identity_domain)?;
+        self.push(HostOp::CompleteHostedExit { pid, reason })
     }
 
     /// ETF-boundary form of [`Self::complete_hosted_exit`].
@@ -471,11 +553,16 @@ impl DreamSubstrateTx {
         }
     }
 
-    /// Convert an `erly_etf::Term` into a `dreamvm_term::Term`, interning atoms
-    /// into the shared node table (the same conversion pg + dist already use
-    /// across this exact mailbox-delivery boundary).
+    /// Convert an `erly_etf::Term` into a VM-bound `dreamvm_term::Term`,
+    /// interning atoms into the shared node table and recovering exact-current
+    /// identities anywhere in the term tree.
+    ///
+    /// The erly trait erases the source provenance of canonical pid, port, and
+    /// reference values. Re-entering through the VM domain here restores local
+    /// authority only for the exact current node incarnation; stale and foreign
+    /// identities remain external.
     fn to_dream(&self, term: &EtfTerm) -> Result<DreamTerm, SubstrateError> {
-        etf_to_dream(term, &self.atom_table)
+        etf_to_dream_in_domain(term, &self.atom_table, &self.identity_domain, None)
             .map_err(|e| SubstrateError::TermConversion(e.to_string()))
     }
 
@@ -498,7 +585,7 @@ impl DreamSubstrateTx {
     fn build_gen_reply(tag: &GenCallTag, reply: DreamTerm) -> DreamTerm {
         match tag {
             GenCallTag::Mref(mref) => {
-                let tag_term = DreamTerm::reference(dreamvm_term::Ref::new(mref.clone()));
+                let tag_term = DreamTerm::reference(DreamRef::external(mref.clone()));
                 DreamTerm::tuple(vec![tag_term, reply])
             }
             GenCallTag::Alias(alias_ref) => {
@@ -506,7 +593,7 @@ impl DreamSubstrateTx {
                 // [alias | Mref] -- an improper list (Cons with a ref tail).
                 let alias_tag = DreamTerm::cons(
                     DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(alias_atom, 0, 0)),
-                    DreamTerm::reference(dreamvm_term::Ref::new(alias_ref.clone())),
+                    DreamTerm::reference(DreamRef::external(alias_ref.clone())),
                 );
                 DreamTerm::tuple(vec![alias_tag, reply])
             }
@@ -543,8 +630,9 @@ impl DreamSubstrateTx {
     /// A typed `process_info`-shaped summary of `pid`, or `None` if it is not
     /// live (or no authoritative channel is wired).
     pub fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        let pid = self.identity_domain.classify_pid(pid.clone(), None).ok()?;
         match &self.query_tx {
-            Some(tx) => query::query_process_summary(tx, pid),
+            Some(tx) => query::query_process_summary(tx, &pid),
             None => None,
         }
     }
@@ -567,26 +655,34 @@ impl NodeSubstrate for DreamSubstrateTx {
     type Error = SubstrateError;
 
     fn local_pid(&mut self) -> Pid {
-        self.pid_gen.next()
+        let number = self.pid_gen.next();
+        self.identity_domain
+            .mint_pid(number.id, number.serial)
+            .expect("a live substrate mints a valid pid")
+            .to_erly()
     }
 
     fn local_ref(&mut self) -> Ref {
         let counter = next_ref_counter();
         let words = ref_counter_words(counter);
-        // Creation 0 matches the local-node refs the table mints (it carries
-        // the live node name on the same node the pid generator stamps).
-        Ref::new(self.pid_gen.node().clone(), 0, &words)
-            .expect("3-word local ref is always constructible")
+        self.identity_domain
+            .mint_ref(words)
+            .expect("a live substrate mints a valid ordinary reference")
+            .to_erly()
     }
 
     fn spawn_local(&mut self, _options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
         // The substrate mints the identity; the host runtime owns process-slot
         // allocation and mailbox wiring. The pid is node-valid immediately.
-        let pid = self.pid_gen.next();
+        let number = self.pid_gen.next();
+        let pid = self
+            .identity_domain
+            .mint_pid(number.id, number.serial)
+            .expect("a live substrate mints a valid pid");
         // The host's first spawn is its own self-pid; record it for the
         // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);
-        Ok((pid, HostMailbox))
+        Ok((pid.to_erly(), HostMailbox))
     }
 
     fn spawn_local_named(
@@ -594,7 +690,11 @@ impl NodeSubstrate for DreamSubstrateTx {
         name: Atom,
         _options: SpawnOptions,
     ) -> Result<(Pid, Self::Mailbox), Self::Error> {
-        let pid = self.pid_gen.next();
+        let number = self.pid_gen.next();
+        let pid = self
+            .identity_domain
+            .mint_pid(number.id, number.serial)
+            .expect("a live substrate mints a valid pid");
         // The host's first spawn is its own self-pid; record it for the
         // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);
@@ -608,38 +708,38 @@ impl NodeSubstrate for DreamSubstrateTx {
             name,
             pid: pid.clone(),
         })?;
-        Ok((pid, HostMailbox))
+        Ok((pid.to_erly(), HostMailbox))
     }
 
     fn terminate_local(&mut self, pid: &Pid) {
+        let pid = self.import_source_erased_pid(pid.clone());
         // Drop any name this pid held from the snapshot, then queue the
         // table-side teardown. Infallible per the trait: a closed channel on
         // shutdown is a no-op (nothing left to reclaim).
         self.own_names
             .lock()
             .expect("own_names mutex poisoned")
-            .retain(|_, p| p != pid);
+            .retain(|_, retained| retained != &pid);
         // The trait-driven teardown is an orderly shutdown: `None` reason -> a
         // clean `Normal` exit. The abnormal `{rust_panic, Msg}` exit-to-peers
         // path is minted by the host-runtime supervisor's watcher, not
         // here.
-        let _ = self.push(HostOp::TerminateLocal {
-            pid: pid.clone(),
-            reason: None,
-        });
+        let _ = self.push(HostOp::TerminateLocal { pid, reason: None });
     }
 
     fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {
         let msg = self.to_dream(&message)?;
         let dest = match target {
-            SendTarget::LocalPid(pid) => SendDest::LocalPid(pid),
+            SendTarget::LocalPid(pid) => SendDest::LocalPid(self.import_source_erased_pid(pid)),
             SendTarget::LocalName(name) => SendDest::LocalName(name),
-            SendTarget::RemotePid(pid) => SendDest::RemotePid(pid),
+            SendTarget::RemotePid(pid) => SendDest::RemotePid(DreamPid::external(pid)),
             SendTarget::RemoteName { node, name } => SendDest::RemoteName { node, name },
             SendTarget::AliasRef {
                 peer_node: _,
                 alias_ref,
-            } => SendDest::AliasRef { alias_ref },
+            } => SendDest::AliasRef {
+                alias_ref: DreamRef::external(alias_ref),
+            },
         };
         // Carry the host's own pid as the distribution `From`
         // (the drain uses it for the remote send arms; local delivery ignores
@@ -656,36 +756,39 @@ impl NodeSubstrate for DreamSubstrateTx {
         // table-side bookkeeping is queued.
         let counter = next_ref_counter();
         let words = ref_counter_words(counter);
-        let ref_ = Ref::new(self.pid_gen.node().clone(), 0, &words)
-            .expect("3-word monitor ref is always constructible");
+        let ref_ = self
+            .identity_domain
+            .mint_ref(words)
+            .expect("a live substrate mints a valid monitor reference");
         let host_target = match target {
-            MonitorTarget::Pid(pid) => HostMonitorTarget::Pid(pid),
+            MonitorTarget::Pid(pid) => HostMonitorTarget::Pid(self.import_source_erased_pid(pid)),
             MonitorTarget::Name(name) => HostMonitorTarget::Name(name),
         };
         self.push(HostOp::Monitor {
-            from,
+            from: self.import_source_erased_pid(from),
             target: host_target,
             ref_: ref_.clone(),
             deferred: false,
             ack: None,
         })?;
-        Ok(ref_)
+        Ok(ref_.to_erly())
     }
 
     fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), Self::Error> {
         self.push(HostOp::Demonitor {
-            from,
-            ref_,
+            from: self.import_source_erased_pid(from),
+            ref_: self.import_source_erased_ref(ref_),
             ack: None,
         })
     }
 
     fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
         let to = match to {
-            LinkTarget::LocalPid(pid) | LinkTarget::RemotePid(pid) => pid,
+            LinkTarget::LocalPid(pid) => self.import_source_erased_pid(pid),
+            LinkTarget::RemotePid(pid) => DreamPid::external(pid),
         };
         self.push(HostOp::Link {
-            from,
+            from: self.import_source_erased_pid(from),
             to,
             deferred: false,
             ack: None,
@@ -694,21 +797,23 @@ impl NodeSubstrate for DreamSubstrateTx {
 
     fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
         let to = match to {
-            LinkTarget::LocalPid(pid) | LinkTarget::RemotePid(pid) => pid,
+            LinkTarget::LocalPid(pid) => self.import_source_erased_pid(pid),
+            LinkTarget::RemotePid(pid) => DreamPid::external(pid),
         };
         self.push(HostOp::Unlink {
-            from,
+            from: self.import_source_erased_pid(from),
             to,
             ack: None,
         })
     }
 
     fn exit(&mut self, to: Pid, reason: EtfTerm) -> Result<(), Self::Error> {
+        let dream_to = self.import_source_erased_pid(to.clone());
         let control = self
             .controlled_exits
             .lock()
             .expect("controlled_exits mutex poisoned")
-            .get(&to)
+            .get(&dream_to)
             .cloned();
         if let Some(control) = control
             && control.request_exit(reason.clone())
@@ -718,13 +823,14 @@ impl NodeSubstrate for DreamSubstrateTx {
         let reason = self.to_dream(&reason)?;
         self.push(HostOp::Exit {
             from: self.send_from(),
-            to,
+            to: dream_to,
             reason: OffHeapTerm::detach(&reason),
             ack: None,
         })
     }
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
+        let pid = self.import_source_erased_pid(pid);
         self.own_names
             .lock()
             .expect("own_names mutex poisoned")
@@ -748,13 +854,13 @@ impl NodeSubstrate for DreamSubstrateTx {
         // this answer. The snapshot-only path (file / code / io) answers from
         // `own_names`.
         if let Some(query_tx) = &self.query_tx {
-            return query::query_whereis(query_tx, name);
+            return query::query_whereis(query_tx, name).map(|pid| pid.to_erly());
         }
         self.own_names
             .lock()
             .expect("own_names mutex poisoned")
             .get(name)
-            .cloned()
+            .map(DreamPid::to_erly)
     }
 
     fn is_process_alive(&self, pid: &Pid) -> bool {
@@ -770,7 +876,8 @@ impl NodeSubstrate for DreamSubstrateTx {
             // of this table. Defer the local/remote split to the scheduler drain,
             // which returns `true` for a non-local pid -- keeping the routing in
             // one place.
-            return query::query_is_process_alive(query_tx, pid);
+            let pid = self.import_source_erased_pid(pid.clone());
+            return query::query_is_process_alive(query_tx, &pid);
         }
         // Push-only fallback for hosts that never query arbitrary liveness:
         //
@@ -787,12 +894,12 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn is_local_pid(&self, pid: &Pid) -> bool {
-        // Local only when both the node name and creation (incarnation) match
-        // this node's generator. A same-name pid from a different incarnation
-        // is a stale pid, not local -- OTP keys node identity on
-        // `(sysname, creation)` (`erl_node_tables.c`). The generator owns the
-        // live creation; defer the whole identity check to it.
-        self.pid_gen.is_local(pid)
+        // `erly_substrate::Tx` source-erases identity authority. Re-enter
+        // through the domain classifier so current-node bounds and marker
+        // rules stay centralized rather than comparing visible wire fields.
+        self.identity_domain
+            .classify_pid(pid.clone(), None)
+            .is_ok_and(|pid| pid.local_parts(&self.identity_domain).is_some())
     }
 
     fn reply_gen_call(
@@ -801,7 +908,10 @@ impl NodeSubstrate for DreamSubstrateTx {
         reply: EtfTerm,
     ) -> Result<(), Self::Error> {
         let reply = self.to_dream(&reply)?;
-        let msg = OffHeapTerm::detach(&Self::build_gen_reply(&envelope.tag, reply));
+        let msg = transfer_off_heap_term_to_vm(
+            OffHeapTerm::detach(&Self::build_gen_reply(&envelope.tag, reply)),
+            &self.identity_domain,
+        )?;
 
         // Route the reply the way OTP `gen:reply/2` does
         // (`lib/stdlib/src/gen.erl`), keyed on the tag shape, not on caller
@@ -822,19 +932,16 @@ impl NodeSubstrate for DreamSubstrateTx {
         // delivery: a plain monitor-ref reply is a `To ! {Tag, R}` to the caller.
         match &envelope.tag {
             GenCallTag::Alias(alias_ref) => {
-                let dest = if alias_ref.node() == self.pid_gen.node() {
+                let alias_ref = self.import_source_erased_ref(alias_ref.clone());
+                let dest = if alias_ref.local_parts(&self.identity_domain).is_some() {
                     // Local alias -> the local alias registry (pid / channel /
                     // drop), via `deliver_send_prio`.
-                    SendDest::LocalAliasRef {
-                        alias_ref: alias_ref.clone(),
-                    }
+                    SendDest::LocalAliasRef { alias_ref }
                 } else {
                     // Remote alias -> DOP_ALIAS_SEND to the Mref alias on the
                     // caller's node. `alias_ref.node()` names the peer the daemon
                     // dials.
-                    SendDest::AliasRef {
-                        alias_ref: alias_ref.clone(),
-                    }
+                    SendDest::AliasRef { alias_ref }
                 };
                 self.push(HostOp::Send {
                     from: self.send_from(),
@@ -847,15 +954,16 @@ impl NodeSubstrate for DreamSubstrateTx {
                 // enqueue for a local caller (the in-scheduler `gen_server:call`
                 // shape), a DOP_SEND to the caller pid for a remote one.
                 if self.is_local_pid(&envelope.from_pid) {
+                    let to = self.import_source_erased_pid(envelope.from_pid.clone());
                     self.push(HostOp::Reply {
                         from: self.send_from(),
-                        to: envelope.from_pid.clone(),
+                        to,
                         msg,
                     })
                 } else {
                     self.push(HostOp::Send {
                         from: self.send_from(),
-                        dest: SendDest::RemotePid(envelope.from_pid.clone()),
+                        dest: SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone())),
                         msg,
                     })
                 }
@@ -869,13 +977,23 @@ impl NodeSubstrate for DreamSubstrateTx {
         requester: &Pid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error> {
+        let Some(peer_node) = self.pending_spawn_peers.remove(request_ref) else {
+            // The erly substrate contract makes replies infallible. An unknown
+            // reference can be a duplicate reply or a request whose carrying
+            // connection was pruned; either way there is no remaining
+            // transport authority and therefore no effect to publish.
+            return Ok(());
+        };
         let response = match response {
-            SpawnResponse::Accepted { pid } => SpawnReplyResponse::Accepted { pid },
+            SpawnResponse::Accepted { pid } => SpawnReplyResponse::Accepted {
+                pid: self.import_source_erased_pid(pid),
+            },
             SpawnResponse::Refused { reason } => SpawnReplyResponse::Refused { reason },
         };
         self.push(HostOp::SpawnReply {
-            request_ref: request_ref.clone(),
-            requester: requester.clone(),
+            peer_node,
+            request_ref: DreamRef::external(request_ref.clone()),
+            requester: DreamPid::external(requester.clone()),
             response,
         })
     }
@@ -896,7 +1014,7 @@ impl NodeSubstrate for DreamSubstrateTx {
             .map(|arg| self.to_dream(arg).map(|term| OffHeapTerm::detach(&term)))
             .collect::<Result<Vec<_>, _>>()?;
         self.push(HostOp::ApplyMfa {
-            device_pid: device,
+            device_pid: self.import_source_erased_pid(device),
             token,
             module,
             function,
@@ -923,8 +1041,8 @@ impl NodeSubstrate for DreamSubstrateTx {
         let msg = self.to_dream(&msg).map_err(TimerError::Substrate)?;
         let (ack, reply) = SubstrateTimerAck::channel();
         self.push(HostOp::ArmSubstrateTimer {
-            owner,
-            dest,
+            owner: self.import_source_erased_pid(owner),
+            dest: self.import_source_erased_pid(dest),
             after_ms,
             msg: OffHeapTerm::detach(&msg),
             wrapped,
@@ -932,7 +1050,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         })
         .map_err(TimerError::Substrate)?;
         match Self::wait_for_timer(reply).map_err(TimerError::Substrate)? {
-            SubstrateTimerOutcome::Armed(ref_) => Ok(ref_),
+            SubstrateTimerOutcome::Armed(ref_) => Ok(ref_.to_erly()),
             SubstrateTimerOutcome::Cancelled(_) => {
                 unreachable!("timer arm acknowledgement carried cancellation result")
             }
@@ -952,8 +1070,8 @@ impl NodeSubstrate for DreamSubstrateTx {
         }
         let (ack, reply) = SubstrateTimerAck::channel();
         self.push(HostOp::CancelSubstrateTimer {
-            owner,
-            ref_: r.clone(),
+            owner: self.import_source_erased_pid(owner),
+            ref_: self.import_source_erased_ref(r.clone()),
             ack,
         })
         .map_err(TimerError::Substrate)?;

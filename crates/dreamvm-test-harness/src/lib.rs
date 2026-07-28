@@ -1979,14 +1979,12 @@ expected_exception = "error"
 
     fn make_test_pid(id: u32) -> dreamvm_term::Pid {
         let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let inner = erly_symbols::Pid::new(node, id, 0, 0);
-        dreamvm_term::Pid::new(inner)
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, id, 0, 0))
     }
 
     fn make_test_ref(id: u32) -> dreamvm_term::Ref {
         let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let inner = erly_symbols::Ref::new(node, 0, &[id]).unwrap();
-        dreamvm_term::Ref::new(inner)
+        dreamvm_term::Ref::external(erly_symbols::Ref::new(node, 0, &[id]).unwrap())
     }
 
     #[test]

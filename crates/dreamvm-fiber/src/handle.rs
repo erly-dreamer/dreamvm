@@ -46,8 +46,8 @@ use dreamvm_nif::imports::{
 use dreamvm_nif::{
     BeamException, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
 };
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid, Ref};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term, VmIdentityDomain};
+use erly_symbols::{Atom, AtomError, Mfa, NodeName};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -302,6 +302,11 @@ pub struct Fiber<'y> {
     /// Installed by the scheduler after it mints this fiber's pid and before
     /// the first poll enters the body.
     resource_owner: Arc<OnceLock<dreamvm_resources::ResourceOwner>>,
+    /// The VM authority used to mint timer and monitor references.
+    ///
+    /// Runtime assembly installs this independently of `self_pid`, so exposing
+    /// the process identity never exposes the VM's minting capability.
+    identity_domain: Arc<OnceLock<VmIdentityDomain>>,
 }
 
 impl<'y> Fiber<'y> {
@@ -321,6 +326,7 @@ impl<'y> Fiber<'y> {
         yielder: &'y Yielder<(), ()>,
         on_init_ack: Option<Box<dyn FnOnce() + Send>>,
         resource_owner: Arc<OnceLock<dreamvm_resources::ResourceOwner>>,
+        identity_domain: Arc<OnceLock<VmIdentityDomain>>,
     ) -> Self {
         Self {
             yielder,
@@ -328,7 +334,14 @@ impl<'y> Fiber<'y> {
             self_pid_cache: None,
             kernel_mask: KernelMask::EMPTY,
             resource_owner,
+            identity_domain,
         }
+    }
+
+    fn identity_domain(&self) -> &VmIdentityDomain {
+        self.identity_domain
+            .get()
+            .expect("fiber identity domain must be installed before first poll")
     }
 
     /// Borrow the VM-scoped resource owner for this process.
@@ -429,7 +442,7 @@ impl<'y> Fiber<'y> {
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack_init();
         channel::record_desire(Desire::MailboxRefs {
-            refs: refs.iter().cloned().map(DreamRef::new).collect(),
+            refs: refs.to_vec(),
             deadline_ms: timeout.into().as_relative_ms(),
         });
         self.yielder.suspend(());
@@ -465,7 +478,6 @@ impl<'y> Fiber<'y> {
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::SelfPid(pid) => {
-                let pid = pid.inner().clone();
                 self.self_pid_cache = Some(pid.clone());
                 pid
             }
@@ -572,10 +584,11 @@ impl<'y> Fiber<'y> {
         msg: impl Encode,
         wrapped: bool,
     ) -> Result<Ref, ProcessEffectError> {
-        let own = self.self_pid();
         let dest = self.timer_dest_to_term(dest.into_dest())?;
         let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-        let reference = Ref::new(own.node().clone(), 0, &words)
+        let reference = self
+            .identity_domain()
+            .mint_ref(words)
             .expect("fresh process timer ref uses valid words");
         channel::record_desire(Desire::ArmTimer {
             ref_: reference.clone(),
@@ -673,9 +686,10 @@ impl<'y> Fiber<'y> {
     /// `Delivery::Down` with reason `noproc`; an unreachable remote target
     /// produces `noconnection` through the distribution driver.
     pub fn monitor(&mut self, target: Pid) -> Result<ProcessMonitor, ProcessEffectError> {
-        let own = self.self_pid();
         let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-        let reference = Ref::new(own.node().clone(), 0, &words)
+        let reference = self
+            .identity_domain()
+            .mint_ref(words)
             .expect("fresh process monitor ref uses valid words");
         channel::record_desire(Desire::Monitor {
             target,
@@ -816,10 +830,7 @@ impl<'y> Fiber<'y> {
         req: R,
         timeout: impl Into<Timeout>,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
-        let servers = servers
-            .iter()
-            .map(|pid| Term::pid(DreamPid::new(pid.clone())))
-            .collect();
+        let servers = servers.iter().map(|pid| Term::pid(pid.clone())).collect();
         let req = encode_owned_to_term(req);
         channel::record_desire(Desire::MultiCall {
             servers,
@@ -844,7 +855,7 @@ impl<'y> Fiber<'y> {
                         }
                     };
                     MultiCallOutcome {
-                        destination: pid.inner().clone(),
+                        destination: pid,
                         result,
                     }
                 })
@@ -1082,7 +1093,7 @@ impl<'y> Fiber<'y> {
     /// send path today.
     fn send_dest_to_term(&self, dest: Dest) -> Result<Term, ProcessEffectError> {
         match dest {
-            Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
+            Dest::Pid(pid) => Ok(Term::pid(pid)),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(
                 Term::atom(name),
@@ -1094,7 +1105,7 @@ impl<'y> Fiber<'y> {
 
     fn timer_dest_to_term(&self, dest: Dest) -> Result<Term, ProcessEffectError> {
         match dest {
-            Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
+            Dest::Pid(pid) => Ok(Term::pid(pid)),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(
                 Term::atom(name),
@@ -1106,7 +1117,7 @@ impl<'y> Fiber<'y> {
 
     fn call_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
         match dest {
-            Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
+            Dest::Pid(pid) => Ok(Term::pid(pid)),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(
                 Term::atom(name),
@@ -1195,10 +1206,7 @@ fn pg_snapshot(reply: &Term) -> Option<(Ref, Vec<Pid>)> {
             _ => return None,
         }
     }
-    Some((
-        sub.inner().clone(),
-        members.into_iter().map(|pid| pid.inner().clone()).collect(),
-    ))
+    Some((sub.clone(), members))
 }
 
 /// The normal-exit result term a fiber body's `Ok(())` maps to. A fiber's exit
@@ -1460,8 +1468,10 @@ mod tests {
 
     #[test]
     fn recv_refs_records_the_watched_set_and_delivers_the_bare_match() {
-        let watched = erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[7])
-            .expect("valid ref");
+        let watched = Ref::external(
+            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[7])
+                .expect("valid ref"),
+        );
         let for_body = watched.clone();
         let mut fut =
             FiberFuture::from_body(build("recv_refs", None), move |fib| -> FiberOutcome {
@@ -1479,7 +1489,7 @@ mod tests {
             Some(Desire::MailboxRefs {
                 refs,
                 deadline_ms: Some(500),
-            }) => assert_eq!(refs, vec![DreamRef::new(watched)]),
+            }) => assert_eq!(refs, vec![watched]),
             other => panic!("expected a MailboxRefs desire, got {other:?}"),
         }
         // The scheduler delivers the BARE reply (the {ok, _} A5 wrap already
@@ -1490,8 +1500,13 @@ mod tests {
 
     #[test]
     fn remote_pid_records_a_send_desire_for_the_scheduler() {
-        let remote_pid = erly_symbols::Pid::new(erly_symbols::Atom::known("remote@host"), 2, 0, 1);
-        let expected = remote_pid.clone();
+        let remote_pid = Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("remote@host"),
+            2,
+            0,
+            1,
+        ));
+        let expected = remote_pid.to_erly();
         let mut fut = FiberFuture::from_body(build("remote_send", None), move |fib| {
             fib.send(remote_pid, 42_u64)
                 .expect("remote pid is routable");
@@ -1503,7 +1518,7 @@ mod tests {
         assert!(matches!(p1, Poll::Pending));
         match d1 {
             Some(Desire::Send { dest, msg }) => {
-                assert_eq!(dest.as_pid().map(|pid| pid.inner()), Some(&expected));
+                assert_eq!(dest.as_pid().map(Pid::to_erly), Some(expected));
                 assert!(matches!(msg.view(), ReprView::Int(42)));
             }
             other => panic!("expected a remote Send desire, got {other:?}"),

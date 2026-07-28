@@ -381,12 +381,12 @@ mod tests {
 
     fn pid(n: u32) -> DreamPid {
         let node = erly_symbols::Atom::from_utf8(b"a@host").expect("atom");
-        DreamPid::new(erly_symbols::Pid::new(node, n, 0, 0))
+        DreamPid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
     fn dist_port() -> DreamPort {
         let node = erly_symbols::Atom::from_utf8(b"a@host").expect("atom");
-        DreamPort::new(erly_symbols::Port::new(node, 1, 0))
+        DreamPort::external(erly_symbols::Port::new(node, 1, 0))
     }
 
     /// Below the limit the queue never goes busy; crossing `>= limit` trips it

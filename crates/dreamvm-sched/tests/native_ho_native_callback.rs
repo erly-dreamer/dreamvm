@@ -99,7 +99,7 @@ fn scheduler_and_driver() -> (Scheduler, DreamModule) {
     (scheduler, driver)
 }
 
-fn spawn(scheduler: &mut Scheduler, driver: DreamModule, function: &str) -> erly_symbols::Pid {
+fn spawn(scheduler: &mut Scheduler, driver: DreamModule, function: &str) -> dreamvm_term::Pid {
     spawn_args(scheduler, driver, function, vec![])
 }
 
@@ -108,7 +108,7 @@ fn spawn_args(
     driver: DreamModule,
     function: &str,
     args: Vec<Term>,
-) -> erly_symbols::Pid {
+) -> dreamvm_term::Pid {
     let function = scheduler
         .atom_table()
         .intern(function)

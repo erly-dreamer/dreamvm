@@ -3160,7 +3160,7 @@ mod tests {
 
         // A registry with a scheduler-style waker callback that pokes a Notify --
         // the same shape `Scheduler::register_socket_delivery_waker` installs.
-        let registry = SocketDeliveryRegistry::new();
+        let registry = SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
         let notify = Arc::new(tokio::sync::Notify::new());
         let notify_for_waker = Arc::clone(&notify);
         registry.register_waker(Arc::new(move || notify_for_waker.notify_one()));

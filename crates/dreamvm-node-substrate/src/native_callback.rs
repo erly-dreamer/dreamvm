@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_etf::{EtfError, etf_to_dream};
+use dreamvm_etf::{EtfError, etf_to_dream_in_domain};
 use dreamvm_term::OffHeapTerm;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -118,7 +118,9 @@ impl NativeCallbackHandle {
     ) -> Result<oneshot::Receiver<EtfTerm>, NativeCallbackError> {
         let dream_args = args
             .iter()
-            .map(|a| etf_to_dream(a, &self.atom_table))
+            .map(|a| {
+                etf_to_dream_in_domain(a, &self.atom_table, self.host_op_tx.identity_domain(), None)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(NativeCallbackError::ArgConversion)?;
 
@@ -202,11 +204,18 @@ impl NativeCallbackHandle {
         fun: EtfTerm,
         args: Vec<EtfTerm>,
     ) -> Result<oneshot::Receiver<EtfTerm>, NativeCallbackError> {
-        let dream_fun =
-            etf_to_dream(&fun, &self.atom_table).map_err(NativeCallbackError::ArgConversion)?;
+        let dream_fun = etf_to_dream_in_domain(
+            &fun,
+            &self.atom_table,
+            self.host_op_tx.identity_domain(),
+            None,
+        )
+        .map_err(NativeCallbackError::ArgConversion)?;
         let dream_args = args
             .iter()
-            .map(|a| etf_to_dream(a, &self.atom_table))
+            .map(|a| {
+                etf_to_dream_in_domain(a, &self.atom_table, self.host_op_tx.identity_domain(), None)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(NativeCallbackError::ArgConversion)?;
 
@@ -303,10 +312,29 @@ mod tests {
     fn handle() -> NativeCallbackHandle {
         let (tx, _rx) = std::sync::mpsc::channel();
         NativeCallbackHandle::new(
-            HostOpSender::without_wake(tx),
+            HostOpSender::without_wake_in_domain(tx, dreamvm_term::VmIdentityDomain::new()),
             Arc::new(std::sync::Mutex::new(HashMap::new())),
             Arc::new(AtomTable::default()),
             Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    fn handle_with_receiver() -> (
+        NativeCallbackHandle,
+        std::sync::mpsc::Receiver<HostOp>,
+        dreamvm_term::VmIdentityDomain,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        (
+            NativeCallbackHandle::new(
+                HostOpSender::without_wake_in_domain(tx, domain.clone()),
+                Arc::new(std::sync::Mutex::new(HashMap::new())),
+                Arc::new(AtomTable::default()),
+                Arc::new(AtomicU64::new(0)),
+            ),
+            rx,
+            domain,
         )
     }
 
@@ -339,5 +367,74 @@ mod tests {
         let a = h1.next_token.fetch_add(1, Ordering::Relaxed);
         let b = h2.next_token.fetch_add(1, Ordering::Relaxed);
         assert_ne!(a, b, "clones must not hand out the same token");
+    }
+
+    #[test]
+    fn mfa_request_classifies_nested_exact_current_and_stale_identities() {
+        let (handle, rx, domain) = handle_with_receiver();
+        let exact = erly_symbols::Pid::new(Atom::known("nonode@nohost"), 7, 0, 0);
+        let stale = erly_symbols::Pid::new(Atom::known("nonode@nohost"), 8, 0, 1);
+
+        let _reply = handle
+            .request(
+                Atom::known("erlang"),
+                Atom::known("self"),
+                vec![EtfTerm::Tuple(vec![
+                    EtfTerm::Pid(exact),
+                    EtfTerm::Pid(stale),
+                ])],
+            )
+            .expect("callback request queues");
+
+        let HostOp::ApplyMfaNative { args, .. } = rx.try_recv().expect("request queued") else {
+            panic!("expected MFA callback request");
+        };
+        let dreamvm_term::ReprView::Tuple(elements) = args[0].as_term().view() else {
+            panic!("expected nested tuple argument");
+        };
+        let dreamvm_term::ReprView::Pid(exact) = elements[0].view() else {
+            panic!("expected exact pid");
+        };
+        let dreamvm_term::ReprView::Pid(stale) = elements[1].view() else {
+            panic!("expected stale pid");
+        };
+        assert!(exact.local_parts(&domain).is_some());
+        assert!(!stale.is_internal());
+    }
+
+    #[test]
+    fn fun_request_classifies_nested_identity_in_the_fun_and_arguments() {
+        let (handle, rx, domain) = handle_with_receiver();
+        let exact_ref =
+            erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[9]).expect("valid ref");
+        let foreign_ref =
+            erly_symbols::Ref::new(Atom::known("peer@host"), 2, &[10]).expect("valid ref");
+
+        let _reply = handle
+            .request_fun(
+                EtfTerm::Tuple(vec![EtfTerm::Reference(exact_ref)]),
+                vec![EtfTerm::Tuple(vec![EtfTerm::Reference(foreign_ref)])],
+            )
+            .expect("callback request queues");
+
+        let HostOp::ApplyFunNative { fun, args, .. } = rx.try_recv().expect("request queued")
+        else {
+            panic!("expected fun callback request");
+        };
+        let dreamvm_term::ReprView::Tuple(fun_elements) = fun.as_term().view() else {
+            panic!("expected tuple fun probe");
+        };
+        let dreamvm_term::ReprView::Ref(exact) = fun_elements[0].view() else {
+            panic!("expected exact ref");
+        };
+        assert!(exact.local_parts(&domain).is_some());
+
+        let dreamvm_term::ReprView::Tuple(arg_elements) = args[0].as_term().view() else {
+            panic!("expected tuple argument probe");
+        };
+        let dreamvm_term::ReprView::Ref(foreign) = arg_elements[0].view() else {
+            panic!("expected foreign ref");
+        };
+        assert!(!foreign.is_internal());
     }
 }

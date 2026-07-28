@@ -851,20 +851,74 @@ fn describe_term(term: &Term) -> String {
     }
 }
 
-// --- canonical BEAM identities --------------------------------------------
+// --- BEAM identities -------------------------------------------------------
+//
+// DREAM's wrapper identities retain the VM provenance carried by an in-memory
+// term. These are the right codecs for runtime-facing Rust APIs that may send
+// the decoded value back into the same VM.
+
+impl Decode for dreamvm_term::Pid {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        term.raw()
+            .as_pid()
+            .cloned()
+            .ok_or_else(|| ConvError::wrong_type("pid", term))
+    }
+}
+
+impl Encode for dreamvm_term::Pid {
+    fn encode(&self, builder: &mut TermBuilder) {
+        builder.produce(Term::pid(self.clone()));
+    }
+}
+
+impl Decode for dreamvm_term::Ref {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        term.raw()
+            .as_reference()
+            .cloned()
+            .ok_or_else(|| ConvError::wrong_type("reference", term))
+    }
+}
+
+impl Encode for dreamvm_term::Ref {
+    fn encode(&self, builder: &mut TermBuilder) {
+        builder.produce(Term::reference(self.clone()));
+    }
+}
+
+impl Decode for dreamvm_term::Port {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        term.raw()
+            .as_port()
+            .cloned()
+            .ok_or_else(|| ConvError::wrong_type("port", term))
+    }
+}
+
+impl Encode for dreamvm_term::Port {
+    fn encode(&self, builder: &mut TermBuilder) {
+        builder.produce(Term::port(self.clone()));
+    }
+}
+
+// Canonical erly identity values deliberately carry no DREAM VM provenance.
+// Decoding projects the wire-visible value, while encoding imports it as an
+// external identity. Use the dreamvm-term wrappers above when local routing
+// authority must survive an in-memory native round trip.
 
 impl Decode for erly_symbols::Pid {
     fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
         term.raw()
             .as_pid()
-            .map(|pid| pid.inner().clone())
+            .map(dreamvm_term::Pid::to_erly)
             .ok_or_else(|| ConvError::wrong_type("pid", term))
     }
 }
 
 impl Encode for erly_symbols::Pid {
     fn encode(&self, builder: &mut TermBuilder) {
-        builder.produce(Term::pid(dreamvm_term::Pid::new(self.clone())));
+        builder.produce(Term::pid(dreamvm_term::Pid::external(self.clone())));
     }
 }
 
@@ -872,14 +926,14 @@ impl Decode for erly_symbols::Ref {
     fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
         term.raw()
             .as_reference()
-            .map(|reference| reference.inner().clone())
+            .map(dreamvm_term::Ref::to_erly)
             .ok_or_else(|| ConvError::wrong_type("reference", term))
     }
 }
 
 impl Encode for erly_symbols::Ref {
     fn encode(&self, builder: &mut TermBuilder) {
-        builder.produce(Term::reference(dreamvm_term::Ref::new(self.clone())));
+        builder.produce(Term::reference(dreamvm_term::Ref::external(self.clone())));
     }
 }
 
@@ -887,14 +941,14 @@ impl Decode for erly_symbols::Port {
     fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
         term.raw()
             .as_port()
-            .map(|port| port.inner().clone())
+            .map(dreamvm_term::Port::to_erly)
             .ok_or_else(|| ConvError::wrong_type("port", term))
     }
 }
 
 impl Encode for erly_symbols::Port {
     fn encode(&self, builder: &mut TermBuilder) {
-        builder.produce(Term::port(dreamvm_term::Port::new(self.clone())));
+        builder.produce(Term::port(dreamvm_term::Port::external(self.clone())));
     }
 }
 

@@ -45,8 +45,10 @@ use dreamvm_process::{
 use dreamvm_resources::ResourceOwner;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, next_ref_counter, ref_counter_words};
-use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{
+    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, next_ref_counter, ref_counter_words,
+};
+use erly_symbols::{Atom, NodeName};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -229,21 +231,30 @@ impl RustProcess for TaskBridge {
     }
 }
 
-pub(crate) fn fresh_process_ref(node: &Atom) -> ErlRef {
+pub(crate) fn fresh_process_ref(
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+) -> dreamvm_term::Ref {
     let words = ref_counter_words(next_ref_counter());
-    ErlRef::new(node.clone(), 0, &words).expect("fresh process monitor ref uses valid words")
+    identity_domain
+        .mint_ref(words)
+        .expect("fresh process monitor ref uses valid words")
 }
 
 pub(crate) fn timer_dest_to_term(
-    from: &ErlPid,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
     live_node: &NodeName,
     dest: impl IntoDest,
 ) -> Result<Term, ProcessEffectError> {
     match dest.into_dest() {
-        Dest::Pid(pid) if pid.node() == from.node() => Ok(Term::pid(DreamPid::new(pid))),
+        Dest::Pid(pid) => {
+            if pid.local_parts(identity_domain).is_none() {
+                return Err(ProcessEffectError::RemoteUnsupported);
+            }
+            Ok(Term::pid(pid))
+        }
         Dest::Name(name) => Ok(Term::atom(name)),
         Dest::NameOnNode(name, node) if &node == live_node => Ok(Term::atom(name)),
-        Dest::Pid(_) | Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
+        Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
         Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
     }
 }
@@ -268,11 +279,11 @@ pub(crate) fn duration_to_relative_ms(duration: Duration) -> u64 {
 /// the reference; every earlier drop queues cancellation instead.
 struct TimerArmCancellationGuard {
     host_op_tx: HostOpSender,
-    reference: Option<ErlRef>,
+    reference: Option<DreamRef>,
 }
 
 impl TimerArmCancellationGuard {
-    fn new(host_op_tx: HostOpSender, reference: ErlRef) -> Self {
+    fn new(host_op_tx: HostOpSender, reference: DreamRef) -> Self {
         Self {
             host_op_tx,
             reference: Some(reference),
@@ -324,6 +335,29 @@ mod async_effect_cancellation_tests {
     use dreamvm_resources::ResourceOwnerRegistry;
     use std::task::{Context, Poll, Waker};
 
+    #[test]
+    fn timer_handle_retains_local_authority_across_distribution_activation() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let timer = fresh_process_ref(&domain);
+        let token = domain
+            .begin_distribution_incarnation()
+            .expect("reserve distribution incarnation");
+        let node = NodeName::parse("timer-authority@host").expect("node name");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(node.clone(), 7)
+            .expect("reserve wire identity");
+
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .expect("activate distribution");
+
+        assert!(timer.local_parts(&domain).is_some());
+        assert_eq!(timer.to_erly().node().as_str(), node.as_str());
+        assert_eq!(timer.to_erly().creation(), 7);
+        domain
+            .finish_distribution_stop(token)
+            .expect("finish distribution incarnation");
+    }
+
     struct TestContext {
         ctx: AsyncCtx,
         inbound: UnboundedSender<PendingMessage<OffHeapTerm>>,
@@ -332,19 +366,35 @@ mod async_effect_cancellation_tests {
     }
 
     fn test_context(node: &str) -> TestContext {
-        let node = Atom::from_utf8(node.as_bytes()).expect("valid node atom");
-        let pid = ErlPid::new(node, 1, 0, 0);
+        let node_name = NodeName::parse(node).expect("valid node name");
         let (inbound_tx, inbound) = unbounded_channel();
         let (init_tx, _init_rx) = std::sync::mpsc::channel();
         let (host_op_tx, host_ops) = std::sync::mpsc::channel();
-        let registry = Arc::new(ResourceOwnerRegistry::new());
-        let resource_owner = registry.capture_live_process(DreamPid::new(pid.clone()));
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let incarnation = identity_domain
+            .begin_distribution_incarnation()
+            .expect("begin process-tier test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::select(node_name, 0);
+        identity_domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate process-tier test identity");
+        drop(incarnation);
+        let exact_pid = identity_domain
+            .mint_pid(1, 0)
+            .expect("valid test pid belongs to the process-tier domain");
+        let host_op_tx = HostOpSender::without_wake_in_domain(host_op_tx, identity_domain);
+        let registry = Arc::new(ResourceOwnerRegistry::new(
+            host_op_tx.identity_domain().clone(),
+        ));
+        let resource_owner = registry
+            .capture_live_process(exact_pid.clone())
+            .expect("test process is live");
         TestContext {
             ctx: AsyncCtx {
-                pid,
+                pid: exact_pid,
                 inbound,
                 ack: AckLatch::new(init_tx),
-                host_op_tx: HostOpSender::without_wake(host_op_tx),
+                host_op_tx,
                 kernel_mask: KernelMask::EMPTY,
                 trap_exit: false,
                 resource_owner,
@@ -355,8 +405,11 @@ mod async_effect_cancellation_tests {
         }
     }
 
-    fn dead_target(ctx: &AsyncCtx) -> ErlPid {
-        ErlPid::new(ctx.pid.node().clone(), 99, 0, 0)
+    fn dead_target(ctx: &AsyncCtx) -> DreamPid {
+        ctx.host_op_tx
+            .identity_domain()
+            .mint_pid(99, 0)
+            .expect("valid absent local pid")
     }
 
     #[test]
@@ -666,7 +719,7 @@ mod async_effect_cancellation_tests {
             mut ctx, host_ops, ..
         } = test_context("demonitor-drop@localhost");
         let from = ctx.pid.clone();
-        let monitor = ProcessMonitor::new(fresh_process_ref(ctx.pid.node()));
+        let monitor = ProcessMonitor::new(fresh_process_ref(ctx.host_op_tx.identity_domain()));
         let mut demonitor = Box::pin(ctx.demonitor(&monitor));
         let mut task_context = Context::from_waker(Waker::noop());
 
@@ -727,7 +780,7 @@ mod async_effect_cancellation_tests {
         let TestContext {
             mut ctx, host_ops, ..
         } = test_context("cancel-timer-drop@localhost");
-        let timer = fresh_process_ref(ctx.pid.node());
+        let timer = fresh_process_ref(ctx.host_op_tx.identity_domain());
         let mut cancel = Box::pin(ctx.cancel_timer(&timer));
         let mut task_context = Context::from_waker(Waker::noop());
 
@@ -754,7 +807,7 @@ mod async_effect_cancellation_tests {
         let TestContext {
             mut ctx, host_ops, ..
         } = test_context("read-timer-drop@localhost");
-        let timer = fresh_process_ref(ctx.pid.node());
+        let timer = fresh_process_ref(ctx.host_op_tx.identity_domain());
         let mut read = Box::pin(ctx.read_timer(&timer));
         let mut task_context = Context::from_waker(Waker::noop());
 
@@ -882,13 +935,15 @@ mod async_effect_cancellation_tests {
 }
 
 pub(crate) fn send_from_process_home(
-    from: &ErlPid,
+    from: &DreamPid,
     host_op_tx: &HostOpSender,
     dest: impl IntoDest,
     msg: impl Encode,
 ) -> Result<(), ProcessEffectError> {
     let dest = match dest.into_dest() {
-        Dest::Pid(pid) if pid.node() == from.node() => SendDest::LocalPid(pid),
+        Dest::Pid(pid) if pid.local_parts(host_op_tx.identity_domain()).is_some() => {
+            SendDest::LocalPid(pid)
+        }
         Dest::Pid(pid) => SendDest::RemotePid(pid),
         Dest::Name(name) => SendDest::LocalName(name),
         Dest::NameOnNode(name, node) if node == host_op_tx.live_node() => SendDest::LocalName(name),
@@ -907,7 +962,7 @@ pub(crate) fn send_from_process_home(
 }
 
 fn reply_from_process_home(
-    from: &ErlPid,
+    from: &DreamPid,
     host_op_tx: &HostOpSender,
     reply_to: ReplyTo,
     value: impl Encode,
@@ -915,20 +970,18 @@ fn reply_from_process_home(
     let (target, msg) = into_scoped_reply_parts(reply_to, host_op_tx.reply_scope(), value)
         .map_err(ProcessEffectError::ReplyScope)?;
     let dest = match target {
-        ReplyTarget::Pid(pid) => {
-            if pid.node() == from.node() {
-                SendDest::LocalPid(pid)
-            } else {
-                SendDest::RemotePid(pid)
-            }
+        ReplyTarget::Pid(pid) if pid.local_parts(host_op_tx.identity_domain()).is_some() => {
+            SendDest::LocalPid(pid)
         }
-        ReplyTarget::Alias(alias_ref) => {
-            if alias_ref.node() == from.node() {
-                SendDest::LocalAliasRef { alias_ref }
-            } else {
-                SendDest::AliasRef { alias_ref }
-            }
+        ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
+        ReplyTarget::Alias(alias_ref)
+            if alias_ref
+                .local_parts(host_op_tx.identity_domain())
+                .is_some() =>
+        {
+            SendDest::LocalAliasRef { alias_ref }
         }
+        ReplyTarget::Alias(alias_ref) => SendDest::AliasRef { alias_ref },
     };
     host_op_tx
         .send(HostOp::Send {
@@ -948,7 +1001,7 @@ fn reply_from_process_home(
 ///
 /// Receiving awaits a Tokio channel rather than suspending through a VM `Env`.
 pub struct AsyncCtx {
-    pid: ErlPid,
+    pid: DreamPid,
     inbound: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
@@ -959,7 +1012,7 @@ pub struct AsyncCtx {
 
 impl AsyncCtx {
     /// This process's pid.
-    pub fn self_pid(&self) -> ErlPid {
+    pub fn self_pid(&self) -> DreamPid {
         self.pid.clone()
     }
 
@@ -1019,7 +1072,7 @@ impl AsyncCtx {
         dest: impl IntoDest,
         delay: Duration,
         msg: impl Encode,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         self.arm_timer(dest, delay, msg, true).await
     }
 
@@ -1037,7 +1090,7 @@ impl AsyncCtx {
         dest: impl IntoDest,
         delay: Duration,
         msg: impl Encode,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         self.arm_timer(dest, delay, msg, false).await
     }
 
@@ -1047,13 +1100,13 @@ impl AsyncCtx {
         delay: Duration,
         msg: impl Encode,
         wrapped: bool,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         let dest = OffHeapTerm::detach(&timer_dest_to_term(
-            &self.pid,
+            self.host_op_tx.identity_domain(),
             &self.host_op_tx.live_node(),
             dest,
         )?);
-        let reference = fresh_process_ref(self.pid.node());
+        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::ArmNativeTimer {
@@ -1091,7 +1144,7 @@ impl AsyncCtx {
     /// cancellation.
     pub async fn cancel_timer(
         &mut self,
-        timer: &ErlRef,
+        timer: &DreamRef,
     ) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, true).await
     }
@@ -1104,14 +1157,14 @@ impl AsyncCtx {
     /// abandons its result; it does not cancel or modify the timer.
     pub async fn read_timer(
         &mut self,
-        timer: &ErlRef,
+        timer: &DreamRef,
     ) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, false).await
     }
 
     async fn access_timer(
         &mut self,
-        timer: &ErlRef,
+        timer: &DreamRef,
         cancel: bool,
     ) -> Result<Option<Duration>, ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
@@ -1146,7 +1199,7 @@ impl AsyncCtx {
     ///
     /// Dropping this future before it returns does not create a link. The poll
     /// that returns success queues its commit before completing.
-    pub async fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+    pub async fn link(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         let target_for_commit = target.clone();
         self.host_op_tx
@@ -1182,7 +1235,7 @@ impl AsyncCtx {
     ///
     /// The first poll queues the unlink. Dropping the future after that point
     /// abandons only its result; the queued unlink still takes effect.
-    pub async fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+    pub async fn unlink(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Unlink {
@@ -1212,7 +1265,7 @@ impl AsyncCtx {
     /// recalled.
     pub async fn exit(
         &mut self,
-        target: ErlPid,
+        target: DreamPid,
         reason: impl Encode,
     ) -> Result<(), ProcessEffectError> {
         let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
@@ -1246,8 +1299,11 @@ impl AsyncCtx {
     ///
     /// Dropping this future before it returns does not create a monitor. The
     /// poll that returns its handle queues the commit before completing.
-    pub async fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
-        let reference = fresh_process_ref(self.pid.node());
+    pub async fn monitor(
+        &mut self,
+        target: DreamPid,
+    ) -> Result<ProcessMonitor, ProcessEffectError> {
+        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
         let (ack, rx) = ProcessEffectAck::channel();
         let target = HostMonitorTarget::Pid(target);
         self.host_op_tx
@@ -1497,7 +1553,7 @@ impl std::error::Error for TryRecvError {}
 /// Receiving blocks this process's admitted OS thread. It does not suspend
 /// through a VM `Env`.
 pub struct ThreadCtx {
-    pid: ErlPid,
+    pid: DreamPid,
     inbound: StdReceiver<PendingMessage<OffHeapTerm>>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
@@ -1508,7 +1564,7 @@ pub struct ThreadCtx {
 
 impl ThreadCtx {
     /// This process's pid.
-    pub fn self_pid(&self) -> ErlPid {
+    pub fn self_pid(&self) -> DreamPid {
         self.pid.clone()
     }
 
@@ -1562,7 +1618,7 @@ impl ThreadCtx {
         dest: impl IntoDest,
         delay: Duration,
         msg: impl Encode,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         self.arm_timer(dest, delay, msg, true)
     }
 
@@ -1575,7 +1631,7 @@ impl ThreadCtx {
         dest: impl IntoDest,
         delay: Duration,
         msg: impl Encode,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         self.arm_timer(dest, delay, msg, false)
     }
 
@@ -1585,9 +1641,13 @@ impl ThreadCtx {
         delay: Duration,
         msg: impl Encode,
         wrapped: bool,
-    ) -> Result<ErlRef, ProcessEffectError> {
-        let dest = timer_dest_to_term(&self.pid, &self.host_op_tx.live_node(), dest)?;
-        let reference = fresh_process_ref(self.pid.node());
+    ) -> Result<DreamRef, ProcessEffectError> {
+        let dest = timer_dest_to_term(
+            self.host_op_tx.identity_domain(),
+            &self.host_op_tx.live_node(),
+            dest,
+        )?;
+        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::ArmNativeTimer {
@@ -1610,18 +1670,21 @@ impl ThreadCtx {
     }
 
     /// Cancel a timer and return how long it had left.
-    pub fn cancel_timer(&mut self, timer: &ErlRef) -> Result<Option<Duration>, ProcessEffectError> {
+    pub fn cancel_timer(
+        &mut self,
+        timer: &DreamRef,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, true)
     }
 
     /// Read a timer's remaining duration without cancelling it.
-    pub fn read_timer(&mut self, timer: &ErlRef) -> Result<Option<Duration>, ProcessEffectError> {
+    pub fn read_timer(&mut self, timer: &DreamRef) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, false)
     }
 
     fn access_timer(
         &mut self,
-        timer: &ErlRef,
+        timer: &DreamRef,
         cancel: bool,
     ) -> Result<Option<Duration>, ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
@@ -1651,7 +1714,7 @@ impl ThreadCtx {
     }
 
     /// Establish a bidirectional link to a process.
-    pub fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+    pub fn link(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Link {
@@ -1674,7 +1737,7 @@ impl ThreadCtx {
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
     /// that has already exited still succeeds.
-    pub fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+    pub fn unlink(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Unlink {
@@ -1699,7 +1762,11 @@ impl ThreadCtx {
     /// a process trapping exits receives [`Delivery::Exit`]. A remote pid uses
     /// Erlang distribution when available; a native-only runtime returns
     /// [`ProcessEffectError::RemoteUnsupported`].
-    pub fn exit(&mut self, target: ErlPid, reason: impl Encode) -> Result<(), ProcessEffectError> {
+    pub fn exit(
+        &mut self,
+        target: DreamPid,
+        reason: impl Encode,
+    ) -> Result<(), ProcessEffectError> {
         let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
         let fatal_self_exit = target == self.pid
             && (ExitReason::from_exit_term(reason.clone().into_term()).is_kill()
@@ -1727,8 +1794,8 @@ impl ThreadCtx {
     }
 
     /// Monitor a process.
-    pub fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
-        let reference = fresh_process_ref(self.pid.node());
+    pub fn monitor(&mut self, target: DreamPid) -> Result<ProcessMonitor, ProcessEffectError> {
+        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Monitor {
@@ -1917,7 +1984,7 @@ fn finalize(
     outcome: Result<(), TaskFault>,
     latch: &AckLatch,
     host_op_tx: &HostOpSender,
-    pid: &ErlPid,
+    pid: &DreamPid,
     service: &str,
 ) {
     let reason = match outcome {
@@ -1959,7 +2026,7 @@ async fn drive_async(
     fut: Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>>,
     latch: AckLatch,
     host_op_tx: HostOpSender,
-    pid: ErlPid,
+    pid: DreamPid,
     service: String,
 ) {
     use futures_util::FutureExt as _;
@@ -2257,7 +2324,7 @@ pub(crate) fn fiber_supervised_factory(
 pub(crate) fn resolve_link_parent(
     scope: &VmScopeId,
     parent: Option<ProcessHandle>,
-) -> Result<Option<ErlPid>, SpawnError> {
+) -> Result<Option<DreamPid>, SpawnError> {
     parent
         .map(|parent| parent.into_link_parent_pid(scope))
         .transpose()
@@ -2279,11 +2346,11 @@ fn install_tier_bridge(
     sched: &mut Scheduler,
     bridge: TaskBridge,
     registration: &Option<Atom>,
-    link_to_parent: &Option<ErlPid>,
+    link_to_parent: &Option<DreamPid>,
     trap_exit: bool,
     native_type: &'static str,
     pending_work_limits: PendingWorkLimits,
-) -> Result<(ErlPid, HostOpSender), ChildSpawnError> {
+) -> Result<(DreamPid, HostOpSender), ChildSpawnError> {
     let opts = SpawnOpts {
         pending_work_limits,
         ..SpawnOpts::default()
@@ -2322,13 +2389,13 @@ fn install_tier_bridge(
 pub(crate) fn async_spawn_factory(
     body: AsyncBody,
     registration: Option<Atom>,
-    link_to_parent: Option<ErlPid>,
+    link_to_parent: Option<DreamPid>,
     trap_exit: bool,
     latch: AckLatch,
     pending_work_limits: PendingWorkLimits,
 ) -> SpawnChildFactory {
     Box::new(
-        move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
+        move |sched: &mut Scheduler| -> Result<DreamPid, ChildSpawnError> {
             let pending = PendingMessageTracker::new();
             let (inbound_tx, inbound_rx) = unbounded_channel::<PendingMessage<OffHeapTerm>>();
             let (pid, host_op_tx) = install_tier_bridge(
@@ -2431,14 +2498,14 @@ impl ThreadTierPool {
 pub(crate) fn thread_spawn_factory(
     body: ThreadBody,
     registration: Option<Atom>,
-    link_to_parent: Option<ErlPid>,
+    link_to_parent: Option<DreamPid>,
     trap_exit: bool,
     latch: AckLatch,
     permit: OwnedSemaphorePermit,
     pending_work_limits: PendingWorkLimits,
 ) -> SpawnChildFactory {
     Box::new(
-        move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
+        move |sched: &mut Scheduler| -> Result<DreamPid, ChildSpawnError> {
             let pending = PendingMessageTracker::new();
             let (inbound_tx, inbound_rx) =
                 std::sync::mpsc::channel::<PendingMessage<OffHeapTerm>>();
@@ -2505,7 +2572,7 @@ fn finalize_thread(
     outcome: std::thread::Result<Result<(), ExitReason>>,
     latch: &AckLatch,
     host_op_tx: &HostOpSender,
-    pid: &ErlPid,
+    pid: &DreamPid,
     service: &str,
 ) {
     let mapped = match outcome {
@@ -2541,7 +2608,7 @@ fn finalize_thread(
 pub(crate) fn sync_spawn_factory(
     body: FiberBody,
     registration: Option<Atom>,
-    link_to_parent: Option<ErlPid>,
+    link_to_parent: Option<DreamPid>,
     trap_exit: bool,
     stack_bytes: usize,
     latch: AckLatch,
@@ -2589,7 +2656,7 @@ pub(crate) fn sync_spawn_factory(
     let install_resource_owner = fiber.resource_owner_setter();
 
     Ok(Box::new(
-        move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
+        move |sched: &mut Scheduler| -> Result<DreamPid, ChildSpawnError> {
             let name_idx = registration
                 .as_ref()
                 .map(|name| dreamvm_term::AtomIndex::pack(name.clone(), 0, 0));

@@ -131,6 +131,25 @@ pub enum NodeCoordError {
     #[error("distribution identity lifecycle rejected the operation: {0}")]
     IdentityLifecycle(#[from] dreamvm_term::VmIdentityLifecycleError),
 
+    /// A pg host was attached to a VM identity or distribution incarnation it
+    /// does not belong to, or its task stopped while attachment was being
+    /// established.
+    #[error("pg host identity/lifecycle rejected the operation: {0}")]
+    PgHost(#[from] dreamvm_host_runtime::HostRuntimeError),
+
+    /// A second pg host was attached without first shutting down the original.
+    #[error("a pg host is already attached to this node")]
+    PgHostAlreadyAttached,
+
+    /// Replacing a listener would advance the distribution incarnation while
+    /// the attached pg host still owns pids, mailboxes, and monitor state from
+    /// the old incarnation.
+    #[error(
+        "cannot replace the distribution listener while a pg host is attached; \
+         finish distribution shutdown and create a fresh pg host"
+    )]
+    PgHostRebindRequired,
+
     /// A distribution transport error propagated up from `DistClient`.
     #[error("distribution transport error: {0}")]
     Transport(#[from] dreamvm_distribution::DistError),

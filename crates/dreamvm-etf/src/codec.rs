@@ -27,7 +27,7 @@
 use std::io::Read as _;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::Term;
+use dreamvm_term::{ExternalNodeLease, Term, VmIdentityDomain};
 use erly_etf::MinorVersion;
 use erly_symbols::Atom;
 
@@ -657,6 +657,16 @@ pub fn binary_to_term(bytes: &[u8]) -> Result<Term, EtfError> {
     decode_one_term_from_prefix(bytes)
 }
 
+/// Decode source-erased ETF bytes under one VM's identity policy.
+#[doc(hidden)]
+pub fn binary_to_term_in_domain(
+    bytes: &[u8],
+    domain: &VmIdentityDomain,
+    peer_lease: Option<&ExternalNodeLease>,
+) -> Result<Term, EtfError> {
+    crate::decode::binary_to_term_in_domain(bytes, domain, peer_lease)
+}
+
 /// Decode 131-prefixed external-format bytes, returning the decoded term and
 /// the number of input bytes consumed (`binary_to_term/2`'s `used` option).
 ///
@@ -688,6 +698,21 @@ pub fn binary_to_term_used_with_opts(
     decode_one_term_used_from_prefix(bytes)
 }
 
+/// Decode one ETF term with limits and safe-atom checking under one VM's
+/// identity policy, returning the number of input bytes consumed.
+#[doc(hidden)]
+pub fn binary_to_term_used_with_opts_in_domain(
+    bytes: &[u8],
+    safe: bool,
+    atom_table: &AtomTable,
+    limits: DecodeLimits,
+    domain: &VmIdentityDomain,
+    peer_lease: Option<&ExternalNodeLease>,
+) -> Result<(Term, usize), EtfError> {
+    validate_decode_options(bytes, safe, atom_table, limits)?;
+    crate::decode::binary_to_term_used_in_domain(bytes, domain, peer_lease)
+}
+
 /// Decode a trusted term while admitting atoms and reporting each valid
 /// `EXPORT_EXT` in wire order as the decoder reaches them.
 ///
@@ -710,6 +735,23 @@ pub fn binary_to_term_used_trusted_with_hooks(
     crate::decode::binary_to_term_used_trusted_with_hooks(bytes, atom_hook, hook)
 }
 
+/// Trusted ordered-hook decode under one VM's identity policy.
+#[doc(hidden)]
+pub fn binary_to_term_used_trusted_with_hooks_in_domain(
+    bytes: &[u8],
+    atom_table: &AtomTable,
+    limits: DecodeLimits,
+    atom_hook: &mut dyn FnMut(&Atom) -> bool,
+    hook: &mut dyn FnMut(Atom, Atom, u32),
+    domain: &VmIdentityDomain,
+    peer_lease: Option<&ExternalNodeLease>,
+) -> Result<(Term, usize), EtfError> {
+    validate_decode_options(bytes, false, atom_table, limits)?;
+    crate::decode::binary_to_term_used_trusted_with_hooks_in_domain(
+        bytes, atom_hook, hook, domain, peer_lease,
+    )
+}
+
 /// Run the trusted ordered-hook decoder after the caller has already validated
 /// and sliced one complete structural prefix with
 /// [`external_term_prefix_len_with_opts`].
@@ -725,6 +767,20 @@ pub fn binary_to_term_used_structurally_validated_trusted_with_hooks(
     hook: &mut dyn FnMut(Atom, Atom, u32),
 ) -> Result<(Term, usize), EtfError> {
     crate::decode::binary_to_term_used_trusted_with_hooks(bytes, atom_hook, hook)
+}
+
+/// Structurally prevalidated Rustler decode under one VM's identity policy.
+#[doc(hidden)]
+pub fn binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain(
+    bytes: &[u8],
+    atom_hook: &mut dyn FnMut(&Atom) -> bool,
+    hook: &mut dyn FnMut(Atom, Atom, u32),
+    domain: &VmIdentityDomain,
+    peer_lease: Option<&ExternalNodeLease>,
+) -> Result<(Term, usize), EtfError> {
+    crate::decode::binary_to_term_used_trusted_with_hooks_in_domain(
+        bytes, atom_hook, hook, domain, peer_lease,
+    )
 }
 
 /// Return the exact byte length of the first version-prefixed ETF term while
@@ -852,10 +908,310 @@ fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::{ReprView, Term};
+    use dreamvm_term::{
+        AtomIndex, ExternalNodeLease, FunClosure, FunKind, IdentityClassificationError,
+        NodeIdentityReservation, NodeName, Pid as DreamPid, ReprView, Term,
+    };
+    use erly_symbols::Pid as ErlPid;
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn raw_and_vm_bound_direct_decode_keep_distinct_identity_policies() {
+        let domain = VmIdentityDomain::new();
+        let source = Term::pid(DreamPid::external(ErlPid::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            17,
+            2,
+            0,
+        )));
+        let bytes = term_to_binary_opts(&source, MinorVersion::V2).unwrap();
+
+        let raw = binary_to_term(&bytes).unwrap();
+        let ReprView::Pid(raw_pid) = raw.view() else {
+            panic!("decoded pid");
+        };
+        assert_eq!(raw_pid.local_parts(&domain), None);
+
+        let bound = binary_to_term_in_domain(&bytes, &domain, None).unwrap();
+        let ReprView::Pid(bound_pid) = bound.view() else {
+            panic!("decoded pid");
+        };
+        assert_eq!(bound_pid.local_parts(&domain), Some((17, 2)));
+    }
+
+    #[test]
+    fn direct_identity_policy_covers_exact_stale_foreign_nested_fun_bounds_and_compression() {
+        let domain = VmIdentityDomain::new();
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::exact(
+            NodeName::parse("direct-current@identity.test").unwrap(),
+            11,
+        )
+        .unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+
+        let current = erly_symbols::Atom::known("direct-current@identity.test");
+        let foreign = erly_symbols::Atom::known("direct-foreign@identity.test");
+        let exact = ErlPid::new(current.clone(), 41, 2, 11);
+        let stale = ErlPid::new(current.clone(), 42, 3, 10);
+        let remote = ErlPid::new(foreign.clone(), 43, 4, 7);
+        let peer_lease = ExternalNodeLease::acquire_atom(foreign, 7);
+        let module = AtomIndex::pack(erly_symbols::Atom::known("identity_fun"), 0, 0);
+        let fun = FunClosure {
+            module: module.clone(),
+            function: module,
+            arity: 0,
+            fun_label: 0,
+            env: vec![Term::pid(DreamPid::external(exact.clone()))],
+            index: 2,
+            old_uniq: 3,
+            new_uniq: Some(Box::new([9; 16])),
+            kind: FunKind::Local,
+            creator: Some(DreamPid::external(exact.clone())),
+        };
+        let source = Term::tuple(vec![
+            Term::pid(DreamPid::external(exact)),
+            Term::pid(DreamPid::external(stale.clone())),
+            Term::pid(DreamPid::external(remote.clone())),
+            Term::fun(fun),
+        ]);
+        let bytes = term_to_binary_opts(&source, MinorVersion::V2).unwrap();
+
+        let raw = binary_to_term(&bytes).unwrap();
+        let ReprView::Tuple(raw_fields) = raw.view() else {
+            panic!("raw tuple");
+        };
+        assert!(raw_fields.iter().take(3).all(
+            |term| matches!(term.view(), ReprView::Pid(pid) if pid.local_parts(&domain).is_none())
+        ));
+
+        let assert_bound = |bound: &Term| {
+            let ReprView::Tuple(fields) = bound.view() else {
+                panic!("bound tuple");
+            };
+            assert!(matches!(
+                fields[0].view(),
+                ReprView::Pid(pid) if pid.local_parts(&domain) == Some((41, 2))
+            ));
+            assert!(matches!(
+                fields[1].view(),
+                ReprView::Pid(pid)
+                    if pid.local_parts(&domain).is_none() && pid.to_erly() == stale
+            ));
+            assert!(matches!(
+                fields[2].view(),
+                ReprView::Pid(pid)
+                    if pid.local_parts(&domain).is_none()
+                        && pid.to_erly() == remote
+                        && pid.retains_external_lease(&peer_lease)
+            ));
+            let ReprView::Fun(fun) = fields[3].view() else {
+                panic!("fun");
+            };
+            assert_eq!(
+                fun.creator
+                    .as_ref()
+                    .and_then(|pid| pid.local_parts(&domain)),
+                Some((41, 2))
+            );
+            assert!(matches!(
+                fun.env[0].view(),
+                ReprView::Pid(pid) if pid.local_parts(&domain) == Some((41, 2))
+            ));
+        };
+        let bound = binary_to_term_in_domain(&bytes, &domain, Some(&peer_lease)).unwrap();
+        assert_bound(&bound);
+
+        let compressed = compressed_binary(&source);
+        let compressed_bound =
+            binary_to_term_in_domain(&compressed, &domain, Some(&peer_lease)).unwrap();
+        assert_bound(&compressed_bound);
+
+        let oversized = Term::pid(DreamPid::external(ErlPid::new(current, 1 << 28, 0, 11)));
+        let oversized_bytes = term_to_binary_opts(&oversized, MinorVersion::V2).unwrap();
+        assert!(matches!(
+            binary_to_term_in_domain(&oversized_bytes, &domain, None),
+            Err(EtfError::IdentityClassification(
+                IdentityClassificationError::PidNumberOutOfRange
+            ))
+        ));
+        assert!(matches!(
+            binary_to_term(&oversized_bytes).unwrap().view(),
+            ReprView::Pid(pid) if pid.local_parts(&domain).is_none()
+        ));
+    }
+
+    #[test]
+    fn direct_port_and_reference_policy_matrix_covers_shapes_and_bounds() {
+        const PID_MARKER: u32 = 1 << 16;
+        const MAGIC_MARKER: u32 = 1 << 17;
+
+        let domain = VmIdentityDomain::new();
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::exact(
+            NodeName::parse("direct-kinds@identity.test").unwrap(),
+            15,
+        )
+        .unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        let current = erly_symbols::Atom::known("direct-kinds@identity.test");
+        let foreign = erly_symbols::Atom::known("direct-kinds-foreign@identity.test");
+        let ordinary = [71, 0, 0];
+        let magic = [72, MAGIC_MARKER, 0];
+        let pid_ref = [73, PID_MARKER, 0, 0x43, 0];
+        let source = Term::tuple(vec![
+            Term::port(dreamvm_term::Port::external(erly_symbols::Port::new(
+                current.clone(),
+                81,
+                15,
+            ))),
+            Term::port(dreamvm_term::Port::external(erly_symbols::Port::new(
+                current.clone(),
+                82,
+                14,
+            ))),
+            Term::port(dreamvm_term::Port::external(erly_symbols::Port::new(
+                foreign.clone(),
+                83,
+                7,
+            ))),
+            Term::reference(dreamvm_term::Ref::external(
+                erly_symbols::Ref::new(current.clone(), 15, &ordinary).unwrap(),
+            )),
+            Term::reference(dreamvm_term::Ref::external(
+                erly_symbols::Ref::new(current.clone(), 15, &magic).unwrap(),
+            )),
+            Term::reference(dreamvm_term::Ref::external(
+                erly_symbols::Ref::new(current.clone(), 15, &pid_ref).unwrap(),
+            )),
+            Term::reference(dreamvm_term::Ref::external(
+                erly_symbols::Ref::new(current.clone(), 14, &ordinary).unwrap(),
+            )),
+            Term::reference(dreamvm_term::Ref::external(
+                erly_symbols::Ref::new(foreign, 7, &ordinary).unwrap(),
+            )),
+        ]);
+        let bytes = term_to_binary_opts(&source, MinorVersion::V2).unwrap();
+        let bound = binary_to_term_in_domain(&bytes, &domain, None).unwrap();
+        let ReprView::Tuple(fields) = bound.view() else {
+            panic!("tuple");
+        };
+        assert!(matches!(
+            fields[0].view(),
+            ReprView::Port(port) if port.local_parts(&domain) == Some(81)
+        ));
+        assert!(matches!(
+            fields[1].view(),
+            ReprView::Port(port) if port.local_parts(&domain).is_none()
+        ));
+        assert!(matches!(
+            fields[2].view(),
+            ReprView::Port(port) if port.local_parts(&domain).is_none()
+        ));
+        for (index, expected) in [(3, &ordinary[..]), (4, &magic[..]), (5, &pid_ref[..])] {
+            assert!(matches!(
+                fields[index].view(),
+                ReprView::Ref(reference)
+                    if reference.local_parts(&domain) == Some(expected)
+            ));
+        }
+        assert!(matches!(
+            fields[6].view(),
+            ReprView::Ref(reference) if reference.local_parts(&domain).is_none()
+        ));
+        assert!(matches!(
+            fields[7].view(),
+            ReprView::Ref(reference) if reference.local_parts(&domain).is_none()
+        ));
+
+        let raw = binary_to_term(&bytes).unwrap();
+        let ReprView::Tuple(raw_fields) = raw.view() else {
+            panic!("raw tuple");
+        };
+        assert!(raw_fields.iter().all(|term| match term.view() {
+            ReprView::Port(port) => port.local_parts(&domain).is_none(),
+            ReprView::Ref(reference) => reference.local_parts(&domain).is_none(),
+            _ => false,
+        }));
+
+        let oversized_port = Term::port(dreamvm_term::Port::external(erly_symbols::Port::new(
+            current.clone(),
+            1 << 60,
+            15,
+        )));
+        let oversized_port_bytes = term_to_binary_opts(&oversized_port, MinorVersion::V2).unwrap();
+        assert!(matches!(
+            binary_to_term_in_domain(&oversized_port_bytes, &domain, None),
+            Err(EtfError::IdentityClassification(
+                IdentityClassificationError::PortNumberOutOfRange
+            ))
+        ));
+        assert!(binary_to_term(&oversized_port_bytes).is_ok());
+
+        let oversized_ref = Term::reference(dreamvm_term::Ref::external(
+            erly_symbols::Ref::new(current.clone(), 15, &[1 << 18]).unwrap(),
+        ));
+        let oversized_ref_bytes = term_to_binary_opts(&oversized_ref, MinorVersion::V2).unwrap();
+        assert!(matches!(
+            binary_to_term_in_domain(&oversized_ref_bytes, &domain, None),
+            Err(EtfError::IdentityClassification(
+                IdentityClassificationError::ReferenceNumberOutOfRange
+            ))
+        ));
+        assert!(binary_to_term(&oversized_ref_bytes).is_ok());
+
+        let stale_oversized = Term::reference(dreamvm_term::Ref::external(
+            erly_symbols::Ref::new(current, 14, &[1 << 18]).unwrap(),
+        ));
+        let stale_bytes = term_to_binary_opts(&stale_oversized, MinorVersion::V2).unwrap();
+        assert!(matches!(
+            binary_to_term_in_domain(&stale_bytes, &domain, None)
+                .unwrap()
+                .view(),
+            ReprView::Ref(reference) if reference.local_parts(&domain).is_none()
+        ));
+    }
+
+    #[test]
+    fn direct_decoder_enforces_legacy_reference_word_bound_by_tag() {
+        let node = small_atom_bytes(b"legacy@identity.test");
+        let wide = 1_u32 << 18;
+
+        let mut old = vec![131, TAG_REFERENCE_EXT];
+        old.extend_from_slice(&node);
+        old.extend_from_slice(&wide.to_be_bytes());
+        old.push(0);
+        assert!(matches!(
+            binary_to_term(&old),
+            Err(EtfError::LegacyReferenceNumberOutOfRange)
+        ));
+
+        let mut new = vec![131, TAG_NEW_REFERENCE_EXT];
+        new.extend_from_slice(&1_u16.to_be_bytes());
+        new.extend_from_slice(&node);
+        new.push(0);
+        new.extend_from_slice(&wide.to_be_bytes());
+        assert!(matches!(
+            binary_to_term(&new),
+            Err(EtfError::LegacyReferenceNumberOutOfRange)
+        ));
+
+        let mut newer = vec![131, TAG_NEWER_REFERENCE_EXT];
+        newer.extend_from_slice(&1_u16.to_be_bytes());
+        newer.extend_from_slice(&node);
+        newer.extend_from_slice(&0_u32.to_be_bytes());
+        newer.extend_from_slice(&wide.to_be_bytes());
+        assert!(matches!(
+            binary_to_term(&newer).unwrap().view(),
+            ReprView::Ref(_)
+        ));
     }
 
     fn small_atom_bytes(name: &[u8]) -> Vec<u8> {
@@ -1376,7 +1732,7 @@ mod tests {
         use erly_symbols::{Atom as ErlAtom, Port as ErlPort};
         let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
         let erl_port = ErlPort::new(node, 5u64, 0u32);
-        let term = Term::port(DreamPort::new(erl_port));
+        let term = Term::port(DreamPort::external(erl_port));
         let bytes = term_to_binary(&term).unwrap();
         // OTP-29.0.1 golden for #Port<0.5> on nonode@nohost (creation 0).
         // Layout: VERSION_MAGIC(131) | V4_PORT_EXT(120) | node atom
@@ -1414,7 +1770,7 @@ mod tests {
         use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
         let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
         // <0.10.0>: id=10, serial=0, creation=0.
-        let term = Term::pid(DreamPid::new(ErlPid::new(node, 10, 0, 0)));
+        let term = Term::pid(DreamPid::external(ErlPid::new(node, 10, 0, 0)));
         let bytes = term_to_binary(&term).unwrap();
         let mut expected: Vec<u8> = vec![131, 88, 119, 13];
         expected.extend_from_slice(b"nonode@nohost");
@@ -1452,7 +1808,7 @@ mod tests {
         let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
         let ids: [u32; 3] = [0x0000_A20A, 0xCBF0_0007, 0xD45D_70FD];
         let erl_ref = ErlRef::new(node, 0, &ids).unwrap();
-        let term = Term::reference(DreamRef::new(erl_ref));
+        let term = Term::reference(DreamRef::external(erl_ref));
         let bytes = term_to_binary(&term).unwrap();
         let mut expected: Vec<u8> = vec![131, 90, 0, 3, 119, 13];
         expected.extend_from_slice(b"nonode@nohost");
@@ -1484,7 +1840,7 @@ mod tests {
         assert!(ids[0] < (1 << 18), "OTP internal ref word zero is 18-bit");
 
         let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
-        let term = Term::reference(DreamRef::new(ErlRef::new(node, 0, &ids).unwrap()));
+        let term = Term::reference(DreamRef::external(ErlRef::new(node, 0, &ids).unwrap()));
         let bytes = term_to_binary(&term).unwrap();
 
         let mut expected: Vec<u8> = vec![131, 90, 0, 3, 119, 13];
@@ -1499,7 +1855,7 @@ mod tests {
         let ReprView::Ref(reference) = decoded.view() else {
             panic!("counter reference must decode as a reference");
         };
-        assert_eq!(reference.inner().ids(), &ids);
+        assert_eq!(reference.ids(), &ids);
     }
 
     /// External `fun M:F/A` round-trips through the full codec, emitting
@@ -1546,7 +1902,7 @@ mod tests {
     fn round_trip_local_fun() {
         use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid as DreamPid};
         let module = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"mymod").unwrap(), 0, 0);
-        let creator = DreamPid::new(erly_symbols::Pid::new(
+        let creator = DreamPid::external(erly_symbols::Pid::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
             7,
             0,
@@ -1580,7 +1936,7 @@ mod tests {
     fn new_fun_rejects_more_than_otp_max_arg_free_vars() {
         use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid as DreamPid};
         let module = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"mymod").unwrap(), 0, 0);
-        let creator = DreamPid::new(erly_symbols::Pid::new(
+        let creator = DreamPid::external(erly_symbols::Pid::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
             7,
             0,
@@ -1624,7 +1980,7 @@ mod tests {
             0,
             0,
         );
-        let creator = DreamPid::new(erly_symbols::Pid::new(
+        let creator = DreamPid::external(erly_symbols::Pid::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
             1,
             0,
@@ -1666,7 +2022,7 @@ mod tests {
     fn safe_scan_ignores_faulty_new_fun_size_like_otp() {
         use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid as DreamPid};
         let module = AtomIndex::pack(erly_symbols::Atom::from_utf8(b"known_mod").unwrap(), 0, 0);
-        let creator = DreamPid::new(erly_symbols::Pid::new(
+        let creator = DreamPid::external(erly_symbols::Pid::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
             7,
             0,

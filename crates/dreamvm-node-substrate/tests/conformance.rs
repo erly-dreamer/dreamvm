@@ -20,7 +20,9 @@ use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, down_message_with_object};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SignalDispatch, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{
+    AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm, VmIdentityDomain,
+};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -36,6 +38,9 @@ use erly_node_substrate_conformance::{
 use erly_symbols::{Atom, MonitorTarget, Pid as ErlPid, Ref as ErlRef};
 
 const NODE: &str = "dream@127.0.0.1";
+type LocalPidKey = (u32, u32);
+type ObservationSink = Arc<Mutex<Vec<Observed>>>;
+type TrackedSink = (DreamPid, ObservationSink);
 
 // ===========================================================================
 // The mailbox handle the battery holds + drains via `observe`.
@@ -65,29 +70,36 @@ struct MailboxHandle {
 struct DreamConformance {
     sched: Scheduler,
     tx: DreamSubstrateTx,
+    /// The single VM authority shared by the scheduler, transmitter, and every
+    /// retained local identity in this harness.
+    identity_domain: VmIdentityDomain,
     /// Per-process observation sinks, keyed by pid. The signal pump appends to
     /// these; `observe` drains them.
-    sinks: HashMap<ErlPid, Arc<Mutex<Vec<Observed>>>>,
+    sinks: HashMap<LocalPidKey, TrackedSink>,
     /// Pids already torn down via `terminate_local` / a fatal exit, so a later
     /// `is_process_alive` reads false even after the slot is reaped.
     ///
     /// (The trap_exit decision is not tracked here: it is read live from the
     /// process's own `flags.trap_exit` in `deliver_exit_signal`, matching OTP's
     /// late flag read at the receiver's signal drain -- A.15.)
-    dead: HashSet<ErlPid>,
+    dead: HashSet<LocalPidKey>,
 }
 
 impl DreamConformance {
     fn new() -> Self {
-        let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-        let tx = DreamSubstrateTx::new(
+        let mut sched = named_scheduler();
+        let identity_domain = sched.vm_identity_domain().clone();
+        let host_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let tx = DreamSubstrateTx::with_self_pid(
             sched.host_op_sender(),
             sched.arc_pid_gen(),
             sched.arc_atom_table(),
+            host_pid.to_erly(),
         );
         Self {
             sched,
             tx,
+            identity_domain,
             sinks: HashMap::new(),
             dead: HashSet::new(),
         }
@@ -97,6 +109,10 @@ impl DreamConformance {
         AtomIndex::pack(s.parse::<Atom>().expect("valid atom"), 0, 0)
     }
 
+    fn pid_key(&self, pid: &DreamPid) -> Option<LocalPidKey> {
+        pid.local_parts(&self.identity_domain)
+    }
+
     /// Allocate a real `ProcessTable` slot and return its pid and mailbox
     /// handle. The transmitter only mints the identity; the production host
     /// runtime allocates the slot. The harness does both so monitor, send, and
@@ -104,14 +120,17 @@ impl DreamConformance {
     /// `Arc<PidGenerator>`, so the
     /// table-allocated pid is as node-valid as a Tx mint -- `is_local_pid`
     /// accepts it.
-    fn spawn_slot(&mut self, trap_exit: bool) -> (ErlPid, MailboxHandle) {
+    fn spawn_slot(&mut self, trap_exit: bool) -> (DreamPid, MailboxHandle) {
         let table = self.sched.process_table_mut();
         let pid = table.spawn(SpawnOpts::default());
         if trap_exit && let Some(p) = table.get_mut(&pid) {
             p.flags.trap_exit = true;
         }
         let sink = Arc::new(Mutex::new(Vec::new()));
-        self.sinks.insert(pid.clone(), sink.clone());
+        let key = self
+            .pid_key(&pid)
+            .expect("a spawned conformance pid belongs to this VM");
+        self.sinks.insert(key, (pid.clone(), sink.clone()));
         (pid, MailboxHandle { sink })
     }
 
@@ -130,7 +149,7 @@ impl DreamConformance {
     /// until no process has a pending signal (an exit cascade can enqueue more).
     fn drain_all_signals(&mut self) {
         loop {
-            let pids: Vec<ErlPid> = self.sinks.keys().cloned().collect();
+            let pids: Vec<DreamPid> = self.sinks.values().map(|(pid, _)| pid.clone()).collect();
             let mut progressed = false;
             for pid in pids {
                 if self.drain_one_process(&pid) {
@@ -148,7 +167,7 @@ impl DreamConformance {
 
     /// Drain the next queued signal for `pid`. Returns `true` if it consumed
     /// one (so the caller loops). Mirrors the interpreter's per-signal handling.
-    fn drain_one_process(&mut self, pid: &ErlPid) -> bool {
+    fn drain_one_process(&mut self, pid: &DreamPid) -> bool {
         let signal = {
             let table = self.sched.process_table_mut();
             table.get_mut(pid).and_then(|p| p.next_signal())
@@ -171,12 +190,12 @@ impl DreamConformance {
             } => self.apply_down_signal(pid, ref_id, object, reason),
             Signal::Monitor { ref_id, by } => {
                 if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
-                    p.rare_mut().monitors_in.insert(ref_id, by.inner().clone());
+                    p.rare_mut().monitors_in.insert(ref_id, by);
                 }
             }
             Signal::Link { from } => {
                 if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
-                    p.rare_mut().links.insert(from.inner().clone());
+                    p.rare_mut().links.insert(from);
                 }
             }
             // The remaining signal kinds (Unlink/UnlinkAck/SetGroupLeader/...)
@@ -192,8 +211,8 @@ impl DreamConformance {
     /// `{'EXIT', From, Reason}` message.
     fn apply_exit_signal(
         &mut self,
-        pid: &ErlPid,
-        from: dreamvm_term::Pid,
+        pid: &DreamPid,
+        from: DreamPid,
         reason: ExitReason,
         link_exit: bool,
         normal_kills: bool,
@@ -212,7 +231,7 @@ impl DreamConformance {
             if link_exit
                 && table
                     .get_mut(pid)
-                    .map(|p| !p.rare_mut().links.remove(from.inner()))
+                    .map(|p| !p.rare_mut().links.remove(&from))
                     .unwrap_or(true)
             {
                 // Stale link: no effect (interp `drain_signals` continue arm).
@@ -231,7 +250,10 @@ impl DreamConformance {
             // (kill->killed-rewritten) reason throughout.
             let reason_etf = exit_reason_to_etf(&cascade_reason, &at);
             self.record(pid, Observed::Killed { reason: reason_etf });
-            self.dead.insert(pid.clone());
+            self.dead.insert(
+                self.pid_key(pid)
+                    .expect("a dying conformance pid belongs to this VM"),
+            );
             self.sched
                 .process_table_mut()
                 .exit_process(pid, cascade_reason);
@@ -247,8 +269,8 @@ impl DreamConformance {
     /// an `Observed::Down`.
     fn apply_down_signal(
         &mut self,
-        pid: &ErlPid,
-        ref_id: ErlRef,
+        pid: &DreamPid,
+        ref_id: DreamRef,
         object: MonitorObject,
         reason: DreamTerm,
     ) {
@@ -283,7 +305,7 @@ impl DreamConformance {
     /// messages that have arrived for every tracked process into its sink as
     /// `Observed::Message` / `Observed::Exit`.
     fn collect_mailbox_messages(&mut self) {
-        let pids: Vec<ErlPid> = self.sinks.keys().cloned().collect();
+        let pids: Vec<DreamPid> = self.sinks.values().map(|(pid, _)| pid.clone()).collect();
         for pid in pids {
             loop {
                 let msg = {
@@ -302,8 +324,8 @@ impl DreamConformance {
         }
     }
 
-    fn record(&self, pid: &ErlPid, observed: Observed) {
-        if let Some(sink) = self.sinks.get(pid) {
+    fn record(&self, pid: &DreamPid, observed: Observed) {
+        if let Some((_, sink)) = self.pid_key(pid).and_then(|key| self.sinks.get(&key)) {
             sink.lock().expect("sink poisoned").push(observed);
         }
     }
@@ -312,11 +334,11 @@ impl DreamConformance {
     /// (the Tx queues a `HostOp::Register` and the drain drops a conflict). The
     /// battery asserts these specific rejections, so the subject performs them
     /// against the authoritative table before queuing the bind.
-    fn validate_register(&self, name: &Atom, pid: &ErlPid) -> Result<(), SubjectError> {
+    fn validate_register(&self, name: &Atom, pid: &DreamPid) -> Result<(), SubjectError> {
         if name.as_str() == "undefined" {
             return Err(SubjectError::InvalidName);
         }
-        if pid.node() != self.sched.process_table().local_node() {
+        if pid.local_parts(&self.identity_domain).is_none() {
             return Err(SubjectError::NotLocal);
         }
         if !self.is_alive(pid) {
@@ -332,8 +354,20 @@ impl DreamConformance {
         Ok(())
     }
 
-    fn is_alive(&self, pid: &ErlPid) -> bool {
-        !self.dead.contains(pid) && self.sched.process_table().is_alive(pid)
+    fn is_alive(&self, pid: &DreamPid) -> bool {
+        self.pid_key(pid).is_some_and(|key| {
+            !self.dead.contains(&key) && self.sched.process_table().is_alive(pid)
+        })
+    }
+
+    /// Recover a retained local wrapper from the erly trait's projected value.
+    ///
+    /// This is an ownership lookup, not reclassification: only identities
+    /// actually allocated and retained by this harness can regain VM authority.
+    fn retained_local_pid(&self, pid: &ErlPid) -> Option<DreamPid> {
+        self.sinks
+            .values()
+            .find_map(|(retained, _)| (retained.to_erly() == *pid).then(|| retained.clone()))
     }
 
     /// Record taskless processes the production scheduler reaped while it
@@ -345,16 +379,19 @@ impl DreamConformance {
     /// it used to synthesize `Observed::Killed`. The initiating exit supplies
     /// the one reason shared by its link cascade, so reconcile only processes
     /// that were live before the operation and disappeared during the pump.
-    fn record_taskless_deaths(&mut self, live_before: &HashSet<ErlPid>, reason: EtfTerm) {
+    fn record_taskless_deaths(&mut self, live_before: &[DreamPid], reason: EtfTerm) {
         for pid in live_before {
-            if !self.dead.contains(pid) && !self.sched.process_table().is_alive(pid) {
+            let key = self
+                .pid_key(pid)
+                .expect("a tracked conformance pid belongs to this VM");
+            if !self.dead.contains(&key) && !self.sched.process_table().is_alive(pid) {
                 self.record(
                     pid,
                     Observed::Killed {
                         reason: reason.clone(),
                     },
                 );
-                self.dead.insert(pid.clone());
+                self.dead.insert(key);
             }
         }
     }
@@ -399,7 +436,8 @@ impl NodeSubstrate for DreamConformance {
         &mut self,
         options: SpawnOptions,
     ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
-        Ok(self.spawn_slot(options.trap_exit))
+        let (pid, mailbox) = self.spawn_slot(options.trap_exit);
+        Ok((pid.to_erly(), mailbox))
     }
 
     fn spawn_local_named(
@@ -426,11 +464,16 @@ impl NodeSubstrate for DreamConformance {
             .sched
             .process_table_mut()
             .register_name(name_idx, pid.clone());
-        Ok((pid, mb))
+        Ok((pid.to_erly(), mb))
     }
 
     fn terminate_local(&mut self, pid: &ErlPid) {
-        self.dead.insert(pid.clone());
+        if let Some(retained) = self.retained_local_pid(pid) {
+            let key = self
+                .pid_key(&retained)
+                .expect("a retained conformance pid belongs to this VM");
+            self.dead.insert(key);
+        }
         self.tx.terminate_local(pid);
         self.pump();
     }
@@ -480,10 +523,11 @@ impl NodeSubstrate for DreamConformance {
     fn exit(&mut self, to: ErlPid, reason: EtfTerm) -> Result<(), Self::Error> {
         let live_before = self
             .sinks
-            .keys()
+            .values()
+            .map(|(pid, _)| pid)
             .filter(|pid| self.is_alive(pid))
             .cloned()
-            .collect();
+            .collect::<Vec<_>>();
         let observed_reason = if reason == EtfTerm::Atom(Atom::known("kill")) {
             EtfTerm::Atom(Atom::known("killed"))
         } else {
@@ -496,7 +540,10 @@ impl NodeSubstrate for DreamConformance {
     }
 
     fn register(&mut self, name: Atom, pid: ErlPid) -> Result<(), Self::Error> {
-        self.validate_register(&name, &pid)?;
+        let retained = self
+            .retained_local_pid(&pid)
+            .ok_or(SubjectError::NotLocal)?;
+        self.validate_register(&name, &retained)?;
         self.tx.register(name, pid).map_err(SubjectError::Tx)?;
         self.pump();
         Ok(())
@@ -517,7 +564,7 @@ impl NodeSubstrate for DreamConformance {
             .process_table()
             .whereis_name(&self.atom_idx(name.as_str()))
         {
-            Some(RegName::Pid(p)) => Some(p),
+            Some(RegName::Pid(p)) => Some(p.to_erly()),
             _ => None,
         }
     }
@@ -527,7 +574,8 @@ impl NodeSubstrate for DreamConformance {
             // Remote pid: owning node authoritative -> reads alive.
             return true;
         }
-        self.is_alive(pid)
+        self.retained_local_pid(pid)
+            .is_some_and(|retained| self.is_alive(&retained))
     }
 
     fn is_local_pid(&self, pid: &ErlPid) -> bool {
@@ -914,10 +962,13 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // `apply_dist_events` forwards nodeup/nodedown into its mailbox. Set it
     // directly on the authoritative table -- the same state the
     // `monitor_nodes` BIF sets.
+    let dist_ac_local = subject
+        .retained_local_pid(&dist_ac)
+        .expect("spawned dist_ac retains local VM authority");
     subject
         .sched
         .process_table_mut()
-        .get_mut(&dist_ac)
+        .get_mut(&dist_ac_local)
         .expect("dist_ac live")
         .flags
         .monitor_nodes
@@ -1002,17 +1053,25 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
 // set here to distinguish a mailbox-await trap, which wakes on arrivals, from
 // a plain I/O trap, which does not.
 
-fn wake_test_scheduler() -> Scheduler {
-    Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE))
+fn named_scheduler() -> Scheduler {
+    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = scheduler.vm_identity_domain();
+    let incarnation = domain
+        .begin_distribution_incarnation()
+        .expect("fresh scheduler accepts a distribution incarnation");
+    let mut reservation = dreamvm_term::NodeIdentityReservation::select(
+        erly_symbols::NodeName::parse(NODE).expect("valid test node"),
+        0,
+    );
+    domain
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("test node activation succeeds");
+    drop(incarnation);
+    scheduler
 }
 
-fn make_ref() -> ErlRef {
-    ErlRef::new(
-        NODE.parse::<Atom>().expect("valid node atom"),
-        0,
-        &[1, 0, 0],
-    )
-    .expect("valid monitor ref")
+fn wake_test_scheduler() -> Scheduler {
+    named_scheduler()
 }
 
 #[test]
@@ -1165,7 +1224,14 @@ fn monitor_down_wakes_a_waiting_observer() {
     let observer = table.spawn(SpawnOpts::default());
     let target = table.spawn(SpawnOpts::default());
     table
-        .monitor(&observer, &target, make_ref())
+        .monitor(
+            &observer,
+            &target,
+            table
+                .identity_domain()
+                .mint_ref([1, 0, 0])
+                .expect("valid monitor ref"),
+        )
         .expect("monitor establishes");
     table.get_mut(&observer).unwrap().status = ProcessStatus::Waiting;
 

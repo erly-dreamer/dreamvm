@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use dreamvm_error::Exception;
 use dreamvm_ir::DreamModule;
-use dreamvm_term::{ReprOwned, ReprView, Term};
+use dreamvm_term::{Pid, Ref, ReprOwned, ReprView, Term};
 
 use crate::{AtomTableLowerer, ProcessBifCtx};
 
@@ -25,20 +25,13 @@ use super::runtime_module_info::{extract_prepared_code_bytes, module_info_answer
 /// this adapter owns no registry and exposes neither `ProcessBifCtx` nor the
 /// general `EnvOps` surface.
 struct RuntimeNifLoadProcess<'env, 'ctx> {
-    caller: erly_symbols::Pid,
+    caller: Pid,
     ctx: &'env mut ProcessBifCtx<'ctx>,
 }
 
-fn mint_nif_reference(local_node: &erly_symbols::Atom) -> erly_symbols::Ref {
-    let counter = dreamvm_term::next_ref_counter();
-    let words = dreamvm_term::ref_counter_words(counter);
-    erly_symbols::Ref::new(local_node.clone(), 0, &words)
-        .expect("fresh initialization ref: valid node + counter words")
-}
-
 impl dreamvm_bif_traits::NifReferenceMint for RuntimeNifLoadProcess<'_, '_> {
-    fn make_ref(&mut self) -> erly_symbols::Ref {
-        mint_nif_reference(self.ctx.table.local_node())
+    fn make_ref(&mut self) -> Ref {
+        self.ctx.table.mint_ref()
     }
 }
 
@@ -49,7 +42,7 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for RuntimeNifLoadProcess<'_, '_
 }
 
 impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
-    fn self_pid(&self) -> erly_symbols::Pid {
+    fn self_pid(&self) -> Pid {
         self.caller.clone()
     }
 
@@ -80,26 +73,29 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
             .map(|atom| atom.atom().clone())
     }
 
-    fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
-        self.ctx
-            .table
-            .canonical_local_pid(pid)
-            .map(std::borrow::Cow::into_owned)
+    fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid> {
+        self.ctx.table.resident_pid(pid)
     }
 
-    fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+    fn is_process_alive(&mut self, pid: &Pid) -> bool {
         self.ctx.table.is_alive_observed(pid)
     }
 
-    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<Pid> {
         let name = self.ctx.atom_table.existing(name.as_str())?;
         match self.ctx.table.whereis_name(&name) {
-            Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+            Some(dreamvm_process::RegName::Pid(pid)) => self.ctx.table.resident_pid(&pid),
             Some(dreamvm_process::RegName::Port(_)) | None => None,
         }
     }
 
-    fn nif_send(&mut self, target: &erly_symbols::Pid, msg: Term) -> bool {
+    fn nif_send(&mut self, target: &Pid, msg: Term) -> bool {
+        if target
+            .local_parts(self.ctx.table.identity_domain())
+            .is_none()
+        {
+            return false;
+        }
         dreamvm_bif_erlang::trace::execute_nif_send(self.ctx.table, &self.caller, target, msg)
     }
 }
@@ -110,7 +106,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
 /// optional load-callback budget. These values describe one direct call and
 /// must not be reconstructed from ambient VM state.
 pub(crate) struct CodeLoadingCaller<'a> {
-    pub(crate) pid: &'a erly_symbols::Pid,
+    pub(crate) pid: &'a Pid,
     pub(crate) direct_module: Option<&'a DreamModule>,
     pub(crate) timeslice: Option<&'a mut dyn dreamvm_resources::NativeLoadTimeslice>,
 }
@@ -686,6 +682,13 @@ pub(crate) fn dispatch_code_loading_bif(
                                 match attempt.load_callback() {
                                     Some(callback) => match caller.timeslice.as_deref_mut() {
                                         Some(timeslice) => {
+                                            if caller
+                                                .pid
+                                                .local_parts(ctx.table.identity_domain())
+                                                .is_none()
+                                            {
+                                                return false;
+                                            }
                                             let mut process = RuntimeNifLoadProcess {
                                                 caller: caller.pid.clone(),
                                                 ctx,
@@ -1014,10 +1017,7 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        charlist_to_string, load_nif_error, mint_nif_reference, module_nif_load_response,
-        nif_basename,
-    };
+    use super::{charlist_to_string, load_nif_error, module_nif_load_response, nif_basename};
     use dreamvm_code_server::ModuleNifLoadResult;
     use dreamvm_code_server::nif_interception::{FakeLoad, by_basename};
     use dreamvm_term::{ReprView, Term};
@@ -1148,13 +1148,14 @@ mod tests {
     }
 
     #[test]
-    fn initialization_reference_mint_uses_the_canonical_vm_shape() {
-        let node = erly_symbols::Atom::known("init-ref-test@localhost");
-        let first = mint_nif_reference(&node);
-        let second = mint_nif_reference(&node);
+    fn initialization_reference_mint_retains_vm_authority() {
+        let table = dreamvm_process::ProcessTable::new(std::sync::Arc::new(
+            dreamvm_atom_table::AtomTable::default(),
+        ));
+        let first = table.mint_ref();
+        let second = table.mint_ref();
 
-        assert_eq!(first.node(), &node);
-        assert_eq!(first.creation(), 0);
+        assert!(first.local_parts(table.identity_domain()).is_some());
         assert_eq!(first.ids().len(), 3);
         assert_ne!(first, second);
     }

@@ -70,6 +70,17 @@ const _: () = {
 };
 
 impl OffHeapTerm {
+    /// Certify a term constructed while an [`crate::OffHeapScope`] was active.
+    ///
+    /// VM boundary transforms use this after rebuilding an already-detached
+    /// graph. Keeping the constructor crate-private prevents ordinary callers
+    /// from bypassing [`Self::detach`].
+    #[inline]
+    pub(crate) fn from_detached(term: Term) -> Self {
+        term.debug_assert_off_heap("OffHeapTerm::from_detached");
+        Self(term)
+    }
+
     /// Detach `t` into heap-independent storage.
     ///
     /// In a debug / test build (or under `DREAMVM_GC_LEAK_POISON`) the

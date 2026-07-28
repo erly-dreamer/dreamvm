@@ -71,7 +71,9 @@ use dreamvm_sched::{
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_genserver_core::GenServerError;
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
-use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid, Ref};
+#[cfg(test)]
+use erly_symbols::Ref;
+use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid};
 
 use crate::gen_supervisor_host::{
     ChildFactory, StartedChild, StartedSupervisor, SupervisorControl,
@@ -370,15 +372,15 @@ impl From<dreamvm_atom_table::AtomTableError> for AtomInternError {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct VmScopeId(dreamvm_term::VmIdentityDomain);
 
-/// A canonical BEAM pid bound to the VM whose [`Node`] produced it.
+/// A process identity bound to the VM whose [`Node`] produced it.
 ///
-/// Independent non-distributed VMs can mint equal canonical pid values. The
-/// private VM scope prevents an off-VM caller from accidentally using one VM's
-/// pid as a local address in another. Use [`Self::pid`] when the canonical pid
-/// is needed for logging, encoding, or an in-VM protocol.
+/// Independent non-distributed VMs can mint equal canonical pid projections.
+/// The retained DREAM pid prevents an off-VM caller from accidentally using
+/// one VM's pid as a local address in another. Use [`Self::erly_pid`] only when
+/// a protocol or diagnostic explicitly needs a canonical BEAM value.
 ///
-/// Equality and hashing include both the canonical pid and the identity of
-/// that private VM scope. Clones compare equal, while equal pid values from
+/// Equality and hashing include the exact pid and the identity of that private
+/// VM scope. Clones compare equal, while equal canonical projections from
 /// independent VMs remain distinct keys in maps and sets.
 ///
 /// This is a scoped address, not an owning join handle. Dropping it does not
@@ -386,7 +388,7 @@ pub struct VmScopeId(dreamvm_term::VmIdentityDomain);
 #[derive(Clone)]
 pub struct ProcessHandle {
     node: Node,
-    pid: Pid,
+    identity: DreamPid,
 }
 
 /// A running Rust-authored supervisor and its dynamic child controls.
@@ -489,7 +491,7 @@ impl SupervisorHandle {
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         let pid = self.control.start_child(child).await?;
-        Ok(self.process.node.assume_pid_scope(pid))
+        Ok(self.process.node.scope_identity(pid))
     }
 
     /// Blocking twin of [`Self::start_child`].
@@ -504,7 +506,7 @@ impl SupervisorHandle {
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         crate::blocking::run(|| {
             let pid = self.control.start_child_blocking(child)?;
-            Ok(self.process.node.assume_pid_scope(pid))
+            Ok(self.process.node.scope_identity(pid))
         })
     }
 
@@ -541,7 +543,7 @@ impl SupervisorHandle {
     /// earlier abandons the request.
     pub async fn restart_child(&self, id: Atom) -> Result<ProcessHandle, SupervisorOperationError> {
         let pid = self.control.restart_child(id).await?;
-        Ok(self.process.node.assume_pid_scope(pid))
+        Ok(self.process.node.scope_identity(pid))
     }
 
     /// Blocking twin of [`Self::restart_child`].
@@ -556,7 +558,7 @@ impl SupervisorHandle {
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         crate::blocking::run(|| {
             let pid = self.control.restart_child_blocking(id)?;
-            Ok(self.process.node.assume_pid_scope(pid))
+            Ok(self.process.node.scope_identity(pid))
         })
     }
 
@@ -650,9 +652,12 @@ impl SupervisorHandle {
             .map(|child| SupervisorChild {
                 id: child.id,
                 status: match child.status {
-                    ChildStatus::Running(pid) => {
-                        SupervisorChildStatus::Running(self.process.node.assume_pid_scope(pid))
-                    }
+                    ChildStatus::Running(pid) => SupervisorChildStatus::Running(
+                        self.process
+                            .node
+                            .try_assume_pid_scope(pid)
+                            .expect("a reported supervisor child PID belongs to this VM"),
+                    ),
                     ChildStatus::Restarting => SupervisorChildStatus::Restarting,
                     ChildStatus::NotRunning => SupervisorChildStatus::Stopped,
                 },
@@ -674,7 +679,7 @@ impl std::ops::Deref for SupervisorHandle {
 impl std::fmt::Debug for SupervisorHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("SupervisorHandle")
-            .field(&self.process.pid)
+            .field(&self.process.identity)
             .finish()
     }
 }
@@ -694,14 +699,19 @@ pub enum IntrospectionError {
 }
 
 impl ProcessHandle {
-    /// Borrow the canonical BEAM pid carried by this handle.
-    pub fn pid(&self) -> &Pid {
-        &self.pid
+    /// Borrow this handle's provenance-preserving process identity.
+    pub fn pid(&self) -> &DreamPid {
+        &self.identity
     }
 
-    /// Consume the handle and return its canonical BEAM pid.
-    pub fn into_pid(self) -> Pid {
-        self.pid
+    /// Project the current canonical BEAM pid for a protocol or diagnostic.
+    pub fn erly_pid(&self) -> Pid {
+        self.identity.to_erly()
+    }
+
+    /// Consume this handle and project its current canonical BEAM pid.
+    pub fn into_erly_pid(self) -> Pid {
+        self.identity.to_erly()
     }
 
     /// Read this process's current BEAM-visible state.
@@ -717,7 +727,7 @@ impl ProcessHandle {
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
         self.node
             .query
-            .process_summary(&self.pid)
+            .process_summary(&self.identity)
             .await
             .map_err(|_| IntrospectionError::VmStopped)
     }
@@ -734,7 +744,7 @@ impl ProcessHandle {
         crate::blocking::run(|| {
             self.node
                 .query
-                .process_summary_blocking(&self.pid)
+                .process_summary_blocking(&self.identity)
                 .map_err(|_| IntrospectionError::VmStopped)
         })
     }
@@ -756,7 +766,7 @@ impl ProcessHandle {
         let mut cancellation = eval.cancel_on_drop(alias.clone());
         let (sender, rx) = monitored_completion_channel();
         if eval
-            .request_wait(alias, sender, self.pid.clone())
+            .request_wait(alias, sender, self.identity.clone())
             .await
             .is_err()
         {
@@ -810,7 +820,7 @@ impl ProcessHandle {
             let mut cancellation = eval.cancel_on_drop(alias.clone());
             let (sender, rx) = blocking_monitored_completion_channel();
             if eval
-                .request_wait_blocking(alias, sender, self.pid.clone())
+                .request_wait_blocking(alias, sender, self.identity.clone())
                 .is_err()
             {
                 cancellation.disarm();
@@ -851,7 +861,7 @@ impl ProcessHandle {
             let alias = eval.mint_alias();
             let mut cancellation = eval.cancel_on_drop(alias.clone());
             let (sender, rx) = blocking_monitored_completion_channel();
-            match deadline.run(eval.request_wait(alias, sender, self.pid.clone())) {
+            match deadline.run(eval.request_wait(alias, sender, self.identity.clone())) {
                 Some(Ok(())) => {}
                 Some(Err(_stopped)) => {
                     cancellation.disarm();
@@ -953,24 +963,28 @@ impl ProcessHandle {
         self.node.vm_scope_id() == node.vm_scope_id()
     }
 
-    pub(crate) fn into_link_parent_pid(self, scope: &VmScopeId) -> Result<Pid, SpawnError> {
+    pub(crate) fn into_link_parent_pid(self, scope: &VmScopeId) -> Result<DreamPid, SpawnError> {
         if &self.node.vm_scope_id() == scope {
-            Ok(self.pid)
+            Ok(self.identity)
         } else {
-            Err(SpawnError::ForeignProcessHandle { pid: self.pid })
+            Err(SpawnError::ForeignProcessHandle {
+                pid: self.identity.to_erly(),
+            })
         }
     }
 }
 
 impl std::fmt::Debug for ProcessHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ProcessHandle").field(&self.pid).finish()
+        f.debug_tuple("ProcessHandle")
+            .field(&self.identity)
+            .finish()
     }
 }
 
 impl PartialEq for ProcessHandle {
     fn eq(&self, other: &Self) -> bool {
-        self.pid == other.pid && self.belongs_to(&other.node)
+        self.identity == other.identity && self.belongs_to(&other.node)
     }
 }
 
@@ -978,14 +992,14 @@ impl Eq for ProcessHandle {}
 
 impl std::hash::Hash for ProcessHandle {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.pid.hash(state);
+        self.identity.hash(state);
         self.node.hash(state);
     }
 }
 
 impl Encode for ProcessHandle {
     fn encode(&self, builder: &mut TermBuilder) {
-        self.pid.encode(builder);
+        self.identity.encode(builder);
     }
 }
 
@@ -1379,17 +1393,30 @@ impl Node {
         })
     }
 
-    /// Assert that this node is the routing scope for a canonical pid.
+    /// Bind a canonical pid to this node's routing scope.
     ///
-    /// This does not look up the pid or check whether its process is local,
-    /// alive, or reachable. It is an explicit assertion that calls and sends to
-    /// this raw pid should be routed through this `Node`. Spawn APIs return an
+    /// This does not look up the pid or check whether its process is alive or
+    /// reachable. It explicitly imports the raw pid into this node's identity
+    /// domain so calls and sends are routed through this `Node`. Spawn APIs return an
     /// already-scoped [`ProcessHandle`], so ordinary code does not need this
     /// method.
-    pub fn assume_pid_scope(&self, pid: Pid) -> ProcessHandle {
+    ///
+    /// A pid on another node imports as an external identity. A canonical pid
+    /// that names this node's current incarnation must satisfy the VM's local
+    /// identity bounds; invalid current-local fields return an explicit
+    /// classification error instead of being silently downgraded to external.
+    pub fn try_assume_pid_scope(
+        &self,
+        pid: Pid,
+    ) -> Result<ProcessHandle, dreamvm_term::IdentityClassificationError> {
+        let identity = self.eval.vm_identity_domain().classify_pid(pid, None)?;
+        Ok(self.scope_identity(identity))
+    }
+
+    pub(crate) fn scope_identity(&self, identity: DreamPid) -> ProcessHandle {
         ProcessHandle {
             node: self.clone(),
-            pid,
+            identity,
         }
     }
 
@@ -1418,7 +1445,7 @@ impl Node {
     ) -> Result<(), DetachedReplyError> {
         let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
             .map_err(DetachedReplyError::Scope)?;
-        let dest = reply_target_to_send_dest(target, self.eval.node(), &self.name());
+        let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
         self.eval
             .send(dest, OffHeapTerm::detach(&msg))
             .await
@@ -1440,7 +1467,7 @@ impl Node {
         crate::blocking::run(|| {
             let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
                 .map_err(DetachedReplyError::Scope)?;
-            let dest = reply_target_to_send_dest(target, self.eval.node(), &self.name());
+            let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
             self.eval
                 .send_blocking(dest, msg)
                 .map_err(|_| DetachedReplyError::VmStopped)
@@ -2451,14 +2478,13 @@ impl Node {
                 if !handle.belongs_to(self) {
                     return Err(ResolveDestError::Destination(
                         NodeDestError::ForeignProcessHandle {
-                            pid: handle.into_pid(),
+                            pid: handle.into_erly_pid(),
                         },
                     ));
                 }
                 Ok(pid_to_send_dest(
-                    handle.into_pid(),
-                    self.eval.node(),
-                    &self.name(),
+                    handle.identity,
+                    self.eval.vm_identity_domain(),
                 ))
             }
             NodeDestRepr::LocalName(name) => Ok(SendDest::LocalName(name)),
@@ -2466,7 +2492,7 @@ impl Node {
             NodeDestRepr::NameOnNode(name, node) => Ok(name_to_send_dest(
                 name,
                 node,
-                self.eval.node(),
+                &self.eval.node(),
                 &self.name(),
             )),
             #[cfg(feature = "beam")]
@@ -2489,14 +2515,13 @@ impl Node {
                 if !handle.belongs_to(self) {
                     return Err(ResolveDestError::Destination(
                         NodeDestError::ForeignProcessHandle {
-                            pid: handle.into_pid(),
+                            pid: handle.into_erly_pid(),
                         },
                     ));
                 }
                 Ok(pid_to_send_dest(
-                    handle.into_pid(),
-                    self.eval.node(),
-                    &self.name(),
+                    handle.identity,
+                    self.eval.vm_identity_domain(),
                 ))
             }
             NodeDestRepr::LocalName(name) => Ok(SendDest::LocalName(name)),
@@ -2504,7 +2529,7 @@ impl Node {
             NodeDestRepr::NameOnNode(name, node) => Ok(name_to_send_dest(
                 name,
                 node,
-                self.eval.node(),
+                &self.eval.node(),
                 &self.name(),
             )),
             #[cfg(feature = "beam")]
@@ -2547,9 +2572,8 @@ impl Node {
             })?;
         match outcome.view() {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(
-                pid.inner().clone(),
-                self.eval.node(),
-                &self.name(),
+                pid.clone(),
+                self.eval.vm_identity_domain(),
             )),
             _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
                 module: registry,
@@ -2587,9 +2611,8 @@ impl Node {
             })?;
         match outcome.view() {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(
-                pid.inner().clone(),
-                self.eval.node(),
-                &self.name(),
+                pid.clone(),
+                self.eval.vm_identity_domain(),
             )),
             _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
                 module: registry,
@@ -2621,7 +2644,7 @@ impl Node {
         let lease = self.run_spawn_factory(factory).await?;
         let started = started_rx.await.map_err(|_| SpawnError::InitInterrupted)?;
         let lease = self.await_service_initialization(lease, started).await?;
-        Ok(self.assume_pid_scope(lease.claim()))
+        Ok(self.scope_identity(lease.claim()))
     }
 
     /// Blocking twin of [`Self::spawn_service`].
@@ -2645,7 +2668,7 @@ impl Node {
             let lease = self.run_spawn_factory_blocking(factory)?;
             let started = started_rx.recv().map_err(|_| SpawnError::InitInterrupted)?;
             let lease = self.await_service_initialization_blocking(lease, started)?;
-            Ok(self.assume_pid_scope(lease.claim()))
+            Ok(self.scope_identity(lease.claim()))
         })
     }
 
@@ -2666,7 +2689,7 @@ impl Node {
             start.start(scheduler, &tokio::runtime::Handle::current())
         });
         let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.assume_pid_scope(lease.claim()))
+        Ok(self.scope_identity(lease.claim()))
     }
 
     /// Blocking twin of [`Self::spawn_service_once`].
@@ -2684,7 +2707,7 @@ impl Node {
                 start.start(scheduler, &tokio::runtime::Handle::current())
             });
             let lease = self.run_spawn_factory_blocking(factory)?;
-            Ok(self.assume_pid_scope(lease.claim()))
+            Ok(self.scope_identity(lease.claim()))
         })
     }
 
@@ -2863,7 +2886,7 @@ impl Node {
             .map_err(|source| SpecError::StartFailed { source })?;
         debug_assert_eq!(&pid, lease.pid());
         Ok(SupervisorHandle {
-            process: self.assume_pid_scope(lease.claim()),
+            process: self.scope_identity(lease.claim()),
             control: control.expect("SupervisorSpec starts install dynamic child control"),
         })
     }
@@ -2881,7 +2904,7 @@ impl Node {
         crate::blocking::run(|| {
             self.spawn_supervisor_leased_blocking(spec)
                 .map(|(lease, control)| SupervisorHandle {
-                    process: self.assume_pid_scope(lease.claim()),
+                    process: self.scope_identity(lease.claim()),
                     control,
                 })
         })
@@ -2963,7 +2986,7 @@ impl Node {
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnError> {
         let lease = H::spawn_leased(self, spec).await?;
-        Ok(self.assume_pid_scope(lease.claim()))
+        Ok(self.scope_identity(lease.claim()))
     }
 
     /// Blocking twin of [`Self::spawn_process`].
@@ -2977,7 +3000,7 @@ impl Node {
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
-            H::spawn_leased_blocking(self, spec).map(|lease| self.assume_pid_scope(lease.claim()))
+            H::spawn_leased_blocking(self, spec).map(|lease| self.scope_identity(lease.claim()))
         })
     }
 
@@ -3254,13 +3277,12 @@ impl ProcessHome for home::Fiber {
 /// Lower the two reply-capability target forms to the scheduler's routing type.
 fn reply_target_to_send_dest(
     target: ReplyTarget,
-    internal_node: &Atom,
-    live_node: &NodeName,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
 ) -> SendDest {
     match target {
-        ReplyTarget::Pid(pid) => pid_to_send_dest(pid, internal_node, live_node),
+        ReplyTarget::Pid(pid) => pid_to_send_dest(pid, identity_domain),
         ReplyTarget::Alias(alias) => {
-            if is_local_node_atom(alias.node(), internal_node, live_node) {
+            if alias.local_parts(identity_domain).is_some() {
                 SendDest::LocalAliasRef { alias_ref: alias }
             } else {
                 SendDest::AliasRef { alias_ref: alias }
@@ -3699,14 +3721,9 @@ impl std::error::Error for SendError {
     }
 }
 
-/// Whether an atom names this VM through its internal or live public identity.
-fn is_local_node_atom(node: &Atom, internal_node: &Atom, live_node: &NodeName) -> bool {
-    node == internal_node || node.as_str() == live_node.as_str()
-}
-
 /// Classify a pid for the local mailbox or distribution path.
-fn pid_to_send_dest(pid: Pid, internal_node: &Atom, live_node: &NodeName) -> SendDest {
-    if is_local_node_atom(pid.node(), internal_node, live_node) {
+fn pid_to_send_dest(pid: DreamPid, identity_domain: &dreamvm_term::VmIdentityDomain) -> SendDest {
+    if pid.local_parts(identity_domain).is_some() {
         SendDest::LocalPid(pid)
     } else {
         SendDest::RemotePid(pid)
@@ -3733,13 +3750,13 @@ fn name_to_send_dest(
 /// envelope once for its hop to the scheduler thread. `From` is the synthetic
 /// off-VM caller pid; the `[alias | Ref]` tag carries the reply route (the same
 /// `Ref` the caller registered as a channel alias).
-fn build_gen_call_envelope(caller: &Pid, alias: &Ref, req: Term) -> Term {
+fn build_gen_call_envelope(caller: &DreamPid, alias: &DreamRef, req: Term) -> Term {
     let gen_call = Term::atom_indexed(AtomIndex::pack(Atom::known("$gen_call"), 0, 0));
     let alias_tag = Term::cons(
         Term::atom_indexed(AtomIndex::pack(Atom::known("alias"), 0, 0)),
-        Term::reference(DreamRef::new(alias.clone())),
+        Term::reference(alias.clone()),
     );
-    let from = Term::tuple(vec![Term::pid(DreamPid::new(caller.clone())), alias_tag]);
+    let from = Term::tuple(vec![Term::pid(caller.clone()), alias_tag]);
     Term::tuple(vec![gen_call, from, req])
 }
 
@@ -4195,22 +4212,16 @@ mod destination_tests {
 
     #[test]
     fn pid_destination_uses_locality() {
-        let internal_node = atom("nonode@nohost");
-        let live_node = NodeName::parse("dream@127.0.0.1").expect("valid local node");
-        let internal = pid(internal_node.as_str(), 1);
-        let public = pid(live_node.as_str(), 2);
-        let remote = pid("peer@127.0.0.1", 2);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let local = domain.mint_pid(1, 0).expect("valid local pid");
+        let remote = DreamPid::external(pid("peer@127.0.0.1", 2));
 
         assert_eq!(
-            pid_to_send_dest(internal.clone(), &internal_node, &live_node),
-            SendDest::LocalPid(internal)
+            pid_to_send_dest(local.clone(), &domain),
+            SendDest::LocalPid(local)
         );
         assert_eq!(
-            pid_to_send_dest(public.clone(), &internal_node, &live_node),
-            SendDest::LocalPid(public)
-        );
-        assert_eq!(
-            pid_to_send_dest(remote.clone(), &internal_node, &live_node),
+            pid_to_send_dest(remote.clone(), &domain),
             SendDest::RemotePid(remote)
         );
     }
@@ -4252,39 +4263,21 @@ mod destination_tests {
     }
 
     #[test]
-    fn reply_destination_uses_both_local_identities() {
-        let internal_node = atom("nonode@nohost");
-        let live_node = NodeName::parse("dream@127.0.0.1").expect("valid local node");
-        let internal_alias = Ref::new(internal_node.clone(), 0, &[1]).expect("valid ref");
-        let public_alias = Ref::new(atom(live_node.as_str()), 1, &[2]).expect("valid ref");
-        let remote_alias = Ref::new(atom("peer@127.0.0.1"), 1, &[3]).expect("valid ref");
+    fn reply_destination_uses_exact_vm_identity() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let local_alias = domain.mint_ref([1, 0, 0]).expect("valid local ref");
+        let remote_alias = DreamRef::external(
+            Ref::new(atom("peer@127.0.0.1"), 1, &[3]).expect("valid remote ref"),
+        );
 
         assert_eq!(
-            reply_target_to_send_dest(
-                ReplyTarget::Alias(internal_alias.clone()),
-                &internal_node,
-                &live_node,
-            ),
+            reply_target_to_send_dest(ReplyTarget::Alias(local_alias.clone()), &domain,),
             SendDest::LocalAliasRef {
-                alias_ref: internal_alias,
+                alias_ref: local_alias,
             }
         );
         assert_eq!(
-            reply_target_to_send_dest(
-                ReplyTarget::Alias(public_alias.clone()),
-                &internal_node,
-                &live_node,
-            ),
-            SendDest::LocalAliasRef {
-                alias_ref: public_alias,
-            }
-        );
-        assert_eq!(
-            reply_target_to_send_dest(
-                ReplyTarget::Alias(remote_alias.clone()),
-                &internal_node,
-                &live_node,
-            ),
+            reply_target_to_send_dest(ReplyTarget::Alias(remote_alias.clone()), &domain,),
             SendDest::AliasRef {
                 alias_ref: remote_alias,
             }
@@ -4306,22 +4299,23 @@ mod detached_reply_tests {
         Node,
         tokio::sync::mpsc::Sender<HostOp>,
         tokio::sync::mpsc::Receiver<HostOp>,
+        VmIdentityDomain,
         ReplyScope,
-        Pid,
+        DreamPid,
     ) {
         let node_name = Atom::known("reply_test@localhost");
-        let caller = Pid::new(node_name.clone(), 1, 0, 0);
-        let target = Pid::new(node_name.clone(), 2, 0, 0);
         let domain = VmIdentityDomain::new();
         let incarnation = domain.begin_distribution_incarnation().unwrap();
         let mut reservation = NodeIdentityReservation::select(
             erly_symbols::NodeName::parse(node_name.as_str()).expect("valid node name"),
-            caller.creation(),
+            0,
         );
         domain
             .activate_distribution(&incarnation, &mut reservation)
             .unwrap();
         drop(incarnation);
+        let caller = domain.mint_pid(1, 0).expect("valid local caller");
+        let target = domain.mint_pid(2, 0).expect("valid local target");
         let scope = ReplyScope::from_domain(domain.clone());
         let (ingress, ingress_rx) = tokio::sync::mpsc::channel(1);
         let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();
@@ -4329,7 +4323,7 @@ mod detached_reply_tests {
             ingress.clone(),
             cleanup,
             EvalPending::default(),
-            LiveNodeIdentity::from_domain(domain),
+            LiveNodeIdentity::from_domain(domain.clone()),
             caller,
             Arc::new(tokio::sync::Notify::new()),
             scope.clone(),
@@ -4343,15 +4337,19 @@ mod detached_reply_tests {
             Arc::new(AtomTable::default()),
             ThreadTierPool::new(1),
         );
-        (node, ingress, ingress_rx, scope, target)
+        (node, ingress, ingress_rx, domain, scope, target)
     }
 
-    fn reply_to(scope: Option<&ReplyScope>, target: &Pid, tag: u32) -> ReplyTo {
-        let reference = Ref::new(target.node().clone(), 0, &[tag]).expect("valid reply ref");
-        let from = Term::tuple2(
-            Term::pid(DreamPid::new(target.clone())),
-            Term::reference(DreamRef::new(reference)),
-        );
+    fn reply_to(
+        scope: Option<&ReplyScope>,
+        identity_domain: &VmIdentityDomain,
+        target: &DreamPid,
+        tag: u32,
+    ) -> ReplyTo {
+        let reference = identity_domain
+            .mint_ref([tag, 0, 0])
+            .expect("valid reply ref");
+        let from = Term::tuple2(Term::pid(target.clone()), Term::reference(reference));
         let envelope = Term::tuple3(Term::atom(Atom::known("$gen_call")), from, Term::int(0));
         let delivery = match scope {
             Some(scope) => {
@@ -4376,8 +4374,8 @@ mod detached_reply_tests {
             .expect("one-slot ingress accepts filler");
     }
 
-    fn assert_reply_op(op: HostOp, target: &Pid, value: i64) {
-        let HostOp::Send { dest, msg, .. } = op else {
+    fn assert_reply_op(op: HostOp, target: &DreamPid, value: i64) {
+        let HostOp::OffVmSend { dest, msg, .. } = op else {
             panic!("expected reply send op, got {op:?}");
         };
         assert_eq!(dest, SendDest::LocalPid(target.clone()));
@@ -4391,9 +4389,9 @@ mod detached_reply_tests {
 
     #[tokio::test]
     async fn async_reply_waits_for_ingress_capacity() {
-        let (node, ingress, mut ingress_rx, scope, target) = fixture();
+        let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
         fill_ingress(&ingress);
-        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &target, 1), 42_i64));
+        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &domain, &target, 1), 42_i64));
 
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut reply)
@@ -4415,9 +4413,9 @@ mod detached_reply_tests {
 
     #[tokio::test]
     async fn cancelling_reply_before_ingress_acceptance_does_not_queue_it() {
-        let (node, ingress, mut ingress_rx, scope, target) = fixture();
+        let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
         fill_ingress(&ingress);
-        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &target, 2), 42_i64));
+        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &domain, &target, 2), 42_i64));
 
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut reply)
@@ -4439,33 +4437,34 @@ mod detached_reply_tests {
 
     #[tokio::test]
     async fn reply_scope_and_stopped_vm_failures_remain_typed() {
-        let (node, _ingress, ingress_rx, scope, target) = fixture();
-        let foreign = ReplyScope::new();
+        let (node, _ingress, ingress_rx, domain, scope, target) = fixture();
+        let foreign = ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new());
         assert!(matches!(
-            node.reply(reply_to(Some(&foreign), &target, 3), 1_i64)
+            node.reply(reply_to(Some(&foreign), &domain, &target, 3), 1_i64,)
                 .await,
             Err(DetachedReplyError::Scope(ReplyScopeError::ForeignVm))
         ));
         assert!(matches!(
-            node.reply(reply_to(None, &target, 4), 1_i64).await,
+            node.reply(reply_to(None, &domain, &target, 4), 1_i64).await,
             Err(DetachedReplyError::Scope(ReplyScopeError::Unbound))
         ));
 
         drop(ingress_rx);
         assert!(matches!(
-            node.reply(reply_to(Some(&scope), &target, 5), 1_i64).await,
+            node.reply(reply_to(Some(&scope), &domain, &target, 5), 1_i64,)
+                .await,
             Err(DetachedReplyError::VmStopped)
         ));
     }
 
     #[test]
     fn blocking_reply_waits_for_capacity_and_uses_the_same_route() {
-        let (node, ingress, mut ingress_rx, scope, target) = fixture();
+        let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
         fill_ingress(&ingress);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let expected = target.clone();
         std::thread::spawn(move || {
-            let result = node.reply_blocking(reply_to(Some(&scope), &expected, 6), 42_i64);
+            let result = node.reply_blocking(reply_to(Some(&scope), &domain, &expected, 6), 42_i64);
             result_tx.send(result).expect("report blocking result");
         });
 
@@ -4493,20 +4492,21 @@ mod detached_reply_tests {
 
     #[test]
     fn blocking_reply_rejects_current_thread_runtime_and_fiber_context() {
-        let (node, _ingress, _ingress_rx, scope, target) = fixture();
+        let (node, _ingress, _ingress_rx, domain, scope, target) = fixture();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("current-thread runtime");
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime
-                .block_on(async { node.reply_blocking(reply_to(Some(&scope), &target, 7), 1_i64) })
+            runtime.block_on(async {
+                node.reply_blocking(reply_to(Some(&scope), &domain, &target, 7), 1_i64)
+            })
         }));
         assert!(outcome.is_err(), "current-thread Tokio must not block");
 
         dreamvm_fiber::channel::install_scoped(dreamvm_fiber::Resume::Start, scope.clone());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            node.reply_blocking(reply_to(Some(&scope), &target, 8), 1_i64)
+            node.reply_blocking(reply_to(Some(&scope), &domain, &target, 8), 1_i64)
         }));
         dreamvm_fiber::channel::take_down();
         assert!(

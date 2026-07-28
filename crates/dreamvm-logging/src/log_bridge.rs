@@ -81,7 +81,7 @@ fn current_vm_context() -> Option<VmLogContext> {
     if let Some(pid) = dreamvm_resources::async_bif::current_pid() {
         meta.push((
             "pid".to_owned(),
-            format!("<0.{}.{}>", pid.inner().id(), pid.inner().serial()),
+            format!("<0.{}.{}>", pid.id(), pid.serial()),
         ));
     }
     Some(VmLogContext { backend, meta })
@@ -336,10 +336,10 @@ mod tests {
             Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
         );
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(
-            erly_symbols::Pid::new(node, 42, 3, 0),
-        ));
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        dreamvm_resources::async_bif::set_current_pid(
+            domain.mint_pid(42, 3).expect("valid local test pid"),
+        );
 
         let bridge = DreamLogBridge::for_current_vm();
         let args = format_args!("slot-owned record");

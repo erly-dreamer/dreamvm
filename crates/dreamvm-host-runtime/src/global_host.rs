@@ -29,7 +29,7 @@ use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SubstrateQu
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_global_host_core::GlobalHost;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate};
@@ -101,7 +101,7 @@ impl SupervisedGlobalHost {
     /// dead-pid-frees-the-name `where/1` semantics). Production callers should
     /// pass the query sender.
     pub fn start(
-        supervisor_pid: ErlPid,
+        supervisor_pid: DreamPid,
         inbound: GlobalHostInbound,
         wiring: SubstrateWiring,
         runtime: &Handle,
@@ -181,7 +181,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
 pub fn install_global_host(
     sched: &mut Scheduler,
     runtime: &Handle,
-) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
+) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedGlobalHost::new();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;

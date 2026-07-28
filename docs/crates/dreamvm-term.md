@@ -101,15 +101,19 @@ index. Its packed fields are an implementation aid, not an equality key. An
 index that does not fit the packed representation is an invariant violation
 and is rejected at construction instead of being truncated.
 
-`Pid`, `Port`, and `Ref` are transparent wrappers over their `erly-symbols`
-counterparts, with private fields and explicit conversions. This creates two
-deliberate API shapes, not two identities: term constructors and projections
-use the wrapper, while process-table and scheduler APIs use the canonical
-`erly_symbols` value directly. `NodeName` is re-exported directly.
+`Pid`, `Port`, and `Ref` are private Internal/External wrappers around the one
+canonical `erly-symbols` value. Internal values retain their
+`VmIdentityDomain` plus compact numeric fields; External values retain the
+complete canonical value and its exact node-incarnation lease. Runtime
+routing validates the wrapper's domain and derives a typed local key before
+any canonical projection. Wire, display, and observability boundaries project
+back to `erly_symbols`. `NodeName` is re-exported directly.
 
 Atoms are immediate words backed by the process-wide immutable atom registry.
-Pids, ports, and references are boxed because their canonical node and creation
-data must remain available without consulting a VM-specific lookup table.
+Pids, ports, and references are boxed. Their private wrappers fit the guarded
+48-byte boxed payload without a second allocation; retained Internal values
+resolve node and creation from their domain, while External values keep those
+fields explicitly.
 
 `VmIdentityDomain` is the ADR 0040 construction nucleus. Independent domains
 remain distinct even when both currently report `nonode@nohost`/creation `0`;
@@ -148,10 +152,22 @@ runtime owner terminalizes the domain and leaves its last complete snapshot
 readable through retained handles. A standalone node owns the same kind of
 token when it is not attached to a scheduler-backed VM. The canonical
 non-distributed projection is cached, so the lock-free read path does not parse
-or allocate `nonode@nohost` per observation. Pid/port/ref
-provenance, exact-current classification, routing, and codec normalization
-remain later ADR 0040 slices. The lifecycle and collision registry do not
-change `Term` or boxed-payload layout.
+or allocate `nonode@nohost` per observation. VM-bound ETF and generic
+conversions classify only an exact current node/creation as Internal; stale
+and foreign values remain External. Cloning, detaching, copying, and mailbox
+staging preserve provenance, and known-source cross-VM transfer externalizes
+without reclassifying the result as destination-local.
+
+OTP textual local references have a narrower shape than portable ETF
+references. `classify_local_text_ref` accepts exactly three or five numeric
+words, checks the 18-bit first word and the fixed ordinary-scheduler total,
+and applies OTP's five-word pid-before-magic precedence. The separate
+materializer preserves marker-bearing ordinary fallback after a missing magic
+payload without weakening the general reference constructors. Its input is an
+opaque value that only the classifier can construct, so callers cannot bypass
+those checks by assembling a materializer variant directly. The BIF layer owns
+text parsing and future resource lookup; this crate owns only the validated
+Internal identity.
 
 Both ordinary and magic references project through the reference variant.
 Legacy `ResourceRef` values keep a separate representation because they have
@@ -360,8 +376,9 @@ All forms preserve the full counter and the ordinary three-word encoded length.
 Pinned OTP 29.0.1's 64-bit source cycles only at mathematical exhaustion;
 DREAM deliberately refuses that final reuse because retained terms and weak
 magic-resource recovery require an identity never to alias a prior allocation.
-ADR 0040 will move source ownership into each VM domain when references gain
-explicit Internal provenance; the non-reuse contract remains unchanged.
+ADR 0040's Internal wrapper now stamps every locally materialized reference
+with its exact VM domain; the numeric source remains shared and non-wrapping
+so co-resident VMs cannot accidentally mint the same canonical identity.
 
 Miri checks the unsafe allocation kernels:
 

@@ -39,7 +39,14 @@ use dreamvm_node_substrate::{
 };
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
+use erly_symbols::Atom;
 
 /// A module whose single 0-arity function parks forever in `receive` -- a
 /// genuine live table entry with a mailbox, never consuming. Mirrors the
@@ -79,7 +86,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 }
 
 /// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -111,18 +118,19 @@ fn quiescence_follows_an_effect_across_migration_and_an_offline_prior_owner() {
     const SOURCE: usize = 0;
     const PRIOR_OWNER: usize = 1;
 
-    let placement: Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>> =
+    let placement: Arc<std::sync::Mutex<std::collections::HashMap<LocalPidKey, usize>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         2,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&SOURCE)
         }),
     );
@@ -135,8 +143,14 @@ fn quiescence_follows_an_effect_across_migration_and_an_offline_prior_owner() {
     let target = spawn_parked_receiver(&mut schedulers[PRIOR_OWNER], "fence_target");
     {
         let mut placement = placement.lock().expect("placement poisoned");
-        placement.insert(source.clone(), SOURCE);
-        placement.insert(target.clone(), PRIOR_OWNER);
+        placement.insert(
+            local_pid_key(&source, schedulers[SOURCE].vm_identity_domain()),
+            SOURCE,
+        );
+        placement.insert(
+            local_pid_key(&target, schedulers[PRIOR_OWNER].vm_identity_domain()),
+            PRIOR_OWNER,
+        );
     }
 
     schedulers[SOURCE]
@@ -173,7 +187,7 @@ fn quiescence_follows_an_effect_across_migration_and_an_offline_prior_owner() {
     schedulers[PRIOR_OWNER]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(target.clone()),
+            pid: target.clone(),
             requester_home: SOURCE,
         });
     drain(&mut schedulers[PRIOR_OWNER]);
@@ -223,19 +237,20 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
     // id % N resolver would not match actual placement; the explicit resolver
     // reflects where we seed (and the M1 override wrapper, installed by
     // build_with_home_of, consults the migration override on top of this).
-    let placement: Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>> =
+    let placement: Arc<std::sync::Mutex<std::collections::HashMap<LocalPidKey, usize>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -243,16 +258,15 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
 
     // Seed the migrating process P on the victim, parked with an empty mailbox.
     let p = spawn_parked_receiver(&mut scheds[VICTIM], "p");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(p.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&p, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
 
-    // Build a node-local node atom for constructing the link partner + monitor.
-    let node = scheds[VICTIM].process_table().local_node().clone();
-    let linked_partner = ErlPid::new(node.clone(), 9_999, 0, 0);
-    let watcher = ErlPid::new(node.clone(), 8_888, 0, 0);
-    let mref = ErlRef::new(node, 0, &[7, 0, 0]).expect("valid ref");
+    let domain = scheds[VICTIM].vm_identity_domain();
+    let linked_partner = domain.mint_pid(9_999, 0).expect("valid linked partner pid");
+    let watcher = domain.mint_pid(8_888, 0).expect("valid watcher pid");
+    let mref = domain.mint_ref([7, 0, 0]).expect("valid monitor reference");
 
     // Pre-seed P's lifecycle state ON THE VICTIM: a non-empty mailbox, a link,
     // and an inbound monitor. All three live IN the Process record, so the test
@@ -277,7 +291,7 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(p.clone()),
+            pid: p.clone(),
             requester_home: THIEF,
         });
 
@@ -310,7 +324,7 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
     scheds[VICTIM]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
-            target: DreamPid::new(p.clone()),
+            target: p.clone(),
             msg: dreamvm_term::OffHeapTerm::detach(&Term::from(3i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
@@ -400,10 +414,10 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
     // local to VICTIM, missed its table record, and reported noproc even though
     // P was alive on THIEF.
     let linker = spawn_parked_receiver(&mut scheds[VICTIM], "migrated_linker");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(linker.clone(), VICTIM);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&linker, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
     let (ack, rx) = ProcessEffectAck::channel();
     scheds[VICTIM]
         .host_op_sender()

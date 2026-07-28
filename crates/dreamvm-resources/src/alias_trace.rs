@@ -41,7 +41,7 @@ mod on {
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
-    use erly_symbols::Ref as ErlRef;
+    use dreamvm_term::{LocalRefIdentityKey, Ref as DreamRef};
 
     /// Master gate. `false` until [`init_from_env`] sees `DREAM_ALIAS_TRACE`.
     static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -141,12 +141,12 @@ mod on {
         }
     }
 
-    /// Timeline map keyed by ref. The map is only touched while [`enabled`]; an
-    /// in-flight ref accumulates events until consume, which prunes it (bounding
-    /// memory to concurrently-in-flight replies).
+    /// Timeline map keyed by stable local identity. The map is only touched
+    /// while [`enabled`]; an in-flight ref accumulates events until consume,
+    /// which prunes it (bounding memory to concurrently-in-flight replies).
     struct State {
         epoch: Instant,
-        timelines: Mutex<std::collections::HashMap<ErlRef, Vec<Event>>>,
+        timelines: Mutex<std::collections::HashMap<LocalRefIdentityKey, Vec<Event>>>,
     }
 
     static STATE: OnceLock<State> = OnceLock::new();
@@ -199,16 +199,19 @@ mod on {
         }
     }
 
-    fn push_event(alias: &ErlRef, ev: Event) {
+    fn push_event(alias: &DreamRef, ev: Event) {
+        let Some(key) = alias.exact_local_identity_key() else {
+            return;
+        };
         let mut map = state().timelines.lock().expect("alias_trace map poisoned");
-        map.entry(alias.clone()).or_default().push(ev);
+        map.entry(key).or_default().push(ev);
     }
 
     /// The sender-side STAGE: an alias-tagged reply is routed to its owner. `home`
     /// is the wake-target scheduler index for the cross-scheduler producer path, or
     /// `-1` for a resident direct push. `detail` distinguishes the routing arm.
     pub fn record_stage(
-        alias: &ErlRef,
+        alias: &DreamRef,
         sched: u32,
         owner_status: &'static str,
         home: i64,
@@ -234,7 +237,7 @@ mod on {
     /// mailbox at `slot`, with the scan floor at `save_ptr` and `mailbox_len` entries
     /// after the fold.
     pub fn record_convert(
-        alias: &ErlRef,
+        alias: &DreamRef,
         sched: u32,
         save_ptr: usize,
         slot: usize,
@@ -261,10 +264,13 @@ mod on {
     /// creates a new entry) so a captured orphan shows whether -- and WHEN, relative
     /// to convert -- the alias was deactivated. `was_active` distinguishes a real
     /// deactivation from a no-op remove. Non-terminal.
-    pub fn record_deactivate(alias: &ErlRef, was_active: bool) {
+    pub fn record_deactivate(alias: &DreamRef, was_active: bool) {
+        let Some(key) = alias.exact_local_identity_key() else {
+            return;
+        };
         let at = now_us();
         let mut map = state().timelines.lock().expect("alias_trace map poisoned");
-        if let Some(v) = map.get_mut(alias) {
+        if let Some(v) = map.get_mut(&key) {
             v.push(Event {
                 at_us: at,
                 kind: "deactiv",
@@ -282,10 +288,13 @@ mod on {
     /// A monitor DOWN drained for this ref (`Signal::Down`). Appended to an
     /// in-flight ref's timeline ONLY. Shows whether the caller's gen:call took the
     /// DOWN branch (OTP deactivates a `{alias,demonitor}` alias on the DOWN).
-    pub fn record_down(alias: &ErlRef) {
+    pub fn record_down(alias: &DreamRef) {
+        let Some(key) = alias.exact_local_identity_key() else {
+            return;
+        };
         let at = now_us();
         let mut map = state().timelines.lock().expect("alias_trace map poisoned");
-        if let Some(v) = map.get_mut(alias) {
+        if let Some(v) = map.get_mut(&key) {
             v.push(Event {
                 at_us: at,
                 kind: "down",
@@ -312,7 +321,7 @@ mod on {
     /// gen:call demonitored
     /// (or unaliased) THIS ref at all, and if so whether the alias was still in the
     /// table at that moment. Correlate by grepping the ref id in the sink.
-    pub fn record_exit_event(tag: &str, alias: &ErlRef, detail: &str) {
+    pub fn record_exit_event(tag: &str, alias: &DreamRef, detail: &str) {
         emit_line(&format!(
             "# {:<8} {} at={}us {}",
             tag,
@@ -331,7 +340,7 @@ mod on {
     /// Standalone, pruning-immune line keyed on the ref (like [`record_exit_event`])
     /// so the mint survives the consume-prune and can be grepped for the orphaned
     /// ref across the whole run.
-    pub fn record_mint(alias: &ErlRef, by: &str, mfa: &str) {
+    pub fn record_mint(alias: &DreamRef, by: &str, mfa: &str) {
         emit_line(&format!(
             "# {:<8} {} at={}us by={by} mint_site={mfa}",
             "mint",
@@ -354,7 +363,7 @@ mod on {
         matched_shape: &str,
         remove_shape: &str,
         mfa: &str,
-        held: &[ErlRef],
+        held: &[DreamRef],
     ) {
         let held_s: Vec<String> = held.iter().map(fmt_ref).collect();
         emit_line(&format!(
@@ -366,7 +375,7 @@ mod on {
 
     /// The receiver-side DROP: the alias deactivated before the owner drained it
     /// (OTP `handle_altact_msg` inactive-alias drop). Terminal for the ref.
-    pub fn record_drop(alias: &ErlRef, sched: u32) {
+    pub fn record_drop(alias: &DreamRef, sched: u32) {
         push_event(
             alias,
             Event {
@@ -388,7 +397,7 @@ mod on {
     /// mailbox at `save_ptr`. If the reply sat in the mailbox longer than the orphan
     /// threshold (measured from its FIRST recorded event), the full timeline is
     /// dumped -- that is the orphan snapshot.
-    pub fn record_consume(alias: &ErlRef, sched: u32, save_ptr: usize, mailbox_len: usize) {
+    pub fn record_consume(alias: &DreamRef, sched: u32, save_ptr: usize, mailbox_len: usize) {
         let at = now_us();
         push_event(
             alias,
@@ -407,7 +416,11 @@ mod on {
         // Latency from the FIRST event (stage) to this consume.
         let first = {
             let map = state().timelines.lock().expect("alias_trace map poisoned");
-            map.get(alias).and_then(|v| v.first()).map(|e| e.at_us)
+            alias
+                .exact_local_identity_key()
+                .and_then(|key| map.get(&key))
+                .and_then(|v| v.first())
+                .map(|e| e.at_us)
         };
         let latency = first.map(|f| at.saturating_sub(f)).unwrap_or(0);
         let orphan = latency >= THRESHOLD_US.load(Ordering::Relaxed);
@@ -415,10 +428,13 @@ mod on {
     }
 
     /// Terminal handling for a ref: dump-if-orphan, then prune to bound memory.
-    fn finish(alias: &ErlRef, orphan: bool, latency_us: u64) {
+    fn finish(alias: &DreamRef, orphan: bool, latency_us: u64) {
+        let Some(key) = alias.exact_local_identity_key() else {
+            return;
+        };
         let events = {
             let mut map = state().timelines.lock().expect("alias_trace map poisoned");
-            map.remove(alias)
+            map.remove(&key)
         };
         let Some(events) = events else { return };
         if !orphan {
@@ -541,7 +557,7 @@ mod on {
     /// Canonical-ish ref rendering: the significant id words, so the sink line can
     /// be cross-referenced with the app-level `#Ref<...>` in the `handle_info`
     /// warning (the last id word matches the trailing number OTP prints).
-    fn fmt_ref(r: &ErlRef) -> String {
+    fn fmt_ref(r: &DreamRef) -> String {
         let ids = r.ids();
         let mut s = String::from("#Ref<");
         s.push_str(&r.creation().to_string());
@@ -552,6 +568,66 @@ mod on {
         s.push('>');
         s
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use dreamvm_term::{NodeIdentityReservation, NodeName, VmIdentityDomain};
+
+        #[test]
+        fn timeline_key_survives_distribution_activation() {
+            let domain = VmIdentityDomain::new();
+            let alias = domain.mint_ref([31, 0, 0]).expect("local alias");
+            let before = alias.exact_local_identity_key().expect("local key");
+
+            let token = domain.begin_distribution_incarnation().unwrap();
+            let node = NodeName::parse("alias-trace@lifecycle.test").unwrap();
+            let mut reservation = NodeIdentityReservation::exact(node, 23).unwrap();
+            domain
+                .activate_distribution(&token, &mut reservation)
+                .unwrap();
+
+            let after = alias.exact_local_identity_key().expect("local key");
+            assert!(before == after);
+        }
+
+        #[test]
+        fn timeline_key_survives_distribution_restart() {
+            let domain = VmIdentityDomain::new();
+            let alias = domain.mint_ref([32, 0, 0]).expect("local alias");
+            let before = alias.exact_local_identity_key().expect("local key");
+
+            let first_token = domain.begin_distribution_incarnation().unwrap();
+            let first_node = NodeName::parse("alias-trace-first@lifecycle.test").unwrap();
+            let mut first_reservation = NodeIdentityReservation::exact(first_node, 23).unwrap();
+            domain
+                .activate_distribution(&first_token, &mut first_reservation)
+                .unwrap();
+            domain.finish_distribution_stop(first_token).unwrap();
+
+            let second_token = domain.begin_distribution_incarnation().unwrap();
+            let second_node = NodeName::parse("alias-trace-second@lifecycle.test").unwrap();
+            let mut second_reservation = NodeIdentityReservation::exact(second_node, 24).unwrap();
+            domain
+                .activate_distribution(&second_token, &mut second_reservation)
+                .unwrap();
+
+            let after = alias.exact_local_identity_key().expect("local key");
+            assert!(before == after);
+        }
+
+        #[test]
+        fn same_visible_aliases_from_independent_vms_have_distinct_keys() {
+            let first = VmIdentityDomain::new()
+                .mint_ref([33, 0, 0])
+                .expect("first alias");
+            let second = VmIdentityDomain::new()
+                .mint_ref([33, 0, 0])
+                .expect("second alias");
+
+            assert!(first.exact_local_identity_key() != second.exact_local_identity_key());
+        }
+    }
 }
 
 #[cfg(not(feature = "alias-trace"))]
@@ -560,7 +636,7 @@ mod off {
     //! point is an `#[inline(always)]` no-op, so each `if alias_trace::enabled()`
     //! call site folds to `if false { <nop> }` and LLVM strips it whole -- the
     //! message hot path carries no instrument code or symbols (nm-verified).
-    use erly_symbols::Ref as ErlRef;
+    use dreamvm_term::Ref as DreamRef;
 
     /// Compile-time-`false` gate (shipped default): folds every call site away.
     #[inline(always)]
@@ -577,29 +653,29 @@ mod off {
     }
     /// No-op stub for the sender-side stage hook (feature off).
     #[inline(always)]
-    pub fn record_stage(_: &ErlRef, _: u32, _: &'static str, _: i64, _: &'static str) {}
+    pub fn record_stage(_: &DreamRef, _: u32, _: &'static str, _: i64, _: &'static str) {}
     /// No-op stub for the receiver-side convert hook (feature off).
     #[inline(always)]
-    pub fn record_convert(_: &ErlRef, _: u32, _: usize, _: usize, _: usize) {}
+    pub fn record_convert(_: &DreamRef, _: u32, _: usize, _: usize, _: usize) {}
     /// No-op stub for the alias-deactivation hook (feature off).
     #[inline(always)]
-    pub fn record_deactivate(_: &ErlRef, _: bool) {}
+    pub fn record_deactivate(_: &DreamRef, _: bool) {}
     /// No-op stub for the monitor-DOWN hook (feature off).
     #[inline(always)]
-    pub fn record_down(_: &ErlRef) {}
+    pub fn record_down(_: &DreamRef) {}
     /// No-op stub for the standalone exit-event hook (feature off).
     #[inline(always)]
-    pub fn record_exit_event(_: &str, _: &ErlRef, _: &str) {}
+    pub fn record_exit_event(_: &str, _: &DreamRef, _: &str) {}
     /// No-op stub for the mint-site hook (feature off).
     #[inline(always)]
-    pub fn record_mint(_: &ErlRef, _: &str, _: &str) {}
+    pub fn record_mint(_: &DreamRef, _: &str, _: &str) {}
     /// No-op stub for the receiver-side drop hook (feature off).
     #[inline(always)]
-    pub fn record_drop(_: &ErlRef, _: u32) {}
+    pub fn record_drop(_: &DreamRef, _: u32) {}
     /// No-op stub for the consume hook (feature off).
     #[inline(always)]
-    pub fn record_consume(_: &ErlRef, _: u32, _: usize, _: usize) {}
+    pub fn record_consume(_: &DreamRef, _: u32, _: usize, _: usize) {}
     /// No-op stub for the mis-removal detector hook (feature off).
     #[inline(always)]
-    pub fn record_mis_remove(_: &str, _: usize, _: &str, _: &str, _: &str, _: &[ErlRef]) {}
+    pub fn record_mis_remove(_: &str, _: usize, _: &str, _: &str, _: &str, _: &[DreamRef]) {}
 }

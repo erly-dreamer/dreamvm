@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryWaker;
-use dreamvm_term::{OffHeapTerm, Pid, Term};
+use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term, VmIdentityDomain};
 
 /// One process's monitor of one classic inet socket.
 struct SocketMonitor {
@@ -37,8 +37,8 @@ struct MonitorState {
 /// the VM's async inbox and scheduler waker, so teardown from an owner-exit path
 /// cannot accidentally route the `DOWN` message through another VM's ambient
 /// thread-local state.
-#[derive(Default)]
 pub struct InetMonitorRegistry {
+    identity_domain: VmIdentityDomain,
     state: Mutex<MonitorState>,
 }
 
@@ -46,7 +46,24 @@ impl InetMonitorRegistry {
     /// Create an empty monitor registry for one VM.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::new_in_domain(VmIdentityDomain::new())
+    }
+
+    /// Create an empty monitor registry in an established VM identity domain.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_in_domain(identity_domain: VmIdentityDomain) -> Self {
+        Self {
+            identity_domain,
+            state: Mutex::new(MonitorState::default()),
+        }
+    }
+
+    /// The VM identity domain whose references and watchers this registry owns.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
     }
 
     /// Register `mref` as `watcher`'s monitor of `socket`.
@@ -58,7 +75,16 @@ impl InetMonitorRegistry {
         watcher: Pid,
         inbox: Arc<NativeMessageInbox>,
         waker: SocketDeliveryWaker,
-    ) {
+    ) -> bool {
+        if watcher.local_parts(&self.identity_domain).is_none()
+            || !matches!(
+                mref.view(),
+                ReprView::Ref(reference)
+                    if reference.local_parts(&self.identity_domain).is_some()
+            )
+        {
+            return false;
+        }
         let mref = OffHeapTerm::detach(mref);
         let monitor = SocketMonitor {
             socket_key,
@@ -75,6 +101,7 @@ impl InetMonitorRegistry {
             .or_default()
             .push(mref.clone());
         state.by_ref.insert(mref, monitor);
+        true
     }
 
     /// Cancel a live monitor belonging to `watcher`.
@@ -85,6 +112,15 @@ impl InetMonitorRegistry {
     /// fails; the real monitor remains and later delivers `DOWN`. The
     /// `cancelable` bit preserves that unusual but observable behavior.
     pub(crate) fn cancel(&self, mref: &Term, watcher: &Pid) -> bool {
+        if watcher.local_parts(&self.identity_domain).is_none()
+            || !matches!(
+                mref.view(),
+                ReprView::Ref(reference)
+                    if reference.local_parts(&self.identity_domain).is_some()
+            )
+        {
+            return false;
+        }
         let mut state = self.state.lock().expect("inet monitor registry poisoned");
         let socket_key = {
             let Some(monitor) = state.by_ref.get_mut(mref) else {
@@ -133,6 +169,9 @@ impl InetMonitorRegistry {
     /// them before its owned sockets close also prevents self-monitor deliveries
     /// from being stranded in the per-VM inbox.
     pub fn remove_watcher(&self, watcher: &Pid) {
+        if watcher.local_parts(&self.identity_domain).is_none() {
+            return;
+        }
         let mut state = self.state.lock().expect("inet monitor registry poisoned");
         let dead_refs = state
             .by_ref
@@ -171,6 +210,12 @@ impl InetMonitorRegistry {
             .by_socket
             .get(&socket_key)
             .map_or(0, Vec::len)
+    }
+}
+
+impl Default for InetMonitorRegistry {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -221,33 +266,38 @@ mod tests {
     use super::*;
     use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
-    fn pid(id: u32) -> Pid {
-        let node = "nonode@nohost".parse().expect("valid atom");
-        Pid::new(erly_symbols::Pid::new(node, id, 0, 0))
+    fn pid(registry: &InetMonitorRegistry, id: u32) -> Pid {
+        registry
+            .identity_domain
+            .mint_pid(id, 0)
+            .expect("valid test pid")
     }
 
-    fn mref(id: u32) -> Term {
-        let node = "nonode@nohost".parse().expect("valid atom");
-        let r = erly_symbols::Ref::new(node, 0, &[id, 0, 0]).expect("valid ref");
-        Term::reference(dreamvm_term::Ref::new(r))
+    fn mref(registry: &InetMonitorRegistry, id: u32) -> Term {
+        Term::reference(
+            registry
+                .identity_domain
+                .mint_ref([id, 0, 0])
+                .expect("valid test ref"),
+        )
     }
 
     #[test]
     fn close_delivers_once_and_cancel_after_fire_is_false() {
         let registry = InetMonitorRegistry::new();
         let inbox = Arc::new(NativeMessageInbox::new());
-        let socket_delivery = SocketDeliveryRegistry::new();
-        let watcher = pid(1);
+        let socket_delivery = SocketDeliveryRegistry::new(registry.identity_domain.clone());
+        let watcher = pid(&registry, 1);
         let socket = Term::atom("socket_handle".parse().unwrap());
-        let mref = mref(10);
-        registry.register(
+        let mref = mref(&registry, 10);
+        assert!(registry.register(
             7,
             &socket,
             &mref,
             watcher.clone(),
             Arc::clone(&inbox),
             socket_delivery.waker(),
-        );
+        ));
 
         registry.socket_down(7, &Term::atom("normal".parse().unwrap()));
         registry.socket_down(7, &Term::atom("normal".parse().unwrap()));
@@ -264,7 +314,7 @@ mod tests {
                 && items[3] == socket
                 && matches!(items[4].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "normal"))
         );
-        assert!(!registry.cancel(&mref, &pid(1)));
+        assert!(!registry.cancel(&mref, &pid(&registry, 1)));
         assert_eq!(registry.len(), 0);
     }
 
@@ -272,17 +322,17 @@ mod tests {
     fn cancel_is_owned_and_prevents_delivery() {
         let registry = InetMonitorRegistry::new();
         let inbox = Arc::new(NativeMessageInbox::new());
-        let socket_delivery = SocketDeliveryRegistry::new();
-        let watcher = pid(1);
-        let mref = mref(11);
-        registry.register(
+        let socket_delivery = SocketDeliveryRegistry::new(registry.identity_domain.clone());
+        let watcher = pid(&registry, 1);
+        let mref = mref(&registry, 11);
+        assert!(registry.register(
             8,
             &Term::atom("socket_handle".parse().unwrap()),
             &mref,
             watcher.clone(),
             Arc::clone(&inbox),
             socket_delivery.waker(),
-        );
+        ));
 
         assert!(registry.cancel(&mref, &watcher));
         assert!(!registry.cancel(&mref, &watcher));
@@ -294,21 +344,46 @@ mod tests {
     fn foreign_cancel_consumes_lookup_but_keeps_delivery() {
         let registry = InetMonitorRegistry::new();
         let inbox = Arc::new(NativeMessageInbox::new());
-        let socket_delivery = SocketDeliveryRegistry::new();
-        let watcher = pid(1);
-        let mref = mref(12);
-        registry.register(
+        let socket_delivery = SocketDeliveryRegistry::new(registry.identity_domain.clone());
+        let watcher = pid(&registry, 1);
+        let mref = mref(&registry, 12);
+        assert!(registry.register(
             9,
             &Term::atom("socket_handle".parse().unwrap()),
             &mref,
             watcher.clone(),
             Arc::clone(&inbox),
             socket_delivery.waker(),
-        );
+        ));
 
-        assert!(!registry.cancel(&mref, &pid(2)));
+        assert!(!registry.cancel(&mref, &pid(&registry, 2)));
         assert!(!registry.cancel(&mref, &watcher));
         registry.socket_down(9, &Term::atom("normal".parse().unwrap()));
         assert_eq!(inbox.drain().len(), 1);
+    }
+
+    #[test]
+    fn exact_visible_external_ref_cannot_cancel_local_monitor() {
+        let registry = InetMonitorRegistry::new();
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let socket_delivery = SocketDeliveryRegistry::new(registry.identity_domain.clone());
+        let watcher = pid(&registry, 1);
+        let mref = mref(&registry, 13);
+        assert!(registry.register(
+            10,
+            &Term::atom("socket_handle".parse().unwrap()),
+            &mref,
+            watcher.clone(),
+            inbox,
+            socket_delivery.waker(),
+        ));
+
+        let ReprView::Ref(reference) = mref.view() else {
+            panic!("test monitor reference");
+        };
+        let external = Term::reference(dreamvm_term::Ref::external(reference.to_erly()));
+        assert_eq!(external, mref, "the BEAM-visible identity is exact");
+        assert!(!registry.cancel(&external, &watcher));
+        assert!(registry.cancel(&mref, &watcher));
     }
 }

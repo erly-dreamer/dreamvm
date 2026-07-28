@@ -48,13 +48,13 @@
 #![cfg(loom)]
 
 use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 
 /// Construct a minimal `Pid` for test use. Loom executes no BEAM bytecode, so
 /// any syntactically-valid pid is fine.
 fn test_pid(serial: u32) -> Pid {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-    Pid::new(erly_symbols::Pid::new(node, serial, 0, 0))
+    Pid::external(erly_symbols::Pid::new(node, serial, 0, 0))
 }
 
 /// A `Send` signal whose `msg` term is the integer `n`, so the drained order is
@@ -62,7 +62,7 @@ fn test_pid(serial: u32) -> Pid {
 fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
     CrossSchedSignal::Send {
         target: test_pid(target),
-        msg: Term::int(n),
+        msg: OffHeapTerm::detach(&Term::int(n)),
         token: dreamvm_resources::cross_sched::StagedToken::Preserve,
         priority: false,
     }

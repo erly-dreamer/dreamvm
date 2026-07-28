@@ -48,8 +48,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term};
-use erly_symbols::{Atom, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -118,7 +117,7 @@ fn make_sched() -> Scheduler {
 
 /// Spawn a receive-any process and run it until it parks (Waiting).
 /// Returns the PID.
-fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> erly_symbols::Pid {
+fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> Pid {
     let (module, func_idx) = recv_any_module(sched.atom_table(), mod_suffix);
     let pid = sched.spawn(
         module,
@@ -144,15 +143,14 @@ fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> erly_symbols::Pid {
     pid
 }
 
-/// Build a fresh `ErlRef` with the given seed (unique per test).
-fn make_ref(seed: u32) -> ErlRef {
-    let node: Atom = "nonode@nohost".parse().expect("valid atom");
-    ErlRef::new(node, 0, &[seed]).expect("valid ref")
+/// Mint a fresh reference in the scheduler's VM identity domain.
+fn make_ref(sched: &Scheduler) -> Ref {
+    sched.process_table().mint_ref()
 }
 
 /// Drive the scheduler, returning when `pid` exits. Panics if no exit in
 /// `budget` slots -- guards against infinite loops in broken scenarios.
-fn drive_to_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, budget: usize) -> RunResult {
+fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, budget: usize) -> RunResult {
     for _ in 0..budget {
         let r = sched.run_one();
         match &r {
@@ -400,7 +398,7 @@ fn monitor_down_delivered_when_target_exits() {
     let pid_a = spawn_parked(&mut sched, "obs5");
     let pid_b = spawn_parked(&mut sched, "tgt5");
 
-    let mref = make_ref(5001);
+    let mref = make_ref(&sched);
     sched
         .process_table_mut()
         .monitor(&pid_a, &pid_b, mref)
@@ -446,7 +444,7 @@ fn demonitor_before_exit_suppresses_down() {
     let pid_a = spawn_parked(&mut sched, "obs6");
     let pid_b = spawn_parked(&mut sched, "tgt6");
 
-    let mref_val = make_ref(6001);
+    let mref_val = make_ref(&sched);
     let mon = sched
         .process_table_mut()
         .monitor(&pid_a, &pid_b, mref_val.clone())
@@ -520,7 +518,7 @@ fn demonitor_flush_scrubs_inflight_down() {
     let pid_a = spawn_parked(&mut sched, "obs7");
     let pid_b = spawn_parked(&mut sched, "tgt7");
 
-    let mref_val = make_ref(7001);
+    let mref_val = make_ref(&sched);
     let mon = sched
         .process_table_mut()
         .monitor(&pid_a, &pid_b, mref_val.clone())
@@ -725,8 +723,8 @@ fn multiple_monitors_all_receive_down() {
     let pid_c = spawn_parked(&mut sched, "obs10c");
     let pid_b = spawn_parked(&mut sched, "tgt10");
 
-    let mref_a = make_ref(10_001);
-    let mref_c = make_ref(10_002);
+    let mref_a = make_ref(&sched);
+    let mref_c = make_ref(&sched);
 
     sched
         .process_table_mut()
@@ -832,8 +830,6 @@ fn return_ok_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
 #[test]
 fn self_exit_kill_at_tail_dies_killed_not_normal() {
     use dreamvm_process::Signal;
-    use dreamvm_term::Pid as TermPid;
-
     let mut sched = make_sched();
     let (module, func_idx) = return_ok_module(sched.atom_table());
     let pid = sched.spawn(
@@ -854,7 +850,7 @@ fn self_exit_kill_at_tail_dies_killed_not_normal() {
         .get_mut(&pid)
         .expect("spawned process exists")
         .push_signal(Signal::Exit {
-            from: TermPid::new(pid.clone()),
+            from: pid.clone(),
             reason: ExitReason::Kill,
             link_exit: false,
             normal_kills: true,

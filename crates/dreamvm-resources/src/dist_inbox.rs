@@ -42,7 +42,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid, Port, Ref};
+use dreamvm_term::{OffHeapTerm, Pid, Port, Ref, VmIdentityDomain};
 use erly_symbols::NodeName;
 
 /// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
@@ -64,6 +64,8 @@ pub const DIST_INBOX_SOFT_CAP: usize = 8192;
 
 /// Shared inner storage plus the resilience depth metrics.
 struct DistInboxInner {
+    /// The VM whose authority domain receives every queued event.
+    identity_domain: VmIdentityDomain,
     /// The queued events, drained wholesale by the scheduler at slot entry.
     queue: Mutex<Vec<DistEvent>>,
     /// Current queued depth for empty fast paths and metrics.
@@ -76,8 +78,9 @@ struct DistInboxInner {
 }
 
 impl DistInboxInner {
-    fn new() -> Self {
+    fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
+            identity_domain,
             queue: Mutex::new(Vec::new()),
             queued: AtomicUsize::new(0),
             high_water: AtomicUsize::new(0),
@@ -85,12 +88,6 @@ impl DistInboxInner {
         }
     }
 }
-
-// Type aliases for readability in signatures. These are the in-VM
-// wrappers (ADR 0004); callers outside this module use them the same way.
-type ErlPid = Pid;
-type ErlRef = Ref;
-type ErlPort = Port;
 
 /// The local completion owner of an outbound distribution monitor.
 ///
@@ -101,7 +98,7 @@ type ErlPort = Port;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistMonitorRecipient {
     /// Deliver through the ordinary process monitor path.
-    Process(ErlPid),
+    Process(Pid),
     /// Complete the off-VM channel alias keyed by the monitor ref.
     ChannelAlias,
 }
@@ -200,8 +197,8 @@ impl DistInboxNodeDownCause {
 
 /// An inbound event queued by the dist coordinator for the scheduler to apply.
 ///
-/// ETF to DREAM term conversion and `strip_creation` normalization happen
-/// on the dist side before push; the scheduler receives ready-to-apply values.
+/// ETF to DREAM term conversion and identity-domain classification happen on
+/// the dist side before push; the scheduler receives ready-to-apply values.
 ///
 /// Term payloads are detached before enqueue and materialized by the receiving
 /// scheduler. Exit reasons are then converted to the process layer's
@@ -228,7 +225,7 @@ pub enum DistEvent {
     /// the `token` argument.
     Send {
         /// The local destination pid.
-        to: ErlPid,
+        to: Pid,
         /// The message term, already converted from ETF.
         msg: OffHeapTerm,
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
@@ -252,9 +249,9 @@ pub enum DistEvent {
     /// only), matching the `ERL_MESSAGE_TOKEN` install path.
     Exit {
         /// The local target pid.
-        to: ErlPid,
+        to: Pid,
         /// The remote sender pid.
-        from: ErlPid,
+        from: Pid,
         /// Detached exit reason; scheduler converts to `ExitReason`.
         reason: OffHeapTerm,
         /// `true` if propagated over a link (OTP `EXIT2`); `false`
@@ -269,16 +266,16 @@ pub enum DistEvent {
     /// A remote node established a link to a local process.
     Link {
         /// The local pid that is the link target.
-        to: ErlPid,
+        to: Pid,
         /// The remote pid that initiated the link.
-        from: ErlPid,
+        from: Pid,
     },
     /// A remote node unlinked from a local process (OTP `UNLINK_ID`).
     Unlink {
         /// The local pid that was linked.
-        to: ErlPid,
+        to: Pid,
         /// The remote pid that is unlinking.
-        from: ErlPid,
+        from: Pid,
         /// The OTP `UNLINK_ID` correlation id.
         id: u64,
     },
@@ -291,27 +288,29 @@ pub enum DistEvent {
     /// removal runs in the unlink-ack signal handling.
     UnlinkAck {
         /// The local pid that initiated the unlink (receives the ack).
-        to: ErlPid,
+        to: Pid,
         /// The remote pid that is acknowledging.
-        from: ErlPid,
+        from: Pid,
         /// The OTP `UNLINK_ID` correlation id being acknowledged.
         id: u64,
     },
     /// A remote process requested a monitor on a local pid.
     MonitorP {
+        /// Peer connection that carried the request.
+        peer_node: NodeName,
         /// The local pid being monitored.
-        to: ErlPid,
+        to: Pid,
         /// The monitor reference.
-        ref_: ErlRef,
+        ref_: Ref,
         /// The remote pid requesting the monitor.
-        by: ErlPid,
+        by: Pid,
     },
     /// A remote process demonitored a local pid.
     DemonitorP {
         /// The local pid that was monitored.
-        to: ErlPid,
+        to: Pid,
         /// The monitor reference to remove.
-        ref_: ErlRef,
+        ref_: Ref,
     },
     /// A `DOWN` signal for a monitor held by a local process.
     ///
@@ -320,7 +319,7 @@ pub enum DistEvent {
         /// The connection-classified local completion owner.
         recipient: DistMonitorRecipient,
         /// The monitor reference.
-        ref_: ErlRef,
+        ref_: Ref,
         /// The remote object that was monitored.
         ///
         /// Name targets remain names on the distribution wire. The scheduler
@@ -415,9 +414,9 @@ pub enum DistEvent {
     /// is the leader and `to = tuple[3]` is the member.
     SetGroupLeader {
         /// The local process whose group leader is being updated.
-        to: ErlPid,
+        to: Pid,
         /// The new group leader pid.
-        leader: ErlPid,
+        leader: Pid,
     },
 
     /// A `DOP_MONITOR_P` control message targeting a *registered name* on the
@@ -431,12 +430,14 @@ pub enum DistEvent {
     ///
     /// OTP reference: the `DOP_MONITOR_P` handler, `is_atom(watched)` branch.
     MonitorPName {
+        /// Peer connection that carried the request.
+        peer_node: NodeName,
         /// The registered name to resolve (atom string).
         name: String,
         /// The monitor reference.
-        ref_: ErlRef,
+        ref_: Ref,
         /// The remote pid requesting the monitor (the watcher).
-        by: ErlPid,
+        by: Pid,
     },
 
     /// An exit signal targeting a *registered name* on the local node, carried
@@ -462,7 +463,7 @@ pub enum DistEvent {
         /// The registered name to resolve (atom string).
         name: String,
         /// The remote sender pid (the `from` of the exit).
-        from: ErlPid,
+        from: Pid,
         /// Detached exit reason; the scheduler converts to `ExitReason`.
         reason: OffHeapTerm,
     },
@@ -471,7 +472,7 @@ pub enum DistEvent {
     /// `DOP_ALTACT_SIG_SEND` (opcode 37) with the `EXIT` + `ALIAS` flag bits
     /// (OTP 28+, `DFLAG_ALTACT_SIG`).
     ///
-    /// `collect_dist_events` carries the alias `ErlRef` through; the scheduler
+    /// `collect_dist_events` carries the alias `Ref` through; the scheduler
     /// drain resolves it in `ProcessTable::alias_table` to the owning pid and
     /// pushes a direct (not link-propagated) `Signal::Exit`.  A deregistered /
     /// unaliased ref is a no-op, matching OTP, which passes the ref to
@@ -486,9 +487,9 @@ pub enum DistEvent {
     /// owner.
     AliasExit {
         /// The process alias reference on the local node.
-        alias: ErlRef,
+        alias: Ref,
         /// The remote sender pid (the `from` of the exit).
-        from: ErlPid,
+        from: Pid,
         /// Detached exit reason; the scheduler converts to `ExitReason`.
         reason: OffHeapTerm,
         /// EEP-76 wire priority flag (`ERTS_DOP_ALTACT_SIG_FLG_PRIO`), carried
@@ -512,16 +513,18 @@ pub enum DistEvent {
     /// OTP reference: the `DOP_DEMONITOR_P` handler, `is_atom(watched)` branch,
     /// which looks up the name-keyed monitor by ref and deletes it.
     DemonitorPName {
+        /// Peer connection that carried the request.
+        peer_node: NodeName,
         /// The registered name to resolve (atom string).
         name: String,
         /// The monitor reference to remove.
-        ref_: ErlRef,
+        ref_: Ref,
     },
 
     /// A message sent to a local process via its process alias (`DOP_ALIAS_SEND`,
     /// opcode 33 / `DOP_ALIAS_SEND_TT`, opcode 34).
     ///
-    /// The alias is an `ErlRef` that was previously registered in the local
+    /// The alias is a [`Ref`] that was previously registered in the local
     /// `ProcessTable::alias_table` by `erlang:alias/1` or `erlang:monitor/3`
     /// with the `{alias, ...}` option (OTP 24+).  At apply time the ref is
     /// resolved to the owning pid and the message is delivered.  If no alias
@@ -532,7 +535,7 @@ pub enum DistEvent {
     /// Wire shape (op 33): `{33, FromPid, AliasRef}` plus payload.
     AliasSend {
         /// The process alias reference on the local node.
-        alias: ErlRef,
+        alias: Ref,
         /// The message payload, already converted from ETF.
         msg: OffHeapTerm,
         /// EEP-76 priority flag. `true` only when the message arrived via
@@ -555,12 +558,17 @@ pub enum DistEvent {
     ///
     /// OTP reference: the `DOP_SPAWN_REQUEST` receive path.
     SpawnRequest {
+        /// Peer connection that carried the request.
+        ///
+        /// Reply and relationship bookkeeping must use this connection, not
+        /// infer a route from the semantic `from` pid.
+        peer_node: NodeName,
         /// Correlation reference to include in the reply.
-        request_id: ErlRef,
+        request_id: Ref,
         /// The requesting process pid (receives the reply).
-        from: ErlPid,
+        from: Pid,
         /// The group leader for the new process.
-        group_leader: ErlPid,
+        group_leader: Pid,
         /// Module to spawn.
         module: String,
         /// Function to spawn.
@@ -593,13 +601,13 @@ pub enum DistEvent {
     /// OTP reference: the `DOP_SPAWN_REPLY` receive path.
     SpawnReply {
         /// The local process that is waiting for the reply.
-        to: ErlPid,
+        to: Pid,
         /// The correlation reference from the original spawn request.
-        request_id: ErlRef,
+        request_id: Ref,
         /// `true` if the spawn succeeded; `false` on error.
         ok: bool,
         /// On success: the new process's pid. On error: not meaningful (zero).
-        pid: ErlPid,
+        pid: Pid,
         /// On error: the error reason atom name. Empty on success.
         error_reason: String,
         /// Whether the reply's `ERTS_DIST_SPAWN_FLAG_LINK` bit is set: the
@@ -636,7 +644,7 @@ pub enum DistEvent {
         /// physical-connection replacement.
         notify_node_observers: bool,
         /// Connection-owned links already routed as targeted exit events.
-        connection_links: Arc<[(ErlPid, ErlPid)]>,
+        connection_links: Arc<[(Pid, Pid)]>,
     },
 
     /// A local process crossed a peer's `+zdbbl` distribution output-queue busy
@@ -656,10 +664,10 @@ pub enum DistEvent {
     /// `cid` is the distribution controller port (`DistPort`).
     BusyDistPort {
         /// The local process that crossed the busy limit (`ctx->c_p`).
-        sus_pid: ErlPid,
+        sus_pid: Pid,
         /// The distribution controller port for the peer (`cid`), reported as
         /// the `Port` element of the monitor tuple.
-        dist_port: ErlPort,
+        dist_port: Port,
     },
 
     /// A local process must be TRULY suspended (parked off the run queue) because
@@ -687,9 +695,9 @@ pub enum DistEvent {
     /// up-crossing.
     SuspendDistSender {
         /// The local process to suspend (`ctx->c_p`).
-        sus_pid: ErlPid,
+        sus_pid: Pid,
         /// The busy peer's distribution controller port to park the sender on.
-        dist_port: ErlPort,
+        dist_port: Port,
     },
 
     /// Every local process parked on a peer's busy distribution port must resume
@@ -705,7 +713,7 @@ pub enum DistEvent {
     /// calls `erts_resume_processes(get_suspended_on_de(dep))`.
     ResumeDistSenders {
         /// The peer's distribution controller port whose parked senders resume.
-        dist_port: ErlPort,
+        dist_port: Port,
     },
 
     /// A remote node went down.
@@ -730,9 +738,9 @@ pub enum DistEvent {
         /// the peer never left the node pool.
         notify_node_observers: bool,
         /// `(local_pid, remote_pid)` pairs with a live link.
-        link_pairs: Vec<(ErlPid, ErlPid)>,
+        link_pairs: Vec<(Pid, Pid)>,
         /// `(recipient, ref, remote_watched_object)` triples.
-        local_monitors: Vec<(DistMonitorRecipient, ErlRef, DistMonitorObject)>,
+        local_monitors: Vec<(DistMonitorRecipient, Ref, DistMonitorObject)>,
     },
 }
 
@@ -789,7 +797,7 @@ impl DistEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistMonitorObject {
     /// A process monitor placed directly on a pid.
-    Pid(ErlPid),
+    Pid(Pid),
     /// A process monitor placed on a registered name.
     Name(String),
 }
@@ -799,27 +807,19 @@ type Inner = Arc<DistInboxInner>;
 
 /// Factory for creating a matched [`DistInboxSender`] / [`DistInboxReceiver`] pair.
 ///
-/// Constructing a `DistInbox` and immediately calling [`DistInbox::new`] is the
-/// only API surface; the struct itself holds no state.
+/// The struct itself holds no state; callers construct a pair explicitly in
+/// the receiving VM's identity domain.
 pub struct DistInbox;
 
 impl DistInbox {
-    /// Create a new sender/receiver pair backed by a shared `Arc<Mutex<Vec>>`.
+    /// Create an inbox whose events enter `identity_domain`.
     ///
-    /// The split follows the same ownership model as
-    /// `std::sync::mpsc::channel`: producer calls
-    /// [`DistInboxSender::push`]; consumer calls
-    /// [`DistInboxReceiver::drain`] / [`DistInboxReceiver::is_empty`].
-    /// Both halves are `Clone + Send`.
-    ///
-    /// Returns `(sender, receiver)` rather than `Self`: this is a
-    /// factory that produces two distinct handle types sharing one
-    /// backing store, analogous to `std::sync::mpsc::channel`. clippy's
-    /// `new_ret_no_self` lint fires here; the channel-factory shape
-    /// intentionally does not return `DistInbox`.
-    #[allow(clippy::new_ret_no_self)]
-    pub fn new() -> (DistInboxSender, DistInboxReceiver) {
-        let inner: Inner = Arc::new(DistInboxInner::new());
+    /// Runtime-owned inboxes must use the same domain as their scheduler.
+    #[must_use]
+    pub fn new_in_domain(
+        identity_domain: VmIdentityDomain,
+    ) -> (DistInboxSender, DistInboxReceiver) {
+        let inner: Inner = Arc::new(DistInboxInner::new(identity_domain));
         (
             DistInboxSender {
                 inner: Arc::clone(&inner),
@@ -840,6 +840,13 @@ pub struct DistInboxSender {
 }
 
 impl DistInboxSender {
+    /// Borrow the destination VM identity for inbound event construction.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.inner.identity_domain
+    }
+
     /// Enqueue one event.
     ///
     /// Never blocks beyond the time to acquire the lock. Lock contention
@@ -992,9 +999,9 @@ mod tests {
     use super::*;
     use dreamvm_term::Term;
 
-    fn pid(n: u32) -> ErlPid {
+    fn pid(n: u32) -> Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+        Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
     fn atom_term(s: &str) -> Term {
@@ -1012,7 +1019,7 @@ mod tests {
     /// push -> drain returns the one event that was pushed.
     #[test]
     fn push_then_drain_returns_one_event() {
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
         tx.push(send_event(1));
         let drained = rx.drain();
         assert_eq!(drained.len(), 1);
@@ -1022,7 +1029,7 @@ mod tests {
     /// push N events -> drain returns all N in FIFO order.
     #[test]
     fn push_n_drain_returns_n_fifo() {
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
         for i in 1..=5 {
             tx.push(send_event(i));
         }
@@ -1033,7 +1040,7 @@ mod tests {
             match event {
                 DistEvent::Send { to, .. } => {
                     assert_eq!(
-                        to.inner().id(),
+                        to.to_erly().id(),
                         expected_n,
                         "FIFO order violated at index {i}"
                     );
@@ -1046,7 +1053,7 @@ mod tests {
     /// drain on an empty inbox returns an empty Vec.
     #[test]
     fn drain_on_empty_returns_empty() {
-        let (_tx, rx) = DistInbox::new();
+        let (_tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let drained = rx.drain();
         assert!(drained.is_empty());
     }
@@ -1054,7 +1061,7 @@ mod tests {
     /// is_empty returns true after drain.
     #[test]
     fn is_empty_true_after_drain() {
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
         tx.push(send_event(1));
         assert!(!rx.is_empty());
         rx.drain();
@@ -1066,7 +1073,7 @@ mod tests {
     /// across a thread boundary, but all items must be present).
     #[test]
     fn multithreaded_push_drain_smoke() {
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let n = 100u32;
         let handle = std::thread::spawn(move || {
             for i in 1..=n {
@@ -1081,7 +1088,7 @@ mod tests {
     /// Router with one shard routes ordinary events to shard 0.
     #[test]
     fn router_single_shard_routes_to_shard0() {
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let router = DistInboxRouter::new(vec![tx]);
         router.route(send_event(42));
         let drained = rx.drain();
@@ -1091,8 +1098,8 @@ mod tests {
     /// Router fans NodeDown out to every shard.
     #[test]
     fn router_node_down_fans_out_to_all_shards() {
-        let (tx1, rx1) = DistInbox::new();
-        let (tx2, rx2) = DistInbox::new();
+        let (tx1, rx1) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        let (tx2, rx2) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let router = DistInboxRouter::new(vec![tx1, tx2]);
         router.route(DistEvent::NodeDown {
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
@@ -1108,8 +1115,8 @@ mod tests {
 
     #[test]
     fn router_node_up_keeps_primary_event_and_fans_out_observer_work() {
-        let (tx1, rx1) = DistInbox::new();
-        let (tx2, rx2) = DistInbox::new();
+        let (tx1, rx1) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        let (tx2, rx2) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let router = DistInboxRouter::new(vec![tx1, tx2]);
         router.route(DistEvent::NodeUp {
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
@@ -1129,11 +1136,11 @@ mod tests {
 
     #[test]
     fn router_keeps_the_connection_snapshot_on_shard_zero() {
-        let (tx1, rx1) = DistInbox::new();
-        let (tx2, rx2) = DistInbox::new();
+        let (tx1, rx1) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        let (tx2, rx2) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let router = DistInboxRouter::new(vec![tx1, tx2]);
         let node = erly_symbols::Atom::from_utf8(b"other@host").expect("atom");
-        let ref_ = Ref::new(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
+        let ref_ = Ref::external(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
         router.route(DistEvent::NodeDown {
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
@@ -1177,7 +1184,7 @@ mod tests {
     /// deadlock: a single-threaded push loop that returns is the liveness proof.
     #[test]
     fn flood_past_soft_cap_records_metrics_without_dropping() {
-        let (tx, rx) = DistInbox::new();
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let n = DIST_INBOX_SOFT_CAP + 512;
         for i in 0..n {
             tx.push(send_event((i % 1000) as u32 + 1));

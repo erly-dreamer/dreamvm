@@ -167,7 +167,7 @@ fn raw_terms_remain_an_escape_hatch() {
 #[test]
 fn dream_native_bif_does_not_enter_the_rustler_scheduler_marker() {
     let node = erly_symbols::Atom::known("nonode@nohost");
-    let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+    let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0));
     dreamvm_resources::async_bif::set_current_pid(pid);
     let result = returned(native_scheduler_marker_shim(&[]));
     dreamvm_resources::async_bif::clear_current_pid();

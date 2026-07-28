@@ -330,7 +330,7 @@ mod tests {
 
     fn test_pid() -> dreamvm_term::Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
     }
 
     fn ok_atom() -> Term {

@@ -53,7 +53,7 @@
 //! the pid-list result from `get_members` / `get_local_members`.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Ref as ErlRef};
 
@@ -157,7 +157,7 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
             }
         }
 
-        ReprView::Pid(p) => Ok(EtfTerm::Pid(p.inner().clone())),
+        ReprView::Pid(p) => Ok(EtfTerm::Pid(p.to_erly())),
 
         // OTP defines `-type group() :: term()` (`pg.erl` line 168): any term
         // is a valid group name. The shapes below have no `is_atom`/`is_*`
@@ -179,11 +179,11 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
 
         // NEWER_REFERENCE_EXT (tag 90). The canonical `erly_symbols::Ref` is
         // carried verbatim (ADR 0004).
-        ReprView::Ref(r) => Ok(EtfTerm::Reference(r.inner().clone())),
+        ReprView::Ref(r) => Ok(EtfTerm::Reference(r.to_erly())),
 
         // V4_PORT_EXT (tag 120). The canonical `erly_symbols::Port` carried
         // verbatim (ADR 0004).
-        ReprView::Port(p) => Ok(EtfTerm::Port(p.inner().clone())),
+        ReprView::Port(p) => Ok(EtfTerm::Port(p.to_erly())),
 
         // MAP_EXT (tag 116). Keys and values converted recursively. DREAM
         // stores map pairs in term-sorted key order; OTP's map iteration order
@@ -271,10 +271,24 @@ pub fn etf_pids_to_dream_list(pids: Vec<ErlPid>) -> Term {
     // Build proper list as a right-folded Cons chain.
     let mut acc = Term::nil();
     for pid in pids.into_iter().rev() {
-        let head = Term::pid(DreamPid::new(pid));
+        let head = Term::pid(DreamPid::external(pid));
         acc = Term::cons(head, acc);
     }
     acc
+}
+
+pub(crate) fn etf_pids_to_dream_list_in_domain(
+    pids: Vec<ErlPid>,
+    identity_domain: &VmIdentityDomain,
+) -> Result<Term, PgBifError> {
+    let mut acc = Term::nil();
+    for pid in pids.into_iter().rev() {
+        let pid = identity_domain
+            .classify_pid(pid, None)
+            .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Pid identity"))?;
+        acc = Term::cons(Term::pid(pid), acc);
+    }
+    Ok(acc)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,11 +311,26 @@ pub fn etf_groups_to_dream_list(
 ) -> Result<Term, PgBifError> {
     let mut dream_groups = Vec::with_capacity(groups.len());
     for g in groups {
-        dream_groups.push(etf_to_dream_group(&g, atom_table)?);
+        dream_groups.push(etf_to_dream_group_in(&g, atom_table, None)?);
     }
     let mut acc = Term::nil();
     for g in dream_groups.into_iter().rev() {
         acc = Term::cons(g, acc);
+    }
+    Ok(acc)
+}
+
+pub(crate) fn etf_groups_to_dream_list_in_domain(
+    groups: Vec<EtfTerm>,
+    atom_table: &AtomTable,
+    identity_domain: &VmIdentityDomain,
+) -> Result<Term, PgBifError> {
+    let mut acc = Term::nil();
+    for group in groups.into_iter().rev() {
+        acc = Term::cons(
+            etf_to_dream_group_in(&group, atom_table, Some(identity_domain))?,
+            acc,
+        );
     }
     Ok(acc)
 }
@@ -312,7 +341,19 @@ pub fn etf_groups_to_dream_list(
 /// here, so a group key survives the round-trip. `Fun` / `Export` group keys
 /// are the one gap (NEW_FUN_EXT decode is not supported); they raise
 /// [`PgBifError::UnsupportedGroupShape`].
-fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgBifError> {
+pub(crate) fn etf_to_dream_group_in_domain(
+    etf: &EtfTerm,
+    atom_table: &AtomTable,
+    identity_domain: &VmIdentityDomain,
+) -> Result<Term, PgBifError> {
+    etf_to_dream_group_in(etf, atom_table, Some(identity_domain))
+}
+
+fn etf_to_dream_group_in(
+    etf: &EtfTerm,
+    atom_table: &AtomTable,
+    identity_domain: Option<&VmIdentityDomain>,
+) -> Result<Term, PgBifError> {
     match etf {
         EtfTerm::Nil => Ok(Term::nil()),
 
@@ -327,21 +368,26 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
 
         EtfTerm::Binary(bytes) => Ok(Term::binary(bytes.clone())),
 
-        EtfTerm::Pid(p) => Ok(Term::pid(DreamPid::new(p.clone()))),
+        EtfTerm::Pid(p) => Ok(Term::pid(match identity_domain {
+            Some(domain) => domain
+                .classify_pid(p.clone(), None)
+                .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Pid identity"))?,
+            None => DreamPid::external(p.clone()),
+        })),
 
         EtfTerm::Tuple(elems) => {
             let converted: Result<Vec<Term>, PgBifError> = elems
                 .iter()
-                .map(|e| etf_to_dream_group(e, atom_table))
+                .map(|e| etf_to_dream_group_in(e, atom_table, identity_domain))
                 .collect();
             Ok(Term::tuple(converted?))
         }
 
         EtfTerm::List { elements, tail } => {
-            let tail_term = etf_to_dream_group(tail, atom_table)?;
+            let tail_term = etf_to_dream_group_in(tail, atom_table, identity_domain)?;
             let head_terms: Result<Vec<Term>, PgBifError> = elements
                 .iter()
-                .map(|e| etf_to_dream_group(e, atom_table))
+                .map(|e| etf_to_dream_group_in(e, atom_table, identity_domain))
                 .collect();
             let mut result = tail_term;
             for h in head_terms?.into_iter().rev() {
@@ -366,12 +412,22 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
             Ok(Term::bigint_or_int(n))
         }
 
-        EtfTerm::Reference(r) => Ok(Term::reference(dreamvm_term::Ref::new(r.clone()))),
+        EtfTerm::Reference(r) => Ok(Term::reference(match identity_domain {
+            Some(domain) => domain
+                .classify_ref(r.clone(), None)
+                .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Reference identity"))?,
+            None => DreamRef::external(r.clone()),
+        })),
 
         // V4_PORT_EXT (tag 120) -> Repr::Port. The encode path emits ports for
         // `Repr::Port` group keys, so the decode path must rebuild them or a
         // port group key would be lost from `which_groups/1` / `monitor_scope/1`.
-        EtfTerm::Port(p) => Ok(Term::port(dreamvm_term::Port::new(p.clone()))),
+        EtfTerm::Port(p) => Ok(Term::port(match identity_domain {
+            Some(domain) => domain
+                .classify_port(p.clone(), None)
+                .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Port identity"))?,
+            None => dreamvm_term::Port::external(p.clone()),
+        })),
 
         // MAP_EXT (tag 116) -> a DREAM map. Keys and values decode recursively;
         // `Term::map_from_pairs` re-imposes DREAM's term-sorted key order (the
@@ -382,8 +438,8 @@ fn etf_to_dream_group(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, PgB
             let mut converted = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
                 converted.push((
-                    etf_to_dream_group(k, atom_table)?,
-                    etf_to_dream_group(v, atom_table)?,
+                    etf_to_dream_group_in(k, atom_table, identity_domain)?,
+                    etf_to_dream_group_in(v, atom_table, identity_domain)?,
                 ));
             }
             Ok(Term::map_from_pairs(converted))
@@ -457,13 +513,13 @@ pub fn scope_atom_opt(scope: &Term) -> Option<ErlAtom> {
 /// non-pid term.
 pub fn extract_pid(term: &Term) -> Result<ErlPid, PgBifError> {
     match term.view() {
-        ReprView::Pid(p) => Ok(p.inner().clone()),
+        ReprView::Pid(p) => Ok(p.to_erly()),
         _ => Err(PgBifError::NotAPid),
     }
 }
 
 /// Extract the `pid() | [pid()]` argument of `pg:join/3` / `pg:leave/3` into a
-/// `Vec<ErlPid>`, shaping the OTP error classes the head guard and
+/// `Vec<DreamPid>`, shaping the OTP error classes the head guard and
 /// `ensure_local/1` produce, validating locality against `self_node` in list
 /// order (the order OTP's `ensure_local` `lists:foreach` walks):
 ///
@@ -491,15 +547,14 @@ pub fn extract_pid(term: &Term) -> Result<ErlPid, PgBifError> {
 /// Returns `Err(PgBifError::PidOrPidsGuardMiss)` for a scalar or improper-list
 /// argument that misses the head guard, or `Err(PgBifError::NotLocal(bad))` for
 /// the first non-local or non-pid element.
-pub fn extract_pids(term: &Term, self_node: &ErlAtom) -> Result<Vec<ErlPid>, PgBifError> {
-    // True iff `pid` is local to this node.
-    let is_local = |pid: &ErlPid| pid.node().as_str() == self_node.as_str();
-
+pub fn extract_pids(
+    term: &Term,
+    identity_domain: &VmIdentityDomain,
+) -> Result<Vec<DreamPid>, PgBifError> {
     match term.view() {
         ReprView::Pid(p) => {
-            let pid = p.inner();
-            if is_local(pid) {
-                Ok(vec![pid.clone()])
+            if p.local_parts(identity_domain).is_some() {
+                Ok(vec![p.clone()])
             } else {
                 // A bare non-local pid: ensure_local's third clause ->
                 // {nolocal, Pid}.
@@ -516,7 +571,9 @@ pub fn extract_pids(term: &Term, self_node: &ErlAtom) -> Result<Vec<ErlPid>, PgB
                         match c_h.view() {
                             // First bad-in-order wins: a non-pid OR a non-local
                             // pid is `{nolocal, Element}`.
-                            ReprView::Pid(p) if is_local(p.inner()) => out.push(p.inner().clone()),
+                            ReprView::Pid(p) if p.local_parts(identity_domain).is_some() => {
+                                out.push(p.clone());
+                            }
                             _ => return Err(PgBifError::NotLocal(c_h.clone())),
                         }
                         cursor = c_t;
@@ -534,23 +591,37 @@ pub fn extract_pids(term: &Term, self_node: &ErlAtom) -> Result<Vec<ErlPid>, PgB
     }
 }
 
-/// Extract an `erly_symbols::Ref` from a DREAM `Term` expected to be a
-/// reference (the `Ref` argument to `pg:demonitor/2`).
+/// Extract a retained DREAM reference from a `Term` expected to be a reference
+/// (the `Ref` argument to `pg:demonitor/2`).
 ///
 /// # Errors
 ///
 /// Returns `Err(PgBifError::NotARef)` for any non-reference term. OTP
 /// `pg:demonitor(Scope, Ref)` requires a monitor ref previously returned by
 /// `monitor_scope/1` or `monitor/2`.
-pub fn extract_ref(term: &Term) -> Result<ErlRef, PgBifError> {
+pub fn extract_ref(
+    term: &Term,
+    identity_domain: &VmIdentityDomain,
+) -> Result<DreamRef, PgBifError> {
     match term.view() {
-        ReprView::Ref(r) => Ok(r.inner().clone()),
+        ReprView::Ref(r) if r.local_parts(identity_domain).is_some() => Ok(r.clone()),
         _ => Err(PgBifError::NotARef),
     }
 }
 
-/// Wrap an `erly_symbols::Ref` as a DREAM reference `Term` (the result of
-/// `pg:monitor_scope/1` / `pg:monitor/2`).
-pub fn erl_ref_to_dream(ref_: ErlRef) -> Term {
-    Term::reference(DreamRef::new(ref_))
+/// Classify an `erly_symbols::Ref` returned by the pg host as a DREAM reference
+/// (the result of `pg:monitor_scope/1` / `pg:monitor/2`).
+///
+/// The host response is a source-erased erly value, so retain its complete
+/// node, creation, and id identity through the domain classifier instead of
+/// minting a new local reference from only its id words.
+pub fn erl_ref_to_dream(
+    ref_: &ErlRef,
+    identity_domain: &VmIdentityDomain,
+) -> Result<DreamRef, PgBifError> {
+    identity_domain
+        .classify_ref(ref_.clone(), None)
+        .map_err(|error| {
+            PgBifError::Host(format!("invalid pg host subscription reference: {error}"))
+        })
 }

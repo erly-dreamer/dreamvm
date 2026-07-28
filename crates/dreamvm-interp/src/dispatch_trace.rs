@@ -360,7 +360,7 @@ fn emit_send(site: &str, from: u64, to: &Term, msg: &Term) {
 /// trace still names the shape).
 fn send_target_summary(to: &Term) -> String {
     match to.view() {
-        ReprView::Pid(p) => format!("pid<{}>", p.inner().id()),
+        ReprView::Pid(p) => format!("pid<{}>", p.id()),
         ReprView::Atom(a) => format!("name:{}", a.atom()),
         ReprView::Tuple(e) if e.len() == 2 => match (e[0].view(), e[1].view()) {
             (ReprView::Atom(name), ReprView::Atom(node)) => {
@@ -455,12 +455,11 @@ mod tests {
             send_target_summary(&Term::tuple(vec![atom("rex"), atom("kryten")])),
             "name:rex@kryten"
         );
-        let node = "nonode@nohost"
-            .parse::<erly_symbols::Atom>()
-            .expect("static node name is a valid atom");
-        let pid = Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
-            node, 79, 0, 0,
-        )));
+        let pid = Term::pid(
+            dreamvm_term::VmIdentityDomain::new()
+                .mint_pid(79, 0)
+                .expect("test pid"),
+        );
         assert_eq!(send_target_summary(&pid), "pid<79>");
     }
 

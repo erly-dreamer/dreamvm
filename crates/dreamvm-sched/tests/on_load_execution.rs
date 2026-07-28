@@ -10,6 +10,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &dreamvm_term::Pid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_boot_image::{
@@ -61,7 +68,7 @@ fn bif_table_with_persistent_term() -> BifTable {
     table
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry_pid: &erly_symbols::Pid) -> Term {
+fn drive_to_exit(sched: &mut Scheduler, entry_pid: &dreamvm_term::Pid) -> Term {
     for _ in 0..10_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry_pid => return value,
@@ -372,8 +379,9 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
     let driver_module = fixture_module(&primary, "on_load_waiter_driver");
     primary.register_module(Arc::new(driver_module.clone()));
 
-    let placement = Arc::new(Mutex::new(HashMap::<erly_symbols::Pid, usize>::new()));
+    let placement = Arc::new(Mutex::new(HashMap::<LocalPidKey, usize>::new()));
     let resolver_placement = Arc::clone(&placement);
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
@@ -381,7 +389,7 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
             *resolver_placement
                 .lock()
                 .expect("placement lock")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -395,7 +403,10 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
         },
         SpawnOpts::default(),
     );
-    placement.lock().unwrap().insert(first.clone(), 0);
+    placement
+        .lock()
+        .unwrap()
+        .insert(local_pid_key(&first, schedulers[0].vm_identity_domain()), 0);
     let second = schedulers[1].spawn(
         driver_module,
         EntryPoint {
@@ -404,7 +415,10 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
         },
         SpawnOpts::default(),
     );
-    placement.lock().unwrap().insert(second.clone(), 1);
+    placement.lock().unwrap().insert(
+        local_pid_key(&second, schedulers[1].vm_identity_domain()),
+        1,
+    );
 
     let barrier = Arc::new(Barrier::new(2));
     let mut threads = Vec::new();

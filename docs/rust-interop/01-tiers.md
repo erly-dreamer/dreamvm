@@ -60,8 +60,9 @@ let count = counter.call_blocking(
 )?;
 ```
 
-The returned `ProcessHandle` is scoped to that VM. Its `pid()` remains the
-canonical pid used in encoded protocols and diagnostics.
+The returned `ProcessHandle` is scoped to that VM. Its `pid()` retains exact
+VM provenance; `erly_pid()` is the explicit canonical projection used at
+protocol and diagnostic boundaries.
 
 Callbacks run synchronously on the service's Tokio drive task. Keep state
 updates bounded. When preparing only the reply requires async work, return

@@ -12,11 +12,11 @@
 //! measuring the per-probe wall-clock cost as N grows. Two arms are kept
 //! inline as a lasting A/B reference:
 //!
-//! - `legacy_threads_N` -- a single global `RwLock<HashSet<ErlPid>>`, the
+//! - `legacy_threads_N` -- a single global `RwLock<HashSet<DreamPid>>`, the
 //!   pre-lever shape. Every reader takes the SAME lock, so the read-side
 //!   atomic lives on ONE cache line bounced across all N readers; per-probe
 //!   cost climbs as N rises.
-//! - `sharded_threads_N` -- sixteen independent `RwLock<HashSet<ErlPid>>`
+//! - `sharded_threads_N` -- sixteen independent `RwLock<HashSet<DreamPid>>`
 //!   buckets keyed by `pid.id() & 15`, the landed shape. A probe locks ONE
 //!   shard, so concurrent probes for different pids take different locks and
 //!   do not bounce one another's cache lines.
@@ -36,30 +36,30 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 
 /// Shard count for the sharded arm. Matches the landed `LiveSet`.
 const NUM_SHARDS: usize = 16;
 const SHARD_MASK: usize = NUM_SHARDS - 1;
 
-/// The pre-lever shape: one node-global `RwLock<HashSet<ErlPid>>`. Every
+/// The pre-lever shape: one node-global `RwLock<HashSet<DreamPid>>`. Every
 /// reader takes this lock.
-struct LegacyLiveSet(RwLock<HashSet<ErlPid>>);
+struct LegacyLiveSet(RwLock<HashSet<DreamPid>>);
 
 impl LegacyLiveSet {
-    fn contains(&self, pid: &ErlPid) -> bool {
+    fn contains(&self, pid: &DreamPid) -> bool {
         self.0.read().expect("poisoned").contains(pid)
     }
 }
 
 /// The landed shape: `NUM_SHARDS` independent shard locks. A probe locks one.
 struct ShardedLiveSet {
-    shards: [RwLock<HashSet<ErlPid>>; NUM_SHARDS],
+    shards: [RwLock<HashSet<DreamPid>>; NUM_SHARDS],
 }
 
 impl ShardedLiveSet {
-    fn from_pids<I: IntoIterator<Item = ErlPid>>(pids: I) -> Self {
-        let mut shards: [RwLock<HashSet<ErlPid>>; NUM_SHARDS] =
+    fn from_pids<I: IntoIterator<Item = DreamPid>>(pids: I) -> Self {
+        let mut shards: [RwLock<HashSet<DreamPid>>; NUM_SHARDS] =
             core::array::from_fn(|_| RwLock::new(HashSet::new()));
         for pid in pids {
             let idx = (pid.id() as usize) & SHARD_MASK;
@@ -71,7 +71,7 @@ impl ShardedLiveSet {
         ShardedLiveSet { shards }
     }
 
-    fn contains(&self, pid: &ErlPid) -> bool {
+    fn contains(&self, pid: &DreamPid) -> bool {
         let idx = (pid.id() as usize) & SHARD_MASK;
         self.shards[idx].read().expect("poisoned").contains(pid)
     }
@@ -79,10 +79,10 @@ impl ShardedLiveSet {
 
 /// Build `n` synthetic local pids with round-robin ids (matching the live
 /// `PidGenerator`, which increments `id` by one per spawn).
-fn bench_pids(n: u32) -> Vec<ErlPid> {
-    let node = Atom::known("nonode@nohost");
+fn bench_pids(n: u32) -> Vec<DreamPid> {
+    let domain = VmIdentityDomain::new();
     (1..=n)
-        .map(|i| ErlPid::new(node.clone(), i, 0, 0))
+        .map(|i| domain.mint_pid(i, 0).expect("valid benchmark pid"))
         .collect()
 }
 
@@ -97,8 +97,8 @@ fn bench_pids(n: u32) -> Vec<ErlPid> {
 /// probes across `NUM_SHARDS` independent locks.
 fn run_contention<S: Send + Sync + 'static>(
     set: &Arc<S>,
-    contains_fn: fn(&S, &ErlPid) -> bool,
-    pids: &[ErlPid],
+    contains_fn: fn(&S, &DreamPid) -> bool,
+    pids: &[DreamPid],
     n_threads: usize,
     total_probes: u64,
 ) -> Duration {
@@ -144,8 +144,8 @@ fn run_contention<S: Send + Sync + 'static>(
 fn bench_contains<S: Send + Sync + 'static>(
     b: &mut criterion::Bencher,
     set: Arc<S>,
-    contains_fn: fn(&S, &ErlPid) -> bool,
-    pids: Arc<Vec<ErlPid>>,
+    contains_fn: fn(&S, &DreamPid) -> bool,
+    pids: Arc<Vec<DreamPid>>,
     n_threads: usize,
 ) {
     b.iter_custom(|iters| run_contention(&set, contains_fn, &pids, n_threads, iters));

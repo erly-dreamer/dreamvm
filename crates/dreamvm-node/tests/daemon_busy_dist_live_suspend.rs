@@ -97,7 +97,7 @@ async fn accept_one_initiator(
 /// Count the `SuspendDistSender` (park) events a `drain_busy_dist_suspends`
 /// produces.
 fn drain_park_count(node: &mut DreamNode) -> usize {
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
     node.drain_busy_dist_suspends(&tx);
     rx.drain()
         .into_iter()
@@ -123,8 +123,11 @@ async fn fast_peer_never_parks_and_stays_fast() {
     )
     .await;
 
-    let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 11, 0, 0));
-    let target = ErlPid::new(peer_node.parse().unwrap(), 100, 0, 0);
+    let sender = node
+        .identity_domain()
+        .mint_pid(11, 0)
+        .expect("local sender id is in range");
+    let target = DreamPid::external(ErlPid::new(peer_node.parse().unwrap(), 100, 0, 0));
     let payload = Term::binary(vec![0x42u8; 8 * 1024]); // 8 KiB, well under 1 MiB.
     let payload = dreamvm_term::OffHeapTerm::detach(&payload);
 
@@ -187,8 +190,11 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
     )
     .await;
 
-    let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 22, 0, 0));
-    let target = ErlPid::new(peer_node.parse().unwrap(), 200, 0, 0);
+    let sender = node
+        .identity_domain()
+        .mint_pid(22, 0)
+        .expect("local sender id is in range");
+    let target = DreamPid::external(ErlPid::new(peer_node.parse().unwrap(), 200, 0, 0));
     // 4 MiB payload -> a > 4 MiB wire frame: far above the 1 MiB +zdbbl and any
     // loopback kernel send buffer, so try_flush leaves the bulk queued.
     let big = Term::binary(vec![0xC3u8; 4 * 1024 * 1024]);
@@ -209,7 +215,7 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
     );
 
     // SUSPEND: the busy up-crossing recorded a park for the sender.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
     node.drain_busy_dist_suspends(&tx);
     let parks: Vec<_> = rx
         .drain()
@@ -231,7 +237,7 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
 
     // Now the peer starts reading. Interleave the initiator's reads with the
     // serve-loop backstop so the queue drains and reconciles below +zdbbl / 2.
-    let (tx2, rx2) = DistInbox::new();
+    let (tx2, rx2) = DistInbox::new_in_domain(node.identity_domain().clone());
     let mut resumes = 0usize;
     let mut rounds = 0usize;
     // The queue must STAY busy while the buffer is above +zdbbl/2 and resume

@@ -385,8 +385,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `whereis_pid`, `error_tuple`, `make_ref`, portable ETF, and local-pid send
   work there without exposing `EnvOps`, a process table, or an ambient VM.
   Destructors and `down` callbacks use a fresh process-independent arena with
-  those exact-VM operations except caller identity/timeslice. Dirty `make_ref`
-  and atom operations use D2-VM. Dirty
+  those exact-VM operations except caller identity/timeslice. Their resource
+  allocation capability receives the exact VM domain separately from the
+  opaque membership-only domain retained by `LocalPid`; the shim cannot widen
+  a local-pid handle into identity authority. Dirty `make_ref` and atom
+  operations use D2-VM. Dirty
   `whereis_pid`, caller identity, and pid liveness use the query-only
   D2-process capability. Dirty `send` uses a distinct synchronous effect
   capability routed to the caller's scheduler. The worker detaches its encoded

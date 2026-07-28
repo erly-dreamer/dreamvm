@@ -25,13 +25,13 @@ use std::sync::Arc;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{Process, ProcessTable, SpawnDefaultsStore, SpawnOpts};
-use dreamvm_term::Pid;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::VmIdentityDomain;
 
-fn make_process(seq: u32) -> Process {
-    let node = "nonode@nohost".parse().expect("valid node atom");
-    let pid = Pid::new(ErlPid::new(node, 1, seq, 0));
-    Process::new(pid, SpawnOpts::default())
+fn make_process(domain: &VmIdentityDomain, seq: u32) -> Process {
+    let pid = domain
+        .mint_pid(1, seq)
+        .expect("benchmark pid fields are valid");
+    Process::new(domain.clone(), pid, SpawnOpts::default())
 }
 
 /// Allocate a batch of N fresh processes (drop happens implicitly via
@@ -43,10 +43,10 @@ fn bench_spawn_footprint(c: &mut Criterion) {
         group.throughput(criterion::Throughput::Elements(batch as u64));
         group.bench_function(format!("batch_{batch}"), |b| {
             b.iter_batched(
-                || (),
-                |_| {
+                VmIdentityDomain::new,
+                |domain| {
                     let v: Vec<Process> = (0..batch)
-                        .map(|i| make_process(black_box(i as u32)))
+                        .map(|i| make_process(&domain, black_box(i as u32)))
                         .collect();
                     black_box(v)
                 },

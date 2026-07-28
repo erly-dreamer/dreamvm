@@ -69,7 +69,7 @@ fn build_sched(fixture: &str) -> (Scheduler, DreamModule) {
 }
 
 /// A process that parks forever, accumulating its mailbox -- used as the tracer.
-fn spawn_parked_tracer(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked_tracer(sched: &mut Scheduler) -> dreamvm_term::Pid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
     let at = sched.atom_table();

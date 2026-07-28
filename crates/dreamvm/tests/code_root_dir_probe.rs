@@ -63,7 +63,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 /// Spin the scheduler until the entry process exits; return its exit value.
-fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Term {
+fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
     for _ in 0..8_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return value,

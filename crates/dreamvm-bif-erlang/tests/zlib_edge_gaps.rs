@@ -1363,7 +1363,7 @@ fn set_controlling_process_returns_ok_for_valid_args() {
             .parse::<erly_symbols::Atom>()
             .expect("valid atom");
         let inner_pid = erly_symbols::Pid::new(node_atom, 1, 0, 0);
-        Term::from(dreamvm_term::Pid::new(inner_pid))
+        Term::from(dreamvm_term::Pid::external(inner_pid))
     };
 
     let z = ok_term(bif.dispatch(open_ref, &[]));
@@ -1467,7 +1467,7 @@ use dreamvm_term::Pid;
 /// A distinct local pid (`nonode@nohost`, serial `n`).
 fn test_pid(n: u32) -> Pid {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom");
-    Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
 }
 
 /// Assert a dispatch returned `error:not_on_controlling_process`.

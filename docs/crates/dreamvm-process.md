@@ -76,20 +76,27 @@ PID, reference, port, and atom identity comes from `erly-symbols`.
 `dreamvm-term` supplies the in-VM packed representation; this crate does not
 define competing identity types. See ADR 0004.
 
-Local pid ownership follows OTP's internal-pid identity. A pid that leaves an
-embedded VM may return with the VM's wire node name and live creation even
-though the resident process was minted under the boot-time internal name.
-Lookup, lifecycle bookkeeping, scheduler-home resolution, and the inbox
-directory all normalize that wire form to the same local `(id, serial)`
-identity. A genuinely foreign node remains on the distribution path.
+Local pid ownership follows OTP's internal-pid identity. A resident pid retains
+the table's `VmIdentityDomain`; lookup, lifecycle bookkeeping, scheduler-home
+resolution, and the inbox directory validate that provenance before deriving
+the compact `(id, serial)` key. Source-erased wire input becomes local only
+when VM-bound decode classifies an exact current node and creation. Stale,
+foreign, and mismatched-domain values remain outside local routing.
 
-The wire alias belongs to one complete distribution incarnation. Dynamic stop
-keeps it while peers and their node-down cleanup remain live, then clears it on
-each scheduler owner before the VM returns to its non-distributed state. The
-same reset drops every residual outbound send, relationship, distributed-spawn,
-late-reply cleanup/quarantine, name-monitor binding, and off-VM channel-monitor
-artifact after the old coordinator's final flush, so none can reach a same-name
-restart. A later activation installs a fresh alias without rewriting resident
+`LocalPidKey` is a cached lookup capability, not a public numeric identity. It
+retains the VM domain that authorized the compact key, and every read, mutable
+lookup, receive ingest, and timer-cancellation fast path rechecks that domain.
+Two VMs can allocate the same visible id and serial without either VM's cached
+key addressing the other's process. Runtime queues retain DREAM pid/reference
+wrappers for the same reason; conversion to `erly-symbols` belongs only at an
+explicit wire or observability adapter.
+
+The shared domain owns one complete distribution incarnation. Dynamic stop
+keeps it active while peers and node-down cleanup remain live, then resets it
+only after each scheduler owner has discarded residual outbound sends,
+relationships, distributed-spawn state, late-reply cleanup/quarantine,
+name-monitor bindings, and off-VM channel-monitor artifacts. A later
+activation changes the domain's wire projection without rewriting resident
 pids.
 
 ## Process table responsibilities
@@ -330,13 +337,12 @@ The latter carry a type-erased, non-blocking completion sender so a native
 operation can resolve through the same alias-shaped protocol without adding an
 async-runtime dependency to this crate.
 
-Alias keys use the VM's internal local-reference identity. A statically named
-VM can mint a reference that already carries its public node name, while a
-dynamically named VM can receive that same public identity only after a wire
-round trip. `ProcessTable` canonicalizes both forms when an alias enters the
-shared registry and at lookup boundaries. The reference exposed to BEAM code
-and distribution keeps its public node identity; only the registry key is
-normalized.
+Alias keys use a validated local-reference key derived from an Internal
+reference in the VM's domain. An exact-current source-erased wire reference is
+classified into that domain before it reaches the registry; stale, foreign,
+and mismatched-domain references cannot resolve local alias rights. The
+reference exposed to BEAM code and distribution projects its current public
+node identity only at that outward boundary.
 
 `LiveSet` is a read-heavy, sharded view used when a caller needs to distinguish
 a live local pid from a stale or remote one without borrowing every sibling
@@ -383,10 +389,11 @@ migration keeps the reconnect fence armed until the destination has observed
 node-down, closing the ordering window between the separate distribution and
 migration inboxes without pinning application work to one scheduler.
 
-Locally minted identities are normalized carefully when a value has made a wire
-round trip or the node has acquired a distributed name. Locality is determined
-from canonical node identity and creation semantics, not from string equality
-alone.
+Locally minted identities retain their VM domain across copies, detached
+storage, scheduler migration, and wire projection. Source-erased inbound
+values classify as local only on an exact current node-and-creation match;
+known-source cross-VM movement remains External even if visible fields happen
+to match.
 
 ## Rust extension points
 

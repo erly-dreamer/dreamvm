@@ -484,7 +484,7 @@ impl<T: OnOwnerDown> OwnerDownHook for ResourceInner<T> {
         if let Some(value) = guard.as_ref() {
             // A panicking hook must not unwind into the exit sweep. The panic is
             // contained and the resource proceeds to its normal force-close.
-            let _ = catch_unwind(AssertUnwindSafe(|| value.on_owner_down(owner.inner())));
+            let _ = catch_unwind(AssertUnwindSafe(|| value.on_owner_down(owner)));
         }
     }
 }

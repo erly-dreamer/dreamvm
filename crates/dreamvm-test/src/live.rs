@@ -22,8 +22,8 @@ use dreamvm_nif::{Decode, OwnedTerm, TermRef};
 use dreamvm_node_substrate::{HostOp, HostOpSender};
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
+use erly_symbols::Atom;
 
 /// The registered name of the facade's message sink.
 const SINK_NAME: &str = "dreamvm_test_sink";
@@ -56,7 +56,7 @@ pub struct LiveVm {
     vm: SchedulerRuntime,
     sink_rx: StdReceiver<OffHeapTerm>,
     sink_name: Atom,
-    sink_pid: Pid,
+    sink_pid: DreamPid,
     host_op_tx: HostOpSender,
     /// The clock handle, `Some` only when this VM was started
     /// virtual-clock capable. Captured before the scheduler moves onto its
@@ -214,7 +214,6 @@ impl LiveVm {
         // The kill path reaches the live scheduler off-thread through its
         // host-operation channel.
         let host_op_tx = scheduler.host_op_sender();
-
         // Pillar-3: capture the clock control handle when this VM was built
         // virtual-clock capable (ADR 0036: the `clock` construction capability
         // installed it during seed build). `test_clock` is `Ok` iff capable.
@@ -252,7 +251,7 @@ impl LiveVm {
     }
 
     /// Return the assertion sink's pid.
-    pub fn sink_pid(&self) -> Pid {
+    pub fn sink_pid(&self) -> DreamPid {
         self.sink_pid.clone()
     }
 
@@ -377,7 +376,7 @@ impl LiveVm {
     ///
     /// Returns [`TestVmError::SchedulerStopped`](crate::TestVmError::SchedulerStopped)
     /// when the scheduler can no longer accept the request.
-    pub fn kill(&self, pid: Pid) -> Result<(), crate::TestVmError> {
+    pub fn kill(&self, pid: DreamPid) -> Result<(), crate::TestVmError> {
         request_termination(&self.host_op_tx, pid)
     }
 
@@ -498,7 +497,7 @@ impl LiveVm {
     }
 }
 
-fn request_termination(host_op_tx: &HostOpSender, pid: Pid) -> Result<(), crate::TestVmError> {
+fn request_termination(host_op_tx: &HostOpSender, pid: DreamPid) -> Result<(), crate::TestVmError> {
     host_op_tx
         .send(HostOp::TerminateLocal { pid, reason: None })
         .map_err(|_| crate::TestVmError::SchedulerStopped)
@@ -562,11 +561,7 @@ mod tests {
 
     #[test]
     fn drain_waits_for_an_accepted_delivery_behind_saturated_host_work() {
-        let mut scheduler = Scheduler::with_node(
-            AtomTable::default(),
-            BifTable::new(),
-            Some("drain-test@localhost"),
-        );
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (slow_pid, slow_host) = spawn_rust_process(
             SlowHost {
@@ -585,10 +580,13 @@ mod tests {
             .build()
             .expect("runtime builds");
 
-        rt.block_on(node.send(
-            node.assume_pid_scope(slow_pid),
-            "occupy scheduler".to_owned(),
-        ))
+        rt.block_on(
+            node.send(
+                node.try_assume_pid_scope(slow_pid.to_erly())
+                    .expect("spawned PID belongs to this VM"),
+                "occupy scheduler".to_owned(),
+            ),
+        )
         .expect("slow-host send accepted");
         started_rx
             .recv_timeout(Duration::from_secs(1))
@@ -606,11 +604,7 @@ mod tests {
 
     #[test]
     fn drain_repeatedly_fences_an_immediate_idle_vm_send() {
-        let scheduler = Scheduler::with_node(
-            AtomTable::default(),
-            BifTable::new(),
-            Some("drain-race-test@localhost"),
-        );
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let vm = LiveVm::start_scheduler(scheduler);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -631,18 +625,19 @@ mod tests {
 
     #[test]
     fn drain_does_not_wait_for_a_future_timer_or_idle_process() {
-        let mut scheduler = Scheduler::with_node(
-            AtomTable::default(),
-            BifTable::new(),
-            Some("drain-timer-test@localhost"),
-        );
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let idle_pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
         scheduler
             .process_table_mut()
             .get_mut(&idle_pid)
             .expect("idle process alive")
             .status = dreamvm_process::ProcessStatus::Waiting;
-        let dest = Term::pid(dreamvm_term::Pid::new(idle_pid));
+        let dest = Term::pid(
+            scheduler
+                .process_table()
+                .resident_pid(&idle_pid)
+                .expect("spawned process retains its VM identity"),
+        );
         scheduler
             .process_table_mut()
             .arm_native_timer(&dest, 10_000, Term::int(1), false)

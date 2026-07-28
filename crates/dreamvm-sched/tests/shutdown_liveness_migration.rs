@@ -14,7 +14,6 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{Pid as DreamPid, Term};
-use erly_symbols::Pid as ErlPid;
 
 struct TableLowerer<'a>(&'a AtomTable);
 
@@ -37,7 +36,7 @@ fn load_fallback_master(scheduler: &mut Scheduler) -> DreamModule {
     module
 }
 
-fn seed_application_master(scheduler: &mut Scheduler, master: &ErlPid) {
+fn seed_application_master(scheduler: &mut Scheduler, master: &DreamPid) {
     scheduler.init_otp_ac_tab_ets();
     let atoms = scheduler.arc_atom_table();
     let caller = scheduler
@@ -65,7 +64,7 @@ fn seed_application_master(scheduler: &mut Scheduler, master: &ErlPid) {
         .insert(
             &table,
             &caller,
-            Term::tuple2(row_key, Term::pid(DreamPid::new(master.clone()))),
+            Term::tuple2(row_key, Term::pid(master.clone())),
         )
         .expect("insert application master row");
 }
@@ -114,7 +113,7 @@ fn migrated_fallback_master_receives_shutdown_and_finishes_bounded_drain() {
     schedulers[PRIMARY]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(master.clone()),
+            pid: master.clone(),
             requester_home: SIBLING,
         });
     let _ = schedulers[PRIMARY].run_one();

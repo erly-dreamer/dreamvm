@@ -22,15 +22,13 @@ use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::{OffHeapTerm, VmIdentityDomain};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 
 use crate::NoprocReply;
 use crate::autoload::AutoloadPrepared;
 use crate::code_service::CodeOperationPrepared;
 
-pub(crate) type DistInboxRoutes =
-    Arc<Vec<(DistInboxSender, Arc<tokio::sync::Notify>)>>;
+pub(crate) type DistInboxRoutes = Arc<Vec<(DistInboxSender, Arc<tokio::sync::Notify>)>>;
 
 /// BEAM-engine I/O state owned by one scheduler.
 ///
@@ -190,7 +188,7 @@ pub struct SchedulerIo {
     pub halt_drain: Option<HaltDrain>,
 
     /// Pending apply-result routes (the VM-apply trampoline), keyed on the
-    /// transient applier pid.
+    /// transient applier's domain-validated local `(id, serial)`.
     ///
     /// `HostOp::ApplyMfa` (KA-3 file device) and `HostOp::ApplyMfaNative` (the
     /// native-callback-into-BEAM primitive) both spawn a transient process to
@@ -202,7 +200,7 @@ pub struct SchedulerIo {
     /// (native callback). Empty for every scheduler that serves neither, so the
     /// per-exit lookup is a single `is_empty` short-circuit and behaviour is
     /// byte-identical.
-    pub apply_result_routes: HashMap<ErlPid, ApplyResultRoute>,
+    pub apply_result_routes: HashMap<(u32, u32), ApplyResultRoute>,
 
     /// One-shot senders a native caller deposited while awaiting a
     /// `HostOp::ApplyMfaNative`, keyed on the request `token`.
@@ -233,7 +231,7 @@ pub struct SchedulerIo {
     /// that route is the migration pin, so the runner and both scheduler-local
     /// registries cannot be separated. Empty for every scheduler with no
     /// in-flight eval.
-    pub eval_runners: HashMap<ErlRef, ErlPid>,
+    pub eval_runners: HashMap<Vec<u32>, DreamPid>,
 }
 
 /// A one-shot route recorded when a transient applier is spawned: on the
@@ -245,7 +243,7 @@ pub enum ApplyResultRoute {
     /// next slot and resumes the suspended device loop.
     Device {
         /// The device pid awaiting the apply-result.
-        device_pid: ErlPid,
+        device_pid: DreamPid,
         /// The `get_until` token correlating the result to the suspended request.
         token: u64,
     },
@@ -263,15 +261,16 @@ pub enum ApplyResultRoute {
     /// Crash-isolated MFA evaluation requested by a scheduler fiber.
     FiberEval {
         /// The fiber whose parked coroutine receives the outcome.
-        fiber: ErlPid,
+        fiber: DreamPid,
     },
     /// Custom `erl_tracer` module `enabled/3` stage: this route is the outcome
     /// of a `Module:enabled(Tag, State, Tracee)` transient applier. When it
     /// returns the atom `trace`, the scheduler spawns the follow-on
     /// `Module:trace(Tag, State, Tracee, TraceTerm, Opts)` applier; `discard`
     /// (or any non-atom / raised outcome) drops the event; `remove` untraces the
-    /// tracee. The follow-on payload rides as ETF (`Send`, heap-independent)
-    /// because the enabled applier resolves on a later slot.
+    /// tracee. The follow-on payload is detached once into VM-owned
+    /// [`dreamvm_term::OffHeapTerm`] values because the enabled applier resolves
+    /// on a later slot.
     ModuleTraceEnabled(Box<ModuleTracePayload>),
     /// A transient applier whose outcome is intentionally ignored: the
     /// `erl_tracer` `trace/5` callback returns `ok`, which OTP discards.
@@ -286,14 +285,14 @@ pub enum ApplyResultRoute {
     EvalAlias {
         /// The channel-alias ref the reply routes through AND the eval was keyed
         /// by (`{Ref, Outcome}`'s `Ref`, and the `eval_runners` key).
-        alias: ErlRef,
+        alias: DreamRef,
     },
 }
 
 /// A fiber operation waiting for a BEAM destination resolver callback.
 pub struct FiberResolverPayload {
     /// The fiber whose trap must be resumed.
-    pub fiber: ErlPid,
+    pub fiber: DreamPid,
     /// The send or call to continue after resolution.
     pub operation: FiberResolvedOperation,
 }
@@ -316,21 +315,22 @@ pub enum FiberResolvedOperation {
 
 /// The follow-on payload carried by [`ApplyResultRoute::ModuleTraceEnabled`]:
 /// everything needed to spawn `Module:trace/5` once `enabled/3` returns
-/// `trace`. Terms are ETF-encoded so the payload is `Send` and survives the
-/// slots between the enabled spawn and its resolution.
+/// `trace`. Terms are detached so the payload is `Send`, preserves exact VM
+/// provenance and opaque resources, and survives the slots between the enabled
+/// spawn and its resolution.
 pub struct ModuleTracePayload {
     /// The tracer module (implements `enabled/3` + `trace/5`).
     pub module: erly_symbols::Atom,
     /// The traced process, needed to honor an `enabled/3` -> `remove` verdict.
-    pub tracee: ErlPid,
+    pub tracee: DreamPid,
     /// `TracerState` (`argv[1]`).
-    pub state: erly_etf::Term,
+    pub state: dreamvm_term::OffHeapTerm,
     /// Trace tag (`argv[0]`).
-    pub tag: erly_etf::Term,
+    pub tag: dreamvm_term::OffHeapTerm,
     /// `TraceTerm` (`argv[3]` of `trace/5`).
-    pub term: erly_etf::Term,
+    pub term: dreamvm_term::OffHeapTerm,
     /// `Opts` map (`argv[4]` of `trace/5`).
-    pub opts: erly_etf::Term,
+    pub opts: dreamvm_term::OffHeapTerm,
 }
 
 /// An `init:stop`-requested halt draining toward quiescence.
@@ -351,12 +351,12 @@ impl SchedulerIo {
         port_id_generator: PortIdGenerator,
         identity_domain: VmIdentityDomain,
     ) -> Self {
-        let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
+        let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new_in_domain(identity_domain.clone());
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
         Self {
-            port_table: PortTable::with_vm_resources_and_id_generator_in_domain(
+            port_table: PortTable::with_vm_resources_and_id_generator(
                 io_accounting,
                 environment,
                 port_id_generator,

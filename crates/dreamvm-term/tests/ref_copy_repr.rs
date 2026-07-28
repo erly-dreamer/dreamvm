@@ -26,7 +26,7 @@ fn mint_local_ref() -> Ref {
     let words = ref_counter_words(counter);
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
     let inner = erly_symbols::Ref::new(node, 0, &words).expect("valid 3-word ref");
-    Ref::new(inner)
+    Ref::external(inner)
 }
 
 /// The `[alias|Ref]` reply-tag cons wrapped in the `{Tag, Reply}` gen:call reply
@@ -138,10 +138,10 @@ fn distinct_refs_are_not_equal() {
 fn same_node_refs_with_different_creation_are_distinct() {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
     let ids = [7u32, 3, 0];
-    let creation_zero = Term::reference(Ref::new(
+    let creation_zero = Term::reference(Ref::external(
         erly_symbols::Ref::new(node.clone(), 0, &ids).expect("valid ref"),
     ));
-    let creation_seven = Term::reference(Ref::new(
+    let creation_seven = Term::reference(Ref::external(
         erly_symbols::Ref::new(node, 7, &ids).expect("valid ref"),
     ));
 

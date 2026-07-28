@@ -1,9 +1,10 @@
 //! `PortTable`: per-scheduler registry of open ports.
 //!
 //! The table is a plain scheduler-owned `HashMap<u64, Port>` with no concurrent
-//! access. The key is the port's numeric `id` field from `erly_symbols::Port`
-//! (`Port::id() -> u64`). This matches the scheduler-owned shape of
-//! `ProcessTable`; ports remain local to their VM.
+//! access. The key is a compact numeric ID derived only after a [`DreamPort`]
+//! has been validated against this table's [`VmIdentityDomain`]. Retained port,
+//! owner, and monitor identities remain DREAM wrappers so they preserve their
+//! VM provenance across distribution activation.
 //!
 //! ## Owner-exit handling
 //!
@@ -12,41 +13,67 @@
 //! process, closes their port-side streams, and returns the affected port and
 //! owner identities so the scheduler can finish the protocol cleanup.
 //!
-//! The port owner is stored as a full `erly_symbols::Pid`. Identity lives in
-//! `erly-symbols`. This allows `port_info(Port, connected)` to return a real
-//! Pid term without scheduler context, and `{connect, Pid}` ownership transfer
-//! to work by direct field update.
+//! The port owner is stored as a [`DreamPid`]. Its canonical BEAM projection
+//! still comes from `erly-symbols`, but the retained wrapper carries the
+//! authority needed for local routing and follows the VM's wire identity.
 //!
 //! ## Message delivery
 //!
 //! `PortTable::drain_port_messages` collects pending messages from all open
-//! ports and returns them as `(ErlPort, ErlPid, PortMessage)` triples. The
+//! ports and returns them as `(DreamPort, DreamPid, PortMessage)` triples. The
 //! caller (scheduler) converts each to a mailbox term and delivers to the owner.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
-use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 use tokio::sync::Notify;
 
-use dreamvm_term::{AtomIndex, OffHeapTerm, Term, VmIdentityDomain};
+use dreamvm_term::{
+    AtomIndex, OffHeapTerm, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Term,
+    VmIdentityDomain,
+};
 
 use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage};
 use crate::port_id::PortIdGenerator;
 use crate::ram_file::RamFilePort;
 
+/// A port-table operation received an identity without authority in this VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortIdentityError {
+    /// A process identity was External or belonged to another VM domain.
+    NonLocalPid,
+    /// A port identity was External or belonged to another VM domain.
+    NonLocalPort,
+    /// A reference was External or belonged to another VM domain.
+    NonLocalRef,
+}
+
+impl fmt::Display for PortIdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let identity = match self {
+            Self::NonLocalPid => "pid",
+            Self::NonLocalPort => "port",
+            Self::NonLocalRef => "reference",
+        };
+        write!(f, "{identity} is not owned by this VM")
+    }
+}
+
+impl std::error::Error for PortIdentityError {}
+
 /// Current metadata shared by the public port-info and ownership operations.
 #[derive(Clone, Debug)]
 pub struct PortInfoSnapshot {
-    /// Canonical port identity.
-    pub id: ErlPort,
+    /// VM-owned port identity.
+    pub id: DreamPort,
     /// Process currently connected to the port.
-    pub owner: ErlPid,
+    pub owner: DreamPid,
     /// Driver or spawned-command name.
     pub name: String,
     /// Bytes delivered from the port to BEAM.
@@ -65,9 +92,9 @@ pub struct PortInfoSnapshot {
 
 /// Per-scheduler registry of all open ports.
 ///
-/// The table maps `port.id.id()` (the u64 numeric ID) to the [`Port`] struct.
-/// This allows O(1) lookup by the numeric ID that is embedded in the
-/// `Repr::Port(dreamvm_term::Port)` term.
+/// The table maps each validated local port's compact numeric ID to the
+/// [`Port`] struct. This allows O(1) lookup while retained identities keep
+/// their DREAM wrapper provenance.
 ///
 /// Each scheduler owns one table. Their [`PortIdGenerator`] clones share a
 /// node-wide atomic sequence, keeping identities unique across the VM without
@@ -101,7 +128,7 @@ pub struct PortTable {
     /// OTP: the IP tracer is an entry in the same port table as spawn ports;
     /// DREAM separates the two backing maps but shares the `PortIdGenerator`
     /// so the ID spaces do not collide.
-    ip_tracers: HashMap<u64, (IpTracerPort, ErlPort, ErlPid, String)>,
+    ip_tracers: HashMap<u64, (IpTracerPort, DreamPort, DreamPid, String)>,
     /// In-VM `ram_file_drv` ports keyed by numeric port ID.
     ///
     /// These back `file:open(Bin, [ram, ...])` and
@@ -110,12 +137,13 @@ pub struct PortTable {
     /// `ram_file_drv` command protocol. `port_command/2` runs the command
     /// synchronously and queues a reply, which [`Self::drain_port_messages`]
     /// delivers to the owner as `{Port, {data, Reply}}`. Stored alongside the
-    /// owner's canonical `ErlPort` / `ErlPid` for drain and owner-exit cleanup.
+    /// owner's [`DreamPort`] / [`DreamPid`] wrappers for drain and owner-exit
+    /// cleanup.
     ///
     /// OTP: `ram_file_drv` is a linked-in driver in the same port table as
     /// spawn ports; DREAM separates the backing maps but shares the
     /// `PortIdGenerator` so the ID spaces do not collide.
-    ram_files: HashMap<u64, (RamFilePort, ErlPort, ErlPid)>,
+    ram_files: HashMap<u64, (RamFilePort, DreamPort, DreamPid)>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
     /// `erlang:port_get_data/1`).
     ///
@@ -173,7 +201,7 @@ pub struct PortTable {
     /// OTP: `erts_suspend` fires `monitor_busy_port(c_p, prt->common.id)` at the
     /// suspend point; DREAM records the event here and emits the monitor
     /// message from the scheduler where the monitor process table lives.
-    busy_suspends: Vec<(ErlPid, ErlPort)>,
+    busy_suspends: Vec<(DreamPid, DreamPort)>,
     /// Processes monitoring each port (`erlang:monitor(port, PortOrName)`),
     /// keyed by the port's numeric id. The target half of a port monitor; the
     /// origin half lives on the monitoring process
@@ -207,7 +235,7 @@ pub struct PortTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortDownObject {
     /// A by-handle monitor: the object is the port itself.
-    Handle(ErlPort),
+    Handle(DreamPort),
     /// A by-name monitor: the object is `{Name, node()}`, not the bare port
     /// (mirroring a by-name process monitor). The node is the local node,
     /// supplied by the delivery site when it builds the term.
@@ -220,9 +248,9 @@ pub enum PortDownObject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMonitorDown {
     /// The monitoring process to notify.
-    pub observer: ErlPid,
+    pub observer: DreamPid,
     /// The monitor reference (the DOWN's `Ref`).
-    pub mref: ErlRef,
+    pub mref: DreamRef,
     /// The DOWN object (port handle, or `{Name, Node}` for a by-name monitor).
     pub object: PortDownObject,
 }
@@ -233,10 +261,10 @@ pub struct PortMonitorDown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMonitor {
     /// The monitor reference issued at `monitor/2` time (the DOWN's `Ref`).
-    pub mref: ErlRef,
+    pub mref: DreamRef,
     /// The monitoring process (an entry of `port_info(monitored_by)`; the DOWN
     /// recipient).
-    pub observer: ErlPid,
+    pub observer: DreamPid,
     /// `Some(Name)` when the monitor was created by a registered port name: the
     /// DOWN object is then `{Name, node()}` rather than the port handle
     /// (mirroring a by-name process monitor). The node is always the local node,
@@ -253,7 +281,7 @@ pub struct PortMonitor {
 /// consumer (`dreamvm-logging`) need not depend on the port term types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortSnapshot {
-    /// The port id, as `erly_symbols::Port` display form `#Port<node.id>`.
+    /// The port id in BEAM display form, `#Port<node.id>`.
     pub id: String,
     /// The port's numeric id (DREAM's port-table key; the analogue of OTP's
     /// `internal_port_index` "Slot").
@@ -285,40 +313,31 @@ impl PortTable {
     ///   `erlang:system_info(port_limit)` -> `524288`.
     pub const DEFAULT_MAX_PORTS: u32 = 524_288;
 
-    /// Create an empty port table with a fresh ID generator.
-    pub fn new() -> Self {
+    /// Create an empty port table in the owning VM's identity domain.
+    pub fn new(identity_domain: VmIdentityDomain) -> Self {
         Self::with_vm_resources(
             Arc::new(IoAccounting::new()),
             Arc::new(EnvStore::from_host()),
+            identity_domain,
         )
     }
 
     /// Create an empty port table with its owning VM's resource handles.
-    pub fn with_vm_resources(io_accounting: Arc<IoAccounting>, environment: Arc<EnvStore>) -> Self {
+    pub fn with_vm_resources(
+        io_accounting: Arc<IoAccounting>,
+        environment: Arc<EnvStore>,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
         Self::with_vm_resources_and_id_generator(
             io_accounting,
             environment,
-            PortIdGenerator::local(),
+            PortIdGenerator::new(),
+            identity_domain,
         )
     }
 
-    /// Create an empty port table using a VM's shared port-ID sequence.
+    /// Create an empty port table using a VM's shared identity and port-ID sequence.
     pub fn with_vm_resources_and_id_generator(
-        io_accounting: Arc<IoAccounting>,
-        environment: Arc<EnvStore>,
-        id_gen: PortIdGenerator,
-    ) -> Self {
-        Self::with_vm_resources_and_id_generator_in_domain(
-            io_accounting,
-            environment,
-            id_gen,
-            VmIdentityDomain::new(),
-        )
-    }
-
-    /// Create an empty port table inside an established VM identity domain.
-    #[doc(hidden)]
-    pub fn with_vm_resources_and_id_generator_in_domain(
         io_accounting: Arc<IoAccounting>,
         environment: Arc<EnvStore>,
         id_gen: PortIdGenerator,
@@ -349,6 +368,28 @@ impl PortTable {
         &self.identity_domain
     }
 
+    fn require_local_pid(&self, pid: &DreamPid) -> Result<(), PortIdentityError> {
+        pid.local_parts(&self.identity_domain)
+            .ok_or(PortIdentityError::NonLocalPid)?;
+        Ok(())
+    }
+
+    fn require_local_port(&self, port: &DreamPort) -> Result<u64, PortIdentityError> {
+        port.local_parts(&self.identity_domain)
+            .ok_or(PortIdentityError::NonLocalPort)
+    }
+
+    fn require_local_ref(&self, reference: &DreamRef) -> Result<(), PortIdentityError> {
+        reference
+            .local_parts(&self.identity_domain)
+            .ok_or(PortIdentityError::NonLocalRef)?;
+        Ok(())
+    }
+
+    fn invalid_owner(error: PortIdentityError) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+    }
+
     /// Clone the node-wide port-ID sequence used by this table.
     pub fn id_generator(&self) -> PortIdGenerator {
         self.id_gen.clone()
@@ -363,7 +404,7 @@ impl PortTable {
     /// monitor process.
     ///
     /// OTP: `monitor_busy_port`.
-    pub fn take_busy_suspends(&mut self) -> Vec<(ErlPid, ErlPort)> {
+    pub fn take_busy_suspends(&mut self) -> Vec<(DreamPid, DreamPort)> {
         std::mem::take(&mut self.busy_suspends)
     }
 
@@ -478,12 +519,12 @@ impl PortTable {
 
     /// Open a new port from the given config.
     ///
-    /// Issues a fresh `erly_symbols::Port` ID, spawns the OS process, and
+    /// Issues a fresh VM-owned port ID, spawns the OS process, and
     /// inserts the port into the table.  The port's reader task receives a
     /// clone of `self.data_notify` and fires it on each channel send, so the
     /// scheduler can wake immediately when port data arrives.
     ///
-    /// Returns the `ErlPort` identifier on success, or an `std::io::Error`
+    /// Returns the VM-owned port identifier on success, or an `std::io::Error`
     /// if the OS process could not be spawned.
     ///
     /// OTP: `open_port({spawn_executable, Path}, Opts)` and the `open_driver`
@@ -491,24 +532,31 @@ impl PortTable {
     pub fn open_port(
         &mut self,
         config: &PortConfig,
-        owner_pid: ErlPid,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
-    ) -> Result<ErlPort, std::io::Error> {
-        let id = self.id_gen.next();
+    ) -> Result<DreamPort, std::io::Error> {
+        self.require_local_pid(&owner_pid)
+            .map_err(Self::invalid_owner)?;
+        let dream_id = self
+            .identity_domain
+            .mint_port(self.id_gen.next())
+            .expect("port generator stays within OTP's numeric bound");
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
         let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
         let port = Port::spawn_with_pending_counter(
             config,
-            id.clone(),
+            dream_id.clone(),
             owner_pid,
             handle,
             signals,
             &self.environment,
         )?;
-        let key = id.id();
+        let key = dream_id
+            .local_parts(&self.identity_domain)
+            .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
-        Ok(id)
+        Ok(dream_id)
     }
 
     /// Open a non-spawning `open_port({fd, In, Out}, Opts)` port.
@@ -532,10 +580,15 @@ impl PortTable {
         in_fd: i64,
         out_fd: i64,
         config: &PortConfig,
-        owner_pid: ErlPid,
+        owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
-    ) -> Result<ErlPort, std::io::Error> {
-        let id = self.id_gen.next();
+    ) -> Result<DreamPort, std::io::Error> {
+        self.require_local_pid(&owner_pid)
+            .map_err(Self::invalid_owner)?;
+        let dream_id = self
+            .identity_domain
+            .mint_port(self.id_gen.next())
+            .expect("port generator stays within OTP's numeric bound");
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
         let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
@@ -543,17 +596,19 @@ impl PortTable {
             in_fd,
             out_fd,
             config,
-            id.clone(),
+            dream_id.clone(),
             owner_pid,
             handle,
             signals,
         )?;
-        let key = id.id();
+        let key = dream_id
+            .local_parts(&self.identity_domain)
+            .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
-        Ok(id)
+        Ok(dream_id)
     }
 
-    /// Register an IP-tracer port and return its fresh `ErlPort` identifier.
+    /// Register an IP-tracer port and return its fresh VM-owned identifier.
     ///
     /// `tracer` is a connected [`IpTracerPort`] (the framing engine + socket to
     /// the remote `dbg:trace_client`). The returned port ID is the term a
@@ -566,13 +621,21 @@ impl PortTable {
     pub fn register_ip_tracer(
         &mut self,
         tracer: IpTracerPort,
-        owner: ErlPid,
+        owner: DreamPid,
         name: String,
-    ) -> ErlPort {
-        let id = self.id_gen.next();
-        self.ip_tracers
-            .insert(id.id(), (tracer, id.clone(), owner, name));
-        id
+    ) -> Result<DreamPort, PortIdentityError> {
+        self.require_local_pid(&owner)?;
+        let dream_id = self
+            .identity_domain
+            .mint_port(self.id_gen.next())
+            .expect("port generator stays within OTP's numeric bound");
+        self.ip_tracers.insert(
+            dream_id
+                .local_parts(&self.identity_domain)
+                .expect("newly minted port belongs to this table"),
+            (tracer, dream_id.clone(), owner, name),
+        );
+        Ok(dream_id)
     }
 
     /// Route a built trace term to the IP-tracer port with the given numeric
@@ -586,16 +649,23 @@ impl PortTable {
     /// the trace-emit path sends a trace term to its tracer; for a process
     /// tracer that is a mailbox enqueue, for a port tracer it is this framed
     /// socket queue.
-    pub fn route_trace_to_ip_tracer(&mut self, port_id: u64, term: &Term) -> bool {
-        match self.ip_tracers.get_mut(&port_id) {
+    pub fn route_trace_to_ip_tracer(
+        &mut self,
+        port: &DreamPort,
+        term: &Term,
+    ) -> Result<bool, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        Ok(match self.ip_tracers.get_mut(&port_id) {
             Some((tracer, _, _, _)) => tracer.feed(term),
             None => false,
-        }
+        })
     }
 
-    /// `true` if the numeric ID names a registered IP-tracer port.
-    pub fn is_ip_tracer(&self, port_id: u64) -> bool {
-        self.ip_tracers.contains_key(&port_id)
+    /// `true` if the VM-owned identifier names a registered IP-tracer port.
+    pub fn is_ip_tracer(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
+        Ok(self
+            .ip_tracers
+            .contains_key(&self.require_local_port(port)?))
     }
 
     /// `true` if any IP-tracer port is registered in this table.
@@ -609,10 +679,12 @@ impl PortTable {
     /// For the ephemeral (`open_port({spawn, "trace_ip_drv 0 ..."})`) case this
     /// is the OS-assigned port the remote `dbg:trace_client(ip, Host, PortNo)`
     /// must connect to (the OTP `$p` get-listen-port control message).
-    pub fn ip_tracer_local_port(&self, port_id: u64) -> Option<u16> {
-        self.ip_tracers
+    pub fn ip_tracer_local_port(&self, port: &DreamPort) -> Result<Option<u16>, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        Ok(self
+            .ip_tracers
             .get(&port_id)
-            .and_then(|(tracer, _, _, _)| tracer.local_port().ok())
+            .and_then(|(tracer, _, _, _)| tracer.local_port().ok()))
     }
 
     /// Flush every IP-tracer port's queued frames to its socket.
@@ -636,7 +708,8 @@ impl PortTable {
         }
     }
 
-    /// Register an in-VM `ram_file_drv` port and return its fresh `ErlPort`.
+    /// Register an in-VM `ram_file_drv` port and return its fresh VM-owned
+    /// identifier.
     ///
     /// `binary_mode` reflects the `binary` open-port option (it governs how the
     /// data-reply tail is delivered to the owner). The buffer is empty until the
@@ -644,18 +717,28 @@ impl PortTable {
     ///
     /// OTP: `erlang:open_port({spawn, "ram_file_drv"}, Opts)`; `ram_file.erl`
     /// `ll_open`.
-    pub fn register_ram_file(&mut self, binary_mode: bool, owner_pid: ErlPid) -> ErlPort {
-        let id = self.id_gen.next();
+    pub fn register_ram_file(
+        &mut self,
+        binary_mode: bool,
+        owner_pid: DreamPid,
+    ) -> Result<DreamPort, PortIdentityError> {
+        self.require_local_pid(&owner_pid)?;
+        let dream_id = self
+            .identity_domain
+            .mint_port(self.id_gen.next())
+            .expect("port generator stays within OTP's numeric bound");
         self.ram_files.insert(
-            id.id(),
-            (RamFilePort::new(binary_mode), id.clone(), owner_pid),
+            dream_id
+                .local_parts(&self.identity_domain)
+                .expect("newly minted port belongs to this table"),
+            (RamFilePort::new(binary_mode), dream_id.clone(), owner_pid),
         );
-        id
+        Ok(dream_id)
     }
 
-    /// `true` if the numeric ID names a registered ram_file port.
-    pub fn is_ram_file(&self, port_id: u64) -> bool {
-        self.ram_files.contains_key(&port_id)
+    /// `true` if the VM-owned identifier names a registered ram-file port.
+    pub fn is_ram_file(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
+        Ok(self.ram_files.contains_key(&self.require_local_port(port)?))
     }
 
     /// The binary-mode flag of a ram_file port, if the ID names one.
@@ -663,19 +746,27 @@ impl PortTable {
     /// Governs how the scheduler builds the `{Port, {data, Reply}}` term: in
     /// binary mode the data-reply tail is an improper binary list tail; in list
     /// mode it is appended as ordinary list elements.
-    pub fn ram_file_binary_mode(&self, port_id: u64) -> Option<bool> {
-        self.ram_files.get(&port_id).map(|(r, _, _)| r.binary_mode)
+    pub fn ram_file_binary_mode(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<bool>, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        Ok(self.ram_files.get(&port_id).map(|(r, _, _)| r.binary_mode))
     }
 
-    /// Look up a port by its numeric ID.
-    pub fn get(&self, id: u64) -> Option<&Port> {
-        self.ports.get(&id)
+    /// Look up a port by a VM-owned identifier.
+    pub fn get(&self, port: &DreamPort) -> Result<Option<&Port>, PortIdentityError> {
+        Ok(self.ports.get(&self.require_local_port(port)?))
     }
 
     /// Snapshot the common metadata of any live port kind.
-    pub fn info_snapshot(&self, id: u64) -> Option<PortInfoSnapshot> {
+    pub fn info_snapshot(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<PortInfoSnapshot>, PortIdentityError> {
+        let id = self.require_local_port(port)?;
         if let Some(port) = self.ports.get(&id) {
-            return Some(PortInfoSnapshot {
+            return Ok(Some(PortInfoSnapshot {
                 id: port.id.clone(),
                 owner: port.owner_pid.clone(),
                 name: port.name.clone(),
@@ -683,10 +774,10 @@ impl PortTable {
                 output_bytes: port.bytes_out.load(Ordering::Relaxed),
                 queue_bytes: port.queue_size(),
                 os_pid: port.os_pid,
-            });
+            }));
         }
         if let Some((_ram, port, owner)) = self.ram_files.get(&id) {
-            return Some(PortInfoSnapshot {
+            return Ok(Some(PortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
                 name: "ram_file_drv".to_string(),
@@ -694,9 +785,10 @@ impl PortTable {
                 output_bytes: 0,
                 queue_bytes: 0,
                 os_pid: None,
-            });
+            }));
         }
-        self.ip_tracers
+        Ok(self
+            .ip_tracers
             .get(&id)
             .map(|(tracer, port, owner, name)| PortInfoSnapshot {
                 id: port.clone(),
@@ -706,12 +798,13 @@ impl PortTable {
                 output_bytes: 0,
                 queue_bytes: tracer.queued_bytes() as u64,
                 os_pid: None,
-            })
+            }))
     }
 
-    /// Look up a port by its numeric ID (mutable).
-    pub fn get_mut(&mut self, id: u64) -> Option<&mut Port> {
-        self.ports.get_mut(&id)
+    /// Look up a port by a VM-owned identifier (mutable).
+    pub fn get_mut(&mut self, port: &DreamPort) -> Result<Option<&mut Port>, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        Ok(self.ports.get_mut(&id))
     }
 
     /// Write data to a port's stdin.
@@ -722,7 +815,10 @@ impl PortTable {
     /// not open or if the write fails (pipe broken / stdin closed).
     ///
     /// Delegates to [`Port::write`] which uses `trap_io`.
-    pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<NativeOutcome, Exception> {
+    pub fn write(&mut self, port: &DreamPort, data: &[u8]) -> Result<NativeOutcome, Exception> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| Exception::badarg_no_interner())?;
         // ram_file_drv: run the binary command synchronously against the
         // in-memory buffer and queue its reply. `port_command/2` returns the
         // `true` atom; the reply is delivered to the owner's mailbox on the
@@ -757,14 +853,14 @@ impl PortTable {
         let port_ident = port.id.clone();
         let outcome = port.write(data);
         if suspending && let Some(pid) = dreamvm_resources::async_bif::current_pid() {
-            self.busy_suspends.push((pid.into_inner(), port_ident));
+            self.busy_suspends.push((pid, port_ident));
         }
         outcome
     }
 
     /// Close a specific port by ID.
     ///
-    /// Returns the closed port's `ErlPort` and `owner_pid` so the caller can
+    /// Returns the closed port and owner wrappers so the caller can
     /// deliver `{Port, closed}` to the owner mailbox.
     ///
     /// Returns `None` if the port was not found (already closed or unknown ID).
@@ -772,33 +868,36 @@ impl PortTable {
     /// OTP: `port_close/1` and `close_port`.
     pub fn close_port(
         &mut self,
-        port_id: u64,
+        port: &DreamPort,
         handle: &tokio::runtime::Handle,
-    ) -> Option<(ErlPort, ErlPid)> {
+    ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
         // ram_file ports have no child to reap: just drop the entry. OTP's
         // `ll_close` calls `port_close/1` then expects the owner to receive
         // `{Port, closed}` (caller-delivered, as for spawn ports).
         self.port_data.remove(&port_id);
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
             self.drain_monitors_to_downs(port_id, &id);
-            return Some((id, owner));
+            return Ok(Some((id, owner)));
         }
         if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             self.drain_monitors_to_downs(port_id, &id);
-            return Some((id, owner));
+            return Ok(Some((id, owner)));
         }
-        let mut port = self.ports.remove(&port_id)?;
+        let Some(mut port) = self.ports.remove(&port_id) else {
+            return Ok(None);
+        };
         subtract_pending_messages(&self.pending_messages, port.pending_message_count());
         port.close(handle);
         self.drain_monitors_to_downs(port_id, &port.id);
-        Some((port.id, port.owner_pid))
+        Ok(Some((port.id, port.owner_pid)))
     }
 
     /// Close all ports owned by the given process (called on owner exit).
     ///
-    /// Returns a `Vec<(ErlPort, ErlPid)>`, one entry per closed port with
-    /// the port's canonical ID and owner Pid. The caller should deliver
+    /// Returns one VM-owned port and owner pair per closed port. The caller
+    /// should deliver
     /// `{Port, closed}` to the owner's mailbox for each entry.
     ///
     /// This is the owner-EOL integration point. The scheduler (or
@@ -809,9 +908,10 @@ impl PortTable {
     /// OTP: port cleanup in `erts_exit_process`.
     pub fn close_ports_for_owner(
         &mut self,
-        owner: &ErlPid,
+        owner: &DreamPid,
         handle: &tokio::runtime::Handle,
-    ) -> Vec<(ErlPort, ErlPid)> {
+    ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
+        self.require_local_pid(owner)?;
         let owned: Vec<u64> = self
             .ports
             .iter()
@@ -826,7 +926,7 @@ impl PortTable {
                 subtract_pending_messages(&self.pending_messages, port.pending_message_count());
                 port.close(handle);
                 self.drain_monitors_to_downs(key, &port.id);
-                closed.push((port.id, port.owner_pid.clone()));
+                closed.push((port.id, port.owner_pid));
             }
         }
         // ram_file ports owned by the exiting process: drop them too (no child
@@ -859,7 +959,7 @@ impl PortTable {
                 closed.push((id, tracer_owner));
             }
         }
-        closed
+        Ok(closed)
     }
 
     /// Whether `owner` owns at least one open port (multi-scheduler M1).
@@ -870,10 +970,11 @@ impl PortTable {
     /// I/O live with this scheduler. Port ownership lives here (the per-scheduler
     /// `PortTable`), not on the lifecycle `Process`, so the scheduler ANDs this
     /// with `Process::is_migratable` before granting a `MigrateRequest`.
-    pub fn any_owned_by(&self, owner: &ErlPid) -> bool {
-        self.ports.values().any(|p| &p.owner_pid == owner)
+    pub fn any_owned_by(&self, owner: &DreamPid) -> Result<bool, PortIdentityError> {
+        self.require_local_pid(owner)?;
+        Ok(self.ports.values().any(|p| &p.owner_pid == owner)
             || self.ram_files.values().any(|(_, _, o)| o == owner)
-            || self.ip_tracers.values().any(|(_, _, o, _)| o == owner)
+            || self.ip_tracers.values().any(|(_, _, o, _)| o == owner))
     }
 
     /// Transfer port ownership to a new process (`port_connect/2`).
@@ -881,32 +982,38 @@ impl PortTable {
     /// Returns `true` if the port was found; `false` if not found.
     ///
     /// OTP: `erlang:port_connect/2` and `erts_port_connect`.
-    pub fn connect_port(&mut self, port_id: u64, new_owner: ErlPid) -> bool {
+    pub fn connect_port(
+        &mut self,
+        port: &DreamPort,
+        new_owner: DreamPid,
+    ) -> Result<bool, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        self.require_local_pid(&new_owner)?;
         if let Some(port) = self.ports.get_mut(&port_id) {
             port.connect(new_owner);
-            return true;
+            return Ok(true);
         }
         if let Some((_, _, owner)) = self.ram_files.get_mut(&port_id) {
             *owner = new_owner;
-            return true;
+            return Ok(true);
         }
         if let Some((_, _, owner, _)) = self.ip_tracers.get_mut(&port_id) {
             *owner = new_owner;
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Drain pending messages from all open ports.
     ///
-    /// Returns a `Vec<(ErlPort, ErlPid, PortMessage)>`: each element carries
+    /// Returns VM-owned port and pid wrappers with each message.
     /// the port identifier, the owner process's Pid, and the message.
     ///
     /// The caller (scheduler) converts each `PortMessage` to a mailbox `Term`
     /// and delivers it to the owner process.
     ///
     /// Called once per scheduler loop tick to flush buffered stdout data.
-    pub fn drain_port_messages(&mut self) -> Vec<(ErlPort, ErlPid, PortMessage)> {
+    pub fn drain_port_messages(&mut self) -> Vec<(DreamPort, DreamPid, PortMessage)> {
         if self.pending_messages.load(Ordering::Relaxed) == 0 {
             return Vec::new();
         }
@@ -949,23 +1056,24 @@ impl PortTable {
     ///
     /// OTP: the terminated port is removed from the port table in
     /// `erts_deliver_port_exit` to `terminate_port`.
-    pub fn remove_port(&mut self, port_id: u64) -> bool {
+    pub fn remove_port(&mut self, port: &DreamPort) -> Result<bool, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
         self.port_data.remove(&port_id);
         if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());
             self.drain_monitors_to_downs(port_id, &port.id);
-            return true;
+            return Ok(true);
         }
         if let Some((ram, id, _)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             self.drain_monitors_to_downs(port_id, &id);
-            return true;
+            return Ok(true);
         }
         if let Some((_tracer, id, _owner, _name)) = self.ip_tracers.remove(&port_id) {
             self.drain_monitors_to_downs(port_id, &id);
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// `true` if the numeric ID names any live port (spawn, ram_file, or IP
@@ -982,8 +1090,8 @@ impl PortTable {
     /// `true` if the numeric ID names a live port. Public mirror of the
     /// private `port_exists` for the `erlang:monitor(port, _)` liveness check
     /// (a dead port handle takes the immediate-`noproc`-DOWN path).
-    pub fn is_port_open(&self, port_id: u64) -> bool {
-        self.port_exists(port_id)
+    pub fn is_port_open(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
+        Ok(self.port_exists(self.require_local_port(port)?))
     }
 
     /// Record a process's monitor on a live port (`erlang:monitor(port, _)`).
@@ -992,44 +1100,63 @@ impl PortTable {
     /// if the ID names no live port: the caller then delivers an immediate
     /// `noproc` DOWN instead of a lasting monitor, matching OTP's dead-target
     /// path (`erts_monitor` returning `am_noproc`).
-    pub fn add_port_monitor(&mut self, port_id: u64, monitor: PortMonitor) -> bool {
+    pub fn add_port_monitor(
+        &mut self,
+        port: &DreamPort,
+        monitor: PortMonitor,
+    ) -> Result<bool, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        self.require_local_pid(&monitor.observer)?;
+        self.require_local_ref(&monitor.mref)?;
         if !self.port_exists(port_id) {
-            return false;
+            return Ok(false);
         }
         self.monitored_by.entry(port_id).or_default().push(monitor);
-        true
+        Ok(true)
     }
 
     /// Remove one monitor ref from a port's observer set (`demonitor/1,2`).
     ///
     /// Returns the removed [`PortMonitor`] when the ref was an active monitor of
     /// that port, or `None` otherwise.
-    pub fn remove_port_monitor(&mut self, port_id: u64, mref: &ErlRef) -> Option<PortMonitor> {
-        let list = self.monitored_by.get_mut(&port_id)?;
-        let pos = list.iter().position(|m| &m.mref == mref)?;
+    pub fn remove_port_monitor(
+        &mut self,
+        port: &DreamPort,
+        mref: &DreamRef,
+    ) -> Result<Option<PortMonitor>, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        self.require_local_ref(mref)?;
+        let Some(list) = self.monitored_by.get_mut(&port_id) else {
+            return Ok(None);
+        };
+        let Some(pos) = list.iter().position(|m| &m.mref == mref) else {
+            return Ok(None);
+        };
         let removed = list.remove(pos);
         if list.is_empty() {
             self.monitored_by.remove(&port_id);
         }
-        Some(removed)
+        Ok(Some(removed))
     }
 
     /// The pids monitoring a port, in insertion order
     /// (`erlang:port_info(P, monitored_by)`).
-    pub fn port_monitored_by(&self, port_id: u64) -> Vec<ErlPid> {
-        self.monitored_by
+    pub fn port_monitored_by(&self, port: &DreamPort) -> Result<Vec<DreamPid>, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        Ok(self
+            .monitored_by
             .get(&port_id)
             .map(|v| v.iter().map(|m| m.observer.clone()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// Move every monitor on a terminating port into the pending-DOWN queue.
     ///
     /// Called by each port-removal path as the port dies. `port` is the port's
-    /// canonical handle, used as the DOWN object for by-handle monitors; by-name
+    /// VM-owned handle, used as the DOWN object for by-handle monitors; by-name
     /// monitors carry their own `{Name, Node}`. The scheduler later drains
     /// [`Self::pending_monitor_downs`] and delivers the DOWNs.
-    fn drain_monitors_to_downs(&mut self, port_id: u64, port: &ErlPort) {
+    fn drain_monitors_to_downs(&mut self, port_id: u64, port: &DreamPort) {
         let Some(monitors) = self.monitored_by.remove(&port_id) else {
             return;
         };
@@ -1064,12 +1191,17 @@ impl PortTable {
     /// survives the setting process's heap and GC.
     ///
     /// OTP source: `port_set_data_2`.
-    pub fn set_port_data(&mut self, port_id: u64, data: &Term) -> bool {
+    pub fn set_port_data(
+        &mut self,
+        port: &DreamPort,
+        data: &Term,
+    ) -> Result<bool, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
         if !self.port_exists(port_id) {
-            return false;
+            return Ok(false);
         }
         self.port_data.insert(port_id, OffHeapTerm::detach(data));
-        true
+        Ok(true)
     }
 
     /// `erlang:port_get_data(Port)`: read the port's opaque data slot.
@@ -1081,9 +1213,10 @@ impl PortTable {
     ///
     /// OTP source: `port_get_data_1`; `erts_init_port_data` (default
     /// `am_undefined`).
-    pub fn get_port_data(&self, port_id: u64) -> Option<Term> {
+    pub fn get_port_data(&self, port: &DreamPort) -> Result<Option<Term>, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
         if !self.port_exists(port_id) {
-            return None;
+            return Ok(None);
         }
         let term = match self.port_data.get(&port_id) {
             Some(off) => off.as_term().copy_into(&mut dreamvm_term::Arena::current()),
@@ -1091,18 +1224,18 @@ impl PortTable {
                 erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom"),
             ),
         };
-        Some(term)
+        Ok(Some(term))
     }
 
-    /// Iterate over the `erly_symbols::Port` identifiers of all open ports.
+    /// Iterate over the VM-owned identifiers of all open ports.
     ///
-    /// Returns one `ErlPort` per open port, in unspecified order (matching OTP's
-    /// `erlang:ports/0` which makes no ordering guarantee).
+    /// Returns one [`DreamPort`] per open port, in unspecified order (matching
+    /// OTP's `erlang:ports/0` which makes no ordering guarantee).
     ///
     /// Used by `erlang:ports/0` in `dreamvm-interp` to build the port-term list.
     ///
     /// OTP source: `ports_0` / `erts_ptab_list`.
-    pub fn port_erl_ids(&self) -> impl Iterator<Item = ErlPort> + '_ {
+    pub fn port_ids(&self) -> impl Iterator<Item = DreamPort> + '_ {
         self.ports
             .values()
             .map(|p| p.id.clone())
@@ -1136,12 +1269,6 @@ fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
     });
 }
 
-impl Default for PortTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1157,9 +1284,11 @@ mod tests {
         rt.handle().clone()
     }
 
-    fn make_pid(n: u32) -> ErlPid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        ErlPid::new(node, n, 0, 0)
+    fn make_pid(table: &PortTable, n: u32) -> DreamPid {
+        table
+            .identity_domain()
+            .mint_pid(n, 0)
+            .expect("valid test pid")
     }
 
     fn echo_config() -> PortConfig {
@@ -1179,9 +1308,11 @@ mod tests {
         }
     }
 
-    fn make_ref(n: u32) -> ErlRef {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        ErlRef::new(node, 0, &[n, 0, 0]).expect("valid ref")
+    fn make_ref(table: &PortTable, n: u32) -> DreamRef {
+        table
+            .identity_domain()
+            .mint_ref([n, 0, 0])
+            .expect("valid test ref")
     }
 
     fn make_atom(name: &str) -> AtomIndex {
@@ -1193,56 +1324,77 @@ mod tests {
     #[test]
     fn port_monitor_add_readback_remove() {
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner = make_pid(1);
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
         let port_id = table
             .open_port(&cat_config(), owner, &handle)
             .expect("open_port");
-        let (a, b) = (make_pid(2), make_pid(3));
-        assert!(table.add_port_monitor(
-            port_id.id(),
-            PortMonitor {
-                mref: make_ref(1),
-                observer: a.clone(),
-                name: None
-            }
-        ));
-        assert!(table.add_port_monitor(
-            port_id.id(),
-            PortMonitor {
-                mref: make_ref(2),
-                observer: b.clone(),
-                name: None
-            }
-        ));
+        let (a, b) = (make_pid(&table, 2), make_pid(&table, 3));
+        assert!(
+            table
+                .add_port_monitor(
+                    &port_id,
+                    PortMonitor {
+                        mref: make_ref(&table, 1),
+                        observer: a.clone(),
+                        name: None
+                    }
+                )
+                .expect("local monitor")
+        );
+        assert!(
+            table
+                .add_port_monitor(
+                    &port_id,
+                    PortMonitor {
+                        mref: make_ref(&table, 2),
+                        observer: b.clone(),
+                        name: None
+                    }
+                )
+                .expect("local monitor")
+        );
         assert_eq!(
-            table.port_monitored_by(port_id.id()),
+            table.port_monitored_by(&port_id).expect("local port"),
             vec![a.clone(), b.clone()]
         );
 
         assert!(
             table
-                .remove_port_monitor(port_id.id(), &make_ref(1))
+                .remove_port_monitor(&port_id, &make_ref(&table, 1))
+                .expect("local identities")
                 .is_some()
         );
-        assert_eq!(table.port_monitored_by(port_id.id()), vec![b]);
+        assert_eq!(
+            table.port_monitored_by(&port_id).expect("local port"),
+            vec![b]
+        );
         // Removing an unknown ref is a no-op.
         assert!(
             table
-                .remove_port_monitor(port_id.id(), &make_ref(999))
+                .remove_port_monitor(&port_id, &make_ref(&table, 999))
+                .expect("local identities")
                 .is_none()
         );
 
         // Monitoring a dead port id is refused (caller then delivers noproc).
-        assert!(!table.add_port_monitor(
-            9_999,
-            PortMonitor {
-                mref: make_ref(5),
-                observer: a,
-                name: None
-            }
-        ));
-        let _ = table.close_port(port_id.id(), &handle);
+        let dead = table
+            .identity_domain()
+            .mint_port(9_999)
+            .expect("valid test port");
+        assert!(
+            !table
+                .add_port_monitor(
+                    &dead,
+                    PortMonitor {
+                        mref: make_ref(&table, 5),
+                        observer: a,
+                        name: None
+                    }
+                )
+                .expect("local identities")
+        );
+        let _ = table.close_port(&port_id, &handle);
     }
 
     /// Each port-death path drains the port's monitors into the pending-DOWN
@@ -1252,22 +1404,24 @@ mod tests {
     #[test]
     fn port_death_paths_drain_monitors_to_downs() {
         let handle = local_handle();
-        let observer = make_pid(2);
 
         // close_port -- by-handle object.
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let observer = make_pid(&table, 2);
         let p = table
-            .open_port(&cat_config(), make_pid(1), &handle)
+            .open_port(&cat_config(), make_pid(&table, 1), &handle)
             .expect("open");
-        table.add_port_monitor(
-            p.id(),
-            PortMonitor {
-                mref: make_ref(1),
-                observer: observer.clone(),
-                name: None,
-            },
-        );
-        let _ = table.close_port(p.id(), &handle);
+        table
+            .add_port_monitor(
+                &p,
+                PortMonitor {
+                    mref: make_ref(&table, 1),
+                    observer: observer.clone(),
+                    name: None,
+                },
+            )
+            .expect("local identities");
+        let _ = table.close_port(&p, &handle);
         let downs = table.take_monitor_downs();
         assert_eq!(downs.len(), 1);
         assert_eq!(downs[0].observer, observer);
@@ -1275,38 +1429,40 @@ mod tests {
         assert!(table.take_monitor_downs().is_empty(), "queue must clear");
 
         // remove_port (child EOF) -- by-name object.
-        let mut table = PortTable::new();
         let p = table
-            .open_port(&cat_config(), make_pid(1), &handle)
+            .open_port(&cat_config(), make_pid(&table, 1), &handle)
             .expect("open");
         let name = make_atom("myport");
-        table.add_port_monitor(
-            p.id(),
-            PortMonitor {
-                mref: make_ref(1),
-                observer: observer.clone(),
-                name: Some(name.clone()),
-            },
-        );
-        assert!(table.remove_port(p.id()));
+        table
+            .add_port_monitor(
+                &p,
+                PortMonitor {
+                    mref: make_ref(&table, 1),
+                    observer: observer.clone(),
+                    name: Some(name.clone()),
+                },
+            )
+            .expect("local identities");
+        assert!(table.remove_port(&p).expect("local port"));
         let downs = table.take_monitor_downs();
         assert_eq!(downs.len(), 1);
         assert_eq!(downs[0].object, PortDownObject::Name(name));
 
         // close_ports_for_owner (owner exit).
-        let mut table = PortTable::new();
-        let owner = make_pid(1);
+        let owner = make_pid(&table, 1);
         let p = table
             .open_port(&cat_config(), owner.clone(), &handle)
             .expect("open");
-        table.add_port_monitor(
-            p.id(),
-            PortMonitor {
-                mref: make_ref(1),
-                observer: observer.clone(),
-                name: None,
-            },
-        );
+        table
+            .add_port_monitor(
+                &p,
+                PortMonitor {
+                    mref: make_ref(&table, 1),
+                    observer: observer.clone(),
+                    name: None,
+                },
+            )
+            .expect("local identities");
         let _ = table.close_ports_for_owner(&owner, &handle);
         let downs = table.take_monitor_downs();
         assert_eq!(downs.len(), 1);
@@ -1317,28 +1473,34 @@ mod tests {
     #[test]
     fn demonitored_observer_fires_no_down() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let p = table
-            .open_port(&cat_config(), make_pid(1), &handle)
+            .open_port(&cat_config(), make_pid(&table, 1), &handle)
             .expect("open");
-        table.add_port_monitor(
-            p.id(),
-            PortMonitor {
-                mref: make_ref(1),
-                observer: make_pid(2),
-                name: None,
-            },
+        table
+            .add_port_monitor(
+                &p,
+                PortMonitor {
+                    mref: make_ref(&table, 1),
+                    observer: make_pid(&table, 2),
+                    name: None,
+                },
+            )
+            .expect("local identities");
+        assert!(
+            table
+                .remove_port_monitor(&p, &make_ref(&table, 1))
+                .expect("local identities")
+                .is_some()
         );
-        assert!(table.remove_port_monitor(p.id(), &make_ref(1)).is_some());
-        let _ = table.close_port(p.id(), &handle);
         assert!(table.take_monitor_downs().is_empty());
     }
 
     #[test]
     fn open_and_close_port() {
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner = make_pid(1);
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
         assert!(table.is_empty());
 
         let port_id = table
@@ -1346,7 +1508,8 @@ mod tests {
             .expect("open_port");
         assert_eq!(table.len(), 1);
 
-        let result = table.close_port(port_id.id(), &handle);
+        let result = table.close_port(&port_id, &handle);
+        let result = result.expect("local port");
         assert!(result.is_some(), "close_port must return Some");
         let (returned_id, returned_owner) = result.unwrap();
         assert_eq!(returned_id, port_id);
@@ -1357,9 +1520,102 @@ mod tests {
     #[test]
     fn close_port_unknown_id_returns_none() {
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let result = table.close_port(9999, &handle);
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let unknown = table
+            .identity_domain()
+            .mint_port(9999)
+            .expect("valid test port");
+        let result = table.close_port(&unknown, &handle).expect("local port");
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn opening_rejects_nonlocal_owner_without_allocating_a_port() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let local = make_pid(&table, 1);
+        let external = DreamPid::external(local.to_erly());
+        let other_domain = VmIdentityDomain::new();
+        let wrong_domain = other_domain.mint_pid(1, 0).expect("valid test pid");
+
+        for owner in [external, wrong_domain] {
+            let error = table
+                .open_port(&cat_config(), owner, &handle)
+                .expect_err("nonlocal owner must be rejected before spawn");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(table.is_empty(), "rejection must not allocate a port slot");
+        }
+    }
+
+    #[test]
+    fn rights_bearing_operations_reject_same_number_nonlocal_identities() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
+        let port = table
+            .open_port(&cat_config(), owner.clone(), &handle)
+            .expect("open local port");
+        let local_ref = make_ref(&table, 7);
+        table
+            .add_port_monitor(
+                &port,
+                PortMonitor {
+                    mref: local_ref.clone(),
+                    observer: owner.clone(),
+                    name: None,
+                },
+            )
+            .expect("local monitor");
+
+        let other_domain = VmIdentityDomain::new();
+        let wrong_port = other_domain
+            .mint_port(port.id())
+            .expect("valid same-number port");
+        let wrong_pid = other_domain
+            .mint_pid(owner.id(), owner.serial())
+            .expect("valid same-number pid");
+        let ids = local_ref.ids();
+        let wrong_ref = other_domain
+            .mint_ref([ids[0], ids[1], ids[2]])
+            .expect("valid same-number ref");
+        let external_port = DreamPort::external(port.to_erly());
+        let external_ref = DreamRef::external(local_ref.to_erly());
+
+        assert_eq!(
+            table.is_port_open(&wrong_port),
+            Err(PortIdentityError::NonLocalPort)
+        );
+        assert_eq!(
+            table.is_port_open(&external_port),
+            Err(PortIdentityError::NonLocalPort)
+        );
+        assert_eq!(
+            table.connect_port(&port, wrong_pid),
+            Err(PortIdentityError::NonLocalPid)
+        );
+        assert_eq!(
+            table.remove_port_monitor(&port, &wrong_ref),
+            Err(PortIdentityError::NonLocalRef)
+        );
+        assert_eq!(
+            table.remove_port_monitor(&port, &external_ref),
+            Err(PortIdentityError::NonLocalRef)
+        );
+        assert_eq!(
+            table
+                .info_snapshot(&port)
+                .expect("local port")
+                .expect("port remains open")
+                .owner,
+            owner
+        );
+        assert_eq!(
+            table.port_monitored_by(&port).expect("local port").len(),
+            1,
+            "rejected monitor removals must not mutate the monitor set"
+        );
+
+        let _ = table.close_port(&port, &handle);
     }
 
     /// `port_snapshot` captures the crash-dump fields for a real spawn port and
@@ -1367,15 +1623,17 @@ mod tests {
     #[test]
     fn port_snapshot_captures_spawn_and_ram_file() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
 
-        let spawn_owner = make_pid(1);
+        let spawn_owner = make_pid(&table, 1);
         let spawn_id = table
             .open_port(&cat_config(), spawn_owner.clone(), &handle)
             .expect("open spawn port");
 
-        let ram_owner = make_pid(2);
-        let ram_id = table.register_ram_file(false, ram_owner.clone());
+        let ram_owner = make_pid(&table, 2);
+        let ram_id = table
+            .register_ram_file(false, ram_owner.clone())
+            .expect("local owner");
 
         let snap = table.port_snapshot();
         assert_eq!(snap.len(), 2, "both owned ports must be snapshotted");
@@ -1406,15 +1664,15 @@ mod tests {
         assert_eq!(ram.output_bytes, None);
         assert_eq!(ram.queue_bytes, None);
 
-        table.close_port(spawn_id.id(), &handle);
+        let _ = table.close_port(&spawn_id, &handle);
     }
 
     #[test]
     fn close_ports_for_owner_removes_owned_ports() {
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner_a = make_pid(10);
-        let owner_b = make_pid(99);
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner_a = make_pid(&table, 10);
+        let owner_b = make_pid(&table, 99);
         let _p1 = table
             .open_port(&cat_config(), owner_a.clone(), &handle)
             .expect("open 1");
@@ -1427,7 +1685,9 @@ mod tests {
 
         assert_eq!(table.len(), 3);
 
-        let closed = table.close_ports_for_owner(&owner_a, &handle);
+        let closed = table
+            .close_ports_for_owner(&owner_a, &handle)
+            .expect("local owner");
         assert_eq!(closed.len(), 2, "owner_a has 2 ports");
         assert_eq!(table.len(), 1, "owner_b port remains");
     }
@@ -1435,9 +1695,9 @@ mod tests {
     #[test]
     fn echo_port_drains_data() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_id = table
-            .open_port(&echo_config(), make_pid(1), &handle)
+            .open_port(&echo_config(), make_pid(&table, 1), &handle)
             .expect("open_port");
 
         // Give the reader task time to receive output.
@@ -1454,58 +1714,63 @@ mod tests {
             "/bin/echo must deliver at least one Data message"
         );
 
-        table.close_port(port_id.id(), &handle);
+        let _ = table.close_port(&port_id, &handle);
     }
 
     #[test]
     fn connect_port_changes_owner() {
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner_a = make_pid(1);
-        let owner_b = make_pid(2);
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner_a = make_pid(&table, 1);
+        let owner_b = make_pid(&table, 2);
         let port_id = table
             .open_port(&cat_config(), owner_a.clone(), &handle)
             .expect("open_port");
 
-        assert!(table.connect_port(port_id.id(), owner_b.clone()));
-        let port = table.get(port_id.id()).expect("port must exist");
+        assert!(
+            table
+                .connect_port(&port_id, owner_b.clone())
+                .expect("local identities")
+        );
+        let port = table
+            .get(&port_id)
+            .expect("local port")
+            .expect("port must exist");
         assert_eq!(
             port.owner_pid, owner_b,
             "owner must have changed to owner_b"
         );
 
         // Closing for owner_b should now find the port; owner_a should find none.
-        let closed_a = table.close_ports_for_owner(&owner_a, &handle);
+        let closed_a = table
+            .close_ports_for_owner(&owner_a, &handle)
+            .expect("local owner");
         assert!(closed_a.is_empty(), "owner_a no longer owns any ports");
     }
 
     #[test]
-    fn port_erl_ids_returns_all_open_port_ids() {
-        // Unit test for `PortTable::port_erl_ids` -- the backing helper for
+    fn port_ids_returns_all_open_port_ids() {
+        // Unit test for `PortTable::port_ids` -- the backing helper for
         // `erlang:ports/0` in `dreamvm-interp::try_intercept_port`.
         let handle = local_handle();
-        let mut table = PortTable::new();
-        assert_eq!(
-            table.port_erl_ids().count(),
-            0,
-            "empty table must yield no IDs"
-        );
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        assert_eq!(table.port_ids().count(), 0, "empty table must yield no IDs");
 
         let p1 = table
-            .open_port(&cat_config(), make_pid(1), &handle)
+            .open_port(&cat_config(), make_pid(&table, 1), &handle)
             .expect("open port 1");
         let p2 = table
-            .open_port(&cat_config(), make_pid(2), &handle)
+            .open_port(&cat_config(), make_pid(&table, 2), &handle)
             .expect("open port 2");
 
-        let ids: Vec<_> = table.port_erl_ids().collect();
+        let ids: Vec<_> = table.port_ids().collect();
         assert_eq!(ids.len(), 2, "two open ports must yield two IDs");
-        assert!(ids.contains(&p1), "port_erl_ids must include port 1 ID");
-        assert!(ids.contains(&p2), "port_erl_ids must include port 2 ID");
+        assert!(ids.contains(&p1), "port_ids must include port 1 ID");
+        assert!(ids.contains(&p2), "port_ids must include port 2 ID");
 
-        table.close_port(p1.id(), &handle);
+        let _ = table.close_port(&p1, &handle);
         assert_eq!(
-            table.port_erl_ids().count(),
+            table.port_ids().count(),
             1,
             "after closing one port, one ID remains"
         );
@@ -1519,26 +1784,27 @@ mod tests {
     fn busy_port_command_records_suspend_event() {
         use std::sync::atomic::Ordering;
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner = make_pid(7);
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 7);
         let port_id = table
             .open_port(&cat_config(), owner, &handle)
             .expect("open cat");
 
         // Force the port busy (simulate a full output queue from a prior sender).
         table
-            .get_mut(port_id.id())
+            .get_mut(&port_id)
+            .expect("local port")
             .expect("port present")
             .busy
             .store(true, Ordering::Release);
 
         // A `port_command` on the busy port records the suspending sender so the
         // scheduler can emit `{monitor, SusPid, busy_port, Port}`.
-        let sender = make_pid(8);
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(sender.clone()));
+        let sender = make_pid(&table, 8);
+        dreamvm_resources::async_bif::set_current_pid(sender.clone());
         let _ = {
             let _g = handle.enter();
-            table.write(port_id.id(), b"x")
+            table.write(&port_id, b"x")
         };
         dreamvm_resources::async_bif::clear_current_pid();
 
@@ -1557,17 +1823,17 @@ mod tests {
     #[test]
     fn non_busy_port_command_records_no_suspend_event() {
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner = make_pid(9);
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 9);
         let port_id = table
             .open_port(&cat_config(), owner, &handle)
             .expect("open cat");
 
-        let sender = make_pid(10);
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(sender));
+        let sender = make_pid(&table, 10);
+        dreamvm_resources::async_bif::set_current_pid(sender);
         let _ = {
             let _g = handle.enter();
-            table.write(port_id.id(), b"x")
+            table.write(&port_id, b"x")
         };
         dreamvm_resources::async_bif::clear_current_pid();
 

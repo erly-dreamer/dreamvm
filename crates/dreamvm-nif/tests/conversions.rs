@@ -10,7 +10,7 @@ use std::marker::PhantomData;
 use dreamvm_nif::{
     BigInt, ByteList, Bytes, ConvError, Decode, DecodeRef, Encode, EncodeExt, IoData, TermRef,
 };
-use dreamvm_term::Term;
+use dreamvm_term::{Term, VmIdentityDomain};
 
 fn roundtrip_int<T>(v: T)
 where
@@ -360,6 +360,39 @@ fn canonical_process_identities_round_trip() {
         erly_symbols::Port::decode(TermRef::new(&port_term)),
         Ok(port)
     );
+}
+
+#[test]
+fn vm_scoped_process_identities_preserve_provenance() {
+    let domain = VmIdentityDomain::new();
+    let pid = domain.mint_pid(7, 3).unwrap();
+    let reference = domain.mint_ref([11, 12, 13]).unwrap();
+    let port = domain.mint_port(42).unwrap();
+
+    let decoded_pid = dreamvm_term::Pid::decode(TermRef::new(&pid.to_term())).expect("PID decodes");
+    let decoded_ref =
+        dreamvm_term::Ref::decode(TermRef::new(&reference.to_term())).expect("ref decodes");
+    let decoded_port =
+        dreamvm_term::Port::decode(TermRef::new(&port.to_term())).expect("port decodes");
+
+    assert_eq!(decoded_pid.local_parts(&domain), Some((7, 3)));
+    assert_eq!(
+        decoded_ref.local_parts(&domain),
+        Some([11, 12, 13].as_slice())
+    );
+    assert_eq!(decoded_port.local_parts(&domain), Some(42));
+}
+
+#[test]
+fn canonical_identity_codec_does_not_invent_local_authority() {
+    let domain = VmIdentityDomain::new();
+    let local = domain.mint_pid(7, 3).unwrap();
+    let canonical = local.to_erly();
+    let term = canonical.to_term();
+    let decoded = dreamvm_term::Pid::decode(TermRef::new(&term)).expect("PID decodes");
+
+    assert_eq!(decoded.to_erly(), canonical);
+    assert_eq!(decoded.local_parts(&domain), None);
 }
 
 #[test]

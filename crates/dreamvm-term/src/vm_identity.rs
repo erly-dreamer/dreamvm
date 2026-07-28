@@ -5,7 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use arc_swap::ArcSwap;
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
+
+use crate::{Pid, Port, Ref};
 
 /// One atomically observed wire identity for a DREAM VM.
 ///
@@ -15,6 +17,7 @@ use erly_symbols::NodeName;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmWireIdentity {
     node: NodeName,
+    atom: Atom,
     creation: u32,
 }
 
@@ -23,7 +26,12 @@ impl VmWireIdentity {
     #[doc(hidden)]
     #[must_use]
     pub fn new(node: NodeName, creation: u32) -> Self {
-        Self { node, creation }
+        let atom = Atom::known(node.as_str());
+        Self {
+            node,
+            atom,
+            creation,
+        }
     }
 
     /// The snapshot's canonical node name.
@@ -31,6 +39,13 @@ impl VmWireIdentity {
     #[must_use]
     pub fn node(&self) -> &NodeName {
         &self.node
+    }
+
+    /// The snapshot's canonical node atom.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn atom(&self) -> &Atom {
+        &self.atom
     }
 
     /// The snapshot's distribution creation.
@@ -43,13 +58,13 @@ impl VmWireIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct NodeIdentityKey {
-    node: NodeName,
+    node: Atom,
     creation: u32,
 }
 
 impl NodeIdentityKey {
-    fn wire_identity(&self) -> VmWireIdentity {
-        VmWireIdentity::new(self.node.clone(), self.creation)
+    fn wire_atom(&self) -> &Atom {
+        &self.node
     }
 }
 
@@ -117,6 +132,17 @@ impl ExternalNodeLease {
     #[doc(hidden)]
     #[must_use]
     pub fn acquire(node: NodeName, creation: u32) -> Self {
+        Self::acquire_atom(Atom::known(node.as_str()), creation)
+    }
+
+    /// Retain one exact external node-atom/creation pair.
+    ///
+    /// Raw ETF permits a canonical atom without a parsed [`NodeName`]. Such a
+    /// value still participates in the process-wide collision registry; only
+    /// distribution activation itself requires `name@host` validation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn acquire_atom(node: Atom, creation: u32) -> Self {
         let key = NodeIdentityKey { node, creation };
         let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
         if let Some(LiveNodeIdentityEntry::Live { lease, .. }) = registry.entries.get(&key)
@@ -143,8 +169,26 @@ impl ExternalNodeLease {
     /// The exact pair retained by this lease.
     #[doc(hidden)]
     #[must_use]
-    pub fn wire_identity(&self) -> VmWireIdentity {
-        self.0.key.wire_identity()
+    pub fn node_atom(&self) -> &Atom {
+        self.0.key.wire_atom()
+    }
+
+    /// The retained creation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn creation(&self) -> u32 {
+        self.0.key.creation
+    }
+
+    pub(crate) fn same_lease(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Whether this lease retains `node` at `creation`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn matches(&self, node: &Atom, creation: u32) -> bool {
+        self.node_atom() == node && self.creation() == creation
     }
 }
 
@@ -217,6 +261,7 @@ enum NodeIdentityReservationState {
 #[doc(hidden)]
 pub struct NodeIdentityReservation {
     key: NodeIdentityKey,
+    wire: VmWireIdentity,
     generation: u64,
     state: NodeIdentityReservationState,
 }
@@ -232,8 +277,9 @@ impl NodeIdentityReservation {
         let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
         let mut creation = requested_creation.max(4);
         loop {
+            let wire = VmWireIdentity::new(node.clone(), creation);
             let key = NodeIdentityKey {
-                node: node.clone(),
+                node: wire.atom().clone(),
                 creation,
             };
             if !registry.pair_is_live(&key) {
@@ -243,6 +289,7 @@ impl NodeIdentityReservation {
                     .insert(key.clone(), LiveNodeIdentityEntry::Reserved(generation));
                 return Self {
                     key,
+                    wire,
                     generation,
                     state: NodeIdentityReservationState::Pending,
                 };
@@ -257,13 +304,14 @@ impl NodeIdentityReservation {
     /// instead of selecting another creation.
     #[doc(hidden)]
     pub fn exact(node: NodeName, creation: u32) -> Result<Self, NodeIdentityCollision> {
-        let key = NodeIdentityKey { node, creation };
+        let wire = VmWireIdentity::new(node.clone(), creation);
+        let key = NodeIdentityKey {
+            node: wire.atom().clone(),
+            creation,
+        };
         let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
         if registry.pair_is_live(&key) {
-            return Err(NodeIdentityCollision {
-                node: key.node,
-                creation: key.creation,
-            });
+            return Err(NodeIdentityCollision { node, creation });
         }
         let generation = registry.next_generation();
         registry
@@ -271,6 +319,7 @@ impl NodeIdentityReservation {
             .insert(key.clone(), LiveNodeIdentityEntry::Reserved(generation));
         Ok(Self {
             key,
+            wire,
             generation,
             state: NodeIdentityReservationState::Pending,
         })
@@ -280,7 +329,7 @@ impl NodeIdentityReservation {
     #[doc(hidden)]
     #[must_use]
     pub fn wire_identity(&self) -> VmWireIdentity {
-        self.key.wire_identity()
+        self.wire.clone()
     }
 
     fn commit(&mut self) -> Result<ExternalNodeLease, NodeIdentityCollision> {
@@ -288,7 +337,7 @@ impl NodeIdentityReservation {
             NodeIdentityReservationState::Committed(lease) => return Ok(lease.clone()),
             NodeIdentityReservationState::Lost => {
                 return Err(NodeIdentityCollision {
-                    node: self.key.node.clone(),
+                    node: self.wire.node().clone(),
                     creation: self.key.creation,
                 });
             }
@@ -304,7 +353,7 @@ impl NodeIdentityReservation {
         if !owns_reservation {
             self.state = NodeIdentityReservationState::Lost;
             return Err(NodeIdentityCollision {
-                node: self.key.node.clone(),
+                node: self.wire.node().clone(),
                 creation: self.key.creation,
             });
         }
@@ -416,6 +465,207 @@ impl fmt::Display for VmIdentityLifecycleError {
 
 impl std::error::Error for VmIdentityLifecycleError {}
 
+/// Why a VM identity domain has no active distribution wire identity.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmActiveIdentityError {
+    /// Distribution has not activated yet, or is between reservation and
+    /// activation.
+    Dormant,
+    /// The VM completed final teardown.
+    Terminal,
+}
+
+impl fmt::Display for VmActiveIdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dormant => f.write_str("the VM has no active distribution identity"),
+            Self::Terminal => f.write_str("the VM identity domain is terminal"),
+        }
+    }
+}
+
+impl std::error::Error for VmActiveIdentityError {}
+
+/// A VM-owned identity could not be minted or classified.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmIdentityError {
+    /// The VM has completed final teardown.
+    Terminal,
+    /// A locally minted pid exceeded OTP's internal 28-bit number bound.
+    PidNumberOutOfRange,
+    /// A locally minted port exceeded OTP's internal 60-bit number bound.
+    PortNumberOutOfRange,
+    /// A locally minted ordinary reference had an invalid word count or marker.
+    InvalidOrdinaryRef,
+    /// A locally minted magic reference did not carry OTP's exact marker shape.
+    InvalidMagicRef,
+    /// A locally minted pid-reference alias did not carry OTP's exact marker shape.
+    InvalidPidRef,
+}
+
+impl fmt::Display for VmIdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Terminal => f.write_str("the VM identity domain is terminal"),
+            Self::PidNumberOutOfRange => {
+                f.write_str("an internal pid number must fit OTP's 28-bit field")
+            }
+            Self::PortNumberOutOfRange => {
+                f.write_str("an internal port number must fit OTP's 60-bit field")
+            }
+            Self::InvalidOrdinaryRef => {
+                f.write_str("an internal ordinary reference must contain 1..=5 unmarked OTP words")
+            }
+            Self::InvalidMagicRef => {
+                f.write_str("an internal magic reference must be three OTP magic-marked words")
+            }
+            Self::InvalidPidRef => {
+                f.write_str("an internal pid reference must be five OTP pid-marked words")
+            }
+        }
+    }
+}
+
+impl std::error::Error for VmIdentityError {}
+
+/// The VM-local reference category recognized by OTP's textual parser.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTextRefKind {
+    /// An ordinary reference, including a three-word pid-marked reference.
+    Ordinary,
+    /// A five-word pid reference with a valid embedded internal-pid tag.
+    Pid,
+    /// A three-word identity that may name a live magic-reference payload.
+    MagicCandidate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalTextRefShape {
+    Ordinary([u32; 3]),
+    Pid([u32; 5]),
+    MagicCandidate([u32; 3]),
+}
+
+/// A validated VM-local reference parsed from OTP's textual representation.
+///
+/// Its fields are private so callers cannot bypass the exact word-count,
+/// first-word, scheduler, marker, or embedded-pid checks performed by
+/// [`VmIdentityDomain::classify_local_text_ref`]. `list_to_ref/1` may inspect
+/// the category and words to perform a VM-service lookup for a magic candidate,
+/// then pass the same validated value to
+/// [`VmIdentityDomain::materialize_local_text_ref`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalTextRef {
+    shape: LocalTextRefShape,
+}
+
+impl LocalTextRef {
+    /// The validated reference category.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn kind(&self) -> LocalTextRefKind {
+        match self.shape {
+            LocalTextRefShape::Ordinary(_) => LocalTextRefKind::Ordinary,
+            LocalTextRefShape::Pid(_) => LocalTextRefKind::Pid,
+            LocalTextRefShape::MagicCandidate(_) => LocalTextRefKind::MagicCandidate,
+        }
+    }
+
+    /// The validated reference words in internal order.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn words(&self) -> &[u32] {
+        match &self.shape {
+            LocalTextRefShape::Ordinary(words) | LocalTextRefShape::MagicCandidate(words) => words,
+            LocalTextRefShape::Pid(words) => words,
+        }
+    }
+}
+
+/// A VM-local textual reference could not be classified.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTextRefError {
+    /// The VM has completed final teardown.
+    Terminal,
+    /// OTP local references contain exactly three or five encoded words.
+    InvalidWordCount,
+    /// The first reference word exceeded OTP's 18-bit bound.
+    ReferenceNumberOutOfRange,
+    /// The encoded scheduler/thread id exceeded this VM's scheduler count.
+    SchedulerIdOutOfRange,
+    /// A five-word pid reference did not contain an internal-pid immediate.
+    InvalidPidReference,
+}
+
+impl fmt::Display for LocalTextRefError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Terminal => f.write_str("the VM identity domain is terminal"),
+            Self::InvalidWordCount => {
+                f.write_str("a local textual reference must contain three or five words")
+            }
+            Self::ReferenceNumberOutOfRange => {
+                f.write_str("a local textual reference number exceeds OTP's 18-bit limit")
+            }
+            Self::SchedulerIdOutOfRange => {
+                f.write_str("a local textual reference names an unavailable scheduler")
+            }
+            Self::InvalidPidReference => {
+                f.write_str("a local textual pid reference carries an invalid internal-pid tag")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LocalTextRefError {}
+
+/// A source-erased canonical identity could not be classified for a VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityClassificationError {
+    /// The exact-current value arrived after final VM teardown.
+    Terminal,
+    /// An exact-current pid exceeded OTP's internal 28-bit number bound.
+    PidNumberOutOfRange,
+    /// An exact-current port exceeded OTP's internal 60-bit number bound.
+    PortNumberOutOfRange,
+    /// An exact-current reference exceeded OTP's internal first-word bound.
+    ReferenceNumberOutOfRange,
+    /// An exact-current pid-reference payload was not a tagged internal pid.
+    InvalidPidReference,
+}
+
+impl fmt::Display for IdentityClassificationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Terminal => f.write_str("the VM identity domain is terminal"),
+            Self::PidNumberOutOfRange => {
+                f.write_str("exact-current pid number exceeds OTP's internal limit")
+            }
+            Self::PortNumberOutOfRange => {
+                f.write_str("exact-current port number exceeds OTP's internal limit")
+            }
+            Self::ReferenceNumberOutOfRange => {
+                f.write_str("exact-current reference number exceeds OTP's internal limit")
+            }
+            Self::InvalidPidReference => {
+                f.write_str("exact-current pid reference carries an invalid internal-pid payload")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IdentityClassificationError {}
+
+fn valid_pid_ref_payload(words: &[u32; 5]) -> bool {
+    let encoded_pid = u64::from(words[3]) | (u64::from(words[4]) << 32);
+    encoded_pid & 0x0f == 0x03
+}
+
 #[derive(Clone, Debug)]
 enum VmIdentityLifecycle {
     NonDistributed,
@@ -427,7 +677,7 @@ enum VmIdentityLifecycle {
     },
     Terminal {
         wire: VmWireIdentity,
-        _lease: Option<ExternalNodeLease>,
+        lease: Option<ExternalNodeLease>,
     },
 }
 
@@ -482,12 +732,18 @@ struct VmIdentityRuntimeOwnerGroupState {
 /// retained handles keep the final projection available without retaining the
 /// runtime itself.
 ///
-/// This is the construction nucleus for ADR 0040. Distribution activation
-/// retains collision leases through this domain; pid/port/reference wrapper
-/// provenance does not consume it yet.
+/// Distribution activation and pid/port/reference wrappers retain incarnation
+/// leases through this domain, so stale and foreign identities remain stable
+/// while the VM's current wire identity advances.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct VmIdentityDomain(Arc<VmIdentityState>);
+
+impl Default for VmIdentityDomain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl VmIdentityDomain {
     /// Construct a non-distributed VM identity.
@@ -523,6 +779,334 @@ impl VmIdentityDomain {
     #[must_use]
     pub fn wire_identity(&self) -> VmWireIdentity {
         self.0.lifecycle.load().wire_identity()
+    }
+
+    /// Atomically snapshot the exact active distribution identity.
+    ///
+    /// Unlike separately asking whether the domain accepts local identities
+    /// and then reading [`Self::wire_identity`], this classifies lifecycle
+    /// state and clones its wire snapshot from one `ArcSwap` load. Runtime
+    /// adapters use it when binding state that must never cross an incarnation.
+    #[doc(hidden)]
+    pub fn active_wire_identity(&self) -> Result<VmWireIdentity, VmActiveIdentityError> {
+        let lifecycle = self.0.lifecycle.load();
+        match lifecycle.as_ref() {
+            VmIdentityLifecycle::NonDistributed | VmIdentityLifecycle::Activating(_) => {
+                Err(VmActiveIdentityError::Dormant)
+            }
+            VmIdentityLifecycle::Distributed { wire, .. } => Ok(wire.clone()),
+            VmIdentityLifecycle::Terminal { .. } => Err(VmActiveIdentityError::Terminal),
+        }
+    }
+
+    /// Borrow one complete current wire snapshot for the duration of `f`.
+    ///
+    /// The ArcSwap guard remains live until the callback returns, so callers
+    /// that only need to inspect or encode an identity avoid cloning either
+    /// the node name or its canonical atom.
+    pub(crate) fn with_wire_identity<R>(&self, f: impl FnOnce(&VmWireIdentity) -> R) -> R {
+        let lifecycle = self.0.lifecycle.load();
+        match lifecycle.as_ref() {
+            VmIdentityLifecycle::NonDistributed | VmIdentityLifecycle::Activating(_) => {
+                f(&NON_DISTRIBUTED_WIRE_IDENTITY)
+            }
+            VmIdentityLifecycle::Distributed { wire, .. }
+            | VmIdentityLifecycle::Terminal { wire, .. } => f(wire),
+        }
+    }
+
+    /// Mint a pid owned by this VM.
+    #[doc(hidden)]
+    pub fn mint_pid(&self, id: u32, serial: u32) -> Result<Pid, VmIdentityError> {
+        self.ensure_active()?;
+        if id >= 1 << 28 {
+            return Err(VmIdentityError::PidNumberOutOfRange);
+        }
+        Ok(Pid::from_internal(self.clone(), id, serial))
+    }
+
+    /// Mint a port owned by this VM.
+    #[doc(hidden)]
+    pub fn mint_port(&self, id: u64) -> Result<Port, VmIdentityError> {
+        self.ensure_active()?;
+        if id >= 1 << 60 {
+            return Err(VmIdentityError::PortNumberOutOfRange);
+        }
+        Ok(Port::from_internal(self.clone(), id))
+    }
+
+    /// Mint a reference owned by this VM.
+    #[doc(hidden)]
+    pub fn mint_ref(&self, ids: [u32; 3]) -> Result<Ref, VmIdentityError> {
+        self.mint_ref_words(&ids)
+    }
+
+    /// Mint an ordinary reference with OTP's canonical external word limit.
+    ///
+    /// This general constructor accepts one through five unmarked words.
+    /// OTP's VM-local `list_to_ref/1` parser has the narrower three-or-five
+    /// shape and must use [`Self::classify_local_text_ref`] followed by
+    /// [`Self::materialize_local_text_ref`].
+    #[doc(hidden)]
+    pub fn mint_ref_words(&self, ids: &[u32]) -> Result<Ref, VmIdentityError> {
+        self.ensure_active()?;
+        const REF0_MASK: u32 = (1 << 18) - 1;
+        const MARKERS: u32 = (1 << 16) | (1 << 17);
+        if ids.is_empty()
+            || ids.len() > erly_symbols::REF_MAX_IDS
+            || ids[0] > REF0_MASK
+            || ids.get(1).is_some_and(|word| word & MARKERS != 0)
+        {
+            return Err(VmIdentityError::InvalidOrdinaryRef);
+        }
+        Ok(Ref::from_internal(self.clone(), ids))
+    }
+
+    /// Mint a magic/resource reference owned by this VM.
+    #[doc(hidden)]
+    pub fn mint_magic_ref(&self, ids: [u32; 3]) -> Result<Ref, VmIdentityError> {
+        self.ensure_active()?;
+        const REF0_MASK: u32 = (1 << 18) - 1;
+        const PID_MARKER: u32 = 1 << 16;
+        const MAGIC_MARKER: u32 = 1 << 17;
+        if ids[0] > REF0_MASK || ids[1] & MAGIC_MARKER == 0 || ids[1] & PID_MARKER != 0 {
+            return Err(VmIdentityError::InvalidMagicRef);
+        }
+        Ok(Ref::from_internal(self.clone(), &ids))
+    }
+
+    /// Mint a five-word pid-reference alias owned by this VM.
+    #[doc(hidden)]
+    pub fn mint_pid_ref(&self, ids: [u32; 5]) -> Result<Ref, VmIdentityError> {
+        self.ensure_active()?;
+        const REF0_MASK: u32 = (1 << 18) - 1;
+        const PID_MARKER: u32 = 1 << 16;
+        const MAGIC_MARKER: u32 = 1 << 17;
+        if ids[0] > REF0_MASK
+            || ids[1] & PID_MARKER == 0
+            || ids[1] & MAGIC_MARKER != 0
+            || !valid_pid_ref_payload(&ids)
+        {
+            return Err(VmIdentityError::InvalidPidRef);
+        }
+        Ok(Ref::from_internal(self.clone(), &ids))
+    }
+
+    /// Classify the encoded words from a VM-local `#Ref<...>` string.
+    ///
+    /// OTP accepts exactly three ordinary-reference words or five
+    /// pid-reference-capable words. Five ordinary words are canonicalized to
+    /// the first three internal words. A pid marker has precedence only for a
+    /// five-word input; a three-word pid marker falls through to magic lookup
+    /// and then ordinary-reference construction in OTP.
+    ///
+    /// `max_scheduler_id` is the VM's configured total scheduler count. Zero
+    /// remains a valid unstamped reference id; a nonzero encoded id must not
+    /// exceed this bound.
+    ///
+    /// This method does not consult a magic-payload registry. Callers must
+    /// resolve a [`LocalTextRefKind::MagicCandidate`] through the appropriate
+    /// VM-owned service and fall back to an ordinary reference on a miss.
+    #[doc(hidden)]
+    pub fn classify_local_text_ref(
+        &self,
+        ids: &[u32],
+        max_scheduler_id: u16,
+    ) -> Result<LocalTextRef, LocalTextRefError> {
+        if matches!(
+            self.0.lifecycle.load().as_ref(),
+            VmIdentityLifecycle::Terminal { .. }
+        ) {
+            return Err(LocalTextRefError::Terminal);
+        }
+        if ids.len() != 3 && ids.len() != 5 {
+            return Err(LocalTextRefError::InvalidWordCount);
+        }
+        if ids[0] >= 1 << 18 {
+            return Err(LocalTextRefError::ReferenceNumberOutOfRange);
+        }
+
+        const THREAD_ID_MASK: u32 = (1 << 16) - 1;
+        const PID_MARKER: u32 = 1 << 16;
+        const MAGIC_MARKER: u32 = 1 << 17;
+        if ids[1] & THREAD_ID_MASK > u32::from(max_scheduler_id) {
+            return Err(LocalTextRefError::SchedulerIdOutOfRange);
+        }
+
+        let ordinary_words = [ids[0], ids[1], ids[2]];
+        let marker_word = ids[1];
+        if marker_word & PID_MARKER != 0 && ids.len() == 5 {
+            let words: [u32; 5] = ids
+                .try_into()
+                .expect("the exact pid-reference length was checked");
+            if !valid_pid_ref_payload(&words) {
+                return Err(LocalTextRefError::InvalidPidReference);
+            }
+            return Ok(LocalTextRef {
+                shape: LocalTextRefShape::Pid(words),
+            });
+        }
+        if marker_word & MAGIC_MARKER != 0 {
+            return Ok(LocalTextRef {
+                shape: LocalTextRefShape::MagicCandidate(ordinary_words),
+            });
+        }
+        Ok(LocalTextRef {
+            shape: LocalTextRefShape::Ordinary(ordinary_words),
+        })
+    }
+
+    /// Materialize one reference previously returned by
+    /// [`Self::classify_local_text_ref`].
+    ///
+    /// This is deliberately separate from the general minting constructors.
+    /// OTP may fall back to an ordinary reference whose word-one marker bits
+    /// remain set after a magic-reference lookup misses, and a valid five-word
+    /// pid reference keeps pid precedence even when its magic bit is also set.
+    /// Weak magic-payload recovery happens above this identity layer; callers
+    /// pass the missed validated magic candidate here for the ordinary
+    /// fallback. [`LocalTextRef`]'s private representation prevents another
+    /// internal caller from forging a shape that bypasses the classifier's
+    /// scheduler or marker validation.
+    #[doc(hidden)]
+    pub fn materialize_local_text_ref(
+        &self,
+        classified: LocalTextRef,
+    ) -> Result<Ref, VmIdentityError> {
+        self.ensure_active()?;
+        const REF0_MASK: u32 = (1 << 18) - 1;
+        const PID_MARKER: u32 = 1 << 16;
+        const MAGIC_MARKER: u32 = 1 << 17;
+
+        match classified.shape {
+            LocalTextRefShape::Ordinary(words) => {
+                if words[0] > REF0_MASK || words[1] & MAGIC_MARKER != 0 {
+                    return Err(VmIdentityError::InvalidOrdinaryRef);
+                }
+                Ok(Ref::from_internal(self.clone(), &words))
+            }
+            LocalTextRefShape::Pid(words) => {
+                if words[0] > REF0_MASK
+                    || words[1] & PID_MARKER == 0
+                    || !valid_pid_ref_payload(&words)
+                {
+                    return Err(VmIdentityError::InvalidPidRef);
+                }
+                Ok(Ref::from_internal(self.clone(), &words))
+            }
+            LocalTextRefShape::MagicCandidate(words) => {
+                if words[0] > REF0_MASK || words[1] & MAGIC_MARKER == 0 {
+                    return Err(VmIdentityError::InvalidMagicRef);
+                }
+                Ok(Ref::from_internal(self.clone(), &words))
+            }
+        }
+    }
+
+    /// Classify a source-erased canonical pid for this VM.
+    #[doc(hidden)]
+    pub fn classify_pid(
+        &self,
+        value: erly_symbols::Pid,
+        external_lease: Option<&ExternalNodeLease>,
+    ) -> Result<Pid, IdentityClassificationError> {
+        if !self.is_exact_current(value.node(), value.creation())? {
+            return Ok(Pid::external_reusing(value, external_lease));
+        }
+        if value.id() >= 1 << 28 {
+            return Err(IdentityClassificationError::PidNumberOutOfRange);
+        }
+        Ok(Pid::from_internal(self.clone(), value.id(), value.serial()))
+    }
+
+    /// Classify a source-erased canonical port for this VM.
+    #[doc(hidden)]
+    pub fn classify_port(
+        &self,
+        value: erly_symbols::Port,
+        external_lease: Option<&ExternalNodeLease>,
+    ) -> Result<Port, IdentityClassificationError> {
+        if !self.is_exact_current(value.node(), value.creation())? {
+            return Ok(Port::external_reusing(value, external_lease));
+        }
+        if value.id() >= 1 << 60 {
+            return Err(IdentityClassificationError::PortNumberOutOfRange);
+        }
+        Ok(Port::from_internal(self.clone(), value.id()))
+    }
+
+    /// Classify a source-erased canonical reference for this VM.
+    ///
+    /// Five-word pid references carry a raw 64-bit internal-pid word in their
+    /// last two fields. OTP validates only that word's immediate tag; process
+    /// or alias liveness is a later routing concern.
+    #[doc(hidden)]
+    pub fn classify_ref(
+        &self,
+        value: erly_symbols::Ref,
+        external_lease: Option<&ExternalNodeLease>,
+    ) -> Result<Ref, IdentityClassificationError> {
+        if !self.is_exact_current(value.node(), value.creation())? {
+            return Ok(Ref::external_reusing(value, external_lease));
+        }
+
+        let ids = value.ids();
+        if ids[0] >= 1 << 18 {
+            return Err(IdentityClassificationError::ReferenceNumberOutOfRange);
+        }
+
+        const PID_MARKER: u32 = 1 << 16;
+        let marker_word = ids.get(1).copied().unwrap_or(0);
+        if marker_word & PID_MARKER != 0 && ids.len() == 5 {
+            let words: [u32; 5] = ids
+                .try_into()
+                .expect("the exact pid-reference length was checked");
+            if !valid_pid_ref_payload(&words) {
+                return Err(IdentityClassificationError::InvalidPidReference);
+            }
+            return Ok(Ref::from_internal(self.clone(), &words));
+        }
+
+        // OTP pads shorter ordinary references and truncates longer ordinary
+        // or unrecovered magic-reference encodings to its three internal words.
+        let words = [
+            ids[0],
+            ids.get(1).copied().unwrap_or(0),
+            ids.get(2).copied().unwrap_or(0),
+        ];
+        Ok(Ref::from_internal(self.clone(), &words))
+    }
+
+    fn is_exact_current(
+        &self,
+        node: &Atom,
+        creation: u32,
+    ) -> Result<bool, IdentityClassificationError> {
+        let lifecycle = self.0.lifecycle.load();
+        let wire = match lifecycle.as_ref() {
+            VmIdentityLifecycle::NonDistributed | VmIdentityLifecycle::Activating(_) => {
+                &*NON_DISTRIBUTED_WIRE_IDENTITY
+            }
+            VmIdentityLifecycle::Distributed { wire, .. }
+            | VmIdentityLifecycle::Terminal { wire, .. } => wire,
+        };
+        let exact = wire.atom() == node && wire.creation() == creation;
+        if exact && matches!(lifecycle.as_ref(), VmIdentityLifecycle::Terminal { .. }) {
+            Err(IdentityClassificationError::Terminal)
+        } else {
+            Ok(exact)
+        }
+    }
+
+    fn ensure_active(&self) -> Result<(), VmIdentityError> {
+        if matches!(
+            self.0.lifecycle.load().as_ref(),
+            VmIdentityLifecycle::Terminal { .. }
+        ) {
+            Err(VmIdentityError::Terminal)
+        } else {
+            Ok(())
+        }
     }
 
     /// Reserve the next distribution incarnation for one coordinator.
@@ -680,10 +1264,7 @@ impl VmIdentityDomain {
         };
         self.0
             .lifecycle
-            .store(Arc::new(VmIdentityLifecycle::Terminal {
-                wire,
-                _lease: lease,
-            }));
+            .store(Arc::new(VmIdentityLifecycle::Terminal { wire, lease }));
     }
 
     #[cfg(test)]
@@ -694,8 +1275,41 @@ impl VmIdentityDomain {
         )
     }
 
-    fn identity(&self) -> usize {
+    pub(crate) fn identity(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Whether the VM is still able to mint and classify local identities.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn accepts_local_identity(&self) -> bool {
+        !matches!(
+            self.0.lifecycle.load().as_ref(),
+            VmIdentityLifecycle::Terminal { .. }
+        )
+    }
+
+    /// Atomically snapshot a portable distributed identity and its collision
+    /// lease.
+    ///
+    /// Non-distributed domains have no cross-VM ownership claim. A terminal
+    /// domain remains portable only when it froze a distributed incarnation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn portable_identity(&self) -> Option<(VmWireIdentity, ExternalNodeLease)> {
+        let lifecycle = self.0.lifecycle.load_full();
+        match lifecycle.as_ref() {
+            VmIdentityLifecycle::Distributed { wire, lease, .. } => {
+                Some((wire.clone(), lease.clone()))
+            }
+            VmIdentityLifecycle::Terminal {
+                wire,
+                lease: Some(lease),
+            } => Some((wire.clone(), lease.clone())),
+            VmIdentityLifecycle::NonDistributed
+            | VmIdentityLifecycle::Activating(_)
+            | VmIdentityLifecycle::Terminal { lease: None, .. } => None,
+        }
     }
 }
 
@@ -737,12 +1351,6 @@ impl Drop for VmIdentityIncarnationToken {
                 .lifecycle
                 .store(Arc::new(VmIdentityLifecycle::NonDistributed));
         }
-    }
-}
-
-impl Default for VmIdentityDomain {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -798,18 +1406,16 @@ struct VmIdentityRuntimeOwnerState {
 
 impl Drop for VmIdentityRuntimeOwnerState {
     fn drop(&mut self) {
-        let terminalize = {
-            let mut state = self.group.state.lock().unwrap();
-            assert!(state.active > 0, "runtime-owner count underflow");
-            state.active -= 1;
-            if state.active == 0 {
-                state.closed = true;
-                true
-            } else {
-                false
-            }
-        };
-        if terminalize {
+        let mut state = self.group.state.lock().unwrap();
+        assert!(state.active > 0, "runtime-owner count underflow");
+        state.active -= 1;
+        if state.active == 0 {
+            state.closed = true;
+            // Publish the terminal lifecycle before releasing the owner-group
+            // lock. A concurrent `new` can therefore never observe `closed`
+            // while minting and lifecycle transitions still observe an active
+            // domain. This is the only group -> transition lock acquisition;
+            // lifecycle operations never acquire the owner-group lock.
             self.domain.terminalize();
         }
     }
@@ -841,9 +1447,278 @@ impl VmIdentityRuntimeOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
     fn wire(name: &str, creation: u32) -> VmWireIdentity {
         VmWireIdentity::new(NodeName::parse(name).unwrap(), creation)
+    }
+
+    fn nonode_atom() -> Atom {
+        Atom::known("nonode@nohost")
+    }
+
+    fn assert_local_text_ref(
+        domain: &VmIdentityDomain,
+        ids: &[u32],
+        max_scheduler_id: u16,
+        kind: LocalTextRefKind,
+        words: &[u32],
+    ) {
+        let classified = domain
+            .classify_local_text_ref(ids, max_scheduler_id)
+            .expect("text reference should classify");
+        assert_eq!(classified.kind(), kind);
+        assert_eq!(classified.words(), words);
+    }
+
+    #[test]
+    fn source_erased_classifier_uses_exact_domain_and_otp_numeric_bounds() {
+        let domain = VmIdentityDomain::new();
+        assert_eq!(
+            domain.mint_pid(1 << 28, 0),
+            Err(VmIdentityError::PidNumberOutOfRange)
+        );
+        assert_eq!(
+            domain.mint_port(1 << 60),
+            Err(VmIdentityError::PortNumberOutOfRange)
+        );
+        assert_eq!(
+            domain.mint_pid_ref([1, 1 << 16, 0, 0, 0]),
+            Err(VmIdentityError::InvalidPidRef)
+        );
+        let local = domain
+            .classify_pid(ErlPid::new(nonode_atom(), 7, 3, 0), None)
+            .unwrap();
+        assert_eq!(local.local_parts(&domain), Some((7, 3)));
+
+        let foreign = domain
+            .classify_pid(
+                ErlPid::new(Atom::known("peer@classify.test"), 7, 3, 4),
+                None,
+            )
+            .unwrap();
+        assert_eq!(foreign.local_parts(&domain), None);
+
+        assert_eq!(
+            domain.classify_pid(ErlPid::new(nonode_atom(), 1 << 28, 0, 0), None),
+            Err(IdentityClassificationError::PidNumberOutOfRange)
+        );
+        assert_eq!(
+            domain.classify_port(ErlPort::new(nonode_atom(), 1 << 60, 0), None),
+            Err(IdentityClassificationError::PortNumberOutOfRange)
+        );
+    }
+
+    #[test]
+    fn reference_classifier_matches_otp_pid_marker_precedence_and_fallback() {
+        const PID: u32 = 1 << 16;
+        const MAGIC: u32 = 1 << 17;
+        let domain = VmIdentityDomain::new();
+
+        let four = ErlRef::new(nonode_atom(), 0, &[1, PID, 3, 4]).unwrap();
+        let classified = domain.classify_ref(four, None).unwrap();
+        assert_eq!(classified.local_parts(&domain), Some(&[1, PID, 3][..]));
+
+        let both = [1, PID | MAGIC, 3, 0x0000_0043, 0];
+        let valid = domain
+            .classify_ref(ErlRef::new(nonode_atom(), 0, &both).unwrap(), None)
+            .unwrap();
+        assert_eq!(valid.local_parts(&domain), Some(&both[..]));
+
+        assert_eq!(
+            domain.classify_ref(
+                ErlRef::new(nonode_atom(), 0, &[1, PID | MAGIC, 3, 4, 5]).unwrap(),
+                None,
+            ),
+            Err(IdentityClassificationError::InvalidPidReference)
+        );
+    }
+
+    #[test]
+    fn local_text_reference_classifier_matches_otp_shape_matrix() {
+        const PID: u32 = 1 << 16;
+        const MAGIC: u32 = 1 << 17;
+        let domain = VmIdentityDomain::new();
+
+        for ids in [
+            vec![1],
+            vec![1, 0],
+            vec![1, 0, 3, 4],
+            vec![1, 0, 3, 4, 5, 6],
+        ] {
+            assert_eq!(
+                domain.classify_local_text_ref(&ids, 4),
+                Err(LocalTextRefError::InvalidWordCount),
+                "word-count case {ids:?}"
+            );
+        }
+
+        assert_local_text_ref(
+            &domain,
+            &[1, 2, 3],
+            4,
+            LocalTextRefKind::Ordinary,
+            &[1, 2, 3],
+        );
+        assert_local_text_ref(
+            &domain,
+            &[1, 2, 3, 4, 5],
+            4,
+            LocalTextRefKind::Ordinary,
+            &[1, 2, 3],
+        );
+        assert_local_text_ref(
+            &domain,
+            &[1, PID, 3],
+            4,
+            LocalTextRefKind::Ordinary,
+            &[1, PID, 3],
+        );
+        assert_local_text_ref(
+            &domain,
+            &[1, MAGIC, 3],
+            4,
+            LocalTextRefKind::MagicCandidate,
+            &[1, MAGIC, 3],
+        );
+        assert_local_text_ref(
+            &domain,
+            &[1, PID | MAGIC, 3],
+            4,
+            LocalTextRefKind::MagicCandidate,
+            &[1, PID | MAGIC, 3],
+        );
+        assert_local_text_ref(
+            &domain,
+            &[1, MAGIC, 3, 4, 5],
+            4,
+            LocalTextRefKind::MagicCandidate,
+            &[1, MAGIC, 3],
+        );
+    }
+
+    #[test]
+    fn local_text_reference_classifier_checks_bounds_and_pid_payload() {
+        const PID: u32 = 1 << 16;
+        const MAGIC: u32 = 1 << 17;
+        let domain = VmIdentityDomain::new();
+
+        assert_local_text_ref(
+            &domain,
+            &[(1 << 18) - 1, 0, 0],
+            4,
+            LocalTextRefKind::Ordinary,
+            &[(1 << 18) - 1, 0, 0],
+        );
+        assert_eq!(
+            domain.classify_local_text_ref(&[1 << 18, 0, 0], 4),
+            Err(LocalTextRefError::ReferenceNumberOutOfRange)
+        );
+        assert_local_text_ref(
+            &domain,
+            &[1, 4, 0],
+            4,
+            LocalTextRefKind::Ordinary,
+            &[1, 4, 0],
+        );
+        assert_eq!(
+            domain.classify_local_text_ref(&[1, 5, 0], 4),
+            Err(LocalTextRefError::SchedulerIdOutOfRange)
+        );
+
+        let valid_pid = [1, PID, 3, 0x43, 0];
+        assert_local_text_ref(&domain, &valid_pid, 4, LocalTextRefKind::Pid, &valid_pid);
+        let valid_both = [1, PID | MAGIC, 3, 0x43, 0];
+        assert_local_text_ref(&domain, &valid_both, 4, LocalTextRefKind::Pid, &valid_both);
+        assert_eq!(
+            domain.classify_local_text_ref(&[1, PID, 3, 0x44, 0], 4),
+            Err(LocalTextRefError::InvalidPidReference)
+        );
+    }
+
+    #[test]
+    fn local_text_reference_materializer_preserves_otp_marker_fallbacks() {
+        const PID: u32 = 1 << 16;
+        const MAGIC: u32 = 1 << 17;
+        let domain = VmIdentityDomain::new();
+
+        let classified = domain.classify_local_text_ref(&[1, PID, 3], 4).unwrap();
+        let short_pid = domain.materialize_local_text_ref(classified).unwrap();
+        assert_eq!(
+            short_pid.local_parts(&domain),
+            Some(&[1, PID, 3][..]),
+            "a three-word pid marker remains an ordinary reference"
+        );
+
+        let classified = domain
+            .classify_local_text_ref(&[1, PID | MAGIC, 3], 4)
+            .unwrap();
+        let missed_magic = domain.materialize_local_text_ref(classified).unwrap();
+        assert_eq!(
+            missed_magic.local_parts(&domain),
+            Some(&[1, PID | MAGIC, 3][..]),
+            "a missed magic lookup preserves the three encoded identity words"
+        );
+
+        let pid_and_magic = [1, PID | MAGIC, 3, 0x43, 0];
+        let classified = domain.classify_local_text_ref(&pid_and_magic, 4).unwrap();
+        let pid_ref = domain.materialize_local_text_ref(classified).unwrap();
+        assert_eq!(
+            pid_ref.local_parts(&domain),
+            Some(&pid_and_magic[..]),
+            "a valid five-word pid keeps precedence when the magic bit is also set"
+        );
+    }
+
+    #[test]
+    fn local_text_reference_materializer_only_accepts_classifier_results() {
+        const PID: u32 = 1 << 16;
+        let domain = VmIdentityDomain::new();
+
+        assert_eq!(
+            domain.classify_local_text_ref(&[1, 1, 3], 0),
+            Err(LocalTextRefError::SchedulerIdOutOfRange)
+        );
+        assert_eq!(
+            domain.classify_local_text_ref(&[1, PID, 3, 4], 4),
+            Err(LocalTextRefError::InvalidWordCount)
+        );
+        assert_eq!(
+            domain.classify_local_text_ref(&[1, PID, 3, 0x44, 0], 4),
+            Err(LocalTextRefError::InvalidPidReference)
+        );
+    }
+
+    #[test]
+    fn local_text_reference_classifier_rejects_a_terminal_domain() {
+        let domain = VmIdentityDomain::new();
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        drop(owner);
+
+        assert_eq!(
+            domain.classify_local_text_ref(&[1, 0, 0], 1),
+            Err(LocalTextRefError::Terminal)
+        );
+    }
+
+    #[test]
+    fn exact_current_classifier_rejects_terminal_domain() {
+        let domain = VmIdentityDomain::new();
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let pid = domain.mint_pid(1, 0).unwrap();
+        let port = domain.mint_port(1).unwrap();
+        let reference = domain.mint_ref([1, 0, 0]).unwrap();
+        assert_eq!(pid.local_parts(&domain), Some((1, 0)));
+        assert_eq!(port.local_parts(&domain), Some(1));
+        assert_eq!(reference.local_parts(&domain), Some(&[1, 0, 0][..]));
+        drop(owner);
+        assert_eq!(pid.local_parts(&domain), None);
+        assert_eq!(port.local_parts(&domain), None);
+        assert_eq!(reference.local_parts(&domain), None);
+        assert_eq!(
+            domain.classify_pid(ErlPid::new(nonode_atom(), 1, 0, 0), None),
+            Err(IdentityClassificationError::Terminal)
+        );
     }
 
     #[test]
@@ -1051,7 +1926,16 @@ mod tests {
     #[test]
     fn abandoned_pre_activation_reservation_rolls_back() {
         let domain = VmIdentityDomain::new();
-        drop(domain.begin_distribution_incarnation().unwrap());
+        assert_eq!(
+            domain.active_wire_identity(),
+            Err(VmActiveIdentityError::Dormant)
+        );
+        let token = domain.begin_distribution_incarnation().unwrap();
+        assert_eq!(
+            domain.active_wire_identity(),
+            Err(VmActiveIdentityError::Dormant)
+        );
+        drop(token);
 
         assert_eq!(domain.wire_identity(), non_distributed_wire_identity());
         assert!(domain.begin_distribution_incarnation().is_ok());
@@ -1069,6 +1953,7 @@ mod tests {
             .activate_distribution(&token, &mut reservation)
             .unwrap();
         drop(reservation);
+        assert_eq!(domain.active_wire_identity(), Ok(active.clone()));
 
         let owner = VmIdentityRuntimeOwner::new(domain.clone());
         let sibling_owner = owner.clone();
@@ -1077,6 +1962,10 @@ mod tests {
 
         drop(sibling_owner);
         assert!(domain.is_terminal());
+        assert_eq!(
+            domain.active_wire_identity(),
+            Err(VmActiveIdentityError::Terminal)
+        );
         assert_eq!(retained.wire_identity(), active);
         assert_eq!(
             retained.finish_distribution_stop(token),
@@ -1121,6 +2010,45 @@ mod tests {
         drop(VmIdentityRuntimeOwner::new(domain.clone()));
 
         assert!(std::panic::catch_unwind(|| VmIdentityRuntimeOwner::new(domain)).is_err());
+    }
+
+    #[test]
+    fn observable_owner_group_close_precedes_concurrent_mint_and_transition_rejection() {
+        use std::sync::Barrier;
+
+        let domain = VmIdentityDomain::new();
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let group = Arc::clone(&domain.0.runtime_owner);
+        std::thread::spawn(move || drop(owner)).join().unwrap();
+
+        let state = group.state.lock().unwrap();
+        assert!(state.closed);
+        assert!(
+            domain.is_terminal(),
+            "closed must not become observable before terminal lifecycle publication"
+        );
+        drop(state);
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mint_domain = domain.clone();
+        let mint_barrier = Arc::clone(&barrier);
+        let mint = std::thread::spawn(move || {
+            mint_barrier.wait();
+            mint_domain.mint_pid(1, 0)
+        });
+        let transition_domain = domain.clone();
+        let transition_barrier = Arc::clone(&barrier);
+        let transition = std::thread::spawn(move || {
+            transition_barrier.wait();
+            transition_domain.begin_distribution_incarnation()
+        });
+        barrier.wait();
+
+        assert_eq!(mint.join().unwrap(), Err(VmIdentityError::Terminal));
+        assert!(matches!(
+            transition.join().unwrap(),
+            Err(VmIdentityLifecycleError::Terminal)
+        ));
     }
 
     #[test]

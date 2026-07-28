@@ -52,6 +52,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_symbols::Atom;
@@ -1264,12 +1265,15 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
     module = "erts_internal",
     name = "trace_session_create",
     arity = 3,
-    cost = 1
+    cost = 1,
+    wants_process = true
 )]
 pub fn bif_erts_internal_trace_session_create(
+    _caller: &dreamvm_term::Pid,
     name: Term,
     tracer: Term,
     _opts: Term,
+    table: &mut dreamvm_process::ProcessTable,
 ) -> Result<Term, Exception> {
     // The session-level tracer. DREAM routes events to a tracer *process*; a
     // pid binds the session to that process. A tracer-module `{Module, State}`
@@ -1277,7 +1281,7 @@ pub fn bif_erts_internal_trace_session_create(
     // the session tracer `None` -- events then fall through to the API caller,
     // preserving the prior behaviour for those forms.
     let tracer_pid = match tracer.view() {
-        ReprView::Pid(p) => Some(p.inner().clone()),
+        ReprView::Pid(p) => Some(crate::trace::live_local_pid(table, p)?),
         _ => None,
     };
     // The session name (an atom in OTP) is preserved so `trace:session_info/1`
@@ -1384,19 +1388,30 @@ pub fn bif_erts_internal_system_monitor_1(session: Term) -> Result<Term, Excepti
 /// tracked separately in the backlog.
 ///
 /// OTP source: `erlang.erl::system_monitor/2` -> `erts_internal:system_monitor(legacy, Pid, Opts)`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 3, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "system_monitor",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_erts_internal_system_monitor_3(
+    _caller: &dreamvm_term::Pid,
     session: Term,
     pid: Term,
     opts: Term,
+    table: &mut dreamvm_process::ProcessTable,
 ) -> Result<Term, Exception> {
     validate_monitor_session(&session)?;
+    if matches!(opts.view(), ReprView::Nil) {
+        return Ok(crate::trace::set_system_monitor(None, Term::nil()));
+    }
     match pid.view() {
         ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
             Ok(crate::trace::set_system_monitor(None, Term::nil()))
         }
         ReprView::Pid(p) => Ok(crate::trace::set_system_monitor(
-            Some(p.inner().clone()),
+            Some(crate::trace::live_local_pid(table, p)?),
             opts,
         )),
         _ => Err(Exception::badarg_no_interner()),
@@ -1496,10 +1511,15 @@ pub fn bif_erts_internal_breakpoint(
     module = "erts_internal",
     name = "prepare_loading",
     arity = 2,
-    cost = 10
+    cost = 10,
+    wants_env = true
 )]
-pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Term, Exception> {
-    crate::stdlib::prepare_loading_impl(&module, &code)
+pub fn bif_erts_internal_prepare_loading(
+    env: &mut dyn EnvOps,
+    module: Term,
+    code: Term,
+) -> Result<Term, Exception> {
+    crate::stdlib::prepare_loading_impl(env, &module, &code)
 }
 
 // ---------------------------------------------------------------------------
@@ -2620,6 +2640,18 @@ mod tests {
     use super::*;
     use dreamvm_term::{ReprView, Term};
 
+    fn process_context() -> (dreamvm_process::ProcessTable, dreamvm_term::Pid) {
+        use std::sync::Arc;
+
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atoms);
+        let key = table.spawn(dreamvm_process::SpawnOpts::default());
+        let caller = table
+            .resident_pid(&key)
+            .expect("spawned caller belongs to this process table");
+        (table, caller)
+    }
+
     fn int(n: i64) -> Term {
         Term::int(n)
     }
@@ -3369,9 +3401,12 @@ mod tests {
     /// pattern-match this 2-tuple shape.
     #[test]
     fn trace_session_create_returns_otp_strong_handle() {
+        let (mut table, caller) = process_context();
         // Name `s` (atom), Index 0 for the first custom session in this VM.
         let name = Term::atom(erly_symbols::Atom::from_utf8(b"s").unwrap());
-        let r = bif_erts_internal_trace_session_create_inner(name, nil(), nil()).unwrap();
+        let r =
+            bif_erts_internal_trace_session_create_inner(&caller, name, nil(), nil(), &mut table)
+                .unwrap();
         let ReprView::Tuple(elems) = r.view() else {
             panic!("session_create must return a 2-tuple, got {r:?}");
         };
@@ -3398,10 +3433,13 @@ mod tests {
     /// `session_destroy` returns `true` when given a real session handle.
     #[test]
     fn trace_session_destroy_returns_true_for_real_handle() {
+        let (mut table, caller) = process_context();
         let handle = bif_erts_internal_trace_session_create_inner(
+            &caller,
             atom_named("destroy_test"),
             atom_named("undefined"),
             nil(),
+            &mut table,
         )
         .unwrap();
         let r = bif_erts_internal_trace_session_destroy_inner(handle).unwrap();
@@ -3413,6 +3451,141 @@ mod tests {
     #[test]
     fn trace_session_destroy_rejects_invalid_term() {
         assert!(bif_erts_internal_trace_session_destroy_inner(nil()).is_err());
+    }
+
+    #[test]
+    fn trace_session_tracer_requires_a_live_pid_from_the_current_vm() {
+        use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let (mut table, caller) = process_context();
+        let tracer_key = table.spawn(SpawnOpts::default());
+        let tracer = table
+            .resident_pid(&tracer_key)
+            .expect("spawned tracer belongs to this process table");
+        let handle = bif_erts_internal_trace_session_create_inner(
+            &caller,
+            atom_named("local_tracer"),
+            Term::pid(tracer.clone()),
+            nil(),
+            &mut table,
+        )
+        .expect("a live local tracer is valid");
+        bif_erts_internal_trace_session_destroy_inner(handle).unwrap();
+
+        assert!(
+            bif_erts_internal_trace_session_create_inner(
+                &caller,
+                atom_named("external_tracer"),
+                Term::pid(dreamvm_term::Pid::external(tracer.to_erly())),
+                nil(),
+                &mut table,
+            )
+            .is_err(),
+            "an exact-visible external pid must not acquire tracer authority"
+        );
+
+        let mut foreign_table =
+            ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let foreign_key = foreign_table.spawn(SpawnOpts::default());
+        let foreign = foreign_table
+            .resident_pid(&foreign_key)
+            .expect("foreign tracer is resident in its own table");
+        assert!(
+            bif_erts_internal_trace_session_create_inner(
+                &caller,
+                atom_named("foreign_tracer"),
+                Term::pid(foreign),
+                nil(),
+                &mut table,
+            )
+            .is_err(),
+            "an internal pid from another VM domain must be rejected"
+        );
+
+        table.exit_process(&tracer, ExitReason::Normal);
+        assert!(
+            bif_erts_internal_trace_session_create_inner(
+                &caller,
+                atom_named("dead_tracer"),
+                Term::pid(tracer),
+                nil(),
+                &mut table,
+            )
+            .is_err(),
+            "a dead local pid must not become a session tracer"
+        );
+    }
+
+    #[test]
+    fn system_monitor_requires_a_live_pid_from_the_current_vm() {
+        use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut table = ProcessTable::new(atoms);
+        let key = table.spawn(SpawnOpts::default());
+        let local = table.resident_pid(&key).expect("spawned pid is resident");
+        let opts = Term::cons(atom_named("busy_port"), Term::nil());
+
+        assert!(
+            bif_erts_internal_system_monitor_3_inner(
+                &local,
+                atom_named("legacy"),
+                Term::pid(local.clone()),
+                opts.clone(),
+                &mut table,
+            )
+            .is_ok()
+        );
+
+        assert!(
+            bif_erts_internal_system_monitor_3_inner(
+                &local,
+                atom_named("legacy"),
+                Term::pid(dreamvm_term::Pid::external(local.to_erly())),
+                opts.clone(),
+                &mut table,
+            )
+            .is_err(),
+            "an exact-visible external pid must not acquire monitor authority"
+        );
+
+        let mut foreign_table =
+            ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let foreign_key = foreign_table.spawn(SpawnOpts::default());
+        let foreign = foreign_table
+            .resident_pid(&foreign_key)
+            .expect("foreign pid is resident in its own table");
+        assert!(
+            bif_erts_internal_system_monitor_3_inner(
+                &local,
+                atom_named("legacy"),
+                Term::pid(foreign),
+                opts.clone(),
+                &mut table,
+            )
+            .is_err(),
+            "an internal pid from another VM domain must be rejected"
+        );
+
+        table.exit_process(&local, ExitReason::Normal);
+        assert!(
+            bif_erts_internal_system_monitor_3_inner(
+                &local,
+                atom_named("legacy"),
+                Term::pid(local.clone()),
+                opts,
+                &mut table,
+            )
+            .is_err(),
+            "a dead local pid must not remain eligible as the system monitor"
+        );
+
+        crate::trace::set_system_monitor(None, Term::nil());
+        crate::vm_registries::clear_current_vm();
     }
 
     // trace/4 is implemented in crate::trace (wants_process = true);
@@ -3432,7 +3605,9 @@ mod tests {
         let mut table = dreamvm_process::ProcessTable::new(atom_table);
         let caller = {
             let pid = table.spawn(dreamvm_process::SpawnOpts::default());
-            dreamvm_term::Pid::new(pid)
+            table
+                .resident_pid(&pid)
+                .expect("spawned caller belongs to this process table")
         };
         let r = bif_erts_internal_trace_info_3_inner(
             &caller,
@@ -3471,7 +3646,9 @@ mod tests {
         let mod_name = atom_named("factorial");
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let beam_term = Term::binary(bytes.to_vec());
-        let r = bif_erts_internal_prepare_loading_inner(mod_name, beam_term).unwrap();
+        let r = crate::stdlib::with_test_reference_env(|env| {
+            bif_erts_internal_prepare_loading_inner(env, mod_name, beam_term).unwrap()
+        });
         assert!(
             r.is_reference(),
             "prepare_loading must return a reference (OTP's prepared_code()), got {r:?}"
@@ -3488,7 +3665,9 @@ mod tests {
     fn prepare_loading_garbage_returns_error_badfile() {
         let mod_name = atom_named("whatever");
         let junk = Term::binary(b"not a beam file at all".to_vec());
-        let r = bif_erts_internal_prepare_loading_inner(mod_name, junk).unwrap();
+        let r = crate::stdlib::with_test_reference_env(|env| {
+            bif_erts_internal_prepare_loading_inner(env, mod_name, junk).unwrap()
+        });
         if let ReprView::Tuple(elems) = r.view() {
             assert_eq!(elems.len(), 2);
             assert_eq!(elems[0], atom_named("error"));
@@ -3506,7 +3685,9 @@ mod tests {
     fn prepare_loading_non_atom_module_is_badarg() {
         let not_atom = int(42);
         let junk = Term::binary(b"irrelevant".to_vec());
-        assert!(bif_erts_internal_prepare_loading_inner(not_atom, junk).is_err());
+        assert!(crate::stdlib::with_test_reference_env(|env| {
+            bif_erts_internal_prepare_loading_inner(env, not_atom, junk).is_err()
+        }));
     }
 
     /// prepare_loading with a non-binary code raises badarg.
@@ -3514,7 +3695,9 @@ mod tests {
     fn prepare_loading_non_binary_code_is_badarg() {
         let m = atom_named("foo");
         let not_binary = int(0);
-        assert!(bif_erts_internal_prepare_loading_inner(m, not_binary).is_err());
+        assert!(crate::stdlib::with_test_reference_env(|env| {
+            bif_erts_internal_prepare_loading_inner(env, m, not_binary).is_err()
+        }));
     }
 
     // ---- erts_internal:gather_alloc_histograms/1 + gather_carrier_info/1 ----
@@ -3741,7 +3924,7 @@ mod tests {
         let ctrlr_pid = {
             let n: erly_symbols::Atom = "local@host".parse().unwrap();
             let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term::pid(dreamvm_term::Pid::new(erl_pid))
+            Term::pid(dreamvm_term::Pid::external(erl_pid))
         };
         let opts = Term::tuple(vec![int(0), int(6)]);
         let r = bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, opts).unwrap();
@@ -3764,7 +3947,7 @@ mod tests {
         let ctrlr_pid = {
             let n: erly_symbols::Atom = "local@host".parse().unwrap();
             let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term::pid(dreamvm_term::Pid::new(erl_pid))
+            Term::pid(dreamvm_term::Pid::external(erl_pid))
         };
         let opts = Term::tuple(vec![int(0), int(6)]);
         assert!(
@@ -3791,7 +3974,7 @@ mod tests {
         let ctrlr_pid = {
             let n: erly_symbols::Atom = "local@host".parse().unwrap();
             let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term::pid(dreamvm_term::Pid::new(erl_pid))
+            Term::pid(dreamvm_term::Pid::external(erl_pid))
         };
         // 3-element tuple is not a valid 2-tuple opts.
         let bad_opts = Term::tuple(vec![int(0), int(6), int(1)]);
@@ -4269,7 +4452,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
+        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let result = bif_erts_internal_port_close_inner(port_term);
         assert!(
             result.is_err(),
@@ -4287,7 +4470,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
+        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let result =
             bif_erts_internal_port_command_inner(port_term, Term::binary(b"hello".to_vec()), nil());
         assert!(
@@ -4306,7 +4489,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
+        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let result = bif_erts_internal_port_info_2_inner(port_term, atom_named("id"));
         assert!(
             result.is_err(),
@@ -4325,7 +4508,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
+        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let result =
             bif_erts_internal_port_control_inner(port_term, int(0), Term::binary(Vec::new()));
         assert_eq!(result.unwrap(), atom_named("badarg"));
@@ -4342,7 +4525,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
+        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let result = bif_erts_internal_port_call_inner(port_term, int(0), nil());
         assert_eq!(result.unwrap(), atom_named("badarg"));
     }
@@ -4357,7 +4540,7 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
+        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let result = bif_erts_internal_port_info_1_inner(port_term);
         assert!(
             result.is_err(),
@@ -4383,9 +4566,11 @@ mod tests {
             1,
             0,
         );
-        let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
+        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let n: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let pid_term = Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(n, 1, 0, 0)));
+        let pid_term = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
+            n, 1, 0, 0,
+        )));
         let result = bif_erts_internal_port_connect_inner(port_term, pid_term);
         assert!(
             result.is_err(),

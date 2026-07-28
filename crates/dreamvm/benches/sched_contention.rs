@@ -67,8 +67,12 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, VmIdentityDomain};
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 // ---------------------------------------------------------------------------
 // Tunables -- kept modest so the bench COMPILES + runs fast (inner-loop cost
@@ -158,7 +162,11 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     (module, func)
 }
 
-fn spawn_one(sched: &mut Scheduler, module: DreamModule, func: dreamvm_term::AtomIndex) -> ErlPid {
+fn spawn_one(
+    sched: &mut Scheduler,
+    module: DreamModule,
+    func: dreamvm_term::AtomIndex,
+) -> DreamPid {
     sched.spawn(
         module,
         EntryPoint {
@@ -219,17 +227,19 @@ fn drive_fixed_slots(schedulers: Vec<Scheduler>, slots: usize) {
 /// Steal-on-idle ENABLED (the production path) so the work-stealing machinery is
 /// exercised when a queue drains.
 fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_map = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
+    let resolver_domain = domain.clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_map
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -238,7 +248,10 @@ fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
         for i in 0..BUSY_LOOPS_PER_SCHED {
             let (m, f) = busy_loop_module(sched.atom_table(), &format!("s{k}_{i}"));
             let pid = spawn_one(sched, m, f);
-            placement.lock().expect("placement poisoned").insert(pid, k);
+            placement
+                .lock()
+                .expect("placement poisoned")
+                .insert(local_pid_key(&pid, &domain), k);
         }
     }
     schedulers
@@ -251,17 +264,19 @@ fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
 /// DISABLED so placement is fixed (a receiver stays on its scheduler, so a
 /// sibling's send always takes the cross-scheduler arm -- the path we measure).
 fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_map = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
+    let resolver_domain = domain.clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_map
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -269,7 +284,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
     let mut schedulers = set.into_schedulers();
 
     // Seed receivers and drive each scheduler until its receivers park.
-    let mut receivers: Vec<Vec<ErlPid>> = Vec::with_capacity(n);
+    let mut receivers: Vec<Vec<DreamPid>> = Vec::with_capacity(n);
     for (k, sched) in schedulers.iter_mut().enumerate() {
         let mut pids = Vec::with_capacity(RECEIVERS_PER_SCHED);
         for i in 0..RECEIVERS_PER_SCHED {
@@ -278,7 +293,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
             placement
                 .lock()
                 .expect("placement poisoned")
-                .insert(pid.clone(), k);
+                .insert(local_pid_key(&pid, &domain), k);
             pids.push(pid);
         }
         // Drive until parked (run queue drains).
@@ -297,7 +312,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
     // is no sibling and no outbox is installed, so the storm is empty -- the
     // baseline is the pure receiver-park CPU cost, the correct N=1 reference for
     // "did adding schedulers help or hurt cross-scheduler delivery."
-    let targets: Vec<(usize, ErlPid)> = receivers
+    let targets: Vec<(usize, dreamvm_term::Pid)> = receivers
         .iter()
         .enumerate()
         .flat_map(|(k, pids)| pids.iter().map(move |p| (k, p.clone())))
@@ -311,7 +326,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
                 let routed = sched
                     .process_table()
                     .try_route_cross_sched(CrossSchedSignal::Send {
-                        target: dreamvm_term::Pid::new(target.clone()),
+                        target: target.clone(),
                         msg: OffHeapTerm::detach(&Term::int(m as i64)),
                         token: dreamvm_sched::StagedToken::Preserve,
                         priority: false,

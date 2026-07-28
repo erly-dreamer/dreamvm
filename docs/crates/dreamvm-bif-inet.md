@@ -32,9 +32,10 @@ Erlang entry points instead.
 ## Runtime model
 
 Each `Vm` installs its own `TcpRegistry`, `UdpRegistry`, and
-`PrimSocketRegistry`. A socket created in one VM is never found through another
-VM's registry. Production socket creation captures the calling process as the
-initial owner.
+`PrimSocketRegistry`. `PrimSocketRegistry::new` requires the same
+`VmIdentityDomain` as the VM's process table, so a socket created in one VM is
+never found through another VM's registry. Production socket creation captures
+the calling process as the initial owner.
 
 Classic inet sockets are DREAM resources. Connected TCP streams are split into
 independent owned read and write halves so a pending receive cannot prevent a
@@ -86,10 +87,13 @@ discarded without permitting handle-key reuse after `2^32` allocations.
 - Host errors cross the BEAM boundary as Erlang error tuples or exceptions;
   malformed arguments must not panic the VM.
 
-Off-slot calls exist for unit tests and higher-order native re-entry. Trap
-helpers may drive their future synchronously in that environment because there
-is no BEAM process or scheduler slot to park. Off-slot owner attribution is not
-the production ownership model.
+Off-slot calls exist for focused unit tests and higher-order native re-entry.
+Tests install an explicit registry; higher-order re-entry inherits the
+scheduler thread's installed VM registry. There is no ambient standalone
+`prim_socket` registry: a contextless open fails before creating a host
+descriptor. Trap helpers may drive their future synchronously when there is no
+BEAM process or scheduler slot to park, but that execution choice does not mint
+VM identity or socket ownership.
 
 ## Supported surface
 

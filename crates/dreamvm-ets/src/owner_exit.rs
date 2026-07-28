@@ -10,7 +10,7 @@
 //! plain struct carrying the PID rather than a trait object, which keeps this
 //! crate from depending on the process layer.
 
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::Pid;
 
 /// Carries the PID of the ETS-table owner that just exited.
 ///
@@ -23,12 +23,12 @@ pub struct EtsOwnerExitHook {
     ///
     /// `EtsRegistry::handle_owner_exit` uses this to find and clean up all
     /// tables owned by this process.
-    pub owner: ErlPid,
+    pub owner: Pid,
 }
 
 impl EtsOwnerExitHook {
     /// Construct a hook for the given owner PID.
-    pub fn new(owner: ErlPid) -> Self {
+    pub fn new(owner: Pid) -> Self {
         Self { owner }
     }
 }
@@ -37,9 +37,10 @@ impl EtsOwnerExitHook {
 mod tests {
     use super::*;
 
-    fn make_pid(id: u32) -> ErlPid {
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        ErlPid::new(node, id, 0, 0)
+    fn make_pid(id: u32) -> Pid {
+        dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(id, 0)
+            .unwrap()
     }
 
     #[test]

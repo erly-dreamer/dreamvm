@@ -26,12 +26,12 @@
 //! Enhanced diagnostics showed n1's `global_names` and companion
 //! `global_locks`/`global_pid_*` tables were genuinely empty while n2's
 //! `ets:select(global_names, ...)` returned `[myglobal]`. `ProcessTable::monitor`
-//! was the outlier among local pid lookups: it used raw pid keys, so a same-node
-//! pid carrying the live dist creation missed the creation-zero process-table
-//! key. That made `gen_server:multi_call` treat the local
+//! was the outlier among local pid lookups: it used a source-erased raw pid key
+//! instead of validating the pid's Internal VM provenance. That made
+//! `gen_server:multi_call` treat the local
 //! `{global_name_server, node()}` monitor as absent and allowed OTP `global` to
-//! delete the registering node's local row. Monitor lookup now normalizes
-//! same-node pids before recording either monitor half.
+//! delete the registering node's local row. Monitor lookup now uses the
+//! provenance-bearing wrapper and stable domain-local key for both halves.
 //!
 //! # Harness
 //!

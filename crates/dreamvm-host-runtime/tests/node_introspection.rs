@@ -21,13 +21,16 @@ fn node_reads_process_and_memory_state_without_raw_terms() {
     let mut scheduler = scheduler();
     let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
     let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
-    let process = vm.node().assume_pid_scope(pid.clone());
+    let process = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("the test PID belongs to this VM");
 
     let summary = process
         .summary_blocking()
         .expect("scheduler answers")
         .expect("process is alive");
-    assert_eq!(summary.pid, pid);
+    assert_eq!(summary.pid, pid.to_erly());
     assert_eq!(summary.message_queue_len, 0);
     assert_eq!(summary.pending_message_count, 0);
     assert_eq!(summary.pending_signal_count, 0);
@@ -47,13 +50,16 @@ fn process_handle_reads_from_its_originating_vm() {
     let first = SchedulerRuntime::spawn(first).expect("scheduler runtime starts");
 
     let _second = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
-    let process = first.node().assume_pid_scope(first_pid.clone());
+    let process = first
+        .node()
+        .try_assume_pid_scope(first_pid.to_erly())
+        .expect("the test PID belongs to the first VM");
 
     let summary = process
         .summary_blocking()
         .expect("the handle retains its originating VM")
         .expect("process is alive");
-    assert_eq!(summary.pid, first_pid);
+    assert_eq!(summary.pid, first_pid.to_erly());
 }
 
 #[test]
@@ -61,7 +67,10 @@ fn introspection_has_async_defaults_and_guarded_blocking_twins() {
     let mut scheduler = scheduler();
     let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
     let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
-    let process = vm.node().assume_pid_scope(pid);
+    let process = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("the test PID belongs to this VM");
 
     let current_thread = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -71,7 +80,7 @@ fn introspection_has_async_defaults_and_guarded_blocking_twins() {
         .block_on(process.summary())
         .expect("async query reaches the scheduler")
         .expect("process is alive");
-    assert_eq!(summary.pid, process.pid().clone());
+    assert_eq!(summary.pid, process.erly_pid());
     current_thread
         .block_on(vm.node().memory_stats())
         .expect("async memory query reaches the scheduler");

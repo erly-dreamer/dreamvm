@@ -47,7 +47,6 @@ use std::sync::OnceLock;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_gc::{ForceCloseResourceDropHook, GcAccounting};
 use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
-use erly_symbols::Ref as ErlRef;
 
 use crate::process::{ExitStatusReason, MsgToken, Process, ProcessStatus, SeqTraceToken};
 
@@ -189,11 +188,11 @@ impl ExitReason {
 /// Returned by `SignalDispatch::monitor`; used by `SignalDispatch::demonitor`.
 /// Wraps the `erly_symbols::Ref` that identifies the monitor.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MonitorRef(pub ErlRef);
+pub struct MonitorRef(pub Ref);
 
 impl MonitorRef {
     /// The inner `erly_symbols::Ref`.
-    pub fn inner(&self) -> &ErlRef {
+    pub fn inner(&self) -> &Ref {
         &self.0
     }
 }
@@ -282,8 +281,8 @@ impl SignalDispatch {
     /// sides atomically. The caller must hold mutable access to both local
     /// records before using this helper.
     pub fn link(a: &mut Process, b: &mut Process) {
-        let a_pid = a.canonical_pid().clone();
-        let b_pid = b.canonical_pid().clone();
+        let a_pid = a.pid.clone();
+        let b_pid = b.pid.clone();
         // Self-link: no-op.
         if a_pid == b_pid {
             return;
@@ -300,8 +299,8 @@ impl SignalDispatch {
     /// OTP: `erts_link_tree_delete`. Both sides' link trees are updated
     /// atomically.
     pub fn unlink(a: &mut Process, b: &mut Process) {
-        let a_pid = a.canonical_pid().clone();
-        let b_pid = b.canonical_pid().clone();
+        let a_pid = a.pid.clone();
+        let b_pid = b.pid.clone();
         a.rare_mut().links.remove(&b_pid);
         b.rare_mut().links.remove(&a_pid);
         // Clear any EEP-76 priority-link marks alongside the link itself, on
@@ -330,13 +329,9 @@ impl SignalDispatch {
     ///
     /// OTP: `erts_monitor_create`. The monitor ref is added to both the
     /// observer's and the target's monitor tables.
-    pub fn monitor(
-        observer: &mut Process,
-        target: &mut Process,
-        monitor_ref: ErlRef,
-    ) -> MonitorRef {
-        let target_pid = target.canonical_pid().clone();
-        let observer_pid = observer.canonical_pid().clone();
+    pub fn monitor(observer: &mut Process, target: &mut Process, monitor_ref: Ref) -> MonitorRef {
+        let target_pid = target.pid.clone();
+        let observer_pid = observer.pid.clone();
         // Observer records: ref -> target pid.
         observer
             .rare_mut()
@@ -739,15 +734,14 @@ impl SignalDispatch {
 /// Used by `demonitor(Ref, [flush])` on both the live-target and dead-target
 /// paths -- a dead target has already queued the DOWN, and the post-reply
 /// `gen_server:call` demonitor must scrub it.
-pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &ErlRef) {
+pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &Ref) {
     // Remove the first matching DOWN message in arrival order. The token rides
     // the message entry, so it is excised with the message -- no parallel queue
     // to keep in sync. System-generated DOWN messages never carry a seq_trace
     // token anyway. The save pointer is reset (full-queue scan), matching the
     // prior drain-and-rebuild.
-    let target_down = Ref::new(target_ref.clone());
     proc.inbox
-        .flush_first_matching_message(|msg| is_down_for_ref(msg, &target_down));
+        .flush_first_matching_message(|msg| is_down_for_ref(msg, target_ref));
 }
 
 /// Cached `AtomIndex` for the atom `"DOWN"`.
@@ -839,17 +833,30 @@ mod tests {
         // Use a shared static generator so successive calls produce distinct PIDs.
         use std::sync::{Mutex, OnceLock};
         static GEN: OnceLock<Mutex<PidGenerator>> = OnceLock::new();
-        let mutex = GEN.get_or_init(|| Mutex::new(PidGenerator::local()));
+        let mutex = GEN.get_or_init(|| Mutex::new(PidGenerator::new()));
         let pid_raw = mutex.lock().unwrap().next();
-        let pid = Pid::new(pid_raw);
-        Process::new(pid, SpawnOpts::default())
+        let pid = test_identity_domain()
+            .mint_pid(pid_raw.id, pid_raw.serial)
+            .expect("generated local pid is valid");
+        Process::new(test_identity_domain().clone(), pid, SpawnOpts::default())
     }
 
-    fn make_ref(n: u32) -> ErlRef {
+    fn test_identity_domain() -> &'static dreamvm_term::VmIdentityDomain {
+        use std::sync::OnceLock;
+        static DOMAIN: OnceLock<dreamvm_term::VmIdentityDomain> = OnceLock::new();
+        DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
+    }
+
+    fn make_ref(n: u32) -> Ref {
         let node = "nonode@nohost"
             .parse::<Atom>()
             .expect("static atom is valid");
-        ErlRef::new(node, 0, &[n]).expect("valid ref")
+        test_identity_domain()
+            .classify_ref(
+                erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref"),
+                None,
+            )
+            .expect("generated local ref is valid")
     }
 
     // -----------------------------------------------------------------------
@@ -860,8 +867,8 @@ mod tests {
     fn link_is_bidirectional() {
         let mut a = make_process();
         let mut b = make_process();
-        let a_pid = a.canonical_pid().clone();
-        let b_pid = b.canonical_pid().clone();
+        let a_pid = a.pid.clone();
+        let b_pid = b.pid.clone();
 
         SignalDispatch::link(&mut a, &mut b);
 
@@ -880,11 +887,17 @@ mod tests {
         // Two handles to the "same" process cannot be obtained at runtime
         // (borrow checker), but we can verify the condition by linking two
         // processes with the same pid.
-        let pid_gen = PidGenerator::local();
+        let pid_gen = PidGenerator::new();
         let pid_raw = pid_gen.next();
-        let pid = Pid::new(pid_raw.clone());
-        let mut a = Process::new(pid.clone(), SpawnOpts::default());
-        let mut b = Process::new(pid, SpawnOpts::default()); // same pid
+        let pid = test_identity_domain()
+            .mint_pid(pid_raw.id, pid_raw.serial)
+            .expect("generated local pid is valid");
+        let mut a = Process::new(
+            test_identity_domain().clone(),
+            pid.clone(),
+            SpawnOpts::default(),
+        );
+        let mut b = Process::new(test_identity_domain().clone(), pid, SpawnOpts::default()); // same pid
         SignalDispatch::link(&mut a, &mut b);
         assert!(
             a.rare_opt().is_none_or(|r| r.links.is_empty()),
@@ -900,7 +913,7 @@ mod tests {
     fn double_link_is_idempotent() {
         let mut a = make_process();
         let mut b = make_process();
-        let b_pid = b.canonical_pid().clone();
+        let b_pid = b.pid.clone();
 
         SignalDispatch::link(&mut a, &mut b);
         SignalDispatch::link(&mut a, &mut b);
@@ -962,7 +975,7 @@ mod tests {
                 .rare_opt()
                 .is_some_and(|rs| rs.monitors_out.contains_key(&r))
         );
-        assert_eq!(mref.inner(), &r);
+        assert_eq!(mref.0, r);
     }
 
     #[test]
@@ -970,7 +983,7 @@ mod tests {
         let mut observer = make_process();
         let mut target = make_process();
         let r = make_ref(2);
-        let observer_pid = observer.canonical_pid().clone();
+        let observer_pid = observer.pid.clone();
 
         SignalDispatch::monitor(&mut observer, &mut target, r.clone());
 
@@ -1054,8 +1067,8 @@ mod tests {
         // both halves.
         let mut a = make_process();
         let mut b = make_process();
-        let a_pid = a.canonical_pid().clone();
-        let b_pid = b.canonical_pid().clone();
+        let a_pid = a.pid.clone();
+        let b_pid = b.pid.clone();
         SignalDispatch::link(&mut a, &mut b);
         a.rare_mut().priority_links.insert(b_pid.clone());
         b.rare_mut().priority_links.insert(a_pid.clone());
@@ -1637,10 +1650,9 @@ mod tests {
         let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
 
         // Inject a 5-tuple with the matching ref but a non-'DOWN' tag atom.
-        let down_ref = dreamvm_term::Ref::new(r.clone());
         let not_down = Term::tuple(vec![
             Term::atom_indexed(at.intern("DEFINITELY_NOT_DOWN").unwrap()),
-            Term::reference(down_ref),
+            Term::reference(r.clone()),
             Term::atom_indexed(at.intern("process").unwrap()),
             Term::pid(target.pid.clone()),
             Term::atom_indexed(at.intern("normal").unwrap()),
@@ -1667,10 +1679,9 @@ mod tests {
 
         // Manually inject a DOWN message into the observer's mailbox
         // (simulating what exit_process would do).
-        let down_ref = dreamvm_term::Ref::new(r.clone());
         let down = Term::tuple(vec![
             Term::atom_indexed(at.intern("DOWN").unwrap()),
-            Term::reference(down_ref),
+            Term::reference(r.clone()),
             Term::atom_indexed(at.intern("process").unwrap()),
             Term::pid(target.pid.clone()),
             Term::atom_indexed(at.intern("normal").unwrap()),

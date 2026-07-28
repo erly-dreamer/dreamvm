@@ -584,7 +584,7 @@ fn map_term() -> Term {
 fn pid_term(table: &AtomTable, id: u32) -> Term {
     let node = table.intern("nonode@nohost").expect("intern node atom");
     let pid = erly_symbols::Pid::new(node.atom().clone(), id, 0, 0);
-    Term::pid(dreamvm_term::Pid::new(pid))
+    Term::pid(dreamvm_term::Pid::external(pid))
 }
 
 /// Helper: build a single-arg type-test module and assert JIT == interpreter
@@ -827,14 +827,14 @@ fn is_binary_equivalence() {
 
 fn ref_term() -> Term {
     let node = erly_symbols::Atom::known("nonode@nohost");
-    Term::reference(dreamvm_term::Ref::new(
+    Term::reference(dreamvm_term::Ref::external(
         erly_symbols::Ref::new(node, 0, &[7]).expect("valid ref"),
     ))
 }
 
 fn port_term() -> Term {
     let node = erly_symbols::Atom::known("nonode@nohost");
-    Term::port(dreamvm_term::Port::new(erly_symbols::Port::new(
+    Term::port(dreamvm_term::Port::external(erly_symbols::Port::new(
         node, 99, 5,
     )))
 }
@@ -4641,7 +4641,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
         let node = "nonode@nohost"
             .parse::<erly_symbols::Atom>()
             .expect("node atom");
-        let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 0, 0, 0));
+        let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
         let mut process = dreamvm_interp::Process::new(pid);
         process.set_args(args);
         process.ip = module

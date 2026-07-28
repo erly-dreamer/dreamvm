@@ -311,7 +311,7 @@ pub struct VmRegistries {
 
     /// The registered `erl_debugger` process and its session token, or `None`.
     /// OTP source: `erl_debugger.c` `debugger_pid` / `debugger_ref`.
-    pub(crate) debugger: RwLock<Option<(erly_symbols::Pid, u32)>>,
+    pub(crate) debugger: RwLock<Option<(dreamvm_term::Pid, u32)>>,
 
     /// Fast "is a debugger attached?" gate (the per-call hit-path load).
     pub(crate) debugger_attached: AtomicBool,
@@ -465,7 +465,7 @@ pub struct VmRegistries {
     /// OTP analog: `static ErtsTracer system_seq_tracer` in `erl_trace.c:72`,
     /// set by `erts_set_system_seq_tracer` and read by
     /// `erts_get_system_seq_tracer`.
-    pub system_seq_tracer: RwLock<Option<erly_symbols::Pid>>,
+    pub system_seq_tracer: RwLock<Option<dreamvm_term::Pid>>,
 
     /// The registered system monitor target: `(MonitorPid, Options)`.
     ///
@@ -477,7 +477,7 @@ pub struct VmRegistries {
     /// OTP analog: `erts_system_monitor` global in `erl_bif_trace.c`, set by
     /// `set_system_monitor` and read by `system_monitor_get` / the GC and
     /// scheduler probe sites.
-    pub system_monitor: RwLock<Option<(erly_symbols::Pid, dreamvm_term::OffHeapTerm)>>,
+    pub system_monitor: RwLock<Option<(dreamvm_term::Pid, dreamvm_term::OffHeapTerm)>>,
 
     /// Parsed feature bits for the active system monitor options.
     ///
@@ -497,7 +497,7 @@ pub struct VmRegistries {
     ///
     /// OTP analog: `system_profile` global in `erl_bif_trace.c`, set by
     /// `system_profile_2` and read by `system_profile_get`.
-    pub system_profile: RwLock<Option<(erly_symbols::Pid, dreamvm_term::OffHeapTerm)>>,
+    pub system_profile: RwLock<Option<(dreamvm_term::Pid, dreamvm_term::OffHeapTerm)>>,
 
     /// Cheap "is any system_profile target registered" gate mirroring the
     /// `Option` in [`Self::system_profile`]. The scheduler consults
@@ -562,7 +562,7 @@ pub struct VmRegistries {
     /// OTP analog: a process traced by `{tracer, Port}` carries a port-kind
     /// `ErtsTracer` (`erl_bif_trace.c` accepts `is_internal_port(tracer)` in
     /// the tracer-validation path).
-    pub port_tracers: RwLock<HashMap<erly_symbols::Pid, erly_symbols::Port>>,
+    pub port_tracers: RwLock<HashMap<dreamvm_term::Pid, dreamvm_term::Port>>,
 
     /// Maps a traced process's `Pid` to the custom `erl_tracer` MODULE installed
     /// as its tracer via `erlang:trace(Pid, true, [{tracer, Module, State}])`.
@@ -578,7 +578,7 @@ pub struct VmRegistries {
     /// OTP analog: an `ErtsTracer` for a module tracer is the `{Module, State}`
     /// term itself (`erl_trace.h`); DREAM keeps the module case in this side map
     /// so the PCB hot field stays a bare `Option<Pid>`.
-    pub module_tracers: RwLock<HashMap<erly_symbols::Pid, ModuleTracer>>,
+    pub module_tracers: RwLock<HashMap<dreamvm_term::Pid, ModuleTracer>>,
 
     // -----------------------------------------------------------------------
     // Cumulative I/O byte counters -- `erlang:statistics(io)`
@@ -704,6 +704,25 @@ impl VmRegistries {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> Self {
+        Self::with_spawn_defaults_environment_and_identity(
+            spawn_defaults,
+            environment,
+            dreamvm_term::VmIdentityDomain::new(),
+        )
+    }
+
+    /// Create registries bound to the scheduler's VM identity domain.
+    ///
+    /// Runtime composition uses this seam so authority-bearing registries
+    /// reject wrappers from independent VM instances. Standalone tests may use
+    /// [`Self::with_spawn_defaults_and_environment`], which creates a fresh
+    /// private domain.
+    #[doc(hidden)]
+    pub fn with_spawn_defaults_environment_and_identity(
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+        identity_domain: dreamvm_term::VmIdentityDomain,
+    ) -> Self {
         Self {
             blocking_pool: Arc::new(
                 dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
@@ -735,7 +754,9 @@ impl VmRegistries {
             cacerts: Arc::new(dreamvm_resources::cacerts_cache::CaCertsCache::default()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
-            os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
+            os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
+                identity_domain,
+            )),
             os_signal_watchers: Arc::new(crate::stdlib::OsSignalWatchers::new()),
             services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
             breakpoints: RwLock::new(HashSet::new()),

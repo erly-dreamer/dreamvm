@@ -17,8 +17,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
 use dreamvm_host_runtime::PgHostHandle;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+use dreamvm_term::{
+    AtomIndex, NodeIdentityReservation, Pid as DreamPid, ReprView, Term, VmIdentityDomain,
+};
+use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 use tokio::runtime::Runtime;
 
 const HOST_NODE: &str = "dream@127.0.0.1";
@@ -36,19 +38,6 @@ fn binary_term(s: &str) -> Term {
     Term::binary(s.as_bytes().to_vec())
 }
 
-fn local_pid_term(id: u32) -> Term {
-    Term::pid(DreamPid::new(ErlPid::new(erl_atom(HOST_NODE), id, 0, 1)))
-}
-
-fn local_pid(id: u32) -> ErlPid {
-    ErlPid::new(erl_atom(HOST_NODE), id, 0, 1)
-}
-
-/// A caller pid for BIF dispatch -- represents the test's calling process.
-fn caller_pid() -> ErlPid {
-    ErlPid::new(erl_atom(HOST_NODE), 100, 0, 1)
-}
-
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -57,13 +46,78 @@ fn runtime() -> Runtime {
         .expect("runtime builds")
 }
 
-fn mk_dispatch(rt: &Runtime) -> (PgHostBifDispatch, PgHostHandle, Arc<AtomTable>) {
+struct TestDispatch {
+    dispatch: PgHostBifDispatch,
+    identity_domain: VmIdentityDomain,
+}
+
+impl TestDispatch {
+    fn local_pid(&self, id: u32) -> DreamPid {
+        self.identity_domain
+            .mint_pid(id, 0)
+            .expect("active pg test identity domain")
+    }
+
+    fn local_pid_term(&self, id: u32) -> Term {
+        Term::pid(self.local_pid(id))
+    }
+
+    /// A caller pid for BIF dispatch -- represents the test's calling process.
+    fn caller_pid(&self) -> DreamPid {
+        self.local_pid(100)
+    }
+
+    fn dispatch_as_caller(
+        &mut self,
+        id: dreamvm_bif_pg::PgHostBifId,
+        args: &[Term],
+    ) -> Result<Term, dreamvm_error::Exception> {
+        let caller = self.caller_pid();
+        self.dispatch.dispatch(id, args, &caller)
+    }
+}
+
+impl std::ops::Deref for TestDispatch {
+    type Target = PgHostBifDispatch;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dispatch
+    }
+}
+
+impl std::ops::DerefMut for TestDispatch {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.dispatch
+    }
+}
+
+fn mk_dispatch(rt: &Runtime) -> (TestDispatch, PgHostHandle, Arc<AtomTable>) {
     let atom_table = Arc::new(AtomTable::new(256));
-    let (handle, _events, _outbound) =
-        PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom("pg"), rt.handle().clone())
-            .expect("host task spawns");
-    let d = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table), erl_atom(HOST_NODE));
-    (d, handle, atom_table)
+    let identity_domain = VmIdentityDomain::new();
+    let incarnation = identity_domain
+        .begin_distribution_incarnation()
+        .expect("reserve pg test incarnation");
+    let mut reservation =
+        NodeIdentityReservation::select(NodeName::parse(HOST_NODE).expect("valid pg host node"), 4);
+    identity_domain
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("activate pg test identity");
+    let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
+        identity_domain.clone(),
+        COOKIE,
+        erl_atom("pg"),
+        rt.handle().clone(),
+    )
+    .expect("host task spawns");
+    let dispatch = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table));
+    (
+        TestDispatch {
+            dispatch,
+            identity_domain,
+        },
+        handle,
+        atom_table,
+    )
 }
 
 fn pid_list(term: &Term) -> Vec<ErlPid> {
@@ -76,7 +130,7 @@ fn pid_list(term: &Term) -> Vec<ErlPid> {
                 let ReprView::Pid(p) = c_h.view() else {
                     panic!("list element must be a pid, got {:?}", c_h);
                 };
-                out.push(p.inner().clone());
+                out.push(p.to_erly());
                 cursor = c_t;
             }
             other => panic!("expected a proper list, got {other:?}"),
@@ -84,7 +138,7 @@ fn pid_list(term: &Term) -> Vec<ErlPid> {
     }
 }
 
-fn lookup(d: &PgHostBifDispatch, f: &str, arity: u32) -> dreamvm_bif_pg::PgHostBifId {
+fn lookup(d: &TestDispatch, f: &str, arity: u32) -> dreamvm_bif_pg::PgHostBifId {
     d.lookup("pg", f, arity)
         .unwrap_or_else(|| panic!("pg:{f}/{arity} must be a recognised host BIF"))
 }
@@ -116,23 +170,15 @@ fn join_then_get_members_reflects_the_member() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let get_members = lookup(&d, "get_members", 2);
-    let pid = local_pid_term(1);
+    let pid = d.local_pid_term(1);
     let res = d
-        .dispatch(
-            join,
-            &[atom_term("pg"), binary_term("topic:lobby"), pid],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(join, &[atom_term("pg"), binary_term("topic:lobby"), pid])
         .expect("join ok");
     assert_eq!(res, atom_term("ok"));
     let members = d
-        .dispatch(
-            get_members,
-            &[atom_term("pg"), binary_term("topic:lobby")],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(get_members, &[atom_term("pg"), binary_term("topic:lobby")])
         .expect("get_members ok");
-    assert_eq!(pid_list(&members), vec![local_pid(1)]);
+    assert_eq!(pid_list(&members), vec![d.local_pid(1).to_erly()]);
     handle.shutdown();
 }
 
@@ -143,25 +189,17 @@ fn join_list_of_pids_adds_all() {
     let join = lookup(&d, "join", 3);
     let get_members = lookup(&d, "get_members", 2);
     let pids = Term::cons(
-        local_pid_term(10),
-        Term::cons(local_pid_term(11), Term::nil()),
+        d.local_pid_term(10),
+        Term::cons(d.local_pid_term(11), Term::nil()),
     );
-    d.dispatch(
-        join,
-        &[atom_term("pg"), atom_term("g"), pids],
-        &caller_pid(),
-    )
-    .expect("join list ok");
+    d.dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), pids])
+        .expect("join list ok");
     let members = d
-        .dispatch(
-            get_members,
-            &[atom_term("pg"), atom_term("g")],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(get_members, &[atom_term("pg"), atom_term("g")])
         .expect("get_members");
     let mut got = pid_list(&members);
     got.sort();
-    let mut want = vec![local_pid(10), local_pid(11)];
+    let mut want = vec![d.local_pid(10).to_erly(), d.local_pid(11).to_erly()];
     want.sort();
     assert_eq!(got, want);
     handle.shutdown();
@@ -174,39 +212,23 @@ fn leave_removes_the_member_and_reports_not_joined() {
     let join = lookup(&d, "join", 3);
     let leave = lookup(&d, "leave", 3);
     let get_members = lookup(&d, "get_members", 2);
-    let pid = local_pid_term(2);
-    d.dispatch(
-        join,
-        &[atom_term("pg"), atom_term("g"), pid.clone()],
-        &caller_pid(),
-    )
-    .expect("join");
+    let pid = d.local_pid_term(2);
+    d.dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), pid.clone()])
+        .expect("join");
     let res = d
-        .dispatch(
-            leave,
-            &[atom_term("pg"), atom_term("g"), pid.clone()],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(leave, &[atom_term("pg"), atom_term("g"), pid.clone()])
         .expect("leave ok");
     assert_eq!(res, atom_term("ok"));
     assert!(
         pid_list(
-            &d.dispatch(
-                get_members,
-                &[atom_term("pg"), atom_term("g")],
-                &caller_pid()
-            )
-            .unwrap()
+            &d.dispatch_as_caller(get_members, &[atom_term("pg"), atom_term("g")])
+                .unwrap()
         )
         .is_empty(),
         "member removed"
     );
     let again = d
-        .dispatch(
-            leave,
-            &[atom_term("pg"), atom_term("g"), pid],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(leave, &[atom_term("pg"), atom_term("g"), pid])
         .expect("leave again ok");
     assert_eq!(again, atom_term("not_joined"));
     handle.shutdown();
@@ -217,18 +239,14 @@ fn join_non_local_pid_is_an_error() {
     let rt = runtime();
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
-    let foreign = Term::pid(DreamPid::new(ErlPid::new(
+    let foreign = Term::pid(DreamPid::external(ErlPid::new(
         erl_atom("other@127.0.0.1"),
         9,
         0,
         1,
     )));
     let err = d
-        .dispatch(
-            join,
-            &[atom_term("pg"), atom_term("g"), foreign],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), foreign])
         .expect_err("non-local pid is an error");
     assert_eq!(
         err.class,
@@ -244,10 +262,9 @@ fn join_non_pid_arg_is_an_error() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let err = d
-        .dispatch(
+        .dispatch_as_caller(
             join,
             &[atom_term("pg"), atom_term("g"), atom_term("notapid")],
-            &caller_pid(),
         )
         .expect_err("non-pid arg is an error");
     assert_eq!(err.class, dreamvm_error::Class::Error);
@@ -273,10 +290,9 @@ fn join_non_pid_arg_reason_matches_otp_function_clause() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let err = d
-        .dispatch(
+        .dispatch_as_caller(
             join,
             &[atom_term("pg"), atom_term("g"), atom_term("notapid")],
-            &caller_pid(),
         )
         .expect_err("non-pid arg is an error");
     assert_eq!(err.class, dreamvm_error::Class::Error);
@@ -294,13 +310,9 @@ fn join_non_local_pid_reason_matches_otp_nolocal() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let foreign_pid = ErlPid::new(erl_atom("other@127.0.0.1"), 9, 0, 1);
-    let foreign = Term::pid(DreamPid::new(foreign_pid.clone()));
+    let foreign = Term::pid(DreamPid::external(foreign_pid.clone()));
     let err = d
-        .dispatch(
-            join,
-            &[atom_term("pg"), atom_term("g"), foreign],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), foreign])
         .expect_err("non-local pid is an error");
     assert_eq!(err.class, dreamvm_error::Class::Error);
     assert!(
@@ -312,8 +324,8 @@ fn join_non_local_pid_reason_matches_otp_nolocal() {
         && let ReprView::Pid(p) = elems[1].view()
     {
         assert_eq!(
-            p.inner(),
-            &foreign_pid,
+            p.to_erly(),
+            foreign_pid,
             "the nolocal tuple carries the offending pid"
         );
     } else {
@@ -331,36 +343,28 @@ fn join_list_first_bad_in_order_is_the_nolocal_reason() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let foreign_pid = ErlPid::new(erl_atom("other@127.0.0.1"), 9, 0, 1);
-    let foreign = Term::pid(DreamPid::new(foreign_pid.clone()));
+    let foreign = Term::pid(DreamPid::external(foreign_pid.clone()));
     let list = Term::cons(foreign, Term::cons(atom_term("an_atom"), Term::nil()));
     let err = d
-        .dispatch(
-            join,
-            &[atom_term("pg"), atom_term("g"), list],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), list])
         .expect_err("a non-local pid in the list is an error");
     assert_eq!(err.class, dreamvm_error::Class::Error);
     assert!(reason_is_nolocal_tuple(&err), "got {:?}", err.value);
     match err.value.view() {
         ReprView::Tuple(elems) => match elems[1].view() {
             ReprView::Pid(p) => assert_eq!(
-                p.inner(),
-                &foreign_pid,
+                p.to_erly(),
+                foreign_pid,
                 "first bad in list order is the non-local pid, not the trailing atom"
             ),
             other => panic!("expected the non-local pid as Bad, got {other:?}"),
         },
         _ => unreachable!(),
     }
-    let local = local_pid_term(1);
+    let local = d.local_pid_term(1);
     let list2 = Term::cons(local, Term::cons(atom_term("an_atom"), Term::nil()));
     let err2 = d
-        .dispatch(
-            join,
-            &[atom_term("pg"), atom_term("g"), list2],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), list2])
         .expect_err("a non-pid element is an error");
     assert!(reason_is_nolocal_tuple(&err2), "got {:?}", err2.value);
     match err2.value.view() {
@@ -380,14 +384,11 @@ fn monitor_scope_returns_ref_and_snapshot_map() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let monitor_scope = lookup(&d, "monitor_scope", 1);
-    d.dispatch(
-        join,
-        &[atom_term("pg"), atom_term("g"), local_pid_term(1)],
-        &caller_pid(),
-    )
-    .expect("join");
+    let member = d.local_pid_term(1);
+    d.dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), member])
+        .expect("join");
     let result = d
-        .dispatch(monitor_scope, &[atom_term("pg")], &caller_pid())
+        .dispatch_as_caller(monitor_scope, &[atom_term("pg")])
         .expect("monitor_scope ok");
     let ReprView::Tuple(elems) = result.view() else {
         panic!("monitor_scope returns a 2-tuple, got {result:?}");
@@ -402,7 +403,7 @@ fn monitor_scope_returns_ref_and_snapshot_map() {
     };
     assert_eq!(pairs.len(), 1, "one group in the snapshot");
     assert_eq!(pairs[0].0, atom_term("g"));
-    assert_eq!(pid_list(&pairs[0].1), vec![local_pid(1)]);
+    assert_eq!(pid_list(&pairs[0].1), vec![d.local_pid(1).to_erly()]);
     handle.shutdown();
 }
 
@@ -413,7 +414,7 @@ fn monitor_scope_records_subscriber_uses_caller_pid() {
     let rt = runtime();
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let monitor_scope = lookup(&d, "monitor_scope", 1);
-    let my_caller = ErlPid::new(erl_atom(HOST_NODE), 42, 0, 1);
+    let my_caller = d.local_pid(42);
     let result = d
         .dispatch(monitor_scope, &[atom_term("pg")], &my_caller)
         .expect("monitor_scope with explicit caller pid");
@@ -440,14 +441,11 @@ fn monitor_returns_ref_and_member_list() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let monitor = lookup(&d, "monitor", 2);
-    d.dispatch(
-        join,
-        &[atom_term("pg"), atom_term("g"), local_pid_term(5)],
-        &caller_pid(),
-    )
-    .expect("join");
+    let member = d.local_pid_term(5);
+    d.dispatch_as_caller(join, &[atom_term("pg"), atom_term("g"), member])
+        .expect("join");
     let result = d
-        .dispatch(monitor, &[atom_term("pg"), atom_term("g")], &caller_pid())
+        .dispatch_as_caller(monitor, &[atom_term("pg"), atom_term("g")])
         .expect("monitor ok");
     let ReprView::Tuple(elems) = result.view() else {
         panic!("monitor returns a 2-tuple, got {result:?}");
@@ -456,7 +454,7 @@ fn monitor_returns_ref_and_member_list() {
         matches!(elems[0].view(), ReprView::Ref(_)),
         "first element is a ref"
     );
-    assert_eq!(pid_list(&elems[1]), vec![local_pid(5)]);
+    assert_eq!(pid_list(&elems[1]), vec![d.local_pid(5).to_erly()]);
     handle.shutdown();
 }
 
@@ -467,22 +465,18 @@ fn demonitor_always_returns_ok() {
     let monitor_scope = lookup(&d, "monitor_scope", 1);
     let demonitor = lookup(&d, "demonitor", 2);
     let result = d
-        .dispatch(monitor_scope, &[atom_term("pg")], &caller_pid())
+        .dispatch_as_caller(monitor_scope, &[atom_term("pg")])
         .expect("monitor_scope");
     let ReprView::Tuple(elems) = result.view() else {
         unreachable!()
     };
     let ref_term = elems[0].clone();
     let first = d
-        .dispatch(
-            demonitor,
-            &[atom_term("pg"), ref_term.clone()],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(demonitor, &[atom_term("pg"), ref_term.clone()])
         .expect("demonitor ok");
     assert_eq!(first, atom_term("ok"));
     let second = d
-        .dispatch(demonitor, &[atom_term("pg"), ref_term], &caller_pid())
+        .dispatch_as_caller(demonitor, &[atom_term("pg"), ref_term])
         .expect("demonitor again");
     assert_eq!(second, atom_term("ok"));
     handle.shutdown();
@@ -494,11 +488,7 @@ fn demonitor_non_ref_arg_raises_badarg() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let demonitor = lookup(&d, "demonitor", 2);
     let err = d
-        .dispatch(
-            demonitor,
-            &[atom_term("pg"), atom_term("notaref")],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(demonitor, &[atom_term("pg"), atom_term("notaref")])
         .expect_err("non-ref arg is badarg");
     assert_eq!(err.class, dreamvm_error::Class::Error);
     handle.shutdown();
@@ -517,7 +507,7 @@ fn cleanup_dead_subscriber_removes_monitor_scope_subscription() {
     let rt = runtime();
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let monitor_scope = lookup(&d, "monitor_scope", 1);
-    let subscriber = ErlPid::new(erl_atom(HOST_NODE), 77, 0, 1);
+    let subscriber = d.local_pid(77);
     let result = d
         .dispatch(monitor_scope, &[atom_term("pg")], &subscriber)
         .expect("monitor_scope ok");
@@ -527,7 +517,7 @@ fn cleanup_dead_subscriber_removes_monitor_scope_subscription() {
     let ReprView::Ref(ref_) = elems[0].view() else {
         panic!("first element not a ref");
     };
-    let subscription_ref = ref_.inner().clone();
+    let subscription_ref = ref_.clone();
     // Simulate subscriber process dying.
     d.cleanup_dead_subscriber(&subscriber);
     // The host should no longer know the ref: demonitor returns false.
@@ -546,7 +536,7 @@ fn cleanup_dead_subscriber_removes_monitor_subscription() {
     let rt = runtime();
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let monitor = lookup(&d, "monitor", 2);
-    let subscriber = ErlPid::new(erl_atom(HOST_NODE), 88, 0, 1);
+    let subscriber = d.local_pid(88);
     let result = d
         .dispatch(
             monitor,
@@ -560,7 +550,7 @@ fn cleanup_dead_subscriber_removes_monitor_subscription() {
     let ReprView::Ref(ref_) = elems[0].view() else {
         panic!("first element not a ref");
     };
-    let subscription_ref = ref_.inner().clone();
+    let subscription_ref = ref_.clone();
     d.cleanup_dead_subscriber(&subscriber);
     let still_present = handle
         .demonitor(subscription_ref)
@@ -577,7 +567,7 @@ fn cleanup_dead_subscriber_is_idempotent() {
     let rt = runtime();
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let monitor_scope = lookup(&d, "monitor_scope", 1);
-    let subscriber = ErlPid::new(erl_atom(HOST_NODE), 99, 0, 1);
+    let subscriber = d.local_pid(99);
     d.dispatch(monitor_scope, &[atom_term("pg")], &subscriber)
         .expect("monitor_scope ok");
     d.cleanup_dead_subscriber(&subscriber);
@@ -590,8 +580,8 @@ fn cleanup_dead_subscriber_does_not_touch_other_subscribers() {
     let rt = runtime();
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let monitor_scope = lookup(&d, "monitor_scope", 1);
-    let sub_a = ErlPid::new(erl_atom(HOST_NODE), 200, 0, 1);
-    let sub_b = ErlPid::new(erl_atom(HOST_NODE), 201, 0, 1);
+    let sub_a = d.local_pid(200);
+    let sub_b = d.local_pid(201);
     let _res_a = d
         .dispatch(monitor_scope, &[atom_term("pg")], &sub_a)
         .expect("monitor_scope A");
@@ -604,7 +594,7 @@ fn cleanup_dead_subscriber_does_not_touch_other_subscribers() {
     let ReprView::Ref(ref_b) = elems_b[0].view() else {
         panic!("B ref not a ref");
     };
-    let ref_b = ref_b.inner().clone();
+    let ref_b = ref_b.clone();
     d.cleanup_dead_subscriber(&sub_a);
     let b_was_present = handle.demonitor(ref_b).expect("handle.demonitor B");
     assert!(
@@ -620,14 +610,11 @@ fn which_groups_lists_groups_with_members() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let join = lookup(&d, "join", 3);
     let which_groups = lookup(&d, "which_groups", 1);
-    d.dispatch(
-        join,
-        &[atom_term("pg"), atom_term("alpha"), local_pid_term(1)],
-        &caller_pid(),
-    )
-    .expect("join");
+    let member = d.local_pid_term(1);
+    d.dispatch_as_caller(join, &[atom_term("pg"), atom_term("alpha"), member])
+        .expect("join");
     let groups = d
-        .dispatch(which_groups, &[atom_term("pg")], &caller_pid())
+        .dispatch_as_caller(which_groups, &[atom_term("pg")])
         .expect("which_groups");
     let ReprView::Cons(c_h, c_t) = groups.view() else {
         panic!("which_groups returns a non-empty list, got {groups:?}");
@@ -643,11 +630,7 @@ fn get_members_non_atom_scope_yields_empty_list() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let get_members = lookup(&d, "get_members", 2);
     let res = d
-        .dispatch(
-            get_members,
-            &[binary_term("not_an_atom"), atom_term("g")],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(get_members, &[binary_term("not_an_atom"), atom_term("g")])
         .expect("non-atom scope yields []");
     assert!(matches!(res.view(), ReprView::Nil));
     handle.shutdown();
@@ -673,34 +656,23 @@ fn join_into_one_scope_is_invisible_in_another_scope() {
     let which_groups = lookup(&d, "which_groups", 1);
 
     // Join a local pid into group `g` in scope `s1`.
-    d.dispatch(
-        join,
-        &[atom_term("s1"), atom_term("g"), local_pid_term(1)],
-        &caller_pid(),
-    )
-    .expect("join into s1 ok");
+    let member = d.local_pid_term(1);
+    d.dispatch_as_caller(join, &[atom_term("s1"), atom_term("g"), member])
+        .expect("join into s1 ok");
 
     // s1 sees the member.
     let in_s1 = d
-        .dispatch(
-            get_members,
-            &[atom_term("s1"), atom_term("g")],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(get_members, &[atom_term("s1"), atom_term("g")])
         .expect("get_members s1 ok");
     assert_eq!(
         pid_list(&in_s1),
-        vec![local_pid(1)],
+        vec![d.local_pid(1).to_erly()],
         "OTP: pg:get_members(s1, g) sees the pid joined in s1"
     );
 
     // s2 is a separate registry: it sees nothing.
     let in_s2 = d
-        .dispatch(
-            get_members,
-            &[atom_term("s2"), atom_term("g")],
-            &caller_pid(),
-        )
+        .dispatch_as_caller(get_members, &[atom_term("s2"), atom_term("g")])
         .expect("get_members s2 ok");
     assert!(
         matches!(in_s2.view(), ReprView::Nil),
@@ -709,7 +681,7 @@ fn join_into_one_scope_is_invisible_in_another_scope() {
 
     // which_groups(s2) is likewise empty: the group only exists in s1.
     let groups_s2 = d
-        .dispatch(which_groups, &[atom_term("s2")], &caller_pid())
+        .dispatch_as_caller(which_groups, &[atom_term("s2")])
         .expect("which_groups s2 ok");
     assert!(
         matches!(groups_s2.view(), ReprView::Nil),
@@ -725,7 +697,7 @@ fn which_groups_non_atom_scope_raises_function_clause() {
     let (mut d, handle, _at) = mk_dispatch(&rt);
     let which_groups = lookup(&d, "which_groups", 1);
     let err = d
-        .dispatch(which_groups, &[binary_term("not_an_atom")], &caller_pid())
+        .dispatch_as_caller(which_groups, &[binary_term("not_an_atom")])
         .expect_err("non-atom scope is function_clause");
     assert_eq!(err.class, dreamvm_error::Class::Error);
     handle.shutdown();

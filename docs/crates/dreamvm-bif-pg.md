@@ -102,9 +102,17 @@ The v0.4 deferral of the mutating BIFs is **lifted at v0.5**: DREAM now hosts a
 local pg scope process (`dreamvm-host-runtime`'s supervised
 `erly-pg-host-tokio` task), so the local operations OTP's `pg` keeps
 node-local are implementable. The host-side surface lives in
-`host_dispatch::PgHostBifDispatch`, backed by a `PgHostHandle` + the atom table
-(kept separate from the client `PgBifDispatch<A>` so the v0.4 client surface
-stays untouched and no adapter generic threads through the host path).
+`host_dispatch::PgHostBifDispatch`, backed by a `PgHostHandle` and the atom
+table (kept separate from the client
+`PgBifDispatch<A>` so the v0.4 client surface stays untouched and no adapter
+generic threads through the host path).
+
+`PgHostBifDispatch` derives its VM identity authority from the host handle.
+Callers cannot supply a second domain that might disagree about which pids are
+local. The handle itself is created only after distribution activation and is
+bound to the exact node name and creation for its lifetime; a distribution
+restart requires a new host and dispatch rather than rebinding stale scope
+state.
 
 ### BIFs shipped (host-side)
 
@@ -115,14 +123,16 @@ stays untouched and no adapter generic threads through the host path).
   `lists:foreach` first-failure reporting. A follow-up correctness pass fixed
   these reasons (they were
   `badarg`). The BIF validates locality itself, in list order, against the node
-  name held in `PgHostBifDispatch` (so the `Bad` element matches OTP even when a
-  non-local pid precedes a non-pid); the host's `ensure_local` is a redundant
-  defense whose typed `HostRuntimeError::PidNotLocal { pid }` still maps to
-  `{nolocal, Pid}`.
+  identity held by `PgHostBifDispatch` (so the `Bad` element matches OTP even
+  when a non-local pid precedes a non-pid); the host's `ensure_local` is a
+  redundant defense whose typed `HostRuntimeError::PidNotLocal { pid }` still
+  maps to `{nolocal, Pid}`.
 - `pg:leave/3` -- remove local pid(s) via a single atomic `PgHost::leave_many`;
   returns `ok` or `not_joined` (OTP list-path semantics: `not_joined` only when
   NONE of the pids were members). Same `function_clause` / `{nolocal, Bad}`
-  argument-validation classes as `join/3`.
+  argument-validation classes as `join/3`. Locality is decided by the shared
+  VM identity domain rather than by comparing node-name text, so a wire-shaped
+  pid cannot impersonate a VM-owned pid merely by carrying the same node name.
 - `pg:monitor_scope/1` -- subscribe to every group; returns `{Ref, #{Group =>
   [Pid]}}`.
 - `pg:monitor/2` -- subscribe to one group; returns `{Ref, [Pid]}`.
@@ -222,7 +232,8 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 
 - ~~**`pg:monitor_scope/1` and `pg:monitor/2` caller-pid sentinel.**~~
   CLOSED: the real caller pid is now threaded through `dispatch(id, args,
-  caller_pid: &ErlPid)`. `PgHostBifDispatch` maintains a `subscriber_map`
+  caller_pid: &dreamvm_term::Pid)`. `PgHostBifDispatch` maintains a
+  provenance-preserving `subscriber_map`
   (Ref -> caller_pid) and exposes `cleanup_dead_subscriber(pid)` which
   sweeps all refs for the dead pid and calls the host's `demonitor`. This
   mirrors OTP `data_publisher`'s `{'DOWN', subscribe}` -> `remove_subscribe`

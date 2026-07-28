@@ -17,10 +17,10 @@ use dreamvm_fiber::{
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
-use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
-use dreamvm_sched::fiber::spawn_fiber;
+use dreamvm_process::{DistMonitorTarget, DistSendTarget, ExitReason, SpawnOpts};
+use dreamvm_sched::fiber::spawn_fiber as spawn_dream_fiber;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::Mfa;
 
 // --- the protocol -----------------------------------------------------------
@@ -75,13 +75,28 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, DreamModule) {
             .expect("parse node_eval_probe");
     let eval_probe: DreamModule =
         lower(&eval_repr, &TableLowerer(&atom_table), &bif_table).expect("lower node_eval_probe");
-    let mut sched = Scheduler::with_node(atom_table, bif_table, node);
+    let mut sched = Scheduler::new(atom_table, bif_table);
+    if let Some(node) = node {
+        let token = sched
+            .vm_identity_domain()
+            .begin_distribution_incarnation()
+            .expect("reserve distribution incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse(node).expect("valid node name"),
+            0,
+        )
+        .expect("reserve wire identity");
+        sched
+            .vm_identity_domain()
+            .activate_distribution(&token, &mut reservation)
+            .expect("activate distribution");
+    }
     sched.register_module(Arc::new(sibling.clone()));
     sched.register_module(Arc::new(eval_probe));
     (sched, sibling)
 }
 
-fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> erly_symbols::Pid {
+fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> DreamPid {
     let spin = sched.atom_table().intern("spin").expect("intern spin");
     sched.spawn(
         sibling.clone(),
@@ -91,6 +106,18 @@ fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> er
         },
         SpawnOpts::default(),
     )
+}
+
+fn spawn_fiber(sched: &mut Scheduler, fiber: FiberFuture) -> DreamPid {
+    spawn_dream_fiber(sched, fiber)
+}
+
+fn local_pid(_sched: &Scheduler, pid: &DreamPid) -> DreamPid {
+    pid.clone()
+}
+
+fn local_ref(_sched: &Scheduler, reference: &DreamRef) -> DreamRef {
+    reference.clone()
 }
 
 fn build(label: &str) -> FiberBuild {
@@ -108,7 +135,7 @@ impl DistributedVmGuard {
     fn install(sched: &Scheduler, peer: &str) -> Self {
         dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&sched.vm_registries(), true);
-        dreamvm_bif_erlang::lifecycle::update_node_pool(vec![(peer.to_owned(), 1)], Vec::new());
+        dreamvm_bif_erlang::lifecycle::update_node_pool(vec![(peer.to_owned(), 1, 7)], Vec::new());
         Self
     }
 }
@@ -124,12 +151,14 @@ impl Drop for DistributedVmGuard {
 /// getting polled).
 fn drive_until_exit(
     sched: &mut Scheduler,
-    pid: &erly_symbols::Pid,
+    pid: &DreamPid,
     slots: usize,
 ) -> Option<(ExitReason, Term)> {
     for _ in 0..slots {
         match sched.run_one() {
-            RunResult::Exited(p, reason, val) if &p == pid => return Some((reason, val)),
+            RunResult::Exited(p, reason, val) if p == *pid => {
+                return Some((reason, val));
+            }
             RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
             _ => {}
         }
@@ -296,7 +325,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     let server = sched.process_table_mut().spawn(SpawnOpts::default());
 
     // The client fiber: `fib.call` the server, assert the typed reply.
-    let server_for_client = server.clone();
+    let server_for_client = local_pid(&sched, &server);
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         match fib.call(server_for_client, Ping { seq: 7 }, Timeout::infinity()) {
             Ok(pong) => {
@@ -341,8 +370,8 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
         .into_unscoped_reply_message(&Pong { seq: 7 })
         .expect("the raw test envelope produces an unbound reply");
     assert_eq!(
-        target.as_pid().map(|p| p.inner()),
-        Some(&client),
+        target.as_pid().map(DreamPid::to_erly),
+        Some(client.to_erly()),
         "the envelope From carries the fiber's own pid (the poller's self)"
     );
     assert!(
@@ -373,7 +402,8 @@ fn fiber_send_and_self_pid_effect_verbs() {
     let collector = sched.process_table_mut().spawn(SpawnOpts::default());
     let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
 
-    let collector_for_fiber = collector.clone();
+    let collector_for_fiber = local_pid(&sched, &collector);
+    let tracer_pid = local_pid(&sched, &tracer);
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let p1 = fib.self_pid();
         let p2 = fib.self_pid(); // cached: must agree without a second resolve
@@ -392,7 +422,7 @@ fn fiber_send_and_self_pid_effect_verbs() {
             .get_mut(&fiber_pid)
             .expect("fiber process exists");
         process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-        process.flags.tracer = Some(tracer.clone());
+        process.flags.tracer = Some(tracer_pid);
     }
 
     let (reason, _val) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
@@ -420,10 +450,10 @@ fn fiber_send_and_self_pid_effect_verbs() {
         trace_events.iter().any(|event| {
             matches!(event.view(), ReprView::Tuple(fields)
                 if fields.len() == 5
-                    && matches!(fields[1].view(), ReprView::Pid(pid) if pid.inner() == &fiber_pid)
+                    && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &fiber_pid)
                     && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
                     && matches!(fields[3].view(), ReprView::Int(42))
-                    && matches!(fields[4].view(), ReprView::Pid(pid) if pid.inner() == &collector))
+                    && matches!(fields[4].view(), ReprView::Pid(pid) if pid == &collector))
         }),
         "the traced fiber send must emit the ordinary sender-side event; got {trace_events:?}"
     );
@@ -440,13 +470,11 @@ fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
         .expect("target exists")
         .flags
         .trap_exit = true;
-    let absent = erly_symbols::Pid::new(
-        sched.process_table().local_node().clone(),
-        u32::MAX - 23,
-        0,
-        0,
-    );
-    let target_for_fiber = target.clone();
+    let absent = sched
+        .vm_identity_domain()
+        .mint_pid((1 << 28) - 23, 0)
+        .expect("absent pid remains within OTP's local pid bound");
+    let target_for_fiber = local_pid(&sched, &target);
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("exit-effect"), move |fiber| -> FiberOutcome {
@@ -557,8 +585,8 @@ fn fiber_links_monitors_and_demonitors_processes() {
     let cancelled_target = sched.process_table_mut().spawn(SpawnOpts::default());
     let watched_target = sched.process_table_mut().spawn(SpawnOpts::default());
 
-    let cancelled_for_fiber = cancelled_target.clone();
-    let watched_for_fiber = watched_target.clone();
+    let cancelled_for_fiber = local_pid(&sched, &cancelled_target);
+    let watched_for_fiber = local_pid(&sched, &watched_target);
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let cancelled = fib
             .monitor(cancelled_for_fiber)
@@ -633,7 +661,12 @@ fn fiber_links_monitors_and_demonitors_processes() {
 fn fiber_remote_lifecycle_effects_use_distribution_queues() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("local@host"));
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        42,
+        0,
+        1,
+    ));
     let remote_for_fiber = remote.clone();
 
     let observer = spawn_fiber(
@@ -672,17 +705,35 @@ fn fiber_remote_lifecycle_effects_use_distribution_queues() {
 
     let table = sched.process_table();
     assert_eq!(table.pending_dist_links.len(), 1);
-    assert_eq!(table.pending_dist_links[0].local, observer);
+    assert_eq!(
+        table.pending_dist_links[0].local,
+        local_pid(&sched, &observer)
+    );
     assert_eq!(table.pending_dist_links[0].remote, remote);
     assert_eq!(table.pending_dist_unlinks.len(), 1);
-    assert_eq!(table.pending_dist_unlinks[0].local, observer);
+    assert_eq!(
+        table.pending_dist_unlinks[0].local,
+        local_pid(&sched, &observer)
+    );
     assert_eq!(table.pending_dist_unlinks[0].remote, remote);
     assert_eq!(table.pending_dist_monitors.len(), 1);
-    assert_eq!(table.pending_dist_monitors[0].watcher, observer);
-    assert_eq!(table.pending_dist_monitors[0].target, remote);
+    assert_eq!(
+        table.pending_dist_monitors[0].watcher,
+        local_pid(&sched, &observer)
+    );
+    assert_eq!(
+        table.pending_dist_monitors[0].target,
+        DistMonitorTarget::Pid(remote.clone())
+    );
     assert_eq!(table.pending_dist_demonitors.len(), 1);
-    assert_eq!(table.pending_dist_demonitors[0].watcher, observer);
-    assert_eq!(table.pending_dist_demonitors[0].target, remote);
+    assert_eq!(
+        table.pending_dist_demonitors[0].watcher,
+        local_pid(&sched, &observer)
+    );
+    assert_eq!(
+        table.pending_dist_demonitors[0].target,
+        DistMonitorTarget::Pid(remote)
+    );
     assert_eq!(
         table.pending_dist_monitors[0].ref_,
         table.pending_dist_demonitors[0].ref_
@@ -700,12 +751,14 @@ fn fiber_remote_lifecycle_effects_use_distribution_queues() {
 
 #[test]
 fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
-    sched
-        .process_table_mut()
-        .set_wire_node_alias(erly_symbols::Atom::known("embedded@host"));
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("embedded@host"));
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        42,
+        0,
+        1,
+    ));
     let remote_for_fiber = remote.clone();
 
     let observer = spawn_fiber(
@@ -740,21 +793,25 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
     assert_eq!(table.pending_dist_unlinks.len(), 1);
     assert_eq!(table.pending_dist_monitors.len(), 1);
     assert_eq!(table.pending_dist_demonitors.len(), 1);
-    assert_eq!(table.pending_dist_links[0].local, observer);
+    assert_eq!(
+        table.pending_dist_links[0].local,
+        local_pid(&sched, &observer)
+    );
     assert_eq!(table.pending_dist_links[0].remote, remote);
 }
 
 #[test]
 fn fiber_treats_its_embedded_wire_pid_as_local() {
-    let (mut sched, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("embedded@host"));
     let assigned = erly_symbols::Atom::known("embedded@host");
-    sched
-        .process_table_mut()
-        .set_wire_node_alias(assigned.clone());
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let target = sched.process_table_mut().spawn(SpawnOpts::default());
-    let from_wire = erly_symbols::Pid::new(assigned, target.id(), target.serial(), 41);
-    let wire_for_fiber = from_wire.clone();
+    let from_wire = erly_symbols::Pid::new(assigned, target.id(), target.serial(), 0);
+    let wire_local = sched
+        .vm_identity_domain()
+        .classify_pid(from_wire.clone(), None)
+        .expect("exact-current source-erased pid belongs to this scheduler");
+    let wire_for_fiber = wire_local.clone();
 
     let observer = spawn_fiber(
         &mut sched,
@@ -817,7 +874,7 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
     assert!(table.pending_dist_monitors.is_empty());
     assert!(table.pending_dist_demonitors.is_empty());
     let target_rare = table
-        .get(&from_wire)
+        .get(&wire_local)
         .expect("wire pid still resolves locally")
         .rare_opt();
     assert!(target_rare.is_none_or(|rare| {
@@ -833,7 +890,12 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
 fn fiber_remote_lifecycle_effects_require_distribution() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        42,
+        0,
+        1,
+    ));
 
     let observer = spawn_fiber(
         &mut sched,
@@ -963,7 +1025,12 @@ fn fiber_traps_and_classifies_os_signals() {
 fn fiber_remote_send_uses_the_distribution_queue() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        42,
+        0,
+        1,
+    ));
     let remote_for_fiber = remote.clone();
 
     let fiber_pid = spawn_fiber(
@@ -984,7 +1051,7 @@ fn fiber_remote_send_uses_the_distribution_queue() {
     }
     let pending = sched.process_table_mut().take_pending_dist_sends();
     assert_eq!(pending.len(), 1, "one remote send must be queued");
-    assert_eq!(pending[0].from, fiber_pid);
+    assert_eq!(pending[0].from, local_pid(&sched, &fiber_pid));
     assert!(
         matches!(&pending[0].target, DistSendTarget::Pid(pid) if pid == &remote),
         "the distribution target must preserve the remote pid"
@@ -1026,7 +1093,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
         1,
         "one registered remote send must be queued"
     );
-    assert_eq!(pending[0].from, fiber_pid);
+    assert_eq!(pending[0].from, local_pid(&sched, &fiber_pid));
     assert!(
         matches!(&pending[0].target,
             DistSendTarget::RegName { name, node }
@@ -1075,10 +1142,14 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         .take_pending_dist_monitors()
         .pop()
         .expect("the name-target monitor is queued");
-    assert_eq!(monitor.target_node, remote_node);
-    assert_eq!(
-        monitor.watched_name.as_ref().map(|name| name.as_str()),
-        Some(service.as_str())
+    assert!(
+        matches!(
+            &monitor.target,
+            DistMonitorTarget::Name { node, name }
+                if node.as_str() == remote_node.as_str()
+                    && name.as_str() == service.as_str()
+        ),
+        "the monitor retains its remote registered-name target"
     );
 
     let send = sched
@@ -1093,7 +1164,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     ));
 
     let reply = Term::tuple2(
-        Term::reference(dreamvm_term::Ref::new(monitor.ref_.clone())),
+        Term::reference(local_ref(&sched, &monitor.ref_)),
         dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
     );
     assert!(sched.process_table_mut().deliver_routed(&fiber_pid, reply));
@@ -1104,12 +1175,13 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup queues DEMONITOR_P");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
-    assert_eq!(
-        demonitors[0]
-            .watched_name
-            .as_ref()
-            .map(|name| name.as_str()),
-        Some(service.as_str()),
+    assert!(
+        matches!(
+            &demonitors[0].target,
+            DistMonitorTarget::Name { node, name }
+                if node.as_str() == remote_node.as_str()
+                    && name.as_str() == service.as_str()
+        ),
         "DEMONITOR_P must keep the registered name as its wire target"
     );
 }
@@ -1203,12 +1275,12 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
     let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
     assert_eq!(demonitors.len(), 1);
     assert_eq!(demonitors[0].ref_, monitor.ref_);
-    assert_eq!(
-        demonitors[0]
-            .watched_name
-            .as_ref()
-            .map(|name| name.as_str()),
-        Some(service.as_str()),
+    assert!(
+        matches!(
+            &demonitors[0].target,
+            DistMonitorTarget::Name { node, name }
+                if node.as_str() == "peer@host" && name.as_str() == service.as_str()
+        ),
         "timeout after the queue flush must demonitor the original name target"
     );
 }
@@ -1248,9 +1320,10 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         .pop()
         .expect("remote name monitor queued");
     let _request = sched.process_table_mut().take_pending_dist_sends();
+    let monitor_ref = local_ref(&sched, &monitor.ref_);
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
-        Term::reference(dreamvm_term::Ref::new(monitor.ref_)),
+        Term::reference(monitor_ref),
         atom_b(b"process"),
         Term::tuple2(
             Term::atom(service),
@@ -1270,7 +1343,12 @@ fn fiber_remote_registered_call_matches_name_target_down() {
 fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        42,
+        0,
+        1,
+    ));
     let remote_for_fiber = remote.clone();
 
     let fiber_pid = spawn_fiber(
@@ -1296,8 +1374,8 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
 
     let monitors = sched.process_table_mut().take_pending_dist_monitors();
     assert_eq!(monitors.len(), 1, "one distributed monitor must be queued");
-    assert_eq!(monitors[0].watcher, fiber_pid);
-    assert_eq!(monitors[0].target, remote);
+    assert_eq!(monitors[0].watcher, local_pid(&sched, &fiber_pid));
+    assert_eq!(monitors[0].target, DistMonitorTarget::Pid(remote.clone()));
 
     let sends = sched.process_table_mut().take_pending_dist_sends();
     assert_eq!(
@@ -1305,14 +1383,14 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         1,
         "one distributed request send must be queued"
     );
-    assert_eq!(sends[0].from, fiber_pid);
+    assert_eq!(sends[0].from, local_pid(&sched, &fiber_pid));
     assert!(
         matches!(&sends[0].target, DistSendTarget::Pid(pid) if pid == &remote),
         "the request must target the monitored remote pid"
     );
 
     let reply = Term::tuple2(
-        Term::reference(dreamvm_term::Ref::new(monitors[0].ref_.clone())),
+        Term::reference(local_ref(&sched, &monitors[0].ref_)),
         dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
     );
     assert!(
@@ -1325,7 +1403,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
     assert_eq!(reason, ExitReason::Normal);
     let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup must queue DEMONITOR_P");
-    assert_eq!(demonitors[0].target, remote);
+    assert_eq!(demonitors[0].target, DistMonitorTarget::Pid(remote));
     assert_eq!(demonitors[0].ref_, monitors[0].ref_);
 }
 
@@ -1333,7 +1411,12 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
 fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 43, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        43,
+        0,
+        1,
+    ));
 
     let fiber_pid = spawn_fiber(
         &mut sched,
@@ -1368,7 +1451,12 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
 fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 46, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        46,
+        0,
+        1,
+    ));
 
     let fiber_pid = spawn_fiber(
         &mut sched,
@@ -1422,10 +1510,11 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
         .process_table()
         .get(&fiber_pid)
         .expect("fiber remains alive");
+    let monitor_ref = local_ref(&sched, &monitor.ref_);
     assert!(
         !caller
             .rare_opt()
-            .is_some_and(|rare| rare.monitors_out.contains_key(&monitor.ref_)),
+            .is_some_and(|rare| rare.monitors_out.contains_key(&monitor_ref)),
         "timeout cleanup must remove the local monitors_out entry"
     );
     let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
@@ -1437,7 +1526,12 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
 fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 44, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        44,
+        0,
+        1,
+    ));
     let remote_for_body = remote.clone();
 
     let fiber_pid = spawn_fiber(
@@ -1468,9 +1562,9 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
     let _request = sched.process_table_mut().take_pending_dist_sends();
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
-        Term::reference(dreamvm_term::Ref::new(monitor.ref_.clone())),
+        Term::reference(local_ref(&sched, &monitor.ref_)),
         atom_b(b"process"),
-        Term::pid(DreamPid::new(remote)),
+        Term::pid(remote),
         atom_b(b"noconnection"),
     ]);
     assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
@@ -1488,7 +1582,12 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
 fn fiber_remote_call_surfaces_remote_exit_reason() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 47, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        47,
+        0,
+        1,
+    ));
     let remote_for_body = remote.clone();
 
     let fiber_pid = spawn_fiber(
@@ -1519,9 +1618,9 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
     let _request = sched.process_table_mut().take_pending_dist_sends();
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
-        Term::reference(dreamvm_term::Ref::new(monitor.ref_)),
+        Term::reference(local_ref(&sched, &monitor.ref_)),
         atom_b(b"process"),
-        Term::pid(DreamPid::new(remote)),
+        Term::pid(remote),
         atom_b(b"shutdown"),
     ]);
     assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
@@ -1535,7 +1634,12 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
 fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 45, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        45,
+        0,
+        1,
+    ));
 
     let fiber_pid = spawn_fiber(
         &mut sched,
@@ -1563,7 +1667,12 @@ fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
 fn dropping_parked_remote_call_after_flush_queues_demonitor() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 48, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        48,
+        0,
+        1,
+    ));
 
     let fiber_pid = spawn_fiber(
         &mut sched,
@@ -1604,7 +1713,7 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let first = sched.process_table_mut().spawn(SpawnOpts::default());
     let second = sched.process_table_mut().spawn(SpawnOpts::default());
-    let servers = [first.clone(), second.clone()];
+    let servers = [local_pid(&sched, &first), local_pid(&sched, &second)];
 
     let client = spawn_fiber(
         &mut sched,
@@ -1616,7 +1725,7 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
     );
     for _ in 0..20_000 {
         let _ = sched.run_one();
-        let monitored = |server: &erly_symbols::Pid| {
+        let monitored = |server: &DreamPid| {
             sched
                 .process_table()
                 .get(server)
@@ -1647,8 +1756,18 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
 fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let first = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 53, 0, 1);
-    let second = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 54, 0, 1);
+    let first = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        53,
+        0,
+        1,
+    ));
+    let second = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        54,
+        0,
+        1,
+    ));
     let servers = [first, second];
 
     let client = spawn_fiber(
@@ -1679,8 +1798,18 @@ fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
 fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let first = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 55, 0, 1);
-    let second = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 56, 0, 1);
+    let first = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        55,
+        0,
+        1,
+    ));
+    let second = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        56,
+        0,
+        1,
+    ));
     let servers = [first, second];
 
     let client = spawn_fiber(
@@ -1720,8 +1849,8 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
 /// `client` through the REAL ReplyTo wire (`{Mref, Pong}`).
 fn answer_at<T: Encode + ?Sized>(
     sched: &mut Scheduler,
-    server: &erly_symbols::Pid,
-    client: &erly_symbols::Pid,
+    server: &DreamPid,
+    client: &DreamPid,
     mailbox_index: usize,
     reply: &T,
 ) {
@@ -1754,7 +1883,11 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     // Two plain-process servers.
     let s1 = sched.process_table_mut().spawn(SpawnOpts::default());
     let s2 = sched.process_table_mut().spawn(SpawnOpts::default());
-    let servers = [s1.clone(), s2.clone(), s1.clone()];
+    let servers = [
+        local_pid(&sched, &s1),
+        local_pid(&sched, &s2),
+        local_pid(&sched, &s1),
+    ];
     let expected_servers = servers.clone();
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
@@ -1786,7 +1919,7 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     let mut scattered = false;
     for _ in 0..40_000 {
         let _ = sched.run_one();
-        let has = |s: &erly_symbols::Pid| {
+        let has = |s: &DreamPid| {
             sched
                 .process_table()
                 .get(s)
@@ -1830,7 +1963,11 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
         .exit_process(&missing, ExitReason::Normal);
     let doomed = sched.process_table_mut().spawn(SpawnOpts::default());
     let bad_reply = sched.process_table_mut().spawn(SpawnOpts::default());
-    let servers = [missing.clone(), doomed.clone(), bad_reply.clone()];
+    let servers = [
+        local_pid(&sched, &missing),
+        local_pid(&sched, &doomed),
+        local_pid(&sched, &bad_reply),
+    ];
     let expected_servers = servers.clone();
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
@@ -1921,14 +2058,15 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
 fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
     let (mut sched, _sibling_mod) = build_fiber_sched();
     let silent = sched.process_table_mut().spawn(SpawnOpts::default());
-    let servers = [silent.clone(), silent.clone()];
+    let silent_for_fiber = local_pid(&sched, &silent);
+    let servers = [silent_for_fiber.clone(), silent_for_fiber.clone()];
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Duration::from_millis(0));
         assert_eq!(outcomes.len(), 2, "a repeated pid still owns two slots");
         for outcome in outcomes {
             let (server, result) = outcome.into_parts();
-            assert_eq!(server, silent);
+            assert_eq!(server, silent_for_fiber);
             assert!(matches!(result, Err(CallError::Timeout)));
         }
         Ok(normal_result_term())
@@ -1965,7 +2103,12 @@ fn fiber_multi_call_empty_input_completes_immediately() {
 fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 52, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::known("peer@host"),
+        52,
+        0,
+        1,
+    ));
     let expected_remote = remote.clone();
 
     let client = spawn_fiber(
@@ -2008,9 +2151,9 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
     let _request = sched.process_table_mut().take_pending_dist_sends();
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
-        Term::reference(dreamvm_term::Ref::new(monitor.ref_)),
+        Term::reference(local_ref(&sched, &monitor.ref_)),
         atom_b(b"process"),
-        Term::pid(DreamPid::new(remote)),
+        Term::pid(remote),
         atom_b(b"noconnection"),
     ]);
     assert!(sched.process_table_mut().deliver_routed(&client, down));
@@ -2024,14 +2167,16 @@ fn atom_b(s: &[u8]) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s).expect("ascii atom"))
 }
 
-fn fresh_ref(n: u32) -> (Term, erly_symbols::Ref) {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom");
-    let r = erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref");
-    (Term::reference(dreamvm_term::Ref::new(r.clone())), r)
+fn fresh_ref(sched: &Scheduler, n: u32) -> (Term, DreamRef) {
+    let r = sched
+        .vm_identity_domain()
+        .mint_ref([n, 0, 0])
+        .expect("the reference fits this scheduler VM");
+    (Term::reference(r.clone()), r)
 }
 
-fn pid_list(pid: &erly_symbols::Pid) -> Term {
-    Term::cons(Term::pid(DreamPid::new(pid.clone())), Term::nil())
+fn pid_list(sched: &Scheduler, pid: &DreamPid) -> Term {
+    Term::cons(Term::pid(local_pid(sched, pid)), Term::nil())
 }
 
 #[test]
@@ -2054,8 +2199,8 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let group = erly_symbols::Atom::from_utf8(b"workers").expect("atom");
 
     let (member_b, joiner_b, scope_b, group_b) = (
-        member.clone(),
-        joiner.clone(),
+        local_pid(&sched, &member),
+        local_pid(&sched, &joiner),
         scope_name.clone(),
         group.clone(),
     );
@@ -2126,8 +2271,8 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let mref = from[1].clone();
 
     // Answer the gen_call: {Mref, {SubRef, [member]}} (the data_publisher reply).
-    let (sub_ref_term, sub_ref) = fresh_ref(7);
-    let snapshot = Term::tuple2(sub_ref_term, pid_list(&member));
+    let (sub_ref_term, sub_ref) = fresh_ref(&sched, 7);
+    let snapshot = Term::tuple2(sub_ref_term, pid_list(&sched, &member));
     let reply_wire = Term::tuple2(mref, snapshot);
     assert!(
         sched.process_table_mut().deliver_routed(&fiber, reply_wire),
@@ -2152,10 +2297,10 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
 
     // A join delta {SubRef, join, workers, [joiner]} -- an ordinary send.
     let delta = Term::tuple(vec![
-        Term::reference(dreamvm_term::Ref::new(sub_ref)),
+        Term::reference(local_ref(&sched, &sub_ref)),
         atom_b(b"join"),
         atom_b(b"workers"),
-        pid_list(&joiner),
+        pid_list(&sched, &joiner),
     ]);
     assert!(
         sched.process_table_mut().deliver_routed(&fiber, delta),

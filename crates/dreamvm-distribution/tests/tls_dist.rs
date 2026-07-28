@@ -13,7 +13,7 @@
 //!    handshake, and a `DOP_SEND` from the initiator routes into a local mailbox
 //!    on the acceptor side. This exercises both new transport paths end-to-end
 //!    and confirms the accepted TLS peer drives the identical
-//!    `router::route_message` path as a plaintext peer.
+//!    retained collect/apply routing path as a plaintext peer.
 //! 2. **`tls_wrong_ca_peer_is_rejected`** -- an initiator whose client cert is
 //!    signed by a *different* CA than the acceptor trusts is rejected at the TLS
 //!    handshake (the mutual-TLS node-auth gate), so no `PeerConnection` is
@@ -246,10 +246,10 @@ async fn tls_mutual_auth_roundtrip() {
 
     // The initiator sends a SEND addressed to the acceptor's local pid; the
     // acceptor's `poll_all` routes it into the mailbox via the same
-    // `router::route_message` path a plaintext peer uses.
+    // retained collect/apply path a plaintext peer uses.
     let msg = Term::int(4242);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-    peer.send_term(&target_pid, &msg, None, None, None)
+    peer.send_term(&target_pid.to_erly(), &msg, None, None)
         .await
         .expect("initiator TLS SEND must flush");
 
@@ -443,7 +443,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
         "the initiator's established connection must be TLS-protected"
     );
 
-    let sender = DreamPid::new(ErlPid::new(
+    let sender = DreamPid::external(ErlPid::new(
         "dream_tls_busy_init@127.0.0.1".parse().unwrap(),
         22,
         0,
@@ -460,7 +460,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     // send (`write_all`) would DEADLOCK on the full socket; the accumulating
     // rustls path returns immediately having recorded the park.
     let send_start = Instant::now();
-    peer.send_term(&target, &big, Some(&sender), None, None)
+    peer.send_term(&target, &big, Some(&sender), None)
         .await
         .expect("oversized TLS send to a stalled peer must not error OR block");
     let send_elapsed = send_start.elapsed();

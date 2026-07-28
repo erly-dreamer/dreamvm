@@ -46,6 +46,7 @@ fn spawn_burst_children_spread_across_schedulers() {
     const K: i64 = 32; // children the parent spawns
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
     // Production `pid.id() % N` resolver, steal-on-idle (M2) DISABLED so the only
     // distribution input is M6 spawn-placement (not steal). This isolates the M6
     // balancer: any child that ends up on a sibling got there by spawn-placement,
@@ -53,7 +54,9 @@ fn spawn_burst_children_spread_across_schedulers() {
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &erly_symbols::Pid| home_index(pid, N)),
+        Arc::new(move |pid: &dreamvm_term::Pid| {
+            home_index(pid, &domain, N).expect("spawned pids belong to the scheduler VM")
+        }),
     );
     let mut schedulers = set.into_schedulers();
     // Enable M6 spawn-placement on every scheduler (the serving daemon's posture).

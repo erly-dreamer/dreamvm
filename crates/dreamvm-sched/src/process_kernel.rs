@@ -30,7 +30,8 @@ use dreamvm_process::{
 };
 use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+#[cfg(test)]
+use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
@@ -61,11 +62,58 @@ struct NativeFiber {
     park: NativeFiberPark,
 }
 
+struct NativeFiberEntry {
+    pid: DreamPid,
+    fiber: NativeFiber,
+}
+
+/// VM-scoped fiber registry keyed only after local provenance validation.
+struct NativeFiberRegistry {
+    identity_domain: dreamvm_term::VmIdentityDomain,
+    entries: HashMap<(u32, u32), NativeFiberEntry>,
+}
+
+impl NativeFiberRegistry {
+    fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
+        Self {
+            identity_domain,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn key(&self, pid: &DreamPid) -> Option<(u32, u32)> {
+        pid.local_parts(&self.identity_domain)
+    }
+
+    fn insert(&mut self, pid: DreamPid, fiber: NativeFiber) -> Option<NativeFiber> {
+        let key = self
+            .key(&pid)
+            .expect("a native fiber belongs to this process kernel's VM");
+        self.entries
+            .insert(key, NativeFiberEntry { pid, fiber })
+            .map(|entry| entry.fiber)
+    }
+
+    fn remove(&mut self, pid: &DreamPid) -> Option<NativeFiber> {
+        let key = self.key(pid)?;
+        self.entries.remove(&key).map(|entry| entry.fiber)
+    }
+
+    fn get_mut(&mut self, pid: &DreamPid) -> Option<&mut NativeFiber> {
+        let key = self.key(pid)?;
+        self.entries.get_mut(&key).map(|entry| &mut entry.fiber)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &DreamPid> {
+        self.entries.values().map(|entry| &entry.pid)
+    }
+}
+
 struct HostOpRouter {
     home: usize,
     senders: Vec<std::sync::mpsc::Sender<HostOp>>,
     notifies: Vec<Arc<tokio::sync::Notify>>,
-    home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     activity_generation: Arc<AtomicU64>,
     quiescence_wakes: Vec<Arc<AtomicBool>>,
 }
@@ -76,12 +124,12 @@ enum NativeFiberPark {
     RecvAny(Option<u64>),
     RecvRefs,
     GenCall {
-        reply_ref: ErlRef,
-        server: ErlPid,
+        reply_ref: DreamRef,
+        server: DreamPid,
     },
     MultiCall {
-        servers: Vec<ErlPid>,
-        pending: Vec<(usize, ErlRef, ErlPid)>,
+        servers: Vec<DreamPid>,
+        pending: Vec<(usize, DreamRef, DreamPid)>,
         replies: Vec<(usize, OffHeapTerm)>,
         server_down: Vec<(usize, OffHeapTerm)>,
         unroutable: Vec<usize>,
@@ -115,7 +163,7 @@ pub struct ProcessKernel {
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
     rust_hosts: Vec<Box<dyn dreamvm_rust_process::DriveRustProcess>>,
-    fibers: HashMap<ErlPid, NativeFiber>,
+    fibers: NativeFiberRegistry,
     eval_pending: EvalPending,
     live_node: LiveNodeIdentity,
     external_ingress_notify: Arc<tokio::sync::Notify>,
@@ -158,6 +206,12 @@ fn assert_process_kernel_is_send() {
 }
 
 impl ProcessKernel {
+    /// Retain a VM-owned pid only after proving it belongs to this kernel.
+    fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
+        pid.local_parts(self.table.identity_domain())?;
+        Some(pid.clone())
+    }
+
     /// Read whether the native-host set is empty without borrowing the process
     /// table held by the same kernel.
     ///
@@ -195,7 +249,7 @@ impl ProcessKernel {
     pub(crate) fn from_table(atom_table: Arc<AtomTable>, table: ProcessTable) -> Self {
         let identity_domain = table.identity_domain().clone();
         let live_node = LiveNodeIdentity::from_domain(identity_domain.clone());
-        let reply_scope = ReplyScope::from_domain(identity_domain);
+        let reply_scope = ReplyScope::from_domain(identity_domain.clone());
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
@@ -219,12 +273,12 @@ impl ProcessKernel {
             spawn_child_tx,
             spawn_child_rx,
             rust_hosts: Vec::new(),
-            fibers: HashMap::new(),
+            fibers: NativeFiberRegistry::new(identity_domain.clone()),
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             live_node,
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
             reply_scope,
-            resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
+            resource_owner_registry: Arc::new(ResourceOwnerRegistry::new(identity_domain)),
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
         }
@@ -250,11 +304,15 @@ impl ProcessKernel {
     /// call this while constructing a native process context and retain the
     /// result for that context's lifetime.
     #[doc(hidden)]
-    pub fn capture_resource_owner(&self, pid: &ErlPid) -> Option<ResourceOwner> {
-        self.table.is_alive(pid).then(|| {
-            self.resource_owner_registry
-                .capture_live_process(DreamPid::new(pid.clone()))
-        })
+    pub fn capture_resource_owner(&self, pid: &DreamPid) -> Option<ResourceOwner> {
+        pid.local_parts(self.table.identity_domain())?;
+        let owner = self
+            .table
+            .is_alive(pid)
+            .then(|| self.table.resident_pid(pid))??;
+        self.resource_owner_registry
+            .capture_live_process(owner)
+            .ok()
     }
 
     /// Tear down an async or thread process whose body could not be launched
@@ -265,7 +323,10 @@ impl ProcessKernel {
     /// closes the installed bridge so a constructor panic or OS-thread spawn
     /// error cannot leave a live, registered pid behind.
     #[doc(hidden)]
-    pub fn reap_failed_process_home_spawn(&mut self, pid: &ErlPid) {
+    pub fn reap_failed_process_home_spawn(&mut self, pid: &DreamPid) {
+        if pid.local_parts(self.table.identity_domain()).is_none() {
+            return;
+        }
         let killed = Term::atom(erly_symbols::Atom::known("killed"));
         self.terminate_native_home(pid, killed);
         self.exit_process(pid, ExitReason::Kill);
@@ -277,9 +338,11 @@ impl ProcessKernel {
     /// so removing a non-kernel fiber is a harmless no-op. Rust host bridges
     /// receive the exact observable exit term before their routing entry is
     /// discarded.
-    pub(crate) fn terminate_native_home(&mut self, pid: &ErlPid, reason: Term) {
+    pub(crate) fn terminate_native_home(&mut self, pid: &DreamPid, reason: Term) {
         self.notify_rust_host_exit(pid, reason);
-        self.fibers.remove(pid);
+        if let Some(pid) = self.table.resident_pid(pid) {
+            self.fibers.remove(&pid);
+        }
     }
 
     /// Revoke resource ownership, then remove a process through the canonical
@@ -290,9 +353,10 @@ impl ProcessKernel {
     /// drain owner hooks earlier to preserve its ports/ETS/trace ordering; the
     /// registry drain is idempotent, so this final guard cannot fire a hook
     /// twice.
-    pub(crate) fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
-        self.resource_owner_registry
-            .fire_owner_down(&DreamPid::new(pid.clone()));
+    pub(crate) fn exit_process(&mut self, pid: &DreamPid, reason: ExitReason) {
+        if let Some(owner) = self.table.resident_pid(pid) {
+            self.resource_owner_registry.fire_owner_down(&owner);
+        }
         self.table.exit_process(pid, reason);
     }
 
@@ -302,36 +366,43 @@ impl ProcessKernel {
     /// [`Self::process_table_mut`]. The full BEAM scheduler provides the same
     /// method name and adds its ports, ETS, application, and trace cleanup.
     #[doc(hidden)]
-    pub fn terminate_process(&mut self, pid: &ErlPid, reason: ExitReason) {
-        if !self.table.is_alive(pid) {
+    pub fn terminate_process(&mut self, pid: &DreamPid, reason: ExitReason) {
+        if pid.local_parts(self.table.identity_domain()).is_none() {
             return;
         }
-        if !reason.is_kill() && self.begin_hosted_exit(pid, &reason) {
+        let Some(pid) = self.table.resident_pid(pid) else {
+            return;
+        };
+        if !reason.is_kill() && self.begin_hosted_exit(&pid, &reason) {
             return;
         }
         let reason_term = reason.term_clone(self.table.atom_table());
-        self.terminate_native_home(pid, reason_term);
-        self.exit_process(pid, reason);
+        self.terminate_native_home(&pid, reason_term);
+        self.exit_process(&pid, reason);
     }
 
     /// Reap a hosted-service reservation whose drive task never started.
     #[doc(hidden)]
-    pub fn reap_failed_hosted_service_start(&mut self, pid: &ErlPid) {
-        if self.table.get(pid).is_none() {
+    pub fn reap_failed_hosted_service_start(&mut self, pid: &DreamPid) {
+        if pid.local_parts(self.table.identity_domain()).is_none() {
             return;
         }
+        let Some(pid) = self.table.resident_pid(pid) else {
+            return;
+        };
         let reason = ExitReason::Normal;
         let reason_term = reason.term_clone(self.table.atom_table());
-        self.terminate_native_home(pid, reason_term);
-        self.exit_process(pid, reason);
+        self.terminate_native_home(&pid, reason_term);
+        self.exit_process(&pid, reason);
     }
 
     /// Revoke resource ownership, then remove a halt caller without propagating
     /// links or monitors.
     #[cfg(feature = "beam")]
-    pub(crate) fn remove_process_halted(&mut self, pid: &ErlPid) {
-        self.resource_owner_registry
-            .fire_owner_down(&DreamPid::new(pid.clone()));
+    pub(crate) fn remove_process_halted(&mut self, pid: &DreamPid) {
+        if let Some(owner) = self.table.resident_pid(pid) {
+            self.resource_owner_registry.fire_owner_down(&owner);
+        }
         self.table.remove_process_halted(pid);
     }
 
@@ -387,7 +458,7 @@ impl ProcessKernel {
         home: usize,
         senders: Vec<std::sync::mpsc::Sender<HostOp>>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
-        home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+        home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
         activity_generation: Arc<AtomicU64>,
         quiescence_wakes: Vec<Arc<AtomicBool>>,
     ) {
@@ -539,7 +610,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn fanout_largest_process_memory(
         &self,
-        requester: ErlPid,
+        requester: DreamPid,
         tag: OffHeapTerm,
     ) -> bool {
         let Some(router) = &self.query_router else {
@@ -561,7 +632,7 @@ impl ProcessKernel {
                 // The process exited after the live-set snapshot and before
                 // owner resolution. OTP's processes()/process_info scan skips
                 // the same race.
-                aggregation.contribute(pid, None);
+                aggregation.contribute(pid.clone(), None);
                 continue;
             };
             let Some(sender) = router.senders.get(home) else {
@@ -732,12 +803,18 @@ impl ProcessKernel {
     #[must_use]
     pub fn eval_handle(&self) -> EvalHandle {
         self.external_ingress_active.store(true, Ordering::Relaxed);
+        let caller_number = self.table.arc_pid_gen().next();
+        let caller = self
+            .table
+            .identity_domain()
+            .mint_pid(caller_number.id, caller_number.serial)
+            .expect("the pid generator emits valid local pid fields");
         EvalHandle::with_live_node(
             self.bounded_tx.clone(),
             self.host_op_tx.clone(),
             Arc::clone(&self.eval_pending),
             self.live_node.clone(),
-            self.table.arc_pid_gen().next(),
+            caller,
             Arc::clone(&self.external_ingress_notify),
             self.reply_scope.clone(),
         )
@@ -765,7 +842,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn take_pending_eval(
         &self,
-        alias: &ErlRef,
+        alias: &DreamRef,
     ) -> Option<dreamvm_process::CompletionSender> {
         self.eval_pending
             .lock()
@@ -775,7 +852,7 @@ impl ProcessKernel {
 
     /// Drop a reply route cancelled before scheduler admission.
     #[cfg(feature = "beam")]
-    pub(crate) fn cancel_pending_eval(&self, alias: &ErlRef) {
+    pub(crate) fn cancel_pending_eval(&self, alias: &DreamRef) {
         self.eval_pending
             .lock()
             .expect("eval pending poisoned")
@@ -808,18 +885,28 @@ impl ProcessKernel {
         self.rust_hosts.is_empty()
     }
 
-    pub(crate) fn rust_host_pids(&self) -> Vec<ErlPid> {
+    pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
         self.rust_hosts
             .iter()
-            .map(|host| host.pid().clone())
+            .filter_map(|host| {
+                self.table
+                    .get(host.pid())
+                    .map(|process| process.pid.clone())
+            })
             .collect()
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn pending_work_limited_rust_host_pids(&self) -> Vec<ErlPid> {
+    pub(crate) fn pending_work_limited_rust_host_pids(&self) -> Vec<DreamPid> {
         self.table
             .pending_work_limited_pids()
-            .filter(|pid| self.rust_hosts.iter().any(|host| host.pid() == pid))
+            .filter_map(|pid| {
+                self.rust_hosts
+                    .iter()
+                    .any(|host| host.pid() == &pid)
+                    .then(|| self.table.get(&pid).map(|process| process.pid.clone()))
+                    .flatten()
+            })
             .collect()
     }
 
@@ -830,11 +917,12 @@ impl ProcessKernel {
     /// delivered. The drive task later queues `CompleteHostedExit` on the same
     /// FIFO lane as its cleanup effects. Hosts without that protocol return
     /// `false` and continue through immediate teardown.
-    pub(crate) fn begin_hosted_exit(&mut self, pid: &ErlPid, reason: &ExitReason) -> bool {
+    pub(crate) fn begin_hosted_exit(&mut self, pid: &DreamPid, reason: &ExitReason) -> bool {
+        let pid_key = pid.clone();
         if !self.rust_hosts.iter().any(|host| host.pid() == pid) {
             return false;
         }
-        if let Some(process) = self.table.get_mut(pid) {
+        if let Some(process) = self.table.get_mut(&pid_key) {
             process.transition_to_exiting(ExitStatusReason {
                 is_normal: reason.is_normal(),
             });
@@ -856,7 +944,7 @@ impl ProcessKernel {
     /// Mark a callback-requested hosted exit before applying its cleanup
     /// effects. The drive task is already running `terminate`, so this path
     /// does not send a second terminal event.
-    pub(crate) fn mark_hosted_exit(&mut self, pid: &ErlPid, reason: &ExitReason) {
+    pub(crate) fn mark_hosted_exit(&mut self, pid: &DreamPid, reason: &ExitReason) {
         if let Some(process) = self.table.get_mut(pid) {
             process.transition_to_exiting(ExitStatusReason {
                 is_normal: reason.is_normal(),
@@ -865,7 +953,7 @@ impl ProcessKernel {
     }
 
     /// Notify a native host of process exit and release closed host drivers.
-    pub(crate) fn notify_rust_host_exit(&mut self, pid: &ErlPid, reason: Term) {
+    pub(crate) fn notify_rust_host_exit(&mut self, pid: &DreamPid, reason: Term) {
         for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == pid) {
             let _ = host.exit(reason.clone());
         }
@@ -873,23 +961,30 @@ impl ProcessKernel {
     }
 
     #[cfg_attr(feature = "beam", allow(dead_code))]
-    fn spawn_fiber(&mut self, future: FiberFuture, mut opts: SpawnOpts) -> ErlPid {
+    fn spawn_fiber(&mut self, future: FiberFuture, mut opts: SpawnOpts) -> DreamPid {
+        let install_identity_domain = future.identity_domain_setter();
+        install_identity_domain(self.table.identity_domain().clone());
         opts.message_queue_data_off_heap = Some(true);
         let pid = self.table.spawn(opts);
+        let resident_pid = self
+            .table
+            .get(&pid)
+            .map(|process| process.pid.clone())
+            .expect("a freshly spawned fiber has a resident VM identity");
         if let Some(process) = self.table.get_mut(&pid) {
             process.flags.is_fiber = true;
             process.flags.migration_pinned = true;
             process.status = ProcessStatus::TrapWaiting;
         }
         self.fibers.insert(
-            pid.clone(),
+            resident_pid.clone(),
             NativeFiber {
                 future,
                 resume: Resume::Start,
                 park: NativeFiberPark::Ready,
             },
         );
-        pid
+        resident_pid
     }
 
     /// Drive one bounded pass of native process work.
@@ -992,9 +1087,9 @@ impl ProcessKernel {
 
     fn collect_queue_overloads(
         table: &ProcessTable,
-        pids: impl Iterator<Item = ErlPid>,
+        pids: impl Iterator<Item = DreamPid>,
     ) -> Vec<(
-        ErlPid,
+        DreamPid,
         dreamvm_process::PendingWorkKind,
         dreamvm_process::PendingWorkLimit,
     )> {
@@ -1008,7 +1103,7 @@ impl ProcessKernel {
                 .filter(|limit| process.pending_signal_len() as u64 >= limit.get())
                 .map(|limit| {
                     (
-                        pid.clone(),
+                        process.pid.clone(),
                         dreamvm_process::PendingWorkKind::PendingSignals,
                         limit,
                     )
@@ -1019,7 +1114,7 @@ impl ProcessKernel {
                         .filter(|limit| process.pending_message_len() as u64 >= limit.get())
                         .map(|limit| {
                             (
-                                pid.clone(),
+                                process.pid.clone(),
                                 dreamvm_process::PendingWorkKind::PendingMessages,
                                 limit,
                             )
@@ -1201,6 +1296,7 @@ impl ProcessKernel {
                 self.send(from, SendDest::LocalPid(to), msg.into_term())
             }
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
+            HostOp::OffVmSend { from, dest, msg } => self.off_vm_send(from, dest, msg.into_term()),
             HostOp::LargestProcessMemory { requester, tag } => {
                 let message = self.largest_local_process_memory_message(tag.into_term());
                 self.send(requester.clone(), SendDest::LocalPid(requester), message);
@@ -1214,6 +1310,9 @@ impl ProcessKernel {
                 self.table.unregister_name(&AtomIndex::pack(name, 0, 0));
             }
             HostOp::TerminateLocal { pid, reason } => {
+                if pid.local_parts(self.table.identity_domain()).is_none() {
+                    return;
+                }
                 let reason = reason.map_or(ExitReason::Normal, |term| {
                     ExitReason::from_exit_term(term.into_term())
                 });
@@ -1222,10 +1321,16 @@ impl ProcessKernel {
                 self.exit_process(&pid, reason);
             }
             HostOp::BeginHostedExit { pid, reason } => {
+                if pid.local_parts(self.table.identity_domain()).is_none() {
+                    return;
+                }
                 let reason = ExitReason::from_exit_term(reason.into_term());
                 self.mark_hosted_exit(&pid, &reason);
             }
             HostOp::CompleteHostedExit { pid, reason } => {
+                if pid.local_parts(self.table.identity_domain()).is_none() {
+                    return;
+                }
                 if !matches!(
                     self.table.get(&pid).map(|process| &process.status),
                     Some(ProcessStatus::Exiting(_))
@@ -1244,11 +1349,19 @@ impl ProcessKernel {
                 deferred,
                 ack,
             } => {
+                let Some(from_key) = self.local_pid_key(&from) else {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::ProcessGone));
+                    }
+                    return;
+                };
                 let outcome = if !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
                 } else if deferred {
                     match &target {
-                        HostMonitorTarget::Pid(pid) if self.table.is_local_node(pid.node()) => {
+                        HostMonitorTarget::Pid(pid)
+                            if pid.local_parts(self.table.identity_domain()).is_some() =>
+                        {
                             Ok(ProcessEffectOutcome::Done)
                         }
                         HostMonitorTarget::Name(_) => Ok(ProcessEffectOutcome::Done),
@@ -1256,17 +1369,22 @@ impl ProcessKernel {
                     }
                 } else {
                     match target {
-                        HostMonitorTarget::Pid(pid) if self.table.is_local_node(pid.node()) => {
+                        HostMonitorTarget::Pid(pid)
+                            if pid.local_parts(self.table.identity_domain()).is_some() =>
+                        {
                             if self.table.monitor(&from, &pid, ref_.clone()).is_none() {
-                                self.table.deliver_immediate_pid_down(&from, &ref_, &pid);
+                                let pid_key = pid.clone();
+                                self.table
+                                    .deliver_immediate_pid_down(&from_key, &ref_, &pid_key);
                             }
                             Ok(ProcessEffectOutcome::Done)
                         }
                         HostMonitorTarget::Name(name) => {
                             let name = AtomIndex::pack(name, 0, 0);
                             if !self.table.monitor_by_name(&from, &name, ref_.clone()) {
-                                self.table
-                                    .deliver_immediate_named_down(&from, &ref_, &name, "noproc");
+                                self.table.deliver_immediate_named_down(
+                                    &from_key, &ref_, &name, "noproc",
+                                );
                             }
                             Ok(ProcessEffectOutcome::Done)
                         }
@@ -1278,26 +1396,39 @@ impl ProcessKernel {
                 }
             }
             HostOp::CommitMonitor { from, target, ref_ } => {
+                let Some(from_key) = self.local_pid_key(&from) else {
+                    return;
+                };
                 if !self.table.is_alive(&from) {
                     return;
                 }
                 match target {
-                    HostMonitorTarget::Pid(pid) if self.table.is_local_node(pid.node()) => {
+                    HostMonitorTarget::Pid(pid)
+                        if pid.local_parts(self.table.identity_domain()).is_some() =>
+                    {
                         if self.table.monitor(&from, &pid, ref_.clone()).is_none() {
-                            self.table.deliver_immediate_pid_down(&from, &ref_, &pid);
+                            let pid_key = pid.clone();
+                            self.table
+                                .deliver_immediate_pid_down(&from_key, &ref_, &pid_key);
                         }
                     }
                     HostMonitorTarget::Name(name) => {
                         let name = AtomIndex::pack(name, 0, 0);
                         if !self.table.monitor_by_name(&from, &name, ref_.clone()) {
                             self.table
-                                .deliver_immediate_named_down(&from, &ref_, &name, "noproc");
+                                .deliver_immediate_named_down(&from_key, &ref_, &name, "noproc");
                         }
                     }
                     HostMonitorTarget::Pid(_) => {}
                 }
             }
             HostOp::Demonitor { from, ref_, ack } => {
+                let Some(from_key) = self.local_pid_key(&from) else {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::ProcessGone));
+                    }
+                    return;
+                };
                 if !self.table.is_alive(&from) {
                     if let Some(ack) = ack {
                         ack.complete(Err(ProcessEffectError::ProcessGone));
@@ -1306,12 +1437,16 @@ impl ProcessKernel {
                 }
                 let target = self
                     .table
-                    .get(&from)
+                    .get(&from_key)
                     .and_then(|process| process.rare_opt()?.monitors_out.get(&ref_).cloned());
                 let active = target.is_some();
                 if let Some(target) = target {
-                    self.table
-                        .demonitor(&from, &target, &dreamvm_process::MonitorRef(ref_), false);
+                    self.table.demonitor(
+                        &from_key,
+                        &target,
+                        &dreamvm_process::MonitorRef(ref_),
+                        false,
+                    );
                 }
                 if let Some(ack) = ack {
                     ack.complete(Ok(ProcessEffectOutcome::Demonitored(active)));
@@ -1323,23 +1458,33 @@ impl ProcessKernel {
                 deferred,
                 ack,
             } => {
+                let Some(from_key) = self.local_pid_key(&from) else {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::ProcessGone));
+                    }
+                    return;
+                };
+                let Some(to_key) = self.local_pid_key(&to) else {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::RemoteUnsupported));
+                    }
+                    return;
+                };
                 let outcome = if !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
-                } else if !self.table.is_local_node(to.node()) {
-                    Err(ProcessEffectError::RemoteUnsupported)
                 } else if deferred {
                     if self.table.is_alive_observed(&to) {
                         let commit = from != to
                             && self
                                 .table
-                                .get(&from)
+                                .get(&from_key)
                                 .and_then(|process| process.rare_opt())
                                 .is_none_or(|rare| !rare.links.contains(&to));
                         Ok(ProcessEffectOutcome::LinkPrepared { commit })
                     } else {
                         Err(ProcessEffectError::NoProcess)
                     }
-                } else if self.table.link(&from, &to) {
+                } else if self.table.link(&from_key, &to_key) {
                     Ok(ProcessEffectOutcome::Done)
                 } else {
                     Err(ProcessEffectError::NoProcess)
@@ -1349,10 +1494,15 @@ impl ProcessKernel {
                 }
             }
             HostOp::CommitLink { from, to } => {
-                if !self.table.is_alive(&from) || !self.table.is_local_node(to.node()) {
+                let (Some(from_key), Some(to_key)) =
+                    (self.local_pid_key(&from), self.local_pid_key(&to))
+                else {
+                    return;
+                };
+                if !self.table.is_alive(&from) {
                     return;
                 }
-                if self.table.is_alive_observed(&to) && self.table.link(&from, &to) {
+                if self.table.is_alive_observed(&to) && self.table.link(&from_key, &to_key) {
                     return;
                 }
 
@@ -1361,10 +1511,10 @@ impl ProcessKernel {
                 // Mirror OTP's link race: publish the source half, then deliver
                 // a linked noproc exit. The link-active gate consumes that half
                 // when the signal drains.
-                if let Some(process) = self.table.get_mut(&from) {
+                if let Some(process) = self.table.get_mut(&from_key) {
                     process.rare_mut().links.insert(to.clone());
                     process.push_signal(Signal::Exit {
-                        from: DreamPid::new(to),
+                        from: to,
                         reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known(
                             "noproc",
                         ))),
@@ -1376,10 +1526,20 @@ impl ProcessKernel {
                 }
             }
             HostOp::Unlink { from, to, ack } => {
+                if from.local_parts(self.table.identity_domain()).is_none() {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::ProcessGone));
+                    }
+                    return;
+                };
+                if self.local_pid_key(&to).is_none() {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::RemoteUnsupported));
+                    }
+                    return;
+                }
                 let outcome = if !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
-                } else if !self.table.is_local_node(to.node()) {
-                    Err(ProcessEffectError::RemoteUnsupported)
                 } else {
                     let _ = self.table.unlink(&from, &to);
                     Ok(ProcessEffectOutcome::Done)
@@ -1389,7 +1549,11 @@ impl ProcessKernel {
                 }
             }
             HostOp::MonitorNodes { subscriber, ack } => {
-                if let Some(process) = self.table.get_mut(&subscriber) {
+                let subscriber = self.local_pid_key(&subscriber);
+                if let Some(process) = subscriber
+                    .as_ref()
+                    .and_then(|subscriber| self.table.get_mut(subscriber))
+                {
                     process
                         .flags
                         .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
@@ -1408,29 +1572,34 @@ impl ProcessKernel {
                 reason,
                 ack,
             } => {
+                if self.local_pid_key(&from).is_none() {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::ProcessGone));
+                    }
+                    return;
+                }
+                let Some(to_key) = self.local_pid_key(&to) else {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::RemoteUnsupported));
+                    }
+                    return;
+                };
                 let outcome = if ack.is_some() && !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
-                } else if !self.table.is_local_node(to.node()) {
-                    Err(ProcessEffectError::RemoteUnsupported)
                 } else {
-                    let to = self
-                        .table
-                        .canonical_local_pid(&to)
-                        .expect("local node has a canonical pid")
-                        .into_owned();
                     if self.table.is_alive(&to)
-                        && let Some(process) = self.table.get_mut(&to)
+                        && let Some(process) = self.table.get_mut(&to_key)
                     {
                         let normal_kills = from == to;
                         process.push_signal(Signal::Exit {
-                            from: DreamPid::new(from),
+                            from,
                             reason: ExitReason::from_exit_term(reason.into_term()),
                             link_exit: false,
                             normal_kills,
                             trace_token: None,
                             priority: false,
                         });
-                        self.table.pending_wakeups.push(to);
+                        self.table.pending_wakeups.push(to.clone());
                     }
                     Ok(ProcessEffectOutcome::Done)
                 };
@@ -1481,7 +1650,7 @@ impl ProcessKernel {
                 wrapped,
                 ack,
             } => {
-                let dest = Term::pid(DreamPid::new(dest));
+                let dest = Term::pid(dest);
                 match self
                     .table
                     .arm_native_timer(&dest, after_ms, msg.into_term(), wrapped)
@@ -1518,6 +1687,9 @@ impl ProcessKernel {
                 dest,
                 envelope,
             } => {
+                if alias.local_parts(self.table.identity_domain()).is_none() {
+                    return;
+                }
                 let sender = self
                     .eval_pending
                     .lock()
@@ -1546,12 +1718,22 @@ impl ProcessKernel {
                         sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
                         return;
                     };
+                    if target.local_parts(self.table.identity_domain()).is_none() {
+                        sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                        return;
+                    }
                     match self
                         .table
                         .insert_monitored_channel_alias(alias, target.clone(), sender)
                     {
                         Ok(()) => {
-                            self.send(from, SendDest::LocalPid(target), envelope.into_term());
+                            // `from` is EvalHandle's synthetic envelope identity,
+                            // not a resident executing process. The admitted
+                            // local call already resolved and monitored `target`,
+                            // so use the explicit off-VM delivery seam rather
+                            // than weakening ordinary BEAM send residency.
+                            self.table
+                                .deliver_off_vm_send(&target, &envelope.into_term());
                         }
                         Err(sender) => {
                             sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")))
@@ -1564,15 +1746,20 @@ impl ProcessKernel {
                 watcher: _,
                 target,
             } => {
+                if alias.local_parts(self.table.identity_domain()).is_none() {
+                    return;
+                }
                 let sender = self
                     .eval_pending
                     .lock()
                     .expect("eval pending poisoned")
                     .remove(&alias);
                 if let Some(sender) = sender {
-                    if !self.table.is_local_node(target.node()) {
+                    if target.local_parts(self.table.identity_domain()).is_none() {
                         sender.server_down(Term::atom(erly_symbols::Atom::known("noconnection")));
-                    } else if let Err(sender) = self
+                        return;
+                    }
+                    if let Err(sender) = self
                         .table
                         .insert_monitored_channel_alias(alias, target, sender)
                     {
@@ -1608,7 +1795,7 @@ impl ProcessKernel {
             || Term::atom(erly_symbols::Atom::known("undefined")),
             |(pid, bytes)| {
                 Term::tuple2(
-                    Term::pid(DreamPid::new(pid)),
+                    Term::pid(pid),
                     Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
                 )
             },
@@ -1616,13 +1803,13 @@ impl ProcessKernel {
         Term::tuple2(tag, largest)
     }
 
-    pub(crate) fn largest_local_process_memory(&self) -> Option<(ErlPid, usize)> {
+    pub(crate) fn largest_local_process_memory(&self) -> Option<(DreamPid, usize)> {
         self.table
             .iter_pids()
             .filter_map(|pid| {
                 self.table
                     .get(&pid)
-                    .map(|process| (pid, process.memory_bytes()))
+                    .map(|process| (process.pid.clone(), process.memory_bytes()))
             })
             .max_by(|(left_pid, left_bytes), (right_pid, right_bytes)| {
                 left_bytes.cmp(right_bytes).then_with(|| {
@@ -1631,17 +1818,46 @@ impl ProcessKernel {
             })
     }
 
-    fn send(&mut self, from: ErlPid, dest: SendDest, msg: Term) {
+    fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
+        let Some(from_key) = self.local_pid_key(&from) else {
+            return;
+        };
         let target = match dest {
-            SendDest::LocalPid(pid) => Term::pid(DreamPid::new(pid)),
+            SendDest::LocalPid(pid) => Term::pid(pid),
             SendDest::LocalName(name) => Term::atom(name),
-            SendDest::LocalAliasRef { alias_ref } => Term::reference(DreamRef::new(alias_ref)),
+            SendDest::LocalAliasRef { alias_ref } => Term::reference(alias_ref),
             SendDest::RemotePid(_) | SendDest::RemoteName { .. } | SendDest::AliasRef { .. } => {
                 tracing::warn!("remote send rejected by native process kernel");
                 return;
             }
         };
-        let _ = self.table.deliver_send(&from, &target, &msg, true);
+        let _ = self.table.deliver_send(&from_key, &target, &msg, true);
+    }
+
+    fn off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
+        if from.local_parts(self.table.identity_domain()).is_none() {
+            return;
+        }
+        let target = match dest {
+            SendDest::LocalPid(pid) => Some(pid),
+            SendDest::LocalName(name) => self
+                .table
+                .whereis_name(&AtomIndex::pack(name, 0, 0))
+                .and_then(|target| match target {
+                    RegName::Pid(pid) => Some(pid),
+                    RegName::Port(_) => None,
+                }),
+            SendDest::RemotePid(_)
+            | SendDest::RemoteName { .. }
+            | SendDest::AliasRef { .. }
+            | SendDest::LocalAliasRef { .. } => {
+                tracing::warn!("remote or alias send rejected by native process kernel");
+                return;
+            }
+        };
+        if let Some(target) = target {
+            self.table.deliver_off_vm_send(&target, &msg);
+        }
     }
 
     pub(crate) fn take_queries(&mut self) -> Vec<SubstrateQuery> {
@@ -1674,15 +1890,14 @@ impl ProcessKernel {
                     let _ = reply.send(delivered);
                 }
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
-                    let _ = reply
-                        .send(!self.table.is_local_node(pid.node()) || self.table.is_alive(&pid));
+                    let alive = pid
+                        .local_parts(self.table.identity_domain())
+                        .is_some_and(|_| self.table.is_alive(&pid));
+                    let _ = reply.send(alive);
                 }
                 SubstrateQuery::CanonicalLocalPid { pid, reply } => {
-                    let _ = reply.send(
-                        self.table
-                            .canonical_local_pid(&pid)
-                            .map(std::borrow::Cow::into_owned),
-                    );
+                    let canonical = pid.local_parts(self.table.identity_domain()).map(|_| pid);
+                    let _ = reply.send(canonical);
                 }
                 SubstrateQuery::Whereis { name, reply } => {
                     let pid = match self.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
@@ -1698,7 +1913,10 @@ impl ProcessKernel {
                     let _ = reply.send(Vec::new());
                 }
                 SubstrateQuery::ProcessSummary { pid, reply } => {
-                    let _ = reply.send(self.table.process_summary(&pid));
+                    let summary = self
+                        .local_pid_key(&pid)
+                        .and_then(|pid| self.table.process_summary(&pid));
+                    let _ = reply.send(summary);
                 }
                 SubstrateQuery::Memory { reply } => {
                     let _ = reply.send(self.table.memory_stats());
@@ -1707,10 +1925,21 @@ impl ProcessKernel {
                     aggregation.contribute(self.table.memory_stats());
                 }
                 SubstrateQuery::LargestProcessMemoryPart { pid, aggregation } => {
-                    let bytes = self.table.get(&pid).map(|process| process.memory_bytes());
+                    let Some(pid_key) = self.local_pid_key(&pid) else {
+                        aggregation.unavailable();
+                        continue;
+                    };
+                    let bytes = self
+                        .table
+                        .get(&pid_key)
+                        .map(|process| process.memory_bytes());
                     aggregation.contribute(pid, bytes);
                 }
                 SubstrateQuery::KillProcess { pid, reply } => {
+                    if self.local_pid_key(&pid).is_none() {
+                        let _ = reply.send(false);
+                        continue;
+                    }
                     let alive = self.table.is_alive(&pid);
                     if alive {
                         self.exit_process(&pid, ExitReason::Kill);
@@ -1752,8 +1981,15 @@ impl ProcessKernel {
                     (factory, reply)
                 }
                 crate::spawn_child::SpawnChildRequestKind::Reap { pid } => {
+                    let Some(pid_key) = self.local_pid_key(&pid) else {
+                        continue;
+                    };
                     let killed = Term::atom(erly_symbols::Atom::known("killed"));
-                    for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == &pid) {
+                    for host in self
+                        .rust_hosts
+                        .iter_mut()
+                        .filter(|host| host.pid() == &pid_key)
+                    {
                         let _ = host.exit(killed.clone());
                     }
                     self.rust_hosts.retain(|host| !host.is_closed());
@@ -1775,7 +2011,17 @@ impl ProcessKernel {
                 let message = dreamvm_resources::truncate_panic_message(&message).to_owned();
                 Err(Box::new(crate::ChildFactoryPanic::new(message)))
             });
-            reply.send(result.map(|pid| crate::SpawnChildLease::new(pid, cleanup.clone())));
+            let result = result.and_then(|pid| {
+                self.table
+                    .resident_pid(&pid)
+                    .map(|pid| crate::SpawnChildLease::new(pid, cleanup.clone()))
+                    .ok_or_else(|| {
+                        Box::new(crate::ChildFactoryPanic::new(
+                            "child factory returned a non-resident pid".to_owned(),
+                        )) as crate::ChildSpawnError
+                    })
+            });
+            reply.send(result);
         }
         progressed
     }
@@ -1803,7 +2049,7 @@ impl ProcessKernel {
         } else {
             self.table
                 .pending_work_limited_pids()
-                .filter(|limited| pids.iter().any(|native| native == limited))
+                .filter_map(|limited| pids.iter().find(|native| *native == &limited).cloned())
                 .collect()
         };
         // A folded signal can become a mailbox message. Recheck only the
@@ -1816,7 +2062,8 @@ impl ProcessKernel {
                     let limit = defaults
                         .tightened_with(process.pending_work_limits())
                         .pending_messages()?;
-                    (process.pending_message_len() as u64 >= limit.get()).then_some((pid, limit))
+                    (process.pending_message_len() as u64 >= limit.get())
+                        .then_some((process.pid.clone(), limit))
                 })
             })
             .collect();
@@ -1835,7 +2082,14 @@ impl ProcessKernel {
     ///
     /// Besides lifecycle bookkeeping, a BEAM-capable kernel executes system
     /// tasks here for processes that have no interpreter loop of their own.
-    pub(crate) fn drain_native_process_signals(&mut self, pid: &ErlPid) -> bool {
+    pub(crate) fn drain_native_process_signals(&mut self, resident_pid: &DreamPid) -> bool {
+        let Some(pid_key) = self.local_pid_key(resident_pid) else {
+            return false;
+        };
+        let Some(resident_pid) = self.table.resident_pid(resident_pid) else {
+            return false;
+        };
+        let pid = &pid_key;
         let mut progressed = false;
         loop {
             // A socket can be handed to a Rust host, lifecycle-only process, or
@@ -1949,6 +2203,9 @@ impl ProcessKernel {
                     normal_kills,
                     ..
                 } => {
+                    if from.local_parts(self.table.identity_domain()).is_none() {
+                        continue;
+                    }
                     let cascade_reason = if reason.is_kill() && !link_exit {
                         ExitReason::Abnormal(Term::from(
                             self.atom_table.intern("killed").expect("atom capacity"),
@@ -1965,7 +2222,7 @@ impl ProcessKernel {
                             && self
                                 .table
                                 .get_mut(pid)
-                                .map(|process| !process.rare_mut().links.remove(from.inner()))
+                                .map(|process| !process.rare_mut().links.remove(&from))
                                 .unwrap_or(true)
                         {
                             continue;
@@ -1983,13 +2240,14 @@ impl ProcessKernel {
                         )
                     };
                     if died {
-                        if !cascade_reason.is_kill() && self.begin_hosted_exit(pid, &cascade_reason)
+                        if !cascade_reason.is_kill()
+                            && self.begin_hosted_exit(&resident_pid, &cascade_reason)
                         {
                             continue;
                         }
                         let reason_term = cascade_reason.term_clone(&self.atom_table);
-                        self.notify_rust_host_exit(pid, reason_term);
-                        self.exit_process(pid, cascade_reason);
+                        self.notify_rust_host_exit(&resident_pid, reason_term);
+                        self.exit_process(&resident_pid, cascade_reason);
                     }
                 }
                 Signal::PortExit { from, reason } => {
@@ -2011,19 +2269,19 @@ impl ProcessKernel {
                         }
                         self.table.trace_message_enqueued(pid, &message);
                     } else if !reason.is_normal() {
-                        if !reason.is_kill() && self.begin_hosted_exit(pid, &reason) {
+                        if !reason.is_kill() && self.begin_hosted_exit(&resident_pid, &reason) {
                             continue;
                         }
-                        self.notify_rust_host_exit(pid, reason_term);
-                        self.exit_process(pid, reason);
+                        self.notify_rust_host_exit(&resident_pid, reason_term);
+                        self.exit_process(&resident_pid, reason);
                     }
                 }
                 Signal::Monitor { ref_id, by } => {
+                    if by.local_parts(self.table.identity_domain()).is_none() {
+                        continue;
+                    }
                     if let Some(process) = self.table.get_mut(pid) {
-                        process
-                            .rare_mut()
-                            .monitors_in
-                            .insert(ref_id, by.inner().clone());
+                        process.rare_mut().monitors_in.insert(ref_id, by);
                     }
                 }
                 Signal::Demonitor { ref_id } => {
@@ -2034,12 +2292,17 @@ impl ProcessKernel {
                     }
                 }
                 Signal::Link { from } => {
+                    if from.local_parts(self.table.identity_domain()).is_none() {
+                        continue;
+                    }
                     if let Some(process) = self.table.get_mut(pid) {
-                        process.rare_mut().links.insert(from.inner().clone());
+                        process.rare_mut().links.insert(from);
                     }
                 }
                 Signal::Unlink { from, id } => {
-                    let from = from.into_inner();
+                    if from.local_parts(self.table.identity_domain()).is_none() {
+                        continue;
+                    }
                     let unlinking_back = self.table.get(pid).is_some_and(|process| {
                         process
                             .rare_opt()
@@ -2052,16 +2315,17 @@ impl ProcessKernel {
                     }
 
                     let ack = dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
-                        target: DreamPid::new(from.clone()),
-                        from: DreamPid::new(pid.clone()),
+                        target: from.clone(),
+                        from: resident_pid.clone(),
                         id,
                     };
                     if !self.table.home_is_local(&from) && self.table.try_route_cross_sched(ack) {
                         continue;
                     }
-                    let should_wake = if let Some(process) = self.table.get_mut(&from) {
+                    let from_key = from.clone();
+                    let should_wake = if let Some(process) = self.table.get_mut(&from_key) {
                         process.push_signal(Signal::UnlinkAck {
-                            from: DreamPid::new(pid.clone()),
+                            from: resident_pid.clone(),
                             id,
                         });
                         process.status == ProcessStatus::Waiting
@@ -2069,11 +2333,13 @@ impl ProcessKernel {
                         false
                     };
                     if should_wake {
-                        self.table.pending_wakeups.push(from);
+                        self.table.pending_wakeups.push(from.clone());
                     }
                 }
                 Signal::UnlinkAck { from, id } => {
-                    let from = from.into_inner();
+                    if from.local_parts(self.table.identity_domain()).is_none() {
+                        continue;
+                    }
                     if let Some(process) = self.table.get_mut(pid) {
                         let pending_id = process
                             .rare_opt()
@@ -2109,7 +2375,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     fn serve_taskless_system_task(
         &mut self,
-        pid: &ErlPid,
+        pid: &DreamPid,
         requester: DreamPid,
         request_id: Term,
         kind: SystemTaskKind,
@@ -2145,7 +2411,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     fn collect_taskless_process(
         &mut self,
-        pid: &ErlPid,
+        pid: &DreamPid,
         mode: dreamvm_process::GcRequest,
     ) -> Option<dreamvm_gc::GcStats> {
         let (process, pending_dist_roots) = self.table.get_mut_with_pending_dist_roots(pid);
@@ -2190,7 +2456,7 @@ impl ProcessKernel {
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
         mut observe: impl FnMut(&'static str, u32, Duration),
-    ) -> (bool, Vec<(ErlPid, ExitReason)>) {
+    ) -> (bool, Vec<(DreamPid, ExitReason)>) {
         let mut progressed = false;
         let mut fatal_exits = Vec::new();
         for host in &mut self.rust_hosts {
@@ -2208,16 +2474,19 @@ impl ProcessKernel {
             // own attribution boundary. This makes VM-scoped facilities such
             // as the Rust `log` bridge observe the host's pid instead of an
             // empty slot (or, worse, a pid left by unrelated work).
-            dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(
-                host.pid().clone(),
-            ));
+            let host_pid = self
+                .table
+                .get(host.pid())
+                .map(|process| process.pid.clone())
+                .expect("installed Rust host must have a resident process");
+            dreamvm_resources::async_bif::set_current_pid(host_pid.clone());
             let started = Instant::now();
             let outcome = host.drive(&mut self.table);
             dreamvm_resources::async_bif::clear_current_pid();
             progressed |= outcome.messages > 0;
             observe(host.type_name(), outcome.messages, started.elapsed());
             if let Some(reason) = outcome.fatal_exit {
-                fatal_exits.push((host.pid().clone(), reason));
+                fatal_exits.push((host_pid, reason));
             }
         }
         self.rust_hosts.retain(|host| !host.is_closed());
@@ -2236,9 +2505,13 @@ impl ProcessKernel {
         let pids: Vec<_> = self.fibers.keys().cloned().collect();
         let mut progressed = false;
         for pid in pids {
+            let Some(pid_key) = self.local_pid_key(&pid) else {
+                self.fibers.remove(&pid);
+                continue;
+            };
             if self
                 .table
-                .get(&pid)
+                .get(&pid_key)
                 .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
             {
                 continue;
@@ -2280,11 +2553,11 @@ impl ProcessKernel {
                         }
                         Desire::SelfPid => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::SelfPid(DreamPid::new(pid.clone()));
+                            fiber.resume = Resume::SelfPid(pid.clone());
                             NativeFiberPark::Ready
                         }
                         Desire::ArmPgMask => {
-                            if let Some(process) = self.table.get_mut(&pid) {
+                            if let Some(process) = self.table.get_mut(&pid_key) {
                                 process.flags.arm_kernel(dreamvm_process::KernelMask::PG);
                             }
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
@@ -2292,7 +2565,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::MonitorNodes => {
-                            if let Some(process) = self.table.get_mut(&pid) {
+                            if let Some(process) = self.table.get_mut(&pid_key) {
                                 process.flags.monitor_nodes_subscribe(
                                     dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
                                 );
@@ -2313,7 +2586,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Send { dest, msg } => {
-                            let _ = self.table.deliver_send(&pid, &dest, &msg, true);
+                            let _ = self.table.deliver_send(&pid_key, &dest, &msg, true);
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectDone;
                             NativeFiberPark::Ready
@@ -2324,12 +2597,14 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Link { target } => {
-                            let resume = if !self.table.is_local_node(target.node()) {
-                                Resume::EffectRemoteUnsupported
-                            } else if self.table.link(&pid, &target) {
-                                Resume::EffectDone
+                            let resume = if let Some(target) = self.local_pid_key(&target) {
+                                if self.table.link(&pid_key, &target) {
+                                    Resume::EffectDone
+                                } else {
+                                    Resume::EffectNoProcess
+                                }
                             } else {
-                                Resume::EffectNoProcess
+                                Resume::EffectRemoteUnsupported
                             };
                             self.fibers
                                 .get_mut(&pid)
@@ -2338,12 +2613,13 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Unlink { target } => {
-                            let resume = if !self.table.is_local_node(target.node()) {
-                                Resume::EffectRemoteUnsupported
-                            } else {
-                                let _ = self.table.unlink(&pid, &target);
-                                Resume::EffectDone
-                            };
+                            let resume =
+                                if target.local_parts(self.table.identity_domain()).is_some() {
+                                    let _ = self.table.unlink(&pid, &target);
+                                    Resume::EffectDone
+                                } else {
+                                    Resume::EffectRemoteUnsupported
+                                };
                             self.fibers
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
@@ -2351,28 +2627,23 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Exit { target, reason } => {
-                            let resume = if !self.table.is_local_node(target.node()) {
-                                Resume::EffectRemoteUnsupported
-                            } else {
-                                let target = self
-                                    .table
-                                    .canonical_local_pid(&target)
-                                    .expect("local node has a canonical pid")
-                                    .into_owned();
+                            let resume = if let Some(target_key) = self.local_pid_key(&target) {
                                 if self.table.is_alive(&target)
-                                    && let Some(process) = self.table.get_mut(&target)
+                                    && let Some(process) = self.table.get_mut(&target_key)
                                 {
                                     process.push_signal(Signal::Exit {
-                                        from: DreamPid::new(pid.clone()),
+                                        from: pid.clone(),
                                         reason: ExitReason::from_exit_term(reason),
                                         link_exit: false,
                                         normal_kills: pid == target,
                                         trace_token: None,
                                         priority: false,
                                     });
-                                    self.table.pending_wakeups.push(target);
+                                    self.table.pending_wakeups.push(target.clone());
                                 }
                                 Resume::EffectDone
+                            } else {
+                                Resume::EffectRemoteUnsupported
                             };
                             self.fibers
                                 .get_mut(&pid)
@@ -2381,14 +2652,20 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Monitor { target, ref_ } => {
-                            let resume = if !self.table.is_local_node(target.node()) {
-                                Resume::EffectRemoteUnsupported
-                            } else {
-                                if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
-                                    self.table.deliver_immediate_pid_down(&pid, &ref_, &target);
-                                }
-                                Resume::EffectDone
-                            };
+                            let resume =
+                                if target.local_parts(self.table.identity_domain()).is_some() {
+                                    if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
+                                        let target_key = target.clone();
+                                        self.table.deliver_immediate_pid_down(
+                                            &pid_key,
+                                            &ref_,
+                                            &target_key,
+                                        );
+                                    }
+                                    Resume::EffectDone
+                                } else {
+                                    Resume::EffectRemoteUnsupported
+                                };
                             self.fibers
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
@@ -2396,7 +2673,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Demonitor { ref_ } => {
-                            let target = self.table.get(&pid).and_then(|process| {
+                            let target = self.table.get(&pid_key).and_then(|process| {
                                 process
                                     .rare_opt()
                                     .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
@@ -2404,7 +2681,7 @@ impl ProcessKernel {
                             let active = target.is_some();
                             if let Some(target) = target {
                                 self.table
-                                    .demonitor(&pid, &target, &MonitorRef(ref_), false);
+                                    .demonitor(&pid_key, &target, &MonitorRef(ref_), false);
                             }
                             self.fibers
                                 .get_mut(&pid)
@@ -2470,7 +2747,8 @@ impl ProcessKernel {
         progressed
     }
 
-    fn resolve_fiber_wake(&mut self, pid: &ErlPid) -> Option<Option<Resume>> {
+    fn resolve_fiber_wake(&mut self, pid: &DreamPid) -> Option<Option<Resume>> {
+        let pid_key = self.local_pid_key(pid)?;
         let park = {
             let fiber = self.fibers.get_mut(pid)?;
             std::mem::replace(&mut fiber.park, NativeFiberPark::Ready)
@@ -2506,13 +2784,19 @@ impl ProcessKernel {
                 match self.resolve_fiber_ref_await(pid) {
                     Some(Resume::Message(message)) => {
                         let monitor_fired = is_gen_call_down(&message);
-                        self.table
-                            .demonitor(pid, &server, &MonitorRef(reply_ref), !monitor_fired);
+                        let server = self.local_pid_key(&server)?;
+                        self.table.demonitor(
+                            &pid_key,
+                            &server,
+                            &MonitorRef(reply_ref),
+                            !monitor_fired,
+                        );
                         Some(Some(gen_call_reply_outcome(message)))
                     }
                     Some(Resume::TimedOut) => {
+                        let server = self.local_pid_key(&server)?;
                         self.table
-                            .demonitor(pid, &server, &MonitorRef(reply_ref), true);
+                            .demonitor(&pid_key, &server, &MonitorRef(reply_ref), true);
                         Some(Some(Resume::TimedOut))
                     }
                     Some(other) => Some(Some(other)),
@@ -2536,8 +2820,10 @@ impl ProcessKernel {
             } => {
                 if deadline.is_some_and(|deadline| now >= deadline) {
                     for (index, reply_ref, server) in pending.drain(..) {
-                        self.table
-                            .demonitor(pid, &server, &MonitorRef(reply_ref), true);
+                        if let Some(server) = self.local_pid_key(&server) {
+                            self.table
+                                .demonitor(&pid_key, &server, &MonitorRef(reply_ref), true);
+                        }
                         timed_out.push(index);
                     }
                 }
@@ -2562,8 +2848,14 @@ impl ProcessKernel {
                                 server_down.push((index, OffHeapTerm::detach(&reason)));
                             }
                             MultiMatch::Reply(reply) => {
-                                self.table
-                                    .demonitor(pid, &server, &MonitorRef(reply_ref), true);
+                                if let Some(server) = self.local_pid_key(&server) {
+                                    self.table.demonitor(
+                                        &pid_key,
+                                        &server,
+                                        &MonitorRef(reply_ref),
+                                        true,
+                                    );
+                                }
                                 replies.push((index, OffHeapTerm::detach(&reply)));
                             }
                         }
@@ -2581,7 +2873,7 @@ impl ProcessKernel {
                             pid,
                             pending
                                 .iter()
-                                .map(|(_, reply_ref, _)| DreamRef::new(reply_ref.clone()))
+                                .map(|(_, reply_ref, _)| reply_ref.clone())
                                 .collect(),
                             None,
                         );
@@ -2604,7 +2896,7 @@ impl ProcessKernel {
         }
     }
 
-    fn restore_fiber_park(&mut self, pid: &ErlPid, park: NativeFiberPark) {
+    fn restore_fiber_park(&mut self, pid: &DreamPid, park: NativeFiberPark) {
         if let Some(fiber) = self.fibers.get_mut(pid) {
             fiber.park = park;
         }
@@ -2612,13 +2904,17 @@ impl ProcessKernel {
 
     fn install_fiber_ref_await(
         &mut self,
-        pid: &ErlPid,
+        pid: &DreamPid,
         refs: Vec<DreamRef>,
         deadline_ms: Option<u64>,
     ) {
+        let Some(pid_key) = self.local_pid_key(pid) else {
+            return;
+        };
         let deadline = deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms));
-        let timeout_ref = deadline.and_then(|deadline| self.table.arm_await_timeout(pid, deadline));
-        if let Some(process) = self.table.get_mut(pid) {
+        let timeout_ref =
+            deadline.and_then(|deadline| self.table.arm_await_timeout(&pid_key, deadline));
+        if let Some(process) = self.table.get_mut(&pid_key) {
             process.mailbox_await = Some(Box::new(MailboxAwaitState {
                 spec: MailboxAwait::new(refs, deadline_ms),
                 watermark: 0,
@@ -2629,8 +2925,9 @@ impl ProcessKernel {
         }
     }
 
-    fn resolve_fiber_ref_await(&mut self, pid: &ErlPid) -> Option<Resume> {
-        match self.table.get_mut(pid)?.resolve_mailbox_await() {
+    fn resolve_fiber_ref_await(&mut self, pid: &DreamPid) -> Option<Resume> {
+        let pid = self.local_pid_key(pid)?;
+        match self.table.get_mut(&pid)?.resolve_mailbox_await() {
             Some(MailboxAwaitResolution::Matched { reply, .. }) => {
                 Some(Resume::Message(unwrap_ok_reply(reply)))
             }
@@ -2641,7 +2938,7 @@ impl ProcessKernel {
 
     fn start_fiber_gen_call(
         &mut self,
-        caller: &ErlPid,
+        caller: &DreamPid,
         server: Term,
         request: Term,
         deadline_ms: Option<u64>,
@@ -2660,13 +2957,13 @@ impl ProcessKernel {
                 Resume::CallFailed(atom_term("noproc"));
             return NativeFiberPark::Ready;
         };
-        self.install_fiber_ref_await(caller, vec![DreamRef::new(reply_ref.clone())], deadline_ms);
+        self.install_fiber_ref_await(caller, vec![reply_ref.clone()], deadline_ms);
         NativeFiberPark::GenCall { reply_ref, server }
     }
 
     fn start_fiber_multi_call(
         &mut self,
-        caller: &ErlPid,
+        caller: &DreamPid,
         servers: Vec<Term>,
         request: Term,
         deadline_ms: Option<u64>,
@@ -2679,10 +2976,10 @@ impl ProcessKernel {
             let ReprView::Pid(server) = server.view() else {
                 continue;
             };
-            let server = server.inner().clone();
+            let server = server.clone();
             let index = input_servers.len();
             input_servers.push(server.clone());
-            if !self.table.is_local_node(server.node()) {
+            if server.local_parts(self.table.identity_domain()).is_none() {
                 unroutable.push(index);
                 continue;
             }
@@ -2696,7 +2993,7 @@ impl ProcessKernel {
                 caller,
                 pending
                     .iter()
-                    .map(|(_, reply_ref, _)| DreamRef::new(reply_ref.clone()))
+                    .map(|(_, reply_ref, _)| reply_ref.clone())
                     .collect(),
                 None,
             );
@@ -2712,10 +3009,10 @@ impl ProcessKernel {
         }
     }
 
-    fn resolve_fiber_dest(&self, destination: &Term) -> Option<ErlPid> {
+    fn resolve_fiber_dest(&self, destination: &Term) -> Option<DreamPid> {
         match destination.view() {
-            ReprView::Pid(pid) if self.table.is_local_node(pid.inner().node()) => {
-                Some(pid.inner().clone())
+            ReprView::Pid(pid) if pid.local_parts(self.table.identity_domain()).is_some() => {
+                Some(pid.clone())
             }
             ReprView::Atom(atom) => {
                 match self
@@ -2746,7 +3043,7 @@ impl ProcessKernel {
 
     fn fiber_dest_is_remote(&self, destination: &Term) -> bool {
         match destination.view() {
-            ReprView::Pid(pid) => !self.table.is_local_node(pid.inner().node()),
+            ReprView::Pid(pid) => pid.local_parts(self.table.identity_domain()).is_none(),
             ReprView::Tuple(fields) if fields.len() == 2 => {
                 matches!(fields[1].view(), ReprView::Atom(node) if !self.table.is_local_node(node.atom()))
             }
@@ -2756,21 +3053,26 @@ impl ProcessKernel {
 
     fn wire_out_gen_call(
         &mut self,
-        caller: &ErlPid,
-        server: &ErlPid,
+        caller: &DreamPid,
+        server: &DreamPid,
         request: Term,
-    ) -> Option<ErlRef> {
+    ) -> Option<DreamRef> {
+        caller.local_parts(self.table.identity_domain())?;
+        let server_key = self.local_pid_key(server)?;
         let counter = dreamvm_term::next_ref_counter();
         let words = dreamvm_term::ref_counter_words(counter);
-        let reply_ref = ErlRef::new(self.table.local_node().clone(), 0, &words)
+        let reply_ref = self
+            .table
+            .identity_domain()
+            .mint_ref(words)
             .expect("fresh monitor ref uses valid words");
         self.table.monitor(caller, server, reply_ref.clone())?;
         let from = Term::tuple2(
-            Term::pid(DreamPid::new(caller.clone())),
-            Term::reference(DreamRef::new(reply_ref.clone())),
+            Term::pid(caller.clone()),
+            Term::reference(reply_ref.clone()),
         );
         let envelope = Term::tuple3(atom_term("$gen_call"), from, request);
-        self.table.send(server, envelope);
+        self.table.send(&server_key, envelope);
         Some(reply_ref)
     }
 }
@@ -2814,7 +3116,7 @@ enum MultiMatch {
     Down(Term),
 }
 
-fn split_gen_call_match(message: &Term) -> Option<(ErlRef, MultiMatch)> {
+fn split_gen_call_match(message: &Term) -> Option<(DreamRef, MultiMatch)> {
     let ReprView::Tuple(elements) = message.view() else {
         return None;
     };
@@ -2822,24 +3124,18 @@ fn split_gen_call_match(message: &Term) -> Option<(ErlRef, MultiMatch)> {
         && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
         && let ReprView::Ref(reply_ref) = elements[1].view()
     {
-        return Some((
-            reply_ref.inner().clone(),
-            MultiMatch::Down(elements[4].clone()),
-        ));
+        return Some((reply_ref.clone(), MultiMatch::Down(elements[4].clone())));
     }
     if elements.len() == 2
         && let ReprView::Ref(reply_ref) = elements[0].view()
     {
-        return Some((
-            reply_ref.inner().clone(),
-            MultiMatch::Reply(elements[1].clone()),
-        ));
+        return Some((reply_ref.clone(), MultiMatch::Reply(elements[1].clone())));
     }
     None
 }
 
 fn build_multi_call_done(
-    servers: Vec<ErlPid>,
+    servers: Vec<DreamPid>,
     replies: Vec<(usize, OffHeapTerm)>,
     server_down: Vec<(usize, OffHeapTerm)>,
     unroutable: Vec<usize>,
@@ -2868,7 +3164,7 @@ fn build_multi_call_done(
             .zip(completions)
             .map(|(pid, completion)| {
                 (
-                    DreamPid::new(pid),
+                    pid,
                     completion.expect("every fiber multi-call slot must complete"),
                 )
             })
@@ -2937,11 +3233,7 @@ mod tests {
         let assigned = erly_symbols::NodeName::parse("embedded@host").unwrap();
         let creation = 17;
 
-        assert!(
-            before
-                .vm_identity_domain()
-                .same_vm(kernel.reply_scope().domain())
-        );
+        assert!(kernel.reply_scope().belongs_to(before.vm_identity_domain()));
         let incarnation = kernel
             .table
             .identity_domain()
@@ -2973,7 +3265,7 @@ mod tests {
             "a handle created before activation observes the same complete snapshot"
         );
         assert_eq!(before.node().as_str(), "nonode@nohost");
-        assert_eq!(before.mint_alias().node().as_str(), "nonode@nohost");
+        assert_eq!(before.mint_alias().node_atom().as_str(), assigned.as_str());
     }
 
     #[test]
@@ -3079,7 +3371,8 @@ mod tests {
     #[test]
     fn native_fiber_multi_call_reports_remote_pid_as_unroutable() {
         let mut kernel = ProcessKernel::new();
-        let remote = ErlPid::new(erly_symbols::Atom::known("peer@host"), 1, 0, 1);
+        let remote =
+            DreamPid::external(ErlPid::new(erly_symbols::Atom::known("peer@host"), 1, 0, 1));
         let expected = remote.clone();
         let completed = Arc::new(AtomicBool::new(false));
         let completed_in_body = Arc::clone(&completed);
@@ -3192,12 +3485,19 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let observer = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
-        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[1])
+        let monitor_ref = kernel
+            .table
+            .identity_domain()
+            .mint_ref([1, 0, 0])
             .expect("valid local monitor reference");
         let monitor = kernel
             .table
             .monitor(&observer, &target, monitor_ref.clone())
             .expect("both processes are alive");
+        let target_pid = kernel
+            .table
+            .resident_pid(&target)
+            .expect("target remains resident");
 
         assert!(kernel.table.demonitor(&observer, &target, &monitor, false));
         kernel
@@ -3206,7 +3506,7 @@ mod tests {
             .expect("observer is alive")
             .push_signal(Signal::Down {
                 ref_id: monitor_ref,
-                object: MonitorObject::Pid(DreamPid::new(target)),
+                object: MonitorObject::Pid(target_pid),
                 reason: Term::atom(erly_symbols::Atom::known("normal")),
             });
 
@@ -3227,13 +3527,21 @@ mod tests {
     fn deferred_dead_monitor_has_no_down_until_commit() {
         let mut kernel = ProcessKernel::new();
         let observer = kernel.table.spawn(SpawnOpts::default());
-        let dead_target = ErlPid::new(kernel.table.local_node().clone(), 99, 0, 0);
-        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[3, 0, 0])
+        let observer_pid = kernel.table.resident_pid(&observer).expect("live observer");
+        let dead_target = kernel
+            .table
+            .identity_domain()
+            .mint_pid(99, 0)
+            .expect("valid absent local pid");
+        let monitor_ref = kernel
+            .table
+            .identity_domain()
+            .mint_ref([3, 0, 0])
             .expect("valid local monitor reference");
         let (ack, ack_rx) = ProcessEffectAck::channel();
 
         kernel.apply_host_op(HostOp::Monitor {
-            from: observer.clone(),
+            from: observer_pid.clone(),
             target: HostMonitorTarget::Pid(dead_target.clone()),
             ref_: monitor_ref.clone(),
             deferred: true,
@@ -3253,7 +3561,7 @@ mod tests {
         );
 
         kernel.apply_host_op(HostOp::CommitMonitor {
-            from: observer.clone(),
+            from: observer_pid,
             target: HostMonitorTarget::Pid(dead_target),
             ref_: monitor_ref,
         });
@@ -3274,11 +3582,13 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let source = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
+        let source_pid = kernel.table.resident_pid(&source).expect("live source");
+        let target_pid = kernel.table.resident_pid(&target).expect("live target");
         let (ack, rx) = ProcessEffectAck::channel();
 
         kernel.apply_host_op(HostOp::Link {
-            from: source.clone(),
-            to: target.clone(),
+            from: source_pid.clone(),
+            to: target_pid.clone(),
             deferred: true,
             ack: Some(ack),
         });
@@ -3300,8 +3610,8 @@ mod tests {
             ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
         );
         kernel.apply_host_op(HostOp::CommitLink {
-            from: source.clone(),
-            to: target.clone(),
+            from: source_pid,
+            to: target_pid,
         });
 
         let source_process = kernel.table.get(&source).expect("source remains alive");
@@ -3317,7 +3627,7 @@ mod tests {
                 reason: ExitReason::Abnormal(reason),
                 link_exit: true,
                 ..
-            }) if from.inner() == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
+            }) if from == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
         ));
     }
 
@@ -3326,11 +3636,13 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let source = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
+        let source_pid = kernel.table.resident_pid(&source).expect("live source");
+        let target_pid = kernel.table.resident_pid(&target).expect("live target");
         let (ack, rx) = ProcessEffectAck::channel();
 
         kernel.apply_host_op(HostOp::Link {
-            from: source.clone(),
-            to: target.clone(),
+            from: source_pid.clone(),
+            to: target_pid.clone(),
             deferred: true,
             ack: Some(ack),
         });
@@ -3339,8 +3651,8 @@ mod tests {
             Ok(ProcessEffectOutcome::LinkPrepared { commit: true })
         );
         kernel.apply_host_op(HostOp::Exit {
-            from: source.clone(),
-            to: target.clone(),
+            from: source_pid.clone(),
+            to: target_pid.clone(),
             reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
             ack: None,
         });
@@ -3351,8 +3663,8 @@ mod tests {
         assert!(!kernel.table.is_alive_observed(&target));
 
         kernel.apply_host_op(HostOp::CommitLink {
-            from: source.clone(),
-            to: target.clone(),
+            from: source_pid,
+            to: target_pid,
         });
 
         let source_process = kernel.table.get(&source).expect("source remains alive");
@@ -3363,7 +3675,7 @@ mod tests {
                 reason: ExitReason::Abnormal(reason),
                 link_exit: true,
                 ..
-            }) if from.inner() == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
+            }) if from == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
         ));
         assert!(
             kernel
@@ -3379,11 +3691,16 @@ mod tests {
     fn deferred_link_rejects_a_target_dead_at_prepare() {
         let mut kernel = ProcessKernel::new();
         let source = kernel.table.spawn(SpawnOpts::default());
-        let target = ErlPid::new(kernel.table.local_node().clone(), 99, 0, 0);
+        let source_pid = kernel.table.resident_pid(&source).expect("live source");
+        let target = kernel
+            .table
+            .identity_domain()
+            .mint_pid(99, 0)
+            .expect("valid absent local pid");
         let (ack, rx) = ProcessEffectAck::channel();
 
         kernel.apply_host_op(HostOp::Link {
-            from: source,
+            from: source_pid,
             to: target,
             deferred: true,
             ack: Some(ack),
@@ -3399,10 +3716,12 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let source = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
+        let source_pid = kernel.table.resident_pid(&source).expect("live source");
+        let target_pid = kernel.table.resident_pid(&target).expect("live target");
 
         kernel.apply_host_op(HostOp::Exit {
-            from: source.clone(),
-            to: target.clone(),
+            from: source_pid.clone(),
+            to: target_pid.clone(),
             reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
             ack: None,
         });
@@ -3414,8 +3733,8 @@ mod tests {
 
         let (ack, rx) = ProcessEffectAck::channel();
         kernel.apply_host_op(HostOp::Link {
-            from: source,
-            to: target,
+            from: source_pid,
+            to: target_pid,
             deferred: true,
             ack: Some(ack),
         });
@@ -3430,6 +3749,8 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let source = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
+        let source_pid = kernel.table.resident_pid(&source).expect("live source");
+        let target_pid = kernel.table.resident_pid(&target).expect("live target");
         kernel.table.exit_process(
             &source,
             ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("shutdown"))),
@@ -3437,8 +3758,8 @@ mod tests {
         assert!(!kernel.table.is_alive(&source));
 
         kernel.apply_host_op(HostOp::Exit {
-            from: source,
-            to: target.clone(),
+            from: source_pid,
+            to: target_pid,
             reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("cleanup"))),
             ack: None,
         });
@@ -3456,12 +3777,19 @@ mod tests {
         let observer = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
         let queued_link_source = kernel.table.spawn(SpawnOpts::default());
-        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[2])
+        let monitor_ref = kernel
+            .table
+            .identity_domain()
+            .mint_ref([2, 0, 0])
             .expect("valid local monitor reference");
         kernel
             .table
             .monitor(&observer, &target, monitor_ref)
             .expect("both processes are alive");
+        let queued_link_source_pid = kernel
+            .table
+            .resident_pid(&queued_link_source)
+            .expect("queued link source remains resident");
         kernel
             .table
             .get_mut(&target)
@@ -3471,7 +3799,7 @@ mod tests {
                 // Exit cleanup resolves this not-yet-established link with an
                 // earlier `noproc` signal to its source; the observer should
                 // receive only the overflow `DOWN` this test is asserting.
-                from: DreamPid::new(queued_link_source),
+                from: queued_link_source_pid,
             });
 
         assert!(kernel.enforce_pending_limits());
@@ -3557,12 +3885,16 @@ mod tests {
             .rare_mut()
             .links_unlinking
             .insert(target.clone(), unlink_id);
+        let observer_pid = kernel
+            .table
+            .resident_pid(&observer)
+            .expect("observer remains resident");
         kernel
             .table
             .get_mut(&target)
             .expect("target is alive")
             .push_signal(Signal::Unlink {
-                from: DreamPid::new(observer.clone()),
+                from: observer_pid,
                 id: unlink_id,
             });
 
@@ -3594,17 +3926,23 @@ mod tests {
     fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
         let mut kernel = ProcessKernel::new();
         let pid = kernel.table.spawn(SpawnOpts::default());
+        let resident = kernel
+            .table
+            .get(&pid)
+            .expect("spawned worker must remain resident")
+            .pid
+            .clone();
         let name = erly_symbols::Atom::known("worker");
         kernel
             .table
-            .register_name(AtomIndex::pack(name.clone(), 17, 0), pid.clone())
+            .register_name(AtomIndex::pack(name.clone(), 17, 0), resident.clone())
             .expect("register worker");
         let destination = Term::tuple2(
             Term::atom(name),
             Term::atom(kernel.table.local_node().clone()),
         );
 
-        assert_eq!(kernel.resolve_fiber_dest(&destination), Some(pid));
+        assert_eq!(kernel.resolve_fiber_dest(&destination), Some(resident));
     }
 
     #[test]
@@ -3623,13 +3961,22 @@ mod tests {
     fn native_process_kernel_rejects_remote_lifecycle_effects() {
         let mut kernel = ProcessKernel::new();
         let from = kernel.table.spawn(SpawnOpts::default());
-        let remote = ErlPid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+        let from_pid = kernel.table.get(&from).expect("live source").pid.clone();
+        let remote = DreamPid::external(ErlPid::new(
+            erly_symbols::Atom::known("peer@host"),
+            42,
+            0,
+            1,
+        ));
 
         let (monitor_ack, monitor_rx) = ProcessEffectAck::channel();
-        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[1, 0, 0])
+        let monitor_ref = kernel
+            .table
+            .identity_domain()
+            .mint_ref([1, 0, 0])
             .expect("valid monitor ref");
         kernel.apply_host_op(HostOp::Monitor {
-            from: from.clone(),
+            from: from_pid.clone(),
             target: HostMonitorTarget::Pid(remote.clone()),
             ref_: monitor_ref,
             deferred: false,
@@ -3642,7 +3989,7 @@ mod tests {
 
         let (link_ack, link_rx) = ProcessEffectAck::channel();
         kernel.apply_host_op(HostOp::Link {
-            from,
+            from: from_pid,
             to: remote,
             deferred: false,
             ack: Some(link_ack),
@@ -3650,6 +3997,59 @@ mod tests {
         assert_eq!(
             link_rx.blocking_recv().expect("link ack"),
             Err(ProcessEffectError::RemoteUnsupported)
+        );
+    }
+
+    #[test]
+    fn query_authority_rejects_foreign_domain_pid_with_matching_wire_fields() {
+        let mut kernel = ProcessKernel::new();
+        let local_key = kernel.table.spawn(SpawnOpts::default());
+        let local_pid = kernel
+            .table
+            .get(&local_key)
+            .expect("spawned process remains resident")
+            .pid
+            .clone();
+        let foreign_domain = dreamvm_term::VmIdentityDomain::new();
+        let foreign_pid = foreign_domain
+            .mint_pid(local_pid.id(), local_pid.serial())
+            .expect("matching visible pid fields remain valid in a foreign domain");
+        assert!(
+            foreign_pid
+                .local_parts(kernel.table.identity_domain())
+                .is_none(),
+            "matching wire fields do not confer this kernel's authority"
+        );
+
+        let query_tx = kernel.substrate_query_sender();
+        let (canonical_tx, canonical_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::CanonicalLocalPid {
+                pid: foreign_pid.clone(),
+                reply: canonical_tx,
+            })
+            .expect("query lane remains open");
+        let (kill_tx, kill_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::KillProcess {
+                pid: foreign_pid,
+                reply: kill_tx,
+            })
+            .expect("query lane remains open");
+
+        assert!(kernel.drain_queries());
+        assert_eq!(
+            canonical_rx.recv().expect("canonical query replies"),
+            None,
+            "a foreign-domain wrapper cannot be canonicalized as local"
+        );
+        assert!(
+            !kill_rx.recv().expect("kill query replies"),
+            "a foreign-domain wrapper cannot kill the matching local process"
+        );
+        assert!(
+            kernel.table.is_alive(&local_key),
+            "the local process survives the rejected foreign-domain query"
         );
     }
 }
@@ -3663,7 +4063,7 @@ pub type Scheduler = ProcessKernel;
 pub mod fiber {
     use dreamvm_fiber::FiberFuture;
     use dreamvm_process::SpawnOpts;
-    use erly_symbols::Pid;
+    use dreamvm_term::Pid;
 
     use super::ProcessKernel;
 

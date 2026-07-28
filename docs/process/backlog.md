@@ -53,6 +53,17 @@ ADR 0029 owns the architecture. Task guides live in
   timers, calls, replies, and eval behind scheduler-owned effects. Audit new
   native APIs for scheduler state leaking into host tasks. In-process shutdown
   deadlines remain cooperative; hard preemption requires a process boundary.
+- **Retire classic-socket test fallbacks.** Make `InetMonitorRegistry`
+  construction require the VM's explicit `VmIdentityDomain`, capture that
+  registry on TCP/UDP resources so every synchronous and worker-side teardown
+  reports through the originating VM, then remove its standalone thread-local
+  fallback. Migrate direct inet tests to install the explicit registry. In the
+  same coordinated slice, migrate remaining direct inet/SSL/file tests off
+  `socket_delivery::fallback_registry` and make contextless registration fail
+  closed. The socket-delivery fallback cannot currently acquire production
+  authority—it rejects production, external, and foreign pids—and active
+  readers already capture their sender and waker, so this is surface cleanup,
+  not an active privilege leak.
 - **Resource budgets.** Design Rust-owned memory and scheduling limits only
   after process homes have real attribution and preemption semantics. BEAM heap
   size and reductions do not account for Tokio tasks or OS threads, and an
@@ -203,25 +214,17 @@ alone.
   ADR 0028. The intended users include ETF, jiffy, message copy,
   `binary_to_term`, and other term-building BIFs. `OwnedTerm` and detached,
   `Send` ownership remain constraints.
-- **Internal/external identity provenance.** Implement ADR 0040 before
-  `LOCAL_EXT` or removal of the current distribution/BIF identity rewrites.
-  Keep canonical pid, port, and reference values in `erly-symbols`; carry
-  Internal versus External representation in the DREAM wrappers through one
-  VM-lifetime `VmIdentityDomain`. Raw codecs decode External, VM-bound decode
-  internalizes only a source-erased exact current node-name/creation match,
-  local minting is explicitly Internal, and known-source cross-VM ingress
-  externalizes without reclassification even on an exact visible match. Route
-  local process, port, monitor, timer, alias, and scheduler work before
-  canonical projection. Evolve the existing `LocalPidDomain` rather than
-  adding a second token, and back `ReplyScope`, `LiveNodeIdentity`, and
-  `VmScopeId` with that same domain; add OTP-style live-creation collision
-  leases and explicit terminal-domain behavior. Preserve
-  representation-independent BEAM Eq/Ord/Hash, the one-word `Term`, the
-  boxed-payload size guard, and same-domain hot paths. Differential-probe
-  mutable identity keys in flat maps, ETS,
-  registries, and Mnesia before choosing policy; do not silently repair OTP.
-  Delete node-name heuristics only after every mint/decode/encode/ingress site
-  and the multi-VM differential matrix are migrated.
+- **Internal/external identity terminal evidence.** ADR 0040's wrapper
+  foundation is complete: local identities retain one VM-lifetime
+  `VmIdentityDomain`, raw codecs produce External wrappers, VM-bound decode
+  internalizes only a source-erased exact-current match, and known-source
+  cross-VM ingress remains External. Runtime routing uses wrappers or validated
+  local keys before canonical projection, and the former distribution/BIF
+  rewrite walks are gone. Finish the still-open connection-scoped retained
+  state and terminal/multi-VM differential matrix. Differential-probe mutable
+  identity keys in flat maps, ETS, registries, and Mnesia before choosing
+  collection policy; preserve representation-independent BEAM Eq/Ord/Hash,
+  the one-word `Term`, boxed-payload size guard, and same-domain hot paths.
 - **Core local ETF.** Implement OTP `LOCAL_EXT` and
   `term_to_binary(Term, [local])` as a VM-identity-aware format: validate its
   block hash and reconstruct the compressed node/creation representation for

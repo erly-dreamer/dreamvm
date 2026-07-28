@@ -86,11 +86,11 @@ use dreamvm_bif_erlang::PROCESS_BIF_REGISTRY;
 use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{
-    ExitReason, MonitorObject, MonitorRef, PendingDistMonitor, PidGenerator, ProcessTable,
+    DistMonitorTarget, ExitReason, MonitorObject, MonitorRef, PendingDistMonitor, ProcessTable,
     SpawnOpts, signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
-use dreamvm_term::{Pid as DvmPid, ReprView, Term};
+use dreamvm_term::{Pid as DvmPid, Ref as DvmRef, ReprView, Term};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
@@ -119,26 +119,23 @@ struct MonitorNode {
 impl MonitorNode {
     /// Build a mutual-TLS `DreamNode` registered with the private EPMD.
     ///
-    /// The `ProcessTable` is created with a `PidGenerator` keyed on `name` so
-    /// that pids spawned here have the same node atom the dist substrate uses
-    /// to resolve the local watcher/target in wire-level monitor messages
-    /// (DOP_MONITOR_P_EXIT carries the pid back with the registered node name;
-    /// a `ProcessTable` with `nonode@nohost` pids would fail the lookup).
+    /// The node and process table share one `VmIdentityDomain`, so spawned pids
+    /// retain local provenance while `DOP_MONITOR_P_EXIT` projects and
+    /// reclassifies the registered wire identity at the distribution boundary.
     async fn start(name: &str, epmd_addr: SocketAddr, cert: &Path, key: &Path, ca: &Path) -> Self {
         let atoms = Arc::new(AtomTable::default());
-        let node_atom: Atom = name.parse().expect("valid node name atom");
-        let pid_gen = PidGenerator::new(node_atom);
-        let proc_table = ProcessTable::with_pid_gen(pid_gen, Arc::clone(&atoms));
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = node_name(name);
         let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
             .expect("valid node name")
             .with_visibility(true)
             .with_tls(tls);
+        let identity_domain = node.identity_domain().clone();
+        let proc_table = ProcessTable::new_in_domain(Arc::clone(&atoms), identity_domain.clone());
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("monitor node must listen + register with EPMD");
-        let (dist_tx, dist_rx) = DistInbox::new();
+        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
         Self {
             node,
             proc_table,
@@ -150,7 +147,7 @@ impl MonitorNode {
     }
 
     /// Spawn a local process and return its pid.
-    fn spawn(&mut self) -> ErlPid {
+    fn spawn(&mut self) -> DvmPid {
         self.proc_table.spawn(SpawnOpts::default())
     }
 
@@ -175,7 +172,7 @@ impl MonitorNode {
     /// Drain the process's signal queue, returning the first `Signal::Down`
     /// found (if any). Called after `poll_all` has routed the incoming dist
     /// message to the watcher's signal queue.
-    fn take_down_signal(&mut self, pid: &ErlPid) -> Option<Signal> {
+    fn take_down_signal(&mut self, pid: &DvmPid) -> Option<Signal> {
         let proc = self.proc_table.get_mut(pid)?;
         while let Some(sig) = proc.next_signal() {
             if matches!(sig, Signal::Down { .. }) {
@@ -190,7 +187,7 @@ impl MonitorNode {
     /// present before the flush and gone after. In that test the watcher's only
     /// pending signal is the single inbound DOWN, so the count is a faithful
     /// proxy for "is the cross-node DOWN still queued?".
-    fn pending_signal_count(&self, pid: &ErlPid) -> usize {
+    fn pending_signal_count(&self, pid: &DvmPid) -> usize {
         self.proc_table
             .get(pid)
             .map(|proc| proc.inbox.signal_len())
@@ -200,11 +197,24 @@ impl MonitorNode {
     /// Apply every decoded distribution event and complete the second phase of
     /// inbound registered-name monitor setup.
     fn apply_received(&mut self) {
-        let outcome =
-            apply_events_to_table(self.dist_rx.drain(), &mut self.proc_table, &self.atoms);
-        for (peer_node, ref_, target) in outcome.name_monitor_binds {
-            self.node
-                .bind_inbound_name_monitor(&node_name(&peer_node), &ref_, target);
+        for event in self.dist_rx.drain() {
+            let name_monitor_peer = match &event {
+                DistEvent::MonitorPName { peer_node, .. } => Some(peer_node.clone()),
+                _ => None,
+            };
+            let outcome = apply_events_to_table(vec![event], &mut self.proc_table, &self.atoms);
+            for (ref_, target) in outcome.name_monitor_binds {
+                let peer_node = name_monitor_peer
+                    .as_ref()
+                    .expect("only a named monitor event produces a name-monitor bind");
+                let ref_ = self
+                    .node
+                    .identity_domain()
+                    .classify_ref(ref_, None)
+                    .expect("the peer monitor reference has a valid external identity");
+                self.node
+                    .bind_inbound_name_monitor(peer_node, &ref_, target);
+            }
         }
     }
 
@@ -255,12 +265,12 @@ async fn link(dialer: &mut MonitorNode, target: &mut MonitorNode) {
     );
 }
 
-/// Build an `erly_symbols::Ref` suitable for use as a monitor reference in
-/// tests.  The node atom uses the local node's name so the ref is valid on
-/// the issuing node; `serial` must be unique per test to avoid collisions.
-fn make_ref(node_name: &str, serial: u32) -> erly_symbols::Ref {
-    let na: Atom = node_name.parse().expect("valid node name atom");
-    erly_symbols::Ref::new(na, 0, &[serial]).expect("valid ref")
+/// Mint a monitor reference in the issuing node's exact identity domain.
+fn make_ref(node: &MonitorNode, serial: u32) -> DvmRef {
+    node.proc_table
+        .identity_domain()
+        .mint_ref([serial, 0, 0])
+        .expect("valid monitor ref")
 }
 
 /// Record the origin half of a registered-name monitor and put its MONITOR_P
@@ -268,14 +278,17 @@ fn make_ref(node_name: &str, serial: u32) -> erly_symbols::Ref {
 async fn send_name_monitor(
     origin: &mut MonitorNode,
     remote_node: &str,
-    watcher: &ErlPid,
+    watcher: &DvmPid,
     name: &str,
-    ref_: erly_symbols::Ref,
-) -> ErlPid {
+    ref_: DvmRef,
+) {
     let remote_atom: Atom = remote_node.parse().expect("valid remote node atom");
-    let remote_node_name = node_name(remote_node);
     let watched_name: Atom = name.parse().expect("valid registered name atom");
-    let placeholder = ErlPid::new(remote_atom, 0, 0, 0);
+    let remote_creation = origin
+        .node
+        .peer_creation(&node_name(remote_node))
+        .expect("named monitor peer is connected");
+    let placeholder = DvmPid::external(ErlPid::new(remote_atom.clone(), 0, 0, remote_creation));
     let name_idx = origin.atoms.intern(name).expect("intern monitor name");
     let node_idx = origin
         .atoms
@@ -293,18 +306,18 @@ async fn send_name_monitor(
     assert!(
         origin
             .node
-            .send_monitor_p_named(
-                &remote_node_name,
+            .send_monitor_p(
                 watcher,
-                &placeholder,
+                &DistMonitorTarget::Name {
+                    node: remote_atom,
+                    name: watched_name,
+                },
                 ref_,
-                Some(&watched_name),
             )
             .await
             .expect("name MONITOR_P send must succeed"),
         "peer must be connected"
     );
-    placeholder
 }
 
 fn assert_name_object(node: &MonitorNode, object: &MonitorObject, name: &str, peer: &str) {
@@ -359,13 +372,17 @@ async fn remote_process_exit_delivers_down() {
     let watcher = n1.spawn();
 
     // Mint a monitor reference (what erlang:monitor/2 would produce).
-    let ref_ = make_ref(NODE_NAMES[0], 1);
+    let ref_ = make_ref(&n1, 1);
 
     // Leg 1: record the outbound monitor on n1's pool entry for n2.
     // This is what `flush_pending_dist_monitors` calls in the daemon run-loop.
     let sent = n1
         .node
-        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
+        .send_monitor_p(
+            &watcher,
+            &DistMonitorTarget::Pid(target.clone()),
+            ref_.clone(),
+        )
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -457,12 +474,16 @@ async fn demonitor_with_flush_suppresses_down() {
 
     let target = n2.spawn();
     let watcher = n1.spawn();
-    let ref_ = make_ref(NODE_NAMES[0], 2);
+    let ref_ = make_ref(&n1, 2);
 
     // Set up the monitor.
     let sent = n1
         .node
-        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
+        .send_monitor_p(
+            &watcher,
+            &DistMonitorTarget::Pid(target.clone()),
+            ref_.clone(),
+        )
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -481,7 +502,7 @@ async fn demonitor_with_flush_suppresses_down() {
     // This sends DOP_DEMONITOR_P to n2 and removes the local_monitors entry on n1.
     let cancelled = n1
         .node
-        .send_demonitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, &ref_)
+        .send_demonitor_p(&watcher, &target, &ref_)
         .await
         .expect("send_demonitor_p must not error");
     assert!(
@@ -598,7 +619,7 @@ async fn demonitor_flush_scrubs_already_delivered_remote_down() {
 
     let target = n2.spawn();
     let watcher = n1.spawn();
-    let ref_ = make_ref(NODE_NAMES[0], 3);
+    let ref_ = make_ref(&n1, 3);
 
     // Leg 1: record the outbound monitor on n1's pool entry for n2, AND record
     // the watcher's `monitors_out[ref] = target` mapping -- exactly what the
@@ -608,7 +629,11 @@ async fn demonitor_flush_scrubs_already_delivered_remote_down() {
     // so without this mapping the dead-target scrub arm would never run.
     let sent = n1
         .node
-        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
+        .send_monitor_p(
+            &watcher,
+            &DistMonitorTarget::Pid(target.clone()),
+            ref_.clone(),
+        )
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -738,14 +763,18 @@ async fn nodedown_delivers_noconnection_down() {
     // we just need its pid as the monitor target).
     let target = n2.spawn();
     let watcher = n1.spawn();
-    let ref_ = make_ref(NODE_NAMES[0], 3);
+    let ref_ = make_ref(&n1, 3);
 
     // Record the local-origin monitor on n1. Use `send_monitor_p` so the entry
     // is also committed into the peer connection's `local_monitors` table (the
     // `nodedown_fanout` path reads it from there).
     let sent = n1
         .node
-        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
+        .send_monitor_p(
+            &watcher,
+            &DistMonitorTarget::Pid(target.clone()),
+            ref_.clone(),
+        )
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -819,7 +848,7 @@ async fn nodedown_delivers_noconnection_down() {
 ///    same table the interpreter uses) and called with the remote-pid
 ///    target term.
 /// 2. The BIF must:
-///    a. Recognise the target as remote (`target.node() != local_node()`).
+///    a. Recognise the target as remote (`target.node_atom() != local_node()`).
 ///    b. Push one `PendingDistMonitor` onto `ProcessTable::pending_dist_monitors`.
 ///    c. Record the ref in the watcher's `monitors_out`.
 ///    d. Return a `Term::Ref`.
@@ -854,8 +883,8 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     link(&mut n1, &mut n2).await;
 
     // Spawn the target on n2, the watcher on n1.
-    let target: ErlPid = n2.spawn();
-    let watcher: ErlPid = n1.spawn();
+    let target = n2.spawn();
+    let watcher = n1.spawn();
 
     // -----------------------------------------------------------------------
     // Step 1: Drive the BIF surface.
@@ -875,7 +904,7 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     // Build the caller handle (the `wants_process = true` convention: first
     // argument to the shim is a `&dreamvm_term::Pid` wrapping the caller's
     // erly_symbols::Pid).
-    let caller_dvm = DvmPid::new(watcher.clone());
+    let caller_dvm = watcher.clone();
 
     // Mark the VM as distributed. `erlang:monitor(process, RemotePid)` runs the
     // OTP `erts_dsig_prepare` NOT_ALIVE gate: on a non-distributed node it raises
@@ -891,7 +920,7 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     // Build the two BIF arguments: `process` atom + remote-pid term.
     let process_atom =
         Term::atom(Atom::from_utf8(b"process").expect("'process' is a valid BEAM atom"));
-    let target_term = Term::from(DvmPid::new(target.clone()));
+    let target_term = Term::from(target.clone());
     let args = [process_atom, target_term];
 
     // Call the BIF.  A `ProcessBifFn` is `fn(&Pid, &[Term], &mut ProcessTable)
@@ -922,7 +951,7 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     let ReprView::Ref(dvm_ref) = bif_result.view() else {
         panic!("erlang:monitor/2 must return a Ref; got {:?}", bif_result);
     };
-    let monitor_ref = dvm_ref.inner().clone();
+    let monitor_ref = dvm_ref.clone();
 
     // -----------------------------------------------------------------------
     // Step 2: Verify BIF side-effects on the ProcessTable.
@@ -951,7 +980,7 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
             .and_then(|r| r.monitors_out.get(&monitor_ref))
             .expect("monitors_out must contain the BIF-issued ref");
         assert_eq!(
-            *recorded_target, target,
+            recorded_target, &target,
             "monitors_out[ref] must map to the remote target pid"
         );
     }
@@ -971,12 +1000,7 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     for entry in pending {
         let sent = n1
             .node
-            .send_monitor_p(
-                &entry.target_node,
-                &entry.watcher,
-                &entry.target,
-                entry.ref_,
-            )
+            .send_monitor_p(&entry.watcher, &entry.target, entry.ref_)
             .await
             .expect("send_monitor_p must not error");
         assert!(
@@ -1097,20 +1121,19 @@ async fn monitor_nonexistent_pid_delivers_noproc_down() {
     let watcher = n2.spawn();
 
     // Mint a monitor ref for the noproc test.
-    let ref_ = make_ref(NODE_NAMES[1], 5);
+    let ref_ = make_ref(&n2, 5);
 
-    // Fabricate a dead pid on n1: n1's node atom with a serial never issued by
-    // n1's PidGenerator, so it is guaranteed absent from n1's ProcessTable.
+    // Fabricate a dead pid on n1: n1's exact wire identity with an id never
+    // issued by its process table, so it is guaranteed absent.
     let n1_atom: Atom = NODE_NAMES[0].parse().expect("valid node name atom");
-    let dead_on_n1 = ErlPid::new(n1_atom, 9999, 0, 0);
+    let dead_on_n1 = DvmPid::external(ErlPid::new(n1_atom, 9999, 0, n1.node.node_creation()));
 
     // n2 sends DOP_MONITOR_P to n1 targeting the non-existent pid.
     let sent = n2
         .node
         .send_monitor_p(
-            &node_name(NODE_NAMES[0]),
             &watcher,
-            &dead_on_n1,
+            &DistMonitorTarget::Pid(dead_on_n1.clone()),
             ref_.clone(),
         )
         .await
@@ -1134,13 +1157,12 @@ async fn monitor_nonexistent_pid_delivers_noproc_down() {
     // and pushes a NoprocReply; the daemon then calls this method.
     let replied = n1
         .node
-        // Pid-target monitor: watched_name = None (the watched slot is the pid).
+        // Pid-target monitor: the watched slot is the exact pid target.
         .send_monitor_p_exit_noproc(
             &node_name(NODE_NAMES[1]),
-            &dead_on_n1,
+            &DistMonitorTarget::Pid(dead_on_n1.clone()),
             &watcher,
             &ref_,
-            None,
         )
         .await
         .expect("send_monitor_p_exit_noproc must not error");
@@ -1242,9 +1264,9 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
     link(&mut n1, &mut n2).await;
 
     // Spawn the target on n2 and the watcher on n1.
-    let target: ErlPid = n2.spawn();
-    let watcher: ErlPid = n1.spawn();
-    let ref_ = make_ref(NODE_NAMES[0], 6);
+    let target = n2.spawn();
+    let watcher = n1.spawn();
+    let ref_ = make_ref(&n1, 6);
 
     // -----------------------------------------------------------------------
     // Step 1: Push a PendingDistMonitor directly onto n1's ProcessTable,
@@ -1257,11 +1279,9 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
     n1.proc_table
         .pending_dist_monitors
         .push(PendingDistMonitor {
-            target_node: node_name(NODE_NAMES[1]),
             watcher: watcher.clone(),
-            target: target.clone(),
+            target: dreamvm_process::DistMonitorTarget::Pid(target.clone()),
             ref_: ref_.clone(),
-            watched_name: None,
         });
     // Record in monitors_out: bif_monitor_2 always sets this.  The interpreter's
     // Signal::Down drain gates on monitors_out[ref] being present; without this
@@ -1394,8 +1414,8 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
 
     // An absent name returns noproc with the original {Name, Node} object.
     let absent_watcher = n1.spawn();
-    let absent_ref = make_ref(NODE_NAMES[0], 101);
-    let absent_placeholder = send_name_monitor(
+    let absent_ref = make_ref(&n1, 101);
+    send_name_monitor(
         &mut n1,
         NODE_NAMES[1],
         &absent_watcher,
@@ -1411,10 +1431,12 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
         n2.node
             .send_monitor_p_exit_noproc(
                 &node_name(NODE_NAMES[0]),
-                &absent_placeholder,
+                &DistMonitorTarget::Name {
+                    node: NODE_NAMES[1].parse().expect("valid watched node atom"),
+                    name: "missing_worker".parse().expect("valid watched name atom"),
+                },
                 &absent_watcher,
                 &absent_ref,
-                Some("missing_worker"),
             )
             .await
             .expect("name noproc reply must send")
@@ -1440,7 +1462,7 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
         .register_name(exit_name, exit_target.clone())
         .unwrap();
     let exit_watcher = n1.spawn();
-    let exit_ref = make_ref(NODE_NAMES[0], 102);
+    let exit_ref = make_ref(&n1, 102);
     send_name_monitor(
         &mut n1,
         NODE_NAMES[1],
@@ -1478,14 +1500,9 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
         .register_name(moving_name.clone(), old_target.clone())
         .unwrap();
     let moving_watcher = n1.spawn();
-    let moving_ref = make_ref(NODE_NAMES[0], 103);
-    let moving_wire_ref = erly_symbols::Ref::new(
-        moving_ref.node().clone(),
-        n1.node.node_creation(),
-        moving_ref.ids(),
-    )
-    .expect("valid live monitor ref");
-    let moving_placeholder = send_name_monitor(
+    let moving_ref = make_ref(&n1, 103);
+    let moving_wire_ref = moving_ref.clone();
+    send_name_monitor(
         &mut n1,
         NODE_NAMES[1],
         &moving_watcher,
@@ -1504,12 +1521,13 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
     let moving_atom: Atom = "moving_worker".parse().unwrap();
     assert!(
         n1.node
-            .send_demonitor_p_named(
-                &node_name(NODE_NAMES[1]),
+            .send_demonitor_p_target(
                 &moving_watcher,
-                &moving_placeholder,
+                &DistMonitorTarget::Name {
+                    node: NODE_NAMES[1].parse().expect("valid remote node atom"),
+                    name: moving_atom,
+                },
                 &moving_ref,
-                Some(&moving_atom),
             )
             .await
             .unwrap()
@@ -1538,13 +1556,8 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
         .register_name(watcher_exit_name, watched_after_exit.clone())
         .unwrap();
     let dead_watcher = n1.spawn();
-    let watcher_exit_ref = make_ref(NODE_NAMES[0], 104);
-    let watcher_exit_wire_ref = erly_symbols::Ref::new(
-        watcher_exit_ref.node().clone(),
-        n1.node.node_creation(),
-        watcher_exit_ref.ids(),
-    )
-    .expect("valid live monitor ref");
+    let watcher_exit_ref = make_ref(&n1, 104);
+    let watcher_exit_wire_ref = watcher_exit_ref.clone();
     send_name_monitor(
         &mut n1,
         NODE_NAMES[1],
@@ -1582,7 +1595,7 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
         .register_name(down_name, down_target.clone())
         .unwrap();
     let down_watcher = n1.spawn();
-    let down_ref = make_ref(NODE_NAMES[0], 105);
+    let down_ref = make_ref(&n1, 105);
     send_name_monitor(
         &mut n1,
         NODE_NAMES[1],

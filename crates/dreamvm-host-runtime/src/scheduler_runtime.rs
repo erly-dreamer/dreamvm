@@ -1293,6 +1293,31 @@ impl Drop for SchedulerRuntime {
     }
 }
 
+#[cfg(all(test, feature = "beam"))]
+fn scheduler_on_node(
+    atom_table: dreamvm_atom_table::AtomTable,
+    bif_table: dreamvm_bif_erlang::BifTable,
+    node: Option<&str>,
+) -> Scheduler {
+    let scheduler = Scheduler::new(atom_table, bif_table);
+    let Some(node) = node else {
+        return scheduler;
+    };
+    let domain = scheduler.process_table().identity_domain();
+    let incarnation = domain
+        .begin_distribution_incarnation()
+        .expect("test scheduler reserves its distribution incarnation");
+    let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+        erly_symbols::NodeName::parse(node).expect("test node name is valid"),
+        0,
+    )
+    .expect("test node identity is not already live");
+    domain
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("test scheduler activates its named identity");
+    scheduler
+}
+
 #[cfg(test)]
 mod lifecycle_error_tests {
     use super::{ShutdownError, ShutdownOutcome, finish_async_shutdown};

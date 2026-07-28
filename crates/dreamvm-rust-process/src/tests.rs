@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{ProcessStatus, ProcessTable, Signal, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::Ref as ErlRef;
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 use crate::{RustProcess, RustProcessHost, spawn_rust_process as try_spawn_rust_process};
 
@@ -23,7 +22,7 @@ fn spawn_rust_process<T: RustProcess>(
     process: T,
     opts: SpawnOpts,
     table: &mut ProcessTable,
-) -> (erly_symbols::Pid, RustProcessHost<T>) {
+) -> (DreamPid, RustProcessHost<T>) {
     try_spawn_rust_process(process, opts, table).expect("test process capacity")
 }
 
@@ -140,6 +139,34 @@ fn send_message_arrives_in_mailbox() {
         proc.inbox.message_len(),
         1,
         "one message must be in the mailbox after send"
+    );
+}
+
+#[test]
+fn native_message_take_rejects_foreign_and_external_same_visible_pids() {
+    let mut table = make_table();
+    let (local, _host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let foreign_domain = dreamvm_term::VmIdentityDomain::new();
+    let foreign = foreign_domain
+        .mint_pid(local.id(), local.serial())
+        .expect("same-number foreign pid");
+    let external = DreamPid::external(local.to_erly());
+    table.send(&local, Term::from(73_i64));
+
+    assert_eq!(crate::take_native_message(&mut table, &foreign), None);
+    assert_eq!(crate::take_native_message(&mut table, &external), None);
+    assert_eq!(
+        table
+            .get(&local)
+            .expect("local process remains")
+            .inbox
+            .message_len(),
+        1,
+        "rejected authority must not consume the same-number local mailbox"
+    );
+    assert_eq!(
+        crate::take_native_message(&mut table, &local),
+        Some(Term::from(73_i64))
     );
 }
 
@@ -312,10 +339,14 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
 
     // A plain observer process monitors the native process.
     let observer = table.spawn(SpawnOpts::default());
+    let observer_pid = observer.clone();
     let (target, mut host) = spawn_rust_process(Panicker, SpawnOpts::default(), &mut table);
-    let mref = ErlRef::new(target.node().clone(), 0, &[1]).expect("valid local ref");
+    let mref = table
+        .identity_domain()
+        .mint_ref([1, 0, 0])
+        .expect("valid local ref");
     table
-        .monitor(&observer, &target, mref)
+        .monitor(&observer_pid, &target, mref)
         .expect("monitor must record while both processes are live");
 
     // Deliver a message and drive. The call returns normally and the VM stays
@@ -349,7 +380,7 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
             object: dreamvm_process::MonitorObject::Pid(pid),
             ..
         } => {
-            assert_eq!(pid.inner(), &target, "DOWN must name the panicking process");
+            assert_eq!(pid, target, "DOWN must name the panicking process");
             let elems = match reason.view() {
                 ReprView::Tuple(es) => es.to_vec(),
                 other => panic!("DOWN reason must be a {{rust_panic, Msg}} tuple; got {other:?}"),

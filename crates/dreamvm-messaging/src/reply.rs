@@ -13,13 +13,6 @@ use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term, VmIdentityDomain};
 pub struct ReplyScope(VmIdentityDomain);
 
 impl ReplyScope {
-    /// Create a scope for one VM runtime.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn new() -> Self {
-        Self(VmIdentityDomain::new())
-    }
-
     /// Bind reply capabilities to an existing VM identity.
     #[doc(hidden)]
     #[must_use]
@@ -34,17 +27,10 @@ impl ReplyScope {
         self.0.same_vm(&other.0)
     }
 
-    /// Borrow the canonical VM identity behind this purpose-specific scope.
-    #[doc(hidden)]
+    /// Whether this scope belongs to an explicitly held VM identity.
     #[must_use]
-    pub fn domain(&self) -> &VmIdentityDomain {
-        &self.0
-    }
-}
-
-impl Default for ReplyScope {
-    fn default() -> Self {
-        Self::new()
+    pub fn belongs_to(&self, domain: &VmIdentityDomain) -> bool {
+        self.0.same_vm(domain)
     }
 }
 
@@ -101,16 +87,16 @@ pub struct ReplyTo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyTarget {
     /// Reply to the caller pid used by the plain-reference gen-call form.
-    Pid(erly_symbols::Pid),
+    Pid(Pid),
     /// Reply through the process alias used by timeout-aware gen calls.
-    Alias(erly_symbols::Ref),
+    Alias(Ref),
 }
 
 impl ReplyTarget {
     fn into_term(self) -> Term {
         match self {
-            Self::Pid(pid) => Term::pid(Pid::new(pid)),
-            Self::Alias(reference) => Term::reference(Ref::new(reference)),
+            Self::Pid(pid) => Term::pid(pid),
+            Self::Alias(reference) => Term::reference(reference),
         }
     }
 }
@@ -298,9 +284,9 @@ impl ReplyTo {
 
     fn reply_target(&self) -> ReplyTarget {
         if self.alias {
-            ReplyTarget::Alias(self.reply_ref.inner().clone())
+            ReplyTarget::Alias(self.reply_ref.clone())
         } else {
-            ReplyTarget::Pid(self.from_pid.inner().clone())
+            ReplyTarget::Pid(self.from_pid.clone())
         }
     }
 }

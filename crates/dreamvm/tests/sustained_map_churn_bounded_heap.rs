@@ -109,7 +109,7 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     // Generous slot budget: a correct run is linear, but we want the O(n^2)
     // regression to manifest as "did not finish in budget" rather than a hang.
     for _ in 0..50_000_000u64 {

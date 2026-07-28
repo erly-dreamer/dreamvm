@@ -39,21 +39,23 @@ fn bigint(s: &str) -> Term {
 
 fn pid(node: &str, id: u32, serial: u32, creation: u32) -> Term {
     let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
-    Term::from(Pid::new(erly_symbols::Pid::new(
+    Term::from(Pid::external(erly_symbols::Pid::new(
         node_atom, id, serial, creation,
     )))
 }
 
 fn reference(node: &str, creation: u32, ids: &[u32]) -> Term {
     let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
-    Term::from(Ref::new(
+    Term::from(Ref::external(
         erly_symbols::Ref::new(node_atom, creation, ids).expect("valid ref"),
     ))
 }
 
 fn port(node: &str, id: u64, creation: u32) -> Term {
     let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
-    Term::from(Port::new(erly_symbols::Port::new(node_atom, id, creation)))
+    Term::from(Port::external(erly_symbols::Port::new(
+        node_atom, id, creation,
+    )))
 }
 
 /// Build `<<Value:Bits>>` the way Erlang does: the integer `value` packed

@@ -6,13 +6,12 @@
 //! keeps cleanup ownership until the caller has finished initialization and
 //! explicitly claims the child.
 
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::Pid;
 
 use crate::Scheduler;
 
 /// A child factory run once on the scheduler thread.
-pub type SpawnChildFactory =
-    Box<dyn FnOnce(&mut Scheduler) -> Result<ErlPid, ChildSpawnError> + Send>;
+pub type SpawnChildFactory = Box<dyn FnOnce(&mut Scheduler) -> Result<Pid, ChildSpawnError> + Send>;
 
 /// A typed failure returned by a child factory.
 pub type ChildSpawnError = Box<dyn std::error::Error + Send + Sync>;
@@ -74,7 +73,7 @@ pub(crate) enum SpawnChildRequestKind {
         reply: SpawnChildReply,
     },
     Reap {
-        pid: ErlPid,
+        pid: Pid,
     },
 }
 
@@ -120,7 +119,7 @@ impl SpawnChildRequest {
         self.0
     }
 
-    pub(crate) fn reap(pid: ErlPid) -> Self {
+    pub(crate) fn reap(pid: Pid) -> Self {
         Self(SpawnChildRequestKind::Reap { pid })
     }
 }
@@ -132,12 +131,12 @@ impl SpawnChildRequest {
 /// later initialization handshake.
 #[derive(Debug)]
 pub struct SpawnChildLease {
-    pid: Option<ErlPid>,
+    pid: Option<Pid>,
     cleanup: std::sync::mpsc::Sender<SpawnChildRequest>,
 }
 
 impl SpawnChildLease {
-    pub(crate) fn new(pid: ErlPid, cleanup: std::sync::mpsc::Sender<SpawnChildRequest>) -> Self {
+    pub(crate) fn new(pid: Pid, cleanup: std::sync::mpsc::Sender<SpawnChildRequest>) -> Self {
         Self {
             pid: Some(pid),
             cleanup,
@@ -150,7 +149,7 @@ impl SpawnChildLease {
     ///
     /// Panics if the lease has already been claimed via [`Self::claim`].
     #[must_use]
-    pub fn pid(&self) -> &ErlPid {
+    pub fn pid(&self) -> &Pid {
         self.pid
             .as_ref()
             .expect("a claimed spawn lease cannot be inspected")
@@ -162,7 +161,7 @@ impl SpawnChildLease {
     ///
     /// Panics if called more than once on the same lease.
     #[must_use]
-    pub fn claim(mut self) -> ErlPid {
+    pub fn claim(mut self) -> Pid {
         self.pid
             .take()
             .expect("a spawn lease can only be claimed once")

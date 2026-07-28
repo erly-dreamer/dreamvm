@@ -7,6 +7,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use std::time::{Duration, Instant};
@@ -19,9 +21,9 @@ use dreamvm_host_runtime::raw_gen_server::{
 use dreamvm_host_runtime::spawn_gen_server;
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, Signal, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -318,7 +320,7 @@ fn int_of(t: &EtfTerm) -> i64 {
 // ===========================================================================
 
 /// Resolve a registered name to its pid.
-fn whereis(sched: &Scheduler, name: &str) -> ErlPid {
+fn whereis(sched: &Scheduler, name: &str) -> Pid {
     match sched
         .process_table()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
@@ -329,7 +331,7 @@ fn whereis(sched: &Scheduler, name: &str) -> ErlPid {
 }
 
 /// A fresh caller parked `Waiting` so a reply wakes it.
-fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
+fn spawn_caller(sched: &mut Scheduler) -> Pid {
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
     sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
     caller
@@ -339,16 +341,17 @@ fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
 /// the exact wire term `gen_server:call` emits for a local caller.
 fn send_gen_call(
     sched: &mut Scheduler,
-    server: &ErlPid,
-    caller: &ErlPid,
+    server: &Pid,
+    caller: &Pid,
     mref: &ErlRef,
     request: DreamTerm,
 ) {
+    let mref_identity = common::local_ref(sched, mref.clone());
     let call = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller.clone()),
+            DreamTerm::reference(mref_identity),
         ]),
         request,
     ]);
@@ -359,7 +362,7 @@ fn send_gen_call(
 }
 
 /// Enqueue `{'$gen_cast', Msg}` into the server's mailbox (fire-and-forget).
-fn send_gen_cast(sched: &mut Scheduler, server: &ErlPid, msg: DreamTerm) {
+fn send_gen_cast(sched: &mut Scheduler, server: &Pid, msg: DreamTerm) {
     let call = DreamTerm::tuple(vec![atom_term("$gen_cast"), msg]);
     assert!(
         sched.process_table_mut().send(server, call),
@@ -370,12 +373,7 @@ fn send_gen_cast(sched: &mut Scheduler, server: &ErlPid, msg: DreamTerm) {
 /// Poll `run_one` until the caller's mailbox holds the `{Mref, Reply}` reply,
 /// returning the `Reply` element. `run_one` drives the installed host, drains the
 /// reply `HostOp`, and expires timers each slot.
-fn poll_for_reply(
-    sched: &mut Scheduler,
-    caller: &ErlPid,
-    mref: &ErlRef,
-    tries: usize,
-) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let proc = sched
@@ -384,7 +382,7 @@ fn poll_for_reply(
             .expect("caller alive");
         if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
             matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == mref))
+                && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == *mref))
         }) {
             let ReprView::Tuple(pair) = msg.view() else {
                 unreachable!("matched a 2-tuple")
@@ -397,7 +395,7 @@ fn poll_for_reply(
 }
 
 /// A `gen_server:call(server, request)` round trip: returns the integer reply.
-fn call_int(sched: &mut Scheduler, server: &ErlPid, request: DreamTerm, seq: u32) -> i64 {
+fn call_int(sched: &mut Scheduler, server: &Pid, request: DreamTerm, seq: u32) -> i64 {
     let caller = spawn_caller(sched);
     let mref = ErlRef::new(atom(NODE), 0, &[seq, 0, 0]).expect("ref");
     send_gen_call(sched, server, &caller, &mref, request);
@@ -415,7 +413,7 @@ fn call_int(sched: &mut Scheduler, server: &ErlPid, request: DreamTerm, seq: u32
 #[test]
 fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let default_pid =
         spawn_gen_server::<Counter>(&mut sched, atom("default_exit"), EtfTerm::Nil, rt.handle())
@@ -497,7 +495,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
     *TERMINATE_REASON_TX.lock().expect("probe lock") = Some(reason_tx);
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_gen_server::<ExitReasonProbe>(
         &mut sched,
         atom("exit_reason_probe"),
@@ -512,7 +510,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
         .get_mut(&pid)
         .expect("probe alive")
         .push_signal(Signal::Exit {
-            from: dreamvm_term::Pid::new(from),
+            from,
             reason: ExitReason::Abnormal(atom_term("vm_fault")),
             link_exit: false,
             normal_kills: false,
@@ -550,7 +548,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
     *TERMINATE_REASON_TX.lock().expect("probe lock") = Some(shutdown_tx);
     let mut shutdown_sched =
-        Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+        common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<ExitReasonProbe>(
         &mut shutdown_sched,
         atom("shutdown_probe"),
@@ -572,7 +570,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
 #[test]
 fn call_and_cast_reach_a_supervised_rust_gen_server() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let pid = spawn_gen_server::<Counter>(&mut sched, atom("counter"), EtfTerm::Nil, rt.handle())
         .expect("spawn counter");
@@ -637,7 +635,7 @@ fn call_and_cast_reach_a_supervised_rust_gen_server() {
 #[test]
 fn init_continue_warms_up_before_the_first_call() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let pid = spawn_gen_server::<WarmUp>(&mut sched, atom("warm"), EtfTerm::Nil, rt.handle())
         .expect("spawn warm");
@@ -656,7 +654,7 @@ fn init_continue_warms_up_before_the_first_call() {
 #[test]
 fn receive_timeout_fires_through_the_substrate_timer_op() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let pid = spawn_gen_server::<Ticker>(&mut sched, atom("ticker"), EtfTerm::Nil, rt.handle())
         .expect("spawn ticker");
@@ -690,7 +688,7 @@ fn receive_timeout_fires_through_the_substrate_timer_op() {
 #[test]
 fn callback_effects_keep_vm_order_without_blocking_for_timer_acknowledgements() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_gen_server::<CallbackEffects>(
         &mut sched,
         atom("callback_effects"),
@@ -734,7 +732,7 @@ fn init_failure_tears_down_and_frees_the_name() {
     }
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let err = spawn_gen_server::<Boom>(&mut sched, atom("boom"), EtfTerm::Nil, rt.handle());
     assert!(
         matches!(
@@ -781,7 +779,7 @@ fn trap_exit_panic_does_not_allocate_a_process_slot() {
     }
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let slots_before = sched.process_table().len();
 
     let result = spawn_gen_server::<TrapExitPanics>(
@@ -842,7 +840,7 @@ fn init_timeout_panic_cleans_up_and_the_name_can_be_reused() {
     }
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let slots_before = sched.process_table().len();
 
     let result = spawn_gen_server::<InitTimeoutPanics>(
@@ -913,7 +911,7 @@ fn init_continue_panic_cleans_up_and_the_name_can_be_reused() {
     }
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let slots_before = sched.process_table().len();
 
     let result = spawn_gen_server::<InitContinuePanics>(
@@ -995,7 +993,7 @@ fn init_timeout_fires_without_any_message() {
     }
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid =
         spawn_gen_server::<InitTicker>(&mut sched, atom("init_ticker"), EtfTerm::Nil, rt.handle())
             .expect("spawn");
@@ -1021,7 +1019,7 @@ fn init_timeout_fires_without_any_message() {
 #[test]
 fn a_gen_server_home_carries_the_native_initial_call() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let pid = spawn_gen_server::<Counter>(&mut sched, atom("ident"), EtfTerm::Nil, rt.handle())
         .expect("spawn counter");
@@ -1053,7 +1051,7 @@ fn a_gen_server_home_carries_the_native_initial_call() {
 #[test]
 fn a_name_collision_fails_the_start_with_already_started() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let first = spawn_gen_server::<Counter>(&mut sched, atom("taken"), EtfTerm::Nil, rt.handle())
         .expect("first start");
@@ -1073,7 +1071,7 @@ fn a_name_collision_fails_the_start_with_already_started() {
                 "reason must be already_started-tagged, got {reason:?}"
             );
             assert!(
-                matches!(&parts[1], erly_etf::Term::Pid(p) if *p == first),
+                matches!(&parts[1], erly_etf::Term::Pid(p) if *p == first.to_erly()),
                 "the reason must name the FIRST holder, got {reason:?}"
             );
         }

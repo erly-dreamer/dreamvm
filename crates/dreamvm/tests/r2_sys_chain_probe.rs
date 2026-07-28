@@ -84,7 +84,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModul
 /// (gen:call monitor + selective receive on each get_status / suspend /
 /// change_code / resume) park processes in receive-wait, so tolerate transient
 /// `Drained` until a long consecutive run signals a true deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {

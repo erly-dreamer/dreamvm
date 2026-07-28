@@ -865,20 +865,14 @@ struct WorkerPublication {
 
 fn publish_worker_ops(
     scheduler: &mut Scheduler,
-    node_name: Option<&erly_symbols::NodeName>,
+    _node_name: Option<&erly_symbols::NodeName>,
     identity_installed: &mut bool,
     mut send: impl FnMut(WorkerDistOp) -> bool,
 ) -> WorkerPublication {
     if !*identity_installed {
-        if let Some(node) = node_name {
-            // Every scheduler in the set already shares the primary's
-            // VmIdentityDomain, so the activation owner published the complete
-            // node/creation snapshot once. Workers install only their
-            // table-local routing alias here.
-            let node_atom = erly_symbols::Atom::from_utf8(node.as_str().as_bytes())
-                .expect("a validated node name always fits in a BEAM atom");
-            scheduler.process_table_mut().set_wire_node_alias(node_atom);
-        }
+        // Every scheduler in the set shares the primary VM identity domain.
+        // The activation owner publishes the complete node/creation snapshot
+        // once; workers need no table-local alias or localization cache.
         *identity_installed = true;
     }
     let mut published = false;
@@ -1018,27 +1012,62 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{
-        DistSpawnLinkOutcome, ExitReason, PendingDistMonitor, PendingDistRelationshipNoproc,
-        PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, SpawnOpts,
+        DistMonitorTarget, DistSpawnLinkOutcome, ExitReason, PendingDistMonitor,
+        PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnReply,
+        PendingDistSpawnRequest, SpawnOpts,
     };
     use dreamvm_resources::DistEvent;
     use dreamvm_sched::Scheduler;
     use dreamvm_term::{OffHeapTerm, Term};
-    use erly_symbols::{Atom, NodeName, Pid, Ref};
+    use erly_symbols::{Atom, NodeName};
 
     use super::DistributionWorkerRuntime;
     use crate::driver::WorkerDistOp;
+
+    fn activate_test_identity(scheduler: &Scheduler, node: &str, creation: u32) {
+        let token = scheduler
+            .vm_identity_domain()
+            .begin_distribution_incarnation()
+            .expect("reserve test distribution incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            NodeName::parse(node).expect("valid test node name"),
+            creation,
+        )
+        .expect("reserve test wire identity");
+        scheduler
+            .vm_identity_domain()
+            .activate_distribution(&token, &mut reservation)
+            .expect("activate test distribution identity");
+    }
+
+    fn test_pid(scheduler: &Scheduler, node: &str, id: u32, creation: u32) -> dreamvm_term::Pid {
+        scheduler
+            .vm_identity_domain()
+            .classify_pid(
+                erly_symbols::Pid::new(node.parse().unwrap(), id, 0, creation),
+                None,
+            )
+            .expect("valid runtime test pid")
+    }
+
+    fn test_ref(scheduler: &Scheduler, node: &str, creation: u32, id: u32) -> dreamvm_term::Ref {
+        scheduler
+            .vm_identity_domain()
+            .classify_ref(
+                erly_symbols::Ref::new(node.parse().unwrap(), creation, &[id]).unwrap(),
+                None,
+            )
+            .expect("valid runtime test reference")
+    }
 
     #[test]
     fn watcher_exit_after_publication_queues_ordered_demonitor() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        let target = Pid::new("peer@host".parse().unwrap(), 9, 0, 1);
-        let ref_ = Ref::new("dream@host".parse().unwrap(), 0, &[71]).unwrap();
+        activate_test_identity(&scheduler, "dream@host", 0);
+        let target = test_pid(&scheduler, "peer@host", 9, 1);
+        let ref_ = test_ref(&scheduler, "dream@host", 0, 71);
         let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
-        scheduler
-            .process_table_mut()
-            .set_wire_node_alias(Atom::known("dream@host"));
         scheduler
             .process_table_mut()
             .get_mut(&watcher)
@@ -1050,11 +1079,9 @@ mod tests {
             .process_table_mut()
             .pending_dist_monitors
             .push(PendingDistMonitor {
-                target_node: NodeName::parse(target.node().as_str()).unwrap(),
                 watcher: watcher.clone(),
-                target: target.clone(),
+                target: DistMonitorTarget::Pid(target.clone()),
                 ref_: ref_.clone(),
-                watched_name: None,
             });
 
         let (ops, queued) = mpsc::channel();
@@ -1081,7 +1108,10 @@ mod tests {
         };
         assert_eq!(demonitors.len(), 1);
         assert_eq!(demonitors[0].ref_, ref_);
-        assert_eq!(demonitors[0].target, target);
+        assert_eq!(
+            demonitors[0].target,
+            dreamvm_process::DistMonitorTarget::Pid(target)
+        );
         let WorkerDistOp::LinkExits(link_exits) = queued.try_recv().unwrap() else {
             panic!("process link cleanup must follow monitor teardown in the worker FIFO");
         };
@@ -1094,9 +1124,10 @@ mod tests {
     fn worker_publishes_remote_monitor_setup_failure() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        let local = Pid::new("dream@host".parse().unwrap(), 19, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
-        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[72]).unwrap();
+        activate_test_identity(&scheduler, "dream@host", 0);
+        let local = test_pid(&scheduler, "dream@host", 19, 0);
+        let watcher = test_pid(&scheduler, "peer@host", 7, 1);
+        let ref_ = test_ref(&scheduler, "peer@host", 1, 72);
         scheduler
             .process_table_mut()
             .pending_dist_relationship_noprocs
@@ -1132,10 +1163,11 @@ mod tests {
     fn worker_publishes_spawn_and_noproc_lifecycle_in_coordinator_order() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
+        activate_test_identity(&scheduler, "dream@host", 0);
         let peer = NodeName::parse("peer@host").unwrap();
-        let requester = Pid::new("dream@host".parse().unwrap(), 19, 0, 0);
-        let child = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
-        let request_ref = Ref::new("dream@host".parse().unwrap(), 0, &[73]).unwrap();
+        let requester = test_pid(&scheduler, "dream@host", 19, 0);
+        let child = test_pid(&scheduler, "peer@host", 7, 1);
+        let request_ref = test_ref(&scheduler, "dream@host", 0, 73);
         scheduler
             .process_table_mut()
             .pending_dist_spawn_requests
@@ -1167,15 +1199,16 @@ mod tests {
             .process_table_mut()
             .pending_dist_spawn_links
             .push(PendingDistSpawnLink {
-                peer_node: peer,
+                peer_node: peer.clone(),
                 requester,
                 child,
                 outcome: DistSpawnLinkOutcome::Exit(Term::atom(Atom::known("abandoned"))),
             });
         scheduler.apply_dist_events(vec![DistEvent::MonitorP {
-            to: dreamvm_term::Pid::new(Pid::new("dream@host".parse().unwrap(), 88, 0, 0)),
-            ref_: dreamvm_term::Ref::new(Ref::new("peer@host".parse().unwrap(), 1, &[91]).unwrap()),
-            by: dreamvm_term::Pid::new(Pid::new("peer@host".parse().unwrap(), 9, 0, 1)),
+            peer_node: peer,
+            to: test_pid(&scheduler, "dream@host", 88, 0),
+            ref_: test_ref(&scheduler, "peer@host", 1, 91),
+            by: test_pid(&scheduler, "peer@host", 9, 1),
         }]);
 
         let (ops, queued) = mpsc::channel();

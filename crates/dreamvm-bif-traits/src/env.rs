@@ -14,8 +14,8 @@
 //! use the active slot arena and do not require a `heap()` method.
 
 use dreamvm_error::{AppEnvLookupError, Exception};
-use dreamvm_term::Term;
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use dreamvm_term::{Pid, Ref, Term};
+use erly_symbols::{Atom, NodeName};
 
 use crate::BifProcess;
 use crate::pole::{IsSuspendable, NoSuspend, Pole};
@@ -164,6 +164,13 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     #[inline]
     pub fn make_ref(&mut self) -> Ref {
         self.proc.make_ref(&mut *self.ctx)
+    }
+
+    /// Mint a VM-owned magic-marked reference for an opaque runtime object.
+    #[doc(hidden)]
+    #[inline]
+    pub fn make_magic_ref(&mut self) -> Ref {
+        self.proc.make_magic_ref(&mut *self.ctx)
     }
 
     /// Decode one Rustler/ERTS NIF external term through this VM's atom and

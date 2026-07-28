@@ -335,11 +335,12 @@ instead of translating them into a second set of startup variants.
 - Re-exported `VmConfig` and `Node` types do not carry type-erased runtime
   service hooks or raw runtime-parts constructors. Higher runtime crates use a
   lower-layer assembly module that this facade does not re-export.
-- A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
-  still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
-  handle before delivery. Equality and hashing include that private VM scope,
-  so equal pid values from independent VMs remain distinct map and set keys.
-  `NodeDest` preserves the same identity when the handle is stored in a
+- A `ProcessHandle` retains the provenance-preserving pid minted by its VM.
+  Another VM's `Node` rejects the handle before delivery. Equality and hashing
+  include that private VM scope, so canonical pid projections that happen to
+  be equal across independent VMs remain distinct map and set keys. Encoding
+  projects an ordinary BEAM pid at that explicit protocol boundary.
+  `NodeDest` preserves the exact identity when the handle is stored in a
   multi-call destination or used as a map key.
 - A `Node` compares and hashes by that same private VM scope. Cloned handles are
   equal, while handles for independent VMs remain distinct even when their

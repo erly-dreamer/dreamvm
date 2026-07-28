@@ -202,6 +202,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::Exception;
 use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
 use fancy_regex::{Captures, Match, Regex};
@@ -308,7 +309,7 @@ fn regex_registry() -> &'static Mutex<HashMap<Vec<u32>, Weak<CompiledRegex>>> {
 /// but may drop a trailing zero, so the register and lookup sides normalise
 /// identically. These refs always use the `nonode@nohost` sentinel node, so the
 /// id-words alone identify the program.
-fn regex_registry_key(r: &erly_symbols::Ref) -> Vec<u32> {
+fn regex_registry_key(r: &dreamvm_term::Ref) -> Vec<u32> {
     let mut ids = r.ids().to_vec();
     while ids.len() > 1 && ids.last() == Some(&0) {
         ids.pop();
@@ -323,7 +324,7 @@ fn register_regex(magic: &Term, program: &Arc<CompiledRegex>) {
     let ReprView::Ref(r) = magic.view() else {
         return;
     };
-    let key = regex_registry_key(r.inner());
+    let key = regex_registry_key(r);
     let mut table = regex_registry().lock().expect("regex registry poisoned");
     table.retain(|_, w| w.strong_count() > 0);
     table.insert(key, Arc::downgrade(program));
@@ -331,7 +332,7 @@ fn register_regex(magic: &Term, program: &Arc<CompiledRegex>) {
 
 /// Re-attach a rehydrated magic ref to its live compiled program, or `None` if
 /// the program has been dropped -- the OTP-faithful `badarg` path.
-fn lookup_regex(r: &erly_symbols::Ref) -> Option<Arc<CompiledRegex>> {
+fn lookup_regex(r: &dreamvm_term::Ref) -> Option<Arc<CompiledRegex>> {
     let key = regex_registry_key(r);
     let table = regex_registry().lock().expect("regex registry poisoned");
     table.get(&key)?.upgrade()
@@ -377,7 +378,7 @@ where
     let ReprView::Ref(r) = elems[4].view() else {
         return None;
     };
-    let cr = lookup_regex(r.inner())?;
+    let cr = lookup_regex(r)?;
     Some(f(&cr.engine))
 }
 
@@ -611,9 +612,15 @@ fn error_tuple(reason: Term) -> Term {
 // ---------------------------------------------------------------------------
 
 /// `re:compile(Pattern) -> {ok, MP} | {error, Reason}`.
-#[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 1, cost = 10)]
-pub fn bif_re_compile_1(pattern: Term) -> Result<Term, Exception> {
-    compile_inner(&pattern, &Term::nil())
+#[dreamvm_bif_macro::bif(
+    module = "re",
+    name = "compile",
+    arity = 1,
+    cost = 10,
+    wants_env = true
+)]
+pub fn bif_re_compile_1(env: &mut dyn EnvOps, pattern: Term) -> Result<Term, Exception> {
+    compile_inner(env, &pattern, &Term::nil())
 }
 
 /// `re:compile(Pattern, Options) -> {ok, MP} | {error, Reason}`.
@@ -635,9 +642,19 @@ pub fn bif_re_compile_1(pattern: Term) -> Result<Term, Exception> {
 /// accepted-and-discarded option (a `tracing::warn!` fires).
 ///
 /// Unrecognised options raise `error:badarg` (OTP's C BIF rejects them).
-#[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 2, cost = 10)]
-pub fn bif_re_compile_2(pattern: Term, options: Term) -> Result<Term, Exception> {
-    compile_inner(&pattern, &options)
+#[dreamvm_bif_macro::bif(
+    module = "re",
+    name = "compile",
+    arity = 2,
+    cost = 10,
+    wants_env = true
+)]
+pub fn bif_re_compile_2(
+    env: &mut dyn EnvOps,
+    pattern: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    compile_inner(env, &pattern, &options)
 }
 
 // ---------------------------------------------------------------------------
@@ -1836,7 +1853,17 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
     }
 }
 
-fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
+fn compile_inner(env: &mut dyn EnvOps, pattern: &Term, options: &Term) -> Result<Term, Exception> {
+    compile_inner_with_minter(pattern, options, &mut |program| {
+        crate::magic_ref::mint_magic_ref(env, program)
+    })
+}
+
+fn compile_inner_with_minter(
+    pattern: &Term,
+    options: &Term,
+    mint_magic: &mut dyn FnMut(MagicPayload) -> Term,
+) -> Result<Term, Exception> {
     // An unrecognised option raises `error:badarg` -- NOT a `{error, badopt}`
     // tuple. OTP's `re:compile/2` is a NIF whose C BIF rejects unknown options
     // by raising (probed OTP 29.0.1: `re:compile(<<"a">>,[bogus])` ->
@@ -1911,7 +1938,7 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
             let nsub = engine.nsub();
             let unicode = i64::from(flags.unicode);
             let program = CompiledRegex::new(engine);
-            let magic = crate::magic_ref::mint_magic_ref(MagicPayload::new(Arc::clone(&program)));
+            let magic = mint_magic(MagicPayload::new(Arc::clone(&program)));
             // Register the program so a `binary_to_term`-rehydrated MP can
             // re-attach to it while it stays alive (OTP-faithful; see
             // `regex_registry`).
@@ -1981,8 +2008,17 @@ fn compile_error_reason(e: &RegexError) -> Term {
 /// Returns the same `mp()` resource shape as `re:compile/2`. Raises
 /// `error:badarg` if the input is not a 5-tuple with the expected head
 /// atom or the unwrapped pattern/options fail to compile.
-#[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 10)]
-pub fn bif_re_import_1(exported: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 10, wants_env = true)]
+pub fn bif_re_import_1(env: &mut dyn EnvOps, exported: Term) -> Result<Term, Exception> {
+    import_inner_with_minter(&exported, &mut |program| {
+        crate::magic_ref::mint_magic_ref(env, program)
+    })
+}
+
+fn import_inner_with_minter(
+    exported: &Term,
+    mint_magic: &mut dyn FnMut(MagicPayload) -> Term,
+) -> Result<Term, Exception> {
     let ReprView::Tuple(elems) = exported.view() else {
         return Err(Exception::badarg_no_interner());
     };
@@ -2007,7 +2043,7 @@ pub fn bif_re_import_1(exported: Term) -> Result<Term, Exception> {
     // rejects it as unknown.
     let pattern = &elems[2];
     let options = strip_export_option(&elems[3]);
-    let compiled = compile_inner(pattern, &options)?;
+    let compiled = compile_inner_with_minter(pattern, &options, mint_magic)?;
     match compiled.view() {
         ReprView::Tuple(parts) if parts.len() == 2 => match parts[0].view() {
             // {ok, MP} -> MP
@@ -3455,6 +3491,27 @@ pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_magic_ref(program: MagicPayload) -> Term {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let words = dreamvm_term::magic_ref_counter_words(dreamvm_term::next_ref_counter());
+        let reference = domain
+            .mint_magic_ref(words)
+            .expect("test magic-reference words are valid");
+        Term::magic_reference(reference, program)
+    }
+
+    fn bif_re_compile_1_inner(pattern: Term) -> Result<Term, Exception> {
+        compile_inner_with_minter(&pattern, &Term::nil(), &mut test_magic_ref)
+    }
+
+    fn bif_re_compile_2_inner(pattern: Term, options: Term) -> Result<Term, Exception> {
+        compile_inner_with_minter(&pattern, &options, &mut test_magic_ref)
+    }
+
+    fn bif_re_import_1_inner(exported: Term) -> Result<Term, Exception> {
+        import_inner_with_minter(&exported, &mut test_magic_ref)
+    }
 
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())

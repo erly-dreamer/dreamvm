@@ -99,7 +99,7 @@ mod tests {
     fn scoped_scheduler_fiber_is_rejected() {
         dreamvm_fiber::channel::install_scoped(
             dreamvm_fiber::Resume::Start,
-            dreamvm_messaging::ReplyScope::new(),
+            dreamvm_messaging::ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new()),
         );
         let outcome = std::panic::catch_unwind(|| run(|| 42));
         dreamvm_fiber::channel::take_down();
@@ -125,7 +125,10 @@ mod tests {
 
         let (host_op_tx, _host_op_rx) = std::sync::mpsc::channel();
         let handle = dreamvm_node_substrate::NativeCallbackHandle::new(
-            dreamvm_node_substrate::HostOpSender::without_wake(host_op_tx),
+            dreamvm_node_substrate::HostOpSender::without_wake_in_domain(
+                host_op_tx,
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             Arc::new(dreamvm_atom_table::AtomTable::default()),
             Arc::new(AtomicU64::new(0)),

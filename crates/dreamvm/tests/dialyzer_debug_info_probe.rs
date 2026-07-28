@@ -173,7 +173,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// `beam_lib` read, the `binary_to_term` of the Dbgi chunk, and the
 /// `compile:noenv_forms` forms -> Core lowering (the compiler is a large
 /// pure-Erlang surface, so the slot budget is generous).
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..50_000_000 {
         match sched.run_one() {

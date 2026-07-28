@@ -273,9 +273,10 @@ the complete address. A process destination includes its VM scope, so two
 independent VMs cannot collide just because they minted the same pid value.
 `global` and `via` names use exact BEAM-term equality through `OwnedTerm`.
 
-A `ProcessHandle` combines a canonical BEAM pid with private VM scope. DREAM
-can run more than one independent local VM, and those VMs can mint equal pid
-values. Passing a handle to a different VM's `Node` therefore returns
+A `ProcessHandle` combines a provenance-preserving DREAM pid with private VM
+scope. DREAM can run more than one independent local VM, and those VMs can
+mint equal canonical pid projections. Passing a handle to a different VM's
+`Node` therefore returns
 `CallError::Destination(NodeDestError::ForeignProcessHandle { .. })` or the
 matching `SendError::Destination` instead of silently routing it to the wrong
 VM.
@@ -284,13 +285,16 @@ When a trusted protocol supplies a canonical local or remote pid, attach the
 routing scope explicitly:
 
 ```rust
-let process = node.assume_pid_scope(pid);
+let process = node.try_assume_pid_scope(pid)?;
 ```
 
-`assume_pid_scope` asserts that this `Node` is the routing scope for the raw
-pid. It does not look up the process or check locality, liveness, or
-reachability. Use `process.pid()` when the canonical identity is needed in a
-message or log; `ProcessHandle` also implements `Encode` as that pid.
+`try_assume_pid_scope` imports the raw pid through this node's identity domain.
+It does not look up the process or check liveness or reachability. Remote pids
+become external identities; a malformed pid that claims this VM's current
+local identity returns `IdentityClassificationError`. Use `process.pid()` for
+native lifecycle operations. Use `process.erly_pid()` only when a protocol or
+diagnostic explicitly needs the canonical value; `ProcessHandle` implements
+`Encode` directly.
 
 `Node::send`, `Node::cast`, and `Node::call` resolve `global` and `via`
 destinations by calling the registry's `whereis_name/1`. Their blocking forms
@@ -513,16 +517,16 @@ contract. Its messages and destinations are `EtfTerm` values, and its timer
 delays are integer milliseconds.
 
 Both callback contexts can monitor a pid. The typed context returns a
-`ProcessMonitor`; the raw context returns the canonical `Ref` found in the
+`ProcessMonitor`; the raw context returns the underlying `dreamvm_term::Ref`.
+Both retain VM provenance and correspond to the reference found in the
 five-element ETF `DOWN` tuple. The handle is returned as soon as installation
 is queued. A dead target is reported later with reason `noproc`, and a lost
 remote connection uses `noconnection`. `demonitor` is enqueue-only and
 idempotent: it does not say whether the monitor was active and does not flush a
 `DOWN` already waiting in the mailbox. Ownership comes from the calling
-service's monitor set, not from the node identity stored in the ref. Passing a
-canonical handle created by another process or VM is therefore a no-op. An
-unnamed native-only VM returns a remote-capability error instead of accepting a
-monitor it cannot route.
+service's monitor set. Passing a handle created by another process or VM is
+therefore a no-op. An unnamed native-only VM returns a remote-capability error
+instead of accepting a monitor it cannot route.
 
 The callback contexts do not try to reproduce every process-home operation.
 In particular, `link` has a historical synchronous `noproc` case on the BEAM,
@@ -543,16 +547,22 @@ surface below when the caller needs that result.
 - `read_timer(&timer_ref)` returns its remaining `Duration`; and
 - `cancel_timer(&timer_ref)` removes it and returns the remaining `Duration`.
 
-The first two return a canonical `Ref`. A read or cancel returns `None` when
-the timer already fired, was cancelled, or is unknown. Destinations are local
-pids or registered names; a name is resolved when the timer fires. Async
-contexts await scheduler acknowledgement, thread contexts block their admitted
-thread, and fibers park cooperatively. Every path uses the VM timer wheel, so a
-host task never owns a parallel Tokio timer for a BEAM-visible message.
+The first two return `dreamvm_term::Ref`, an owned timer handle that retains
+the VM which minted it. Keep that handle for `read_timer` or `cancel_timer`;
+do not reconstruct one from its displayed node name. Retaining provenance
+matters when an embedded VM acquires or changes its distribution name: the
+handle still names the same local timer wheel, while its BEAM-visible
+representation follows the VM's current wire identity. A read or cancel
+returns `None` when the timer already fired, was cancelled, or is unknown.
+Destinations are local pids or registered names; a name is resolved when the
+timer fires. Async contexts await scheduler acknowledgement, thread contexts
+block their admitted thread, and fibers park cooperatively. Every path uses
+the VM timer wheel, so a host task never owns a parallel Tokio timer for a
+BEAM-visible message.
 
 For `AsyncCtx`, arming is cancellation-safe: dropping `start_timer` or
 `send_after` before it returns leaves no live timer, and the timer is committed
-before its `Ref` becomes visible. `read_timer` and `cancel_timer` queue their
+before its handle becomes visible. `read_timer` and `cancel_timer` queue their
 work on the first poll. Dropping either future after that point discards the
 remaining-time result; a queued cancellation still removes the timer, while a
 queued read remains non-destructive.

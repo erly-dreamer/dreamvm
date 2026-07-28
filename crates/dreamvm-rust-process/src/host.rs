@@ -5,8 +5,7 @@ use std::panic::AssertUnwindSafe;
 
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_resources::Resource;
-use dreamvm_term::{ResourceRef, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, ResourceRef, Term};
 
 use crate::trait_def::{ExitDisposition, RustProcess};
 
@@ -17,8 +16,12 @@ use crate::trait_def::{ExitDisposition, RustProcess};
 /// inbox entry. Ordinary receive tracing has already fired when the message
 /// entered the mailbox. This step preserves, resets, or installs the receiver
 /// token. BEAM-capable builds also emit the token-carrying receive event.
+///
+/// A pid from another VM, including an external pid with the same visible
+/// fields, returns `None` without inspecting or consuming the local mailbox.
 #[doc(hidden)]
-pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Term> {
+pub fn take_native_message(table: &mut ProcessTable, pid: &DreamPid) -> Option<Term> {
+    pid.local_parts(table.identity_domain())?;
     let (msg, token) = {
         let proc = table.get_mut(pid)?;
         let msg = proc.inbox.peek_current()?.clone();
@@ -66,11 +69,13 @@ pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Ter
 /// # Process identity
 ///
 /// `RustProcessHost` is parameterised on the concrete `RustProcess` type `T`.
-/// The process appears in `ProcessTable` with a normal `ErlPid`; other
-/// processes can send messages to it via `ProcessTable::send`.
+/// The process appears in `ProcessTable` with a normal VM-owned pid; other
+/// processes can send messages to it via `ProcessTable::send`. The host retains
+/// the VM-bound wrapper and rejects attempts to drive or exit it through a
+/// different VM's table.
 pub struct RustProcessHost<T: RustProcess> {
-    /// The canonical PID allocated at spawn time.
-    pid: ErlPid,
+    /// The provenance-bearing PID allocated at spawn time.
+    pid: DreamPid,
     /// The `RustProcess` impl wrapped in a `Resource<T>` for GC-hook tracking.
     ///
     /// `Resource<T>` holds the implementation inside a `Mutex<Option<T>>`.
@@ -113,8 +118,8 @@ impl<T: RustProcess> Drop for RustProcessHost<T> {
 /// mailbox. Driving this trait hands that envelope to the concrete host, which
 /// may then forward it to its Tokio task.
 pub trait DriveRustProcess: Send {
-    /// The canonical PID of the supervised process.
-    fn pid(&self) -> &ErlPid;
+    /// The VM-owned PID of the supervised process.
+    fn pid(&self) -> &DreamPid;
 
     /// A stable key naming the concrete `RustProcess` type this host drives.
     ///
@@ -171,7 +176,7 @@ pub struct DriveOutcome {
 }
 
 impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
-    fn pid(&self) -> &ErlPid {
+    fn pid(&self) -> &DreamPid {
         RustProcessHost::pid(self)
     }
 
@@ -215,12 +220,12 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// the process table.
     ///
     /// Called by `spawn_rust_process`; not intended for direct use.
-    pub(crate) fn new(pid: ErlPid, resource: Resource<T>) -> Self {
+    pub(crate) fn new(pid: DreamPid, resource: Resource<T>) -> Self {
         Self { pid, resource }
     }
 
-    /// The canonical PID of this process.
-    pub fn pid(&self) -> &ErlPid {
+    /// The VM-owned PID of this process.
+    pub fn pid(&self) -> &DreamPid {
         &self.pid
     }
 
@@ -282,6 +287,10 @@ impl<T: RustProcess> RustProcessHost<T> {
         &mut self,
         table: &mut ProcessTable,
     ) -> (Vec<Term>, u32, Option<ExitReason>) {
+        assert!(
+            self.pid.local_parts(table.identity_domain()).is_some(),
+            "RustProcessHost cannot be driven through another VM's process table"
+        );
         let mut replies = Vec::new();
         let mut messages: u32 = 0;
         let mut fatal_exit = None;
@@ -373,6 +382,10 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// The resource closes at a well-defined point through the same explicit
     /// close path used when GC collects a `Repr::Resource` term.
     pub fn exit(self, table: &mut ProcessTable) {
+        assert!(
+            self.pid.local_parts(table.identity_domain()).is_some(),
+            "RustProcessHost cannot exit through another VM's process table"
+        );
         // Full BEAM-faithful exit: propagates to links, delivers DOWN to
         // monitors, and removes the process from the table.
         table.exit_process(&self.pid, ExitReason::Normal);

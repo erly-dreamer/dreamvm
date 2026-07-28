@@ -298,9 +298,9 @@ impl Term {
             }
             ReprView::Atom(_) => 0,
             ReprView::Nil => 0,
-            ReprView::Pid(_) => 0,
-            ReprView::Port(_) => 0,
-            ReprView::Ref(_) => 3,
+            ReprView::Pid(pid) => pid.beam_heap_words(),
+            ReprView::Port(port) => port.beam_heap_words(),
+            ReprView::Ref(reference) => reference.beam_heap_words(),
             ReprView::Float(_) => 2,
             ReprView::BigInt(b) => {
                 use num_traits::Signed;
@@ -338,9 +338,9 @@ impl Term {
     /// `erts_debug:size/1`. It follows OTP 29's `size_object` for the term
     /// shapes DREAM can construct.
     /// Large maps remain a lower bound because DREAM's `imbl::HashMap` does not
-    /// expose OTP's HAMT node geometry. External pid, port, and reference forms
-    /// are sized as their local counterparts because this layer has no node
-    /// context.
+    /// expose OTP's HAMT node geometry. Identity wrappers retain their
+    /// Internal/External shape, so the walk applies OTP's distinct heap sizes
+    /// without guessing from node text.
     pub fn heap_word_size(&self) -> u64 {
         // OTP's `size_object` uses an explicit stack. Mirror that discipline so
         // a valid deeply nested term cannot overflow the Rust call stack. Do
@@ -411,7 +411,7 @@ fn push_heap_word_children<'a>(term: &'a Term, pending: &mut SmallVec<[&'a Term;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AtomIndex, FunClosure, FunKind, NativeRecord};
+    use crate::{AtomIndex, FunClosure, FunKind, NativeRecord, Pid, Port, Ref, VmIdentityDomain};
 
     fn atom(s: &str) -> Term {
         Term::from(AtomIndex::pack(s.parse().expect("valid atom"), 0, 0))
@@ -611,6 +611,52 @@ mod tests {
             2
         );
         assert_eq!(Term::binary(vec![1, 2, 3]).shallow_heap_word_size(), 3);
+    }
+
+    #[test]
+    fn identity_heap_words_follow_internal_external_otp_shapes() {
+        let domain = VmIdentityDomain::new();
+        assert_eq!(
+            Term::pid(domain.mint_pid(1, 0).unwrap()).shallow_heap_word_size(),
+            0
+        );
+        assert_eq!(
+            Term::port(domain.mint_port(1).unwrap()).shallow_heap_word_size(),
+            0
+        );
+        assert_eq!(
+            Term::reference(domain.mint_ref([1, 0, 0]).unwrap()).shallow_heap_word_size(),
+            3
+        );
+        assert_eq!(
+            Term::reference(domain.mint_pid_ref([1, 1 << 16, 0, 0x43, 0]).unwrap())
+                .shallow_heap_word_size(),
+            4
+        );
+
+        let node = erly_symbols::Atom::known("peer@heap.test");
+        assert_eq!(
+            Term::pid(Pid::external(erly_symbols::Pid::new(node.clone(), 1, 0, 4)))
+                .shallow_heap_word_size(),
+            4
+        );
+        assert_eq!(
+            Term::port(Port::external(erly_symbols::Port::new(node.clone(), 1, 4)))
+                .shallow_heap_word_size(),
+            4
+        );
+        for (ids, expected) in [
+            (&[1][..], 4),
+            (&[1, 2, 3][..], 5),
+            (&[1, 2, 3, 4][..], 6),
+            (&[1, 2, 3, 4, 5][..], 6),
+        ] {
+            let reference = erly_symbols::Ref::new(node.clone(), 4, ids).expect("valid reference");
+            assert_eq!(
+                Term::reference(Ref::external(reference)).shallow_heap_word_size(),
+                expected
+            );
+        }
     }
 
     #[test]

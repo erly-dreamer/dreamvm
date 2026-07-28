@@ -12,7 +12,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 
 // `erly_symbols` needed for atom_term helper below.
 
@@ -26,18 +26,19 @@ fn make_table() -> ProcessTable {
 
 /// Spawn a new process in the table and return a `Pid` wrapper.
 fn spawn_in(table: &mut ProcessTable) -> Pid {
-    Pid::new(table.spawn(SpawnOpts::default()))
+    let pid = table.spawn(SpawnOpts::default());
+    table.resident_pid(&pid).expect("spawned pid is resident")
 }
 
 /// Construct a `Pid` with a very high serial number that is guaranteed
 /// not to be in any freshly-created `ProcessTable`. Used to simulate a
 /// dead pid without having to first insert and then remove a process.
-fn dead_pid() -> Pid {
-    let node = "nonode@nohost"
-        .parse::<erly_symbols::Atom>()
-        .expect("static atom");
+fn dead_pid(table: &ProcessTable) -> Pid {
     // serial=9999 is far beyond what the table generates in a unit test.
-    Pid::new(erly_symbols::Pid::new(node, 1, 9999, 0))
+    table
+        .identity_domain()
+        .mint_pid(1, 9999)
+        .expect("test pid fields are valid")
 }
 
 fn dispatch(
@@ -72,11 +73,7 @@ fn group_leader_0_returns_self_when_unset() {
 
     // When group_leader is None (unset), the BIF returns self().
     match result.view() {
-        ReprView::Pid(p) => assert_eq!(
-            p.inner(),
-            caller.inner(),
-            "unset group_leader must return self()"
-        ),
+        ReprView::Pid(p) => assert_eq!(p, &caller, "unset group_leader must return self()"),
         other => panic!("expected Pid, got {other:?}"),
     }
 }
@@ -107,11 +104,7 @@ fn group_leader_0_returns_set_leader() {
         .expect("group_leader/0 must not raise after GL set");
 
     match result.view() {
-        ReprView::Pid(p) => assert_eq!(
-            p.inner(),
-            leader.inner(),
-            "group_leader/0 must return the set leader"
-        ),
+        ReprView::Pid(p) => assert_eq!(p, &leader, "group_leader/0 must return the set leader"),
         other => panic!("expected Pid, got {other:?}"),
     }
 }
@@ -208,7 +201,7 @@ fn group_leader_2_raises_badarg_for_dead_target() {
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
     let leader = spawn_in(&mut pt);
-    let dead_target = dead_pid(); // not in the process table
+    let dead_target = dead_pid(&pt); // not in the process table
 
     let leader_term = Term::pid(leader.clone());
     let dead_term = Term::pid(dead_target.clone());
@@ -278,7 +271,7 @@ fn garbage_collect_0_arms_gc_request() {
 
     // Flag should start clear.
     assert!(
-        pt.get(caller.inner()).unwrap().flags.gc_request.is_none(),
+        pt.get(&caller).unwrap().flags.gc_request.is_none(),
         "GC request should be clear before garbage_collect/0"
     );
 
@@ -295,7 +288,7 @@ fn garbage_collect_0_arms_gc_request() {
 
     // Flag should be armed after the BIF returns.
     assert!(
-        pt.get(caller.inner()).unwrap().flags.gc_request.is_some(),
+        pt.get(&caller).unwrap().flags.gc_request.is_some(),
         "garbage_collect/0 should arm a GC request"
     );
 }
@@ -346,12 +339,12 @@ fn process_info_initial_call_returns_mfa_when_set() {
     let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
     let table = ProcessBifTable::new();
     let mut pt = ProcessTable::new(Arc::clone(&atom_table));
-    let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+    let caller = spawn_in(&mut pt);
 
     // Manually set initial_call on the process (as drain_spawn_intents would).
     let m = atom_table.intern("my_module").expect("intern");
     let f = atom_table.intern("my_fun").expect("intern");
-    if let Some(proc) = pt.get_mut(caller.inner()) {
+    if let Some(proc) = pt.get_mut(&caller) {
         proc.initial_call = Some((m.clone(), f.clone(), 3u32));
     }
 
@@ -495,14 +488,14 @@ fn process_info_last_calls_returns_false_stub() {
 // erts_internal:flush_monitor_messages/3  (task #124)
 // ---------------------------------------------------------------------------
 
-/// Build a reference term from raw ids (no need for a running VM).
-fn make_ref_term(lo: u32, hi: u32) -> Term {
-    let node = "nonode@nohost"
-        .parse::<erly_symbols::Atom>()
-        .expect("static node atom");
-    let erl_ref = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
-        .expect("Ref::new must succeed for valid inputs");
-    Term::reference(DreamRef::new(erl_ref))
+/// Build a reference term owned by the same VM as `table`.
+fn make_ref_term(table: &ProcessTable, lo: u32, hi: u32) -> Term {
+    Term::reference(
+        table
+            .identity_domain()
+            .mint_ref([lo, hi, 0])
+            .expect("test reference words are valid"),
+    )
 }
 
 /// Build the atom `ok`.
@@ -543,14 +536,14 @@ fn flush_monitor_messages_drains_matching_down_and_returns_reply() {
     let caller = spawn_in(&mut pt);
     let sender = spawn_in(&mut pt);
 
-    let ref_term = make_ref_term(1, 2);
+    let ref_term = make_ref_term(&pt, 1, 2);
     let msg = down_msg(&ref_term, &sender);
 
     // Push the DOWN message into the caller's mailbox via ProcessTable::send.
-    pt.send(caller.inner(), msg);
+    pt.send(&caller, msg);
 
     assert_eq!(
-        pt.get(caller.inner()).unwrap().inbox.message_len(),
+        pt.get(&caller).unwrap().inbox.message_len(),
         1,
         "mailbox must have 1 message before flush"
     );
@@ -577,7 +570,7 @@ fn flush_monitor_messages_drains_matching_down_and_returns_reply() {
         "flush_monitor_messages must return Reply when a DOWN was found"
     );
     assert_eq!(
-        pt.get(caller.inner()).unwrap().inbox.message_len(),
+        pt.get(&caller).unwrap().inbox.message_len(),
         0,
         "matching DOWN must be removed from mailbox"
     );
@@ -590,7 +583,7 @@ fn flush_monitor_messages_on_empty_mailbox_returns_reply() {
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let ref_term = make_ref_term(3, 4);
+    let ref_term = make_ref_term(&pt, 3, 4);
     let reply = atom_ok();
     let multi_false = {
         let a = erly_symbols::Atom::from_utf8(b"false").expect("false atom");
@@ -613,7 +606,7 @@ fn flush_monitor_messages_on_empty_mailbox_returns_reply() {
         "flush_monitor_messages must return Reply even when mailbox is empty"
     );
     assert_eq!(
-        pt.get(caller.inner()).unwrap().inbox.message_len(),
+        pt.get(&caller).unwrap().inbox.message_len(),
         0,
         "empty mailbox must remain empty"
     );
@@ -628,16 +621,16 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
     let caller = spawn_in(&mut pt);
     let sender = spawn_in(&mut pt);
 
-    let ref_term = make_ref_term(5, 6);
+    let ref_term = make_ref_term(&pt, 5, 6);
     // Push two matching DOWN messages.
-    pt.send(caller.inner(), down_msg(&ref_term, &sender));
-    pt.send(caller.inner(), down_msg(&ref_term, &sender));
+    pt.send(&caller, down_msg(&ref_term, &sender));
+    pt.send(&caller, down_msg(&ref_term, &sender));
     // Push one unrelated message (different ref).
-    let other_ref = make_ref_term(7, 8);
-    pt.send(caller.inner(), down_msg(&other_ref, &sender));
+    let other_ref = make_ref_term(&pt, 7, 8);
+    pt.send(&caller, down_msg(&other_ref, &sender));
 
     assert_eq!(
-        pt.get(caller.inner()).unwrap().inbox.message_len(),
+        pt.get(&caller).unwrap().inbox.message_len(),
         3,
         "mailbox must have 3 messages before flush"
     );
@@ -664,7 +657,7 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
         "must return Reply when messages were drained"
     );
     assert_eq!(
-        pt.get(caller.inner()).unwrap().inbox.message_len(),
+        pt.get(&caller).unwrap().inbox.message_len(),
         1,
         "only the unrelated message must remain after Multi=true flush"
     );
@@ -731,12 +724,12 @@ fn suspend_twice_then_one_resume_keeps_target_suspended() {
     suspend_once(&bif_table, &p1, &target, &mut pt);
 
     assert_eq!(
-        pt.get(target.inner()).unwrap().suspend_count(),
+        pt.get(&target).unwrap().suspend_count(),
         2,
         "two suspends by the same caller accumulate a count of 2"
     );
     assert_eq!(
-        pt.get(target.inner()).unwrap().status,
+        pt.get(&target).unwrap().status,
         ProcessStatus::Suspended,
         "target is scheduler-suspended while count > 0"
     );
@@ -753,9 +746,9 @@ fn suspend_twice_then_one_resume_keeps_target_suspended() {
     )
     .expect("resume_process/1 by the suspender must not raise");
     assert!(is_true(&r1));
-    assert_eq!(pt.get(target.inner()).unwrap().suspend_count(), 1);
+    assert_eq!(pt.get(&target).unwrap().suspend_count(), 1);
     assert_eq!(
-        pt.get(target.inner()).unwrap().status,
+        pt.get(&target).unwrap().status,
         ProcessStatus::Suspended,
         "one resume of a doubly-suspended target leaves it suspended"
     );
@@ -772,14 +765,14 @@ fn suspend_twice_then_one_resume_keeps_target_suspended() {
     )
     .expect("second resume must not raise");
     assert!(is_true(&r2));
-    assert_eq!(pt.get(target.inner()).unwrap().suspend_count(), 0);
+    assert_eq!(pt.get(&target).unwrap().suspend_count(), 0);
     assert_eq!(
-        pt.get(target.inner()).unwrap().status,
+        pt.get(&target).unwrap().status,
         ProcessStatus::Runnable,
         "the matching number of resumes makes the target schedulable again"
     );
     assert!(
-        pt.pending_wakeups.contains(target.inner()),
+        pt.pending_wakeups.contains(&target),
         "resuming to zero re-enqueues the target for scheduling"
     );
 }
@@ -797,7 +790,7 @@ fn two_suspenders_resume_independently() {
     suspend_once(&bif_table, &p1, &target, &mut pt);
     suspend_once(&bif_table, &p2, &target, &mut pt);
     assert_eq!(
-        pt.get(target.inner()).unwrap().suspend_count(),
+        pt.get(&target).unwrap().suspend_count(),
         2,
         "two distinct suspenders contribute one each"
     );
@@ -814,7 +807,7 @@ fn two_suspenders_resume_independently() {
     )
     .expect("P1 resume must not raise");
     assert_eq!(
-        pt.get(target.inner()).unwrap().status,
+        pt.get(&target).unwrap().status,
         ProcessStatus::Suspended,
         "target stays suspended while P2 still suspends it"
     );
@@ -831,7 +824,7 @@ fn two_suspenders_resume_independently() {
     )
     .expect("P2 resume must not raise");
     assert_eq!(
-        pt.get(target.inner()).unwrap().status,
+        pt.get(&target).unwrap().status,
         ProcessStatus::Runnable,
         "target schedulable only once BOTH suspenders reach zero"
     );
@@ -864,14 +857,11 @@ fn resume_by_non_suspender_is_badarg() {
     );
     // The non-suspender's failed resume must NOT have touched P1's count.
     assert_eq!(
-        pt.get(target.inner()).unwrap().suspend_count(),
+        pt.get(&target).unwrap().suspend_count(),
         1,
         "a badarg resume leaves the legitimate suspender's count intact"
     );
-    assert_eq!(
-        pt.get(target.inner()).unwrap().status,
-        ProcessStatus::Suspended
-    );
+    assert_eq!(pt.get(&target).unwrap().status, ProcessStatus::Suspended);
 }
 
 #[test]
@@ -918,7 +908,7 @@ fn unless_suspending_noops_a_repeat_for_same_caller() {
     )
     .expect("erts_internal:suspend_process/2 must not raise");
     assert!(is_true(&r1), "first unless_suspending call suspends");
-    assert_eq!(pt.get(target.inner()).unwrap().suspend_count(), 1);
+    assert_eq!(pt.get(&target).unwrap().suspend_count(), 1);
 
     // Second call: caller already suspending -> false, count UNCHANGED.
     let r2 = dispatch(
@@ -936,7 +926,7 @@ fn unless_suspending_noops_a_repeat_for_same_caller() {
         "unless_suspending no-ops a repeat with false, got {r2:?}"
     );
     assert_eq!(
-        pt.get(target.inner()).unwrap().suspend_count(),
+        pt.get(&target).unwrap().suspend_count(),
         1,
         "unless_suspending must NOT increment the count on a repeat"
     );
@@ -967,7 +957,7 @@ fn async_suspend_process_2_is_supported() {
         "async suspend returns true (not not_supported), got {res:?}"
     );
     assert_eq!(
-        pt.get(target.inner()).unwrap().status,
+        pt.get(&target).unwrap().status,
         ProcessStatus::Suspended,
         "async suspend actually suspends the target"
     );
@@ -994,10 +984,7 @@ fn async_suspend_with_reply_tag_is_supported() {
     )
     .expect("async suspend with tag must not raise");
     assert!(is_true(&res), "got {res:?}");
-    assert_eq!(
-        pt.get(target.inner()).unwrap().status,
-        ProcessStatus::Suspended
-    );
+    assert_eq!(pt.get(&target).unwrap().status, ProcessStatus::Suspended);
 }
 
 #[test]
@@ -1026,7 +1013,7 @@ fn suspend_dead_pid_is_badarg() {
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
-    let dead = dead_pid();
+    let dead = dead_pid(&pt);
 
     let err = dispatch(
         &bif_table,
@@ -1053,22 +1040,19 @@ fn suspender_exit_releases_its_suspends() {
 
     suspend_once(&bif_table, &p1, &target, &mut pt);
     suspend_once(&bif_table, &p1, &target, &mut pt); // nested x2
-    assert_eq!(
-        pt.get(target.inner()).unwrap().status,
-        ProcessStatus::Suspended
-    );
+    assert_eq!(pt.get(&target).unwrap().status, ProcessStatus::Suspended);
 
     // P1 dies: it was the only suspender, so the target must be released
     // regardless of its nested count.
-    pt.exit_process(p1.inner(), dreamvm_process::ExitReason::Kill);
+    pt.exit_process(&p1, dreamvm_process::ExitReason::Kill);
 
     assert_eq!(
-        pt.get(target.inner()).unwrap().suspend_count(),
+        pt.get(&target).unwrap().suspend_count(),
         0,
         "a dead suspender's nested count is fully released"
     );
     assert_eq!(
-        pt.get(target.inner()).unwrap().status,
+        pt.get(&target).unwrap().status,
         ProcessStatus::Runnable,
         "the target becomes schedulable once its only suspender exits"
     );
@@ -1103,7 +1087,7 @@ fn process_display_self_backtrace_returns_true() {
     // Give the target a spawn point so the dump has a real MFA to print.
     let m = pt.atom_table().intern("my_mod").unwrap();
     let f = pt.atom_table().intern("init").unwrap();
-    pt.get_mut(caller.inner()).unwrap().initial_call = Some((m, f, 0));
+    pt.get_mut(&caller).unwrap().initial_call = Some((m, f, 0));
 
     let pid_term = Term::pid(caller.clone());
     let result = dispatch(
@@ -1150,7 +1134,7 @@ fn process_display_dead_pid_returns_badarg() {
     let table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
-    let dead = dead_pid();
+    let dead = dead_pid(&pt);
 
     let result = dispatch(
         &table,
@@ -1232,11 +1216,11 @@ fn spawn_monitor_3_returns_pid_ref_tuple_and_records_monitor() {
     let (child_pid, mref) = match result.view() {
         ReprView::Tuple(parts) if parts.len() == 2 => {
             let pid = match parts[0].view() {
-                ReprView::Pid(p) => p.inner().clone(),
+                ReprView::Pid(p) => p.clone(),
                 other => panic!("element 1 must be a pid, got {other:?}"),
             };
             let r = match parts[1].view() {
-                ReprView::Ref(r) => r.inner().clone(),
+                ReprView::Ref(r) => r.clone(),
                 other => panic!("element 2 must be a reference, got {other:?}"),
             };
             (pid, r)
@@ -1247,7 +1231,7 @@ fn spawn_monitor_3_returns_pid_ref_tuple_and_records_monitor() {
     // The caller (observer) records the returned ref in monitors_out, and the
     // child (target) records the symmetric monitors_in entry -- the monitor is
     // wired at spawn, not lazily.
-    let caller_proc = pt.get(caller.inner()).expect("caller in table");
+    let caller_proc = pt.get(&caller).expect("caller in table");
     assert!(
         caller_proc
             .rare_opt()
@@ -1285,11 +1269,11 @@ fn spawn_monitor_3_child_exit_delivers_down_with_returned_ref() {
     let (child_pid, mref) = match result.view() {
         ReprView::Tuple(parts) if parts.len() == 2 => {
             let pid = match parts[0].view() {
-                ReprView::Pid(p) => p.inner().clone(),
+                ReprView::Pid(p) => p.clone(),
                 _ => panic!("expected pid"),
             };
             let r = match parts[1].view() {
-                ReprView::Ref(r) => r.inner().clone(),
+                ReprView::Ref(r) => r.clone(),
                 _ => panic!("expected ref"),
             };
             (pid, r)
@@ -1303,7 +1287,7 @@ fn spawn_monitor_3_child_exit_delivers_down_with_returned_ref() {
     // ahead of the monitor registration.
     pt.exit_process(&child_pid, ExitReason::Normal);
 
-    let caller_proc = pt.get_mut(caller.inner()).expect("caller in table");
+    let caller_proc = pt.get_mut(&caller).expect("caller in table");
     let down = caller_proc
         .next_signal()
         .expect("caller must have a queued DOWN signal after child exit");
@@ -1317,7 +1301,7 @@ fn spawn_monitor_3_child_exit_delivers_down_with_returned_ref() {
                 ref_id, mref,
                 "DOWN must carry the ref returned by spawn_monitor/3"
             );
-            assert_eq!(pid.inner(), &child_pid, "DOWN must name the child pid");
+            assert_eq!(pid, child_pid, "DOWN must name the child pid");
         }
         other => panic!("expected Signal::Down, got {other:?}"),
     }
@@ -1605,7 +1589,7 @@ fn start_timer_3_small_time_still_succeeds() {
 fn ref_identity(t: &Term) -> (String, u32, Vec<u32>) {
     match t.view() {
         ReprView::Ref(r) => {
-            let r = r.inner();
+            let r = r.to_erly();
             (
                 r.node().as_str().to_string(),
                 r.creation(),
@@ -1618,7 +1602,7 @@ fn ref_identity(t: &Term) -> (String, u32, Vec<u32>) {
 
 /// Drain a process's mailbox into a Vec of message terms (FIFO order).
 fn mailbox_msgs(pt: &ProcessTable, pid: &Pid) -> Vec<Term> {
-    pt.get(pid.inner())
+    pt.get(pid)
         .expect("process must still be live")
         .inbox
         .peek_all()
@@ -1844,7 +1828,7 @@ fn cancel_and_read_unknown_ref_return_false() {
 
     // A fresh make_ref-shaped ref (creation 0, high id words) that was never a
     // timer -- the wheel has no entry under it.
-    let fake = make_ref_term(987654, 321);
+    let fake = make_ref_term(&pt, 987654, 321);
 
     let c = dispatch(
         &table,
@@ -2497,7 +2481,7 @@ fn io_put_chars_1_routes_to_custom_group_leader_as_binary() {
         "tag must be io_request"
     );
     assert!(
-        matches!(elems[1].view(), ReprView::Pid(p) if p.inner() == caller.inner()),
+        matches!(elems[1].view(), ReprView::Pid(p) if p == &caller),
         "From must be the caller pid"
     );
     let ReprView::Tuple(req) = elems[3].view() else {
@@ -2623,7 +2607,7 @@ fn io_format_3_to_registered_io_server_forwards_io_request() {
         "tag must be io_request"
     );
     assert!(
-        matches!(elems[1].view(), ReprView::Pid(p) if p.inner() == caller.inner()),
+        matches!(elems[1].view(), ReprView::Pid(p) if p == &caller),
         "From must be the caller pid so the io_reply routes back to it"
     );
     // Function-form request: {put_chars, unicode, io_lib, format, [Fmt, Args]}.

@@ -115,25 +115,30 @@ fn hamt_off_heap(hamt: imbl::HashMap<Term, Term>) -> imbl::HashMap<Term, Term> {
 // SortedMap -- compile-time sorted-key invariant for Repr::Map
 // ---------------------------------------------------------------------------
 
-/// A sorted key-value map: `Vec<(Term, Term)>` guaranteed to be in strictly
-/// ascending BEAM term-order by key, with no duplicate keys.
+/// A flat-map key-value vector, sorted in strictly ascending BEAM term order
+/// with no duplicate keys when constructed.
 ///
-/// The invariant is unforgeable: the private inner field can only be written
-/// via `SortedMap::new` (which sorts + deduplicates) or
-/// `SortedMap::from_sorted_unchecked` (which asserts the invariant in both
-/// debug and release builds; the name signals caller responsibility).
-/// Every `Repr::Map(SortedMap)` value therefore carries the invariant by
-/// construction; no consumer needs to remember to sort.
+/// `SortedMap::new` sorts and de-duplicates, while
+/// `SortedMap::from_sorted_unchecked` asserts the construction-time invariant
+/// in every build. OTP Internal pid/port/ref ordering can later change when the
+/// VM's distribution identity changes. OTP preserves a retained flat map's
+/// physical slots in that case rather than repairing it; DREAM does the same.
+/// The private preserved-order constructor carries an already-existing
+/// lifecycle-stale layout through mutation without silently sorting it.
 ///
 /// ## OTP-compatible ordering
 ///
-/// Keys are stored in BEAM term order (`Term: Ord`), which uses lexicographic
-/// string order for atoms. OTP's flatmap stores atom keys in atom-table-index
-/// order, which differs from string order. `SortedMap` retains string order
-/// for storage (binary-search lookup depends on it); map `<`/`>` comparison
-/// re-sorts the atom partition by index in `compare_maps_sorted`, matching
-/// OTP's term ordering without changing the storage layout.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Keys are initially stored in BEAM term order (`Term: Ord`), which uses
+/// lexicographic string order for atoms. OTP's flatmap stores atom keys in
+/// atom-table-index order, which differs from string order. An internal
+/// identity key can also change its visible node incarnation while retaining
+/// identity, making an existing map's order stale. Point operations therefore
+/// validate a binary-search candidate by exact equality and fall back to a
+/// bounded equality scan when the physical order is stale. Map equality,
+/// hashing, and `<`/`>` comparison current-sort a borrowed pair stream without
+/// changing the stored enumeration; comparison then reorders the atom
+/// partition by index to match OTP's map term ordering.
+#[derive(Debug, Clone)]
 pub struct SortedMap(Vec<(Term, Term)>);
 
 impl SortedMap {
@@ -187,6 +192,19 @@ impl SortedMap {
         SortedMap(pairs)
     }
 
+    /// Rebuild a flat map while preserving its existing enumeration order.
+    ///
+    /// An internal pid/ref/port key compares through the VM's current node
+    /// incarnation. Starting or stopping distribution can therefore make a
+    /// previously sorted flat-map order stale without changing any key's
+    /// identity. OTP preserves that stored order and still finds keys by exact
+    /// equality. Mutation paths use this constructor after a validated binary
+    /// search with a bounded equality fallback so update/remove do not silently
+    /// recanonicalize enumeration.
+    pub(crate) fn from_preserved_order(pairs: Vec<(Term, Term)>) -> Self {
+        SortedMap(pairs)
+    }
+
     /// The number of key-value pairs.
     #[inline]
     pub fn len(&self) -> usize {
@@ -205,12 +223,11 @@ impl SortedMap {
         &self.0
     }
 
-    /// Consume the `SortedMap`, returning the owned sorted pairs.
+    /// Consume the `SortedMap`, returning the owned pairs in stored order.
     ///
-    /// The caller receives a `Vec<(Term, Term)>` that is guaranteed to be
-    /// in sorted order. If the caller intends to insert or remove entries,
-    /// it must re-wrap the result in a new `SortedMap` via `new` or
-    /// `from_sorted_unchecked` to restore the invariant.
+    /// A retained map can be lifecycle-stale, so the returned vector is not
+    /// necessarily sorted by the keys' current visible identities. Callers
+    /// that require canonical current order must sort explicitly.
     #[inline]
     pub fn into_vec(self) -> Vec<(Term, Term)> {
         self.0
@@ -243,6 +260,34 @@ impl SortedMap {
     #[inline]
     pub(crate) fn entries_mut(&mut self) -> &mut [(Term, Term)] {
         &mut self.0
+    }
+}
+
+impl PartialEq for SortedMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        sorted_map_pair_refs(self.as_slice())
+            .into_iter()
+            .zip(sorted_map_pair_refs(other.as_slice()))
+            .all(|((left_key, left_value), (right_key, right_value))| {
+                compare_terms_iterative(left_key, right_key, true) == Ordering::Equal
+                    && compare_terms_iterative(left_value, right_value, true) == Ordering::Equal
+            })
+    }
+}
+
+impl Eq for SortedMap {}
+
+impl Hash for SortedMap {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let pairs = sorted_map_pair_refs(self.as_slice());
+        pairs.len().hash(state);
+        for (key, value) in pairs {
+            hash_term_iterative(key, state);
+            hash_term_iterative(value, state);
+        }
     }
 }
 
@@ -1130,6 +1175,27 @@ impl Term {
             Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(sm.into_vec())))
         } else {
             Term::from_boxed(Boxed::Map(sm))
+        }
+    }
+
+    /// Rebuild a flat map without changing its stored enumeration order.
+    ///
+    /// Used after an existing small map is updated or has a key removed. The
+    /// order may be lifecycle-stale after distribution activation, but remains
+    /// BEAM-observable and must not be globally recanonicalized.
+    #[doc(hidden)]
+    pub fn map_from_preserved_pairs(pairs: Vec<(Term, Term)>) -> Term {
+        assert!(
+            pairs
+                .iter()
+                .enumerate()
+                .all(|(index, (key, _))| pairs[..index].iter().all(|(other, _)| other != key)),
+            "a preserved map order must not contain duplicate keys"
+        );
+        if pairs.len() > MAP_SMALL_MAP_LIMIT {
+            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(pairs)))
+        } else {
+            Term::from_boxed(Boxed::Map(SortedMap::from_preserved_order(pairs)))
         }
     }
 
@@ -2822,23 +2888,26 @@ fn display_term_iterative(root: &Term, f: &mut std::fmt::Formatter<'_>) -> std::
                     f.write_str(">>")?;
                 }
                 ReprView::Pid(pid) => {
-                    let pid = pid.inner();
-                    let channel = display_channel_no(pid.node(), pid.creation());
-                    write!(f, "<{}.{}.{}>", channel, pid.id(), pid.serial())?;
+                    pid.with_erly_parts(|node, id, serial, creation| {
+                        let channel = display_channel_no(node, creation);
+                        write!(f, "<{channel}.{id}.{serial}>")
+                    })?;
                 }
                 ReprView::Ref(reference) => {
-                    let reference = reference.inner();
-                    let channel = display_channel_no(reference.node(), reference.creation());
-                    write!(f, "#Ref<{channel}")?;
-                    for id_word in reference.ids().iter().rev() {
-                        write!(f, ".{id_word}")?;
-                    }
-                    f.write_str(">")?;
+                    reference.with_erly_parts(|node, creation, ids| {
+                        let channel = display_channel_no(node, creation);
+                        write!(f, "#Ref<{channel}")?;
+                        for id_word in ids.iter().rev() {
+                            write!(f, ".{id_word}")?;
+                        }
+                        f.write_str(">")
+                    })?;
                 }
                 ReprView::Port(port) => {
-                    let port = port.inner();
-                    let channel = display_channel_no(port.node(), port.creation());
-                    write!(f, "#Port<{}.{}>", channel, port.id())?;
+                    port.with_erly_parts(|node, id, creation| {
+                        let channel = display_channel_no(node, creation);
+                        write!(f, "#Port<{channel}.{id}>")
+                    })?;
                 }
                 ReprView::Fun(closure) => match closure.kind {
                     FunKind::Local => {
@@ -3613,6 +3682,98 @@ mod display_tests {
     }
 
     #[test]
+    fn retained_map_identity_activation_keeps_logical_eq_ord_and_hash_consistent() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        use crate::{
+            NodeIdentityReservation, NodeName, Pid, VmIdentityDomain, VmIdentityRuntimeOwner,
+        };
+
+        fn hash(value: &impl Hash) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let domain = VmIdentityDomain::new();
+        let _runtime_owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let local = Term::pid(domain.mint_pid(7, 0).unwrap());
+        let external = Term::pid(Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("peer@map-order.test"),
+            7,
+            0,
+            1,
+        )));
+
+        assert!(
+            local < external,
+            "nonode@nohost initially sorts before the external peer"
+        );
+        let retained =
+            Term::map_from_pairs(vec![(local.clone(), int(1)), (external.clone(), int(2))]);
+
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation =
+            NodeIdentityReservation::exact(NodeName::parse("zed@map-order.test").unwrap(), 91)
+                .unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+
+        assert!(
+            local > external,
+            "the activated local node now sorts after the external peer"
+        );
+        let fresh = Term::map_from_pairs(vec![(local.clone(), int(1)), (external.clone(), int(2))]);
+
+        let ReprView::Map(retained_pairs) = retained.view() else {
+            panic!("two-entry retained map must stay flat");
+        };
+        let ReprView::Map(fresh_pairs) = fresh.view() else {
+            panic!("two-entry fresh map must stay flat");
+        };
+        assert_eq!(retained_pairs.as_slice()[0].0, local);
+        assert_eq!(fresh_pairs.as_slice()[0].0, external);
+        assert_ne!(
+            retained_pairs.as_slice(),
+            fresh_pairs.as_slice(),
+            "OTP-compatible retained enumeration remains physically stale"
+        );
+        assert_eq!(
+            retained_pairs, fresh_pairs,
+            "public SortedMap equality must compare logical current order"
+        );
+        assert_eq!(
+            hash(retained_pairs),
+            hash(fresh_pairs),
+            "public SortedMap hashing must compare logical current order"
+        );
+
+        assert_eq!(retained, fresh);
+        assert_eq!(retained.cmp(&fresh), Ordering::Equal);
+        assert_eq!(hash(&retained), hash(&fresh));
+
+        let nested_retained = Term::tuple(vec![Term::tuple(vec![retained])]);
+        let nested_fresh = Term::tuple(vec![Term::tuple(vec![fresh])]);
+        assert_eq!(nested_retained, nested_fresh);
+        assert_eq!(nested_retained.cmp(&nested_fresh), Ordering::Equal);
+        assert_eq!(
+            hash(&nested_retained),
+            hash(&nested_fresh),
+            "iterative compound hashing must use the same logical map order"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a preserved map order must not contain duplicate keys")]
+    fn map_from_preserved_pairs_rejects_duplicates_before_hamt_promotion() {
+        let mut pairs: Vec<_> = (0..32).map(|key| (int(key), int(key))).collect();
+        pairs.push((int(0), int(99)));
+        let _ = Term::map_from_preserved_pairs(pairs);
+    }
+
+    #[test]
     fn map_from_pairs_handles_empty_input() {
         let t = Term::map_from_pairs(vec![]);
         let crate::ReprOwned::Map(sm) = t.into_repr_owned() else {
@@ -3898,7 +4059,7 @@ mod display_tests {
             .parse::<erly_symbols::Atom>()
             .expect("valid atom");
         let inner = erly_symbols::Pid::new(node_atom, 42, 7, 0);
-        let t = Term::from(crate::Pid::new(inner));
+        let t = Term::from(crate::Pid::external(inner));
         // local node, id=42, serial=7 -> channel 0
         assert_eq!(display(&t), "<0.42.7>");
     }
@@ -3912,7 +4073,7 @@ mod display_tests {
             .parse::<erly_symbols::Atom>()
             .expect("valid atom");
         let inner = erly_symbols::Ref::new(node_atom, 0, &[1, 2, 3]).expect("valid ref");
-        let t = Term::from(crate::Ref::new(inner));
+        let t = Term::from(crate::Ref::external(inner));
         // local node, ids=[1,2,3] printed high-to-low: 3.2.1 -> channel 0
         assert_eq!(display(&t), "#Ref<0.3.2.1>");
     }
@@ -3926,7 +4087,7 @@ mod display_tests {
             .parse::<erly_symbols::Atom>()
             .expect("valid atom");
         let inner = erly_symbols::Port::new(node_atom, 5, 0);
-        let t = Term::from(crate::Port::new(inner));
+        let t = Term::from(crate::Port::external(inner));
         // local node, id=5 -> channel 0
         assert_eq!(display(&t), "#Port<0.5>");
     }
@@ -3956,7 +4117,7 @@ mod display_tests {
             .expect("valid atom");
         // creation = 5 (non-zero) -- OTP still prints channel 0 for a local ref.
         let inner = erly_symbols::Ref::new(node_atom, 5, &[1, 2, 3]).expect("valid ref");
-        let t = Term::from(crate::Ref::new(inner));
+        let t = Term::from(crate::Ref::external(inner));
         assert_eq!(
             display(&t),
             "#Ref<0.3.2.1>",
@@ -3971,7 +4132,7 @@ mod display_tests {
             .expect("valid atom");
         // creation = 7 (non-zero) -- OTP still prints channel 0 for a local pid.
         let inner = erly_symbols::Pid::new(node_atom, 42, 7, 7);
-        let t = Term::from(crate::Pid::new(inner));
+        let t = Term::from(crate::Pid::external(inner));
         assert_eq!(
             display(&t),
             "<0.42.7>",
@@ -3986,7 +4147,7 @@ mod display_tests {
             .expect("valid atom");
         // creation = 9 (non-zero) -- OTP still prints channel 0 for a local port.
         let inner = erly_symbols::Port::new(node_atom, 5, 9);
-        let t = Term::from(crate::Port::new(inner));
+        let t = Term::from(crate::Port::external(inner));
         assert_eq!(
             display(&t),
             "#Port<0.5>",
@@ -4004,7 +4165,7 @@ mod display_tests {
             .parse::<erly_symbols::Atom>()
             .expect("valid atom");
         let inner = erly_symbols::Ref::new(node_atom, 0, &[1, 2, 3]).expect("valid ref");
-        let t = Term::from(crate::Ref::new(inner));
+        let t = Term::from(crate::Ref::external(inner));
         let s = display(&t);
         assert!(
             s.is_ascii(),
@@ -4570,7 +4731,9 @@ impl PartialEq for Term {
                 // Map equality: same key set and same values. Both representations
                 // compare logically; a SortedMap and a HamtMap with the same
                 // key-value pairs are equal.
-                (ReprView::Map(a), ReprView::Map(b)) => a.as_slice() == b.as_slice(),
+                (ReprView::Map(_), ReprView::Map(_)) => {
+                    compare_terms_iterative(self, other, true) == Ordering::Equal
+                }
                 (ReprView::HamtMap(a), ReprView::HamtMap(b)) => a == b,
                 (ReprView::Map(sm), ReprView::HamtMap(hamt))
                 | (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
@@ -4738,21 +4901,16 @@ impl Hash for Term {
     ///   index + old_uniq + env; external funs hash module + function + arity.
     ///   OTP citation: `utils.c` lines 1257-1278.
     ///
-    /// - `Ref`: hashed on node atom + `creation` + significant id words
-    ///   (trailing zeros stripped), matching `compare_refs` which defines `Eq`
-    ///   for refs. OTP citation: `utils.c` lines 2262-2287 (`ref_common`) +
-    ///   1714-1723 (`CMP_NODES`, which folds `creation` into node identity).
-    ///   Hashing `creation` keeps the "hash exactly the equality-defining
-    ///   fields" invariant; it is a no-op for this-node refs (all creation 0)
-    ///   and separates foreign different-incarnation refs (now `!=` under Eq).
+    /// - `Ref`: hashed on significant id words (trailing zeros stripped).
+    ///   Internal identities follow the VM's wire incarnation, so node and
+    ///   creation cannot enter a stable hash. Unequal incarnations may
+    ///   intentionally collide. See ADR 0040.
     ///
-    /// - `Port`: hashed on node atom + creation + id, matching
-    ///   `compare_ports`. OTP citation: `utils.c` lines 2223-2234 plus
-    ///   `CMP_NODES` at lines 1714-1723.
+    /// - `Port`: hashed on id. Node and creation still participate in equality
+    ///   and ordering, but not in the lifecycle-stable hash.
     ///
-    /// - `Pid`: hashed on serial + id + node atom + creation, matching
-    ///   `compare_pids`. OTP citation: `utils.c` lines 1804-1809 plus
-    ///   `CMP_NODES` at lines 1714-1723.
+    /// - `Pid`: hashed on serial + id. As with ports and refs, unequal node
+    ///   incarnations may collide so Internal hashes remain stable.
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self.view() {
             // Int: discriminant 0u8 + i64 value. Int never equals Float or
@@ -4813,28 +4971,16 @@ impl Hash for Term {
                     }
                 }
             }
-            // Ref: hash the fields that define equality: node atom, creation,
-            // and the significant id words (trailing zeros stripped), matching
-            // compare_refs. creation is a no-op for this-node refs (all 0) and
-            // distinguishes foreign different-incarnation refs.
+            // Ref: stable significant id words only. Node incarnation remains
+            // in Eq/Ord but deliberately does not perturb the hash (ADR 0040).
             ReprView::Ref(r) => {
                 3u8.hash(state);
-                let ir = r.inner();
-                ir.node().hash(state);
-                ir.creation().hash(state);
-                let ids = ir.ids();
-                // Strip trailing zeros for hash consistency with compare_refs.
-                let sig_len = ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
-                ids[..sig_len].hash(state);
+                r.hash(state);
             }
-            // Port: hash the canonical node identity, then id, matching
-            // compare_ports and OTP's CMP_NODES-before-port-number order.
+            // Port: stable numeric id only.
             ReprView::Port(p) => {
                 4u8.hash(state);
-                let ip = p.inner();
-                ip.node().hash(state);
-                ip.creation().hash(state);
-                ip.id().hash(state);
+                p.hash(state);
             }
             // Resource: hash the Arc pointer address. Two Resources from the same
             // Arc are equal under Eq (ptr_eq), so they must hash equal; using the
@@ -4847,15 +4993,10 @@ impl Hash for Term {
                 11u8.hash(state);
                 (r.as_ptr() as usize).hash(state);
             }
-            // Pid: hash serial + id + canonical node identity, matching
-            // compare_pids and OTP's pid_common -> CMP_NODES order.
+            // Pid: stable serial + id only.
             ReprView::Pid(p) => {
                 5u8.hash(state);
-                let ip = p.inner();
-                ip.serial().hash(state);
-                ip.id().hash(state);
-                ip.node().hash(state);
-                ip.creation().hash(state);
+                p.hash(state);
             }
             ReprView::Tuple(elems) => {
                 6u8.hash(state);
@@ -4866,8 +5007,9 @@ impl Hash for Term {
             }
             ReprView::Map(sm) => {
                 7u8.hash(state);
-                sm.len().hash(state);
-                for (key, value) in sm {
+                let pairs = sorted_map_pair_refs(sm.as_slice());
+                pairs.len().hash(state);
+                for (key, value) in pairs {
                     hash_term_iterative(key, state);
                     hash_term_iterative(value, state);
                 }
@@ -4969,8 +5111,7 @@ impl Hash for Term {
 enum HashTask<'a> {
     Term(&'a Term),
     Elements(&'a [Term], usize),
-    FlatPairs(&'a [(Term, Term)], usize),
-    HamtPairs(Vec<(&'a Term, &'a Term)>, usize),
+    MapPairs(Vec<(&'a Term, &'a Term)>, usize),
     RecordFields(&'a [(AtomIndex, Term)], usize),
 }
 
@@ -5019,19 +5160,11 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 }
                 ReprView::Ref(reference) => {
                     3u8.hash(state);
-                    let reference = reference.inner();
-                    reference.node().hash(state);
-                    reference.creation().hash(state);
-                    let ids = reference.ids();
-                    let significant = ids.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
-                    ids[..significant].hash(state);
+                    reference.hash(state);
                 }
                 ReprView::Port(port) => {
                     4u8.hash(state);
-                    let port = port.inner();
-                    port.node().hash(state);
-                    port.creation().hash(state);
-                    port.id().hash(state);
+                    port.hash(state);
                 }
                 ReprView::Resource(resource) => {
                     11u8.hash(state);
@@ -5039,11 +5172,7 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 }
                 ReprView::Pid(pid) => {
                     5u8.hash(state);
-                    let pid = pid.inner();
-                    pid.serial().hash(state);
-                    pid.id().hash(state);
-                    pid.node().hash(state);
-                    pid.creation().hash(state);
+                    pid.hash(state);
                 }
                 ReprView::Tuple(elements) => {
                     6u8.hash(state);
@@ -5052,14 +5181,15 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 }
                 ReprView::Map(map) => {
                     7u8.hash(state);
-                    map.len().hash(state);
-                    pending.push(HashTask::FlatPairs(map.as_slice(), 0));
+                    let pairs = sorted_map_pair_refs(map.as_slice());
+                    pairs.len().hash(state);
+                    pending.push(HashTask::MapPairs(pairs, 0));
                 }
                 ReprView::HamtMap(map) => {
                     7u8.hash(state);
                     let pairs = sorted_hamt_pair_refs(map);
                     pairs.len().hash(state);
-                    pending.push(HashTask::HamtPairs(pairs, 0));
+                    pending.push(HashTask::MapPairs(pairs, 0));
                 }
                 ReprView::Nil => 8u8.hash(state),
                 ReprView::Cons(head, tail) => {
@@ -5091,17 +5221,10 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                     pending.push(HashTask::Term(&elements[index]));
                 }
             }
-            HashTask::FlatPairs(pairs, index) => {
-                if index < pairs.len() {
-                    pending.push(HashTask::FlatPairs(pairs, index + 1));
-                    pending.push(HashTask::Term(&pairs[index].1));
-                    pending.push(HashTask::Term(&pairs[index].0));
-                }
-            }
-            HashTask::HamtPairs(pairs, index) => {
+            HashTask::MapPairs(pairs, index) => {
                 if index < pairs.len() {
                     let (key, value) = pairs[index];
-                    pending.push(HashTask::HamtPairs(pairs, index + 1));
+                    pending.push(HashTask::MapPairs(pairs, index + 1));
                     pending.push(HashTask::Term(value));
                     pending.push(HashTask::Term(key));
                 }
@@ -5285,8 +5408,13 @@ mod deep_comparison_tests {
         let node = "hash@trace"
             .parse::<erly_symbols::Atom>()
             .expect("valid node atom");
-        let pid = Term::pid(Pid::new(erly_symbols::Pid::new(node.clone(), 7, 3, 11)));
-        let port = Term::port(Port::new(erly_symbols::Port::new(node, 9, 13)));
+        let pid = Term::pid(Pid::external(erly_symbols::Pid::new(
+            node.clone(),
+            7,
+            3,
+            11,
+        )));
+        let port = Term::port(Port::external(erly_symbols::Port::new(node, 9, 13)));
         let tuple = Term::tuple(vec![
             Term::int(1),
             Term::atom(atom("tuple").atom().clone()),
@@ -5699,58 +5827,22 @@ fn compare_float_terms(a: f64, b: f64) -> Ordering {
 ///     RETURN_NEQ(anum[i] < bnum[i] ? -1 : 1);
 /// ```
 ///
-/// # Why comparing `creation` is correct AND safe for this-node refs
+/// # Why comparing `creation` is correct across identity provenance
 ///
 /// `creation` is compared as a full tier (after sysname, before ids), matching
 /// `CMP_NODES`. This distinguishes foreign refs from different incarnations of
 /// the same node NAME -- the latent cross-node ref-identity collision a node
 /// restart/reconnect (which bumps creation) would otherwise cause.
 ///
-/// It does NOT perturb this-node ref equality because every this-node ref is
-/// canonicalized to `creation = 0` before it reaches term comparison: DREAM
-/// mints all local refs (`make_ref/0`, monitors, timers, socket/alias refs)
-/// with creation 0, and an inbound this-node ref that round-tripped through a
-/// peer has its stamped live creation stripped back to 0 at the distribution
-/// collect boundary (`dreamvm-distribution` `normalize_inbound_ref` +
-/// `is_this_node_roundtrip` payload walk), the DREAM analogue of OTP's
-/// `dec_is_this_node` / `make_internal_ref` decode-time internalization
-/// (`external.c`). A FOREIGN node's creation is deliberately preserved there --
-/// it is real identity -- so it survives to be compared here. Two this-node
-/// refs therefore always share creation 0 and the creation tier is a no-op
-/// among them; only genuinely foreign, different-incarnation refs differ.
+/// Internal refs instead retain their source `VmIdentityDomain`. Two refs from
+/// that same identity space compare their normalized words directly, so an
+/// atomic node/creation lifecycle transition cannot change their relationship.
+/// External refs retain their exact source-node incarnation and therefore use
+/// the node/creation tier. VM-bound decode classifies an exact-current local
+/// wire value as Internal; it does not recursively rewrite a canonical
+/// creation-zero storage value.
 fn compare_refs(a: &Ref, b: &Ref) -> Ordering {
-    let ia = a.inner();
-    let ib = b.inner();
-    // Step 1a: node sysname (CMP_NODES's first discriminator).
-    let node_cmp = ia.node().cmp(ib.node());
-    if node_cmp != Ordering::Equal {
-        return node_cmp;
-    }
-    // Step 1b: creation -- CMP_NODES's second discriminator, comparing node
-    // ENTRIES bound to `(sysname, creation)`. This-node refs are all creation 0
-    // (mint + collect-boundary internalization); foreign incarnations differ
-    // here and OTP orders them by creation before ever reaching the id words.
-    let creation_cmp = ia.creation().cmp(&ib.creation());
-    if creation_cmp != Ordering::Equal {
-        return creation_cmp;
-    }
-
-    // Steps 2-3: trailing-zero stripping then high-to-low word comparison.
-    let a_ids = ia.ids();
-    let b_ids = ib.ids();
-    // Logical length after stripping trailing zeros.
-    let a_len = a_ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
-    let b_len = b_ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
-    let sig_len = a_len.max(b_len);
-    // Compare from high index down to 0, treating out-of-bounds as 0.
-    for i in (0..sig_len).rev() {
-        let aw = a_ids.get(i).copied().unwrap_or(0);
-        let bw = b_ids.get(i).copied().unwrap_or(0);
-        if aw != bw {
-            return aw.cmp(&bw);
-        }
-    }
-    Ordering::Equal
+    a.cmp(b)
 }
 
 /// Port comparison: node atom, node creation, then id.
@@ -5766,12 +5858,7 @@ fn compare_refs(a: &Ref, b: &Ref) -> Ordering {
 /// their originating creation, so comparing `(node, creation)` reproduces the
 /// node-table identity that OTP compares by pointer before the port id.
 fn compare_ports(a: &Port, b: &Port) -> Ordering {
-    let ia = a.inner();
-    let ib = b.inner();
-    ia.node()
-        .cmp(ib.node())
-        .then_with(|| ia.creation().cmp(&ib.creation()))
-        .then_with(|| ia.id().cmp(&ib.id()))
+    a.cmp(b)
 }
 
 /// Pid comparison: serial, id (number), node atom, then node creation.
@@ -5790,18 +5877,19 @@ fn compare_ports(a: &Port, b: &Port) -> Ordering {
 /// fields for local and external shapes, so the final two tiers reproduce that
 /// comparison without needing OTP's internal/external representation split.
 fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
-    let ia = a.inner();
-    let ib = b.inner();
-    ia.serial()
-        .cmp(&ib.serial())
-        .then_with(|| ia.id().cmp(&ib.id()))
-        .then_with(|| ia.node().cmp(ib.node()))
-        .then_with(|| ia.creation().cmp(&ib.creation()))
+    a.cmp(b)
 }
 
-/// Borrow a flat map's already-exact-sorted key/value stream.
+/// Borrow and exact-sort a flat map by the keys' current visible identities.
+///
+/// Distribution activation can change where an internal pid/port/ref sorts
+/// relative to external identities while OTP preserves the retained flat
+/// map's physical enumeration. Equality, ordering, and hashing consume this
+/// logical current-order view without mutating that observable storage order.
 fn sorted_map_pair_refs(pairs: &[(Term, Term)]) -> Vec<(&Term, &Term)> {
-    pairs.iter().map(|(key, value)| (key, value)).collect()
+    let mut pairs: Vec<_> = pairs.iter().map(|(key, value)| (key, value)).collect();
+    pairs.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
+    pairs
 }
 
 /// Borrow and exact-sort a HAMT map without cloning its term graphs.
@@ -6077,19 +6165,19 @@ mod tests {
     fn make_pid(node: &str, id: u32, serial: u32, creation: u32) -> Term {
         let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
         let inner = erly_symbols::Pid::new(node_atom, id, serial, creation);
-        Term::from(crate::Pid::new(inner))
+        Term::from(crate::Pid::external(inner))
     }
 
     fn make_ref(node: &str, creation: u32, ids: &[u32]) -> Term {
         let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
         let inner = erly_symbols::Ref::new(node_atom, creation, ids).expect("valid ref");
-        Term::from(crate::Ref::new(inner))
+        Term::from(crate::Ref::external(inner))
     }
 
     fn make_port(node: &str, id: u64, creation: u32) -> Term {
         let node_atom = node.parse::<erly_symbols::Atom>().expect("valid atom");
         let inner = erly_symbols::Port::new(node_atom, id, creation);
-        Term::from(crate::Port::new(inner))
+        Term::from(crate::Port::external(inner))
     }
 
     #[test]
@@ -6535,7 +6623,7 @@ mod tests {
     }
 
     #[test]
-    fn ref_creation_hash_consistent_with_eq() {
+    fn ref_hash_is_stable_across_creation_changes() {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         fn term_hash(t: &Term) -> u64 {
@@ -6548,14 +6636,15 @@ mod tests {
         let r2 = make_ref("a@b", 4, &[1, 2, 3]);
         assert_eq!(r1, r2);
         assert_eq!(term_hash(&r1), term_hash(&r2), "equal refs must hash equal");
-        // Creation-differing refs are now unequal; hashing creation separates
-        // them (not required by the contract, but keeps hash quality).
+        // Creation-differing refs are unequal but deliberately collide. An
+        // Internal ref follows the VM's creation across distribution restart,
+        // so its hash must derive only from the stable numeric words.
         let r3 = make_ref("a@b", 5, &[1, 2, 3]);
         assert_ne!(r1, r3);
-        assert_ne!(
+        assert_eq!(
             term_hash(&r1),
             term_hash(&r3),
-            "creation participates in the ref hash"
+            "reference hashes exclude mutable node incarnation"
         );
     }
 
@@ -6739,7 +6828,7 @@ mod tests {
     }
 
     #[test]
-    fn pid_and_port_creation_participate_in_root_and_nested_hash_streams() {
+    fn pid_and_port_hashes_are_stable_across_creation_changes() {
         use std::collections::hash_map::DefaultHasher;
 
         fn term_hash(term: &Term) -> u64 {
@@ -6753,12 +6842,12 @@ mod tests {
         let port1 = make_port("a@b", 7, 1);
         let port2 = make_port("a@b", 7, 2);
 
-        assert_ne!(term_hash(&pid1), term_hash(&pid2));
-        assert_ne!(term_hash(&port1), term_hash(&port2));
-        assert_ne!(
+        assert_eq!(term_hash(&pid1), term_hash(&pid2));
+        assert_eq!(term_hash(&port1), term_hash(&port2));
+        assert_eq!(
             term_hash(&Term::tuple(vec![pid1, port1])),
             term_hash(&Term::tuple(vec![pid2, port2])),
-            "iterative compound hashing must include child node creation"
+            "compound hashing keeps child identity hashes stable across restart"
         );
     }
 

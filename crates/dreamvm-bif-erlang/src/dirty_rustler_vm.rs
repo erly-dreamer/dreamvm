@@ -23,25 +23,21 @@ use std::sync::Arc;
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_bif_traits::LocalPidDomain;
 use dreamvm_error::{Exception, NativeOutcome, OffHeapException};
-use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::{Atom, Pid, Ref};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 use crate::ExportRegistry;
 
 pub(crate) struct DirtyRustlerVm {
     atom_table: Arc<AtomTable>,
     export_registry: Arc<ExportRegistry>,
-    /// Interim allocator identity matching every current DREAM reference
-    /// source. ADR 0040 replaces this snapshot with `VmIdentityDomain`; do not
-    /// treat it as the final per-VM provenance model.
-    local_allocator_node: Atom,
+    identity_domain: VmIdentityDomain,
     process: Option<DirtyRustlerProcess>,
 }
 
 struct DirtyRustlerProcess {
     queries: Arc<dyn RustlerDirtyProcessQueries>,
     effects: Option<Arc<dyn RustlerDirtyProcessEffects>>,
-    local_pid_domain: LocalPidDomain,
 }
 
 /// The scheduler query route closed before a dirty worker received its reply.
@@ -178,7 +174,9 @@ impl<'call> RustlerDirtyVm<'call> {
     pub fn make_ref(self) -> Ref {
         let counter = dreamvm_term::next_ref_counter();
         let words = dreamvm_term::ref_counter_words(counter);
-        Ref::new(self.vm.local_allocator_node.clone(), 0, &words)
+        self.vm
+            .identity_domain
+            .mint_ref(words)
             .expect("fresh dirty Rustler ref uses valid allocator fields")
     }
 
@@ -190,6 +188,7 @@ impl<'call> RustlerDirtyVm<'call> {
             safe,
             &self.vm.atom_table,
             Some(self.vm.export_registry.as_ref()),
+            &self.vm.identity_domain,
         )
     }
 
@@ -211,7 +210,7 @@ impl<'call> RustlerDirtyVm<'call> {
     /// Return the exact VM domain carried by local pid handles.
     #[doc(hidden)]
     pub fn local_pid_domain(self) -> LocalPidDomain {
-        self.process().local_pid_domain.clone()
+        LocalPidDomain::from_vm_domain(self.vm.identity_domain.clone())
     }
 
     /// Convert a pid naming this VM to its canonical local identity.
@@ -298,12 +297,12 @@ inventory::collect!(RustlerDirtyRegistration);
 pub(crate) fn bind(
     atom_table: Arc<AtomTable>,
     export_registry: Arc<ExportRegistry>,
-    local_allocator_node: Atom,
+    identity_domain: VmIdentityDomain,
 ) -> Arc<DirtyRustlerVm> {
     Arc::new(DirtyRustlerVm {
         atom_table,
         export_registry,
-        local_allocator_node,
+        identity_domain,
         process: None,
     })
 }
@@ -311,14 +310,12 @@ pub(crate) fn bind(
 pub(crate) fn bind_process(
     vm: &mut Arc<DirtyRustlerVm>,
     queries: Arc<dyn RustlerDirtyProcessQueries>,
-    local_pid_domain: LocalPidDomain,
 ) {
     let vm = Arc::get_mut(vm)
         .expect("dirty Rustler process queries must bind before the BIF table is shared");
     vm.process = Some(DirtyRustlerProcess {
         queries,
         effects: None,
-        local_pid_domain,
     });
 }
 

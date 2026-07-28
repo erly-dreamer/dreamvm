@@ -255,7 +255,7 @@ fn drive_caller_with_shared_process_limit(
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         workers,
-        std::sync::Arc::new(|_: &erly_symbols::Pid| 0),
+        std::sync::Arc::new(|_: &dreamvm_term::Pid| 0),
     );
     let mut schedulers = set.into_schedulers();
     let run_fn = schedulers[0]

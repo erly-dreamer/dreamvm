@@ -205,7 +205,7 @@ fn build_sched(fixture: &str) -> (Scheduler, DreamModule) {
 /// Spawn a process that parks immediately (waits forever) so its mailbox
 /// accumulates messages without being consumed -- used for the tracer and for
 /// the `Other` link target in the procs scenarios.
-fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
 
     let at = sched.atom_table();
@@ -249,7 +249,7 @@ fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
 }
 
 /// Drive the scheduler until `target` exits (or the run drains).
-fn drive_until_exit(sched: &mut Scheduler, target: &erly_symbols::Pid) {
+fn drive_until_exit(sched: &mut Scheduler, target: &DreamPid) {
     for _ in 0..1_000_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, _) if &pid == target => break,
@@ -264,12 +264,7 @@ fn drive_until_exit(sched: &mut Scheduler, target: &erly_symbols::Pid) {
 
 /// Register a tracee in the default session's tracees map + set its PCB flags,
 /// mirroring `erlang:trace/3`.
-fn install_tracee(
-    sched: &mut Scheduler,
-    tracee: &erly_symbols::Pid,
-    flags: u32,
-    tracer: &erly_symbols::Pid,
-) {
+fn install_tracee(sched: &mut Scheduler, tracee: &DreamPid, flags: u32, tracer: &DreamPid) {
     {
         let proc = sched
             .process_table_mut()
@@ -285,7 +280,7 @@ fn install_tracee(
 }
 
 /// Read the tracer mailbox in arrival order and render each message.
-fn render_mailbox(sched: &mut Scheduler, tracer: &erly_symbols::Pid) -> Vec<String> {
+fn render_mailbox(sched: &mut Scheduler, tracer: &DreamPid) -> Vec<String> {
     sched
         .process_table_mut()
         .get(tracer)
@@ -355,7 +350,7 @@ fn run_procs(extra_flags: u32) -> Vec<String> {
     let other = spawn_parked(&mut sched);
 
     let run_fn = sched.atom_table().intern("run").expect("intern");
-    let other_term = Term::pid(DreamPid::new(other.clone()));
+    let other_term = Term::pid(other.clone());
     let tracee = sched.spawn(
         module,
         EntryPoint {

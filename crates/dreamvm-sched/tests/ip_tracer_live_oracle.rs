@@ -105,11 +105,12 @@ fn send_trace_streams_to_ip_tracer_client() {
     // `dbg:trace_port(ip, {0, 200})` opens this exact port form (ephemeral TCP
     // port, queue size 200, flags 2). Drive it through the real `open_port`
     // body so the recognition + listener bind is exercised.
-    let owner = sched.process_table().iter_pids().next().unwrap_or_else(|| {
-        // No process yet; synthesise an owner pid for the port table.
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
-        erly_symbols::Pid::new(node, 1, 0, 0)
-    });
+    // No process exists yet; synthesize an owner in this scheduler's identity
+    // domain for the port table.
+    let owner = sched
+        .vm_identity_domain()
+        .mint_pid(1, 0)
+        .expect("the synthetic owner fits this scheduler VM");
     let handle = tokio::runtime::Runtime::new().expect("rt");
     let port_name = Term::tuple(vec![
         Term::atom(erly_symbols::Atom::from_utf8(b"spawn").unwrap()),
@@ -130,14 +131,17 @@ fn send_trace_streams_to_ip_tracer_client() {
     let ReprView::Port(port) = port_term.view() else {
         panic!("open_port must return a Port term");
     };
-    let port_id = port.inner().id();
     assert!(
-        sched.port_table_mut().is_ip_tracer(port_id),
+        sched
+            .port_table_mut()
+            .is_ip_tracer(port)
+            .expect("open_port returns a port owned by this scheduler VM"),
         "the opened port must be a registered IP tracer"
     );
     let listen_port = sched
         .port_table_mut()
-        .ip_tracer_local_port(port_id)
+        .ip_tracer_local_port(port)
+        .expect("open_port returns a port owned by this scheduler VM")
         .expect("ephemeral IP-tracer port must report its listen port");
 
     // --- a sink process to receive the sent message (a valid send target) ---
@@ -152,7 +156,7 @@ fn send_trace_streams_to_ip_tracer_client() {
         },
         SpawnOpts::default(),
     );
-    let dest = Term::pid(dreamvm_term::Pid::new(sink.clone()));
+    let dest = Term::pid(sink.clone());
 
     // --- worker spawn + TRACE_SEND ---
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
@@ -183,7 +187,7 @@ fn send_trace_streams_to_ip_tracer_client() {
         .port_tracers
         .write()
         .unwrap()
-        .insert(worker.clone(), port.inner().clone());
+        .insert(worker.clone(), port.clone());
 
     // The remote `dbg:trace_client(ip, Host, PortNo)` connects.
     let mut client =

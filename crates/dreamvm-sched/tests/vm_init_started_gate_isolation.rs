@@ -7,8 +7,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
-use dreamvm_term::ReprView;
-use erly_symbols::Pid;
+use dreamvm_term::{Pid, ReprView};
 
 fn scheduler_with_notifier(name: &str) -> (Scheduler, Pid) {
     let atoms = AtomTable::default();
@@ -84,6 +83,28 @@ fn independently_booting_vms_route_subscribers_to_their_exact_gate() {
     let (mut a, pid_a) = scheduler_with_notifier("a");
     let (mut b, pid_b) = scheduler_with_notifier("b");
     assert_eq!(pid_a, pid_b, "independent nonode pid spaces overlap");
+    assert!(
+        pid_a
+            .local_parts(a.process_table().identity_domain())
+            .is_some()
+    );
+    assert!(
+        pid_a
+            .local_parts(b.process_table().identity_domain())
+            .is_none(),
+        "matching visible pid fields must not confer authority in another VM"
+    );
+    assert!(
+        pid_b
+            .local_parts(b.process_table().identity_domain())
+            .is_some()
+    );
+    assert!(
+        pid_b
+            .local_parts(a.process_table().identity_domain())
+            .is_none(),
+        "each subscriber must retain its originating VM identity"
+    );
 
     let gate_a = a.init_started_gate();
     let gate_b = b.init_started_gate();

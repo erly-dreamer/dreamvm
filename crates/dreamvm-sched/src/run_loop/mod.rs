@@ -28,9 +28,8 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, Process, ProcessStatus, SpawnOpts};
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
-use erly_symbols::Pid as ErlPid;
 
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
 use helpers::{
@@ -83,7 +82,7 @@ struct RunningGcSnapshot {
     young_limit: usize,
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
-    tracer: Option<ErlPid>,
+    tracer: Option<DreamPid>,
 }
 
 /// Clears the snapshot collector's process-local heap-cap state at slot exit.
@@ -306,7 +305,7 @@ impl Scheduler {
     /// Scheduler-activity messages are unaffected: OTP enqueues those with
     /// `from = NIL` (`erl_trace.c:1990`), which never equals a pid receiver, so
     /// they are never self-dropped.
-    fn is_system_profiler(pid: &ErlPid, vm: &dreamvm_bif_erlang::VmRegistries) -> bool {
+    fn is_system_profiler(pid: &DreamPid, vm: &dreamvm_bif_erlang::VmRegistries) -> bool {
         dreamvm_bif_erlang::trace::system_profile_target_on(vm)
             .is_some_and(|(profiler, _)| &profiler == pid)
     }
@@ -316,7 +315,9 @@ impl Scheduler {
     /// (`dreamvm-exception`, `dreamvm-trap-resume`, ...) so a fresh agent
     /// reading the dump can tell `pid=Pid(3)` is `logger_server` without
     /// grepping dispatch lines for the `register_name` call.
-    fn fmt_pid(&self, pid: &ErlPid) -> String {
+    fn fmt_pid(&self, pid: &DreamPid) -> String {
+        pid.local_parts(self.kernel.table.identity_domain())
+            .expect("formatted scheduler pid must belong to this VM");
         match self.kernel.table.name_of_pid(pid) {
             Some(name) => format!("{pid:?}:{}", name.atom().as_str()),
             None => format!("{pid:?}"),
@@ -342,7 +343,7 @@ impl Scheduler {
     /// A no-op when `error_logger` is not loaded (the bare-VM unit-test path
     /// without a kernel boot): there is no logger to route to, matching the
     /// graceful-degradation posture for an unwired logging subsystem.
-    fn emit_uncaught_error_report(&mut self, erl_pid: &ErlPid, reason_term: &Term) {
+    fn emit_uncaught_error_report(&mut self, erl_pid: &DreamPid, reason_term: &Term) {
         // Resolve `error_logger`; absent without a kernel boot -> nothing to do.
         let Some(error_logger_idx) = self.env.atom_table.intern("error_logger").ok() else {
             return;
@@ -359,7 +360,12 @@ impl Scheduler {
         };
 
         // The dying process's pid term (the `~p` first arg).
-        let Some(pid_term) = self.kernel.table.get(erl_pid).map(|p| Term::from(p.pid.clone())) else {
+        let Some(pid_term) = self
+            .kernel
+            .table
+            .get(erl_pid)
+            .map(|p| Term::from(p.pid.clone()))
+        else {
             return;
         };
 
@@ -399,8 +405,8 @@ impl Scheduler {
     /// latency pool's run queue. Priority is read from `opts.flags.priority`
     /// so the caller has a single consistent place to express scheduling intent.
     ///
-    /// Returns the canonical PID of the new process.
-    pub fn spawn(&mut self, module: DreamModule, entry: EntryPoint, opts: SpawnOpts) -> ErlPid {
+    /// Returns the VM-domain PID of the new process.
+    pub fn spawn(&mut self, module: DreamModule, entry: EntryPoint, opts: SpawnOpts) -> DreamPid {
         // Wrap the by-value module once; the shared path takes an `Arc` so a
         // caller that already holds one (`env.modules`, the get_until applier)
         // skips the deep copy.
@@ -418,7 +424,7 @@ impl Scheduler {
         module: Arc<DreamModule>,
         entry: EntryPoint,
         opts: SpawnOpts,
-    ) -> ErlPid {
+    ) -> DreamPid {
         // Derive run-queue priority from opts so the priority expressed by
         // the caller is consistent with what is recorded on the spawned
         // Process. Defaults to Normal when not specified.
@@ -429,6 +435,13 @@ impl Scheduler {
 
         // 1. Register in ProcessTable (sets status = Runnable).
         let erl_pid = self.kernel.table.spawn(opts);
+        let pid = self
+            .kernel
+            .table
+            .get(&erl_pid)
+            .expect("just spawned; must be resident")
+            .pid
+            .clone();
 
         // 2. Resolve entry function IP. If the function is not present in the
         //    module, C BEAM raises `undef` rather than executing whatever
@@ -453,22 +466,13 @@ impl Scheduler {
                         .intern("undef")
                         .expect("atom table cap exceeded"),
                 );
-                self.terminate_process_immediately(
-                    &erl_pid,
-                    ExitReason::Abnormal(undef_reason),
-                );
-                return erl_pid;
+                self.terminate_process_immediately(&pid, ExitReason::Abnormal(undef_reason));
+                return pid;
             }
         };
 
         // 3. Build the interpreter-side execution state.
-        let pid_term = self
-            .kernel.table
-            .get(&erl_pid)
-            .expect("just spawned; must be present")
-            .pid
-            .clone();
-        let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term);
+        let mut interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
         interp.set_args(&entry.args);
         interp.ip = entry_ip;
 
@@ -482,16 +486,7 @@ impl Scheduler {
         // `drain_spawn_intents`), that path passes the Arc directly; only the
         // direct-API path (tests, `boot_executor`) arrives here with an owned
         // value and pays the one-time wrapping cost in `spawn`.
-        let task = Task::new(
-            self.kernel.table
-                .get(&erl_pid)
-                .expect("just spawned; must be present")
-                .pid
-                .clone(),
-            interp,
-            module,
-            priority,
-        );
+        let task = Task::new(pid.clone(), interp, module, priority);
 
         // Direct spawns stay on the scheduler that owns this call. When that
         // placement differs from the base `pid.id() % N` home, publish a
@@ -500,13 +495,15 @@ impl Scheduler {
         // A one-scheduler runtime has no cross-scheduler home and skips this.
         if let Some(my_home) = self.kernel.table.cross_sched_home() {
             let n = self.scheduler_count() as usize;
-            if crate::scheduler_set::home_index(&erl_pid, n) != my_home {
-                self.env.migration_override.set(erl_pid.clone(), my_home);
+            if crate::scheduler_set::home_index(&pid, self.kernel.table.identity_domain(), n)
+                != Some(my_home)
+            {
+                self.env.migration_override.set(pid.clone(), my_home);
             }
         }
 
-        self.pool.enqueue(erl_pid.clone(), task, priority);
-        erl_pid
+        self.pool.enqueue(pid.clone(), task, priority);
+        pid
     }
 
     /// Drive one process for one slot.
@@ -522,7 +519,7 @@ impl Scheduler {
     /// installed, missing the association. Install this scheduler's VM for the
     /// emit so `route_trace_event` sees the right side maps, then restore the
     /// off-slot `None`.
-    fn emit_exit_trace(&mut self, pid: &ErlPid, reason: Term) {
+    fn emit_exit_trace(&mut self, pid: &DreamPid, reason: Term) {
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         dreamvm_resources::blocking_pool::set_current(Arc::clone(
             &self.env.vm_registries.blocking_pool,
@@ -733,12 +730,9 @@ impl Scheduler {
         proc.flags.effective_trace_flags() == task.interp.trace_flags
             && proc.flags.save_calls_depth == task.interp.save_calls_depth
             && proc.pending_introspect_is_empty()
-            && proc
-                .rare_opt()
-                .is_none_or(|rare| {
-                    rare.pending_system_code_checks.is_empty()
-                        && rare.pending_purge_scan.is_none()
-                })
+            && proc.rare_opt().is_none_or(|rare| {
+                rare.pending_system_code_checks.is_empty() && rare.pending_purge_scan.is_none()
+            })
     }
 
     /// Picks the highest-priority runnable process, runs it for one
@@ -806,9 +800,7 @@ impl Scheduler {
         native_message_inbox::set_current_inbox(Arc::clone(&self.env.native_message_inbox));
         dreamvm_bif_inet::set_current_udp_registry(Arc::clone(&self.env.udp_registry));
         dreamvm_bif_inet::set_current_tcp_registry(Arc::clone(&self.env.tcp_registry));
-        dreamvm_bif_inet::set_current_monitor_registry(Arc::clone(
-            &self.env.inet_monitor_registry,
-        ));
+        dreamvm_bif_inet::set_current_monitor_registry(Arc::clone(&self.env.inet_monitor_registry));
         dreamvm_bif_inet::set_current_prim_socket_registry(Arc::clone(
             &self.env.prim_socket_registry,
         ));
@@ -833,7 +825,7 @@ impl Scheduler {
         &mut self,
         allow_same_process_continuation: bool,
     ) -> RunResult {
-        let mut continuation_pid: Option<ErlPid> = None;
+        let mut continuation_pid: Option<DreamPid> = None;
         let mut continuation_slots = 0u32;
         let _vm_global_guard = if !allow_same_process_continuation {
             Some(self.install_vm_globals())
@@ -1195,6 +1187,9 @@ impl Scheduler {
                             return RunResult::Drained;
                         }
                     };
+                    candidate
+                        .local_parts(self.kernel.table.identity_domain())
+                        .expect("run-queue pid must belong to this VM");
                     // Suspended (`erlang:suspend_process/1,2`): a process suspended after
                     // it was enqueued -- by another process's BIF this or a prior slot,
                     // possibly on a sibling scheduler (the `SuspendProcess` drain applies
@@ -1230,6 +1225,9 @@ impl Scheduler {
             // scheduler entry, arena, accounting, and common result paths. The
             // interpreter receives the same key below; no process borrow or
             // lifecycle state is retained across dispatch.
+            erl_pid
+                .local_parts(self.kernel.table.identity_domain())
+                .expect("a scheduler slot always carries this VM's process identity");
             let current_pid_key = self
                 .kernel
                 .table
@@ -1275,12 +1273,14 @@ impl Scheduler {
                 &erl_pid,
                 dreamvm_process::PendingWorkKind::PendingSignals,
             );
-            let sig_cap = sig_limit.map(dreamvm_process::PendingWorkLimit::get).unwrap_or(0);
+            let sig_cap = sig_limit
+                .map(dreamvm_process::PendingWorkLimit::get)
+                .unwrap_or(0);
             let mut signal_queue_len = 0usize;
             let mut sigq_over_cap = false;
             let mut running_slot = RunningSlotContext::default();
             if !continuation_slot || sig_cap > 0 {
-                if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
+                if let Some(proc) = self.kernel.table.get_mut_by_local_key(&current_pid_key) {
                     if !continuation_slot {
                         proc.status = ProcessStatus::Running;
                     }
@@ -1289,8 +1289,7 @@ impl Scheduler {
                         sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
                     }
                     running_slot.pending_introspect = !proc.pending_introspect_is_empty();
-                    running_slot.pending_system_code_checks =
-                        proc.has_pending_system_code_checks();
+                    running_slot.pending_system_code_checks = proc.has_pending_system_code_checks();
                     let pending_purge = proc
                         .rare_opt()
                         .and_then(|rare| rare.pending_purge_scan.as_ref());
@@ -1451,7 +1450,7 @@ impl Scheduler {
             #[cfg(feature = "unsafe-arena")]
             let mut arena_guard = None;
             #[cfg(feature = "unsafe-arena")]
-            if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
+            if let Some(proc) = self.kernel.table.get_mut_by_local_key(&current_pid_key) {
                 // SAFETY: this scheduler owns the process exclusively for the
                 // slot. `arena_guard` drops before any exit/migration arm can
                 // reclaim the heap, and every live term is in the process root
@@ -1469,17 +1468,17 @@ impl Scheduler {
                 }
             }
             #[cfg(not(feature = "unsafe-arena"))]
-            let _alloc_pressure_guard = self
-                .kernel
-                .table
-                .get_by_local_key(current_pid_key)
-                .map(|proc| {
-                    dreamvm_gc::arm_alloc_pressure_cap(
-                        proc.heap.young_limit(),
-                        proc.heap.young_len(),
-                    );
-                    SnapshotAllocPressureGuard
-                });
+            let _alloc_pressure_guard =
+                self.kernel
+                    .table
+                    .get_by_local_key(&current_pid_key)
+                    .map(|proc| {
+                        dreamvm_gc::arm_alloc_pressure_cap(
+                            proc.heap.young_limit(),
+                            proc.heap.young_len(),
+                        );
+                        SnapshotAllocPressureGuard
+                    });
             dreamvm_gc::set_stack_words(task.interp.stack_words);
 
             let sched_wall_time_on = !continuation_slot
@@ -1527,7 +1526,7 @@ impl Scheduler {
                     // always local, so its key is always present.
                     current_process: Some(CurrentProcessSlot {
                         pid: &erl_pid,
-                        key: current_pid_key,
+                        key: &current_pid_key,
                     }),
                     process_bif_table: &self.env.bifs.process_bif_table,
                     atom_table: &self.env.atom_table,
@@ -1609,7 +1608,7 @@ impl Scheduler {
                 // installed once by install_vm_globals; this lightweight call
                 // only updates the per-slot PID thread-local + executing bit,
                 // avoiding the per-slot Arc::clone + drop cycle.
-                let current_pid = dreamvm_term::Pid::new(erl_pid.clone());
+                let current_pid = erl_pid.clone();
                 async_bif::set_slot_pid_only(&self.async_bif_vm_state, current_pid.clone());
                 resource_registry::set_current_process(current_pid);
                 // Pre-seed `dispatch_module` with the task's Arc on the first slot
@@ -1734,7 +1733,7 @@ impl Scheduler {
             // because `fcalls` only reaches < 0 after consuming the full budget.
             let spent = (LatencyPolicy::SLOT_BUDGET as i64 - post_slot_fcalls as i64).max(0) as u64;
             self.env.vm_registries.runtime_metrics.add_reductions(spent);
-            if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
+            if let Some(proc) = self.kernel.table.get_mut_by_local_key(&current_pid_key) {
                 proc.reductions = proc.reductions.saturating_add(spent);
             }
 
@@ -1905,7 +1904,7 @@ impl Scheduler {
                             })
                             .unwrap_or_else(|| atom_undefined_from_table(&self.env.atom_table));
                         let elapsed_ms = slot_elapsed.as_millis() as u64;
-                        let pid_term = Term::pid(dreamvm_term::Pid::new(erl_pid.clone()));
+                        let pid_term = Term::pid(erl_pid.clone());
                         // OTP emits {in, InMfa} for the entry mfa and {out,
                         // undefined} until the long_schedule end-fire (which
                         // DREAM doesn't track separately yet). v7 F4: previously
@@ -1920,10 +1919,14 @@ impl Scheduler {
                             &self.env.atom_table,
                         );
                         let mon_pid_clone = mon_pid.clone();
+                        mon_pid_clone
+                            .local_parts(self.kernel.table.identity_domain())
+                            .expect("system monitor target must belong to this VM");
                         self.kernel.table.send(&mon_pid_clone, msg);
                         // Wake the monitor process if it was parked on receive.
                         if self
-                            .kernel.table
+                            .kernel
+                            .table
                             .get(&mon_pid_clone)
                             .map(|p| p.wake_eligible())
                             .unwrap_or(false)
@@ -1974,7 +1977,8 @@ impl Scheduler {
                     self.kernel.table.send(&mon_pid_clone, msg);
                     // Wake the monitor process if it was parked on receive.
                     if self
-                        .kernel.table
+                        .kernel
+                        .table
                         .get(&mon_pid_clone)
                         .map(|p| p.wake_eligible())
                         .unwrap_or(false)
@@ -2010,8 +2014,17 @@ impl Scheduler {
                         && let Some(mon_pid) = snap.pid.as_ref()
                     {
                         let mon_pid = mon_pid.clone();
+                        mon_pid
+                            .local_parts(self.kernel.table.identity_domain())
+                            .expect("system monitor target must belong to this VM");
                         for (sus_pid, port) in suspends {
-                            let port_term = dreamvm_term::Term::port(dreamvm_term::Port::new(port));
+                            if sus_pid
+                                .local_parts(self.kernel.table.identity_domain())
+                                .is_none()
+                            {
+                                continue;
+                            }
+                            let port_term = dreamvm_term::Term::port(port);
                             let msg = build_busy_port_monitor_msg(
                                 &sus_pid,
                                 port_term,
@@ -2022,7 +2035,8 @@ impl Scheduler {
                         }
                         // Wake the monitor process if it was parked on receive.
                         if self
-                            .kernel.table
+                            .kernel
+                            .table
                             .get(&mon_pid)
                             .map(|p| p.wake_eligible())
                             .unwrap_or(false)
@@ -2048,11 +2062,8 @@ impl Scheduler {
                     let local_node = self.kernel.table.local_node().clone();
                     for down in downs {
                         let observer = down.observer.clone();
-                        let msg = build_port_monitor_down_msg(
-                            down,
-                            &local_node,
-                            &self.env.atom_table,
-                        );
+                        let msg =
+                            build_port_monitor_down_msg(down, &local_node, &self.env.atom_table);
                         self.kernel.table.send(&observer, msg);
                         if self
                             .kernel
@@ -2078,7 +2089,9 @@ impl Scheduler {
                 &erl_pid,
                 dreamvm_process::PendingWorkKind::PendingMessages,
             );
-            let cap = limit.map(dreamvm_process::PendingWorkLimit::get).unwrap_or(0);
+            let cap = limit
+                .map(dreamvm_process::PendingWorkLimit::get)
+                .unwrap_or(0);
             let mailbox_over_cap = cap > 0
                 && self.kernel.table.get(&erl_pid).is_some_and(|proc| {
                     (proc.pending_message_len() as u64) >= cap
@@ -2086,7 +2099,8 @@ impl Scheduler {
                 });
             if mailbox_over_cap {
                 let mq_len = self
-                    .kernel.table
+                    .kernel
+                    .table
                     .get(&erl_pid)
                     .map(|p| p.pending_message_len())
                     .unwrap_or(0);
@@ -2104,9 +2118,7 @@ impl Scheduler {
                     .expect("atom table cap");
                 let reason = Term::tuple(vec![
                     Term::atom_indexed(overflow_atom),
-                    Term::int(i64::from(
-                        limit.expect("positive cap has a checked limit"),
-                    )),
+                    Term::int(i64::from(limit.expect("positive cap has a checked limit"))),
                 ]);
                 self.pool.remove_task(&erl_pid);
                 self.close_owned_ports_with_reason(&erl_pid, &reason);
@@ -2180,7 +2192,7 @@ impl Scheduler {
             // round-trip (the ping-pong / ring token-hop shape). The receiver's
             // pid is recovered by `dequeue` at the tail, NOT cloned here, so the
             // common no-switch slot pays only this counter increment -- never a
-            // per-wake `ErlPid` (node-atom Arc) clone. Reset per slot.
+            // per-wake domain-bearing pid clone. Reset per slot.
             let mut woken_count = 0usize;
             for wake in wakeups.drain(..) {
                 if self.route_fiber_trap_wake(&wake.pid) {
@@ -2201,11 +2213,14 @@ impl Scheduler {
                     // sees the already-`Runnable` status and would SKIP the enqueue,
                     // stranding a Runnable-not-queued process.
                     woken_count += 1;
-                    self.pool
-                        .wake_preflipped(wake.pid, Priority::from_process_priority(prio));
+                    if let Some(pid) = self.kernel.table.resident_pid(&wake.pid) {
+                        self.pool
+                            .wake_preflipped(pid, Priority::from_process_priority(prio));
+                    }
                     continue;
                 }
                 let wake_pid = wake.pid;
+                let resident_wake_pid = self.kernel.table.resident_pid(&wake_pid);
                 // Plain wake: eligibility unresolved by the producer. A single
                 // table.get_mut checks wake_eligible, flips status to Runnable,
                 // and reads the process priority for task sync. Saves 2 table
@@ -2223,12 +2238,20 @@ impl Scheduler {
                 if should_wake {
                     // Inline sync_task_priority: the priority was already
                     // read above; sync the task without another table lookup.
-                    if let Some(task) = self.pool.get_task_mut(&wake_pid) {
+                    if let Some(task) = resident_wake_pid
+                        .as_ref()
+                        .and_then(|pid| self.pool.get_task_mut(pid))
+                    {
                         task.priority = Priority::from_process_priority(prio);
                     }
                     woken_count += 1;
-                    self.pool.wake(wake_pid);
-                } else if self.pool.get_task(&wake_pid).is_none() {
+                    if let Some(pid) = resident_wake_pid {
+                        self.pool.wake(pid);
+                    }
+                } else if resident_wake_pid
+                    .as_ref()
+                    .is_none_or(|pid| self.pool.get_task(pid).is_none())
+                {
                     // A lifecycle-only target has no interpreter slot. Its owner
                     // drains native signals and answers frame introspection here.
                     self.drain_taskless_process_work(&wake_pid);
@@ -2260,7 +2283,8 @@ impl Scheduler {
                     continue;
                 }
                 let (status, wake_eligible) = self
-                    .kernel.table
+                    .kernel
+                    .table
                     .get(&wake_pid)
                     .map(|p| (Some(p.status.clone()), p.wake_eligible()))
                     .unwrap_or((None, false));
@@ -2274,7 +2298,9 @@ impl Scheduler {
                         }
                         self.sync_task_priority(&wake_pid);
                         signal_woke_any = true;
-                        self.pool.wake(wake_pid);
+                        if let Some(pid) = self.kernel.table.resident_pid(&wake_pid) {
+                            self.pool.wake(pid);
+                        }
                     }
                     Some(ProcessStatus::TrapWaiting) => {
                         // A trap-parked process (blocked in an async-I/O BIF, e.g. a
@@ -2284,7 +2310,8 @@ impl Scheduler {
                         // trapped linked exits remain ordered behind the I/O.
                         // Mirrors `drain_table_signal_wakeups`.
                         let interrupt = self
-                            .kernel.table
+                            .kernel
+                            .table
                             .get(&wake_pid)
                             .map(|p| p.has_pending_trap_interrupt_exit())
                             .unwrap_or(false);
@@ -2523,10 +2550,11 @@ impl Scheduler {
                 //   - on-heap message queue (mailbox).
                 // `seq_trace_token`, `group_leader`, `parent` are in OTP's set too,
                 // but in DREAM they are identity values (`SeqTraceToken`,
-                // `Option<ErlPid>`), not heap-bearing `Term`s, so they carry no
+                // `Option<DreamPid>`), not heap-bearing `Term`s, so they carry no
                 // collectable cons spine and are not term roots.
                 let gc_snapshot: RunningGcSnapshot = self
-                    .kernel.table
+                    .kernel
+                    .table
                     .get(&erl_pid)
                     .map(|p| RunningGcSnapshot {
                         mailbox_roots_len: p.inbox.message_len(),
@@ -2860,20 +2888,20 @@ impl Scheduler {
                                 }
                                 Restore
                             };
-                            let stats = if matches!(explicit_gc, Some(dreamvm_process::GcRequest::Major))
-                                || reservation_on_empty_heap
-                            {
-                                proc_heap.gc_major_roots(&mut roots, Some(&hook))
-                            } else {
-                                proc_heap.gc_minor_roots(&mut roots, Some(&hook))
-                            };
+                            let stats =
+                                if matches!(explicit_gc, Some(dreamvm_process::GcRequest::Major))
+                                    || reservation_on_empty_heap
+                                {
+                                    proc_heap.gc_major_roots(&mut roots, Some(&hook))
+                                } else {
+                                    proc_heap.gc_minor_roots(&mut roots, Some(&hook))
+                                };
                             let current_stack_need = task
                                 .interp
                                 .stack_words
                                 .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
-                            let non_heap_need = heap_capacity_request
-                                .unwrap_or(0)
-                                .max(current_stack_need);
+                            let non_heap_need =
+                                heap_capacity_request.unwrap_or(0).max(current_stack_need);
                             let required = proc_heap.young_len().saturating_add(non_heap_need);
                             proc_heap.ensure_young_capacity(required);
                             // Fold this pass into the node-wide aggregate read by
@@ -3072,11 +3100,7 @@ impl Scheduler {
                         // old generation is not resized by this reservation; use
                         // its live occupancy alongside the new young limit.
                         let reservation_words = heap_capacity_request
-                            .map(|_| {
-                                proc.heap
-                                    .young_limit()
-                                    .saturating_add(proc.heap.old_len())
-                            })
+                            .map(|_| proc.heap.young_limit().saturating_add(proc.heap.old_len()))
                             .unwrap_or(0);
                         // DREAM's physical heap counters omit the separately
                         // stored Y stack. OTP's max-heap calculation includes
@@ -3155,13 +3179,10 @@ impl Scheduler {
                 for request in completed_system_gcs {
                     let reply = Term::tuple(vec![
                         Term::atom(
-                            erly_symbols::Atom::from_utf8(b"garbage_collect")
-                                .expect("static atom"),
+                            erly_symbols::Atom::from_utf8(b"garbage_collect").expect("static atom"),
                         ),
                         request.request_id.into_term(),
-                        Term::atom(
-                            erly_symbols::Atom::from_utf8(b"true").expect("static atom"),
-                        ),
+                        Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom")),
                     ]);
                     let _ = self.kernel.table.deliver_send(
                         &erl_pid,
@@ -3197,6 +3218,9 @@ impl Scheduler {
                     // and let the inner checks decide.
                     if let Some(ref mon_pid) = snap.pid {
                         let mon_pid_clone = mon_pid.clone();
+                        mon_pid_clone
+                            .local_parts(self.kernel.table.identity_domain())
+                            .expect("system monitor target must belong to this VM");
                         emit_gc_monitor_messages(
                             &mut self.kernel.table,
                             &erl_pid,
@@ -3208,7 +3232,8 @@ impl Scheduler {
                         );
                         // Wake the monitor process if it is parked on receive.
                         if self
-                            .kernel.table
+                            .kernel
+                            .table
                             .get(&mon_pid_clone)
                             .map(|p| p.wake_eligible())
                             .unwrap_or(false)
@@ -3233,7 +3258,8 @@ impl Scheduler {
                 {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     let heap_after = self
-                        .kernel.table
+                        .kernel
+                        .table
                         .get(&erl_pid)
                         .map(|p| p.heap.young_len())
                         .unwrap_or(0);
@@ -3376,7 +3402,7 @@ impl Scheduler {
                     // Process blocked on receive. Park it: leave it in the task map
                     // but do not re-enqueue it. The process will be woken when a
                     // message arrives (via a future send that generates a wakeup).
-                    if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
+                    if let Some(proc) = self.kernel.table.get_mut_by_local_key(&current_pid_key) {
                         proc.status = ProcessStatus::Waiting;
                     }
                     // Store the resume IP so the process resumes at the correct point.
@@ -3416,14 +3442,16 @@ impl Scheduler {
                     // OTP: `wait.execute` parks at the LoopRec label and the proc
                     // timer (set by `wait.src`/`wait.int`) overrides `c_p->i` to the
                     // post-`wait_timeout` instruction on expiry (`emu/msg_instrs.tab`).
-                    if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
+                    if let Some(proc) = self.kernel.table.get_mut_by_local_key(&current_pid_key) {
                         proc.status = ProcessStatus::Waiting;
                     }
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                         task.interp.ip = resume_ip;
                     }
                     let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
-                    self.kernel.table.arm_receive_timer(&erl_pid, deadline, timeout_ip);
+                    self.kernel
+                        .table
+                        .arm_receive_timer(&erl_pid, deadline, timeout_ip);
                     self.pool.park(&erl_pid);
                     // Wake the daemon's idle select at the timer deadline. The
                     // daemon parks an idle scheduler on a flat backstop timeout that
@@ -3463,7 +3491,7 @@ impl Scheduler {
                     let mut entry_cache_current = false;
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                         task.interp.ip = resume_ip;
-                        if let Some(proc) = self.kernel.table.get_by_local_key(current_pid_key) {
+                        if let Some(proc) = self.kernel.table.get_by_local_key(&current_pid_key) {
                             task.priority = Priority::from_process_priority(proc.flags.priority);
                             entry_cache_current = Self::entry_cache_matches_process(task, proc);
                         }
@@ -3474,7 +3502,8 @@ impl Scheduler {
                         same_process_continue = entry_cache_current;
                     }
                     if !same_process_continue {
-                        if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
+                        if let Some(proc) = self.kernel.table.get_mut_by_local_key(&current_pid_key)
+                        {
                             proc.status = ProcessStatus::Runnable;
                         }
                         self.pool.reenqueue(erl_pid.clone());
@@ -3694,8 +3723,8 @@ impl Scheduler {
                         // exit rather than `Err`.
                         // `exit(normal)` from a master only takes a permanent
                         // app's node down.
-                        let node_down = self
-                            .apply_application_controller_exit_policy(&erl_pid, &reason_term);
+                        let node_down =
+                            self.apply_application_controller_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
                         self.kernel.exit_process(&erl_pid, ExitReason::Normal);
                         if let Some(reason) = node_down {
@@ -3723,8 +3752,8 @@ impl Scheduler {
                         }
                         // An abnormal master exit takes the node down for
                         // permanent/transient apps (the start-type policy).
-                        let node_down = self
-                            .apply_application_controller_exit_policy(&erl_pid, &reason_term);
+                        let node_down =
+                            self.apply_application_controller_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
                         self.kernel
                             .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
@@ -3853,7 +3882,8 @@ impl Scheduler {
                     // inner (closer-to-running) operation and the interpreter's
                     // stack retains the outer higher-order BIF iteration.
                     assert!(
-                        self.kernel.table
+                        self.kernel
+                            .table
                             .get(&erl_pid)
                             .map(|p| p.pending_trap.is_none())
                             .unwrap_or(true),
@@ -3995,7 +4025,11 @@ impl Scheduler {
                 let cache_current = self
                     .pool
                     .get_task(&receiver)
-                    .zip(self.kernel.table.get(&receiver))
+                    .zip(
+                        receiver
+                            .local_parts(self.kernel.table.identity_domain())
+                            .and_then(|_| self.kernel.table.get(&receiver)),
+                    )
                     .map(|(task, proc)| Self::entry_cache_matches_process(task, proc))
                     .unwrap_or(false);
                 if cache_current {
@@ -4100,7 +4134,10 @@ impl Scheduler {
     ///
     /// Returns the [`RunResult`] for the slot: `Yielded` when the guard applies
     /// (runnable, re-enqueued), `Waiting` when the process parked.
-    fn hibernate_park(&mut self, erl_pid: &ErlPid, resume_ip: usize, live_x: usize) -> RunResult {
+    fn hibernate_park(&mut self, erl_pid: &DreamPid, resume_ip: usize, live_x: usize) -> RunResult {
+        erl_pid
+            .local_parts(self.kernel.table.identity_domain())
+            .expect("hibernate target must belong to this VM");
         // The resume point is where the process re-enters either way.
         if let Some(task) = self.pool.get_task_mut(erl_pid) {
             task.interp.ip = resume_ip;
@@ -4110,7 +4147,8 @@ impl Scheduler {
         // signals into the message queue, so "already has something to see" is
         // queued messages OR pending signals.
         let has_work = self
-            .kernel.table
+            .kernel
+            .table
             .get(erl_pid)
             .map(|p| !p.inbox.message_is_empty() || p.has_pending_signals())
             .unwrap_or(false);
@@ -4124,7 +4162,8 @@ impl Scheduler {
         }
 
         {
-            let (proc, pending_dist_roots) = self.kernel.table.get_mut_with_pending_dist_roots(erl_pid);
+            let (proc, pending_dist_roots) =
+                self.kernel.table.get_mut_with_pending_dist_roots(erl_pid);
             let task = self.pool.get_task_mut(erl_pid);
             if let (Some(proc), Some(task)) = (proc, task) {
                 let hook = ForceCloseResourceDropHook;
@@ -4522,7 +4561,7 @@ impl Scheduler {
     /// exception is silently consumed. This mirrors BEAM's default: a worker
     /// that raises terminates unless its links or monitors make the failure
     /// observable elsewhere.
-    pub fn run_entry(&mut self, entry_pid: &ErlPid) -> Result<Term, InterpError> {
+    pub fn run_entry(&mut self, entry_pid: &DreamPid) -> Result<Term, InterpError> {
         let _vm_global_guard = self.install_vm_globals();
         let mut entry_result: Option<Term> = None;
         // A node-down verdict enqueues `exit(Master, shutdown)` to the remaining
@@ -4689,7 +4728,7 @@ mod same_process_continuation_tests {
         Scheduler::new(AtomTable::default(), BifTable::new())
     }
 
-    fn spawn_spinner(sched: &mut Scheduler, name: &str) -> ErlPid {
+    fn spawn_spinner(sched: &mut Scheduler, name: &str) -> DreamPid {
         let (module, func) = spinner_module(sched.atom_table(), name);
         sched.spawn(
             module,
@@ -4701,11 +4740,20 @@ mod same_process_continuation_tests {
         )
     }
 
-    fn reductions_of(sched: &Scheduler, pid: &ErlPid) -> u64 {
-        sched.kernel.table.get(pid).map(|p| p.reductions).unwrap_or(0)
+    fn reductions_of(sched: &Scheduler, pid: &DreamPid) -> u64 {
+        pid.local_parts(sched.kernel.table.identity_domain())
+            .expect("test pid belongs to scheduler");
+        sched
+            .kernel
+            .table
+            .get(pid)
+            .map(|p| p.reductions)
+            .unwrap_or(0)
     }
 
-    fn status_of(sched: &Scheduler, pid: &ErlPid) -> Option<ProcessStatus> {
+    fn status_of(sched: &Scheduler, pid: &DreamPid) -> Option<ProcessStatus> {
+        pid.local_parts(sched.kernel.table.identity_domain())
+            .expect("test pid belongs to scheduler");
         sched.kernel.table.get(pid).map(|p| p.status.clone())
     }
 
@@ -4764,7 +4812,7 @@ mod same_process_continuation_tests {
     /// A receiver that blocks on `receive`, consumes the first message, then
     /// returns `ok` (exits normally). Parks on `Wait` while the mailbox is
     /// empty.
-    fn spawn_receiver_then_exit(sched: &mut Scheduler, name: &str) -> ErlPid {
+    fn spawn_receiver_then_exit(sched: &mut Scheduler, name: &str) -> DreamPid {
         let atoms = sched.atom_table();
         let mod_name = atoms.intern(name).unwrap();
         let func = atoms.intern("run").unwrap();
@@ -4813,8 +4861,8 @@ mod same_process_continuation_tests {
     /// A sender that sends `ping` to the pid in X0 (its entry arg), then blocks
     /// on `receive` forever (the target never replies). It parks on `Wait`,
     /// leaving the target as the sole freshly-woken process.
-    fn spawn_sender_then_wait(sched: &mut Scheduler, name: &str, target: &ErlPid) -> ErlPid {
-        let target_term = Term::pid(dreamvm_term::Pid::new(target.clone()));
+    fn spawn_sender_then_wait(sched: &mut Scheduler, name: &str, target: &DreamPid) -> DreamPid {
+        let target_term = Term::pid(target.clone());
         let atoms = sched.atom_table();
         let mod_name = atoms.intern(name).unwrap();
         let func = atoms.intern("run").unwrap();
@@ -5055,7 +5103,8 @@ mod same_process_continuation_tests {
         const AFTER_MS: u64 = 20;
         let armed_at = Instant::now();
         sched
-            .kernel.table
+            .kernel
+            .table
             .arm_receive_timer(&waiter, dreamvm_timer::now_ms() + AFTER_MS, 0);
 
         // Budget/bound are deliberately loose: this asserts a correct impl fires
@@ -5236,8 +5285,11 @@ mod native_resume_probe_tests {
     /// is never delivered -- only the inbox's non-emptiness is under test -- so it
     /// does not touch the run queue.
     fn bare_local_pid(sched: &Scheduler) -> dreamvm_term::Pid {
-        let node = sched.process_table().local_node().clone();
-        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 999_001, 0, 0))
+        sched
+            .process_table()
+            .identity_domain()
+            .mint_pid(999_001, 0)
+            .expect("active scheduler identity domain")
     }
 
     #[test]

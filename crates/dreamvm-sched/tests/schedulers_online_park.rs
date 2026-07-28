@@ -33,8 +33,15 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_node_substrate::{HostOp, SendDest, SubstrateQuery};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
+use erly_symbols::Atom;
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(scheduler: &Scheduler, pid: &DreamPid) -> LocalPidKey {
+    pid.local_parts(scheduler.process_table().identity_domain())
+        .expect("a scheduler test pid belongs to this VM")
+}
 
 /// A tight infinite CPU loop: `Label(1); Jump Label(1)`. Stays runnable across
 /// slots (yields on reduction-budget exhaustion, re-enqueues), so it is always
@@ -65,7 +72,7 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 
 /// Spawn `count` CPU-bound loops on `sched`, returning their pids. They enter the
 /// run queue Runnable but are not driven here.
-fn spawn_busy_loops(sched: &mut Scheduler, count: usize) -> Vec<ErlPid> {
+fn spawn_busy_loops(sched: &mut Scheduler, count: usize) -> Vec<DreamPid> {
     let mut pids = Vec::with_capacity(count);
     for i in 0..count {
         let (module, func) = busy_loop_module(sched.atom_table(), &format!("p{i}"));
@@ -115,7 +122,7 @@ fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
     (module, func_name)
 }
 
-fn spawn_receive_once(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_receive_once(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, function) = receive_once_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -140,21 +147,26 @@ fn build_set(
     n: usize,
 ) -> (
     Vec<Scheduler>,
-    Arc<std::sync::Mutex<HashMap<ErlPid, usize>>>,
+    Arc<std::sync::Mutex<HashMap<LocalPidKey, usize>>>,
 ) {
-    let placement: Arc<std::sync::Mutex<HashMap<ErlPid, usize>>> =
+    let placement: Arc<std::sync::Mutex<HashMap<LocalPidKey, usize>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.process_table().identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| {
-            *placement_for_resolver
-                .lock()
-                .expect("placement poisoned")
-                .get(pid)
-                .unwrap_or(&0)
+        Arc::new(move |pid: &dreamvm_term::Pid| {
+            pid.local_parts(&identity_domain)
+                .and_then(|key| {
+                    placement_for_resolver
+                        .lock()
+                        .expect("placement poisoned")
+                        .get(&key)
+                        .copied()
+                })
+                .unwrap_or(0)
         }),
     );
     (set.into_schedulers(), placement)
@@ -172,13 +184,14 @@ fn set_online(sched: &Scheduler, m: usize) {
 
 /// Locate every pid in `wanted` across all scheduler tables, returning
 /// `pid -> owner-index` and asserting no pid is duplicated across tables.
-fn owners_of(scheds: &[Scheduler], wanted: &HashSet<ErlPid>) -> HashMap<ErlPid, usize> {
+fn owners_of(scheds: &[Scheduler], wanted: &HashSet<LocalPidKey>) -> HashMap<LocalPidKey, usize> {
     let mut owner = HashMap::new();
     for (k, sched) in scheds.iter().enumerate() {
         for pid in sched.process_table().iter_pids() {
-            if wanted.contains(&pid) {
+            let key = local_pid_key(sched, &pid);
+            if wanted.contains(&key) {
                 assert!(
-                    owner.insert(pid.clone(), k).is_none(),
+                    owner.insert(key, k).is_none(),
                     "pid {pid:?} appears in more than one table (migration duplicated it)"
                 );
             }
@@ -201,10 +214,13 @@ fn offline_scheduler_evacuates_work_and_parks() {
     {
         let mut map = placement.lock().expect("placement poisoned");
         for p in &seeded {
-            map.insert(p.clone(), 3);
+            map.insert(local_pid_key(&scheds[3], p), 3);
         }
     }
-    let seeded_set: HashSet<ErlPid> = seeded.iter().cloned().collect();
+    let seeded_set: HashSet<LocalPidKey> = seeded
+        .iter()
+        .map(|pid| local_pid_key(&scheds[3], pid))
+        .collect();
 
     // Sanity: at full online (4) scheduler 3 owns all M and is runnable.
     assert_eq!(scheds[3].online_scheduler_count(), N);
@@ -231,7 +247,7 @@ fn offline_scheduler_evacuates_work_and_parks() {
     let still_on_3: Vec<_> = scheds[3]
         .process_table()
         .iter_pids()
-        .filter(|p| seeded_set.contains(p))
+        .filter(|pid| seeded_set.contains(&local_pid_key(&scheds[3], pid)))
         .collect();
     assert!(
         still_on_3.is_empty(),
@@ -253,15 +269,15 @@ fn offline_scheduler_evacuates_work_and_parks() {
         M,
         "every seeded loop must live in exactly one table after evacuation"
     );
-    for (pid, k) in &owner {
+    for (pid_key, k) in &owner {
         assert!(
             *k < 3,
-            "seeded loop {pid:?} must live on an ONLINE scheduler (0..3), found on {k}"
+            "seeded loop {pid_key:?} must live on an ONLINE scheduler (0..3), found on {k}"
         );
     }
     // No strand: every migrant is making progress on its online scheduler.
     for pid in &seeded {
-        let owner_k = owner[pid];
+        let owner_k = owner[&local_pid_key(&scheds[0], pid)];
         let reds = scheds[owner_k]
             .process_table()
             .get(pid)
@@ -288,9 +304,9 @@ fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
     let idle_receiver = spawn_receive_once(&mut scheds[OFFLINE], "idle_receiver");
     {
         let mut placement = placement.lock().expect("placement poisoned");
-        placement.insert(sender.clone(), ONLINE);
-        placement.insert(receiver.clone(), OFFLINE);
-        placement.insert(idle_receiver.clone(), OFFLINE);
+        placement.insert(local_pid_key(&scheds[ONLINE], &sender), ONLINE);
+        placement.insert(local_pid_key(&scheds[OFFLINE], &receiver), OFFLINE);
+        placement.insert(local_pid_key(&scheds[OFFLINE], &idle_receiver), OFFLINE);
     }
     let reductions_before = scheds[OFFLINE]
         .process_table()
@@ -306,11 +322,13 @@ fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
     set_online(&scheds[ONLINE], 1);
     assert!(!scheds[OFFLINE].is_online());
 
+    let sender_pid = sender.clone();
+    let receiver_pid = receiver.clone();
     scheds[ONLINE]
         .host_op_sender()
         .send(HostOp::Send {
-            from: sender,
-            dest: SendDest::LocalPid(receiver.clone()),
+            from: sender_pid,
+            dest: SendDest::LocalPid(receiver_pid.clone()),
             msg: OffHeapTerm::detach(&Term::atom(Atom::known("wake_offline_receiver"))),
         })
         .expect("online host-op lane remains alive");
@@ -318,7 +336,7 @@ fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
     scheds[ONLINE]
         .substrate_query_sender()
         .send(SubstrateQuery::ProcessSummary {
-            pid: receiver.clone(),
+            pid: receiver_pid,
             reply: summary_tx.into(),
         })
         .expect("online query lane remains alive");
@@ -383,7 +401,7 @@ fn raising_online_count_reactivates_scheduler() {
     {
         let mut map = placement.lock().expect("placement poisoned");
         for p in &fresh {
-            map.insert(p.clone(), 3);
+            map.insert(local_pid_key(&scheds[3], p), 3);
         }
     }
     let _ = scheds[3].run_one_gated(); // offline: evacuates, does not run locally
@@ -427,13 +445,13 @@ fn all_online_default_runs_every_scheduler_with_no_migration() {
     assert_eq!(scheds[0].online_scheduler_count(), N);
 
     // Seed one busy loop per scheduler; each is on its own home.
-    let mut seeded_per: Vec<ErlPid> = Vec::with_capacity(N);
+    let mut seeded_per: Vec<DreamPid> = Vec::with_capacity(N);
     for (k, sched) in scheds.iter_mut().enumerate() {
         let pid = spawn_busy_loops(sched, 1).pop().unwrap();
         placement
             .lock()
             .expect("placement poisoned")
-            .insert(pid.clone(), k);
+            .insert(local_pid_key(sched, &pid), k);
         seeded_per.push(pid);
     }
 

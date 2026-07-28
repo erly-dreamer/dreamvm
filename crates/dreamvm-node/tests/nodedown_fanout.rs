@@ -38,11 +38,11 @@ use dreamvm_node::DreamNode;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
-use dreamvm_term::ReprView;
+use dreamvm_term::{Pid as DreamPid, ReprView, VmIdentityDomain};
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
 };
-use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{NodeName, Pid as ErlPid};
 
 use common::{EpmdGuard, initiator_dflags};
 use dreamvm_test_epmd as common;
@@ -57,7 +57,9 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = VmIdentityDomain::new();
+    let mut proc_table =
+        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
 
     // Local processes: one linked across the peer, one monitoring across it, one
     // subscribed to node events.
@@ -71,11 +73,12 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     // visible. A plain `monitor_nodes(true)` subscriber is VISIBLE-only (OTP's
     // `node_type` default, `dreamvm_process::NodeTypeOpt::admits`), so it only
     // receives a visible peer's nodedown -- both sides must publish.
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(HUB).unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
+        identity_domain.clone(),
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -96,15 +99,15 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     let mut peer_conn = peer_task.await.expect("initiator task");
 
     // A remote pid on the peer.
-    let remote_pid = ErlPid::new(PEER.parse().unwrap(), 100, 0, 1);
+    let remote_pid = DreamPid::external(ErlPid::new(PEER.parse().unwrap(), 100, 0, 1));
 
     // --- Establish a LINK from the remote pid to our local `linker`. ---
     // The peer sends DOP_LINK; one poll_all records it in the connection's
     // dist_links table (and queues a Signal::Link to the local linker).
     peer_conn
         .send(DistMessage::Link {
-            from: remote_pid.clone(),
-            to: linker.clone(),
+            from: remote_pid.to_erly(),
+            to: linker.to_erly(),
         })
         .await
         .expect("LINK must flush");
@@ -112,7 +115,9 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     // --- Establish a LOCAL monitor: our `watcher` monitors the remote pid. ---
     // Record it on the connection (the outbound monitor/2 dist BIF surface drives
     // this; here we wire the connection-level state directly).
-    let monitor_ref = ErlRef::new(HUB.parse().unwrap(), 0, &[7]).expect("valid ref");
+    let monitor_ref = identity_domain
+        .mint_ref([7, 0, 0])
+        .expect("valid local monitor ref");
     assert!(
         node.record_local_monitor(
             &NodeName::parse(PEER).unwrap(),
@@ -124,7 +129,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     );
 
     // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(identity_domain);
 
     // Drive one poll_all so the inbound LINK is recorded before we drop the peer.
     node.poll_all(&tx)
@@ -177,11 +182,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
             ..
         } => {
             assert_reason_atom(&reason, &atom_table, "noconnection");
-            assert_eq!(
-                pid.inner(),
-                &remote_pid,
-                "DOWN must name the monitored remote pid"
-            );
+            assert_eq!(&pid, &remote_pid, "DOWN must name the monitored remote pid");
         }
         other => panic!("expected pid-target DOWN, got {other:?}"),
     }

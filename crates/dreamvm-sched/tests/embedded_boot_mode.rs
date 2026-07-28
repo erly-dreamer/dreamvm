@@ -93,7 +93,7 @@ impl AtomLowerer for TableLowerer<'_> {
 /// The caller module exports `run/0`; no arguments needed.
 ///
 /// Returns the scheduler and the spawned process pid.
-fn setup(dir: &Path, caller_name: &str, mode: BootMode) -> (Scheduler, erly_symbols::Pid) {
+fn setup(dir: &Path, caller_name: &str, mode: BootMode) -> (Scheduler, dreamvm_term::Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     sched.set_boot_mode(mode);
@@ -128,7 +128,7 @@ enum Outcome {
     Raised,
 }
 
-fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Outcome {
+fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Outcome {
     for _ in 0..200 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return Outcome::Exited(value),

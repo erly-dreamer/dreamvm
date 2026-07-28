@@ -57,6 +57,7 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
     const K: i64 = 32; // children the parent spawns
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
     // Production `pid.id() % N` resolver, steal-on-idle (M2) DISABLED so placement
     // is static: a child created on scheduler 0 stays on scheduler 0, and the only
     // routing input is the spawn-time override publish. (With M2 on an idle
@@ -65,7 +66,9 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &erly_symbols::Pid| home_index(pid, N)),
+        Arc::new(move |pid: &dreamvm_term::Pid| {
+            home_index(pid, &domain, N).expect("spawned pids belong to the scheduler VM")
+        }),
     );
     assert_eq!(set.len(), N);
     let mut schedulers = set.into_schedulers();

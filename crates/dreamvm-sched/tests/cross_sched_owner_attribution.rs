@@ -29,13 +29,6 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_sched::{Scheduler, SchedulerSet};
-use dreamvm_term::Pid;
-use erly_symbols::Pid as ErlPid;
-
-fn make_pid(n: u32) -> Pid {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-    Pid::new(ErlPid::new(node, n, 0, 0))
-}
 
 /// Two sibling schedulers (built from one primary via `SchedulerSet`, sharing
 /// one `Arc<Environment>`) must hold DISTINCT `AsyncBifVmState` arcs. On the
@@ -83,23 +76,26 @@ fn sibling_pid_stamp_does_not_bleed_across_schedulers() {
 
     let slot_a = scheds[0].async_bif_vm_state();
     let slot_b = scheds[1].async_bif_vm_state();
+    let domain = scheds[0].process_table().identity_domain();
+    let pid_100 = domain.mint_pid(100, 0).expect("valid scheduler pid");
+    let pid_200 = domain.mint_pid(200, 0).expect("valid scheduler pid");
 
     // Scheduler 0 is driving process 100; scheduler 1 is driving process 200.
-    slot_a.set_current_pid(make_pid(100));
-    slot_b.set_current_pid(make_pid(200));
+    slot_a.set_current_pid(pid_100.clone());
+    slot_b.set_current_pid(pid_200.clone());
 
     // Each slot reports only the pid ITS scheduler stamped. A shared cell would
     // make both report 200 (the last writer) -- the cross-scheduler owner-check
     // would then see the wrong caller.
     assert_eq!(
         slot_a.current_pid(),
-        Some(make_pid(100)),
+        Some(pid_100),
         "scheduler 0's attribution slot must report the pid IT is driving \
          (100), not sibling scheduler 1's (200)"
     );
     assert_eq!(
         slot_b.current_pid(),
-        Some(make_pid(200)),
+        Some(pid_200.clone()),
         "scheduler 1's attribution slot must report the pid IT is driving (200)"
     );
 
@@ -108,7 +104,7 @@ fn sibling_pid_stamp_does_not_bleed_across_schedulers() {
     assert_eq!(slot_a.current_pid(), None);
     assert_eq!(
         slot_b.current_pid(),
-        Some(make_pid(200)),
+        Some(pid_200),
         "clearing scheduler 0's slot must not bleed into scheduler 1's"
     );
 }

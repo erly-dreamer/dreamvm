@@ -35,11 +35,15 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Term, VmIdentityDomain};
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// A module whose single 0-arity function parks forever in `receive` -- a live
 /// table entry with a mailbox + signal queue, never self-consuming.
@@ -77,7 +81,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
     (module, func_name)
 }
 
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -97,29 +101,36 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
 
 /// Build a two-scheduler set with P pinned to scheduler 0 and Q to scheduler 1
 /// (steal OFF -> fixed placement). Returns the schedulers plus P and Q.
-fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
+fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
     let mut scheds = set.into_schedulers();
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_P], "p");
-    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
     let q = spawn_parked_receiver(&mut scheds[SCHED_Q], "q");
-    placement.lock().unwrap().insert(q.clone(), SCHED_Q);
+    placement.lock().unwrap().insert(
+        local_pid_key(&q, scheds[SCHED_Q].vm_identity_domain()),
+        SCHED_Q,
+    );
 
     assert!(scheds[SCHED_P].process_table().get(&p).is_some());
     assert!(scheds[SCHED_P].process_table().get(&q).is_none());
@@ -151,9 +162,10 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
     let (mut scheds, p, q) = two_scheds_with_pinned_pair();
 
     // The new group leader is P itself (any live pid works as the GL value).
-    let leader_pid = DreamPid::new(p.clone());
-    let q_term = Term::pid(DreamPid::new(q.clone()));
-    let p_caller = DreamPid::new(p.clone());
+    let leader_pid = p.clone();
+    let q_pid = q.clone();
+    let q_term = Term::pid(q_pid);
+    let p_caller = leader_pid.clone();
 
     let result = dreamvm_bif_erlang::bif_group_leader_2_inner(
         &p_caller,
@@ -193,8 +205,10 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
 fn demonitor_scrubs_sibling_scheduler_target_half() {
     let (mut scheds, p, q) = two_scheds_with_pinned_pair();
 
-    let node = scheds[SCHED_Q].process_table().local_node().clone();
-    let mref = ErlRef::new(node, 0, &[9, 0, 0]).expect("valid ref");
+    let mref = scheds[SCHED_Q]
+        .vm_identity_domain()
+        .mint_ref([9, 0, 0])
+        .expect("the monitor reference fits the scheduler VM");
 
     // Seed the monitor halves directly: P (observer) records monitors_out[ref] = Q
     // on scheduler 0; Q (target) records monitors_in[ref] = P on scheduler 1.
@@ -220,8 +234,8 @@ fn demonitor_scrubs_sibling_scheduler_target_half() {
     }
 
     // P demonitors. The BIF runs on scheduler 0's table; Q is sibling-owned.
-    let p_caller = DreamPid::new(p.clone());
-    let mref_term = Term::reference(DreamRef::new(mref.clone()));
+    let p_caller = p.clone();
+    let mref_term = Term::reference(mref.clone());
     let result = dreamvm_bif_erlang::demonitor_impl(
         &p_caller,
         mref_term,

@@ -145,12 +145,8 @@ fn await_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
 fn atom(s: &[u8]) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s).expect("atom"))
 }
-fn ref_n(n: u32) -> erly_symbols::Ref {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-    erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
-}
-fn ref_term(r: &erly_symbols::Ref) -> Term {
-    Term::reference(TermRef::new(r.clone()))
+fn ref_term(r: &TermRef) -> Term {
+    Term::reference(r.clone())
 }
 fn encode_term(v: &impl Encode) -> Term {
     let mut b = TermBuilder::new();
@@ -160,15 +156,19 @@ fn encode_term(v: &impl Encode) -> Term {
 
 /// Spawn the client watching `mref` (`infinity` deadline) and drive it to the
 /// `TrapWaiting` park. Returns the scheduler and the parked client pid.
-fn spawn_client(mref: &erly_symbols::Ref, deadline: Term) -> (Scheduler, erly_symbols::Pid) {
+fn spawn_client(serial: u32, deadline: Term) -> (Scheduler, TermPid, TermRef) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table());
+    let mref = sched
+        .vm_identity_domain()
+        .mint_ref([serial, 0, 0])
+        .expect("valid client monitor ref");
     let atoms = AtomTable::default();
     let (module, fun) = await_module(&atoms);
     let pid = sched.spawn(
         module,
         EntryPoint {
             function: fun,
-            args: vec![ref_term(mref), atom(b"nil"), deadline],
+            args: vec![ref_term(&mref), atom(b"nil"), deadline],
         },
         SpawnOpts::default(),
     );
@@ -185,12 +185,12 @@ fn spawn_client(mref: &erly_symbols::Ref, deadline: Term) -> (Scheduler, erly_sy
         Some(ProcessStatus::TrapWaiting),
         "the client must park TrapWaiting on the gen_call await before we reply"
     );
-    (sched, pid)
+    (sched, pid, mref)
 }
 
 fn drive_until_exit(
     sched: &mut Scheduler,
-    pid: &erly_symbols::Pid,
+    pid: &TermPid,
     slots: usize,
 ) -> Option<(ExitReason, Term)> {
     for _ in 0..slots {
@@ -210,8 +210,7 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
     RESUMED_SEQUENCE.store(0, Ordering::SeqCst);
     // The gen_call correlation ref (what gen_call_send mints via Env::monitor;
     // in local-infinity it is BOTH the reply tag and the monitor ref).
-    let mref = ref_n(1);
-    let (mut sched, client) = spawn_client(&mref, atom(b"infinity"));
+    let (mut sched, client, mref) = spawn_client(1, atom(b"infinity"));
 
     // A server process to receive the request (a real process with a mailbox).
     let server = sched.process_table_mut().spawn(SpawnOpts::default());
@@ -234,7 +233,7 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
     //    `{'$gen_call', {client, Mref}, encode(Ping)}` that gen_call_send emits.
     let request = Term::tuple3(
         atom(b"$gen_call"),
-        Term::tuple2(Term::pid(TermPid::new(client.clone())), ref_term(&mref)),
+        Term::tuple2(Term::pid(client.clone()), ref_term(&mref)),
         encode_term(&Ping { seq: 7 }),
     );
     assert!(
@@ -262,8 +261,8 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
         .into_unscoped_reply_message(&Pong { seq: 7 })
         .expect("the raw test envelope produces an unbound reply");
     assert_eq!(
-        target.as_pid().map(|p| p.inner()),
-        Some(&client),
+        target.as_pid().map(|p| p.to_erly()),
+        Some(client.to_erly()),
         "the plain-form reply targets the caller pid"
     );
     assert!(
@@ -295,8 +294,7 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
 
 #[test]
 fn resumed_native_await_observes_its_deadline() {
-    let mref = ref_n(2);
-    let (mut sched, client) = spawn_client(&mref, Term::int(10));
+    let (mut sched, client, _mref) = spawn_client(2, Term::int(10));
 
     let (reason, value) = drive_until_exit(&mut sched, &client, 500)
         .expect("the await deadline must resume the native continuation");
@@ -306,8 +304,7 @@ fn resumed_native_await_observes_its_deadline() {
 
 #[test]
 fn resumed_native_await_observes_a_trapped_link_exit() {
-    let mref = ref_n(3);
-    let (mut sched, client) = spawn_client(&mref, atom(b"infinity"));
+    let (mut sched, client, _mref) = spawn_client(3, atom(b"infinity"));
     sched
         .process_table_mut()
         .get_mut(&client)
@@ -329,8 +326,7 @@ fn resumed_native_await_observes_a_trapped_link_exit() {
 
 #[test]
 fn resumed_native_await_can_raise_after_decoding_the_reply() {
-    let mref = ref_n(4);
-    let (mut sched, client) = spawn_client(&mref, atom(b"infinity"));
+    let (mut sched, client, mref) = spawn_client(4, atom(b"infinity"));
     let malformed = Term::tuple2(ref_term(&mref), atom(b"not_a_pong"));
     assert!(sched.process_table_mut().deliver_routed(&client, malformed));
 

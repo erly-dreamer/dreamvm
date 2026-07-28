@@ -74,7 +74,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModul
 /// `next_timer_deadline` (bounded) and retry. Only a persistent `Drained` with
 /// With no pending timer, park briefly for off-thread module preparation before
 /// treating a sustained idle period as a genuine round-trip deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_idle_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {

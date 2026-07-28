@@ -151,8 +151,11 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
 
     // The local process that drives the peer's queue over the limit (`ctx->c_p`,
     // reported as `SusPid`) and a pid on the peer to address the message to.
-    let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 77, 0, 0));
-    let target = ErlPid::new(peer_node.parse().unwrap(), 100, 0, 0);
+    let sender = node
+        .identity_domain()
+        .mint_pid(77, 0)
+        .expect("local sender id is in range");
+    let target = DreamPid::external(ErlPid::new(peer_node.parse().unwrap(), 100, 0, 0));
 
     // A single frame comfortably above the 1 MiB default `+zdbbl` (OTP's "one
     // oversized message trips busy" case). 1.5 MiB of payload => a > 1 MiB wire
@@ -171,7 +174,7 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
     reader.abort();
 
     // The daemon serve loop's drain: carry the recorded crossing to the inbox.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
     node.drain_busy_dist_suspends(&tx);
 
     let events = rx.drain();
@@ -196,7 +199,7 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
     // `dep->cid`), minted on the local node identity -- present for a registered
     // node, and its node half must be the local node.
     assert_eq!(
-        busy[0].1.inner().node().as_str(),
+        busy[0].1.node_atom().as_str(),
         node_name,
         "the DistPort (cid) is minted on the local node identity"
     );
@@ -227,8 +230,11 @@ async fn sub_limit_dist_send_drains_no_event() {
     )
     .await;
 
-    let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 88, 0, 0));
-    let target = ErlPid::new(peer_node.parse().unwrap(), 101, 0, 0);
+    let sender = node
+        .identity_domain()
+        .mint_pid(88, 0)
+        .expect("local sender id is in range");
+    let target = DreamPid::external(ErlPid::new(peer_node.parse().unwrap(), 101, 0, 0));
 
     // Well under the 1 MiB default `+zdbbl`.
     let small = Term::binary(vec![0x01u8; 4096]);
@@ -240,7 +246,7 @@ async fn sub_limit_dist_send_drains_no_event() {
         .expect("small dist send must not error");
     reader.abort();
 
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
     node.drain_busy_dist_suspends(&tx);
     assert!(
         rx.drain().is_empty(),
@@ -283,8 +289,11 @@ async fn configured_zdbbl_lowers_the_per_peer_busy_watermark() {
     )
     .await;
 
-    let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 55, 0, 0));
-    let target = ErlPid::new(peer_node.parse().unwrap(), 200, 0, 0);
+    let sender = node
+        .identity_domain()
+        .mint_pid(55, 0)
+        .expect("local sender id is in range");
+    let target = DreamPid::external(ErlPid::new(peer_node.parse().unwrap(), 200, 0, 0));
 
     // 256 KiB of payload => a > 128 KiB wire frame: above the configured limit
     // but comfortably BELOW the 1 MiB default. With the flag wired this crosses
@@ -298,7 +307,7 @@ async fn configured_zdbbl_lowers_the_per_peer_busy_watermark() {
         .expect("mid-size dist send must not error");
     reader.abort();
 
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
     node.drain_busy_dist_suspends(&tx);
     let busy: Vec<_> = rx
         .drain()

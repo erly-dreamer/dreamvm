@@ -6,20 +6,20 @@
 //!
 //! # Field notes
 //!
-//! - `pid`: identity via `dreamvm_term::Pid` (wraps `erly_symbols::Pid`).
+//! - `pid`: provenance-bearing identity via `dreamvm_term::Pid`.
 //! - `parent`: the spawning process; `None` for the first process.
 //! - `heap`: per-process generational heap from `dreamvm-gc`.
 //! - `inbox`: arrival-ordered messages and typed process signals.
 //! - `links`: bidirectional local and distributed links.
 //! - `monitors_out`: monitors *this process* placed on other processes.
-//!   Key: `erly_symbols::Ref` (the monitor ref); Value: target PID.
+//!   Key: `dreamvm_term::Ref` (the monitor ref); Value: `dreamvm_term::Pid`.
 //! - `monitors_in`: monitors other processes placed *on this process*.
 //!   Key: monitor ref; Value: observer PID. Supports multiple monitors from
 //!   the same observer (each with a distinct ref), matching BEAM semantics.
 //! - `flags`: process flags (`trap_exit`, `min_heap_size`, `priority`).
 //! - `status`: current lifecycle state.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,10 +30,10 @@ use arc_swap::ArcSwap;
 use dreamvm_bif_traits::KernelMask;
 use dreamvm_error::{DeferredMessageBuilder, Exception};
 use dreamvm_gc::ProcessHeap;
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
+use dreamvm_term::{
+    AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, ReprView, Term, VmIdentityDomain,
+};
 use erly_symbols::Pid as ErlPid;
-use erly_symbols::Port as ErlPort;
-use erly_symbols::Ref as ErlRef;
 
 use crate::inbox::Inbox;
 use crate::pending::PendingMessageTracker;
@@ -77,7 +77,7 @@ pub struct MailboxAwaitState {
     /// `infinity` await. The `expire_timers` stale-ref guard fires the timeout
     /// ONLY when the still-parked await carries this exact ref, so a stale
     /// tombstone from a resolved earlier await never corrupts a later one.
-    pub timeout_ref: Option<ErlRef>,
+    pub timeout_ref: Option<DreamRef>,
 }
 
 /// The outcome of one mailbox-await resolution scan
@@ -167,7 +167,7 @@ fn invalid_get_state_reply(message: &Term) -> Term {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FiberCallTarget {
     /// A concrete local or remote pid.
-    Pid(ErlPid),
+    Pid(Pid),
     /// A registered name on a remote node.
     RemoteName {
         /// The registered process name.
@@ -179,10 +179,10 @@ pub enum FiberCallTarget {
 
 impl FiberCallTarget {
     /// The node that owns the target.
-    pub fn node(&self) -> &erly_symbols::Atom {
+    pub fn node(&self) -> erly_symbols::Atom {
         match self {
-            Self::Pid(pid) => pid.node(),
-            Self::RemoteName { node, .. } => node.atom(),
+            Self::Pid(pid) => pid.node_atom(),
+            Self::RemoteName { node, .. } => node.atom().clone(),
         }
     }
 
@@ -190,10 +190,12 @@ impl FiberCallTarget {
     ///
     /// Distributed name monitors are keyed by ref; the placeholder's node is
     /// sufficient for local cleanup and matches the canonical monitor BIF path.
-    pub fn monitor_pid(&self) -> ErlPid {
+    pub fn monitor_pid(&self) -> Pid {
         match self {
             Self::Pid(pid) => pid.clone(),
-            Self::RemoteName { node, .. } => ErlPid::new(node.atom().clone(), 0, 0, 0),
+            Self::RemoteName { node, .. } => {
+                Pid::external(ErlPid::new(node.atom().clone(), 0, 0, 0))
+            }
         }
     }
 
@@ -247,7 +249,7 @@ pub enum FiberPark {
     GenCall {
         /// The gen_call correlation ref: the reply tag and the monitor `DOWN`
         /// ref (equal in the local-infinity plain-ref From).
-        reply_ref: ErlRef,
+        reply_ref: DreamRef,
         /// The monitored server, retained without resolving a remote
         /// registered name to a fabricated pid so cleanup uses the same target
         /// as monitor setup.
@@ -258,12 +260,12 @@ pub enum FiberPark {
     /// publishes the fiber trap when the callback exits.
     ResolverPending {
         /// The transient runner, once the target has been resolved and spawned.
-        runner: Option<ErlPid>,
+        runner: Option<Pid>,
     },
     /// A transient BEAM process is evaluating an MFA for this fiber.
     EvalPending {
         /// The transient runner, once the target has been resolved and spawned.
-        runner: Option<ErlPid>,
+        runner: Option<Pid>,
         /// Absolute monotonic-ms deadline.
         deadline_ms: u64,
     },
@@ -280,9 +282,9 @@ pub enum FiberPark {
     /// gather regardless of GC.
     MultiCall {
         /// Input servers in caller order. Repeated pids retain separate slots.
-        servers: Vec<ErlPid>,
+        servers: Vec<Pid>,
         /// Slots still awaited, by input index, correlation ref, and server.
-        pending: Vec<(usize, ErlRef, ErlPid)>,
+        pending: Vec<(usize, DreamRef, Pid)>,
         /// Answered slots and their detached bare reply terms.
         replies: Vec<(usize, dreamvm_term::OffHeapTerm)>,
         /// Slots whose server monitor produced an exact `DOWN` reason.
@@ -332,7 +334,7 @@ pub enum FiberDeliver {
     /// The eval deadline elapsed and its runner was cancelled.
     EvalTimedOut,
     /// A `self_pid` query resolved to this pid (`Resume::SelfPid`).
-    SelfPid(ErlPid),
+    SelfPid(Pid),
     /// A `call`'s server was not a monitorable local process
     /// (`Resume::CallFailed(noproc)`).
     CallNoProc,
@@ -557,9 +559,9 @@ pub struct PendingPurgeScan {
 #[doc(hidden)]
 pub struct PendingPurgeCompletion {
     /// Old-code holders not yet sent the untrappable kill signal.
-    pub waiting: std::collections::VecDeque<ErlPid>,
+    pub waiting: std::collections::VecDeque<Pid>,
     /// The current bounded batch whose lifecycle removal is still pending.
-    pub in_flight: Vec<ErlPid>,
+    pub in_flight: Vec<Pid>,
     /// Whether the purging process itself holds an old frame and must be killed
     /// only after sibling victims are complete.
     pub kill_self: bool,
@@ -1015,7 +1017,7 @@ pub struct ProcessFlags {
     /// (OTP's "no tracer specified, use caller" rule).
     ///
     /// OTP: `ErtsTracer` on the process PCB.
-    pub tracer: Option<ErlPid>,
+    pub tracer: Option<Pid>,
 
     /// `process_flag(error_handler, Module)`: the module to call when an
     /// undefined function is invoked on this process.
@@ -1449,7 +1451,7 @@ impl SeqTraceToken {
         // the receive event on this node reports the originating process. A
         // non-pid sender slot (malformed) decodes to `None`.
         let sender = match fields[3].view() {
-            ReprView::Pid(p) => Some(Pid::new(p.inner().clone())),
+            ReprView::Pid(p) => Some(p.clone()),
             _ => None,
         };
         let serial_prev = match fields[4].view() {
@@ -2454,7 +2456,7 @@ pub enum AliasMonitorMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMonitorOut {
     /// The monitored port.
-    pub port: ErlPort,
+    pub port: DreamPort,
     /// `Some(Name)` when the monitor was created by a registered port name: the
     /// DOWN object and the `process_info(monitors)` object are then `{Name,
     /// node()}`, not the bare port (mirroring a by-name process monitor). The
@@ -2463,7 +2465,438 @@ pub struct PortMonitorOut {
     pub name: Option<AtomIndex>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum RefRegistryKey {
+    Local(LocalRefKey),
+    External(ExternalRefKey),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct LocalRefKey {
+    ids: [u32; erly_symbols::REF_MAX_IDS],
+    len: u8,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ExternalRefKey {
+    node: erly_symbols::Atom,
+    creation: u32,
+    ids: [u32; erly_symbols::REF_MAX_IDS],
+    len: u8,
+}
+
+fn normalized_ref_words(reference: &DreamRef) -> ([u32; erly_symbols::REF_MAX_IDS], u8) {
+    let ids = reference.ids();
+    let normalized_len = ids
+        .iter()
+        .rposition(|word| *word != 0)
+        .map_or(0, |index| index + 1);
+    let mut words = [0; erly_symbols::REF_MAX_IDS];
+    words[..normalized_len].copy_from_slice(&ids[..normalized_len]);
+    (words, normalized_len as u8)
+}
+
+impl RefRegistryKey {
+    fn for_domain(reference: &DreamRef, domain: &VmIdentityDomain) -> Option<Self> {
+        let (ids, len) = normalized_ref_words(reference);
+        if reference.local_parts(domain).is_some() {
+            return Some(Self::Local(LocalRefKey { ids, len }));
+        }
+        if reference.is_internal() {
+            return None;
+        }
+        Some(Self::External(ExternalRefKey {
+            node: reference.node_atom(),
+            creation: reference.creation(),
+            ids,
+            len,
+        }))
+    }
+}
+
+/// Ref-keyed authority map bound to one process's exact VM domain.
+///
+/// The private key separates exact local provenance from external BEAM value
+/// identity. The retained full wrapper remains available for DOWN terms and
+/// wire projection without making its lifecycle-bearing equality the map key.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RefRegistryMap<V> {
+    domain: VmIdentityDomain,
+    entries: HashMap<RefRegistryKey, (DreamRef, V)>,
+}
+
+impl<V> RefRegistryMap<V> {
+    pub(crate) fn new(domain: VmIdentityDomain) -> Self {
+        Self {
+            domain,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn domain(&self) -> &VmIdentityDomain {
+        &self.domain
+    }
+
+    pub fn insert(&mut self, reference: DreamRef, value: V) -> Option<V> {
+        let key = RefRegistryKey::for_domain(&reference, self.domain())
+            .expect("a foreign internal ref cannot enter another VM's authority map");
+        self.entries
+            .insert(key, (reference, value))
+            .map(|(_, value)| value)
+    }
+
+    pub fn get(&self, reference: &DreamRef) -> Option<&V> {
+        let key = RefRegistryKey::for_domain(reference, self.domain())?;
+        self.entries.get(&key).map(|(_, value)| value)
+    }
+
+    pub fn get_mut(&mut self, reference: &DreamRef) -> Option<&mut V> {
+        let key = RefRegistryKey::for_domain(reference, self.domain())?;
+        self.entries.get_mut(&key).map(|(_, value)| value)
+    }
+
+    pub fn remove(&mut self, reference: &DreamRef) -> Option<V> {
+        let key = RefRegistryKey::for_domain(reference, self.domain())?;
+        self.entries.remove(&key).map(|(_, value)| value)
+    }
+
+    pub fn contains_key(&self, reference: &DreamRef) -> bool {
+        self.get(reference).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&DreamRef, &V)> {
+        self.entries
+            .values()
+            .map(|(reference, value)| (reference, value))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &DreamRef> {
+        self.entries.values().map(|(reference, _)| reference)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(_, value)| value)
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = (DreamRef, V)> + '_ {
+        self.entries
+            .drain()
+            .map(|(_, (reference, value))| (reference, value))
+    }
+}
+
+impl<V> Extend<(DreamRef, V)> for RefRegistryMap<V> {
+    fn extend<T: IntoIterator<Item = (DreamRef, V)>>(&mut self, iter: T) {
+        for (reference, value) in iter {
+            self.insert(reference, value);
+        }
+    }
+}
+
+impl<V> std::ops::Index<&DreamRef> for RefRegistryMap<V> {
+    type Output = V;
+
+    fn index(&self, reference: &DreamRef) -> &Self::Output {
+        self.get(reference)
+            .expect("reference authority-map entry is absent")
+    }
+}
+
+/// Ref-keyed authority set bound to one process's exact VM domain.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RefRegistrySet {
+    domain: VmIdentityDomain,
+    entries: HashMap<RefRegistryKey, DreamRef>,
+}
+
+impl RefRegistrySet {
+    fn new(domain: VmIdentityDomain) -> Self {
+        Self {
+            domain,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn domain(&self) -> &VmIdentityDomain {
+        &self.domain
+    }
+
+    pub fn insert(&mut self, reference: DreamRef) -> bool {
+        let key = RefRegistryKey::for_domain(&reference, self.domain())
+            .expect("a foreign internal ref cannot enter another VM's authority set");
+        self.entries.insert(key, reference).is_none()
+    }
+
+    pub fn contains(&self, reference: &DreamRef) -> bool {
+        let Some(key) = RefRegistryKey::for_domain(reference, self.domain()) else {
+            return false;
+        };
+        self.entries.contains_key(&key)
+    }
+
+    pub fn remove(&mut self, reference: &DreamRef) -> bool {
+        let Some(key) = RefRegistryKey::for_domain(reference, self.domain()) else {
+            return false;
+        };
+        self.entries.remove(&key).is_some()
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum PidRegistryKey {
+    Local {
+        id: u32,
+        serial: u32,
+    },
+    External {
+        node: erly_symbols::Atom,
+        creation: u32,
+        id: u32,
+        serial: u32,
+    },
+}
+
+impl PidRegistryKey {
+    fn for_domain(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
+        if let Some((id, serial)) = pid.local_parts(domain) {
+            return Some(Self::Local { id, serial });
+        }
+        if pid.is_internal() {
+            return None;
+        }
+        Some(Self::External {
+            node: pid.node_atom(),
+            creation: pid.creation(),
+            id: pid.id(),
+            serial: pid.serial(),
+        })
+    }
+}
+
+/// PID-keyed authority map bound to one process's exact VM domain.
+///
+/// The stable private key never changes when an internal identity domain
+/// activates or stops distribution. The retained wrapper preserves exact
+/// provenance and any external node-incarnation lease.
+#[doc(hidden)]
+pub struct PidRegistryMap<V> {
+    domain: VmIdentityDomain,
+    entries: HashMap<PidRegistryKey, (Pid, V)>,
+}
+
+impl<V> PidRegistryMap<V> {
+    pub(crate) fn new(domain: VmIdentityDomain) -> Self {
+        Self {
+            domain,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, pid: Pid, value: V) -> Option<V> {
+        let key = PidRegistryKey::for_domain(&pid, &self.domain)
+            .expect("a foreign internal pid cannot enter another VM's authority map");
+        self.entries
+            .insert(key, (pid, value))
+            .map(|(_, value)| value)
+    }
+
+    pub fn get(&self, pid: &Pid) -> Option<&V> {
+        let key = PidRegistryKey::for_domain(pid, &self.domain)?;
+        self.entries.get(&key).map(|(_, value)| value)
+    }
+
+    pub fn get_mut(&mut self, pid: &Pid) -> Option<&mut V> {
+        let key = PidRegistryKey::for_domain(pid, &self.domain)?;
+        self.entries.get_mut(&key).map(|(_, value)| value)
+    }
+
+    pub fn remove(&mut self, pid: &Pid) -> Option<V> {
+        let key = PidRegistryKey::for_domain(pid, &self.domain)?;
+        self.entries.remove(&key).map(|(_, value)| value)
+    }
+
+    pub fn contains_key(&self, pid: &Pid) -> bool {
+        self.get(pid).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Pid, &V)> {
+        self.entries.values().map(|(pid, value)| (pid, value))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &Pid> {
+        self.entries.values().map(|(pid, _)| pid)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(_, value)| value)
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = (Pid, V)> + '_ {
+        self.entries.drain().map(|(_, pair)| pair)
+    }
+}
+
+/// PID-keyed authority set with stable lifecycle-independent keys.
+#[doc(hidden)]
+pub struct PidRegistrySet(PidRegistryMap<()>);
+
+impl PidRegistrySet {
+    pub(crate) fn new(domain: VmIdentityDomain) -> Self {
+        Self(PidRegistryMap::new(domain))
+    }
+
+    pub fn insert(&mut self, pid: Pid) -> bool {
+        self.0.insert(pid, ()).is_none()
+    }
+
+    pub fn contains(&self, pid: &Pid) -> bool {
+        self.0.contains_key(pid)
+    }
+
+    pub fn remove(&mut self, pid: &Pid) -> bool {
+        self.0.remove(pid).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Pid> {
+        self.0.keys()
+    }
+
+    /// Clone the retained identities in current BEAM PID order.
+    ///
+    /// Authority storage stays hash-based on lifecycle-stable private keys;
+    /// callers use this cold snapshot only where OTP exposes deterministic
+    /// link-tree traversal order.
+    pub fn sorted_values(&self) -> Vec<Pid> {
+        let mut values: Vec<_> = self.iter().cloned().collect();
+        values.sort();
+        values
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = Pid> + '_ {
+        self.0.drain().map(|(pid, ())| pid)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum PortRegistryKey {
+    Local(u64),
+    External {
+        node: erly_symbols::Atom,
+        creation: u32,
+        id: u64,
+    },
+}
+
+impl PortRegistryKey {
+    fn for_domain(port: &DreamPort, domain: &VmIdentityDomain) -> Option<Self> {
+        if let Some(id) = port.local_parts(domain) {
+            return Some(Self::Local(id));
+        }
+        if port.is_internal() {
+            return None;
+        }
+        Some(Self::External {
+            node: port.node_atom(),
+            creation: port.creation(),
+            id: port.id(),
+        })
+    }
+}
+
+/// Port-keyed authority set with stable lifecycle-independent keys.
+#[doc(hidden)]
+pub struct PortRegistryMap<V> {
+    domain: VmIdentityDomain,
+    entries: HashMap<PortRegistryKey, (DreamPort, V)>,
+}
+
+impl<V> PortRegistryMap<V> {
+    pub(crate) fn new(domain: VmIdentityDomain) -> Self {
+        Self {
+            domain,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, port: DreamPort, value: V) -> Option<V> {
+        let key = PortRegistryKey::for_domain(&port, &self.domain)
+            .expect("a foreign internal port cannot enter another VM's authority map");
+        self.entries
+            .insert(key, (port, value))
+            .map(|(_, value)| value)
+    }
+
+    pub fn get_mut(&mut self, port: &DreamPort) -> Option<&mut V> {
+        let key = PortRegistryKey::for_domain(port, &self.domain)?;
+        self.entries.get_mut(&key).map(|(_, value)| value)
+    }
+
+    pub fn remove(&mut self, port: &DreamPort) -> Option<V> {
+        let key = PortRegistryKey::for_domain(port, &self.domain)?;
+        self.entries.remove(&key).map(|(_, value)| value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&DreamPort, &V)> {
+        self.entries.values().map(|(port, value)| (port, value))
+    }
+}
+
+/// Port-keyed authority set with stable lifecycle-independent keys.
+#[doc(hidden)]
+pub struct PortRegistrySet(PortRegistryMap<()>);
+
+impl PortRegistrySet {
+    fn new(domain: VmIdentityDomain) -> Self {
+        Self(PortRegistryMap::new(domain))
+    }
+
+    pub fn insert(&mut self, port: DreamPort) -> bool {
+        self.0.insert(port, ()).is_none()
+    }
+
+    pub fn remove(&mut self, port: &DreamPort) -> bool {
+        self.0.remove(port).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &DreamPort> {
+        self.0.iter().map(|(port, ())| port)
+    }
+}
+
 pub struct ProcessRareState {
     /// The process's explicit pending-work constraints.
     ///
@@ -2482,27 +2915,26 @@ pub struct ProcessRareState {
     /// the common (unlinked) process; materialised on the first `link/1` /
     /// `spawn_link` and walked on exit to propagate exit signals.
     ///
-    /// `BTreeSet` gives deterministic ascending-by-pid iteration order,
-    /// matching C BEAM's `erts_link_tree` (an AA-tree keyed by pid). See the
-    /// `links` field note on `Process` (now hoisted here) for the full
-    /// ordering rationale.
-    pub links: BTreeSet<ErlPid>,
+    /// Storage uses lifecycle-stable private keys; BEAM-visible traversal
+    /// takes an explicitly sorted wrapper snapshot matching C BEAM's
+    /// `erts_link_tree` order.
+    pub links: PidRegistrySet,
 
     /// Peers linked with the EEP-76 `[priority]` option. A pure additive
     /// overlay on [`Self::links`]; empty for the common path. Hoisted twin of
     /// the former inline `priority_links`.
-    pub priority_links: HashSet<ErlPid>,
+    pub priority_links: PidRegistrySet,
 
     /// Monitors this process placed on other processes. Keyed by the monitor
-    /// `ErlRef`; value is the target PID (local or remote). Hoisted twin of
+    /// [`DreamRef`]; value is the target [`Pid`] (local or remote). Hoisted twin of
     /// the former inline `monitors_out`. See the `monitors_out` cleanup
     /// contract (two-half invariant) documented on the former inline field.
-    pub monitors_out: HashMap<ErlRef, ErlPid>,
+    pub monitors_out: RefRegistryMap<Pid>,
 
     /// Monitor refs placed with the `[priority]` option (OTP 28+). A subset of
     /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
     /// `priority_monitors_out`.
-    pub priority_monitors_out: HashSet<ErlRef>,
+    pub priority_monitors_out: RefRegistrySet,
 
     /// Monitor refs placed with a demonitor-class `{alias, Mode}` option
     /// (OTP 24+; what `gen:call/3` mints), each mapped to its deactivation
@@ -2515,26 +2947,27 @@ pub struct ProcessRareState {
     /// ALSO deactivates -- and auto-removes the monitor -- on the FIRST message
     /// delivered via the alias (OTP `ERTS_ML_STATE_ALIAS_ONCE`). An
     /// `explicit_unalias` alias is absent from this map (it survives the DOWN).
-    pub alias_monitors_out: HashMap<ErlRef, AliasMonitorMode>,
+    pub alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
 
     /// Registered-name + node override for the DOWN `Object` of a *remote*
     /// `monitor(process, {Name, RemoteNode})`. A subset of
     /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
     /// `name_monitors_out`.
-    pub name_monitors_out: HashMap<ErlRef, (AtomIndex, AtomIndex)>,
+    pub name_monitors_out: RefRegistryMap<(AtomIndex, AtomIndex)>,
 
     /// Port monitors this process placed (`erlang:monitor(port, PortOrName)`),
-    /// keyed by the monitor `ErlRef`. The origin half of a port monitor: the
+    /// keyed by the monitor [`DreamRef`]. The origin half of a port monitor: the
     /// target half lives in the per-scheduler `dreamvm_port::PortTable`'s
     /// `monitored_by` set. Kept separate from [`Self::monitors_out`]
-    /// (which is process-typed, `ErlRef -> ErlPid`) because a port target is a
-    /// `Port`, not a `Pid`, and the DOWN carries `port` rather than `process`.
+    /// (which is process-typed, `DreamRef -> Pid`) because a port target is a
+    /// [`DreamPort`], not a [`Pid`], and the DOWN carries `port` rather than
+    /// `process`.
     ///
     /// Consulted by `process_info(Pid, monitors)` -- reports `{port, Port}` for
     /// a by-handle monitor or `{port, {Name, Node}}` for a by-name one -- and by
     /// `demonitor/1,2`, which uses the stored `port` to find the port whose
     /// `monitored_by` set to clear.
-    pub port_monitors_out: HashMap<ErlRef, PortMonitorOut>,
+    pub port_monitors_out: RefRegistryMap<PortMonitorOut>,
 
     /// Outstanding distributed-spawn requests initiated by this process.
     ///
@@ -2544,45 +2977,45 @@ pub struct ProcessRareState {
     /// process teardown transfers any sent link/monitor cleanup into a VM-wide
     /// cold registry. The map is materialised only for a process that uses
     /// distributed spawn.
-    pub dist_spawn_reply_state: HashMap<ErlRef, crate::table::DistSpawnReplyState>,
+    pub dist_spawn_reply_state: RefRegistryMap<crate::table::DistSpawnReplyState>,
 
     /// Monitors other processes placed on this process. Keyed by the monitor
     /// ref; walked on exit to deliver DOWN. Hoisted twin of the former inline
     /// `monitors_in`.
-    pub monitors_in: HashMap<ErlRef, ErlPid>,
+    pub monitors_in: RefRegistryMap<Pid>,
 
     /// Registered-name override for the DOWN `Object` of a name-target monitor.
     /// A subset of [`Self::monitors_in`]'s keys. Hoisted twin of the former
     /// inline `name_monitors_in`.
-    pub name_monitors_in: HashMap<ErlRef, AtomIndex>,
+    pub name_monitors_in: RefRegistryMap<AtomIndex>,
 
     /// Pending unlink operations initiated by this process (async unlink
     /// protocol). Maps `Target -> unlink_id`; the link is removed from this
     /// side only on receipt of `Signal::UnlinkAck`. OTP: `ErtsILink::unlinking`,
     /// set in `unlink_1` and cleared in `handle_unlink_ack`.
-    pub links_unlinking: HashMap<ErlPid, u64>,
+    pub links_unlinking: PidRegistryMap<u64>,
 
     /// Per-suspender nested suspend counts (`erlang:suspend_process/1,2`).
     /// Non-empty iff this process is scheduler-suspended. OTP:
     /// `erts_internal_suspend_process_2` / `resume_process_1` (the
     /// `ErtsMonitorSuspend` per-origin tree).
-    pub suspenders: HashMap<ErlPid, u32>,
+    pub suspenders: PidRegistryMap<u32>,
 
     /// Origin-side mirror of `suspenders`: targets this process is currently
     /// suspending. Kept so a suspender's exit can release its outstanding
     /// suspends without an O(N) table walk.
-    pub suspending: HashSet<ErlPid>,
+    pub suspending: PidRegistrySet,
 
     /// Cross-scheduler origin half of `suspending` (#138): targets on a
     /// sibling scheduler this process is suspending. An over-approximation
     /// drained as idempotent `CrossSchedSignal::ReleaseSuspend` on exit.
-    pub suspending_remote: HashSet<ErlPid>,
+    pub suspending_remote: PidRegistrySet,
 
     /// Distribution controller ports this process is parked on because it
     /// drove a peer's outbound queue over the `+zdbbl` busy limit
     /// (`busy_dist_port` back-pressure). OTP: the busy-dist-port suspend and
     /// resume sites.
-    pub dist_busy_ports: HashSet<ErlPort>,
+    pub dist_busy_ports: PortRegistrySet,
 
     /// Per-process IO-server option storage for `io:setopts/{1,2}` /
     /// `io:getopts/{0,1}`. Stored on the calling process as a divergence from
@@ -2593,11 +3026,11 @@ pub struct ProcessRareState {
     /// `io:format` round-trip (Phase B). Keyed by the minted ref; the shared
     /// slot is filled when `{io_reply, Ref, Reply}` arrives. OTP:
     /// `lib/stdlib/src/io.erl::execute_request/3`.
-    pub io_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>>,
+    pub io_reply_waiters: RefRegistryMap<Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>>,
 
     /// Pending cross-scheduler `process_info` / `check_process_code` reply
     /// waiters (the N>1 RESUME leg). At N=1 this is never populated.
-    pub introspect_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>>,
+    pub introspect_reply_waiters: RefRegistryMap<Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>>,
 
     /// In-flight `soft_purge` / `purge` fan-out state.
     /// `Some` only while this process is trapped mid-purge.
@@ -2646,7 +3079,45 @@ pub struct ProcessRareState {
     /// Kept beside [`Self::fiber_park`] because only fiber processes use it.
     /// Expiry and early mailbox resolution both clear the ref; a fired-late
     /// wheel entry then fails the ref check and becomes a harmless tombstone.
-    pub fiber_wake_timer: Option<ErlRef>,
+    pub fiber_wake_timer: Option<DreamRef>,
+}
+
+impl ProcessRareState {
+    fn new(identity_domain: VmIdentityDomain) -> Self {
+        Self {
+            pending_work_limits: None,
+            native_pending_messages: None,
+            deferred_message_builders: HashMap::new(),
+            next_deferred_message_id: 0,
+            links: PidRegistrySet::new(identity_domain.clone()),
+            priority_links: PidRegistrySet::new(identity_domain.clone()),
+            monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            priority_monitors_out: RefRegistrySet::new(identity_domain.clone()),
+            alias_monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            name_monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            port_monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            dist_spawn_reply_state: RefRegistryMap::new(identity_domain.clone()),
+            monitors_in: RefRegistryMap::new(identity_domain.clone()),
+            name_monitors_in: RefRegistryMap::new(identity_domain.clone()),
+            links_unlinking: PidRegistryMap::new(identity_domain.clone()),
+            suspenders: PidRegistryMap::new(identity_domain.clone()),
+            suspending: PidRegistrySet::new(identity_domain.clone()),
+            suspending_remote: PidRegistrySet::new(identity_domain.clone()),
+            dist_busy_ports: PortRegistrySet::new(identity_domain.clone()),
+            io_opts: HashMap::new(),
+            io_reply_waiters: RefRegistryMap::new(identity_domain.clone()),
+            introspect_reply_waiters: RefRegistryMap::new(identity_domain),
+            pending_purge_scan: None,
+            last_calls: VecDeque::new(),
+            rand_state: None,
+            pending_pdict_writes: Vec::new(),
+            pending_introspect: Vec::new(),
+            pending_system_gc: Vec::new(),
+            pending_system_code_checks: Vec::new(),
+            fiber_park: None,
+            fiber_wake_timer: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2669,20 +3140,25 @@ pub struct ProcessRareState {
 ///
 /// ## Monitor table representation
 ///
-/// `monitors_out` is keyed by `ErlRef` (the ref issued at `monitor` time):
+/// `monitors_out` is keyed by [`DreamRef`] (the ref issued at `monitor` time):
 /// the observer always has the ref and needs to look up which PID it belongs
 /// to for `demonitor` and for routing DOWN messages. Lookup is by ref.
 ///
-/// `monitors_in` is keyed by the monitor `ErlRef`: when this process
+/// `monitors_in` is keyed by the monitor [`DreamRef`]: when this process
 /// exits it walks monitors_in to deliver DOWN to each observer.
 /// One entry per active monitor ref, supports multiple monitors from
 /// the same observer (each with a distinct ref), matching BEAM semantics.
 pub struct Process {
-    /// This process's canonical PID (wraps `erly_symbols::Pid`).
+    /// This process's provenance-bearing DREAM PID.
     pub pid: Pid,
 
+    /// Explicit local-authority capability supplied by the owning process
+    /// table. It is retained separately from `pid` so receiving a public PID
+    /// wrapper never becomes a way to recover clonable minting authority.
+    identity_domain: VmIdentityDomain,
+
     /// The spawning process's canonical PID. `None` for the root process.
-    pub parent: Option<ErlPid>,
+    pub parent: Option<Pid>,
 
     /// Per-process generational heap.
     pub heap: ProcessHeap,
@@ -2757,7 +3233,7 @@ pub struct Process {
     /// OTP: `c_p`'s proc timer set by `erts_set_proc_timer_*`; cancelled by
     /// `erts_cancel_proc_timer` when the receive matches a message
     /// (`remove_message` / `timeout`).
-    pub receive_timer: Option<ErlRef>,
+    pub receive_timer: Option<DreamRef>,
 
     /// The post-receive resume IP recorded while a `ReceiveTimeout` timer is
     /// armed: the offset of the `timeout` opcode that follows `wait_timeout`.
@@ -2832,7 +3308,7 @@ pub struct Process {
     ///
     /// OTP: `group_leader_0` reads `BIF_P->group_leader`; `group_leader_2` sets
     /// `rp->group_leader`.
-    pub group_leader: Option<ErlPid>,
+    pub group_leader: Option<Pid>,
 
     // `io_opts`, `io_reply_waiters`, and `introspect_reply_waiters` (the
     // io-server / synchronous-reply machinery) live on `ProcessRareState`.
@@ -3131,8 +3607,8 @@ impl Process {
     /// 1. Setting `parent` if this is a spawned process.
     /// 2. Adding a link entry if spawned via `spawn_link`.
     /// 3. Transitioning status to `Runnable` and enqueuing on the scheduler.
-    pub fn new(pid: Pid, opts: SpawnOpts) -> Self {
-        Self::new_with_defaults(pid, opts, &SpawnDefaults::default())
+    pub fn new(identity_domain: VmIdentityDomain, pid: Pid, opts: SpawnOpts) -> Self {
+        Self::new_with_defaults(identity_domain, pid, opts, &SpawnDefaults::default())
     }
 
     /// Allocate a process using a snapshot from its owning VM.
@@ -3141,7 +3617,14 @@ impl Process {
     /// supplies the current snapshot from that VM's [`SpawnDefaultsStore`].
     /// [`Self::new`] remains useful for standalone constructed processes and
     /// applies the ordinary OTP defaults.
-    pub fn new_with_defaults(pid: Pid, opts: SpawnOpts, defaults: &SpawnDefaults) -> Self {
+    pub fn new_with_defaults(
+        identity_domain: VmIdentityDomain,
+        pid: Pid,
+        opts: SpawnOpts,
+        defaults: &SpawnDefaults,
+    ) -> Self {
+        pid.local_parts(&identity_domain)
+            .expect("a resident process pid belongs to its supplied VM domain");
         let pending_work_limits =
             (!opts.pending_work_limits.is_empty()).then_some(opts.pending_work_limits);
         let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
@@ -3164,6 +3647,7 @@ impl Process {
         }
         Self {
             pid,
+            identity_domain: identity_domain.clone(),
             parent: None,
             heap,
             inbox: Inbox::new(),
@@ -3214,17 +3698,11 @@ impl Process {
             // cold cluster unmaterialised. Only an explicit finite constraint
             // pays for the box.
             rare: pending_work_limits.map(|pending_work_limits| {
-                Box::new(ProcessRareState {
-                    pending_work_limits: Some(pending_work_limits),
-                    ..ProcessRareState::default()
-                })
+                let mut rare = ProcessRareState::new(identity_domain.clone());
+                rare.pending_work_limits = Some(pending_work_limits);
+                Box::new(rare)
             }),
         }
-    }
-
-    /// The canonical `erly_symbols::Pid` for this process.
-    pub fn canonical_pid(&self) -> &ErlPid {
-        self.pid.inner()
     }
 
     /// Materialise the cold-state cluster on first access and return a mutable
@@ -3240,8 +3718,9 @@ impl Process {
     /// never-touched process pays nothing.
     #[inline]
     pub fn rare_mut(&mut self) -> &mut ProcessRareState {
+        let identity_domain = self.identity_domain.clone();
         self.rare
-            .get_or_insert_with(|| Box::new(ProcessRareState::default()))
+            .get_or_insert_with(|| Box::new(ProcessRareState::new(identity_domain)))
     }
 
     /// Non-materialising read access to the cold-state cluster.
@@ -3391,20 +3870,20 @@ impl Process {
 
     /// Current fiber wake-timer ref, without materialising cold state.
     #[inline]
-    pub fn fiber_wake_timer(&self) -> Option<&ErlRef> {
+    pub fn fiber_wake_timer(&self) -> Option<&DreamRef> {
         self.rare_opt()
             .and_then(|rare| rare.fiber_wake_timer.as_ref())
     }
 
     /// Record the timer-wheel ref that can republish this fiber's trap.
     #[inline]
-    pub fn set_fiber_wake_timer(&mut self, timer_ref: ErlRef) {
+    pub fn set_fiber_wake_timer(&mut self, timer_ref: DreamRef) {
         self.rare_mut().fiber_wake_timer = Some(timer_ref);
     }
 
     /// Clear and return the current fiber wake-timer ref, if any.
     #[inline]
-    pub fn take_fiber_wake_timer(&mut self) -> Option<ErlRef> {
+    pub fn take_fiber_wake_timer(&mut self) -> Option<DreamRef> {
         self.rare_opt_mut()
             .and_then(|rare| rare.fiber_wake_timer.take())
     }
@@ -3527,7 +4006,7 @@ impl Process {
     }
 
     /// Whether `suspender` is currently suspending this process (count `>= 1`).
-    pub fn is_suspended_by(&self, suspender: &ErlPid) -> bool {
+    pub fn is_suspended_by(&self, suspender: &Pid) -> bool {
         self.rare_opt()
             .is_some_and(|r| r.suspenders.contains_key(suspender))
     }
@@ -3541,9 +4020,13 @@ impl Process {
     ///
     /// OTP: increments the caller's `ErtsMonitorSuspend` counter
     /// (`erts_atomic_inc_read_relb(&msp->state)`).
-    pub fn add_suspender(&mut self, suspender: ErlPid) -> u32 {
-        let entry = self.rare_mut().suspenders.entry(suspender).or_insert(0);
-        *entry = entry.saturating_add(1);
+    pub fn add_suspender(&mut self, suspender: Pid) -> u32 {
+        let suspenders = &mut self.rare_mut().suspenders;
+        if let Some(count) = suspenders.get_mut(&suspender) {
+            *count = count.saturating_add(1);
+        } else {
+            suspenders.insert(suspender, 1);
+        }
         self.suspend_count()
     }
 
@@ -3558,7 +4041,7 @@ impl Process {
     /// OTP: decrements the caller's `ErtsMonitorSuspend` counter
     /// (`erts_atomic_dec_read_relb(&msp->state)`); deletes the monitor at
     /// zero.
-    pub fn remove_suspender(&mut self, suspender: &ErlPid) -> Option<u32> {
+    pub fn remove_suspender(&mut self, suspender: &Pid) -> Option<u32> {
         let r = self.rare_mut();
         match r.suspenders.get_mut(suspender) {
             None => None,
@@ -3981,7 +4464,7 @@ impl Process {
     /// and `receive_timer` is taken so the caller cancels exactly the armed
     /// entry. Splitting the wheel side out lets `remove_message` fold the token
     /// consume and the timer take into a single current-process borrow.
-    pub fn take_armed_receive_timer(&mut self) -> Option<ErlRef> {
+    pub fn take_armed_receive_timer(&mut self) -> Option<DreamRef> {
         self.receive_timeout_ip = None;
         self.receive_timed_out = None;
         self.receive_timeout_deadline = None;
@@ -4049,14 +4532,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ref_registry_separates_exact_visible_external_from_local_authority() {
+        let domain = VmIdentityDomain::new();
+        let local = domain.mint_ref([17, 0, 0]).expect("valid local ref");
+        let exact_visible_external = DreamRef::external(local.to_erly());
+        let mut registry = RefRegistryMap::new(domain);
+        registry.insert(local.clone(), 1_u8);
+
+        assert_eq!(registry.get(&local), Some(&1));
+        assert_eq!(registry.get(&exact_visible_external), None);
+    }
+
+    #[test]
+    fn ref_registry_matches_equivalent_external_monitor_refs() {
+        let domain = VmIdentityDomain::new();
+        let canonical =
+            erly_symbols::Ref::new(erly_symbols::Atom::known("peer@localhost"), 3, &[19, 0, 0])
+                .expect("valid external ref");
+        let first = DreamRef::external(canonical.clone());
+        let equivalent = DreamRef::external(canonical);
+        let mut registry = RefRegistryMap::new(domain);
+        registry.insert(first, 2_u8);
+
+        assert_eq!(registry.get(&equivalent), Some(&2));
+    }
+
     fn make_pid() -> Pid {
-        let pid_gen = PidGenerator::local();
-        Pid::new(pid_gen.next())
+        let pid = PidGenerator::new().next();
+        test_identity_domain()
+            .mint_pid(pid.id, pid.serial)
+            .expect("generated local pid is valid")
+    }
+
+    fn test_identity_domain() -> &'static VmIdentityDomain {
+        use std::sync::OnceLock;
+        static DOMAIN: OnceLock<VmIdentityDomain> = OnceLock::new();
+        DOMAIN.get_or_init(VmIdentityDomain::new)
+    }
+
+    fn make_process(opts: SpawnOpts) -> Process {
+        Process::new(test_identity_domain().clone(), make_pid(), opts)
+    }
+
+    fn make_process_with_defaults(opts: SpawnOpts, defaults: &SpawnDefaults) -> Process {
+        Process::new_with_defaults(test_identity_domain().clone(), make_pid(), opts, defaults)
     }
 
     #[test]
     fn new_process_has_empty_mailbox() {
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = make_process(SpawnOpts::default());
         assert!(
             p.inbox.message_is_empty(),
             "fresh process must have empty mailbox"
@@ -4065,7 +4590,7 @@ mod tests {
 
     #[test]
     fn new_process_has_empty_link_set() {
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = make_process(SpawnOpts::default());
         // A fresh process never touches a monitor/link field, so the rare
         // cluster stays unmaterialised (`rare_opt() == None`) -- stronger
         // than "empty", and the per-spawn / per-exit win the hoist targets.
@@ -4077,31 +4602,25 @@ mod tests {
 
     #[test]
     fn only_finite_queue_constraints_materialise_rare_state() {
-        let inherited = Process::new(
-            make_pid(),
-            SpawnOpts {
-                pending_work_limits: PendingWorkLimits::new(),
-                ..SpawnOpts::default()
-            },
-        );
+        let inherited = make_process(SpawnOpts {
+            pending_work_limits: PendingWorkLimits::new(),
+            ..SpawnOpts::default()
+        });
         assert!(inherited.rare_opt().is_none());
 
         let process_limits = PendingWorkLimits::new().with_pending_messages(
             crate::PendingWorkLimit::new(10).expect("valid test queue limit"),
         );
-        let constrained = Process::new(
-            make_pid(),
-            SpawnOpts {
-                pending_work_limits: process_limits,
-                ..SpawnOpts::default()
-            },
-        );
+        let constrained = make_process(SpawnOpts {
+            pending_work_limits: process_limits,
+            ..SpawnOpts::default()
+        });
         assert_eq!(constrained.pending_work_limits(), process_limits);
     }
 
     #[test]
     fn new_process_has_empty_monitor_tables() {
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = make_process(SpawnOpts::default());
         assert!(
             p.rare_opt().is_none(),
             "fresh process must have no materialised rare state (monitors live there)"
@@ -4113,8 +4632,13 @@ mod tests {
         // Mirror an armed `receive ... after T`: all four fields set in lockstep
         // (`ProcessTable::arm_receive_timer`).
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let timer = erly_symbols::Ref::new(node, 0, &[7, 0, 0]).expect("valid ref");
-        let mut p = Process::new(make_pid(), SpawnOpts::default());
+        let timer = test_identity_domain()
+            .classify_ref(
+                erly_symbols::Ref::new(node, 0, &[7, 0, 0]).expect("valid ref"),
+                None,
+            )
+            .expect("valid local ref");
+        let mut p = make_process(SpawnOpts::default());
         p.receive_timer = Some(timer.clone());
         p.receive_timeout_ip = Some(42);
         p.receive_timeout_deadline = Some(1234);
@@ -4135,13 +4659,13 @@ mod tests {
 
     #[test]
     fn new_process_status_is_created() {
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = make_process(SpawnOpts::default());
         assert_eq!(p.status, ProcessStatus::Created);
     }
 
     #[test]
     fn new_process_trap_exit_is_false() {
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = make_process(SpawnOpts::default());
         assert!(!p.flags.trap_exit, "trap_exit must default to false");
     }
 
@@ -4151,7 +4675,7 @@ mod tests {
             min_heap_size: Some(512),
             ..Default::default()
         };
-        let p = Process::new(make_pid(), opts);
+        let p = make_process(opts);
         assert_eq!(p.flags.min_heap_size, 512);
     }
 
@@ -4161,7 +4685,7 @@ mod tests {
             priority: Some(ProcessPriority::High),
             ..Default::default()
         };
-        let p = Process::new(make_pid(), opts);
+        let p = make_process(opts);
         assert_eq!(p.flags.priority, ProcessPriority::High);
     }
 
@@ -4316,7 +4840,7 @@ mod tests {
         let store = SpawnDefaultsStore::new();
         store.with_mut(|d| d.min_heap_size = 777);
 
-        let p = Process::new_with_defaults(make_pid(), SpawnOpts::default(), &store.get());
+        let p = make_process_with_defaults(SpawnOpts::default(), &store.get());
         assert_eq!(
             p.flags.min_heap_size, 777,
             "Process::new must use the active SpawnDefaults min_heap_size"
@@ -4333,7 +4857,7 @@ mod tests {
             min_heap_size: Some(512),
             ..Default::default()
         };
-        let p = Process::new_with_defaults(make_pid(), opts, &store.get());
+        let p = make_process_with_defaults(opts, &store.get());
         assert_eq!(
             p.flags.min_heap_size, 512,
             "SpawnOpts::min_heap_size must override the VM spawn default"
@@ -4355,7 +4879,7 @@ mod tests {
     fn process_new_default_fullsweep_leaves_heap_at_gc_default() {
         let store = SpawnDefaultsStore::new();
 
-        let p = Process::new_with_defaults(make_pid(), SpawnOpts::default(), &store.get());
+        let p = make_process_with_defaults(SpawnOpts::default(), &store.get());
         assert_eq!(
             p.heap.max_minor_gcs(),
             u16::MAX,
@@ -4374,7 +4898,7 @@ mod tests {
         let store = SpawnDefaultsStore::new();
         store.with_mut(|d| d.fullsweep_after = 5);
 
-        let p = Process::new_with_defaults(make_pid(), SpawnOpts::default(), &store.get());
+        let p = make_process_with_defaults(SpawnOpts::default(), &store.get());
         assert_eq!(
             p.heap.max_minor_gcs(),
             5,
@@ -4391,7 +4915,7 @@ mod tests {
     /// scheduler-owned transient state keeps its process on the current worker.
     #[test]
     fn is_migratable_pins_scheduler_owned_process_state() {
-        let mut p = Process::new(make_pid(), SpawnOpts::default());
+        let mut p = make_process(SpawnOpts::default());
         p.status = ProcessStatus::Runnable;
         assert!(
             p.is_migratable(),
@@ -4399,18 +4923,18 @@ mod tests {
         );
 
         // System process: pinned (OTP SPO_SYSTEM_PROC).
-        let mut sys = Process::new(make_pid(), SpawnOpts::default());
+        let mut sys = make_process(SpawnOpts::default());
         sys.flags.system_process = true;
         assert!(!sys.is_migratable(), "a system process is pinned");
 
         // Trap-parked: pinned (trap futures never cross schedulers).
-        let mut trap = Process::new(make_pid(), SpawnOpts::default());
+        let mut trap = make_process(SpawnOpts::default());
         trap.status = ProcessStatus::TrapWaiting;
         assert!(!trap.is_migratable(), "a trap-parked process is pinned");
 
         // Native mailbox await: its first resolution scan is runnable, but an
         // armed await timeout still belongs to this scheduler's timer wheel.
-        let mut awaiting = Process::new(make_pid(), SpawnOpts::default());
+        let mut awaiting = make_process(SpawnOpts::default());
         awaiting.status = ProcessStatus::Runnable;
         awaiting.trap_wants_mailbox = true;
         awaiting.mailbox_await = Some(Box::new(crate::MailboxAwaitState {
@@ -4432,16 +4956,19 @@ mod tests {
         );
 
         // Mid-introspect: pinned until it serves the parked request.
-        let mut introspecting = Process::new(make_pid(), SpawnOpts::default());
+        let mut introspecting = make_process(SpawnOpts::default());
         introspecting
             .pending_introspect_mut()
             .push(crate::PendingIntrospect {
                 requester: make_pid(),
                 req_ref: {
                     let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-                    dreamvm_term::Ref::new(
-                        erly_symbols::Ref::new(node, 0, &[1, 0, 0]).expect("valid ref"),
-                    )
+                    test_identity_domain()
+                        .classify_ref(
+                            erly_symbols::Ref::new(node, 0, &[1, 0, 0]).expect("valid ref"),
+                            None,
+                        )
+                        .expect("valid local ref")
                 },
                 items: dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace,
                 reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
@@ -4454,7 +4981,7 @@ mod tests {
         // Deferred mailbox builders contain process-heap pointers and are
         // deliberately non-Send. A runnable owner must remain pinned until the
         // exact-position placeholder is completed or dropped with the process.
-        let mut deferred = Process::new(make_pid(), SpawnOpts::default());
+        let mut deferred = make_process(SpawnOpts::default());
         deferred.status = ProcessStatus::Runnable;
         deferred.push_deferred_message_builder(Box::new(TestDeferredBuilder));
         assert!(deferred.has_deferred_message_builders());
@@ -4476,7 +5003,7 @@ mod tests {
     #[test]
     fn a_fiber_process_is_never_migration_eligible_even_if_runnable() {
         // The real fiber shape: TrapWaiting + both flags (as spawn_fiber sets).
-        let mut fiber = Process::new(make_pid(), SpawnOpts::default());
+        let mut fiber = make_process(SpawnOpts::default());
         fiber.status = ProcessStatus::TrapWaiting;
         fiber.flags.is_fiber = true;
         fiber.flags.migration_pinned = true;

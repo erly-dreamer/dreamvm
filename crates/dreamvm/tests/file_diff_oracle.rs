@@ -221,7 +221,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 
 /// Drive the scheduler until `entry` exits, returning its exit value (or the
 /// failure description). Mirrors `file_io_server_probe`'s drive loop.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..500_000 {
         match sched.run_one() {

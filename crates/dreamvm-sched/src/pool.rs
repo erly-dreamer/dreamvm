@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use dreamvm_interp::SchedulingPolicy;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::Pid;
 
 use crate::queue::{Priority, PriorityQueue, StealHandles};
 use crate::task::Task;
@@ -44,7 +44,7 @@ type PidHashMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PoolPidHasher
 /// `id` occupies the low bits because the identity hasher passes this value
 /// directly to hashbrown, and live pids normally have a zero `serial`.
 #[inline]
-fn pool_key(pid: &ErlPid) -> u64 {
+fn pool_key(pid: &Pid) -> u64 {
     (pid.id() as u64) | ((pid.serial() as u64) << 32)
 }
 
@@ -91,7 +91,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// A PID already on the queue is a no-op on the queue side (the task
     /// map still gets the new task), preserving the run-queue-membership
     /// invariant.
-    pub fn enqueue(&mut self, pid: ErlPid, task: Task<P>, priority: Priority) {
+    pub fn enqueue(&mut self, pid: Pid, task: Task<P>, priority: Priority) {
         self.tasks.insert(pool_key(&pid), task);
         if self.in_queue.insert(pool_key(&pid)) {
             self.run_queue.enqueue(pid, priority);
@@ -109,7 +109,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// `whereis` on the name the child registers.
     ///
     /// See `PriorityQueue::enqueue_front` for the BEAM-compat rationale.
-    pub fn enqueue_front(&mut self, pid: ErlPid, task: Task<P>, priority: Priority) {
+    pub fn enqueue_front(&mut self, pid: Pid, task: Task<P>, priority: Priority) {
         self.tasks.insert(pool_key(&pid), task);
         if self.in_queue.insert(pool_key(&pid)) {
             self.run_queue.enqueue_front(pid, priority);
@@ -121,7 +121,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// The task is retained in the task map so a later [`Self::wake`] can make
     /// it runnable, but no run-queue token is created. This is distinct from
     /// [`Self::park`], whose caller has already dequeued an existing task.
-    pub fn insert_parked(&mut self, pid: &ErlPid, task: Task<P>) {
+    pub fn insert_parked(&mut self, pid: &Pid, task: Task<P>) {
         debug_assert!(
             !self.in_queue.contains(&pool_key(pid)),
             "a newly parked task must not already have a run-queue token"
@@ -134,7 +134,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Returns `None` if no runnable processes exist. The task remains in
     /// `self.tasks`; the caller drives it via `get_task_mut` and then either
     /// re-enqueues it (yield) or removes it (exit).
-    pub fn dequeue(&mut self) -> Option<ErlPid> {
+    pub fn dequeue(&mut self) -> Option<Pid> {
         let pid = self.run_queue.dequeue()?;
         self.in_queue.remove(&pool_key(&pid));
         Some(pid)
@@ -148,7 +148,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// If the PID is somehow already on the queue (defensive: a stray
     /// wake landed between dequeue and yield-cycle) the re-enqueue
     /// silently no-ops on the queue side.
-    pub fn reenqueue(&mut self, pid: ErlPid) {
+    pub fn reenqueue(&mut self, pid: Pid) {
         if let Some(task) = self.tasks.get(&pool_key(&pid)) {
             let prio = task.priority;
             if self.in_queue.insert(pool_key(&pid)) {
@@ -160,12 +160,12 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Borrow a task mutably.
     ///
     /// Used by the scheduler to drive the task's interpreter state.
-    pub fn get_task_mut(&mut self, pid: &ErlPid) -> Option<&mut Task<P>> {
+    pub fn get_task_mut(&mut self, pid: &Pid) -> Option<&mut Task<P>> {
         self.tasks.get_mut(&pool_key(pid))
     }
 
     /// Borrow a task immutably for read-only runtime snapshots.
-    pub fn get_task(&self, pid: &ErlPid) -> Option<&Task<P>> {
+    pub fn get_task(&self, pid: &Pid) -> Option<&Task<P>> {
         self.tasks.get(&pool_key(pid))
     }
 
@@ -173,7 +173,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// Scrubs `pid` from both the queue and its membership mirror so an exit
     /// cannot leave a runnable token without a task.
-    pub fn remove_task(&mut self, pid: &ErlPid) {
+    pub fn remove_task(&mut self, pid: &Pid) {
         self.tasks.remove(&pool_key(pid));
         // Avoid the O(n) lane rebuild when the process exited from its slot and
         // therefore has no queue token. A raw steal may leave `in_queue`
@@ -190,7 +190,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// so it can be woken later by `wake`. The process's `status` is updated
     /// by the caller before calling this method.
     ///
-    pub fn park(&mut self, _pid: &ErlPid) {
+    pub fn park(&mut self, _pid: &Pid) {
         // The caller dequeued the pid before its slot. Parking is therefore a
         // semantic marker: the task remains resident and no queue update is
         // required.
@@ -208,17 +208,15 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// could carry two entries for the same PID; the second dequeue
     /// would touch a task already in slot, breaking the
     /// run-queue/task-map invariant.
-    pub fn wake(&mut self, pid: ErlPid) {
+    pub fn wake(&mut self, pid: Pid) {
         let key = pool_key(&pid);
         if let Some(task) = self.tasks.get(&key) {
             let prio = task.priority;
-            // Distribution may address a resident task through this VM's
-            // temporary wire alias. Lookup accepts that packed local identity,
-            // but the run queue must retain the task's canonical internal pid
-            // so an incarnation reset cannot make a later dequeue look remote.
-            let canonical = task.pid.inner().clone();
+            // Retain the task's VM-domain identity on the run queue. Wire
+            // projection belongs at routing and distribution boundaries.
+            let resident = task.pid.clone();
             if self.in_queue.insert(key) {
-                self.run_queue.enqueue(canonical, prio);
+                self.run_queue.enqueue(resident, prio);
             }
         }
     }
@@ -240,13 +238,13 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// Returns `true` if a task was found. A receiver that was `Waiting` must
     /// have a BEAM task, so `false` reports a lifecycle/pool invariant failure.
-    pub fn wake_preflipped(&mut self, pid: ErlPid, prio: Priority) -> bool {
+    pub fn wake_preflipped(&mut self, pid: Pid, prio: Priority) -> bool {
         let key = pool_key(&pid);
         let Some(task) = self.tasks.get_mut(&key) else {
             return false;
         };
         task.priority = prio;
-        let canonical = task.pid.inner().clone();
+        let canonical = task.pid.clone();
         if self.in_queue.insert(key) {
             self.run_queue.enqueue(canonical, prio);
         }
@@ -269,7 +267,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// so a declined candidate is scheduled again here. The source scheduler
     /// calls this only after confirming that the records remain local. A granted
     /// migration instead removes the records through [`Self::pack_task`].
-    pub fn reenqueue_stolen(&mut self, pid: &ErlPid) {
+    pub fn reenqueue_stolen(&mut self, pid: &Pid) {
         if let Some(task) = self.tasks.get(&pool_key(pid)) {
             let prio = task.priority;
             // Clear the stale membership claim left by the raw Stealer pop, then
@@ -292,7 +290,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// never local) -- the source then declines the migration request.
     ///
     /// [`remove_task`]: Self::remove_task
-    pub fn pack_task(&mut self, pid: &ErlPid) -> Option<Task<P>> {
+    pub fn pack_task(&mut self, pid: &Pid) -> Option<Task<P>> {
         let task = self.tasks.remove(&pool_key(pid))?;
         // As in `remove_task`, skip the O(n) lane rebuild when the membership
         // mirror proves that no queue token exists.
@@ -314,13 +312,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// task's `migrated_at_slot` so the steal-cooldown guard
     /// (`STEAL_COOLDOWN_SLOTS`) keeps this freshly-arrived process pinned-by-
     /// recency for a short window, breaking the steal-back ping-pong.
-    pub fn install_migrated(
-        &mut self,
-        pid: ErlPid,
-        mut task: Task<P>,
-        runnable: bool,
-        now_slot: u64,
-    ) {
+    pub fn install_migrated(&mut self, pid: Pid, mut task: Task<P>, runnable: bool, now_slot: u64) {
         let prio = task.priority;
         task.migrated_at_slot = Some(now_slot);
         self.tasks.insert(pool_key(&pid), task);
@@ -388,10 +380,10 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Filters the task map by `in_queue` membership, so it returns exactly the
     /// runnable subset without popping the deque. Used by the offline-scheduler
     /// evacuation to enumerate the processes to push toward online schedulers.
-    pub fn runnable_pids(&self) -> Vec<ErlPid> {
+    pub fn runnable_pids(&self) -> Vec<Pid> {
         self.tasks
             .values()
-            .map(|t| t.pid.inner())
+            .map(|t| &t.pid)
             .filter(|pid| self.in_queue.contains(&pool_key(pid)))
             .cloned()
             .collect()
@@ -402,7 +394,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Used by the spawn-intent polling in `Scheduler::run_one`: a PID
     /// registered in `ProcessTable` with a `spawn_intent` but no Task here
     /// is a pending spawn that needs a new Task created.
-    pub fn has_task(&self, pid: &ErlPid) -> bool {
+    pub fn has_task(&self, pid: &Pid) -> bool {
         self.tasks.contains_key(&pool_key(pid))
     }
 
@@ -434,7 +426,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Used by the wedge-sentinel scan in `Scheduler::run_one` to detect the
     /// "Runnable but not in queue" invariant violation class.
     #[cfg(debug_assertions)]
-    pub fn is_in_queue(&self, pid: &ErlPid) -> bool {
+    pub fn is_in_queue(&self, pid: &Pid) -> bool {
         self.in_queue.contains(&pool_key(pid))
     }
 
@@ -443,8 +435,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Used by the wedge-sentinel scan to enumerate all processes without
     /// requiring access to the `ProcessTable`.
     #[cfg(debug_assertions)]
-    pub fn task_pids(&self) -> impl Iterator<Item = &ErlPid> {
-        self.tasks.values().map(|t| t.pid.inner())
+    pub fn task_pids(&self) -> impl Iterator<Item = &Pid> {
+        self.tasks.values().map(|t| &t.pid)
     }
 }
 
@@ -464,19 +456,15 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_interp::{LatencyPolicy, Process};
     use dreamvm_ir::{DreamModule, Instruction, Label};
-    use dreamvm_term::{AtomIndex, Pid};
-    use erly_symbols::Atom;
+    use dreamvm_term::{AtomIndex, Pid, VmIdentityDomain};
     use std::sync::Arc;
 
-    fn make_pid(id: u32) -> ErlPid {
-        let node = "nonode@nohost"
-            .parse::<Atom>()
-            .expect("static atom is valid");
-        ErlPid::new(node, id, 0, 0)
+    thread_local! {
+        static DOMAIN: VmIdentityDomain = VmIdentityDomain::new();
     }
 
-    fn make_term_pid(id: u32) -> Pid {
-        Pid::new(make_pid(id))
+    fn make_pid(id: u32) -> Pid {
+        DOMAIN.with(|domain| domain.mint_pid(id, 0).expect("test pid must fit"))
     }
 
     fn make_atom_idx(atom_table: &AtomTable, name: &str) -> AtomIndex {
@@ -484,7 +472,7 @@ mod tests {
     }
 
     fn make_interp(id: u32) -> Process {
-        Process::new(make_term_pid(id))
+        Process::new(make_pid(id))
     }
 
     fn empty_module(atom_table: &AtomTable) -> DreamModule {
@@ -498,7 +486,7 @@ mod tests {
     }
 
     fn make_task(id: u32, atom_table: &AtomTable, priority: Priority) -> Task<LatencyPolicy> {
-        let pid = make_term_pid(id);
+        let pid = make_pid(id);
         let interp = make_interp(id);
         let module = Arc::new(empty_module(atom_table));
         Task::new(pid, interp, module, priority)
@@ -568,23 +556,23 @@ mod tests {
     }
 
     #[test]
-    fn wire_alias_wakes_enqueue_the_canonical_task_pid() {
+    fn cloned_vm_identity_wakes_enqueue_the_resident_task_pid() {
         let atom_table = AtomTable::default();
         let mut pool: Pool<LatencyPolicy> = Pool::new();
         let canonical = make_pid(1);
         let task = make_task(1, &atom_table, Priority::Normal);
         pool.insert_parked(&canonical, task);
-        let wire_alias = ErlPid::new(Atom::known("dream@host"), 1, 0, 41);
+        let wake_pid = canonical.clone();
 
-        pool.wake(wire_alias.clone());
+        pool.wake(wake_pid.clone());
         assert_eq!(pool.dequeue(), Some(canonical.clone()));
 
         pool.park(&canonical);
-        assert!(pool.wake_preflipped(wire_alias, Priority::High));
+        assert!(pool.wake_preflipped(wake_pid, Priority::High));
         assert_eq!(
             pool.dequeue(),
             Some(canonical),
-            "a distribution alias must never survive in the scheduler run queue"
+            "the queue must retain the resident VM identity"
         );
     }
 

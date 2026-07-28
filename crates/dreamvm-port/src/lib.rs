@@ -21,8 +21,9 @@
 //!
 //! ```
 //! use dreamvm_port::PortTable;
+//! use dreamvm_term::VmIdentityDomain;
 //!
-//! let table = PortTable::new();
+//! let table = PortTable::new(VmIdentityDomain::new());
 //! assert_eq!(table.max_ports(), PortTable::DEFAULT_MAX_PORTS);
 //! ```
 //!
@@ -72,6 +73,15 @@
 //! `forbid(unsafe_code)`: inherited-descriptor wrapping is limited to the
 //! process's standard trio (stdin, stdout, stderr), the only descriptors with
 //! safe std/tokio wrappers.
+//!
+//! Port-table operations that route or mutate runtime state accept
+//! `dreamvm_term` identity wrappers. A port, owner pid, or monitor reference
+//! must belong to the table's [`dreamvm_term::VmIdentityDomain`]; external
+//! identities and identities minted by another VM are rejected with
+//! [`PortIdentityError`], even when their visible numeric fields match. The
+//! table derives compact integer keys only after that check and retains the
+//! wrappers so their canonical BEAM projection follows distribution
+//! activation.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -90,4 +100,6 @@ pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};
 pub use port::{PacketMode, Port, PortConfig, PortMessage, SpawnIo};
 pub use port_id::PortIdGenerator;
 pub use ram_file::{RamFilePort, RamReply};
-pub use table::{PortDownObject, PortMonitor, PortMonitorDown, PortSnapshot, PortTable};
+pub use table::{
+    PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortSnapshot, PortTable,
+};

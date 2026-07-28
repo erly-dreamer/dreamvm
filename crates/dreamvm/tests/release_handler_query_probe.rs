@@ -172,7 +172,7 @@ fn erts_vsn(otp_root: &Path) -> String {
     String::from_utf8(out.stdout).expect("erts vsn utf8")
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {

@@ -129,7 +129,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// take many milliseconds to be scheduled, so the budget is generous.
 const TRAP_PARK_BUDGET_MS: u64 = 30_000;
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     // A `Drained` slot means no process is currently runnable. That is a
     // deadlock ONLY when nothing is pending. A process parked in
     // `TrapWaiting` on a `NativeOutcome::Trap` file-I/O future drains too: its

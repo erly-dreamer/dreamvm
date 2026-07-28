@@ -13,9 +13,9 @@ use dreamvm_bif_os_mon::{
     memsup_system_memory_data, read_loadavg, sunify,
 };
 use dreamvm_resources::os_monitor::{OsMonitorConfig, OsMonitorState};
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{Ref as DreamRef, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, Pid, Ref as ErlRef};
 
 use crate::raw_gen_server::{
     Call, CallReply, CastReply, Context, ContinueReply, GenServer, InfoReply, ReplyTo,
@@ -136,7 +136,7 @@ fn bad_request(request: EtfTerm) -> EtfTerm {
     tuple(vec![atom_term("bad_request"), request])
 }
 
-fn arm_next(context: &mut Context<'_>, after_ms: u64, message: EtfTerm) -> Option<Ref> {
+fn arm_next(context: &mut Context<'_>, after_ms: u64, message: EtfTerm) -> Option<DreamRef> {
     context
         .send_after(
             EtfTerm::Pid(context.self_pid().clone()),
@@ -199,7 +199,7 @@ pub(crate) struct CpuSup;
 
 struct CpuClient {
     previous: Arc<[CpuStat]>,
-    monitor_ref: Ref,
+    monitor_ref: DreamRef,
 }
 
 pub(crate) struct CpuState {
@@ -306,7 +306,7 @@ impl GenServer for CpuSup {
             && state
                 .clients
                 .get(pid)
-                .is_some_and(|client| &client.monitor_ref == reference)
+                .is_some_and(|client| client.monitor_ref.to_erly() == *reference)
         {
             state.clients.remove(pid);
         }
@@ -314,7 +314,7 @@ impl GenServer for CpuSup {
     }
 }
 
-fn down_process(message: &EtfTerm) -> Option<(&Ref, &Pid)> {
+fn down_process(message: &EtfTerm) -> Option<(&ErlRef, &Pid)> {
     let EtfTerm::Tuple(parts) = message else {
         return None;
     };
@@ -341,7 +341,7 @@ pub(crate) struct DiskState {
     interval_ms: u64,
     threshold_percent: i64,
     cached: EtfTerm,
-    timer: Option<Ref>,
+    timer: Option<DreamRef>,
     active_alarms: HashSet<String>,
 }
 
@@ -532,7 +532,7 @@ pub(crate) struct MemState {
     system_watermark: f64,
     process_watermark: f64,
     cached: Option<EtfTerm>,
-    timer: Option<Ref>,
+    timer: Option<DreamRef>,
     pending: Vec<ReplyTo>,
     collecting: bool,
     sample: Option<(i64, i64)>,
@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn cpu_sup_recognizes_process_down_messages() {
         let node = atom("nonode@nohost");
-        let reference = Ref::new(node.clone(), 0, &[7, 0, 0]).unwrap();
+        let reference = ErlRef::new(node.clone(), 0, &[7, 0, 0]).unwrap();
         let pid = Pid::new(node, 42, 0, 0);
         let message = tuple(vec![
             atom_term("DOWN"),

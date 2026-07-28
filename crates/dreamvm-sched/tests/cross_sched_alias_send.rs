@@ -49,8 +49,14 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, ReprView, Term};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
@@ -92,7 +98,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
 }
 
 /// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
@@ -112,29 +118,36 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
 
 /// Build a two-scheduler set with P pinned to scheduler 0 and Q to scheduler 1
 /// (steal OFF -> fixed placement). Returns the schedulers plus P and Q.
-fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
+fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
     let mut scheds = set.into_schedulers();
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_P], "p");
-    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+    placement.lock().unwrap().insert(
+        local_pid_key(&p, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
     let q = spawn_parked_receiver(&mut scheds[SCHED_Q], "q");
-    placement.lock().unwrap().insert(q.clone(), SCHED_Q);
+    placement.lock().unwrap().insert(
+        local_pid_key(&q, scheds[SCHED_Q].vm_identity_domain()),
+        SCHED_Q,
+    );
 
     assert!(scheds[SCHED_P].process_table().get(&p).is_some());
     assert!(scheds[SCHED_P].process_table().get(&q).is_none());
@@ -176,8 +189,11 @@ fn alias_registered_on_sched0_resolves_on_sched1() {
 
     // P creates an alias for itself (the entry lands in the shared registry via
     // scheduler 0's table handle).
-    let node = scheds[SCHED_P].process_table().local_node().clone();
-    let alias = ErlRef::new(node, 0, &[77, 0, 0]).expect("valid ref");
+    let alias = scheds[SCHED_P]
+        .process_table()
+        .identity_domain()
+        .mint_ref([77, 0, 0])
+        .expect("valid local alias");
     scheds[SCHED_P]
         .process_table_mut()
         .insert_alias(alias.clone(), p.clone());
@@ -227,15 +243,18 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
     let (mut scheds, p, q) = two_scheds_with_pinned_pair();
 
     // P registers an alias for itself.
-    let node = scheds[SCHED_P].process_table().local_node().clone();
-    let alias = ErlRef::new(node, 0, &[91, 0, 0]).expect("valid ref");
+    let alias = scheds[SCHED_P]
+        .process_table()
+        .identity_domain()
+        .mint_ref([91, 0, 0])
+        .expect("valid local alias");
     scheds[SCHED_P]
         .process_table_mut()
         .insert_alias(alias.clone(), p.clone());
 
     // Q (on scheduler 1) sends `{reply, ok}` to P's alias. The send runs on
     // scheduler 1's table -- P is NOT resident there.
-    let alias_term = Term::reference(dreamvm_term::Ref::new(alias.clone()));
+    let alias_term = Term::reference(alias.clone());
     let reply = Term::tuple(vec![
         Term::atom_indexed(scheds[SCHED_Q].atom_table().intern("reply").unwrap()),
         Term::atom_indexed(scheds[SCHED_Q].atom_table().intern("ok").unwrap()),

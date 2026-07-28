@@ -16,12 +16,11 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_term::{Port, ReprOwned, ReprView, Term};
-use erly_symbols::Port as ErlPort;
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{Pid as DreamPid, Port as DreamPort, ReprOwned, ReprView, Term};
+use erly_symbols::Atom;
 
 use crate::port::{BusyLimits, Direction, PacketMode, PortConfig, SpawnIo};
-use crate::table::PortTable;
+use crate::table::{PortIdentityError, PortTable};
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -51,8 +50,8 @@ fn system_limit() -> Exception {
 /// Build the standard `{Port, {data, Data}}` port data message.
 ///
 /// OTP: `deliver_read_message`.
-pub fn port_data_message(port_id: &ErlPort, data: Vec<u8>, binary_mode: bool) -> Term {
-    let port_term = Term::from(Port::new(port_id.clone()));
+pub fn port_data_message(port_id: &DreamPort, data: Vec<u8>, binary_mode: bool) -> Term {
+    let port_term = local_port_term(port_id);
     let data_atom = atom_term("data");
     let data_term = port_data_payload(data, binary_mode);
     let inner = Term::tuple(vec![data_atom, data_term]);
@@ -95,8 +94,8 @@ pub fn port_line_data_payload(data: Vec<u8>, eol: bool, binary_mode: bool) -> Te
 /// Build `{Port, eof}`.
 ///
 /// OTP: `deliver_read_message` EOF path.
-pub fn port_eof_message(port_id: &ErlPort) -> Term {
-    let port_term = Term::from(Port::new(port_id.clone()));
+pub fn port_eof_message(port_id: &DreamPort) -> Term {
+    let port_term = local_port_term(port_id);
     let eof = atom_term("eof");
     Term::tuple(vec![port_term, eof])
 }
@@ -104,8 +103,8 @@ pub fn port_eof_message(port_id: &ErlPort) -> Term {
 /// Build `{Port, closed}`.
 ///
 /// OTP: the close-port delivery path.
-pub fn port_closed_message(port_id: &ErlPort) -> Term {
-    let port_term = Term::from(Port::new(port_id.clone()));
+pub fn port_closed_message(port_id: &DreamPort) -> Term {
+    let port_term = local_port_term(port_id);
     let closed = atom_term("closed");
     Term::tuple(vec![port_term, closed])
 }
@@ -120,8 +119,8 @@ pub fn port_closed_message(port_id: &ErlPort) -> Term {
 /// `trap_exit`). `Reason` is an atom (`normal`).
 ///
 /// OTP: `terminate_port` link-exit propagation.
-pub fn port_exit_message(port_id: &ErlPort, reason: &str) -> Term {
-    let port_term = Term::from(Port::new(port_id.clone()));
+pub fn port_exit_message(port_id: &DreamPort, reason: &str) -> Term {
+    let port_term = local_port_term(port_id);
     let exit_atom = atom_term("EXIT");
     let reason_atom = atom_term(reason);
     Term::tuple(vec![exit_atom, port_term, reason_atom])
@@ -130,8 +129,8 @@ pub fn port_exit_message(port_id: &ErlPort, reason: &str) -> Term {
 /// Build `{Port, {exit_status, N}}`.
 ///
 /// OTP: `deliver_exit_status`.
-pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
-    let port_term = Term::from(Port::new(port_id.clone()));
+pub fn port_exit_status_message(port_id: &DreamPort, status: i32) -> Term {
+    let port_term = local_port_term(port_id);
     let exit_status_atom = atom_term("exit_status");
     let status_term = Term::from(status as i64);
     let inner = Term::tuple(vec![exit_status_atom, status_term]);
@@ -164,7 +163,7 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
 pub fn open_port(
     port_name: Term,
     opts: Term,
-    owner_pid: erly_symbols::Pid,
+    owner_pid: DreamPid,
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
 ) -> Result<Term, Exception> {
@@ -190,8 +189,10 @@ pub fn open_port(
     // the data-reply tail is delivered.
     if is_ram_file_drv(&port_name) {
         let binary_mode = opts_contains_binary(&opts);
-        let port_id = table.register_ram_file(binary_mode, owner_pid);
-        return Ok(Term::from(Port::new(port_id)));
+        let port_id = table
+            .register_ram_file(binary_mode, owner_pid)
+            .map_err(|_| badarg())?;
+        return Ok(local_port_term(&port_id));
     }
     // `open_port({fd, In, Out}, Opts)`: a non-spawning port backed by ALREADY-
     // open inherited descriptors -- `In` (read) and `Out` (write) -- NOT a
@@ -213,14 +214,14 @@ pub fn open_port(
         let port_id = table
             .open_fd_port(in_fd, out_fd, &config, owner_pid, handle)
             .map_err(|_| badarg())?;
-        return Ok(Term::from(Port::new(port_id)));
+        return Ok(local_port_term(&port_id));
     }
     let (program, spawn_args, otp_name, name_tag) = parse_port_name(port_name)?;
     let config = parse_port_opts(program, spawn_args, otp_name, name_tag, opts)?;
     let port_id = table
         .open_port(&config, owner_pid, handle)
         .map_err(|_| badarg())?;
-    Ok(Term::from(Port::new(port_id)))
+    Ok(local_port_term(&port_id))
 }
 
 /// The parsed `trace_ip_drv` spawn-command arguments: the TCP port to listen on
@@ -377,7 +378,7 @@ fn opts_contains_binary(opts: &Term) -> bool {
 /// OTP: `trace_ip_drv` `start` binds and listens.
 fn open_ip_tracer_port(
     spec: IpTracerSpec,
-    owner: erly_symbols::Pid,
+    owner: DreamPid,
     table: &mut PortTable,
 ) -> Result<Term, Exception> {
     use std::net::TcpListener;
@@ -386,8 +387,10 @@ fn open_ip_tracer_port(
     let listener = TcpListener::bind(("0.0.0.0", spec.port_no)).map_err(|_| badarg())?;
     let tracer =
         crate::ip_tracer::IpTracerPort::listen(listener, spec.queue_size).map_err(|_| badarg())?;
-    let port_id = table.register_ip_tracer(tracer, owner, spec.name);
-    Ok(Term::from(Port::new(port_id)))
+    let port_id = table
+        .register_ip_tracer(tracer, owner, spec.name)
+        .map_err(|_| badarg())?;
+    Ok(local_port_term(&port_id))
 }
 
 /// Whether the port name specifies shell-invocation (`spawn`) or direct exec
@@ -906,14 +909,14 @@ pub fn port_command(
     data: Term,
     table: &mut PortTable,
 ) -> Result<NativeOutcome, Exception> {
-    let port_id = extract_port_id(&port_term)?;
+    let port = extract_port(table, &port_term)?;
     let bytes = flatten_iodata(data)?;
     // `PortTable::write` uses `trap_io` (chunk 5): on the scheduler hot path
     // this returns `NativeOutcome::Trap(future)` which parks the caller until the
     // write completes. Off-slot (tests) it falls back to `block_on` and
     // returns `NativeOutcome::Return(result)`. The inner term is the `true` atom on
     // success, or `error` atom on write failure.
-    let bif_return = table.write(port_id, &bytes)?;
+    let bif_return = table.write(&port, &bytes)?;
     // For the off-slot (NativeOutcome::Return) path: map `error` atom to badarg.
     // For the on-slot (NativeOutcome::Trap) path: the future resolves to the `true`
     // atom directly; the scheduler writes it into X[0] on resume.
@@ -957,7 +960,7 @@ pub fn port_control(
     data: Term,
     table: &PortTable,
 ) -> Result<Term, Exception> {
-    let port_id = extract_port_id(&port_term)?;
+    let port = extract_port(table, &port_term)?;
     let operation = match operation.view() {
         ReprView::Int(value) if (0..=u32::MAX as i64).contains(&value) => value as u32,
         _ => return Err(badarg()),
@@ -965,7 +968,7 @@ pub fn port_control(
     let _data = flatten_iodata(data)?;
 
     if operation == u32::from(b'p')
-        && let Some(listen_port) = table.ip_tracer_local_port(port_id)
+        && let Some(listen_port) = table.ip_tracer_local_port(&port).map_err(|_| badarg())?
     {
         let [high, low] = listen_port.to_be_bytes();
         return Ok(Term::binary(vec![0, high, low]));
@@ -982,7 +985,8 @@ pub fn port_control(
 ///
 /// Returns `true`. Raises `error:badarg` if the port is unknown.
 ///
-/// The returned `(ErlPort, ErlPid)` from `PortTable::close_port` identifies the
+/// The returned VM-owned port and pid wrappers from `PortTable::close_port`
+/// identify the
 /// closed port and its owner; the BIF caller uses it only to distinguish an
 /// open port from an already-closed one (the `None` to badarg gate above).
 /// The `erlang:port_close/1` BIF does not deliver a `{Port, closed}` message:
@@ -1002,9 +1006,9 @@ pub fn port_close(
     port_term: Term,
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
-) -> Result<(Term, Option<(ErlPort, ErlPid)>), Exception> {
-    let port_id = extract_port_id(&port_term)?;
-    let closed = table.close_port(port_id, handle);
+) -> Result<(Term, Option<(DreamPort, DreamPid)>), Exception> {
+    let port = extract_port(table, &port_term)?;
+    let closed = table.close_port(&port, handle).map_err(|_| badarg())?;
     static TRUE_ATOM: OnceLock<Atom> = OnceLock::new();
     let true_atom = TRUE_ATOM
         .get_or_init(|| Atom::from_utf8(b"true").expect("true atom"))
@@ -1037,8 +1041,8 @@ pub fn port_set_data(
     data: Term,
     table: &mut PortTable,
 ) -> Result<Term, Exception> {
-    let port_id = extract_port_id(&port_term)?;
-    if table.set_port_data(port_id, &data) {
+    let port = extract_port(table, &port_term)?;
+    if table.set_port_data(&port, &data).map_err(|_| badarg())? {
         Ok(atom_term("true"))
     } else {
         Err(badarg())
@@ -1058,8 +1062,11 @@ pub fn port_set_data(
 ///
 /// OTP: `port_get_data_1`.
 pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
-    let port_id = extract_port_id(&port_term)?;
-    table.get_port_data(port_id).ok_or_else(badarg)
+    let port = extract_port(table, &port_term)?;
+    table
+        .get_port_data(&port)
+        .map_err(|_| badarg())?
+        .ok_or_else(badarg)
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,8 +1085,8 @@ pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Excepti
 /// OTP: `erts_internal_port_info_1`; `make_port_info_term`;
 /// `ERTS_PORT_INFO_1_ITEMS`.
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
-    let port_id = extract_port_id(&port_term)?;
-    let Some(port) = table.info_snapshot(port_id) else {
+    let port_handle = extract_port(table, &port_term)?;
+    let Some(port) = table.info_snapshot(&port_handle).map_err(|_| badarg())? else {
         return Ok(atom_term("undefined"));
     };
 
@@ -1094,16 +1101,10 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
         // Owner is atomically linked at open time (erl_bif_port.c:92-100).
         info_pair(
             "links",
-            Term::cons(
-                Term::pid(dreamvm_term::Pid::new(port.owner.clone())),
-                Term::nil(),
-            ),
+            Term::cons(local_pid_term(&port.owner), Term::nil()),
         ),
         info_pair("id", Term::from(port.id.id() as i64)),
-        info_pair(
-            "connected",
-            Term::pid(dreamvm_term::Pid::new(port.owner.clone())),
-        ),
+        info_pair("connected", local_pid_term(&port.owner)),
         // input/output: bytes transferred.  `input` is bytes the port has
         // delivered up to Erlang (read from the child's stdout/stderr);
         // `output` is bytes Erlang has written to the port (the child's
@@ -1154,13 +1155,13 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 ///
 /// OTP: `erts_internal_port_info_2`.
 pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Term, Exception> {
-    let port_id = extract_port_id(&port_term)?;
+    let port_handle = extract_port(table, &port_term)?;
     let item_str = match item.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(badarg()),
     };
 
-    let Some(port) = table.info_snapshot(port_id) else {
+    let Some(port) = table.info_snapshot(&port_handle).map_err(|_| badarg())? else {
         // Dead port: OTP returns `undefined` (not `badarg`).
         // OTP: `erts_internal_port_info_2` -- `erl_bif_port.c` line 543;
         // `port_sig_info` returning `am_undefined` when port state is invalid.
@@ -1172,7 +1173,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 
         // `connected` -- owner pid.
         // OTP: `erl_bif_info.c` line 3779: `ERTS_PORT_GET_CONNECTED(prt)`.
-        "connected" => Term::pid(dreamvm_term::Pid::new(port.owner.clone())),
+        "connected" => local_pid_term(&port.owner),
 
         // `id` -- port index (the low-bits numeric ID).
         // OTP: `erl_bif_info.c` line 3668: `internal_port_index(prt->common.id)`.
@@ -1213,7 +1214,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, links) -> {links, [<0.10.0>]}
         "links" => {
-            let owner_term = Term::pid(dreamvm_term::Pid::new(port.owner.clone()));
+            let owner_term = local_pid_term(&port.owner);
             Term::cons(owner_term, Term::nil())
         }
 
@@ -1230,8 +1231,13 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // OTP: `erl_bif_info.c` line 3736: traverses `ERTS_P_LT_MONITORS(prt)`.
         "monitored_by" => {
             let mut list = Term::nil();
-            for pid in table.port_monitored_by(port_id).into_iter().rev() {
-                list = Term::cons(Term::pid(dreamvm_term::Pid::new(pid)), list);
+            for pid in table
+                .port_monitored_by(&port_handle)
+                .map_err(|_| badarg())?
+                .into_iter()
+                .rev()
+            {
+                list = Term::cons(local_pid_term(&pid), list);
             }
             list
         }
@@ -1320,7 +1326,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 /// connected}` to the old owner. Only the bang-op path
 /// (`Port ! {self(), {connect, Pid}}`) sends that acknowledgement. See OTP's
 /// `set_port_connected` for the distinction.
-pub type PortConnectInfo = (ErlPort, ErlPid, ErlPid);
+pub type PortConnectInfo = (DreamPort, DreamPid, DreamPid);
 
 /// Transfer port ownership to a new process (the `erlang:port_connect/2` BIF).
 ///
@@ -1345,16 +1351,18 @@ pub fn port_connect(
     new_owner_term: Term,
     table: &mut PortTable,
 ) -> Result<(Term, Option<PortConnectInfo>), Exception> {
-    let port_id = extract_port_id(&port_term)?;
-    let new_owner = extract_pid(&new_owner_term)?;
+    let port_handle = extract_port(table, &port_term)?;
+    let new_owner = extract_pid(table, &new_owner_term)?;
 
-    let Some(port) = table.info_snapshot(port_id) else {
+    let Some(port) = table.info_snapshot(&port_handle).map_err(|_| badarg())? else {
         return Err(badarg());
     };
     let old_owner = port.owner.clone();
-    let erl_port = port.id.clone();
 
-    if !table.connect_port(port_id, new_owner.clone()) {
+    if !table
+        .connect_port(&port_handle, new_owner.clone())
+        .map_err(|_| badarg())?
+    {
         return Err(badarg());
     }
 
@@ -1364,7 +1372,7 @@ pub fn port_connect(
         .clone();
     Ok((
         Term::atom(true_atom),
-        Some((erl_port, old_owner, new_owner)),
+        Some((port_handle, old_owner, new_owner)),
     ))
 }
 
@@ -1372,8 +1380,8 @@ pub fn port_connect(
 ///
 /// OTP: `set_port_connected` bang-op path: `deliver_result` builds
 /// `{PortId, connected}` and queues it into the old owner's mailbox.
-pub fn port_connected_message(port_id: &ErlPort) -> Term {
-    let port_term = Term::from(Port::new(port_id.clone()));
+pub fn port_connected_message(port_id: &DreamPort) -> Term {
+    let port_term = local_port_term(port_id);
     let connected = atom_term("connected");
     Term::tuple(vec![port_term, connected])
 }
@@ -1401,9 +1409,9 @@ pub enum BangOpResult {
     /// to the old owner.
     Connected {
         /// The port that was reparented (for building `{Port, connected}`).
-        port: ErlPort,
+        port: DreamPort,
         /// The old owner, which receives `{Port, connected}`.
-        old_owner: ErlPid,
+        old_owner: DreamPid,
     },
 
     /// `{Pid, {command, Data}}`: data written to port stdin.
@@ -1415,9 +1423,9 @@ pub enum BangOpResult {
     /// `{Port, closed}`.
     PortClosed {
         /// Port that was closed.
-        port: ErlPort,
+        port: DreamPort,
         /// Owner that should receive `{Port, closed}`.
-        owner: ErlPid,
+        owner: DreamPid,
     },
 
     /// Badsig: malformed message or sender is not the port owner.
@@ -1434,9 +1442,9 @@ pub enum BangOpResult {
     /// OTP: `send_badsig`.
     Badsig {
         /// The port that received the malformed signal (the EXIT `From`).
-        port: ErlPort,
+        port: DreamPort,
         /// The connected (owner) process that receives the `badsig` exit.
-        owner: ErlPid,
+        owner: DreamPid,
     },
 
     /// Port not found in the table (dead port). Silent per OTP semantics.
@@ -1461,7 +1469,7 @@ pub enum BangOpResult {
 /// else: bad_port_signal (badsig)
 /// ```
 ///
-/// `port_id` is the numeric port ID extracted from `Repr::Port(p).inner().id()`.
+/// `port` is the VM-owned port extracted from the target term.
 /// `from_pid` is the sending process (must equal the port's owner for bang-op).
 /// `msg` is the full message term (the right-hand side of `Port ! Msg`).
 ///
@@ -1473,10 +1481,32 @@ pub enum BangOpResult {
 ///   Port, badsig}` for a trapping owner; a `badsig` kill otherwise).
 /// - On `Dropped`: no-op.
 ///
+/// # Errors
+///
+/// Returns [`PortIdentityError::NonLocalPort`] when `port` is external or was
+/// minted by a different VM identity domain. No command parsing or table
+/// mutation occurs on that path.
+///
 /// OTP: `erts_port_command`.
 pub fn dispatch_bang_op(
-    port_id: u64,
-    from_pid: &ErlPid,
+    port: &DreamPort,
+    from_pid: &DreamPid,
+    msg: Term,
+    table: &mut PortTable,
+    handle: &tokio::runtime::Handle,
+) -> Result<BangOpResult, PortIdentityError> {
+    // Validate before the command parser can observe or mutate table state.
+    // A same-number port from another VM must not be treated as either this
+    // local port or an ordinary dead local port.
+    let _ = table.is_port_open(port)?;
+    Ok(dispatch_bang_op_validated(
+        port, from_pid, msg, table, handle,
+    ))
+}
+
+fn dispatch_bang_op_validated(
+    port: &DreamPort,
+    from_pid: &DreamPid,
     msg: Term,
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
@@ -1486,9 +1516,9 @@ pub fn dispatch_bang_op(
     // the port as `From`. The owner only changes on a successful `connect`
     // (which returns `Connected`, never `Badsig`), so this snapshot is the
     // correct badsig target for every malformed-shape / non-owner case below.
-    let (badsig_port, badsig_owner) = match table.info_snapshot(port_id) {
-        Some(port) => (port.id, port.owner),
-        None => return BangOpResult::Dropped,
+    let (badsig_port, badsig_owner) = match table.info_snapshot(port) {
+        Ok(Some(snapshot)) => (snapshot.id, snapshot.owner),
+        Ok(None) | Err(_) => return BangOpResult::Dropped,
     };
     let badsig = || BangOpResult::Badsig {
         port: badsig_port.clone(),
@@ -1516,7 +1546,7 @@ pub fn dispatch_bang_op(
     // `Port ! {self(), ...}` so `cntd_pid == from_pid`, but the ownership check
     // is against the message field, not the scheduler-level sender.
     let cntd_pid = match cntd_term.into_repr_owned() {
-        ReprOwned::Pid(p) => p.inner().clone(),
+        ReprOwned::Pid(p) if p.local_parts(table.identity_domain()).is_some() => p,
         _ => return badsig(),
     };
     let _ = from_pid; // ownership checked via cntd_pid below, per OTP.
@@ -1535,7 +1565,7 @@ pub fn dispatch_bang_op(
             // OTP: bang-op close validates cntd == owner (io.c line 2180):
             // `if (bang_op && from != ERTS_PORT_GET_CONNECTED(prt))`.
             let owner = {
-                let Some(port) = table.info_snapshot(port_id) else {
+                let Ok(Some(port)) = table.info_snapshot(port) else {
                     return BangOpResult::Dropped;
                 };
                 port.owner
@@ -1543,9 +1573,9 @@ pub fn dispatch_bang_op(
             if owner != cntd_pid {
                 return badsig();
             }
-            match table.close_port(port_id, handle) {
-                Some((port, owner)) => BangOpResult::PortClosed { port, owner },
-                None => BangOpResult::Dropped,
+            match table.close_port(port, handle) {
+                Ok(Some((port, owner))) => BangOpResult::PortClosed { port, owner },
+                Ok(None) | Err(_) => BangOpResult::Dropped,
             }
         }
 
@@ -1566,14 +1596,14 @@ pub fn dispatch_bang_op(
                 // OTP: `io.c` line 4000-4002: `if (tp[1] == am_connect)`.
                 "connect" => {
                     let new_owner = match payload_term.into_repr_owned() {
-                        ReprOwned::Pid(p) => p.inner().clone(),
+                        ReprOwned::Pid(p) if p.local_parts(table.identity_domain()).is_some() => p,
                         _ => return badsig(),
                     };
 
                     // OTP `set_port_connected` bang-op path (io.c line 2340):
                     // `ERTS_PORT_GET_CONNECTED(prt) != from` -- `from` is cntd_pid.
                     let old_owner = {
-                        let Some(port) = table.info_snapshot(port_id) else {
+                        let Ok(Some(port)) = table.info_snapshot(port) else {
                             return BangOpResult::Dropped;
                         };
                         if port.owner != cntd_pid {
@@ -1583,17 +1613,16 @@ pub fn dispatch_bang_op(
                         port.owner
                     };
 
-                    // Retrieve ErlPort id before mutating the table.
-                    let erl_port = { table.info_snapshot(port_id).expect("port checked above").id };
+                    let port_handle = port.clone();
 
                     // OTP line 2348: reparent.
-                    if !table.connect_port(port_id, new_owner) {
+                    if !table.connect_port(&port_handle, new_owner).unwrap_or(false) {
                         return BangOpResult::Dropped;
                     }
 
                     // OTP line 2349: deliver_result -> {Port, connected} to old owner.
                     BangOpResult::Connected {
-                        port: erl_port,
+                        port: port_handle,
                         old_owner,
                     }
                 }
@@ -1606,7 +1635,7 @@ pub fn dispatch_bang_op(
                     // call_driver_output line 1368:
                     // `if (bang_op && from != ERTS_PORT_GET_CONNECTED(prt))`.
                     {
-                        let Some(port) = table.info_snapshot(port_id) else {
+                        let Ok(Some(port)) = table.info_snapshot(port) else {
                             return BangOpResult::Dropped;
                         };
                         if port.owner != cntd_pid {
@@ -1614,7 +1643,7 @@ pub fn dispatch_bang_op(
                         }
                     }
                     match flatten_iodata(payload_term) {
-                        Ok(bytes) => match table.write(port_id, &bytes) {
+                        Ok(bytes) => match table.write(port, &bytes) {
                             Ok(_) => BangOpResult::CommandWritten,
                             Err(_) => badsig(),
                         },
@@ -1631,10 +1660,10 @@ pub fn dispatch_bang_op(
     }
 }
 
-/// Extract the `erly_symbols::Pid` from a `Repr::Pid` term.
-fn extract_pid(t: &Term) -> Result<ErlPid, Exception> {
+/// Extract a VM-owned pid from a local `Repr::Pid` term.
+fn extract_pid(table: &PortTable, t: &Term) -> Result<DreamPid, Exception> {
     match t.view() {
-        ReprView::Pid(p) => Ok(p.inner().clone()),
+        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => Ok(p.clone()),
         _ => Err(badarg()),
     }
 }
@@ -1643,12 +1672,21 @@ fn extract_pid(t: &Term) -> Result<ErlPid, Exception> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the numeric port ID from a `Repr::Port` term.
-fn extract_port_id(t: &Term) -> Result<u64, Exception> {
+fn extract_port(table: &PortTable, t: &Term) -> Result<DreamPort, Exception> {
     match t.view() {
-        ReprView::Port(p) => Ok(p.inner().id()),
+        ReprView::Port(port) if port.local_parts(table.identity_domain()).is_some() => {
+            Ok(port.clone())
+        }
         _ => Err(badarg()),
     }
+}
+
+fn local_port_term(port: &DreamPort) -> Term {
+    Term::port(port.clone())
+}
+
+fn local_pid_term(pid: &DreamPid) -> Term {
+    Term::pid(pid.clone())
 }
 
 /// Convert a `Term` to a `String` (accepts `Repr::Binary` or `Repr::Atom`).
@@ -1756,6 +1794,7 @@ mod tests {
     use super::*;
     use crate::port::PortMessage;
     use crate::table::PortTable;
+    use dreamvm_term::VmIdentityDomain;
 
     fn local_handle() -> tokio::runtime::Handle {
         use std::sync::OnceLock;
@@ -1764,14 +1803,17 @@ mod tests {
         rt.handle().clone()
     }
 
-    fn test_owner() -> ErlPid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        ErlPid::new(node, 1, 0, 0)
+    fn test_owner(table: &PortTable) -> DreamPid {
+        table
+            .identity_domain()
+            .mint_pid(1, 0)
+            .expect("valid test pid")
     }
 
-    fn test_port_id(n: u64) -> ErlPort {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        ErlPort::new(node, n, 0)
+    fn test_port_id(n: u64) -> DreamPort {
+        dreamvm_term::VmIdentityDomain::new()
+            .mint_port(n)
+            .expect("valid test port")
     }
 
     fn make_cat_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
@@ -1779,7 +1821,7 @@ mod tests {
             atom_term("spawn_executable"),
             Term::binary(b"/bin/cat".to_vec()),
         ]);
-        open_port(port_name, Term::nil(), test_owner(), table, handle).expect("open_port")
+        open_port(port_name, Term::nil(), test_owner(table), table, handle).expect("open_port")
     }
 
     /// Build a proper Erlang list from a `Vec<Term>`.
@@ -1824,7 +1866,7 @@ mod tests {
             atom_term("spawn_executable"),
             Term::binary(b"/bin/echo".to_vec()),
         ]);
-        open_port(port_name, opts, test_owner(), table, handle).expect("open_port echo")
+        open_port(port_name, opts, test_owner(table), table, handle).expect("open_port echo")
     }
 
     // ------------------------------------------------------------------
@@ -1834,7 +1876,7 @@ mod tests {
     #[test]
     fn open_port_spawn_executable_returns_port_term() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let result = make_cat_port(&mut table, &handle);
         assert!(
             matches!(result.view(), ReprView::Port(_)),
@@ -1867,10 +1909,10 @@ mod tests {
         // knew the 2-tuple `{spawn, _}` / `{spawn_executable, _}` forms), which
         // is exactly what blocked the peer `standard_io` round-trip.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("fd"), Term::int(0), Term::int(1)]);
         let opts = build_list(vec![atom_term("eof"), atom_term("binary")]);
-        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        let result = open_port(port_name, opts, test_owner(&table), &mut table, &handle);
         assert!(
             result.is_ok(),
             "open_port({{fd, 0, 1}}, [eof, binary]) must open a port, got {result:?}"
@@ -1890,9 +1932,15 @@ mod tests {
         // which this crate forbids, so it surfaces loudly as `badarg` rather
         // than silently misbehaving.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("fd"), Term::int(7), Term::int(9)]);
-        let result = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle);
+        let result = open_port(
+            port_name,
+            Term::nil(),
+            test_owner(&table),
+            &mut table,
+            &handle,
+        );
         assert!(
             result.is_err(),
             "open_port({{fd, 7, 9}}, ...) must raise badarg (no safe wrapper)"
@@ -1914,24 +1962,24 @@ mod tests {
     #[test]
     fn open_port_ip_tracer_form_registers_listener_backed_port() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         // {spawn, "trace_ip_drv 0 200 2"} -- ephemeral port (0).
         let port_name = Term::tuple(vec![
             atom_term("spawn"),
             Term::binary(b"trace_ip_drv 0 200 2".to_vec()),
         ]);
         let opts = Term::cons(atom_term("eof"), Term::nil());
-        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect("IP-tracer open_port must succeed");
         let ReprView::Port(p) = port_term.view() else {
             panic!("open_port must return a Port term");
         };
         assert!(
-            table.is_ip_tracer(p.inner().id()),
+            table.is_ip_tracer(p).expect("local port"),
             "the returned port must be a registered IP tracer, not an OS port"
         );
         assert_eq!(table.len(), 1, "the IP tracer occupies a live port slot");
-        assert!(table.port_erl_ids().any(|id| id.id() == p.inner().id()));
+        assert!(table.port_ids().any(|id| id.id() == p.id()));
 
         let control_reply = port_control(
             port_term.clone(),
@@ -1962,10 +2010,16 @@ mod tests {
     fn open_port_non_ip_spawn_falls_through_to_shell() {
         // A normal `{spawn, Cmd}` is unaffected by the IP-tracer recognition.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"echo hi".to_vec())]);
-        let port_term = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle)
-            .expect("normal spawn must still work");
+        let port_term = open_port(
+            port_name,
+            Term::nil(),
+            test_owner(&table),
+            &mut table,
+            &handle,
+        )
+        .expect("normal spawn must still work");
         assert!(matches!(port_term.view(), ReprView::Port(_)));
         assert_eq!(table.len(), 1, "shell port is an OS-backed port");
     }
@@ -1988,10 +2042,10 @@ mod tests {
     #[test]
     fn port_info_name_for_spawn_is_command_not_shell() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"grep foo".to_vec())]);
         let opts = Term::cons(atom_term("binary"), Term::nil());
-        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect("spawn grep must succeed");
 
         let name_item = atom_term("name");
@@ -2016,13 +2070,13 @@ mod tests {
     #[test]
     fn port_info_name_for_spawn_executable_is_path() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/bin/cat".to_vec()),
         ]);
         let opts = Term::cons(atom_term("binary"), Term::nil());
-        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect("spawn_executable cat must succeed");
 
         let name_item = atom_term("name");
@@ -2045,7 +2099,7 @@ mod tests {
     #[test]
     fn open_port_at_port_limit_raises_system_limit() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         // Lower the cap to 1 (the analogue of `+Q 1`), then fill it.
         table.set_max_ports(1);
         let _first = make_cat_port(&mut table, &handle);
@@ -2056,8 +2110,14 @@ mod tests {
             atom_term("spawn_executable"),
             Term::binary(b"/bin/cat".to_vec()),
         ]);
-        let err = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle)
-            .expect_err("open past the +Q cap must fail");
+        let err = open_port(
+            port_name,
+            Term::nil(),
+            test_owner(&table),
+            &mut table,
+            &handle,
+        )
+        .expect_err("open past the +Q cap must fail");
         let want = Term::atom(atom("system_limit"));
         assert_eq!(
             err.value, want,
@@ -2072,7 +2132,7 @@ mod tests {
     #[test]
     fn open_port_ip_tracer_at_port_limit_raises_system_limit() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         table.set_max_ports(1);
         let _first = make_cat_port(&mut table, &handle);
 
@@ -2081,7 +2141,7 @@ mod tests {
             Term::binary(b"trace_ip_drv 0 200 2".to_vec()),
         ]);
         let opts = Term::cons(atom_term("eof"), Term::nil());
-        let err = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let err = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect_err("IP-tracer open past the +Q cap must fail");
         assert_eq!(
             err.value,
@@ -2093,22 +2153,30 @@ mod tests {
     #[test]
     fn open_port_bad_port_name_raises_badarg() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         // {bad_type, "/bin/cat"} is not a valid port name.
         let port_name = Term::tuple(vec![
             atom_term("bad_type"),
             Term::binary(b"/bin/cat".to_vec()),
         ]);
-        let result = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle);
+        let result = open_port(
+            port_name,
+            Term::nil(),
+            test_owner(&table),
+            &mut table,
+            &handle,
+        );
         assert!(result.is_err(), "invalid port name must raise badarg");
     }
 
     #[test]
     fn port_data_slot_default_get_set_roundtrip_and_badarg() {
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         // A ram_file port needs no OS child -- ideal for exercising the slot.
-        let erl_port = table.register_ram_file(true, test_owner());
-        let port_term = Term::from(Port::new(erl_port));
+        let port = table
+            .register_ram_file(true, test_owner(&table))
+            .expect("local owner");
+        let port_term = Term::port(port);
 
         // Default before any set: OTP initialises the slot to `undefined`.
         let got = port_get_data(port_term.clone(), &table).expect("live port");
@@ -2134,7 +2202,12 @@ mod tests {
         assert!(port_set_data(atom_term("not_a_port"), atom_term("x"), &mut table).is_err());
 
         // A port term whose id names no live port raises badarg.
-        let dead = Term::from(Port::new(test_port_id(999_999)));
+        let dead = Term::port(
+            table
+                .identity_domain()
+                .mint_port(999_999)
+                .expect("test port number is within the OTP bound"),
+        );
         assert!(port_get_data(dead.clone(), &table).is_err());
         assert!(port_set_data(dead, atom_term("x"), &mut table).is_err());
     }
@@ -2142,12 +2215,18 @@ mod tests {
     #[test]
     fn open_port_nonexistent_executable_raises_badarg() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/nonexistent/program".to_vec()),
         ]);
-        let result = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle);
+        let result = open_port(
+            port_name,
+            Term::nil(),
+            test_owner(&table),
+            &mut table,
+            &handle,
+        );
         assert!(result.is_err(), "nonexistent program must raise badarg");
     }
 
@@ -2155,26 +2234,32 @@ mod tests {
     fn open_port_spawn_shell_cmd_runs_via_sh() {
         // {spawn, "echo hello"} must invoke /bin/sh and produce "hello\n".
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn"),
             Term::binary(b"echo hello".to_vec()),
         ]);
-        let port_term = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle)
-            .expect("open_port spawn must succeed");
+        let port_term = open_port(
+            port_name,
+            Term::nil(),
+            test_owner(&table),
+            &mut table,
+            &handle,
+        )
+        .expect("open_port spawn must succeed");
         assert!(matches!(port_term.view(), ReprView::Port(_)));
 
         // Give the shell time to run and echo output.
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
         let msgs = table.drain_port_messages();
         let data: Vec<Vec<u8>> = msgs
             .into_iter()
-            .filter(|(id, _, _)| id.id() == port_id)
+            .filter(|(id, _, _)| id == &port_id)
             .filter_map(|(_, _, m)| {
                 if let crate::port::PortMessage::Data(b) = m {
                     Some(b)
@@ -2188,14 +2273,14 @@ mod tests {
             combined, b"hello\n",
             "spawn mode must deliver 'hello\\n' via sh"
         );
-        table.close_port(port_id, &handle);
+        let _ = table.close_port(&port_id, &handle);
     }
 
     #[test]
     fn open_port_spawn_args_raises_badarg() {
         // {args, [...]} with {spawn, Cmd} must raise badarg.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn"),
             Term::binary(b"echo hello".to_vec()),
@@ -2205,7 +2290,7 @@ mod tests {
             Term::cons(Term::binary(b"ignored".to_vec()), Term::nil()),
         ]);
         let opts = Term::cons(args_opt, Term::nil());
-        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        let result = open_port(port_name, opts, test_owner(&table), &mut table, &handle);
         assert!(
             result.is_err(),
             "{{args, [...]}} with spawn must raise badarg"
@@ -2224,14 +2309,14 @@ mod tests {
         // OTP: "On other platforms, the option is ignored."
         // `erts/preloaded/src/erlang.erl` line 7960 `hide` option docs.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/bin/sh".to_vec()),
         ]);
         let hide_opt = atom_term("hide");
         let opts = Term::cons(hide_opt, Term::nil());
-        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        let result = open_port(port_name, opts, test_owner(&table), &mut table, &handle);
         assert!(
             result.is_ok(),
             "open_port with hide option must not raise badarg on Linux"
@@ -2252,11 +2337,11 @@ mod tests {
         // OTP: `erts/emulator/beam/erl_bif_port.c` line 981;
         // `erts/preloaded/src/erlang.erl` line 7974.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"true".to_vec())]);
         let use_stdio_opt = atom_term("use_stdio");
         let opts = Term::cons(use_stdio_opt, Term::nil());
-        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        let result = open_port(port_name, opts, test_owner(&table), &mut table, &handle);
         assert!(
             result.is_ok(),
             "open_port with use_stdio must not raise badarg"
@@ -2270,11 +2355,11 @@ mod tests {
         // OTP: `erts/emulator/beam/erl_bif_port.c` line 987;
         // `erts/preloaded/src/erlang.erl` line 7975.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"true".to_vec())]);
         let nouse_stdio_opt = atom_term("nouse_stdio");
         let opts = Term::cons(nouse_stdio_opt, Term::nil());
-        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        let result = open_port(port_name, opts, test_owner(&table), &mut table, &handle);
         assert!(
             result.is_ok(),
             "open_port with nouse_stdio must not raise badarg"
@@ -2328,7 +2413,7 @@ mod tests {
         //
         // OTP: `rebar_utils:sh/2` in the rebar3 source.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"true".to_vec())]);
         // Build the option list from the tail inward.
         let line_opt = Term::tuple(vec![atom_term("line"), Term::from(16384i64)]);
@@ -2341,7 +2426,7 @@ mod tests {
             atom_term("eof"),
             atom_term("binary"),
         ]);
-        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        let result = open_port(port_name, opts, test_owner(&table), &mut table, &handle);
         assert!(
             result.is_ok(),
             "open_port with rebar_utils:sh option set must not raise badarg; got: {result:?}"
@@ -2354,10 +2439,10 @@ mod tests {
 
     fn open_with_opt(opt: Term) -> Result<Term, Exception> {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"true".to_vec())]);
         let opts = build_list(vec![opt]);
-        open_port(port_name, opts, test_owner(), &mut table, &handle)
+        open_port(port_name, opts, test_owner(&table), &mut table, &handle)
     }
 
     #[test]
@@ -2479,7 +2564,7 @@ mod tests {
         // OTP: `{env, [{Key, Val}]}` sets environment variables in the child.
         // `erts/preloaded/src/erlang.erl` line 7960 `env` option.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/usr/bin/env".to_vec()),
@@ -2493,20 +2578,20 @@ mod tests {
         let env_opt = Term::tuple(vec![atom_term("env"), kv_list]);
         let opts = Term::cons(env_opt, Term::nil());
 
-        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect("open_port with env option must succeed");
 
         // Give the child time to run and produce output.
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
         let msgs = table.drain_port_messages();
         let output: Vec<u8> = msgs
             .into_iter()
-            .filter(|(id, _, _)| id.id() == port_id)
+            .filter(|(id, _, _)| id == &port_id)
             .filter_map(|(_, _, m)| {
                 if let crate::port::PortMessage::Data(b) = m {
                     Some(b)
@@ -2521,7 +2606,7 @@ mod tests {
             output_str.contains("DREAM_TEST_VAR=bar"),
             "child env must contain DREAM_TEST_VAR=bar; got: {output_str:?}"
         );
-        table.close_port(port_id, &handle);
+        let _ = table.close_port(&port_id, &handle);
     }
 
     #[test]
@@ -2538,7 +2623,7 @@ mod tests {
         );
 
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/usr/bin/env".to_vec()),
@@ -2549,19 +2634,19 @@ mod tests {
         let env_opt = Term::tuple(vec![atom_term("env"), kv_list]);
         let opts = Term::cons(env_opt, Term::nil());
 
-        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect("open_port with env false must succeed");
 
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
         let msgs = table.drain_port_messages();
         let output: Vec<u8> = msgs
             .into_iter()
-            .filter(|(id, _, _)| id.id() == port_id)
+            .filter(|(id, _, _)| id == &port_id)
             .filter_map(|(_, _, m)| {
                 if let crate::port::PortMessage::Data(b) = m {
                     Some(b)
@@ -2577,7 +2662,7 @@ mod tests {
             !output_str.lines().any(|l| l.starts_with("PATH=")),
             "PATH must not appear in child env after removal; got: {output_str:?}"
         );
-        table.close_port(port_id, &handle);
+        let _ = table.close_port(&port_id, &handle);
     }
 
     #[test]
@@ -2597,6 +2682,7 @@ mod tests {
         let mut table = PortTable::with_vm_resources(
             std::sync::Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
             std::sync::Arc::clone(&environment),
+            VmIdentityDomain::new(),
         );
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
@@ -2605,19 +2691,19 @@ mod tests {
         // No {env, ...} option -- the child's base env is the VM table alone.
         let opts = Term::nil();
 
-        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect("open_port without env option must succeed");
 
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
         let msgs = table.drain_port_messages();
         let output: Vec<u8> = msgs
             .into_iter()
-            .filter(|(id, _, _)| id.id() == port_id)
+            .filter(|(id, _, _)| id == &port_id)
             .filter_map(|(_, _, m)| {
                 if let crate::port::PortMessage::Data(b) = m {
                     Some(b)
@@ -2632,7 +2718,7 @@ mod tests {
             output_str.contains(&format!("{key}=from-table")),
             "child env must contain the VM-table var {key}=from-table; got: {output_str:?}"
         );
-        table.close_port(port_id, &handle);
+        let _ = table.close_port(&port_id, &handle);
 
         assert_eq!(
             environment.get(key).as_deref(),
@@ -2647,7 +2733,7 @@ mod tests {
     #[test]
     fn port_command_writes_to_cat_stdin() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         // Enter the runtime context so `trap_io` inside `Port::write` can
@@ -2681,15 +2767,15 @@ mod tests {
     #[test]
     fn port_command_on_closed_port_raises_badarg() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         // Close the port first.
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port term"),
         };
-        table.close_port(port_id, &handle);
+        let _ = table.close_port(&port_id, &handle);
 
         let data = Term::binary(b"hello".to_vec());
         let result = port_command(port_term, data, &mut table);
@@ -2701,7 +2787,7 @@ mod tests {
 
     #[test]
     fn port_command_non_port_term_raises_badarg() {
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let result = port_command(
             atom_term("not_a_port"),
             Term::binary(b"data".to_vec()),
@@ -2717,7 +2803,7 @@ mod tests {
     #[test]
     fn port_close_returns_true() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let (result, closed) = port_close(port_term, &mut table, &handle).expect("port_close");
@@ -2729,14 +2815,14 @@ mod tests {
     #[test]
     fn port_close_unknown_port_raises_badarg() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         // Build a port term with a nonexistent numeric ID.
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            999999,
-            0,
+        let port_term = Term::port(
+            table
+                .identity_domain()
+                .mint_port(999_999)
+                .expect("test port number is within the OTP bound"),
         );
-        let port_term = Term::from(Port::new(fake_erl_port));
         let result = port_close(port_term, &mut table, &handle);
         assert!(result.is_err(), "closing unknown port must raise badarg");
     }
@@ -2748,7 +2834,7 @@ mod tests {
     #[test]
     fn port_info_2_returns_id() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("id"), &table);
@@ -2764,7 +2850,7 @@ mod tests {
     #[test]
     fn port_info_2_returns_name() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("name"), &table);
@@ -2786,7 +2872,7 @@ mod tests {
     #[test]
     fn port_info_2_returns_os_pid() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("os_pid"), &table);
@@ -2805,7 +2891,7 @@ mod tests {
     #[test]
     fn port_info_2_returns_connected() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("connected"), &table);
@@ -2829,7 +2915,7 @@ mod tests {
     #[test]
     fn port_info_1_includes_connected() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_1(port_term, &table);
@@ -2867,7 +2953,7 @@ mod tests {
         // (`buf_to_intlist` in `make_port_info_term`). Code using
         // `is_list(Name)` on the result must see a list, not a binary.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let list = port_info_1(port_term, &table).expect("port_info/1");
@@ -2902,20 +2988,17 @@ mod tests {
     #[test]
     fn port_connect_changes_owner() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
-        let new_owner_pid = {
-            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
-            erly_symbols::Pid::new(node, 42, 0, 0)
-        };
-        let new_owner_term = Term::pid(dreamvm_term::Pid::new(new_owner_pid.clone()));
+        let new_owner = make_pid_for_test(&table, 42);
+        let new_owner_term = Term::pid(new_owner.clone());
 
         let (result, info) = port_connect(port_term.clone(), new_owner_term, &mut table)
             .expect("port_connect must succeed");
         assert_eq!(result, atom_term("true"));
         let (_, _old, new) = info.expect("port_connect must return info");
-        assert_eq!(new, new_owner_pid);
+        assert_eq!(new, new_owner);
 
         // Verify port_info/2 now shows the new owner.
         let connected = port_info_2(port_term, atom_term("connected"), &table).unwrap();
@@ -2923,7 +3006,7 @@ mod tests {
             panic!("must be tuple");
         };
         assert!(
-            matches!(elems[1].view(), ReprView::Pid(p) if p.inner() == &new_owner_pid),
+            matches!(elems[1].view(), ReprView::Pid(p) if p == &new_owner),
             "connected must show new owner"
         );
     }
@@ -2931,7 +3014,7 @@ mod tests {
     #[test]
     fn port_info_2_unknown_item_raises_badarg() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("unknown_item"), &table);
@@ -2941,13 +3024,13 @@ mod tests {
     #[test]
     fn port_info_2_closed_port_returns_undefined() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
-        table.close_port(port_id, &handle);
+        let _ = table.close_port(&port_id, &handle);
 
         let result = port_info_2(port_term, atom_term("id"), &table);
         assert!(result.is_ok());
@@ -2980,7 +3063,7 @@ mod tests {
         // OTP initialises `prt->bytes_in = prt->bytes_out = 0` in `setup_port`
         // (`erts/emulator/beam/io.c` line 377-378).
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         assert_eq!(
@@ -3001,7 +3084,7 @@ mod tests {
         // stdin via `port_command`. OTP: `erl_bif_info.c` line 3794;
         // increment at `io.c` lines 1402 / 1514.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         // Write 5 bytes, then 4 more -- the counter must accumulate to 9.
@@ -3031,7 +3114,7 @@ mod tests {
         // /bin/cat echoes its stdin to stdout, so writing N bytes and waiting
         // for the echo gives `input == N` once the reader task has forwarded it.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         {
@@ -3061,7 +3144,7 @@ mod tests {
         // counters as `port_info/2`. Round-trip 5 bytes through /bin/cat and
         // confirm both `{input,5}` and `{output,5}` appear in the list.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         {
@@ -3111,7 +3194,7 @@ mod tests {
     fn port_info_2_locking_returns_port_level() {
         // `locking` -- DREAM stubs as `port_level` (OTP: `erl_bif_info.c` line 3863).
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("locking"), &table);
@@ -3132,7 +3215,7 @@ mod tests {
         // `monitors` -- DREAM stubs as `[]` until port monitor sets are tracked
         // (OTP: `erl_bif_info.c` line 3704: `ERTS_P_MONITORS(prt)`).
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("monitors"), &table);
@@ -3157,7 +3240,7 @@ mod tests {
         // OTP: `erl_bif_info.c::erts_bld_port_info` `am_registered_name` branch
         // -- `if (!reg) return NIL`.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("registered_name"), &table);
@@ -3174,13 +3257,13 @@ mod tests {
         // Dead port: port_info/1 must return the atom `undefined`, not raise badarg.
         // OTP: `io.c` `port_sig_info` returning `am_undefined` for invalid port state.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port term"),
         };
-        table.close_port(port_id, &handle);
+        let _ = table.close_port(&port_id, &handle);
 
         let result = port_info_1(port_term, &table);
         assert!(result.is_ok());
@@ -3197,7 +3280,7 @@ mod tests {
         // port: name, links, id, connected, input, output, os_pid.
         // `registered_name` is omitted when unregistered (OTP: io.c line 4803).
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let list = port_info_1(port_term, &table).expect("port_info/1 must succeed");
@@ -3250,10 +3333,10 @@ mod tests {
     #[test]
     fn echo_port_delivers_data_message_shape() {
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_echo_port(&mut table, &handle);
         let port_id_val = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
 
@@ -3262,7 +3345,7 @@ mod tests {
 
         let msgs = table.drain_port_messages();
         let data_entry = msgs.iter().find(|(id, _, msg)| {
-            id.id() == port_id_val && matches!(msg, crate::port::PortMessage::Data(_))
+            id == &port_id_val && matches!(msg, crate::port::PortMessage::Data(_))
         });
         assert!(data_entry.is_some(), "/bin/echo must deliver Data message");
 
@@ -3284,7 +3367,7 @@ mod tests {
         assert!(matches!(inner[0].view(), ReprView::Atom(_)));
         assert_eq!(bytes.as_slice(), b"hello\n");
 
-        table.close_port(port_id_val, &handle);
+        let _ = table.close_port(&port_id_val, &handle);
     }
 
     #[test]
@@ -3323,9 +3406,12 @@ mod tests {
 
     #[test]
     fn port_closed_message_has_correct_shape() {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
-        let erl_port = ErlPort::new(node, 1, 0);
-        let msg = port_closed_message(&erl_port);
+        let table = PortTable::new(VmIdentityDomain::new());
+        let port = table
+            .identity_domain()
+            .mint_port(1)
+            .expect("valid local port");
+        let msg = port_closed_message(&port);
         let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
             panic!("must be tuple");
         };
@@ -3367,13 +3453,13 @@ mod tests {
         // Verify that `port_command` returns `NativeOutcome::Trap` when a
         // scheduler slot is active (simulated via `set_current_pid`).
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
-        let fake_pid = {
-            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
-            dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 88201, 0, 0))
-        };
+        let fake_pid = table
+            .identity_domain()
+            .mint_pid(88201, 0)
+            .expect("active port-table identity domain");
         // Simulate a scheduler slot.
         dreamvm_resources::async_bif::set_current_pid(fake_pid);
 
@@ -3407,7 +3493,7 @@ mod tests {
         // Off-slot: `owning_pid_attribution()` returns None, so `trap_io`
         // drives synchronously and returns `NativeOutcome::Return`.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let data = Term::binary(b"ping\n".to_vec());
@@ -3444,9 +3530,12 @@ mod tests {
         // line 2349: `deliver_result(prt, prt->common.id, from, am_connected)`.
         // `deliver_result` line 3333: `tuple = TUPLE2(hp, sender, res)`
         // -> {PortId, connected} delivered to the old owner.
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
-        let erl_port = ErlPort::new(node, 1, 0);
-        let msg = port_connected_message(&erl_port);
+        let table = PortTable::new(VmIdentityDomain::new());
+        let port = table
+            .identity_domain()
+            .mint_port(1)
+            .expect("valid local port");
+        let msg = port_connected_message(&port);
         let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
             panic!("must be a 2-tuple");
         };
@@ -3465,19 +3554,21 @@ mod tests {
     // dispatch_bang_op: connect path
     // ------------------------------------------------------------------
 
-    fn make_pid_for_test(n: u32) -> ErlPid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        erly_symbols::Pid::new(node, n, 0, 0)
+    fn make_pid_for_test(table: &PortTable, n: u32) -> DreamPid {
+        table
+            .identity_domain()
+            .mint_pid(n, 0)
+            .expect("valid test pid")
     }
 
-    fn make_pid_term(pid: &ErlPid) -> Term {
-        Term::pid(dreamvm_term::Pid::new(pid.clone()))
+    fn make_pid_term(_table: &PortTable, pid: &DreamPid) -> Term {
+        Term::pid(pid.clone())
     }
 
     /// Build the bang-op connect message: `{OldOwner, {connect, NewOwner}}`.
-    fn connect_msg(old_owner: &ErlPid, new_owner: &ErlPid) -> Term {
-        let inner = Term::tuple(vec![atom_term("connect"), make_pid_term(new_owner)]);
-        Term::tuple(vec![make_pid_term(old_owner), inner])
+    fn connect_msg(table: &PortTable, old_owner: &DreamPid, new_owner: &DreamPid) -> Term {
+        let inner = Term::tuple(vec![atom_term("connect"), make_pid_term(table, new_owner)]);
+        Term::tuple(vec![make_pid_term(table, old_owner), inner])
     }
 
     #[test]
@@ -3492,18 +3583,19 @@ mod tests {
         //   ERTS_PORT_SET_CONNECTED(prt, connect);  // reparent
         //   deliver_result(prt, prt->common.id, from, am_connected);  // ack
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
 
-        let old_owner = test_owner(); // pid(1) -- the initial owner from make_cat_port
-        let new_owner = make_pid_for_test(42);
+        let old_owner = test_owner(&table); // pid(1) -- the initial owner from make_cat_port
+        let new_owner = make_pid_for_test(&table, 42);
 
-        let msg = connect_msg(&old_owner, &new_owner);
-        let result = dispatch_bang_op(port_id, &old_owner, msg, &mut table, &handle);
+        let msg = connect_msg(&table, &old_owner, &new_owner);
+        let result =
+            dispatch_bang_op(&port_id, &old_owner, msg, &mut table, &handle).expect("local port");
 
         // Must be Connected with the OLD owner pid.
         match result {
@@ -3515,14 +3607,15 @@ mod tests {
                     returned_old, old_owner,
                     "old_owner must be the ORIGINAL owner, not the new one"
                 );
-                assert_eq!(port.id(), port_id, "port identity must match");
+                assert_eq!(port, port_id, "port identity must match");
             }
             other => panic!("expected BangOpResult::Connected, got {other:?}"),
         }
 
         // The port must now be owned by new_owner.
         let port_entry = table
-            .get(port_id)
+            .get(&port_id)
+            .expect("local port")
             .expect("port must still exist after connect");
         assert_eq!(
             port_entry.owner_pid, new_owner,
@@ -3535,18 +3628,19 @@ mod tests {
         // If the pid in the message does not match the port's current owner,
         // OTP returns badsig (io.c line 2340-2342: `if ... send_badsig(prt)`).
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
 
-        let not_owner = make_pid_for_test(99); // pid(99) != test_owner() pid(1)
-        let new_owner = make_pid_for_test(42);
+        let not_owner = make_pid_for_test(&table, 99); // pid(99) != test_owner(&table) pid(1)
+        let new_owner = make_pid_for_test(&table, 42);
 
-        let msg = connect_msg(&not_owner, &new_owner);
-        let result = dispatch_bang_op(port_id, &not_owner, msg, &mut table, &handle);
+        let msg = connect_msg(&table, &not_owner, &new_owner);
+        let result =
+            dispatch_bang_op(&port_id, &not_owner, msg, &mut table, &handle).expect("local port");
 
         assert!(
             matches!(result, BangOpResult::Badsig { .. }),
@@ -3554,10 +3648,13 @@ mod tests {
         );
 
         // Port must still be owned by the original owner (no reparenting on badsig).
-        let port_entry = table.get(port_id).expect("port must still exist");
+        let port_entry = table
+            .get(&port_id)
+            .expect("local port")
+            .expect("port must still exist");
         assert_eq!(
             port_entry.owner_pid,
-            test_owner(),
+            test_owner(&table),
             "port owner must not change on badsig"
         );
     }
@@ -3567,21 +3664,25 @@ mod tests {
         // Sending a connect message to a dead (closed) port returns Dropped.
         // OTP: `set_port_connected` line 2336: `state & ERTS_PORT_SFLGS_INVALID_LOOKUP`.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
 
         // Close the port first.
-        table.close_port(port_id, &handle);
-        assert!(table.get(port_id).is_none(), "port must be closed");
+        let _ = table.close_port(&port_id, &handle);
+        assert!(
+            table.get(&port_id).expect("local port").is_none(),
+            "port must be closed"
+        );
 
-        let owner = test_owner();
-        let new_owner = make_pid_for_test(42);
-        let msg = connect_msg(&owner, &new_owner);
-        let result = dispatch_bang_op(port_id, &owner, msg, &mut table, &handle);
+        let owner = test_owner(&table);
+        let new_owner = make_pid_for_test(&table, 42);
+        let msg = connect_msg(&table, &owner, &new_owner);
+        let result =
+            dispatch_bang_op(&port_id, &owner, msg, &mut table, &handle).expect("local port");
 
         assert!(
             matches!(result, BangOpResult::Dropped),
@@ -3594,20 +3695,55 @@ mod tests {
         // A message that is not a 2-tuple with a pid as first element returns Badsig.
         // OTP: `erts_port_command` line 3987: if not 2-tuple -> bad_port_signal.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
 
-        let owner = test_owner();
+        let owner = test_owner(&table);
         // Malformed: not a tuple at all.
         let bad_msg = atom_term("not_a_tuple");
-        let result = dispatch_bang_op(port_id, &owner, bad_msg, &mut table, &handle);
+        let result =
+            dispatch_bang_op(&port_id, &owner, bad_msg, &mut table, &handle).expect("local port");
         assert!(
             matches!(result, BangOpResult::Badsig { .. }),
             "malformed message must return Badsig"
+        );
+    }
+
+    #[test]
+    fn dispatch_bang_op_rejects_nonlocal_same_number_port() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let port_term = make_cat_port(&mut table, &handle);
+        let port = match port_term.view() {
+            ReprView::Port(port) => port.clone(),
+            _ => panic!("expected port"),
+        };
+        let owner = test_owner(&table);
+        let other_domain = dreamvm_term::VmIdentityDomain::new();
+        let wrong_domain = other_domain
+            .mint_port(port.id())
+            .expect("valid same-number port");
+        let external = DreamPort::external(port.to_erly());
+
+        for nonlocal in [wrong_domain, external] {
+            let result = dispatch_bang_op(
+                &nonlocal,
+                &owner,
+                atom_term("not_a_tuple"),
+                &mut table,
+                &handle,
+            );
+            assert!(matches!(result, Err(PortIdentityError::NonLocalPort)));
+        }
+        assert!(
+            table
+                .is_port_open(&port)
+                .expect("original local port remains"),
+            "rejected identity must not mutate the local port"
         );
     }
 
@@ -3626,7 +3762,7 @@ mod tests {
         let handle = local_handle();
         // A fresh table per call: these tests assert on the parse result, not
         // on table accumulation.
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/bin/cat".to_vec()),
@@ -3634,7 +3770,7 @@ mod tests {
         open_port(
             port_name,
             build_list(opts),
-            test_owner(),
+            test_owner(&table),
             &mut table,
             &handle,
         )
@@ -3859,7 +3995,7 @@ mod tests {
         // We spawn `/bin/echo hi` with [out, binary]: in a read-capable port
         // this would deliver `{data, <<"hi\n">>}`; out-only must deliver none.
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let args_list = Term::cons(Term::binary(b"hi".to_vec()), Term::nil());
         let args_opt = Term::tuple(vec![atom_term("args"), args_list]);
         let opts = build_list(vec![atom_term("out"), atom_term("binary"), args_opt]);
@@ -3867,10 +4003,10 @@ mod tests {
             atom_term("spawn_executable"),
             Term::binary(b"/bin/echo".to_vec()),
         ]);
-        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(&table), &mut table, &handle)
             .expect("out-only open_port must succeed");
         let port_id = match port_term.view() {
-            ReprView::Port(p) => p.inner().id(),
+            ReprView::Port(p) => p.clone(),
             _ => panic!("expected port"),
         };
 
@@ -3878,7 +4014,8 @@ mod tests {
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
 
         let msgs = table
-            .get_mut(port_id)
+            .get_mut(&port_id)
+            .expect("local port")
             .expect("out-only port still in table")
             .drain_messages();
         let has_data = msgs.iter().any(|m| {
@@ -3916,8 +4053,8 @@ mod tests {
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, links) -> {links, [<0.10.0>]}
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner = test_owner();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = test_owner(&table);
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("links"), &table);
@@ -3939,7 +4076,7 @@ mod tests {
                 ReprOwned::Nil => break,
                 ReprOwned::Cons(cell_h, cell_t) => {
                     if let ReprView::Pid(p) = cell_h.view()
-                        && p.inner() == &owner
+                        && p == &owner
                     {
                         found_owner = true;
                     }
@@ -3968,7 +4105,7 @@ mod tests {
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, memory) -> {memory, 48}
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::new(VmIdentityDomain::new());
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("memory"), &table);
@@ -3997,8 +4134,8 @@ mod tests {
         // port_info/1 must include the `links` key with the owner pid,
         // matching the port_info/2 contract.
         let handle = local_handle();
-        let mut table = PortTable::new();
-        let owner = test_owner();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = test_owner(&table);
         let port_term = make_cat_port(&mut table, &handle);
 
         let list = port_info_1(port_term, &table).expect("port_info/1 must succeed");
@@ -4028,7 +4165,7 @@ mod tests {
                 ReprOwned::Nil => break,
                 ReprOwned::Cons(cell_h, cell_t) => {
                     if let ReprView::Pid(p) = cell_h.view()
-                        && p.inner() == &owner
+                        && p == &owner
                     {
                         found_owner = true;
                     }

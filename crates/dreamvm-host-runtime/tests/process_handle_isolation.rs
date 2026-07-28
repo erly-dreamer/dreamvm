@@ -88,10 +88,11 @@ fn colliding_counters() -> (
         .spawn_service_blocking(counter_spec())
         .expect("spawn B counter");
     assert_eq!(
-        process_a.pid(),
-        process_b.pid(),
+        process_a.erly_pid(),
+        process_b.erly_pid(),
         "independent VMs must exercise an equal raw-pid collision"
     );
+    assert_ne!(process_a.pid(), process_b.pid());
     (vm_a, vm_b, process_a, process_b)
 }
 
@@ -145,10 +146,11 @@ fn colliding_pids_never_cross_vm_process_handles() {
         .expect("spawn B counter");
 
     assert_eq!(
-        process_a.pid(),
-        process_b.pid(),
-        "independent nonode pid spaces must exercise the collision"
+        process_a.erly_pid(),
+        process_b.erly_pid(),
+        "independent nonode pid spaces must exercise the canonical collision"
     );
+    assert_ne!(process_a.pid(), process_b.pid());
     let process_a_clone = process_a.clone();
     assert_eq!(process_a, process_a_clone);
     assert_ne!(process_a, process_b);
@@ -173,7 +175,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
 
     let encoded = dreamvm_nif::encode_to_term(&process_a);
     assert_eq!(
-        encoded.as_pid().expect("handle encodes as pid").inner(),
+        encoded.as_pid().expect("handle encodes as pid"),
         process_a.pid()
     );
     assert_eq!(
@@ -182,7 +184,10 @@ fn colliding_pids_never_cross_vm_process_handles() {
             .expect("call A"),
         7
     );
-    let explicitly_bound = vm_a.node().assume_pid_scope(process_a.pid().clone());
+    let explicitly_bound = vm_a
+        .node()
+        .try_assume_pid_scope(process_a.erly_pid())
+        .expect("the projected PID came from this VM");
     assert_eq!(
         explicitly_bound
             .call_blocking(Get, CALL_TIMEOUT)
@@ -229,7 +234,8 @@ fn colliding_pids_never_cross_vm_process_handles() {
         .node()
         .spawn_service_blocking(counter_spec())
         .expect("spawn recreated counter");
-    assert_eq!(process_a.pid(), process_c.pid());
+    assert_eq!(process_a.erly_pid(), process_c.erly_pid());
+    assert_ne!(process_a.pid(), process_c.pid());
 
     let stale: Result<i64, CallError> =
         vm_c.node().call_blocking(process_a, Add(100), CALL_TIMEOUT);
@@ -252,9 +258,36 @@ fn colliding_pids_never_cross_vm_process_handles() {
 }
 
 #[test]
+fn checked_pid_scope_rejects_invalid_current_local_identity() {
+    let vm = runtime();
+    let invalid = Pid::new(atom("nonode@nohost"), 1 << 28, 0, 0);
+
+    assert_eq!(
+        vm.node().try_assume_pid_scope(invalid).unwrap_err(),
+        dreamvm_term::IdentityClassificationError::PidNumberOutOfRange
+    );
+}
+
+#[test]
+fn checked_pid_scope_preserves_an_ordinary_remote_as_external() {
+    let vm = runtime();
+    let remote = Pid::new(atom("peer@host"), 7, 0, 3);
+    let handle = vm
+        .node()
+        .try_assume_pid_scope(remote.clone())
+        .expect("a well-formed remote PID imports as external");
+
+    assert_eq!(handle.erly_pid(), remote);
+    assert!(
+        !handle.pid().is_internal(),
+        "the remote PID must not gain local VM authority"
+    );
+}
+
+#[test]
 fn foreign_link_parent_is_rejected_before_every_direct_process_home_spawn() {
     let (_vm_a, vm_b, foreign_parent, local_collision) = colliding_counters();
-    let expected = foreign_parent.pid().clone();
+    let expected = foreign_parent.erly_pid();
 
     let error = vm_b
         .node()
@@ -299,7 +332,7 @@ fn foreign_link_parent_is_rejected_before_every_direct_process_home_spawn() {
 #[test]
 fn supervisor_initial_and_nested_children_reject_foreign_link_parents() {
     let (_vm_a, vm_b, foreign_parent, local_collision) = colliding_counters();
-    let expected = foreign_parent.pid().clone();
+    let expected = foreign_parent.erly_pid();
 
     let direct_parent = foreign_parent.clone();
     let direct = Child::process(atom("foreign_child"), move || {
@@ -378,7 +411,7 @@ fn supervisor_initial_and_nested_children_reject_foreign_link_parents() {
 #[test]
 fn dynamic_and_restart_factories_validate_each_fresh_process_spec() {
     let (_vm_a, vm_b, foreign_parent, local_collision) = colliding_counters();
-    let expected = foreign_parent.pid().clone();
+    let expected = foreign_parent.erly_pid();
     let local_parent = vm_b
         .node()
         .spawn_process_blocking(

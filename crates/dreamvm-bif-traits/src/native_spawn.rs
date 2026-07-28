@@ -27,8 +27,8 @@
 //! under the daemon's multi-thread runtime and under the no-runtime boot-eval
 //! path.
 
-use dreamvm_term::OffHeapTerm;
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::{OffHeapTerm, Pid};
+use erly_symbols::Atom;
 use tokio::sync::oneshot::Receiver;
 
 /// Why a native-child spawn request could not be issued.

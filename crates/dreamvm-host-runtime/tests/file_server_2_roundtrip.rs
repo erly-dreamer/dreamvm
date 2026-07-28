@@ -30,6 +30,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -38,9 +40,9 @@ use dreamvm_host_runtime::{SubstrateWiring, SupervisedFileHost};
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_file_host_core::{FileHostConfig, FileRoot};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -80,7 +82,7 @@ fn local_gen_call_to_file_server_2_round_trips() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("hello.txt"), b"BEAM lives").expect("seed file");
 
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // (1) Spawn the supervisor RustProcess into the table to get its pid --
     //     the identity file_server_2 will resolve to.
@@ -138,13 +140,14 @@ fn local_gen_call_to_file_server_2_round_trips() {
 
     // The gen_server:call tag: a bare monitor Ref (local path).
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
+    let mref_identity = common::local_ref(&sched, mref.clone());
 
     // {'$gen_call', {CallerPid, Mref}, {read_file, "hello.txt"}}
     let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller_pid.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller_pid.clone()),
+            DreamTerm::reference(mref_identity),
         ]),
         DreamTerm::tuple(vec![atom_term("read_file"), charlist("hello.txt")]),
     ]);
@@ -174,8 +177,8 @@ fn local_gen_call_to_file_server_2_round_trips() {
     assert_eq!(pair.len(), 2, "reply tuple arity: {pair:?}");
     match pair[0].view() {
         ReprView::Ref(r) => assert_eq!(
-            r.inner(),
-            &mref,
+            r.to_erly(),
+            mref,
             "reply tag must be the caller's Mref (bare-ref local path)"
         ),
         other => panic!("reply tag must be the bare Mref, got {other:?}"),
@@ -204,7 +207,7 @@ fn local_gen_call_to_file_server_2_round_trips() {
 /// Each iteration runs one scheduler slot (draining any queued `HostOp`s) and
 /// then checks the mailbox; a short sleep lets the concurrent tokio drive task
 /// make progress between slots. Panics if no reply arrives within `tries`.
-fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched

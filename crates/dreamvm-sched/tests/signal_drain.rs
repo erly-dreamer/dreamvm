@@ -154,7 +154,7 @@ fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
 fn dummy_sender_pid(n: u32) -> dreamvm_term::Pid {
     let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
     let erl_pid = erly_symbols::Pid::new(node, n, 0, 0);
-    dreamvm_term::Pid::new(erl_pid)
+    dreamvm_term::Pid::external(erl_pid)
 }
 
 /// Build a scheduler with default atom table and BIF table.
@@ -577,7 +577,7 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     // RequestId = the integer 42 (easy to verify in the reply).
     let request_id = Term::int(42);
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
-    let requester_term_pid = Pid::new(requester_pid.clone());
+    let requester_term_pid = requester_pid.clone();
     sched
         .process_table_mut()
         .get_mut(&target_pid)
@@ -691,7 +691,7 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
         .unwrap()
         .push_signal(Signal::SystemTask {
             request_id: Term::int(77),
-            requester: Pid::new(requester_pid.clone()),
+            requester: requester_pid.clone(),
             kind: SystemTaskKind::CheckProcessCode {
                 module: checked_module,
             },
@@ -754,14 +754,14 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         process.push_with_token(retained_message.clone(), None);
         process.push_signal(Signal::SystemTask {
             request_id: Term::int(101),
-            requester: Pid::new(requester.clone()),
+            requester: requester.clone(),
             kind: SystemTaskKind::GarbageCollect {
                 mode: GcRequest::Major,
             },
         });
         process.push_signal(Signal::SystemTask {
             request_id: Term::int(102),
-            requester: Pid::new(requester.clone()),
+            requester: requester.clone(),
             kind: SystemTaskKind::CheckProcessCode {
                 module: checked_module,
             },
@@ -807,7 +807,7 @@ fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
     {
         let process = sched.process_table_mut().get_mut(&target).unwrap();
         process.push_signal(Signal::Exit {
-            from: Pid::new(requester.clone()),
+            from: requester.clone(),
             reason: shutdown,
             link_exit: false,
             normal_kills: false,
@@ -816,7 +816,7 @@ fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
         });
         process.push_signal(Signal::SystemTask {
             request_id: Term::int(103),
-            requester: Pid::new(requester.clone()),
+            requester: requester.clone(),
             kind: SystemTaskKind::GarbageCollect {
                 mode: GcRequest::Major,
             },
@@ -885,7 +885,7 @@ fn system_task_reply_to_dead_requester_is_dropped() {
     // that no longer exists.
     let dead_node: Atom = "nonode@nohost".parse().expect("valid node atom");
     let dead_erl = erly_symbols::Pid::new(dead_node, 9999, 0, 0);
-    let dead_requester = Pid::new(dead_erl);
+    let dead_requester = Pid::external(dead_erl);
 
     sched
         .process_table_mut()

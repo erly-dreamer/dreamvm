@@ -27,6 +27,7 @@ use std::sync::Arc;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::Exception;
 use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
 
@@ -241,14 +242,23 @@ fn build_list(parts: Vec<Term>) -> Term {
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_compile_pattern_1` (~line 1103) + `do_binary_match_compile`
 /// (~line 1004).
-#[dreamvm_bif_macro::bif(module = "binary", name = "compile_pattern", arity = 1, cost = 1)]
-pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "binary",
+    name = "compile_pattern",
+    arity = 1,
+    cost = 1,
+    wants_env = true
+)]
+pub fn bif_binary_compile_pattern_1(
+    env: &mut dyn EnvOps,
+    pattern: Term,
+) -> Result<Term, Exception> {
     let (tag, raw_pats) = normalise_compile_pattern_arg(&pattern)?;
     let slices: Vec<&[u8]> = raw_pats.iter().map(|p| p.as_slice()).collect();
     let cp = CompiledPattern::build(&slices).ok_or_else(Exception::badarg_no_interner)?;
     Ok(Term::tuple(vec![
         atom_named(tag),
-        crate::magic_ref::mint_magic_ref(MagicPayload::new(cp)),
+        crate::magic_ref::mint_magic_ref(env, MagicPayload::new(cp)),
     ]))
 }
 
@@ -1444,6 +1454,12 @@ mod tests {
             .fold(Term::nil(), |acc, &b| Term::cons(bin(b), acc))
     }
 
+    fn compile_pattern(pattern: Term) -> Result<Term, Exception> {
+        crate::stdlib::with_test_reference_env(|env| {
+            bif_binary_compile_pattern_1_inner(env, pattern)
+        })
+    }
+
     // -----------------------------------------------------------------------
     // compile_pattern/1 -- shape tests
     // -----------------------------------------------------------------------
@@ -1455,7 +1471,7 @@ mod tests {
     /// takes the BM path and tags the result `am_bm`.
     #[test]
     fn compile_pattern_single_binary_shape() {
-        let cp = bif_binary_compile_pattern_1_inner(bin(b"rain")).unwrap();
+        let cp = compile_pattern(bin(b"rain")).unwrap();
         let ReprView::Tuple(items) = cp.view() else {
             panic!("expected tuple");
         };
@@ -1474,7 +1490,7 @@ mod tests {
     #[test]
     fn compile_pattern_multi_pattern_shape() {
         let pat = list_of_bins(&[b"foo", b"bar"]);
-        let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
+        let cp = compile_pattern(pat).unwrap();
         let ReprView::Tuple(items) = cp.view() else {
             panic!("expected tuple");
         };
@@ -1491,20 +1507,20 @@ mod tests {
     /// `erl_bif_binary.c` ~line 1044: `characters == 0` -> `goto badarg`.
     #[test]
     fn compile_pattern_empty_binary_is_badarg() {
-        assert!(bif_binary_compile_pattern_1_inner(bin(b"")).is_err());
+        assert!(compile_pattern(bin(b"")).is_err());
     }
 
     /// Empty list `[]` is badarg.
     #[test]
     fn compile_pattern_empty_list_is_badarg() {
-        assert!(bif_binary_compile_pattern_1_inner(Term::nil()).is_err());
+        assert!(compile_pattern(Term::nil()).is_err());
     }
 
     /// List containing an empty binary is badarg.
     #[test]
     fn compile_pattern_list_with_empty_binary_is_badarg() {
         let pat = list_of_bins(&[b"ok", b""]);
-        assert!(bif_binary_compile_pattern_1_inner(pat).is_err());
+        assert!(compile_pattern(pat).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -1517,7 +1533,7 @@ mod tests {
     /// -> `{4, 4}`.
     #[test]
     fn compiled_single_match_found() {
-        let cp = bif_binary_compile_pattern_1_inner(bin(b"rain")).unwrap();
+        let cp = compile_pattern(bin(b"rain")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"the rain in Spain"), cp).unwrap();
         assert_eq!(result, Term::tuple(vec![Term::int(4), Term::int(4)]));
     }
@@ -1525,7 +1541,7 @@ mod tests {
     /// Single-pattern compiled search: not found.
     #[test]
     fn compiled_single_match_not_found() {
-        let cp = bif_binary_compile_pattern_1_inner(bin(b"xyz")).unwrap();
+        let cp = compile_pattern(bin(b"xyz")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"hello world"), cp).unwrap();
         assert_eq!(result, atom_named("nomatch"));
     }
@@ -1549,7 +1565,7 @@ mod tests {
     #[test]
     fn multi_overlapping_prefixes_ac() {
         let pat = list_of_bins(&[b"ab", b"abc"]);
-        let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
+        let cp = compile_pattern(pat).unwrap();
         let result = bif_binary_matches_2_inner(bin(b"xabcy"), cp).unwrap();
         let expected = build_list(vec![Term::tuple(vec![Term::int(1), Term::int(3)])]);
         assert_eq!(result, expected);
@@ -1562,7 +1578,7 @@ mod tests {
     #[test]
     fn multi_both_patterns_match() {
         let pat = list_of_bins(&[b"foo", b"bar"]);
-        let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
+        let cp = compile_pattern(pat).unwrap();
         let result = bif_binary_matches_2_inner(bin(b"foobarfoo"), cp).unwrap();
         let expected = build_list(vec![
             Term::tuple(vec![Term::int(0), Term::int(3)]),
@@ -1575,7 +1591,7 @@ mod tests {
     /// Pattern present in input.
     #[test]
     fn compiled_pattern_found_in_input() {
-        let cp = bif_binary_compile_pattern_1_inner(bin(b"ell")).unwrap();
+        let cp = compile_pattern(bin(b"ell")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
         assert_eq!(result, Term::tuple(vec![Term::int(1), Term::int(3)]));
     }
@@ -1583,7 +1599,7 @@ mod tests {
     /// Pattern not present in input.
     #[test]
     fn compiled_pattern_absent_from_input() {
-        let cp = bif_binary_compile_pattern_1_inner(bin(b"xyz")).unwrap();
+        let cp = compile_pattern(bin(b"xyz")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
         assert_eq!(result, atom_named("nomatch"));
     }

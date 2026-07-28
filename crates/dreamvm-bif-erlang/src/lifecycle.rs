@@ -90,7 +90,7 @@ use std::sync::{Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::vm_registries::current_or_fallback;
 
@@ -151,7 +151,8 @@ pub fn get_default_cookie_for(vm: &std::sync::Arc<crate::vm_registries::VmRegist
 // Node pool store (for erlang:nodes/{0,1,2})
 // ---------------------------------------------------------------------------
 
-/// Snapshot of connected peers, split by visibility category, with connection IDs.
+/// Snapshot of connected peers, split by visibility category, with connection
+/// IDs and exact peer creations.
 ///
 /// The daemon pushes an updated snapshot after each `DreamNode::poll_all`
 /// cycle via [`update_node_pool_on`]. The `nodes/{0,1,2}` BIFs read from here.
@@ -164,6 +165,12 @@ pub(crate) struct NodePoolView {
     /// Peers that did NOT negotiate `DFLAG_PUBLISHED` (hidden nodes).
     /// Each entry is `(node_name, connection_id)`.
     pub hidden: Vec<(String, u64)>,
+    /// Exact creation advertised by each currently connected peer.
+    ///
+    /// This is the BIF-layer mirror of the live distribution entry's
+    /// `creation`. Text identity parsers use it only after confirming the
+    /// channel names a peer in `visible` or `hidden`.
+    pub creations: std::collections::HashMap<String, u32>,
 }
 
 /// Push a new connected-peer snapshot from the daemon.
@@ -171,8 +178,9 @@ pub(crate) struct NodePoolView {
 /// Called by `dreamvm-cli::daemon_cmd` after each `DreamNode::poll_all` to
 /// keep the BIF layer's view of connected peers up to date. The snapshot is a
 /// split of the pool into visible (`DFLAG_PUBLISHED` negotiated) and hidden
-/// (not negotiated), with per-peer `connection_id`s from the physical connection
-/// counter (`erts_find_or_insert_dist_entry` analogue).
+/// (not negotiated), with each physical connection's `connection_id` and the
+/// peer creation advertised by its successful handshake
+/// (`erts_find_or_insert_dist_entry` analogue).
 ///
 /// Routes through [`current_or_fallback`]: the scheduler slot has the daemon's
 /// `Arc<VmRegistries>` installed, so on-slot writes land in the same store BIFs
@@ -182,7 +190,7 @@ pub(crate) struct NodePoolView {
 /// scheduler's registries. OTP analogue: the `connections` ETS table in
 /// `net_kernel` is kept up-to-date in real time; DREAM approximates this with a
 /// ~50ms poll-cycle push.
-pub fn update_node_pool(visible: Vec<(String, u64)>, hidden: Vec<(String, u64)>) {
+pub fn update_node_pool(visible: Vec<(String, u64, u32)>, hidden: Vec<(String, u64, u32)>) {
     update_node_pool_on(&current_or_fallback(), visible, hidden);
 }
 
@@ -197,12 +205,25 @@ pub fn update_node_pool(visible: Vec<(String, u64)>, hidden: Vec<(String, u64)>)
 /// daemon-seed pattern.
 pub fn update_node_pool_on(
     vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
-    visible: Vec<(String, u64)>,
-    hidden: Vec<(String, u64)>,
+    visible: Vec<(String, u64, u32)>,
+    hidden: Vec<(String, u64, u32)>,
 ) {
     if let Ok(mut view) = vm.node_pool.write() {
-        view.visible = visible;
-        view.hidden = hidden;
+        view.creations.clear();
+        view.creations.extend(
+            visible
+                .iter()
+                .chain(&hidden)
+                .map(|(name, _, creation)| (name.clone(), *creation)),
+        );
+        view.visible = visible
+            .into_iter()
+            .map(|(name, connection_id, _)| (name, connection_id))
+            .collect();
+        view.hidden = hidden
+            .into_iter()
+            .map(|(name, connection_id, _)| (name, connection_id))
+            .collect();
     }
 }
 
@@ -250,6 +271,30 @@ pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
 pub(crate) fn is_node_connected_bif(node_name: &str) -> bool {
     read_visible_peers_bif().iter().any(|n| n == node_name)
         || read_hidden_peers_bif().iter().any(|n| n == node_name)
+}
+
+/// Resolve the exact creation of a currently connected peer.
+///
+/// OTP's `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` accept a
+/// non-local channel only when `erts_channel_no_to_dist_entry` finds a live
+/// distribution entry (`dep->cid` is not `nil`), then stamp the resulting
+/// external identity with `dep->creation`. The daemon's per-VM node-pool
+/// snapshot is DREAM's corresponding authority: an interned atom by itself is
+/// deliberately insufficient.
+pub(crate) fn connected_peer_creation_bif(node_name: &str) -> Option<u32> {
+    current_or_fallback()
+        .node_pool
+        .read()
+        .ok()
+        .and_then(|view| {
+            let connected = view.visible.iter().any(|(name, _)| name == node_name)
+                || view.hidden.iter().any(|(name, _)| name == node_name);
+            if connected {
+                view.creations.get(node_name).copied()
+            } else {
+                None
+            }
+        })
 }
 
 /// Read the current visible-peer snapshot with connection IDs (for `nodes/2`).
@@ -1258,7 +1303,7 @@ pub struct NetKernelStartReq {
     /// The reply channel: the drive loop sends the started `net_kernel`
     /// supervisor pid on success (the trap resolves to `{ok, Pid}`), or an error
     /// reason string on failure (resolves to `{error, Reason}`).
-    pub reply: tokio::sync::oneshot::Sender<Result<erly_symbols::Pid, String>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Pid, String>>,
 }
 
 /// Pending on-demand distribution starts owned by one VM.
@@ -1304,7 +1349,7 @@ pub fn request_net_kernel_start(
     queue: &NetKernelStartQueue,
     name: &str,
     longnames: bool,
-) -> Option<tokio::sync::oneshot::Receiver<Result<erly_symbols::Pid, String>>> {
+) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, String>>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let req = NetKernelStartReq {
         name: name.to_owned(),
@@ -1960,8 +2005,9 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
 
-        let node: erly_symbols::Atom = "a@host".parse().expect("node atom");
-        let reply_a = erly_symbols::Pid::new(node, 41, 0, 0);
+        let domain_a = dreamvm_term::VmIdentityDomain::new();
+        let domain_b = dreamvm_term::VmIdentityDomain::new();
+        let reply_a = domain_a.mint_pid(41, 0).expect("valid local pid");
         requests_a
             .into_iter()
             .next()
@@ -1969,7 +2015,17 @@ mod tests {
             .reply
             .send(Ok(reply_a.clone()))
             .expect("A waiter live");
-        assert_eq!(waiter_a.try_recv(), Ok(Ok(reply_a)));
+        let received_a = waiter_a
+            .try_recv()
+            .expect("A reply ready")
+            .expect("A start succeeded");
+        assert_eq!(received_a, reply_a);
+        assert_eq!(received_a.local_parts(&domain_a), Some((41, 0)));
+        assert_eq!(
+            received_a.local_parts(&domain_b),
+            None,
+            "the reply channel must retain the originating VM identity"
+        );
 
         let requests_b = drain_net_kernel_start_requests(&vm_b.net_kernel_start_queue);
         assert_eq!(requests_b.len(), 1);
@@ -1988,10 +2044,19 @@ mod tests {
         let request = drain_net_kernel_start_requests(&vm.net_kernel_start_queue)
             .pop()
             .expect("queued request");
-        let node: erly_symbols::Atom = "ctx@host".parse().expect("node atom");
-        let reply = erly_symbols::Pid::new(node, 42, 0, 0);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let reply = domain.mint_pid(42, 0).expect("valid local pid");
         request.reply.send(Ok(reply.clone())).expect("waiter live");
-        assert_eq!(waiter.try_recv(), Ok(Ok(reply)));
+        let received = waiter
+            .try_recv()
+            .expect("reply ready")
+            .expect("start succeeded");
+        assert_eq!(received, reply);
+        assert_eq!(
+            received.local_parts(&domain),
+            Some((42, 0)),
+            "clearing the routing context must not erase reply provenance"
+        );
     }
 
     #[test]
@@ -2023,8 +2088,8 @@ mod tests {
         seed_dynamic_distribution_stop_allowed(&vm, true);
         update_node_pool_on(
             &vm,
-            vec![("visible@host".to_owned(), 1)],
-            vec![("hidden@host".to_owned(), 2)],
+            vec![("visible@host".to_owned(), 1, 11)],
+            vec![("hidden@host".to_owned(), 2, 12)],
         );
 
         reset_distribution_incarnation(&vm);
@@ -2215,7 +2280,7 @@ mod tests {
             let was_alive = is_alive_override();
             set_is_alive_override(true);
             // Seed the node pool snapshot so the BIF sees "peer@host" as connected.
-            update_node_pool(vec![("peer@host".to_owned(), 1)], vec![]);
+            update_node_pool(vec![("peer@host".to_owned(), 1, 11)], vec![]);
             // Drain any pre-existing requests so we get a clean count.
             let _ = drain_disconnect_requests();
 
@@ -2321,7 +2386,7 @@ mod tests {
             let was_alive = is_alive_override();
             set_is_alive_override(true);
             // Seed only a hidden peer; asking about a different node returns false.
-            update_node_pool(vec![], vec![("hidden@host".to_owned(), 2)]);
+            update_node_pool(vec![], vec![("hidden@host".to_owned(), 2, 12)]);
 
             let node = atom_term("other@host");
             let result = bif_disconnect_node_inner(node).expect("no exception expected");
@@ -2342,7 +2407,7 @@ mod tests {
             let was_alive = is_alive_override();
             set_is_alive_override(true);
             // Seed as a hidden peer.
-            update_node_pool(vec![], vec![("hidden@host".to_owned(), 3)]);
+            update_node_pool(vec![], vec![("hidden@host".to_owned(), 3, 13)]);
             let _ = drain_disconnect_requests();
 
             let node = atom_term("hidden@host");
@@ -2701,13 +2766,16 @@ mod tests {
     fn update_node_pool_is_reflected_in_reads() {
         with_test_vm(|| {
             update_node_pool(
-                vec![("visible_peer@host".to_owned(), 1u64)],
-                vec![("hidden_peer@host".to_owned(), 2u64)],
+                vec![("visible_peer@host".to_owned(), 1u64, 11)],
+                vec![("hidden_peer@host".to_owned(), 2u64, 12)],
             );
             let visible = read_visible_peers_bif();
             let hidden = read_hidden_peers_bif();
             assert!(visible.contains(&"visible_peer@host".to_owned()));
             assert!(hidden.contains(&"hidden_peer@host".to_owned()));
+            assert_eq!(connected_peer_creation_bif("visible_peer@host"), Some(11));
+            assert_eq!(connected_peer_creation_bif("hidden_peer@host"), Some(12));
+            assert_eq!(connected_peer_creation_bif("disconnected@host"), None);
             // Clean up.
             update_node_pool(vec![], vec![]);
         });

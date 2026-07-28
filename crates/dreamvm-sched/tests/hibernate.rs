@@ -130,7 +130,7 @@ fn resume_module(atoms: &AtomTable) -> Arc<DreamModule> {
 
 /// Drive `run_one` up to `slots` times; return the exit value of `pid` if it
 /// exits, else `None`.
-fn drive_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, slots: usize) -> Option<Term> {
+fn drive_until_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid, slots: usize) -> Option<Term> {
     for _ in 0..slots {
         if let RunResult::Exited(p, _, val) = sched.run_one()
             && &p == pid
@@ -144,7 +144,7 @@ fn drive_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, slots: usize
 /// Drive until `pid` raises an uncaught exception; return its `Debug` rendering
 /// (which contains the reason atom). Panics if the process exits cleanly or the
 /// budget runs out -- both are test failures for an error-path assertion.
-fn drive_until_exception(sched: &mut Scheduler, pid: &erly_symbols::Pid, slots: usize) -> String {
+fn drive_until_exception(sched: &mut Scheduler, pid: &dreamvm_term::Pid, slots: usize) -> String {
     for _ in 0..slots {
         match sched.run_one() {
             RunResult::Exception(p, err) if &p == pid => return format!("{err:?}"),

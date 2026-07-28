@@ -367,7 +367,7 @@ mod tests {
 
     fn test_pid(n: u32) -> Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+        Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
     fn dummy_msg(tag: &str) -> OffHeapTerm {

@@ -24,7 +24,7 @@ use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register}
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprOwned, ReprView, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprOwned, ReprView, Term};
 
 /// Build a "return a constant" module so the scheduler has a runnable process
 /// to slot (driving the per-slot async-IO drain).
@@ -105,7 +105,7 @@ fn scheduler() -> Scheduler {
 /// the message genuinely never arrives, the budget expires and the caller's
 /// `.expect(...)` on the message still fails -- only the staggered delivery is
 /// tolerated, not a real miss.
-fn pump_until_owner_mail(sched: &mut Scheduler, owner: &erly_symbols::Pid) {
+fn pump_until_owner_mail(sched: &mut Scheduler, owner: &Pid) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         sched.run_one();
@@ -121,10 +121,6 @@ fn pump_until_owner_mail(sched: &mut Scheduler, owner: &erly_symbols::Pid) {
         // spinner re-enters run_one on the next pass.
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-}
-
-fn term_pid(owner: &erly_symbols::Pid) -> dreamvm_term::Pid {
-    dreamvm_term::Pid::new(owner.clone())
 }
 
 fn byte_list_to_vec(term: &Term) -> Vec<u8> {
@@ -165,8 +161,10 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_a").expect("atom"));
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
-    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    reg.arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    let id = reg
+        .register(owner.clone(), socket_term, SocketKind::Tcp)
+        .expect("VM-local owner must register");
+    reg.arm(id, ActiveMode::Once, owner.clone(), Some(rx));
     tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
 
     // A trivial worker keeps run() slotting so the drain runs.
@@ -225,8 +223,10 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_b").expect("atom"));
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
-    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    reg.arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    let id = reg
+        .register(owner.clone(), socket_term, SocketKind::Tcp)
+        .expect("VM-local owner must register");
+    reg.arm(id, ActiveMode::Once, owner.clone(), Some(rx));
     tx.send(SocketMessage::Data(b"a".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"b".to_vec())).unwrap();
 
@@ -266,8 +266,10 @@ fn active_multi_emits_passive_after_n_messages() {
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_c").expect("atom"));
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
-    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    reg.arm(id, ActiveMode::Multi(2), term_pid(&owner), Some(rx));
+    let id = reg
+        .register(owner.clone(), socket_term, SocketKind::Tcp)
+        .expect("VM-local owner must register");
+    reg.arm(id, ActiveMode::Multi(2), owner.clone(), Some(rx));
     tx.send(SocketMessage::Data(b"1".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"2".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"3".to_vec())).unwrap();
@@ -316,8 +318,10 @@ fn closed_delivered_as_tcp_closed_tuple() {
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_d").expect("atom"));
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
-    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    reg.arm(id, ActiveMode::True, term_pid(&owner), Some(rx));
+    let id = reg
+        .register(owner.clone(), socket_term, SocketKind::Tcp)
+        .expect("VM-local owner must register");
+    reg.arm(id, ActiveMode::True, owner.clone(), Some(rx));
     tx.send(SocketMessage::Closed).unwrap();
 
     let atom_table = AtomTable::default();
@@ -362,8 +366,10 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_e").expect("atom"));
     let (tx, rx) = channel();
     let reg = sched.socket_delivery_registry();
-    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Ssl);
-    reg.arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    let id = reg
+        .register(owner.clone(), socket_term, SocketKind::Ssl)
+        .expect("VM-local owner must register");
+    reg.arm(id, ActiveMode::Once, owner.clone(), Some(rx));
     tx.send(SocketMessage::Data(b"tls".to_vec())).unwrap();
 
     let atom_table = AtomTable::default();
@@ -690,7 +696,7 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
     let exit_msg = exit_msg.expect("trapping owner must receive {'EXIT', Port, normal}");
     if let ReprView::Tuple(e) = exit_msg.view() {
         assert!(
-            matches!(e[1].view(), ReprView::Port(p) if *p.inner() == port),
+            matches!(e[1].view(), ReprView::Port(p) if p == &port),
             "element 1 must be the dying Port, got {:?}",
             e[1]
         );
@@ -704,7 +710,7 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
     // The terminated port must be removed from the table (OTP terminates the
     // port on EOF; it does not linger).
     assert!(
-        !sched.port_table_mut().port_erl_ids().any(|id| id == port),
+        !sched.port_table_mut().port_ids().any(|id| id == port),
         "the EOF'd port must be removed from the port table"
     );
     assert_eq!(

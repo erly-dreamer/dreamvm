@@ -5,14 +5,14 @@
 //! order and wakes an idle scheduler after a successful enqueue. The scheduler
 //! drains each value while it owns the process table.
 //!
-//! Effects use canonical `erly_symbols` identities and detached DREAM terms.
-//! Conversion therefore happens next to the native caller, before an effect
+//! Effects retain DREAM identity provenance and carry detached DREAM terms.
+//! Canonical identities are imported at the native boundary before an effect
 //! becomes visible to the scheduler.
 
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
-use dreamvm_term::{NodeIdentityReservation, OffHeapTerm, VmIdentityDomain};
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
+use erly_symbols::{Atom, NodeName};
 
 use crate::LiveNodeIdentity;
 
@@ -51,7 +51,7 @@ impl HostOpSender {
         live_node: LiveNodeIdentity,
     ) -> Self {
         assert!(
-            live_node.domain().same_vm(reply_scope.domain()),
+            reply_scope.belongs_to(live_node.domain()),
             "host live-node and reply capabilities must share one VM identity"
         );
         Self {
@@ -62,40 +62,16 @@ impl HostOpSender {
         }
     }
 
-    /// Wrap a channel for a synchronous driver that never parks.
+    /// Wrap a channel and explicit VM domain for a synchronous driver that
+    /// never parks.
     ///
     /// Background schedulers must use [`Self::new`] so work queued after an
     /// idle transition cannot wait for a polling backstop.
-    pub fn without_wake(tx: std::sync::mpsc::Sender<HostOp>) -> Self {
-        let identity_domain = VmIdentityDomain::new();
-        Self {
-            tx,
-            notify: None,
-            reply_scope: ReplyScope::from_domain(identity_domain.clone()),
-            live_node: LiveNodeIdentity::from_domain(identity_domain),
-        }
-    }
-
-    /// Wrap a channel for a synchronous driver with an explicit node name.
-    ///
-    /// The isolated adapter selects and retains a collision-free creation for
-    /// that node. A real scheduler must instead share its existing VM identity
-    /// domain through [`Self::new`].
-    ///
-    /// Background schedulers must use [`Self::new`] so work queued after an
-    /// idle transition cannot wait for a polling backstop.
-    pub fn without_wake_on_node(tx: std::sync::mpsc::Sender<HostOp>, live_node: NodeName) -> Self {
-        let identity_domain = VmIdentityDomain::new();
-        let incarnation = identity_domain
-            .begin_distribution_incarnation()
-            .expect("a fresh synchronous-driver domain accepts one incarnation");
-        let mut reservation = NodeIdentityReservation::select(live_node, 0);
-        identity_domain
-            .activate_distribution(&incarnation, &mut reservation)
-            .expect("the selected synchronous-driver identity remains reserved");
-        // The synchronous test/driver adapter has no restart owner. Dropping
-        // its token deliberately leaves the selected identity fail-closed.
-        drop(incarnation);
+    #[doc(hidden)]
+    pub fn without_wake_in_domain(
+        tx: std::sync::mpsc::Sender<HostOp>,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
         Self {
             tx,
             notify: None,
@@ -114,6 +90,12 @@ impl HostOpSender {
     #[doc(hidden)]
     pub fn live_node(&self) -> NodeName {
         self.live_node.name()
+    }
+
+    /// Borrow the VM identity which owns effects sent through this lane.
+    #[doc(hidden)]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        self.live_node.domain()
     }
 
     /// Queue one effect and wake the scheduler when the queue accepted it.
@@ -558,6 +540,21 @@ pub enum HostOp {
         msg: OffHeapTerm,
     },
 
+    /// Fire-and-forget send from an off-VM [`EvalHandle`](crate::EvalHandle).
+    ///
+    /// Unlike [`Self::Send`], the caller is a synthetic wire identity and is
+    /// deliberately not resident in the process table. Keeping this operation
+    /// distinct prevents the scheduler from weakening the resident-host
+    /// authority required by ordinary native process sends.
+    OffVmSend {
+        /// Synthetic caller retained as the distribution `From` identity.
+        from: Pid,
+        /// Where the message goes.
+        dest: SendDest,
+        /// The already-DREAM-converted message term.
+        msg: OffHeapTerm,
+    },
+
     /// Ask the VM for its live process using the most memory.
     ///
     /// The result is delivered to `requester` as `{Tag, {Pid, Bytes}}`, or
@@ -762,6 +759,12 @@ pub enum HostOp {
     /// Reply to an inbound `SPAWN_REQUEST` (erpc), routed onto the scheduler's
     /// pending distributed spawn-reply queue.
     SpawnReply {
+        /// The distribution connection that carried the request.
+        ///
+        /// This is transport authority, independent of the semantic requester
+        /// pid. Replies must return on this peer even when the request names a
+        /// pid from another node.
+        peer_node: NodeName,
         /// The request ref the reply correlates to.
         request_ref: Ref,
         /// The pid that issued the `spawn_request`: OTP's

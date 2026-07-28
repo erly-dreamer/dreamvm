@@ -95,7 +95,7 @@ fn build_fiber_sched_with_sender() -> (Scheduler, DreamModule, DreamModule) {
 
 /// Spawn the CPU-bound `fairness_balanced:spin/1` sibling so the run queue stays
 /// non-empty and `resume_completed_traps` keeps polling the fiber's trap.
-fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> erly_symbols::Pid {
+fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> dreamvm_term::Pid {
     let spin = sched.atom_table().intern("spin").expect("intern spin");
     sched.spawn(
         sibling.clone(),
@@ -543,10 +543,7 @@ fn in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail() {
         sender_mod,
         EntryPoint {
             function: send_msg,
-            args: vec![
-                Term::pid(dreamvm_term::Pid::new(fiber_pid.clone())),
-                atom(b"first"),
-            ],
+            args: vec![Term::pid(fiber_pid.clone()), atom(b"first")],
         },
         SpawnOpts::default(),
     );
@@ -744,7 +741,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
     let coroutine = TestCoroutine::new(move |yielder, ()| -> FiberOutcome {
         let _ = channel::take_resume();
         channel::record_desire(Desire::MailboxRefs {
-            refs: vec![dreamvm_term::Ref::new(watched_for_body.clone())],
+            refs: vec![dreamvm_term::Ref::external(watched_for_body.clone())],
             deadline_ms: None,
         });
         yielder.suspend(());
@@ -814,7 +811,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
     // A reply carrying the watched ref at the fixed OTP reply position (element 0
     // of a 2-tuple): {Ref, payload}.
     let reply = Term::tuple(vec![
-        Term::reference(dreamvm_term::Ref::new(watched.clone())),
+        Term::reference(dreamvm_term::Ref::external(watched.clone())),
         atom(b"pong"),
     ]);
     assert!(
@@ -842,7 +839,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
         panic!("fiber reply must be the bare {{Ref, pong}} tuple; got {val:?}");
     };
     assert!(
-        e.len() == 2 && matches!(e[0].view(), ReprView::Ref(r) if r.inner() == &watched),
+        e.len() == 2 && matches!(e[0].view(), ReprView::Ref(r) if r.to_erly() == watched),
         "fiber reply must carry the watched ref at element 0 (bare, unwrapped); got {val:?}"
     );
     let events = sched

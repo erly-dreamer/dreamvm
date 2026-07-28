@@ -35,10 +35,12 @@ use dreamvm_node_substrate::{
     DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SubstrateError,
 };
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, GenServer, GenServerError, SysReply, SystemMessage};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::Atom;
+#[cfg(test)]
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Handle;
 
 use dreamvm_sched::Scheduler;
@@ -84,7 +86,7 @@ pub use erly_genserver_core::{CastReply, InfoReply};
 /// ```
 pub struct ServiceContext<'a> {
     host_op_tx: &'a HostOpSender,
-    service_pid: &'a ErlPid,
+    service_pid: &'a dreamvm_term::Pid,
     _callback_scope: PhantomData<Rc<()>>,
 }
 
@@ -109,7 +111,7 @@ impl<'a> ServiceContext<'a> {
     }
 
     /// This service's BEAM pid.
-    pub fn self_pid(&self) -> &ErlPid {
+    pub fn self_pid(&self) -> &dreamvm_term::Pid {
         self.service_pid
     }
 
@@ -154,7 +156,10 @@ impl<'a> ServiceContext<'a> {
     /// Returns [`ProcessEffectError::RemoteUnsupported`] when an unnamed VM
     /// has no distribution carrier, or [`ProcessEffectError::VmStopped`] when
     /// the VM closes its effect lane.
-    pub fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
+    pub fn monitor(
+        &mut self,
+        target: dreamvm_term::Pid,
+    ) -> Result<ProcessMonitor, ProcessEffectError> {
         if !crate::gen_server_host::callback_can_route_pid(
             self.host_op_tx,
             self.service_pid,
@@ -162,7 +167,7 @@ impl<'a> ServiceContext<'a> {
         ) {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
-        let reference = crate::process_tier::fresh_process_ref(self.service_pid.node());
+        let reference = crate::process_tier::fresh_process_ref(self.host_op_tx.identity_domain());
         self.host_op_tx
             .send(HostOp::Monitor {
                 from: self.service_pid.clone(),
@@ -201,7 +206,7 @@ impl<'a> ServiceContext<'a> {
         destination: impl IntoDest,
         delay: Duration,
         message: impl Encode,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         self.arm_timer(destination, delay, message, true)
     }
 
@@ -211,7 +216,7 @@ impl<'a> ServiceContext<'a> {
         destination: impl IntoDest,
         delay: Duration,
         message: impl Encode,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         self.arm_timer(destination, delay, message, false)
     }
 
@@ -219,10 +224,7 @@ impl<'a> ServiceContext<'a> {
     ///
     /// Cancellation is idempotent and enqueue-only. It does not wait for the
     /// scheduler to report whether the timer remained active.
-    pub fn cancel_timer(&mut self, timer: &ErlRef) -> Result<(), ProcessEffectError> {
-        if timer.node() != self.service_pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
+    pub fn cancel_timer(&mut self, timer: &DreamRef) -> Result<(), ProcessEffectError> {
         self.host_op_tx
             .send(HostOp::CancelNativeTimer {
                 ref_: timer.clone(),
@@ -237,13 +239,13 @@ impl<'a> ServiceContext<'a> {
         delay: Duration,
         message: impl Encode,
         wrapped: bool,
-    ) -> Result<ErlRef, ProcessEffectError> {
+    ) -> Result<DreamRef, ProcessEffectError> {
         let destination = crate::process_tier::timer_dest_to_term(
-            self.service_pid,
+            self.host_op_tx.identity_domain(),
             &self.host_op_tx.live_node(),
             destination,
         )?;
-        let reference = crate::process_tier::fresh_process_ref(self.service_pid.node());
+        let reference = crate::process_tier::fresh_process_ref(self.host_op_tx.identity_domain());
         self.host_op_tx
             .send(HostOp::ArmNativeTimer {
                 ref_: reference.clone(),
@@ -424,7 +426,7 @@ struct TypedReplyRouter {
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    service_pid: Option<ErlPid>,
+    service_pid: Option<dreamvm_term::Pid>,
     /// Kept by the service state and its short-lived reply contexts. Deferred
     /// tasks hold only receivers, so dropping the service closes the channel
     /// and cancels every outstanding reply future even on a borrowed runtime.
@@ -486,7 +488,7 @@ struct TypedReplySink {
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    service_pid: ErlPid,
+    service_pid: dreamvm_term::Pid,
     reply_to: ReplyTo,
 }
 
@@ -496,7 +498,7 @@ impl TypedReplySink {
             self.host_op_tx,
             self.pid_gen,
             self.atom_table,
-            self.service_pid,
+            self.service_pid.to_erly(),
         );
         let _ = tx.reply_term(self.reply_to, reply);
     }
@@ -904,14 +906,14 @@ struct TypedDriver<T>(PhantomData<T>);
 impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     type State = TypedState<T>;
 
-    fn bind_pid(state: &mut Self::State, pid: &ErlPid) {
+    fn bind_pid(state: &mut Self::State, pid: &DreamPid) {
         state.reply_router.service_pid = Some(pid.clone());
     }
 
     fn started(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
-        pid: &ErlPid,
+        pid: &DreamPid,
         state: Self::State,
     ) -> Served<Self::State> {
         let TypedState {
@@ -928,7 +930,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     fn run_continue(
         _tx: &mut DreamSubstrateTx,
         _timer: &mut ReceiveTimeout,
-        _pid: &ErlPid,
+        _pid: &DreamPid,
         state: Self::State,
         _cont: EtfTerm,
     ) -> ContinueControl<Self::State> {
@@ -938,7 +940,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     fn serve_one(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
-        pid: &ErlPid,
+        pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
         term: DreamTerm,
@@ -953,7 +955,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
 
     fn stop_continue(
         _tx: &mut DreamSubstrateTx,
-        _pid: &ErlPid,
+        _pid: &DreamPid,
         _reason: EtfTerm,
         _state: Self::State,
     ) {
@@ -962,7 +964,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
 
     fn terminate_from_vm_exit(
         _tx: &mut DreamSubstrateTx,
-        _pid: &ErlPid,
+        _pid: &DreamPid,
         _atom_table: &AtomTable,
         reason: DreamTerm,
         state: Self::State,
@@ -973,7 +975,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
             .terminate(OwnedTerm::from_raw(&reason), &mut context);
     }
 
-    fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &ErlPid, state: Self::State) {
+    fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &DreamPid, state: Self::State) {
         let mut context = ServiceContext::new(&state.reply_router);
         state.service.terminate(
             OwnedTerm::encode_owned(Atom::known("shutdown")),
@@ -1012,7 +1014,7 @@ pub fn spawn_typed_gen_server<T: TypedGenServer>(
     name: Atom,
     service: T,
     runtime: &Handle,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
+) -> Result<DreamPid, GenServerError<SubstrateError>> {
     let state = TypedState {
         service,
         reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
@@ -1031,7 +1033,7 @@ pub(crate) fn spawn_typed_gen_server_with_init<T, F>(
     runtime: &Handle,
     pending_work_limits: dreamvm_process::PendingWorkLimits,
     init: F,
-) -> Result<ErlPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
+) -> Result<DreamPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
 where
     T: TypedGenServer,
     F: FnOnce() -> Result<T, dreamvm_term::OffHeapTerm>,
@@ -1094,7 +1096,7 @@ pub(crate) fn spawn_hibernating_typed_gen_server_with_init<T, F>(
     hibernate_after: HibernateAfter,
     pending_work_limits: dreamvm_process::PendingWorkLimits,
     init: F,
-) -> Result<ErlPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
+) -> Result<DreamPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
 where
     T: TypedHibernate,
     F: FnOnce() -> Result<T, dreamvm_term::OffHeapTerm>,
@@ -1173,7 +1175,7 @@ pub fn spawn_registered_typed_gen_server<T, I, E, F>(
     init_args: OffHeapTerm,
     runtime: &Handle,
     constructor: F,
-) -> Result<ErlPid, crate::native_spawn_host::NativeChildStartError>
+) -> Result<DreamPid, crate::native_spawn_host::NativeChildStartError>
 where
     T: TypedGenServer,
     I: Decode,
@@ -1355,7 +1357,7 @@ fn classify_typed(term: DreamTerm) -> TypedInbound {
 fn serve_typed<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
-    pid: &ErlPid,
+    pid: &DreamPid,
     state: TypedState<T>,
     term: DreamTerm,
 ) -> Served<TypedState<T>> {
@@ -1420,7 +1422,7 @@ fn serve_typed<T: TypedGenServer>(
 fn apply_call_dispatch<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
-    pid: &ErlPid,
+    pid: &DreamPid,
     reply_router: TypedReplyRouter,
     dispatch: TypedCallDispatch<T>,
 ) -> Served<TypedState<T>> {
@@ -1482,7 +1484,7 @@ fn apply_call_dispatch<T: TypedGenServer>(
 fn apply_action<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
-    pid: &ErlPid,
+    pid: &DreamPid,
     reply_router: TypedReplyRouter,
     service: T,
     action: TypedAction,
@@ -1529,14 +1531,28 @@ mod context_tests {
         let (tx, rx) = mpsc::channel();
         let (lifetime, _lifetime_rx) = tokio::sync::watch::channel(());
         let pid = ErlPid::new(atom(node), 7, 0, 0);
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let incarnation = identity_domain
+            .begin_distribution_incarnation()
+            .expect("begin typed callback test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::select(
+            erly_symbols::NodeName::parse(node).expect("valid node name"),
+            0,
+        );
+        identity_domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate typed callback test identity");
+        drop(incarnation);
+        let host_op_tx = HostOpSender::without_wake_in_domain(tx, identity_domain);
+        let pid = host_op_tx
+            .identity_domain()
+            .classify_pid(pid, None)
+            .expect("callback pid belongs to its host-op domain");
         (
             TypedReplyRouter {
                 runtime: Handle::current(),
-                host_op_tx: HostOpSender::without_wake_on_node(
-                    tx,
-                    erly_symbols::NodeName::parse(node).expect("valid node name"),
-                ),
-                pid_gen: Arc::new(PidGenerator::new(atom(node))),
+                host_op_tx,
+                pid_gen: Arc::new(PidGenerator::new()),
                 atom_table: Arc::new(AtomTable::new(1_024)),
                 service_pid: Some(pid),
                 lifetime,
@@ -1549,9 +1565,12 @@ mod context_tests {
     async fn monitor_and_demonitor_queue_without_acknowledgement() {
         let (router, rx) = router_on("callback@host");
         let mut context = ServiceContext::new(&router);
-        let monitor = context
-            .monitor(ErlPid::new(atom("callback@host"), 9, 0, 0))
-            .expect("monitor queues");
+        let target = router
+            .host_op_tx
+            .identity_domain()
+            .mint_pid(9, 0)
+            .expect("valid local target");
+        let monitor = context.monitor(target).expect("monitor queues");
         context.demonitor(&monitor).expect("demonitor queues");
 
         assert!(matches!(
@@ -1575,7 +1594,12 @@ mod context_tests {
         let mut context = ServiceContext::new(&router);
 
         assert_eq!(
-            context.monitor(ErlPid::new(atom("peer@host"), 1, 0, 0)),
+            context.monitor(dreamvm_term::Pid::external(ErlPid::new(
+                atom("peer@host"),
+                1,
+                0,
+                0,
+            ))),
             Err(ProcessEffectError::RemoteUnsupported)
         );
         assert!(rx.try_recv().is_err(), "rejected monitor must not queue");
@@ -1585,9 +1609,9 @@ mod context_tests {
     async fn demonitor_queues_a_foreign_handle_for_idempotent_local_cleanup() {
         let (router, rx) = router_on("nonode@nohost");
         let mut context = ServiceContext::new(&router);
-        let foreign = ProcessMonitor::new(
+        let foreign = ProcessMonitor::new(DreamRef::external(
             ErlRef::new(atom("other@host"), 0, &[1, 0, 0]).expect("valid foreign ref"),
-        );
+        ));
 
         context.demonitor(&foreign).expect("demonitor queues");
         assert!(matches!(

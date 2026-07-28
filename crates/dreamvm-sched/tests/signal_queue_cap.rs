@@ -35,7 +35,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -99,7 +99,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
 /// A distinct `Pid` from the nonode@nohost node, for use as a signal sender.
 fn sender_pid(n: u32) -> dreamvm_term::Pid {
     let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-    dreamvm_term::Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    dreamvm_term::Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
 }
 
 fn make_scheduler() -> Scheduler {
@@ -110,7 +110,7 @@ fn make_scheduler() -> Scheduler {
 
 /// Spawn a parked receive-any process and return its pid. After this call the
 /// process status is `Waiting` (it ran one slot, found no message, parked).
-fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
     let (module, func_idx) = receive_any_module(sched.atom_table());
     let pid = sched.spawn(
         module,
@@ -132,7 +132,7 @@ fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
 /// `Link` is the simplest signal that is unconditionally retained until drained
 /// (it always inserts into the links set; nothing discards it on subscription
 /// state), so it cleanly grows the in-transit queue.
-fn flood_link_signals(sched: &mut Scheduler, pid: &erly_symbols::Pid, count: u32) {
+fn flood_link_signals(sched: &mut Scheduler, pid: &DreamPid, count: u32) {
     let proc = sched
         .process_table_mut()
         .get_mut(pid)

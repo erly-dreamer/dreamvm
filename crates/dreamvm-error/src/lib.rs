@@ -752,11 +752,11 @@ pub enum MailboxAwaitCleanup {
 #[doc(hidden)]
 pub struct MailboxAwaitMonitorCleanup {
     /// Optional reply alias registered for the caller.
-    pub alias: Option<erly_symbols::Ref>,
+    pub alias: Option<dreamvm_term::Ref>,
     /// Monitor reference to remove with flush semantics.
-    pub monitor: erly_symbols::Ref,
+    pub monitor: dreamvm_term::Ref,
     /// Process monitored by `monitor`.
-    pub target: erly_symbols::Pid,
+    pub target: dreamvm_term::Pid,
 }
 
 /// Why a native mailbox continuation resumed.
@@ -816,16 +816,13 @@ impl MailboxAwait {
 
     /// Build the await used by `dreamvm_native:get_state`.
     pub fn get_state(
-        alias: erly_symbols::Ref,
-        monitor: erly_symbols::Ref,
-        target: erly_symbols::Pid,
+        alias: dreamvm_term::Ref,
+        monitor: dreamvm_term::Ref,
+        target: dreamvm_term::Pid,
         deadline_ms: Option<u64>,
     ) -> Self {
         Self {
-            refs: smallvec::smallvec![
-                dreamvm_term::Ref::new(alias.clone()),
-                dreamvm_term::Ref::new(monitor.clone()),
-            ],
+            refs: smallvec::smallvec![alias.clone(), monitor.clone()],
             deadline_ms,
             result: MailboxAwaitResult::GetState,
             cleanup: MailboxAwaitCleanup::Monitor(Box::new(MailboxAwaitMonitorCleanup {
@@ -867,9 +864,9 @@ impl MailboxAwait {
     /// local plain-reference `$gen_call` form passes `None`.
     pub fn with_monitor_cleanup(
         mut self,
-        monitor: erly_symbols::Ref,
-        target: erly_symbols::Pid,
-        alias: Option<erly_symbols::Ref>,
+        monitor: dreamvm_term::Ref,
+        target: dreamvm_term::Pid,
+        alias: Option<dreamvm_term::Ref>,
     ) -> Self {
         self.cleanup = MailboxAwaitCleanup::Monitor(Box::new(MailboxAwaitMonitorCleanup {
             alias,

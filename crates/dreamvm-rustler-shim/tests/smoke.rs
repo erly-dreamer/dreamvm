@@ -409,7 +409,7 @@ fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot() {
     use dreamvm_error::NativeOutcome;
 
     let node = erly_symbols::Atom::known("nonode@nohost");
-    let reference = dreamvm_term::Term::reference(dreamvm_term::Ref::new(
+    let reference = dreamvm_term::Term::reference(dreamvm_term::Ref::external(
         erly_symbols::Ref::new(node, 0, &[7, 8, 9]).expect("valid test reference"),
     ));
     let payload = dreamvm_term::Term::binary(vec![1, 2, 3, 4]);
@@ -429,7 +429,7 @@ fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot() {
         dreamvm_term::Term::int(42),
         dreamvm_term::Term::int(0),
         dreamvm_term::Term::binary(vec![]),
-        dreamvm_term::Term::reference(dreamvm_term::Ref::new(
+        dreamvm_term::Term::reference(dreamvm_term::Ref::external(
             erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[1])
                 .expect("valid test reference"),
         )),
@@ -626,10 +626,10 @@ fn normal_scheduler_query_tracks_only_attributed_generated_dispatch_and_cleans_u
 
     let node = erly_symbols::Atom::known("nonode@nohost");
     let pid = erly_symbols::Pid::new(node, 1, 0, 0);
-    let attributed_pid = dreamvm_term::Pid::new(pid.clone());
+    let attributed_pid = dreamvm_term::Pid::external(pid.clone());
     let mut process = Process;
     let mut ctx = ();
-    let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, pid);
+    let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, attributed_pid.clone());
 
     let NativeOutcome::Return(off_slot) = scheduler_thread_normal_shim(&mut env, &[]) else {
         panic!("direct normal query returns synchronously");
@@ -679,14 +679,13 @@ async fn dirty_scheduler_query_is_false_off_slot_and_true_on_both_workers() {
         |value| matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false")
     ));
 
-    let node = erly_symbols::Atom::known("nonode@nohost");
     let atom_table = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
     let exports = std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new());
     let mut table = dreamvm_bif_erlang::BifTable::new();
     table.bind_rustler_dirty_vm(
         std::sync::Arc::clone(&atom_table),
         std::sync::Arc::clone(&exports),
-        node,
+        dreamvm_term::VmIdentityDomain::new(),
     );
     for function in ["scheduler_thread_dirty_cpu", "scheduler_thread_dirty_io"] {
         let bif = table
@@ -747,7 +746,7 @@ async fn dirty_vm_admission_is_bound_exactly_and_direct_calls_stay_unbound() {
     first.bind_rustler_dirty_vm(
         std::sync::Arc::clone(&closed_atoms),
         first_exports,
-        erly_symbols::Atom::known("first@localhost"),
+        dreamvm_term::VmIdentityDomain::new(),
     );
     let NativeOutcome::Trap(first_completion) = first.dispatch(bif, std::slice::from_ref(&input))
     else {
@@ -764,7 +763,7 @@ async fn dirty_vm_admission_is_bound_exactly_and_direct_calls_stay_unbound() {
     second.bind_rustler_dirty_vm(
         std::sync::Arc::clone(&second_atoms),
         second_exports,
-        erly_symbols::Atom::known("second@localhost"),
+        dreamvm_term::VmIdentityDomain::new(),
     );
 
     let mut references = Vec::new();
@@ -794,23 +793,26 @@ async fn dirty_vm_admission_is_bound_exactly_and_direct_calls_stay_unbound() {
 }
 
 struct SmokeDirtyProcessQueries {
-    local_node: erly_symbols::Atom,
+    identity_domain: dreamvm_term::VmIdentityDomain,
 }
 
 impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries for SmokeDirtyProcessQueries {
     fn canonical_local_pid(
         &self,
-        pid: &erly_symbols::Pid,
+        pid: &dreamvm_term::Pid,
     ) -> Result<
-        Option<erly_symbols::Pid>,
+        Option<dreamvm_term::Pid>,
         dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError,
     > {
-        Ok((pid.node() == &self.local_node).then(|| pid.clone()))
+        Ok(pid
+            .local_parts(&self.identity_domain)
+            .is_some()
+            .then(|| pid.clone()))
     }
 
     fn is_process_alive(
         &self,
-        _pid: &erly_symbols::Pid,
+        _pid: &dreamvm_term::Pid,
     ) -> Result<bool, dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError> {
         Ok(true)
     }
@@ -819,7 +821,7 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries for SmokeD
         &self,
         _name: &erly_symbols::Atom,
     ) -> Result<
-        Option<erly_symbols::Pid>,
+        Option<dreamvm_term::Pid>,
         dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueryError,
     > {
         Ok(None)
@@ -828,7 +830,7 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries for SmokeD
 
 fn dirty_resource_capability(
     domain: &std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
-    local_node: &erly_symbols::Atom,
+    identity_domain: dreamvm_term::VmIdentityDomain,
 ) -> dreamvm_resources::LoadedResourceCallCapability {
     let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
         "Elixir.Shim.Smoke",
@@ -854,23 +856,23 @@ fn dirty_resource_capability(
     dreamvm_resources::LoadedResourceCallCapability::new(
         "Elixir.Shim.Smoke",
         resources,
-        local_node.clone(),
+        identity_domain,
     )
 }
 
-fn dirty_resource_table(local_node: &erly_symbols::Atom) -> dreamvm_bif_erlang::BifTable {
+fn dirty_resource_table(
+    _local_node: &erly_symbols::Atom,
+    identity_domain: dreamvm_term::VmIdentityDomain,
+) -> dreamvm_bif_erlang::BifTable {
     let mut table = dreamvm_bif_erlang::BifTable::new();
     table.bind_rustler_dirty_vm(
         std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
         std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
-        local_node.clone(),
+        identity_domain.clone(),
     );
-    table.bind_rustler_dirty_process_queries(
-        std::sync::Arc::new(SmokeDirtyProcessQueries {
-            local_node: local_node.clone(),
-        }),
-        dreamvm_bif_traits::LocalPidDomain::new(),
-    );
+    table.bind_rustler_dirty_process_queries(std::sync::Arc::new(SmokeDirtyProcessQueries {
+        identity_domain,
+    }));
     table
 }
 
@@ -889,10 +891,13 @@ async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
 
     DIRTY_RESOURCE_IDENTITY_DROPS.store(0, Ordering::SeqCst);
     let local_node = erly_symbols::Atom::known("dirty-resource@localhost");
-    let caller = erly_symbols::Pid::new(local_node.clone(), 17, 0, 0);
     let domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
-    let capability = dirty_resource_capability(&domain, &local_node);
-    let table = dirty_resource_table(&local_node);
+    let identity_domain = dreamvm_term::VmIdentityDomain::new();
+    let caller = identity_domain
+        .mint_pid(17, 0)
+        .expect("dirty resource caller pid");
+    let capability = dirty_resource_capability(&domain, identity_domain.clone());
+    let table = dirty_resource_table(&local_node, identity_domain);
 
     let constructor = table
         .lookup("Elixir.Shim.Smoke", "dirty_resource_new", 1)
@@ -992,13 +997,16 @@ async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dirty_resources_retain_old_generation_and_reject_replacement_or_foreign_vm() {
     let local_node = erly_symbols::Atom::known("dirty-generation@localhost");
-    let caller = erly_symbols::Pid::new(local_node.clone(), 23, 0, 0);
     let domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
-    let old = dirty_resource_capability(&domain, &local_node);
+    let identity_domain = dreamvm_term::VmIdentityDomain::new();
+    let caller = identity_domain
+        .mint_pid(23, 0)
+        .expect("dirty resource caller pid");
+    let old = dirty_resource_capability(&domain, identity_domain.clone());
     old.resources()
         .open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
         .unwrap();
-    let table = dirty_resource_table(&local_node);
+    let table = dirty_resource_table(&local_node, identity_domain.clone());
     let constructor = table
         .lookup("Elixir.Shim.Smoke", "dirty_resource_new", 1)
         .unwrap();
@@ -1015,7 +1023,7 @@ async fn dirty_resources_retain_old_generation_and_reject_replacement_or_foreign
     .unwrap();
 
     old.resources().unlink_resource_types();
-    let replacement = dirty_resource_capability(&domain, &local_node);
+    let replacement = dirty_resource_capability(&domain, identity_domain);
     replacement
         .resources()
         .open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
@@ -1049,7 +1057,7 @@ async fn dirty_resources_retain_old_generation_and_reject_replacement_or_foreign
     );
 
     let foreign_domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
-    let foreign = dirty_resource_capability(&foreign_domain, &local_node);
+    let foreign = dirty_resource_capability(&foreign_domain, dreamvm_term::VmIdentityDomain::new());
     let foreign_error = complete_dirty_resource(table.dispatch_for_process_with_loaded_resource(
         reader,
         std::slice::from_ref(&resource),
@@ -1077,10 +1085,13 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
     DIRTY_RESOURCE_BODY_FINISHED.store(false, Ordering::Release);
 
     let local_node = erly_symbols::Atom::known("dirty-drop@localhost");
-    let caller = erly_symbols::Pid::new(local_node.clone(), 29, 0, 0);
     let domain = std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new());
-    let capability = dirty_resource_capability(&domain, &local_node);
-    let table = dirty_resource_table(&local_node);
+    let identity_domain = dreamvm_term::VmIdentityDomain::new();
+    let caller = identity_domain
+        .mint_pid(29, 0)
+        .expect("dirty resource caller pid");
+    let capability = dirty_resource_capability(&domain, identity_domain.clone());
+    let table = dirty_resource_table(&local_node, identity_domain);
     let constructor = table
         .lookup("Elixir.Shim.Smoke", "dirty_resource_new", 1)
         .unwrap();
@@ -1130,8 +1141,8 @@ async fn admitted_dirty_send_rejects_before_encoder_side_effects() {
     use dreamvm_error::NativeOutcome;
 
     DIRTY_SEND_ENCODER_RAN.store(false, std::sync::atomic::Ordering::SeqCst);
-    let local_node = erly_symbols::Atom::known("dirty-send@localhost");
-    let caller = erly_symbols::Pid::new(local_node.clone(), 7, 0, 0);
+    let identity_domain = dreamvm_term::VmIdentityDomain::new();
+    let caller = identity_domain.mint_pid(7, 0).expect("valid local caller");
     let mut table = dreamvm_bif_erlang::BifTable::new();
     let bif = table
         .lookup("Elixir.Shim.Smoke", "dirty_send_rejected", 1)
@@ -1139,13 +1150,12 @@ async fn admitted_dirty_send_rejects_before_encoder_side_effects() {
     table.bind_rustler_dirty_vm(
         std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
         std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
-        local_node.clone(),
+        identity_domain.clone(),
     );
-    table.bind_rustler_dirty_process_queries(
-        std::sync::Arc::new(SmokeDirtyProcessQueries { local_node }),
-        dreamvm_bif_traits::LocalPidDomain::new(),
-    );
-    let input = dreamvm_term::Term::pid(dreamvm_term::Pid::new(caller.clone()));
+    table.bind_rustler_dirty_process_queries(std::sync::Arc::new(SmokeDirtyProcessQueries {
+        identity_domain,
+    }));
+    let input = dreamvm_term::Term::pid(caller.clone());
 
     let NativeOutcome::Trap(completion) =
         table.dispatch_for_process(bif, std::slice::from_ref(&input), &caller)
@@ -1188,6 +1198,8 @@ async fn admitted_dirty_queries_route_across_scheduler_homes() {
     let target = schedulers[1]
         .process_table_mut()
         .spawn(SpawnOpts::default());
+    let caller_identity = caller.clone();
+    let target_identity = target.clone();
     let residency = schedulers[0].migration_override();
     residency.set(caller.clone(), 0);
     residency.set(target.clone(), 1);
@@ -1207,9 +1219,9 @@ async fn admitted_dirty_queries_route_across_scheduler_homes() {
     let bif = bifs
         .lookup("Elixir.Shim.Smoke", "dirty_cross_home_queries", 1)
         .expect("generated dirty cross-home probe is registered");
-    let input = dreamvm_term::Term::pid(dreamvm_term::Pid::new(target.clone()));
+    let input = dreamvm_term::Term::pid(target_identity.clone());
     let NativeOutcome::Trap(completion) =
-        bifs.dispatch_for_process(bif, std::slice::from_ref(&input), &caller)
+        bifs.dispatch_for_process(bif, std::slice::from_ref(&input), &caller_identity)
     else {
         panic!("an admitted dirty process-query probe must trap");
     };
@@ -1228,9 +1240,9 @@ async fn admitted_dirty_queries_route_across_scheduler_homes() {
     .expect("cross-home dirty query completes")
     .expect("query succeeds");
     let fields = returned.as_tuple().expect("query report tuple");
-    assert!(matches!(fields[0].view(), ReprView::Pid(pid) if pid.inner() == &caller));
+    assert!(matches!(fields[0].view(), ReprView::Pid(pid) if pid == &caller_identity));
     assert!(matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
-    assert!(matches!(fields[2].view(), ReprView::Pid(pid) if pid.inner() == &target));
+    assert!(matches!(fields[2].view(), ReprView::Pid(pid) if pid == &target_identity));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1256,6 +1268,8 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
     let target = schedulers[1]
         .process_table_mut()
         .spawn(SpawnOpts::default());
+    let caller_identity = caller.clone();
+    let target_identity = target.clone();
     let residency = schedulers[0].migration_override();
     residency.set(caller.clone(), 0);
     residency.set(target.clone(), 1);
@@ -1265,10 +1279,11 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
         .lookup("Elixir.Shim.Smoke", "dirty_cross_home_send", 2)
         .expect("generated dirty cross-home send probe is registered");
     let args = [
-        dreamvm_term::Term::pid(dreamvm_term::Pid::new(target.clone())),
+        dreamvm_term::Term::pid(target_identity),
         dreamvm_term::Term::int(73),
     ];
-    let NativeOutcome::Trap(completion) = bifs.dispatch_for_process(bif, &args, &caller) else {
+    let NativeOutcome::Trap(completion) = bifs.dispatch_for_process(bif, &args, &caller_identity)
+    else {
         panic!("an admitted dirty send must trap");
     };
     tokio::pin!(completion);
@@ -1324,13 +1339,15 @@ async fn admitted_dirty_body_finishes_but_send_rejects_after_caller_starts_exiti
     );
     let caller = scheduler.process_table_mut().spawn(SpawnOpts::default());
     let target = scheduler.process_table_mut().spawn(SpawnOpts::default());
+    let caller_identity = caller.clone();
+    let target_identity = target.clone();
     let bifs = scheduler.arc_environment().bifs.bif_table.clone();
     let bif = bifs
         .lookup("Elixir.Shim.Smoke", "dirty_send_after_release", 1)
         .expect("generated exiting-caller send probe is registered");
-    let input = dreamvm_term::Term::pid(dreamvm_term::Pid::new(target.clone()));
+    let input = dreamvm_term::Term::pid(target_identity);
     let NativeOutcome::Trap(completion) =
-        bifs.dispatch_for_process(bif, std::slice::from_ref(&input), &caller)
+        bifs.dispatch_for_process(bif, std::slice::from_ref(&input), &caller_identity)
     else {
         panic!("an admitted dirty send must trap");
     };
@@ -1415,11 +1432,7 @@ fn admitted_dirty_body_runs_after_its_unpolled_completion_is_dropped() {
         "missing-binding rejection must happen before the marked body has effects"
     );
 
-    table.bind_rustler_dirty_vm(
-        atom_table,
-        exports,
-        erly_symbols::Atom::known("nonode@nohost"),
-    );
+    table.bind_rustler_dirty_vm(atom_table, exports, dreamvm_term::VmIdentityDomain::new());
     dreamvm_resources::blocking_pool::set_current(std::sync::Arc::clone(&accounting));
     let NativeOutcome::Trap(completion) = table.dispatch(bif, &[]) else {
         panic!("admitted dirty body must return a trap");
@@ -1454,7 +1467,7 @@ async fn saturated_tokio_admission_rejects_rustler_dirty_work_before_effects() {
     table.bind_rustler_dirty_vm(
         std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
         std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
-        erly_symbols::Atom::known("nonode@nohost"),
+        dreamvm_term::VmIdentityDomain::new(),
     );
     let bif = table
         .lookup("Elixir.Shim.Smoke", "dirty_saturation_probe", 0)
@@ -1507,7 +1520,7 @@ async fn dropped_completion_holds_tokio_admission_until_dirty_body_finishes() {
     table.bind_rustler_dirty_vm(
         std::sync::Arc::new(dreamvm_atom_table::AtomTable::default()),
         std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new()),
-        erly_symbols::Atom::known("nonode@nohost"),
+        dreamvm_term::VmIdentityDomain::new(),
     );
     let bif = table
         .lookup("Elixir.Shim.Smoke", "dirty_hold_admission", 0)

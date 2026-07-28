@@ -145,7 +145,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// the full file_server_2 + file_io_server + erl_scan/erl_parse round-trip; a
 /// transient `Drained` is tolerated (processes parked in receive-wait) until a
 /// long consecutive run signals a true deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..500_000 {
         match sched.run_one() {

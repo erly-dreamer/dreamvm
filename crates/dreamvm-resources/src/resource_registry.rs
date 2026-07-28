@@ -30,7 +30,20 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use dreamvm_term::Pid;
+use dreamvm_term::{Pid, VmIdentityDomain};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LocalPidKey {
+    id: u32,
+    serial: u32,
+}
+
+impl LocalPidKey {
+    fn from_pid(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
+        let (id, serial) = pid.local_parts(domain)?;
+        Some(Self { id, serial })
+    }
+}
 
 /// Type-erased owner-down hook. Implemented for `ResourceInner<T>` where
 /// `T: OnOwnerDown` (in `resource.rs`, which can see the inner value). The
@@ -44,16 +57,16 @@ pub(crate) trait OwnerDownHook: Send + Sync {
 }
 
 /// Per-VM registry of owner-down-tracked resources, keyed by owning pid.
-#[derive(Default)]
 pub struct ResourceOwnerRegistry {
+    identity_domain: VmIdentityDomain,
     state: Mutex<RegistryState>,
 }
 
 #[derive(Default)]
 struct RegistryState {
-    by_owner: HashMap<Pid, HashMap<usize, Weak<dyn OwnerDownHook>>>,
-    owner_by_hook: HashMap<usize, Pid>,
-    leases: HashMap<Pid, Weak<OwnerLease>>,
+    by_owner: HashMap<LocalPidKey, HashMap<usize, Weak<dyn OwnerDownHook>>>,
+    owner_by_hook: HashMap<usize, LocalPidKey>,
+    leases: HashMap<LocalPidKey, Weak<OwnerLease>>,
 }
 
 struct OwnerLease {
@@ -61,32 +74,41 @@ struct OwnerLease {
 }
 
 impl ResourceOwnerRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
+    /// Create an empty registry in an established VM identity domain.
+    ///
+    /// The domain is mandatory because every owner capability must be minted
+    /// by the VM whose exit sweep drives this registry.
+    pub fn new(identity_domain: VmIdentityDomain) -> Self {
+        Self {
+            identity_domain,
+            state: Mutex::new(RegistryState::default()),
+        }
     }
 
-    fn owner(self: &Arc<Self>, owner: Pid) -> ResourceOwner {
+    fn owner(self: &Arc<Self>, owner: Pid) -> Result<ResourceOwner, ResourceOwnerError> {
+        let key = LocalPidKey::from_pid(&owner, &self.identity_domain)
+            .ok_or(ResourceOwnerError::ForeignOwner)?;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lease = state
             .leases
-            .get(&owner)
+            .get(&key)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
                 let lease = Arc::new(OwnerLease {
                     active: AtomicBool::new(true),
                 });
-                state.leases.insert(owner.clone(), Arc::downgrade(&lease));
+                state.leases.insert(key, Arc::downgrade(&lease));
                 lease
             });
-        ResourceOwner {
+        Ok(ResourceOwner {
             pid: owner,
+            key,
             registry: Arc::downgrade(self),
             lease,
-        }
+        })
     }
 
     /// Mint a process owner after the scheduler has proved that `owner` is
@@ -98,7 +120,10 @@ impl ResourceOwnerRegistry {
     /// owns the process table; minting after the exit sweep could otherwise
     /// create a fresh lease behind cleanup.
     #[doc(hidden)]
-    pub fn capture_live_process(self: &Arc<Self>, owner: Pid) -> ResourceOwner {
+    pub fn capture_live_process(
+        self: &Arc<Self>,
+        owner: Pid,
+    ) -> Result<ResourceOwner, ResourceOwnerError> {
         self.owner(owner)
     }
 
@@ -115,11 +140,11 @@ impl ResourceOwnerRegistry {
         if !owner.lease.active.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::OwnerExited);
         }
-        self.register_locked(&mut state, owner.pid.clone(), identity, hook);
+        self.register_locked(&mut state, owner.key, identity, hook);
         Ok(OwnerRegistration {
             registry: Arc::downgrade(self),
             identity,
-            owner: owner.pid.clone(),
+            owner: owner.key,
             lease: Arc::clone(&owner.lease),
         })
     }
@@ -127,7 +152,7 @@ impl ResourceOwnerRegistry {
     fn register_locked(
         &self,
         state: &mut RegistryState,
-        owner: Pid,
+        owner: LocalPidKey,
         identity: usize,
         hook: Weak<dyn OwnerDownHook>,
     ) {
@@ -135,7 +160,7 @@ impl ResourceOwnerRegistry {
         // object coercions. The stored Weak keeps that allocation's control
         // block alive, so the address cannot be reused before the entry leaves
         // the registry.
-        if let Some(previous_owner) = state.owner_by_hook.insert(identity, owner.clone()) {
+        if let Some(previous_owner) = state.owner_by_hook.insert(identity, owner) {
             let remove_previous_bucket =
                 state
                     .by_owner
@@ -173,7 +198,7 @@ impl ResourceOwnerRegistry {
         }
     }
 
-    fn remove_lease_if_last(&self, owner: &Pid, lease: &Arc<OwnerLease>) {
+    fn remove_lease_if_last(&self, owner: LocalPidKey, lease: &Arc<OwnerLease>) {
         let mut state = self
             .state
             .lock()
@@ -181,10 +206,10 @@ impl ResourceOwnerRegistry {
         if Arc::strong_count(lease) == 1
             && state
                 .leases
-                .get(owner)
+                .get(&owner)
                 .is_some_and(|stored| stored.ptr_eq(&Arc::downgrade(lease)))
         {
-            state.leases.remove(owner);
+            state.leases.remove(&owner);
         }
     }
 
@@ -196,14 +221,17 @@ impl ResourceOwnerRegistry {
     /// the fire idempotent per owner: a second exit-sweep pass for the same pid
     /// finds nothing.
     pub fn fire_owner_down(&self, owner: &Pid) -> usize {
+        let Some(key) = LocalPidKey::from_pid(owner, &self.identity_domain) else {
+            return 0;
+        };
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(lease) = state.leases.get(owner).and_then(Weak::upgrade) {
+        if let Some(lease) = state.leases.get(&key).and_then(Weak::upgrade) {
             lease.active.store(false, Ordering::Release);
         }
-        let Some(hooks) = state.by_owner.remove(owner) else {
+        let Some(hooks) = state.by_owner.remove(&key) else {
             return 0;
         };
         for identity in hooks.keys() {
@@ -279,6 +307,7 @@ impl ResourceOwnerRegistry {
 #[derive(Clone)]
 pub struct ResourceOwner {
     pid: Pid,
+    key: LocalPidKey,
     registry: Weak<ResourceOwnerRegistry>,
     lease: Arc<OwnerLease>,
 }
@@ -305,13 +334,13 @@ impl ResourceOwner {
                 .pid
                 .clone()
                 .ok_or(ResourceOwnerError::NoProcessContext)?;
-            Ok(context.registry.owner(pid))
+            context.registry.owner(pid)
         })
     }
 
-    /// Return the canonical pid represented by this capability.
-    pub fn pid(&self) -> &erly_symbols::Pid {
-        self.pid.inner()
+    /// Return the VM-bound pid represented by this capability.
+    pub fn pid(&self) -> Pid {
+        self.pid.clone()
     }
 
     pub(crate) fn registry(&self) -> Result<Arc<ResourceOwnerRegistry>, ResourceOwnerError> {
@@ -324,7 +353,7 @@ impl Drop for ResourceOwner {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        registry.remove_lease_if_last(&self.pid, &self.lease);
+        registry.remove_lease_if_last(self.key, &self.lease);
     }
 }
 
@@ -345,6 +374,8 @@ pub enum ResourceOwnerError {
     VmStopped,
     /// The owning process exited before the resource could be registered.
     OwnerExited,
+    /// The supplied pid was not minted by this registry's VM.
+    ForeignOwner,
 }
 
 impl fmt::Display for ResourceOwnerError {
@@ -353,6 +384,7 @@ impl fmt::Display for ResourceOwnerError {
             Self::NoProcessContext => write!(f, "no BEAM process is running in this context"),
             Self::VmStopped => write!(f, "the resource owner's VM has stopped"),
             Self::OwnerExited => write!(f, "the resource owner process has exited"),
+            Self::ForeignOwner => write!(f, "the resource owner belongs to another VM"),
         }
     }
 }
@@ -366,7 +398,7 @@ impl std::error::Error for ResourceOwnerError {}
 pub(crate) struct OwnerRegistration {
     registry: Weak<ResourceOwnerRegistry>,
     identity: usize,
-    owner: Pid,
+    owner: LocalPidKey,
     lease: Arc<OwnerLease>,
 }
 
@@ -378,13 +410,13 @@ impl OwnerRegistration {
     pub(crate) fn unregister(self) {
         if let Some(registry) = self.registry.upgrade() {
             registry.unregister(self.identity);
-            registry.remove_lease_if_last(&self.owner, &self.lease);
+            registry.remove_lease_if_last(self.owner, &self.lease);
         }
     }
 
     pub(crate) fn release_lease(self) {
         if let Some(registry) = self.registry.upgrade() {
-            registry.remove_lease_if_last(&self.owner, &self.lease);
+            registry.remove_lease_if_last(self.owner, &self.lease);
         }
     }
 }

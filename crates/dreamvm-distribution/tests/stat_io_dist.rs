@@ -105,7 +105,7 @@ async fn inbound_dist_send_feeds_statistics_io() {
     let payload = vec![b'y'; 1000];
     peer_conn
         .send(DistMessage::Send {
-            to: target_pid.clone(),
+            to: target_pid.to_erly(),
             message: EtfTerm::Binary(payload.clone()),
             trace_token: None,
         })

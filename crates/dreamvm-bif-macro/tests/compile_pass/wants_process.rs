@@ -22,7 +22,6 @@ use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_process::ProcessTable;
 use dreamvm_term::{Pid, Term};
-use erly_symbols::Atom;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -30,7 +29,13 @@ use std::sync::Arc;
 // ---------------------------------------------------------------------------
 
 /// Case 1: arity = 0, no Erlang args between caller and table.
-#[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "self",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
 fn bif_test_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> {
     Ok(Term::pid(caller.clone()))
 }
@@ -48,7 +53,13 @@ fn bif_test_echo(_caller: &Pid, val: u64, _table: &mut ProcessTable) -> Result<u
 }
 
 /// Case 3: arity = 3, three Erlang args (mirrors erlang:spawn/3 shape).
-#[bif(module = "erlang", name = "spawn", arity = 3, cost = 5, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "spawn",
+    arity = 3,
+    cost = 5,
+    wants_process = true
+)]
 fn bif_test_spawn(
     _caller: &Pid,
     _module: Term,
@@ -63,17 +74,13 @@ fn bif_test_spawn(
 // Call-site exercise
 // ---------------------------------------------------------------------------
 
-fn make_pid() -> Pid {
-    // Construct a minimal local Pid for testing.  erly_symbols::Pid::new
-    // requires a node Atom; `nonode@nohost` is the standard single-node name.
-    let node = Atom::from_utf8(b"nonode@nohost").expect("valid ASCII atom");
-    Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
-}
-
 fn main() {
     let _declaration: dreamvm_error::BifDeclaration = BIF_TEST_SELF_BIF;
     let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-    let caller = make_pid();
+    let caller = table
+        .identity_domain()
+        .mint_pid(1, 0)
+        .expect("valid local caller");
 
     // Case 1: self/0 -- no args from args slice.
     let _r = bif_test_self_shim(&caller, &[], &mut table);

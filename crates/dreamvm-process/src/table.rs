@@ -69,7 +69,7 @@ type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 /// term construction or tracer routing. A scheduler installs the trace
 /// implementation from `dreamvm-bif-erlang`; bare `ProcessTable` tests leave
 /// the hook absent.
-pub type ReceiveTraceHook = fn(&mut ProcessTable, &ErlPid, &Term);
+pub type ReceiveTraceHook = fn(&mut ProcessTable, &Pid, &Term);
 
 /// Whether a [`CrossSchedSignal`] is a DELIVERY signal: one that ends up in the
 /// target process's `Inbox` (as a message or a drained signal) and is therefore
@@ -97,40 +97,28 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
     )
 }
 use dreamvm_term::{
-    AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term, VmIdentityDomain,
+    AtomIndex, LocalPidIdentityKey, LocalRefIdentityKey, OffHeapTerm, Pid, Port as DreamPort,
+    Ref as DreamRef, ReprView, Term, VmIdentityDomain,
 };
 use dreamvm_timer::TimerWheel;
-use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use erly_symbols::{Atom as ErlAtom, NodeName};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
 use crate::live_set::SharedLiveSet;
-use crate::name_registry::SharedNameRegistry;
+use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::pending_work_limits::{
     PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
     PendingWorkLimits,
 };
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, PendingIntrospect, Process,
-    ProcessPriority, ProcessStatus, SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts,
-    TrapFuture, process_status_atom_name,
+    ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, PendingIntrospect, PidRegistrySet,
+    PortRegistryMap, Process, ProcessPriority, ProcessStatus, SeqTraceToken, SpawnDefaultsStore,
+    SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
 };
 use crate::signal_queue::{Signal, SystemTaskKind};
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
-
-/// Boot-sentinel node atom every locally-minted ref carries until the
-/// distribution send path substitutes the live node name at wire-encode time.
-///
-/// DREAM mints local refs (monitor refs, `make_ref/0` tags, the `[alias|Ref]`
-/// reply tags `gen_server:call` uses) with `nonode@nohost`, mirroring OTP,
-/// whose `erts_this_node` stays `am_Noname` until distribution starts and is
-/// substituted only in `enc_term`'s `REF_DEF` arm (`external.c`). A ref bearing
-/// this sentinel was therefore minted on THIS node and resolves locally,
-/// regardless of whether the node has since gone distributed. Must stay in
-/// lock-step with `dreamvm-bif-erlang`'s `process::nonode_atom` and
-/// `dreamvm-distribution`'s `local_identity::LOCAL_NODE_SENTINEL`.
-const LOCAL_REF_NODE_SENTINEL: &str = "nonode@nohost";
 
 /// The node name of an un-distributed VM (OTP's `nonode@nohost`). `local_node()`
 /// equals this iff distribution has never been started -- so there are no
@@ -187,7 +175,7 @@ pub enum DistSpawnOutcome {
     /// (driving the reverse DOP_MONITOR_P_EXIT on the child's death).
     Spawned {
         /// The newly spawned local child pid.
-        child: ErlPid,
+        child: Pid,
         /// Whether a link to the remote parent was established (reply bit 0).
         link_setup: bool,
         /// Whether a monitor (remote requester -> new child) was established
@@ -325,14 +313,14 @@ pub enum NameRegError {
 /// (a pid) or `rp->pt->common.id` (a port). The local registry therefore stores
 /// a pid-or-port identity rather than a bare pid.
 ///
-/// Identity types are not forked here: the variants wrap the
-/// canonical `erly_symbols::{Pid, Port}`.
+/// The variants retain VM-domain provenance. The cold private registry keeps
+/// those proven wrappers intact across node naming and lifecycle transitions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RegName {
     /// A registered process.
-    Pid(ErlPid),
+    Pid(Pid),
     /// A registered port.
-    Port(ErlPort),
+    Port(DreamPort),
 }
 
 /// Target of a pending outbound distribution send.
@@ -343,13 +331,13 @@ pub enum RegName {
 /// daemon routes each entry through `dreamvm_node::DreamNode::send` /
 /// `send_reg` / `send_alias`.
 ///
-/// The BIF body only knows term-level identities (`AtomIndex` for atoms,
-/// `ErlPid` for pids). Atom-to-name resolution happens at drain time on
-/// the daemon side, which holds the `AtomTable`.
+/// Atom-to-name resolution happens at drain time on the daemon side, which
+/// holds the `AtomTable`. Identity targets retain their provenance until that
+/// wire boundary.
 #[derive(Debug, Clone)]
 pub enum DistSendTarget {
     /// A remote process pid: route via `DreamNode::send`.
-    Pid(ErlPid),
+    Pid(Pid),
     /// `{Name, Node}` tuple-target: route via `DreamNode::send_reg`.
     ///
     /// `name` and `node` are atom indices in the shared `AtomTable`. The
@@ -378,7 +366,7 @@ pub enum DistSendTarget {
     /// `DOP_ALIAS_SEND` emit path).
     AliasRef {
         /// The remote alias reference (owns its node name).
-        alias: ErlRef,
+        alias: DreamRef,
         /// Whether the `[priority]` send option (EEP-76) was passed. The
         /// sending node cannot verify the remote alias is an active priority
         /// alias (that state lives on the owning node), so this is the raw
@@ -434,9 +422,9 @@ fn detach_remote_msg(msg: &Term) -> dreamvm_term::OffHeapTerm {
 
 fn pending_gen_call_matches(
     send: &PendingDistSend,
-    caller: &ErlPid,
+    caller: &Pid,
     server: &FiberCallTarget,
-    reply_ref: &ErlRef,
+    reply_ref: &DreamRef,
 ) -> bool {
     let target_matches = match (&send.target, server) {
         (DistSendTarget::Pid(pid), FiberCallTarget::Pid(server)) => pid == server,
@@ -449,7 +437,7 @@ fn pending_gen_call_matches(
         ) => name == server_name && node == server_node,
         _ => false,
     };
-    if send.from != *caller || !target_matches {
+    if &send.from != caller || !target_matches {
         return false;
     }
     let ReprView::Tuple(envelope) = send.msg.view() else {
@@ -464,17 +452,17 @@ fn pending_gen_call_matches(
         return false;
     };
     from.len() == 2
-        && matches!(from[0].view(), ReprView::Pid(pid) if pid.inner() == caller)
-        && matches!(from[1].view(), ReprView::Ref(r) if r.inner() == reply_ref)
+        && matches!(from[0].view(), ReprView::Pid(pid) if pid == caller)
+        && matches!(from[1].view(), ReprView::Ref(r) if r == reply_ref)
 }
 
-fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
+fn trace_send(caller: &Pid, to: &Term, local_node: &erly_symbols::Atom) {
     if !tracing::enabled!(target: "dreamvm_process::send", tracing::Level::TRACE) {
         return;
     }
     match to.view() {
         ReprView::Pid(p) => {
-            let t = p.inner();
+            let t = p.to_erly();
             let same = t.node() == local_node;
             tracing::trace!(
                 target: "dreamvm_process::send",
@@ -544,7 +532,7 @@ pub struct PendingDistSend {
     pub target: DistSendTarget,
     /// The caller pid (sender). Forwarded as the `From` field of the dist
     /// SEND control tuple.
-    pub from: ErlPid,
+    pub from: Pid,
     /// The message term being delivered.
     pub msg: dreamvm_term::OffHeapTerm,
     /// Active seq_trace token of the sender at send time, if any.
@@ -586,17 +574,12 @@ impl PendingDistSend {
 /// Mirrors the `PendingDistMonitor` queue that the setup half uses.
 #[derive(Debug, Clone)]
 pub struct PendingDistDemonitor {
-    /// The remote node's name. Resolved at drain time against the peer pool.
-    pub target_node: NodeName,
     /// The local watcher pid (the demonitor caller).
-    pub watcher: ErlPid,
+    pub watcher: Pid,
     /// The remote target pid being demonitored.
-    pub target: ErlPid,
+    pub target: DistMonitorTarget,
     /// The monitor reference being cancelled.
-    pub ref_: ErlRef,
-    /// The registered name to put on the wire for a remote name monitor.
-    /// `None` denotes an ordinary pid monitor.
-    pub watched_name: Option<erly_symbols::Atom>,
+    pub ref_: DreamRef,
 }
 
 impl PendingDistDemonitor {
@@ -609,11 +592,9 @@ impl PendingDistDemonitor {
     /// term.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
-            target_node: _target_node,
             watcher: _watcher,
             target: _target,
             ref_: _ref_,
-            watched_name: _watched_name,
         } = self;
         std::iter::empty()
     }
@@ -626,8 +607,9 @@ impl PendingDistDemonitor {
 /// intent on the table; the daemon drains the queue once per loop
 /// iteration and:
 ///
-/// 1. Calls `DreamNode::send_monitor_p(target_node, &watcher, &target, ref_)`
-///    -- this both emits the wire-level `DOP_MONITOR_P` to the peer and
+/// 1. Calls `DreamNode::send_monitor_p(&watcher, &target, ref_)`. The target
+///    owns the peer identity used to select the connection, and the call
+///    both emits the wire-level `DOP_MONITOR_P` to the peer and
 ///    records the local-origin monitor in the connection's
 ///    `local_monitors` table (so a later `DOP_MONITOR_P_EXIT` or nodedown
 ///    can resolve the ref back to the watcher).
@@ -642,41 +624,48 @@ impl PendingDistDemonitor {
 /// see ProcessTable).
 ///
 /// OTP: `erts_dsig_send_monitor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistMonitorTarget {
+    /// A process identity with retained provenance.
+    Pid(Pid),
+    /// A registered process name on a remote node.
+    Name {
+        /// Peer node that owns the registration.
+        node: erly_symbols::Atom,
+        /// Registered process name placed on the distribution wire.
+        name: erly_symbols::Atom,
+    },
+}
+
+impl DistMonitorTarget {
+    /// Node used to select the peer connection.
+    #[must_use]
+    pub fn node_atom(&self) -> erly_symbols::Atom {
+        match self {
+            Self::Pid(pid) => pid.node_atom(),
+            Self::Name { node, .. } => node.clone(),
+        }
+    }
+}
+
+/// One pending outbound process or registered-name monitor.
 #[derive(Debug, Clone)]
 pub struct PendingDistMonitor {
-    /// The remote node's name (e.g. `"node@host"`). Resolved at drain
-    /// time against the peer pool.
-    pub target_node: NodeName,
     /// The local watcher pid (the caller of `erlang:monitor/2`).
-    pub watcher: ErlPid,
-    /// The remote target pid being monitored. For a `{Name, Node}` name-target
-    /// monitor the target pid is not yet known (it lives on the remote node and
-    /// is resolved there); `target` then carries a placeholder pid built from
-    /// the remote node atom, and [`Self::watched_name`] holds the registered
-    /// name that goes on the wire (`DOP_MONITOR_P` with a name target) and into
-    /// the `{Name, Node}` DOWN object.
-    pub target: ErlPid,
+    pub watcher: Pid,
+    /// The remote pid or registered-name target, retaining its semantic role.
+    pub target: DistMonitorTarget,
     /// The monitor reference. Identifies this monitor in the
     /// connection's `local_monitors` table; same ref is used by the
     /// later `DOP_MONITOR_P_EXIT` / nodedown DOWN delivery.
-    pub ref_: ErlRef,
-    /// `Some(Name)` for a `monitor(process, {Name, RemoteNode})` name-target
-    /// monitor; `None` for a remote-pid monitor.
-    ///
-    /// When set, the outbound `DOP_MONITOR_P` carries the *name atom* as the
-    /// watched target (OTP `erts_dsig_send_monitor`: the watched term is the
-    /// registered name, not a pid), and any DOWN this monitor fires reports the
-    /// `{Name, Node}` object rather than a pid -- matching C BEAM, where a
-    /// name monitor keeps `ERTS_ML_FLG_NAME` and `make_down_message` builds
-    /// `{Name, node}` (`erl_proc_sig_queue.c`).
-    pub watched_name: Option<erly_symbols::Atom>,
+    pub ref_: DreamRef,
 }
 
 /// Exact remote target of an off-VM channel monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OffVmRemoteChannelTarget {
     /// A remote process pid.
-    Pid(ErlPid),
+    Pid(Pid),
     /// A registered process name on a remote node.
     Name {
         /// Peer node that owns the registration.
@@ -688,10 +677,10 @@ pub enum OffVmRemoteChannelTarget {
 
 impl OffVmRemoteChannelTarget {
     /// Peer node name used to select the connection.
-    pub fn node_name(&self) -> &str {
+    pub fn node_atom(&self) -> erly_symbols::Atom {
         match self {
-            Self::Pid(pid) => pid.node().as_str(),
-            Self::Name { node, .. } => node.as_str(),
+            Self::Pid(pid) => pid.node_atom(),
+            Self::Name { node, .. } => node.clone(),
         }
     }
 }
@@ -712,9 +701,9 @@ pub enum OffVmRemoteAction {
 #[derive(Debug, Clone)]
 pub struct PendingOffVmRemoteChannelMonitor {
     /// Shared monitor and reply-alias reference.
-    pub ref_: ErlRef,
+    pub ref_: DreamRef,
     /// Synthetic off-VM caller pid placed in `DOP_MONITOR_P` and any request.
-    pub wire_watcher: ErlPid,
+    pub wire_watcher: Pid,
     /// Exact pid or registered-name target.
     pub target: OffVmRemoteChannelTarget,
     /// Action performed after the monitor reaches the connection.
@@ -745,7 +734,7 @@ pub struct PendingOffVmRemoteChannelDemonitor {
     /// Peer whose connection owns the channel monitor.
     pub target_node: NodeName,
     /// Shared monitor and reply-alias reference.
-    pub ref_: ErlRef,
+    pub ref_: DreamRef,
 }
 
 impl PendingOffVmRemoteChannelDemonitor {
@@ -762,14 +751,14 @@ impl PendingOffVmRemoteChannelDemonitor {
 /// Connection-established half of an off-VM channel monitor.
 #[derive(Debug, Clone)]
 struct EstablishedOffVmRemoteChannelMonitor {
-    ref_: ErlRef,
+    ref_: DreamRef,
     target: OffVmRemoteChannelTarget,
 }
 
 impl EstablishedOffVmRemoteChannelMonitor {
     fn into_demonitor(self) -> PendingOffVmRemoteChannelDemonitor {
         PendingOffVmRemoteChannelDemonitor {
-            target_node: NodeName::parse(self.target.node_name())
+            target_node: NodeName::parse(self.target.node_atom().as_str())
                 .expect("an established remote channel monitor has a valid node identity"),
             ref_: self.ref_,
         }
@@ -781,11 +770,9 @@ impl PendingDistMonitor {
     /// Exhaustive destructure -- see [`PendingDistDemonitor::term_roots_mut`].
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
-            target_node: _target_node,
             watcher: _watcher,
             target: _target,
             ref_: _ref_,
-            watched_name: _watched_name,
         } = self;
         std::iter::empty()
     }
@@ -804,18 +791,12 @@ pub struct PendingDistNameMonitorBind {
     /// Peer connection which owns the inbound monitor.
     pub peer_node: NodeName,
     /// Monitor reference reserved on that connection.
-    pub ref_: ErlRef,
+    pub ref_: DreamRef,
     /// Process selected by the registered-name lookup at monitor time.
-    pub target: ErlPid,
+    pub target: Pid,
 }
 
-#[derive(Debug, Clone)]
-struct InboundDistNameMonitorBinding {
-    peer_node: Option<NodeName>,
-    target: ErlPid,
-}
-
-type SharedInboundDistNameMonitors = Arc<RwLock<HashMap<ErlRef, InboundDistNameMonitorBinding>>>;
+type SharedInboundDistNameMonitors = Arc<RwLock<HashMap<(NodeName, DreamRef), Pid>>>;
 
 /// One pending outbound `DOP_LINK` to a remote pid.
 ///
@@ -842,9 +823,9 @@ pub struct PendingDistLink {
     /// The remote node's name. Resolved at drain time against the peer pool.
     pub target_node: NodeName,
     /// The local linking process (the `link/1` caller).
-    pub local: ErlPid,
+    pub local: Pid,
     /// The remote process being linked to.
-    pub remote: ErlPid,
+    pub remote: Pid,
 }
 
 impl PendingDistLink {
@@ -872,9 +853,9 @@ impl PendingDistLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistExitTarget {
     /// A remote process pid -> `DOP_EXIT2`.
-    Pid(ErlPid),
+    Pid(Pid),
     /// A remote process alias ref -> `DOP_ALTACT_SIG_SEND` exit signal.
-    Alias(ErlRef),
+    Alias(DreamRef),
 }
 
 /// One pending outbound `DOP_EXIT2` to a remote pid (or alias).
@@ -896,7 +877,7 @@ pub struct PendingDistExit {
     /// The remote node's name. Resolved at drain time against the peer pool.
     pub target_node: NodeName,
     /// The signalling process (the `exit/2` caller).
-    pub from: ErlPid,
+    pub from: Pid,
     /// The remote process (pid) or alias (ref) receiving the exit2 signal.
     pub to: DistExitTarget,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
@@ -955,7 +936,7 @@ impl PendingDistExit {
 #[derive(Debug, Clone)]
 pub struct PendingDistLinkExit {
     /// The dying local process whose death must back-propagate to remote linkers.
-    pub pid: ErlPid,
+    pub pid: Pid,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
     pub reason: dreamvm_term::OffHeapTerm,
 }
@@ -988,18 +969,18 @@ pub enum PendingDistRelationshipNoproc {
     /// A remote process tried to link to the exiting local process.
     Link {
         /// The exiting local link target.
-        local: ErlPid,
+        local: Pid,
         /// The remote process that requested the link.
-        remote: ErlPid,
+        remote: Pid,
     },
     /// A remote process tried to monitor the exiting local process.
     Monitor {
         /// The exiting local monitor target.
-        local: ErlPid,
+        local: Pid,
         /// The remote process that requested the monitor.
-        watcher: ErlPid,
+        watcher: Pid,
         /// The exact connection-owned monitor reference to retire.
-        ref_: ErlRef,
+        ref_: DreamRef,
     },
 }
 
@@ -1023,9 +1004,9 @@ pub struct PendingDistUnlink {
     /// The unlink sequence identifier (matches the later `UNLINK_ID_ACK`).
     pub id: u64,
     /// The local unlinking process (the `unlink/1` caller).
-    pub local: ErlPid,
+    pub local: Pid,
     /// The remote process being unlinked from.
-    pub remote: ErlPid,
+    pub remote: Pid,
 }
 
 impl PendingDistUnlink {
@@ -1054,14 +1035,14 @@ impl PendingDistUnlink {
 #[derive(Debug, Clone)]
 pub struct PendingDistSpawnReply {
     /// The remote node that sent the spawn request (and must receive the reply).
-    /// Derived from `from.node()` in the original spawn request.
+    /// Retained from the peer connection that carried the spawn request.
     pub peer_node: NodeName,
     /// The requesting process on the remote node (the `to` in the SPAWN_REPLY).
-    pub to: ErlPid,
+    pub to: Pid,
     /// The correlation reference from the original spawn request.
-    pub request_id: ErlRef,
+    pub request_id: DreamRef,
     /// Spawn succeeded: `Some(new_child_pid)`. Failed: `None`.
-    pub result: Option<ErlPid>,
+    pub result: Option<Pid>,
     /// On failure: the error reason atom name.
     pub error_reason: String,
     /// Whether a link was established between the requester and the new process.
@@ -1112,10 +1093,10 @@ pub struct PendingDistSpawnRequest {
     /// The calling process pid (the spawner). The target node sends the
     /// `DOP_SPAWN_REPLY` back to this pid; it is also set as the `from` field
     /// in the request so the spawned process inherits the correct parent.
-    pub from: ErlPid,
+    pub from: Pid,
     /// The group-leader pid for the new process. OTP uses the caller's own
     /// group leader; `dist_spawn_request/4` passes this explicitly.
-    pub group_leader: ErlPid,
+    pub group_leader: Pid,
     /// The module to spawn.
     pub module: erly_symbols::Atom,
     /// The function to spawn.
@@ -1127,7 +1108,7 @@ pub struct PendingDistSpawnRequest {
     /// The correlation reference. The calling process receives
     /// `{spawn_reply, Ref, ok, Pid}` once the remote side replies. This ref
     /// is generated by the BIF before queuing.
-    pub request_ref: ErlRef,
+    pub request_ref: DreamRef,
     /// Whether the `link` spawn option was requested. Carried to the wire so
     /// the target node links the new child to the requester (OTP `am_link` ->
     /// `ERTS_ML_FLG_SPAWN_LINK`).
@@ -1170,9 +1151,9 @@ pub struct PendingDistSpawnLink {
     /// Remote peer that owns the spawned child.
     pub peer_node: NodeName,
     /// Local process that issued the spawn request.
-    pub requester: ErlPid,
+    pub requester: Pid,
     /// Remote child returned by the successful spawn reply.
-    pub child: ErlPid,
+    pub child: Pid,
     /// Connection action required after the scheduler resolves the reply.
     pub outcome: DistSpawnLinkOutcome,
 }
@@ -1199,14 +1180,14 @@ pub enum DistSpawnReplyAction {
 /// One initiator-side distributed-spawn reply to apply to local process state.
 #[derive(Debug)]
 pub struct DistSpawnReplyInput {
-    /// Requester identity as it appeared on the distribution wire.
-    pub wire_requester: ErlPid,
-    /// Spawn request reference as it appeared on the distribution wire.
-    pub wire_request_ref: ErlRef,
+    /// Exact retained local requester identity.
+    pub requester: Pid,
+    /// Exact retained local request reference.
+    pub request_ref: DreamRef,
     /// Whether the remote spawn succeeded.
     pub ok: bool,
     /// Child identity carried by a successful reply.
-    pub child: ErlPid,
+    pub child: Pid,
     /// Remote error reason carried by a failed reply.
     pub error_reason: String,
     /// Whether the peer confirms that it installed the requested link.
@@ -1219,7 +1200,7 @@ pub struct DistSpawnReplyInput {
 #[derive(Debug, Default)]
 pub struct DistSpawnReplyOutcome {
     /// Requester that received a visible reply message, if any.
-    pub delivered_to: Option<ErlPid>,
+    pub delivered_to: Option<Pid>,
     /// Connection work that the scheduler or direct peer driver must execute.
     pub actions: Vec<DistSpawnReplyAction>,
 }
@@ -1263,9 +1244,8 @@ pub struct DistSpawnCleanupState {
 /// A dead pid has no ordinary scheduler owner. Sharing this rare-path map lets
 /// whichever scheduler receives the late reply atomically claim its cleanup
 /// without keeping a false liveness entry in the process inbox directory.
-#[derive(Debug)]
 struct DistSpawnCleanupRegistryState {
-    entries: HashMap<(ErlPid, ErlRef), DistSpawnCleanupState>,
+    entries: HashMap<(LocalPidIdentityKey, LocalRefIdentityKey), DistSpawnCleanupState>,
     scheduler_shards: usize,
     migrations_in_flight: usize,
     quarantined_peers: HashMap<NodeName, HashSet<usize>>,
@@ -1285,7 +1265,6 @@ impl Default for DistSpawnCleanupRegistryState {
 }
 
 /// Bounded VM-shared store for late distributed-spawn relationship cleanup.
-#[derive(Debug)]
 pub struct DistSpawnCleanupRegistry {
     limit: DistributedSpawnCleanupLimit,
     inner: std::sync::Mutex<DistSpawnCleanupRegistryState>,
@@ -1457,13 +1436,38 @@ impl std::hash::Hasher for LocalPidHasher {
     }
 }
 
-/// Packed key for a process known to live on this node.
-///
-/// The key is intentionally opaque outside `dreamvm-process`; callers can cache
-/// it for repeated current-process table access, but construction remains behind
-/// the local-node check in [`ProcessTable::local_pid_key`].
+/// Private packed key used by the resident-process map.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct LocalPidKey(u64);
+struct PackedLocalPidKey(u64);
+
+impl PackedLocalPidKey {
+    #[inline]
+    fn from_parts(id: u32, serial: u32) -> Self {
+        Self((id as u64) | ((serial as u64) << 32))
+    }
+}
+
+/// Cached authority for one process in an exact VM identity domain.
+///
+/// The packed map key alone is not authority: independently constructed VMs can
+/// mint the same visible `(id, serial)` pair. This token retains the validating
+/// domain so a key minted by one VM cannot address a colliding process in
+/// another VM. Construction remains behind [`ProcessTable::local_pid_key`].
+///
+/// Process-table storage still uses an eight-byte packed key; only callers that
+/// explicitly cache lookup authority retain this compact domain handle.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct LocalPidKey {
+    domain: VmIdentityDomain,
+    packed: PackedLocalPidKey,
+}
+
+impl LocalPidKey {
+    #[inline]
+    fn packed_for(&self, domain: &VmIdentityDomain) -> Option<PackedLocalPidKey> {
+        self.domain.same_vm(domain).then_some(self.packed)
+    }
+}
 
 /// Classified outcome of the resident-local `Pid ! Msg` fast lane
 /// ([`ProcessTable::try_deliver_local_pid_user_fast`]).
@@ -1487,13 +1491,13 @@ pub enum FastSend {
     /// `Runnable`/queued, a trap, or suspended). The caller records a PLAIN
     /// wake and the scheduler resolves wake-eligibility at drain time -- the
     /// pre-classification path, unchanged.
-    DeliveredPlain(ErlPid),
+    DeliveredPlain(Pid),
     /// Delivered AND the target was parked in `receive` (`Waiting`): the table
     /// flipped it to `Runnable` under the delivery borrow and read its
     /// scheduler priority. The caller records a PREFLIPPED wake carrying
     /// `(pid, priority)`; the scheduler enqueues it with no second table lookup
     /// and no `wake_eligible` re-check.
-    DeliveredPreflipped(ErlPid, ProcessPriority),
+    DeliveredPreflipped(Pid, ProcessPriority),
 }
 
 /// A Rustler NIF send that has won target-liveness admission.
@@ -1509,7 +1513,7 @@ pub enum FastSend {
 /// process messaging APIs.
 #[doc(hidden)]
 pub struct PreparedNifSend {
-    target: ErlPid,
+    target: Pid,
     route: PreparedNifSendRoute,
 }
 
@@ -1531,19 +1535,20 @@ enum PreparedNifSendRoute {
 /// and one running VM instance has a single `creation`, so no two live local
 /// pids share an `(id, serial)`. The node `Atom` and `creation` are therefore
 /// redundant in the key -- and hashing the node `Atom` (an `Arc<str>`) was the
-/// dominant per-lookup cost. Reconstructing the full `ErlPid` (e.g. for
-/// `iter_pids`) reads it back from `Process.pid`, which carries it.
-///
-/// Call sites are unchanged: every method takes `&ErlPid` / `ErlPid` exactly as
-/// the underlying `HashMap` did, and converts internally.
+/// dominant per-lookup cost. Public authority APIs validate a DREAM wrapper
+/// against the table's VM domain before deriving this key.
 #[derive(Default)]
 struct LocalPidMap {
     inner: HashMap<u64, Process, std::hash::BuildHasherDefault<LocalPidHasher>>,
 }
 
 impl LocalPidMap {
+    fn new() -> Self {
+        Self::default()
+    }
+
     #[inline]
-    fn key(pid: &ErlPid) -> u64 {
+    fn key(id: u32, serial: u32) -> u64 {
         // `id` in the LOW bits, `serial` in the high bits -- deliberately.
         // hashbrown selects the bucket from the hash's low bits, and with the
         // identity hasher the hash IS this key. `id` issues monotonically (dense,
@@ -1551,55 +1556,35 @@ impl LocalPidMap {
         // 2^28, so putting `id` low gives a well-spread bucket index; putting it
         // high (where hashbrown mostly ignores it) would collapse every live pid
         // into one bucket and turn every lookup into an O(n) probe.
-        (pid.id() as u64) | ((pid.serial() as u64) << 32)
+        (id as u64) | ((serial as u64) << 32)
     }
 
     #[inline]
-    fn local_key(pid: &ErlPid) -> LocalPidKey {
-        LocalPidKey(Self::key(pid))
-    }
-
-    fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    fn get(&self, pid: &ErlPid) -> Option<&Process> {
-        self.inner.get(&Self::key(pid))
-    }
-
-    #[inline]
-    fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
-        self.inner.get_mut(&Self::key(pid))
-    }
-
-    #[inline]
-    fn get_by_key(&self, key: LocalPidKey) -> Option<&Process> {
+    fn get_by_key(&self, key: PackedLocalPidKey) -> Option<&Process> {
         self.inner.get(&key.0)
     }
 
     #[inline]
-    fn get_mut_by_key(&mut self, key: LocalPidKey) -> Option<&mut Process> {
+    fn get_mut_by_key(&mut self, key: PackedLocalPidKey) -> Option<&mut Process> {
         self.inner.get_mut(&key.0)
     }
 
     #[inline]
-    fn get_disjoint_mut(&mut self, a: LocalPidKey, b: LocalPidKey) -> [Option<&mut Process>; 2] {
-        debug_assert_ne!(a, b, "duplicate LocalPidKey must use get_mut_by_key");
+    fn get_disjoint_mut(
+        &mut self,
+        a: PackedLocalPidKey,
+        b: PackedLocalPidKey,
+    ) -> [Option<&mut Process>; 2] {
+        debug_assert_ne!(a, b, "duplicate PackedLocalPidKey must use get_mut_by_key");
         self.inner.get_disjoint_mut([&a.0, &b.0])
     }
 
-    fn insert(&mut self, pid: ErlPid, proc: Process) -> Option<Process> {
-        self.inner.insert(Self::key(&pid), proc)
+    fn insert(&mut self, key: PackedLocalPidKey, proc: Process) -> Option<Process> {
+        self.inner.insert(key.0, proc)
     }
 
-    fn remove(&mut self, pid: &ErlPid) -> Option<Process> {
-        self.inner.remove(&Self::key(pid))
-    }
-
-    #[inline]
-    fn contains_key(&self, pid: &ErlPid) -> bool {
-        self.inner.contains_key(&Self::key(pid))
+    fn remove_by_key(&mut self, key: PackedLocalPidKey) -> Option<Process> {
+        self.inner.remove(&key.0)
     }
 
     fn len(&self) -> usize {
@@ -1614,29 +1599,28 @@ impl LocalPidMap {
         self.inner.values_mut()
     }
 
-    /// Reconstruct the full `ErlPid` of every entry from the stored `Process`.
-    fn pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
-        self.inner.values().map(|p| p.pid.inner().clone())
+    /// Retain the provenance-bearing PID stored by every process.
+    fn pids(&self) -> impl Iterator<Item = Pid> + '_ {
+        self.inner.values().map(|process| process.pid.clone())
     }
 
-    /// Iterate `(ErlPid, &Process)`, reconstructing each full pid from the
-    /// stored `Process` (the `u64` key does not carry the node/creation).
-    fn iter(&self) -> impl Iterator<Item = (ErlPid, &Process)> + '_ {
+    /// Iterate `(Pid, &Process)`; the packed map key carries no domain.
+    fn iter(&self) -> impl Iterator<Item = (Pid, &Process)> + '_ {
         self.inner
             .values()
-            .map(|process| (process.pid.inner().clone(), process))
+            .map(|process| (process.pid.clone(), process))
     }
 }
 
 #[derive(Default)]
 struct PendingPidIndex {
-    order: Vec<ErlPid>,
+    order: Vec<Pid>,
     seen: HashSet<u64, std::hash::BuildHasherDefault<LocalPidHasher>>,
 }
 
 impl PendingPidIndex {
-    fn publish(&mut self, pid: &ErlPid) {
-        if self.seen.insert(LocalPidMap::key(pid)) {
+    fn publish(&mut self, pid: &Pid) {
+        if self.seen.insert(LocalPidMap::key(pid.id(), pid.serial())) {
             self.order.push(pid.clone());
         }
     }
@@ -1645,7 +1629,7 @@ impl PendingPidIndex {
         self.order.is_empty()
     }
 
-    fn drain(&mut self) -> Vec<ErlPid> {
+    fn drain(&mut self) -> Vec<Pid> {
         self.seen.clear();
         std::mem::take(&mut self.order)
     }
@@ -1677,13 +1661,13 @@ pub struct ProcessTable {
     ///
     /// This preserves the unbounded-default O(1) scheduler fast path without
     /// copying VM defaults into every process.
-    pending_work_limited_processes: HashSet<LocalPidKey>,
+    pending_work_limited_processes: HashSet<PackedLocalPidKey>,
     /// Validated async process-home timers awaiting ownership transfer.
     ///
     /// These stay off the timer wheel until the arm future queues its commit
     /// immediately before returning the ref. Its drop guard removes an
     /// abandoned preparation through the ordinary cancel operation.
-    prepared_native_timers: HashMap<ErlRef, PreparedNativeTimer>,
+    prepared_native_timers: HashMap<DreamRef, PreparedNativeTimer>,
     /// PID generator for this node.
     ///
     /// Held as `Arc<PidGenerator>` so an in-process erly host (the
@@ -1700,17 +1684,6 @@ pub struct ProcessTable {
     /// A retained Rustler `LocalPid` clones this compact domain handle, never a
     /// registry or process table.
     identity_domain: VmIdentityDomain,
-    /// Wire-visible name for a VM whose process identities were minted before
-    /// distribution established its public identity.
-    ///
-    /// Dynamic distribution names the node during its first handshake. Existing
-    /// local pids keep the internal `nonode@nohost` sentinel, mirroring OTP's
-    /// node-less internal pid representation, while peers address those pids by
-    /// the assigned wire name. Statically configured embedded nodes have the
-    /// same split because their scheduler is also constructed before the named
-    /// distribution service starts. Lookup treats this atom as an alias for the
-    /// generator's local node.
-    wire_node_alias: Option<erly_symbols::Atom>,
     /// Shared atom table (needed for EXIT/DOWN message construction).
     ///
     /// Held as `Arc<AtomTable>` so the `Scheduler` and `ProcessTable` share
@@ -1741,14 +1714,14 @@ pub struct ProcessTable {
     /// OTP: `erts_proc_notify_new_sig` is called after enqueueing a signal to
     /// wake a Waiting process. We approximate this by stashing the PID here so
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
-    pub pending_wakeups: Vec<ErlPid>,
+    pub pending_wakeups: Vec<Pid>,
 
     /// Transient BEAM runners abandoned when their owning fiber exits.
     ///
     /// The process table discovers ownership while it still has the fiber's
     /// park state, but only the scheduler owns apply-result routes and can kill
     /// the runner. The scheduler drains this queue at the next slot boundary.
-    pending_fiber_apply_cancels: Vec<ErlPid>,
+    pending_fiber_apply_cancels: Vec<Pid>,
 
     /// VM-owned OS-signal subscriptions and queue. Every scheduler shard in one
     /// VM shares this handle; independent VMs receive distinct handles.
@@ -1774,7 +1747,7 @@ pub struct ProcessTable {
     /// rather than a full-table scan, and keeps the dist parks completely separate
     /// from the pid-keyed [`Process::suspenders`] (a synthetic port-derived
     /// suspender pid would collide with a real pid).
-    dist_port_suspends: HashMap<ErlPort, HashSet<ErlPid>>,
+    dist_port_suspends: PortRegistryMap<PidRegistrySet>,
 
     /// One-shot signal that the currently-running process called an explicit
     /// self-GC BIF (`erlang:garbage_collect/0` or
@@ -1855,7 +1828,7 @@ pub struct ProcessTable {
 
     /// Off-VM channel monitors established on a live connection.
     established_off_vm_remote_channel_monitors:
-        HashMap<ErlRef, EstablishedOffVmRemoteChannelMonitor>,
+        HashMap<LocalRefIdentityKey, EstablishedOffVmRemoteChannelMonitor>,
 
     /// Established off-VM channel monitors whose local alias was consumed and
     /// whose connection monitor must now be retired.
@@ -1973,7 +1946,7 @@ pub struct ProcessTable {
     ///
     /// OTP: `ErtsMonitorDataExtended` `u.refc` and the `tag` term; the
     /// `erts_monitor_opts` `am_tag` option.
-    pub monitor_tags: HashMap<ErlRef, dreamvm_term::OffHeapTerm>,
+    pub monitor_tags: HashMap<DreamRef, dreamvm_term::OffHeapTerm>,
 
     /// Local name registry: atom name -> pid-or-port.
     ///
@@ -2175,7 +2148,7 @@ pub struct CrossSchedOutbox {
     senders: Vec<CrossSchedSender>,
     /// Resolve a target pid to its current scheduler index, including any
     /// migration override.
-    home_of: Box<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    home_of: Box<dyn Fn(&Pid) -> usize + Send + Sync>,
     /// Wake the scheduler at the given home index after a signal is routed onto
     /// its inbox (multi-scheduler R6 wakeup). Type-erased so this layer holds no
     /// tokio dependency: the scheduler (L7) installs a closure that pokes the
@@ -2229,8 +2202,7 @@ impl ProcessTable {
     /// The OTP default for `+P` (`ERTS_DEFAULT_MAX_PROCESSES`).
     pub const DEFAULT_MAX_PROCESSES: u32 = crate::ProcessLimit::DEFAULT.get();
 
-    /// Create an empty process table with a local PID generator (same as
-    /// [`Self::with_pid_gen`] with `PidGenerator::local()`).
+    /// Create an empty process table with one coherent local identity domain.
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
         Self::new_with_defaults(
             atom_table,
@@ -2242,7 +2214,7 @@ impl ProcessTable {
     /// Create an empty table inside an established VM identity domain.
     #[doc(hidden)]
     pub fn new_in_domain(atom_table: Arc<AtomTable>, domain: VmIdentityDomain) -> Self {
-        let pid_gen = Arc::new(PidGenerator::local());
+        let pid_gen = Arc::new(PidGenerator::new());
         Self::with_arc_pid_gen_and_defaults_in_domain(
             pid_gen,
             atom_table,
@@ -2270,8 +2242,8 @@ impl ProcessTable {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
     ) -> Self {
-        let pid_gen = Arc::new(PidGenerator::local());
-        let domain = Self::domain_for_pid_generator(&pid_gen);
+        let pid_gen = Arc::new(PidGenerator::new());
+        let domain = VmIdentityDomain::new();
         Self::with_arc_pid_gen_and_defaults_in_domain(
             pid_gen,
             atom_table,
@@ -2290,37 +2262,14 @@ impl ProcessTable {
     /// `target`'s mailbox. Delivery paths that fold signals directly into an
     /// inbox use this after releasing their process borrow.
     #[doc(hidden)]
-    pub fn trace_message_enqueued(&mut self, target: &ErlPid, msg: &Term) {
-        if let Some(hook) = self.receive_trace_hook {
-            hook(self, target, msg);
+    pub fn trace_message_enqueued(&mut self, target: &Pid, msg: &Term) {
+        if let Some(hook) = self.receive_trace_hook
+            && let Some(target) = self.get(target).map(|process| process.pid.clone())
+        {
+            // The resident table hit is the authority proof for this
+            // source-erased delivery key.
+            hook(self, &target, msg);
         }
-    }
-
-    /// Create a table with a custom `PidGenerator` (e.g., for a named node).
-    ///
-    /// The timer wheel is initialised with the same node atom as the pid
-    /// generator, so timer refs carry the live node name from mint time --
-    /// matching the node atom that `erlang:node/0` and `ref_to_list/1`
-    /// consult. This closes the gap where refs always carried `nonode@nohost`
-    /// even after `Scheduler::with_node` was used to stamp live-identity pids.
-    pub fn with_pid_gen(pid_gen: PidGenerator, atom_table: Arc<AtomTable>) -> Self {
-        Self::with_arc_pid_gen(Arc::new(pid_gen), atom_table)
-    }
-
-    /// Create a table from an already-shared `Arc<PidGenerator>`.
-    ///
-    /// The `Arc` variant of [`Self::with_pid_gen`]: the caller keeps a clone
-    /// of the same generator (via [`Self::arc_pid_gen`] or by constructing the
-    /// `Arc` itself) so an in-process host mints self-pids from the same
-    /// counter the table spawns from. The timer wheel still inherits the
-    /// generator's node atom so timer refs carry the live name.
-    pub fn with_arc_pid_gen(pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
-        Self::with_arc_pid_gen_and_defaults(
-            pid_gen,
-            atom_table,
-            Arc::new(SpawnDefaultsStore::new()),
-            Arc::new(PendingWorkDefaultsStore::new()),
-        )
     }
 
     /// Create a table with shared PID state inside an established VM domain.
@@ -2339,37 +2288,6 @@ impl ProcessTable {
         )
     }
 
-    /// Create a table with shared PID and VM-owned spawn-default state.
-    pub fn with_arc_pid_gen_and_spawn_defaults(
-        pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
-        spawn_defaults: Arc<SpawnDefaultsStore>,
-    ) -> Self {
-        Self::with_arc_pid_gen_and_defaults(
-            pid_gen,
-            atom_table,
-            spawn_defaults,
-            Arc::new(PendingWorkDefaultsStore::new()),
-        )
-    }
-
-    /// Create a table with shared PID state and both VM-owned default stores.
-    pub fn with_arc_pid_gen_and_defaults(
-        pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
-        spawn_defaults: Arc<SpawnDefaultsStore>,
-        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
-    ) -> Self {
-        let domain = Self::domain_for_pid_generator(&pid_gen);
-        Self::with_arc_pid_gen_and_defaults_in_domain(
-            pid_gen,
-            atom_table,
-            spawn_defaults,
-            pending_work_defaults,
-            domain,
-        )
-    }
-
     /// Create a table inside an already-established VM identity domain.
     #[doc(hidden)]
     pub fn with_arc_pid_gen_and_defaults_in_domain(
@@ -2379,23 +2297,26 @@ impl ProcessTable {
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
         identity_domain: VmIdentityDomain,
     ) -> Self {
-        let timers = TimerWheel::with_node(pid_gen.node().clone());
+        let timers = TimerWheel::new_in_domain(identity_domain.clone());
+        let dist_port_suspends = PortRegistryMap::new(identity_domain.clone());
+        let live_set = crate::live_set::new_shared(identity_domain.clone());
         Self {
             processes: LocalPidMap::new(),
             pending_work_limited_processes: HashSet::new(),
             prepared_native_timers: HashMap::new(),
             pid_gen,
-            identity_domain,
-            wire_node_alias: None,
+            identity_domain: identity_domain.clone(),
             atom_table,
             spawn_defaults,
             pending_work_defaults,
             pending_work_defaults_cache: Cell::new(PendingWorkDefaultsCache::default()),
             pending_wakeups: Vec::new(),
             pending_fiber_apply_cancels: Vec::new(),
-            os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
+            os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
+                identity_domain.clone(),
+            )),
             pending_work: PendingWorkIndex::default(),
-            dist_port_suspends: HashMap::new(),
+            dist_port_suspends,
             pending_self_gc: false,
             pending_self_system_task: false,
             pending_self_signal_drain: false,
@@ -2416,10 +2337,10 @@ impl ProcessTable {
             pending_dist_spawn_links: Vec::new(),
             dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
             pending_dist_spawn_req_replies: Vec::new(),
-            alias_table: crate::alias_registry::new_shared(),
+            alias_table: crate::alias_registry::new_shared(identity_domain),
             monitor_tags: HashMap::new(),
             name_registry: crate::name_registry::new_shared(),
-            live_set: crate::live_set::new_shared(),
+            live_set,
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             native_spawner: None,
@@ -2430,14 +2351,6 @@ impl ProcessTable {
             inbox_directory: None,
             receive_trace_hook: None,
         }
-    }
-
-    fn domain_for_pid_generator(_pid_gen: &PidGenerator) -> VmIdentityDomain {
-        // The pid generator's canonical storage node remains independent until
-        // ADR 0040's Internal wrapper cut. The VM identity domain itself always
-        // begins in the non-distributed state and is activated only by the
-        // transport lifecycle owner.
-        VmIdentityDomain::new()
     }
 
     /// Set the maximum process count (from `+P` / `configure_vm_flags`).
@@ -2478,6 +2391,44 @@ impl ProcessTable {
         &self.identity_domain
     }
 
+    /// Return the provenance-bearing PID stored for a resident process.
+    ///
+    /// Source-erased visible fields are not accepted as lookup authority. The
+    /// supplied wrapper must already belong to this VM identity domain.
+    #[doc(hidden)]
+    pub fn resident_pid(&self, pid: &Pid) -> Option<Pid> {
+        self.get(pid).map(|process| process.pid.clone())
+    }
+
+    /// Recover a resident wrapper from a typed key minted by this process
+    /// table. The key carries the validation proof; raw canonical IDs never
+    /// cross this seam.
+    #[doc(hidden)]
+    pub fn resident_pid_by_local_key(&self, key: &LocalPidKey) -> Option<Pid> {
+        let packed = key.packed_for(&self.identity_domain)?;
+        self.processes
+            .get_by_key(packed)
+            .map(|process| process.pid.clone())
+    }
+
+    /// Mint an ordinary reference in this table's VM identity domain.
+    #[doc(hidden)]
+    pub fn mint_ref(&self) -> DreamRef {
+        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+        self.identity_domain
+            .mint_ref(words)
+            .expect("reference counter words satisfy OTP bounds")
+    }
+
+    /// Mint a magic-marked reference in this table's VM identity domain.
+    #[doc(hidden)]
+    pub fn mint_magic_ref(&self) -> DreamRef {
+        let words = dreamvm_term::magic_ref_counter_words(dreamvm_term::next_ref_counter());
+        self.identity_domain
+            .mint_magic_ref(words)
+            .expect("magic-reference counter words satisfy OTP bounds")
+    }
+
     /// Return the VM identity retained by Rustler local-pid handles.
     ///
     /// Compatibility vocabulary over [`Self::identity_domain`]. Runtime
@@ -2485,7 +2436,7 @@ impl ProcessTable {
     #[doc(hidden)]
     #[must_use]
     pub fn local_pid_domain(&self) -> LocalPidDomain {
-        self.identity_domain().clone()
+        LocalPidDomain::from_vm_domain(self.identity_domain().clone())
     }
 
     /// Return a cloneable handle for reserving helper-process slots before an
@@ -2530,12 +2481,12 @@ impl ProcessTable {
     ///
     /// Called by `dreamvm-interp` after each process-BIF dispatch to merge
     /// shim-produced wakeups into `ProcessBifCtx::signal_wakeups`.
-    pub fn take_pending_wakeups(&mut self) -> Vec<ErlPid> {
+    pub fn take_pending_wakeups(&mut self) -> Vec<Pid> {
         std::mem::take(&mut self.pending_wakeups)
     }
 
     /// Drain transient apply runners abandoned by fibers that exited.
-    pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<ErlPid> {
+    pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
         std::mem::take(&mut self.pending_fiber_apply_cancels)
     }
 
@@ -2548,7 +2499,7 @@ impl ProcessTable {
     }
 
     /// Record a native process's `Env::trap_signal` subscription.
-    pub fn subscribe_signal(&mut self, pid: ErlPid, sig_name: &str) {
+    pub fn subscribe_signal(&mut self, pid: Pid, sig_name: &str) {
         self.os_signal_inbox.subscribe(pid, sig_name);
     }
 
@@ -2566,13 +2517,13 @@ impl ProcessTable {
 
     /// The native pids subscribed to `sig_name`, for the signal drain
     /// fan-out. Empty when no native process trapped the signal.
-    pub fn signal_subscribers_for(&self, sig_name: &str) -> Vec<ErlPid> {
+    pub fn signal_subscribers_for(&self, sig_name: &str) -> Vec<Pid> {
         self.os_signal_inbox.subscribers_for(sig_name)
     }
 
     /// Drop `pid` from `sig_name`'s subscriber list after a failed delivery (a
     /// dead subscriber).
-    pub fn prune_signal_subscriber(&mut self, sig_name: &str, pid: &ErlPid) {
+    pub fn prune_signal_subscriber(&mut self, sig_name: &str, pid: &Pid) {
         self.os_signal_inbox.prune_subscriber(sig_name, pid);
     }
 
@@ -2586,7 +2537,7 @@ impl ProcessTable {
     /// `drain`). If the field accumulated fresh wakeups while the caller was
     /// processing the drained ones, those are kept and `buf` is dropped instead
     /// -- so no wakeup is ever lost or reordered.
-    pub fn restore_wakeups_buffer(&mut self, buf: Vec<ErlPid>) {
+    pub fn restore_wakeups_buffer(&mut self, buf: Vec<Pid>) {
         debug_assert!(buf.is_empty(), "restore expects an already-drained buffer");
         if self.pending_wakeups.is_empty() {
             self.pending_wakeups = buf;
@@ -2741,9 +2692,12 @@ impl ProcessTable {
     /// seam. The second item is empty while every queued payload is detached.
     pub fn get_mut_with_pending_dist_roots(
         &mut self,
-        pid: &ErlPid,
+        pid: &Pid,
     ) -> (Option<&mut Process>, Vec<&mut Term>) {
-        let proc = self.processes.get_mut(pid);
+        let proc = pid
+            .local_parts(&self.identity_domain)
+            .map(|(id, serial)| PackedLocalPidKey::from_parts(id, serial))
+            .and_then(|key| self.processes.get_mut_by_key(key));
         // Collect into a `Vec<&mut Term>` (a concrete type with one clear
         // lifetime) rather than returning an `impl Iterator`: the iterator
         // adaptor over-captures the `&mut self` borrow under the Rust 2024
@@ -2837,9 +2791,9 @@ impl ProcessTable {
     /// matching demonitor behind the published setup instead.
     fn cancel_pending_dist_monitor(
         &mut self,
-        watcher: &ErlPid,
-        target: &ErlPid,
-        ref_: &ErlRef,
+        watcher: &Pid,
+        target: &DistMonitorTarget,
+        ref_: &DreamRef,
     ) -> bool {
         let before = self.pending_dist_monitors.len();
         self.pending_dist_monitors.retain(|monitor| {
@@ -2870,35 +2824,53 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_off_vm_remote_channel_demonitors)
     }
 
-    /// Whether the channel alias is still live.
-    pub fn has_channel_alias(&self, alias: &ErlRef) -> bool {
-        let alias = self.localize_ref_for_lookup(alias);
+    /// Whether the exact VM-local channel alias is still live.
+    ///
+    /// Visible reference fields are not authority. A reference from another VM
+    /// identity domain, including an [`DreamRef::external`] value with identical
+    /// fields, cannot address this VM's channel registry.
+    pub fn has_channel_alias(&self, alias: &DreamRef) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
         self.alias_table
             .read()
             .expect("alias registry poisoned")
-            .contains_channel(alias.as_ref())
+            .contains_channel(alias)
     }
 
     /// Mark a remote channel monitor established on its connection.
     pub fn establish_off_vm_remote_channel_monitor(
         &mut self,
         monitor: &PendingOffVmRemoteChannelMonitor,
-    ) {
+    ) -> bool {
+        if monitor.ref_.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        let Some(key) = monitor.ref_.exact_local_identity_key() else {
+            return false;
+        };
         self.established_off_vm_remote_channel_monitors.insert(
-            monitor.ref_.clone(),
+            key,
             EstablishedOffVmRemoteChannelMonitor {
                 ref_: monitor.ref_.clone(),
                 target: monitor.target.clone(),
             },
         );
+        true
     }
 
     /// Forget established state after a failed request send.
-    pub fn forget_established_off_vm_remote_channel_monitor(&mut self, ref_: &ErlRef) {
-        self.established_off_vm_remote_channel_monitors.remove(ref_);
+    pub fn forget_established_off_vm_remote_channel_monitor(&mut self, ref_: &DreamRef) {
+        if ref_.local_parts(&self.identity_domain).is_none() {
+            return;
+        }
+        if let Some(key) = ref_.exact_local_identity_key() {
+            self.established_off_vm_remote_channel_monitors.remove(&key);
+        }
     }
 
-    fn cancel_pending_off_vm_remote_channel_monitor(&mut self, ref_: &ErlRef) -> bool {
+    fn cancel_pending_off_vm_remote_channel_monitor(&mut self, ref_: &DreamRef) -> bool {
         let before = self.pending_off_vm_remote_channel_monitors.len();
         self.pending_off_vm_remote_channel_monitors
             .retain(|monitor| &monitor.ref_ != ref_);
@@ -2910,19 +2882,13 @@ impl ProcessTable {
     pub fn bind_inbound_dist_name_monitor(
         &mut self,
         peer_node: NodeName,
-        ref_: ErlRef,
-        target: ErlPid,
+        ref_: DreamRef,
+        target: Pid,
     ) {
         self.inbound_dist_name_monitors
             .write()
             .expect("inbound distribution name-monitor registry poisoned")
-            .insert(
-                ref_.clone(),
-                InboundDistNameMonitorBinding {
-                    peer_node: Some(peer_node.clone()),
-                    target: target.clone(),
-                },
-            );
+            .insert((peer_node.clone(), ref_.clone()), target.clone());
         self.pending_dist_name_monitor_binds
             .push(PendingDistNameMonitorBind {
                 peer_node,
@@ -2937,32 +2903,34 @@ impl ProcessTable {
     /// connection and can bind the connection table directly. Scheduler-side
     /// routing uses [`Self::bind_inbound_dist_name_monitor`] to queue that
     /// second step for the daemon.
-    pub fn remember_inbound_dist_name_monitor(&mut self, ref_: ErlRef, target: ErlPid) {
+    pub fn remember_inbound_dist_name_monitor(
+        &mut self,
+        peer_node: NodeName,
+        ref_: DreamRef,
+        target: Pid,
+    ) {
         self.inbound_dist_name_monitors
             .write()
             .expect("inbound distribution name-monitor registry poisoned")
-            .insert(
-                ref_,
-                InboundDistNameMonitorBinding {
-                    peer_node: None,
-                    target,
-                },
-            );
+            .insert((peer_node, ref_), target);
     }
 
     /// Return the process originally selected by a registered-name monitor.
     ///
     /// This consumes the binding because an inbound demonitor retires the
     /// monitor regardless of whether the name still exists or who owns it now.
-    pub fn cancel_inbound_dist_name_monitor(&mut self, ref_: &ErlRef) -> Option<ErlPid> {
+    pub fn cancel_inbound_dist_name_monitor(
+        &mut self,
+        peer_node: &NodeName,
+        ref_: &DreamRef,
+    ) -> Option<Pid> {
         let target = self
             .inbound_dist_name_monitors
             .write()
             .expect("inbound distribution name-monitor registry poisoned")
-            .remove(ref_)
-            .map(|binding| binding.target);
+            .remove(&(peer_node.clone(), ref_.clone()));
         self.pending_dist_name_monitor_binds
-            .retain(|binding| &binding.ref_ != ref_);
+            .retain(|binding| &binding.peer_node != peer_node || &binding.ref_ != ref_);
         target
     }
 
@@ -2975,19 +2943,23 @@ impl ProcessTable {
     pub fn cancel_inbound_dist_name_monitors_for_peer(
         &mut self,
         peer_node: &NodeName,
-    ) -> Vec<(ErlRef, ErlPid)> {
+    ) -> Vec<(DreamRef, Pid)> {
         let mut monitors = self
             .inbound_dist_name_monitors
             .write()
             .expect("inbound distribution name-monitor registry poisoned");
         let refs = monitors
             .iter()
-            .filter(|(_, binding)| binding.peer_node.as_ref() == Some(peer_node))
-            .map(|(ref_, _)| ref_.clone())
+            .filter(|((peer, _), _)| peer == peer_node)
+            .map(|((_, ref_), _)| ref_.clone())
             .collect::<Vec<_>>();
         let cancelled = refs
             .into_iter()
-            .filter_map(|ref_| monitors.remove(&ref_).map(|binding| (ref_, binding.target)))
+            .filter_map(|ref_| {
+                monitors
+                    .remove(&(peer_node.clone(), ref_.clone()))
+                    .map(|target| (ref_, target))
+            })
             .collect::<Vec<_>>();
         drop(monitors);
         self.pending_dist_name_monitor_binds
@@ -3005,10 +2977,9 @@ impl ProcessTable {
         pending
             .into_iter()
             .filter(|entry| {
-                monitors.get(&entry.ref_).is_some_and(|binding| {
-                    binding.peer_node.as_ref() == Some(&entry.peer_node)
-                        && binding.target == entry.target
-                })
+                monitors
+                    .get(&(entry.peer_node.clone(), entry.ref_.clone()))
+                    .is_some_and(|target| target == &entry.target)
             })
             .collect()
     }
@@ -3019,20 +2990,22 @@ impl ProcessTable {
     /// drained, the caller must use the ordinary distributed demonitor path.
     pub fn cancel_pending_dist_gen_call(
         &mut self,
-        caller: &ErlPid,
+        caller: &Pid,
         server: &FiberCallTarget,
-        reply_ref: &ErlRef,
+        reply_ref: &DreamRef,
     ) -> bool {
         let before = self.pending_dist_monitors.len();
         self.pending_dist_monitors.retain(|monitor| {
-            let target_matches = match server {
-                FiberCallTarget::Pid(pid) => {
-                    monitor.target == *pid && monitor.watched_name.is_none()
-                }
-                FiberCallTarget::RemoteName { name, node } => {
-                    monitor.target.node() == node.atom()
-                        && monitor.watched_name.as_ref() == Some(name.atom())
-                }
+            let target_matches = match (&monitor.target, server) {
+                (DistMonitorTarget::Pid(target), FiberCallTarget::Pid(pid)) => target == pid,
+                (
+                    DistMonitorTarget::Name {
+                        node: target_node,
+                        name: target_name,
+                    },
+                    FiberCallTarget::RemoteName { name, node },
+                ) => target_node == node.atom() && target_name == name.atom(),
+                _ => false,
             };
             !(monitor.watcher == *caller && target_matches && monitor.ref_ == *reply_ref)
         });
@@ -3116,15 +3089,15 @@ impl ProcessTable {
     /// daemon can bind the connection record. A same-cycle nodedown therefore
     /// uses this snapshot as a backstop so that confirmed links still receive
     /// `noconnection` even when the connection snapshot was taken first.
-    pub fn remote_link_pairs(&self, node: &str) -> Vec<(ErlPid, ErlPid)> {
+    pub fn remote_link_pairs(&self, node: &str) -> Vec<(Pid, Pid)> {
         let mut pairs = Vec::new();
         for (local, process) in self.processes.iter() {
             let Some(rare) = process.rare_opt() else {
                 continue;
             };
-            for remote in &rare.links {
-                if remote.node().as_str() == node {
-                    pairs.push((local.clone(), remote.clone()));
+            for remote in rare.links.sorted_values() {
+                if remote.to_erly().node().as_str() == node {
+                    pairs.push((local.clone(), remote));
                 }
             }
         }
@@ -3146,8 +3119,8 @@ impl ProcessTable {
     /// `false` when the requester is no longer resident.
     pub fn record_dist_spawn_reply_state(
         &mut self,
-        requester: &ErlPid,
-        request_ref: ErlRef,
+        requester: &Pid,
+        request_ref: DreamRef,
         state: DistSpawnReplyState,
     ) -> bool {
         let Some(process) = self.get_mut(requester) else {
@@ -3163,8 +3136,8 @@ impl ProcessTable {
     /// Consume one requesting process's pending distributed-spawn reply state.
     pub fn take_dist_spawn_reply_state(
         &mut self,
-        requester: &ErlPid,
-        request_ref: &ErlRef,
+        requester: &Pid,
+        request_ref: &DreamRef,
     ) -> Option<DistSpawnReplyState> {
         self.get_mut(requester)?
             .rare_opt_mut()?
@@ -3174,7 +3147,7 @@ impl ProcessTable {
 
     /// Whether the requester still owns pending reply state for this ref.
     #[must_use]
-    pub fn has_dist_spawn_reply_state(&self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
+    pub fn has_dist_spawn_reply_state(&self, requester: &Pid, request_ref: &DreamRef) -> bool {
         self.get(requester)
             .and_then(Process::rare_opt)
             .is_some_and(|rare| rare.dist_spawn_reply_state.contains_key(request_ref))
@@ -3248,16 +3221,27 @@ impl ProcessTable {
     /// target-side relationship.
     pub fn record_dist_spawn_cleanup(
         &self,
-        requester: ErlPid,
-        request_ref: ErlRef,
+        requester: Pid,
+        request_ref: DreamRef,
         state: DistSpawnCleanupState,
     ) -> bool {
+        if requester.local_parts(&self.identity_domain).is_none()
+            || request_ref.local_parts(&self.identity_domain).is_none()
+        {
+            return false;
+        }
+        let Some(requester_key) = requester.exact_local_identity_key() else {
+            return false;
+        };
+        let Some(request_ref_key) = request_ref.exact_local_identity_key() else {
+            return false;
+        };
         let mut registry = self
             .dist_spawn_cleanup
             .inner
             .lock()
             .expect("distributed-spawn cleanup registry poisoned");
-        let key = (requester, request_ref);
+        let key = (requester_key, request_ref_key);
         if let Some(existing) = registry.entries.get_mut(&key) {
             *existing = state;
             return true;
@@ -3279,15 +3263,21 @@ impl ProcessTable {
     /// Atomically claim retained cleanup for a late reply.
     pub fn take_dist_spawn_cleanup(
         &self,
-        requester: &ErlPid,
-        request_ref: &ErlRef,
+        requester: &Pid,
+        request_ref: &DreamRef,
     ) -> Option<DistSpawnCleanupState> {
+        requester.local_parts(&self.identity_domain)?;
+        request_ref.local_parts(&self.identity_domain)?;
+        let key = (
+            requester.exact_local_identity_key()?,
+            request_ref.exact_local_identity_key()?,
+        );
         self.dist_spawn_cleanup
             .inner
             .lock()
             .expect("distributed-spawn cleanup registry poisoned")
             .entries
-            .remove(&(requester.clone(), request_ref.clone()))
+            .remove(&key)
     }
 
     /// Apply one initiator-side distributed-spawn reply.
@@ -3299,34 +3289,30 @@ impl ProcessTable {
     /// reply.
     pub fn apply_dist_spawn_reply(&mut self, reply: DistSpawnReplyInput) -> DistSpawnReplyOutcome {
         let DistSpawnReplyInput {
-            wire_requester,
-            wire_request_ref,
+            requester: exact_requester,
+            request_ref: exact_request_ref,
             ok,
-            child,
+            child: exact_child,
             error_reason,
             link_confirmed,
             monitor_confirmed,
         } = reply;
-        let requester = self
-            .canonical_local_pid(&wire_requester)
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or(wire_requester);
-        let request_ref = self.localize_ref_for_lookup(&wire_request_ref).into_owned();
         let mut outcome = DistSpawnReplyOutcome::default();
 
-        let Some(reply_state) = self.take_dist_spawn_reply_state(&requester, &request_ref) else {
-            let Some(cleanup) = self.take_dist_spawn_cleanup(&requester, &request_ref) else {
+        let Some(reply_state) =
+            self.take_dist_spawn_reply_state(&exact_requester, &exact_request_ref)
+        else {
+            let Some(cleanup) = self.take_dist_spawn_cleanup(&exact_requester, &exact_request_ref)
+            else {
                 return outcome;
             };
             if ok && monitor_confirmed && cleanup.monitor {
                 outcome
                     .actions
                     .push(DistSpawnReplyAction::Demonitor(PendingDistDemonitor {
-                        target_node: cleanup.peer_node.clone(),
-                        watcher: requester.clone(),
-                        target: child.clone(),
-                        ref_: request_ref.clone(),
-                        watched_name: None,
+                        watcher: exact_requester.clone(),
+                        target: DistMonitorTarget::Pid(exact_child.clone()),
+                        ref_: exact_request_ref.clone(),
                     }));
             }
             if ok && link_confirmed && cleanup.link {
@@ -3342,8 +3328,8 @@ impl ProcessTable {
                     .actions
                     .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
                         peer_node: cleanup.peer_node,
-                        requester,
-                        child,
+                        requester: exact_requester,
+                        child: exact_child,
                         outcome: DistSpawnLinkOutcome::Exit(reason),
                     }));
             }
@@ -3353,15 +3339,15 @@ impl ProcessTable {
         if ok
             && link_confirmed
             && reply_state.link
-            && let Some(process) = self.get_mut(&requester)
+            && let Some(process) = self.get_mut(&exact_requester)
         {
-            process.rare_mut().links.insert(child.clone());
+            process.rare_mut().links.insert(exact_child.clone());
             outcome
                 .actions
                 .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
                     peer_node: reply_state.peer_node.clone(),
-                    requester: requester.clone(),
-                    child: child.clone(),
+                    requester: exact_requester.clone(),
+                    child: exact_child.clone(),
                     outcome: DistSpawnLinkOutcome::Bind,
                 }));
         }
@@ -3369,19 +3355,19 @@ impl ProcessTable {
         if ok
             && monitor_confirmed
             && reply_state.monitor
-            && let Some(process) = self.get_mut(&requester)
+            && let Some(process) = self.get_mut(&exact_requester)
         {
             process
                 .rare_mut()
                 .monitors_out
-                .insert(request_ref.clone(), child.clone());
+                .insert(exact_request_ref.clone(), exact_child.clone());
         }
         if ok
             && monitor_confirmed
             && reply_state.monitor
             && let Some(tag) = reply_state.monitor_tag
         {
-            self.monitor_tags.insert(request_ref.clone(), tag);
+            self.monitor_tags.insert(exact_request_ref.clone(), tag);
         }
 
         let suppressed = if ok {
@@ -3403,9 +3389,9 @@ impl ProcessTable {
         let message = if ok {
             Term::tuple(vec![
                 reply_tag,
-                Term::reference(DreamRef::new(request_ref)),
+                Term::reference(exact_request_ref.clone()),
                 Term::atom_indexed(ok_atom),
-                Term::pid(Pid::new(child)),
+                Term::pid(exact_child),
             ])
         } else {
             let reason = self
@@ -3414,13 +3400,13 @@ impl ProcessTable {
                 .unwrap_or_else(|_| error_atom.clone());
             Term::tuple(vec![
                 reply_tag,
-                Term::reference(DreamRef::new(request_ref)),
+                Term::reference(exact_request_ref.clone()),
                 Term::atom_indexed(error_atom),
                 Term::atom_indexed(reason),
             ])
         };
-        if self.deliver_external(&requester, message) {
-            outcome.delivered_to = Some(requester);
+        if self.deliver_external(&exact_requester, message) {
+            outcome.delivered_to = Some(exact_requester);
         }
         outcome
     }
@@ -3511,9 +3497,9 @@ impl ProcessTable {
             let Some(rare) = process.rare_opt() else {
                 continue;
             };
-            for (request_ref, state) in &rare.dist_spawn_reply_state {
+            for (request_ref, state) in rare.dist_spawn_reply_state.iter() {
                 if &state.peer_node == node {
-                    pending.push((process.pid.inner().clone(), request_ref.clone()));
+                    pending.push((process.pid.clone(), request_ref.clone()));
                 }
             }
         }
@@ -3542,7 +3528,7 @@ impl ProcessTable {
             };
             let message = Term::tuple(vec![
                 state.reply_tag.into_term(),
-                Term::reference(DreamRef::new(request_ref)),
+                Term::reference(request_ref),
                 Term::atom_indexed(error.clone()),
                 Term::atom_indexed(noconnection.clone()),
             ]);
@@ -3554,13 +3540,24 @@ impl ProcessTable {
 
     /// Whether retained post-requester cleanup exists (tests/diagnostics).
     #[must_use]
-    pub fn has_dist_spawn_cleanup(&self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
+    pub fn has_dist_spawn_cleanup(&self, requester: &Pid, request_ref: &DreamRef) -> bool {
+        if requester.local_parts(&self.identity_domain).is_none()
+            || request_ref.local_parts(&self.identity_domain).is_none()
+        {
+            return false;
+        }
+        let Some(pid_key) = requester.exact_local_identity_key() else {
+            return false;
+        };
+        let Some(ref_key) = request_ref.exact_local_identity_key() else {
+            return false;
+        };
         self.dist_spawn_cleanup
             .inner
             .lock()
             .expect("distributed-spawn cleanup registry poisoned")
             .entries
-            .contains_key(&(requester.clone(), request_ref.clone()))
+            .contains_key(&(pid_key, ref_key))
     }
 
     /// The atom name a pid is registered under, if any.
@@ -3568,7 +3565,8 @@ impl ProcessTable {
     /// Returns `None` for unregistered pids. Used by diagnostic traces
     /// (the `exit_to` family at `DREAM_LOG=dreamvm_*::exit_to=trace`)
     /// that want to surface a human-readable label for a target process.
-    pub fn registered_name(&self, pid: &ErlPid) -> Option<erly_symbols::Atom> {
+    pub fn registered_name(&self, pid: &Pid) -> Option<erly_symbols::Atom> {
+        pid.local_parts(&self.identity_domain)?;
         // The stored `AtomIndex` carries the canonical `erly_symbols::Atom`
         // (ADR 0004); read it directly. A `by_index` table lookup would miss
         // post the immediate-atom flip -- a registered name atom carries a
@@ -3576,7 +3574,7 @@ impl ProcessTable {
         self.name_registry
             .read()
             .expect("name registry poisoned")
-            .name_of(&RegName::Pid(pid.clone()))
+            .name_of(&RegisteredId::Pid(pid.clone()))
             .map(|idx| idx.atom().clone())
     }
 
@@ -3609,7 +3607,7 @@ impl ProcessTable {
 
     /// Resolve one resident process's effective pending-work limits.
     #[must_use]
-    pub fn effective_pending_work_limits(&self, pid: &ErlPid) -> Option<PendingWorkLimits> {
+    pub fn effective_pending_work_limits(&self, pid: &Pid) -> Option<PendingWorkLimits> {
         let process = self.get(pid)?;
         Some(
             self.pending_work_defaults
@@ -3626,7 +3624,7 @@ impl ProcessTable {
     #[must_use]
     pub fn effective_pending_work_limit(
         &self,
-        pid: &ErlPid,
+        pid: &Pid,
         kind: PendingWorkKind,
     ) -> Option<PendingWorkLimit> {
         let defaults = self
@@ -3640,7 +3638,7 @@ impl ProcessTable {
             return inherited;
         }
 
-        let key = self.local_pid_key(pid)?;
+        let key = self.packed_local_pid_key(pid)?;
         if !self.pending_work_limited_processes.contains(&key) {
             return inherited;
         }
@@ -3664,13 +3662,13 @@ impl ProcessTable {
     /// Scheduler enforcement uses this candidate set when both VM defaults
     /// are unbounded, keeping work proportional to explicitly limited
     /// processes instead of all resident processes.
-    pub fn pending_work_limited_pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
+    pub fn pending_work_limited_pids(&self) -> impl Iterator<Item = Pid> + '_ {
         self.pending_work_limited_processes
             .iter()
             .filter_map(|key| {
                 self.processes
                     .get_by_key(*key)
-                    .map(|process| process.canonical_pid().clone())
+                    .map(|process| process.pid.clone())
             })
     }
 
@@ -3722,35 +3720,34 @@ impl ProcessTable {
     /// [`Self::deliver_send`] for BEAM send semantics or the public native
     /// process messaging APIs.
     #[doc(hidden)]
-    pub fn prepare_nif_send(
-        &mut self,
-        caller: &ErlPid,
-        target: &ErlPid,
-    ) -> Option<PreparedNifSend> {
-        let caller_can_send = self.processes.get(caller).is_some_and(|process| {
+    pub fn prepare_nif_send(&mut self, caller: &Pid, target: &Pid) -> Option<PreparedNifSend> {
+        let caller_can_send = self.get(caller).is_some_and(|process| {
             !matches!(
                 process.status,
                 ProcessStatus::Exiting(_) | ProcessStatus::Exited
             )
         });
-        if !caller_can_send || !self.is_local_node(target.node()) {
+        if !caller_can_send || target.local_parts(&self.identity_domain).is_none() {
             return None;
         }
 
-        let target = self.localize_pid_for_lookup(target).into_owned();
+        let exact_target = target.clone();
+        let target_key = self.packed_local_pid_key(&exact_target)?;
 
-        if self.processes.contains_key(&target) {
+        if self.processes.get_by_key(target_key).is_some() {
             if matches!(
-                self.processes.get(&target).map(|process| &process.status),
+                self.processes
+                    .get_by_key(target_key)
+                    .map(|process| &process.status),
                 Some(ProcessStatus::Exiting(_) | ProcessStatus::Exited)
             ) {
                 return None;
             }
             if self.inbox_directory.is_some() {
-                self.ingest(&target);
+                self.ingest(&exact_target);
             }
             return Some(PreparedNifSend {
-                target,
+                target: exact_target,
                 route: PreparedNifSendRoute::Resident,
             });
         }
@@ -3762,11 +3759,11 @@ impl ProcessTable {
         let (home, producer) = self
             .inbox_directory
             .as_ref()
-            .and_then(|directory| directory.get(&target))?;
+            .and_then(|directory| directory.get(&exact_target))?;
         self.cross_sched.as_ref()?;
         let reservation = producer.reserve_nif_send()?;
         Some(PreparedNifSend {
-            target,
+            target: exact_target,
             route: PreparedNifSendRoute::Sibling { home, reservation },
         })
     }
@@ -3782,24 +3779,24 @@ impl ProcessTable {
     /// Rustler compatibility seam. This is intentionally distinct from both
     /// BEAM send and process-bound [`Self::prepare_nif_send`].
     #[doc(hidden)]
-    pub fn prepare_nif_callback_send(&mut self, target: &ErlPid) -> Option<PreparedNifSend> {
-        if !self.is_local_node(target.node()) {
-            return None;
-        }
-
-        let target = self.localize_pid_for_lookup(target).into_owned();
-        if self.processes.contains_key(&target) {
+    pub fn prepare_nif_callback_send(&mut self, target: &Pid) -> Option<PreparedNifSend> {
+        target.local_parts(&self.identity_domain)?;
+        let exact_target = target.clone();
+        let target_key = self.packed_local_pid_key(&exact_target)?;
+        if self.processes.get_by_key(target_key).is_some() {
             if matches!(
-                self.processes.get(&target).map(|process| &process.status),
+                self.processes
+                    .get_by_key(target_key)
+                    .map(|process| &process.status),
                 Some(ProcessStatus::Exiting(_) | ProcessStatus::Exited)
             ) {
                 return None;
             }
             if self.inbox_directory.is_some() {
-                self.ingest(&target);
+                self.ingest(&exact_target);
             }
             return Some(PreparedNifSend {
-                target,
+                target: exact_target,
                 route: PreparedNifSendRoute::Resident,
             });
         }
@@ -3807,11 +3804,11 @@ impl ProcessTable {
         let (home, producer) = self
             .inbox_directory
             .as_ref()
-            .and_then(|directory| directory.get(&target))?;
+            .and_then(|directory| directory.get(&exact_target))?;
         self.cross_sched.as_ref()?;
         let reservation = producer.reserve_nif_send()?;
         Some(PreparedNifSend {
-            target,
+            target: exact_target,
             route: PreparedNifSendRoute::Sibling { home, reservation },
         })
     }
@@ -3833,7 +3830,7 @@ impl ProcessTable {
     pub fn stage_prepared_nif_send_trace(
         &self,
         prepared: &PreparedNifSend,
-        tracer: &ErlPid,
+        tracer: &Pid,
         event: &Term,
     ) -> bool {
         let PreparedNifSendRoute::Sibling { reservation, .. } = &prepared.route else {
@@ -3872,7 +3869,7 @@ impl ProcessTable {
                     .expect("prepared sibling NIF send lost its outbox");
                 outbox.record_activity();
                 outbox.senders[home].send(CrossSchedSignal::Wake {
-                    target: Pid::new(prepared.target),
+                    target: prepared.target,
                 });
                 if let Some(wake) = &outbox.wake_home {
                     wake(home);
@@ -3912,11 +3909,11 @@ impl ProcessTable {
     /// drain.
     pub fn deliver_send(
         &mut self,
-        caller: &ErlPid,
+        caller: &Pid,
         to: &Term,
         msg: &Term,
         wake_target_on_success: bool,
-    ) -> Result<Option<ErlPid>, SendError> {
+    ) -> Result<Option<Pid>, SendError> {
         self.deliver_send_prio(caller, to, msg, wake_target_on_success, false)
     }
 
@@ -3939,18 +3936,17 @@ impl ProcessTable {
     ///   with no second table lookup.
     pub fn try_deliver_local_pid_user_fast(
         &mut self,
-        caller: &ErlPid,
-        target: &ErlPid,
+        caller: &Pid,
+        target: &Pid,
         msg: &Term,
     ) -> FastSend {
         if self.cross_sched.is_some() || self.inbox_directory.is_some() {
             return FastSend::Fallback;
         }
-        if !self.is_local_node(caller.node()) || !self.is_local_node(target.node()) {
+        if self.get(caller).is_none() || target.local_parts(&self.identity_domain).is_none() {
             return FastSend::Fallback;
         }
         if self
-            .processes
             .get(caller)
             .and_then(|p| p.flags.seq_trace_token.as_ref())
             .is_some()
@@ -3958,12 +3954,11 @@ impl ProcessTable {
             return FastSend::Fallback;
         }
 
-        let target_local = self.localize_pid_for_lookup(target);
-        let target: &ErlPid = &target_local;
-        if !self.is_local_node(target.node()) {
+        let exact_target = target.clone();
+        let Some(target_key) = self.packed_local_pid_key(&exact_target) else {
             return FastSend::Fallback;
-        }
-        let Some(proc) = self.processes.get_mut(target) else {
+        };
+        let Some(proc) = self.processes.get_mut_by_key(target_key) else {
             return FastSend::DeadDrop;
         };
         if proc
@@ -3988,17 +3983,20 @@ impl ProcessTable {
         // (`TrapWaiting`, whose mailbox-eligibility rule the drain owns), suspended
         // -- takes the plain path where the drain's `wake_eligible` check is
         // authoritative and unchanged.
-        let result = if matches!(proc.status, ProcessStatus::Waiting) {
+        let preflipped = if matches!(proc.status, ProcessStatus::Waiting) {
             proc.status = ProcessStatus::Runnable;
-            let prio = proc.flags.priority;
-            FastSend::DeliveredPreflipped(target.clone(), prio)
+            Some(proc.flags.priority)
         } else {
-            FastSend::DeliveredPlain(target.clone())
+            None
         };
         if trace_receive {
-            self.trace_message_enqueued(target, msg);
+            self.trace_message_enqueued(&exact_target, msg);
         }
-        result
+        if let Some(priority) = preflipped {
+            FastSend::DeliveredPreflipped(exact_target, priority)
+        } else {
+            FastSend::DeliveredPlain(exact_target)
+        }
     }
 
     /// Priority-aware form of [`Self::deliver_send`] (EEP-76). `priority` carries
@@ -4010,13 +4008,13 @@ impl ProcessTable {
     /// message). Every other arm ignores it.
     pub fn deliver_send_prio(
         &mut self,
-        caller: &ErlPid,
+        caller: &Pid,
         to: &Term,
         msg: &Term,
         wake_target_on_success: bool,
         priority: bool,
-    ) -> Result<Option<ErlPid>, SendError> {
-        trace_send(caller, to, self.local_node());
+    ) -> Result<Option<Pid>, SendError> {
+        trace_send(caller, to, &self.local_node());
 
         // Extract and update the sender's seq_trace token *before* delivering
         // the message. OTP does this in `erts_send_message` -> `seq_trace_update_serial`
@@ -4029,9 +4027,11 @@ impl ProcessTable {
         //
         // OTP reference: `erts_dsig_send_msg` in `dist.c` -- `send_token` is set
         // when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is true.
-        let sender_dream_pid = Pid::new(caller.clone());
+        let sender_dream_pid = self
+            .get(caller)
+            .map(|process| process.pid.clone())
+            .expect("the executing sender must be resident in this process table");
         let sender_token: Option<SeqTraceToken> = self
-            .processes
             .get_mut(caller)
             .and_then(|p| p.flags.seq_trace_token.as_mut())
             .map(|t| {
@@ -4041,12 +4041,7 @@ impl ProcessTable {
 
         match to.view() {
             ReprView::Pid(p) => {
-                // Normalize a local-node pid to the table's key shape before
-                // routing: a dist-round-tripped local pid carries the live
-                // EPMD creation, but our processes are keyed under the
-                // generator's creation. See `localize_pid_for_lookup`.
-                let target = self.localize_pid_for_lookup(p.inner()).into_owned();
-                if self.is_local_node(target.node()) {
+                if p.local_parts(&self.identity_domain).is_some() {
                     // Route to the home scheduler when the target is sibling-owned
                     // (or mid-migration), else deliver locally -- the chunk-5d seam.
                     // A plain USER `!` / `send` RESETS the receiver's active
@@ -4054,7 +4049,7 @@ impl ProcessTable {
                     // `erts_send_message` attaches `NIL`), so map the sender's
                     // `Option` token through `from_user_send` (`None` -> `Nil`).
                     Ok(self.deliver_to_local_pid_routed(
-                        target,
+                        p.clone(),
                         msg,
                         MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
@@ -4064,8 +4059,8 @@ impl ProcessTable {
                     ))
                 } else {
                     self.pending_dist_sends.push(PendingDistSend {
-                        target: DistSendTarget::Pid(target),
-                        from: caller.clone(),
+                        target: DistSendTarget::Pid(p.clone()),
+                        from: sender_dream_pid.clone(),
                         msg: detach_remote_msg(msg),
                         trace_token: sender_token,
                     });
@@ -4101,7 +4096,7 @@ impl ProcessTable {
                 // Compare canonical atom identity, not table-local indexes. A
                 // host/fiber term may carry an AtomIndex created outside this
                 // table even though it names this exact node.
-                if node_idx.atom() == self.local_node() {
+                if node_idx.atom() == &self.local_node() {
                     // Local `{Name, Node}`: resolve via the node-global registry and
                     // route to the home scheduler if the pid is sibling-owned (the
                     // same chunk-5d seam as the bare-atom arm above).
@@ -4138,7 +4133,7 @@ impl ProcessTable {
                     let node = self.intern_for_dist(node_idx);
                     self.pending_dist_sends.push(PendingDistSend {
                         target: DistSendTarget::RegName { name, node },
-                        from: caller.clone(),
+                        from: sender_dream_pid.clone(),
                         msg: detach_remote_msg(msg),
                         trace_token: sender_token,
                     });
@@ -4146,16 +4141,12 @@ impl ProcessTable {
                 Ok(None)
             }
             ReprView::Ref(r) => {
-                let inner = r.inner().clone();
-                // Check whether this is a local alias or a remote one.
-                //
-                // A dynamic node mints local refs with the boot sentinel and
-                // substitutes its assigned node name at wire encode. A static
-                // named node mints refs with that public name directly. Both
-                // forms are local: `is_local_node` recognizes the configured
-                // wire alias, while the sentinel remains the pre-name local
-                // identity. Only a ref bearing a different concrete peer name
-                // routes via DOP_ALIAS_SEND.
+                // Provenance, not visible node fields, decides whether a
+                // reference can address this VM's local alias registries. An
+                // Internal ref remains local across the identity domain's
+                // atomic node/creation lifecycle. An External ref remains
+                // external even when its projected node text resembles this
+                // VM, and therefore routes via DOP_ALIAS_SEND.
                 //
                 // Without this, a `gen_server:call` reply (an alias-ref send to
                 // the caller's `[alias|Ref]` tag, OTP 24+) was misrouted to the
@@ -4167,9 +4158,7 @@ impl ProcessTable {
                 // emit path selects DOP_ALIAS_SEND when the target is an alias
                 // ref whose node differs from `erts_this_node`; a local ref
                 // carries `erts_this_node` and never takes that branch).
-                let is_local_ref = self.is_local_node(inner.node())
-                    || inner.node().as_str() == LOCAL_REF_NODE_SENTINEL;
-                if !is_local_ref {
+                if r.local_parts(&self.identity_domain).is_none() {
                     // Remote alias: queue an outbound alias send. The daemon
                     // flush emits DOP_ALTACT_SIG_SEND with the PRIO flag when
                     // `priority` is set and the peer negotiated
@@ -4182,10 +4171,10 @@ impl ProcessTable {
                     // (DOP_ALIAS_SEND_TT exists but is outside this scope).
                     self.pending_dist_sends.push(PendingDistSend {
                         target: DistSendTarget::AliasRef {
-                            alias: inner,
+                            alias: r.clone(),
                             priority,
                         },
-                        from: caller.clone(),
+                        from: sender_dream_pid.clone(),
                         msg: detach_remote_msg(msg),
                         trace_token: None,
                     });
@@ -4196,21 +4185,22 @@ impl ProcessTable {
                 // through `deliver_to_local_pid_routed` rather than pushing into
                 // this scheduler's process table directly. At N=1 the same helper
                 // reduces to local `send_with_token` delivery.
-                if let Some(owner_pid) = self.resolve_alias(&inner) {
+                if let Some(owner_pid) = self.resolve_alias(r) {
+                    let owner_key = owner_pid.to_erly();
                     // Record every routing of a reply to this alias, including a
                     // second delivery attempt that a per-ref timeline would miss
                     // once the first was consumed.
                     if dreamvm_resources::alias_trace::enabled() {
                         dreamvm_resources::alias_trace::record_exit_event(
                             "resolve",
-                            &inner,
-                            &format!("-> owner={owner_pid}"),
+                            r,
+                            &format!("-> owner={owner_key}"),
                         );
                     }
                     // EEP-76: the message is a priority message only when the
                     // `[priority]` option was passed AND this ref is an active
                     // priority alias. Otherwise it is delivered as ordinary.
-                    let is_prio = priority && self.is_priority_alias(&inner);
+                    let is_prio = priority && self.is_priority_alias(r);
                     // RECEIVER-SIDE alias model (OTP `handle_altact_msg`,
                     // `erl_proc_sig_queue.c:6012`): the sender resolves the alias
                     // ONLY to find the owner to route to; it does NOT commit the
@@ -4223,7 +4213,7 @@ impl ProcessTable {
                     // reply / Task.await) -> reset on tokenless.
                     return Ok(self.deliver_alias_msg_routed(
                         owner_pid,
-                        inner,
+                        r.clone(),
                         // The alias reply lands as a queued `Signal::AliasMsg`,
                         // which owns its term (`push_signal` detaches it off-heap
                         // for cross-thread drain), so this arm materializes an
@@ -4243,7 +4233,7 @@ impl ProcessTable {
                 // a late second reply falls through to the silent drop below. The
                 // Pid micro-path above is untouched: this cold arm only runs once
                 // `resolve_alias` has already answered "no live pid alias".
-                if let Some(sender) = self.take_channel_alias(&inner) {
+                if let Some(sender) = self.take_channel_alias(r) {
                     sender.send(detach_remote_msg(msg).into_term());
                     return Ok(None);
                 }
@@ -4278,27 +4268,29 @@ impl ProcessTable {
     /// byte-identical.
     fn deliver_to_local_pid_routed(
         &mut self,
-        target: ErlPid,
+        target: Pid,
         msg: &Term,
         token: MsgToken,
         wake_target_on_success: bool,
         priority: bool,
-    ) -> Option<ErlPid> {
+    ) -> Option<Pid> {
+        let target_pid = target.clone();
+        let target_key = self.packed_local_pid_key(&target)?;
         // Sibling-owned (or mid-migration): route onto the home scheduler's inbox.
         // `try_route_cross_sched` re-checks residency + the home resolver and only
         // routes when the target is genuinely owned elsewhere; it returns `false`
         // at N=1 (no outbox) and for a self-owned target, so we fall through to the
         // local delivery below. The envelope owns one heap-independent copy for
         // the scheduler hop; the producer consumes that detached value directly.
-        if !self.home_is_local(&target)
+        if !self.home_is_local(&target_pid)
             && self.try_route_cross_sched(CrossSchedSignal::Send {
-                target: Pid::new(target.clone()),
+                target: target_pid.clone(),
                 msg: dreamvm_term::OffHeapTerm::detach(msg),
                 // Carry the sender's three-state token across the scheduler seam
                 // in the layer-4 transport shape, so a tokenless USER send RESETS
                 // (and an active one INSTALLS) the sibling receiver exactly as the
                 // resident branch below does -- not the prior tokenless PRESERVE.
-                token: token.clone().into_staged(&Pid::new(target.clone())),
+                token: token.clone().into_staged(&target_pid),
                 priority,
             })
         {
@@ -4319,7 +4311,7 @@ impl ProcessTable {
         // mnesia_locker `tid_released` reply to a migrated transaction worker). A
         // target the directory does NOT hold is genuinely dead -> the direct push
         // misses and returns None, the OTP dead-pid no-op.
-        if !self.processes.contains_key(&target)
+        if self.processes.get_by_key(target_key).is_none()
             && let Some((home, producer)) =
                 self.inbox_directory.as_ref().and_then(|d| d.get(&target))
         {
@@ -4338,9 +4330,7 @@ impl ProcessTable {
             }
             producer.stage_message_token(transient, token, priority);
             if let Some(outbox) = &self.cross_sched {
-                outbox.senders[home].send(CrossSchedSignal::Wake {
-                    target: Pid::new(target.clone()),
-                });
+                outbox.senders[home].send(CrossSchedSignal::Wake { target: target_pid });
                 if let Some(wake) = &outbox.wake_home {
                     wake(home);
                 }
@@ -4419,13 +4409,19 @@ impl ProcessTable {
     /// is resident, so this is a bare `push_signal`.
     fn deliver_alias_msg_routed(
         &mut self,
-        owner: ErlPid,
-        alias: ErlRef,
+        owner: Pid,
+        alias: DreamRef,
         msg: Term,
         token: MsgToken,
         wake_target_on_success: bool,
         priority: bool,
-    ) -> Option<ErlPid> {
+    ) -> Option<Pid> {
+        debug_assert!(
+            owner.local_parts(&self.identity_domain).is_some(),
+            "alias routing requires an owner from this VM identity domain"
+        );
+        let exact_owner = owner;
+        let owner_key = self.packed_local_pid_key(&exact_owner)?;
         // Not resident in this table -> the owner is sibling-owned or stolen away.
         // Stage the AliasMsg into its migration-stable producer via the directory
         // (the single visibility point, ordered with the DOWN), then Wake its
@@ -4433,9 +4429,11 @@ impl ProcessTable {
         // process at N>1, so directory absence is the liveness oracle: no entry ->
         // genuinely dead -> drop (OTP dead-target no-op). At N=1 the directory is
         // never installed, so this branch is never taken.
-        if !self.processes.contains_key(&owner) {
-            if let Some((home, producer)) =
-                self.inbox_directory.as_ref().and_then(|d| d.get(&owner))
+        if self.processes.get_by_key(owner_key).is_none() {
+            if let Some((home, producer)) = self
+                .inbox_directory
+                .as_ref()
+                .and_then(|d| d.get(&exact_owner))
             {
                 // The signal crosses a scheduler thread that GCs independently:
                 // detach the message term off-heap so it is heap-independent (the
@@ -4458,6 +4456,7 @@ impl ProcessTable {
                 if let Some(outbox) = &self.cross_sched {
                     outbox.record_activity();
                 }
+                let owner_pid = exact_owner.clone();
                 producer.stage_signal(Signal::AliasMsg {
                     alias,
                     msg: transient,
@@ -4465,14 +4464,12 @@ impl ProcessTable {
                     priority,
                 });
                 if let Some(outbox) = &self.cross_sched {
-                    outbox.senders[home].send(CrossSchedSignal::Wake {
-                        target: Pid::new(owner.clone()),
-                    });
+                    outbox.senders[home].send(CrossSchedSignal::Wake { target: owner_pid });
                     if let Some(wake) = &outbox.wake_home {
                         wake(home);
                     }
                 }
-                return Some(owner);
+                return Some(exact_owner);
             }
             // Absent from this table and the directory: the owner is dead. Drop.
             return None;
@@ -4484,9 +4481,9 @@ impl ProcessTable {
         // behind an earlier still-staged message/signal across a co-residency flip.
         // N>1-gated (`+S 1` never stages, so this is skipped and byte-identical).
         if self.inbox_directory.is_some() {
-            self.ingest(&owner);
+            self.ingest(&exact_owner);
         }
-        if let Some(proc) = self.processes.get_mut(&owner) {
+        if let Some(proc) = self.processes.get_mut_by_key(owner_key) {
             if dreamvm_resources::alias_trace::enabled() {
                 let status = match proc.status {
                     ProcessStatus::Waiting => "Waiting",
@@ -4512,51 +4509,22 @@ impl ProcessTable {
                 priority,
             });
             if wake_target_on_success {
-                self.pending_wakeups.push(owner.clone());
+                self.pending_wakeups.push(exact_owner.clone());
             }
-            Some(owner)
+            Some(exact_owner)
         } else {
             None
         }
     }
 
-    /// The local node atom for this table's PID generator.
-    ///
-    /// Locality helpers compare targets with this identity and the optional
-    /// wire alias before choosing the resident table or distribution path.
-    pub fn local_node(&self) -> &erly_symbols::Atom {
-        self.pid_gen.node()
+    /// The VM domain's current wire-visible node atom.
+    pub fn local_node(&self) -> erly_symbols::Atom {
+        self.identity_domain.wire_identity().atom().clone()
     }
 
-    /// Set the wire-visible alias for this table's boot-time local identity.
-    ///
-    /// This does not rewrite existing pids. It only teaches local lookup that a
-    /// creation-stripped inbound pid addressed to `node` names the same local
-    /// process as its `nonode@nohost` internal key.
-    pub fn set_wire_node_alias(&mut self, node: erly_symbols::Atom) {
-        self.wire_node_alias = Some(node);
-    }
-
-    /// Clear the wire alias after its complete distribution incarnation has
-    /// been torn down.
-    ///
-    /// The runtime owner must settle peer node-down effects before calling
-    /// this. Listener-only shutdown must retain the alias while peers remain.
-    pub fn clear_wire_node_alias(&mut self) {
-        self.wire_node_alias = None;
-    }
-
-    /// The wire-visible alias assigned to this VM after scheduler construction.
-    ///
-    /// Sibling scheduler construction copies this identity so every local
-    /// ownership check in a multi-scheduler VM classifies the same pid alike.
-    pub fn wire_node_alias(&self) -> Option<&erly_symbols::Atom> {
-        self.wire_node_alias.as_ref()
-    }
-
-    /// Whether `node` names this process table, including its wire alias.
+    /// Whether `node` is the VM domain's current wire-visible identity.
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
-        node == self.local_node() || self.wire_node_alias.as_ref() == Some(node)
+        node == &self.local_node()
     }
 
     /// Resolve a fiber timer destination against this VM's live node identity.
@@ -4568,7 +4536,9 @@ impl ProcessTable {
     #[doc(hidden)]
     pub fn normalize_fiber_timer_dest(&self, dest: &Term) -> Result<Term, SendError> {
         match dest.view() {
-            ReprView::Pid(pid) if self.is_local_node(pid.inner().node()) => Ok(dest.clone()),
+            ReprView::Pid(pid) if pid.local_parts(&self.identity_domain).is_some() => {
+                Ok(dest.clone())
+            }
             ReprView::Atom(_) => Ok(dest.clone()),
             ReprView::Tuple(elements) if elements.len() == 2 => {
                 match (elements[0].view(), elements[1].view()) {
@@ -4584,119 +4554,26 @@ impl ProcessTable {
         }
     }
 
-    /// Convert a pid that names this VM to its internal process identity.
+    /// Retain a pid only when its opaque provenance belongs to this VM.
     ///
-    /// Local process ownership is node-alias and creation agnostic. In
-    /// particular, a pid minted while an embedded VM was still
-    /// `nonode@nohost` may return from distribution carrying the VM's assigned
-    /// wire name and live creation. OTP decodes that external pid back to the
-    /// same internal `(id, serial)` identity; DREAM performs the equivalent
-    /// normalization at local ownership and routing boundaries.
-    ///
-    /// Returns `None` for a pid owned by another node.
-    pub fn canonical_local_pid<'a>(&self, pid: &'a ErlPid) -> Option<std::borrow::Cow<'a, ErlPid>> {
-        self.is_local_node(pid.node())
-            .then(|| self.localize_pid_for_lookup(pid))
+    /// Distribution ingress classifies source-erased wire values before this
+    /// seam. Matching visible node/id/serial fields never recover authority.
+    pub fn canonical_local_pid(&self, pid: &Pid) -> Option<Pid> {
+        pid.local_parts(&self.identity_domain)?;
+        Some(pid.clone())
+    }
+
+    fn project_local_pid(&self, pid: &Pid) -> Option<Pid> {
+        pid.local_parts(&self.identity_domain)?;
+        Some(pid.clone())
     }
 
     /// Whether this table has a node identity that can route distribution work.
     ///
-    /// An embedded named VM keeps `nonode@nohost` as its internal process
-    /// identity and installs the configured node name as a wire alias. Either a
-    /// named generator or that alias is enough to accept remote lifecycle
-    /// effects; only a sentinel identity without an alias is non-distributed.
+    /// The shared domain changes from `nonode@nohost` only after the runtime
+    /// owner activates a distribution incarnation.
     pub fn has_distribution_identity(&self) -> bool {
-        self.local_node().as_str() != NON_DISTRIBUTED_NODE || self.wire_node_alias.is_some()
-    }
-
-    /// Normalize a lookup-target pid to this table's local-key shape.
-    ///
-    /// A pid naming *this* node identifies one of our own processes, and our
-    /// own processes are keyed in [`Self::processes`] under the creation the
-    /// [`PidGenerator`] mints with (`self.pid_gen.creation()` -- `0` in
-    /// production, since the daemon seeds only the lifecycle-global creation,
-    /// not the generator; see `dreamvm-distribution::local_identity`). But a
-    /// local pid that has round-tripped over Erlang distribution comes back
-    /// carrying the live EPMD-assigned creation that
-    /// `LocalNodeIdentity::resolve` stamped on the way out. Hashing that
-    /// stamped pid against the `creation = 0` table key MISSES, so a local
-    /// `Pid ! Msg` to a dist-round-tripped local pid would silently drop the
-    /// message. This restores the table key.
-    ///
-    /// The rule mirrors OTP exactly: a *local* pid carries no creation in its
-    /// internal representation at all. `dec_pid` converts an inbound external
-    /// pid to an *internal* one via `make_internal_pid` (dropping creation) whenever `dec_is_this_node(sysname, cre)` holds (the
-    /// node name matches `erts_this_node->sysname`), and
-    /// `_unchecked_internal_pid_node` is *always* `erts_this_node`, so an
-    /// internal pid's identity is purely `(num, ser)`. DREAM keys local
-    /// processes by the full [`ErlPid`], so the equivalent of "drop creation" is
-    /// "rewrite creation to the generator's local-key value", done here at the
-    /// lookup boundary rather than at decode time, the same shape as
-    /// `normalize_timer_ref_for_lookup` in `dreamvm-bif-erlang`.
-    ///
-    /// A pid naming a foreign node, or one whose creation already matches the
-    /// generator's, is returned borrowed unchanged (no allocation on the hot
-    /// path). Only a same-node pid with a divergent creation is re-minted.
-    fn localize_pid_for_lookup<'a>(&self, pid: &'a ErlPid) -> std::borrow::Cow<'a, ErlPid> {
-        let local_creation = self.pid_gen.creation();
-        let wire_alias = self
-            .wire_node_alias
-            .as_ref()
-            .is_some_and(|node| node == pid.node());
-        if wire_alias {
-            std::borrow::Cow::Owned(ErlPid::new(
-                self.local_node().clone(),
-                pid.id(),
-                pid.serial(),
-                local_creation,
-            ))
-        } else if pid.node() == self.local_node() && pid.creation() != local_creation {
-            std::borrow::Cow::Owned(ErlPid::new(
-                pid.node().clone(),
-                pid.id(),
-                pid.serial(),
-                local_creation,
-            ))
-        } else {
-            std::borrow::Cow::Borrowed(pid)
-        }
-    }
-
-    /// Normalize a lookup-target reference to this table's local-key shape.
-    ///
-    /// DREAM stores local references using the node identity they were minted
-    /// with and creation `0`. Distribution stamps the live node name and
-    /// creation onto those references on the wire. When an initially unnamed
-    /// VM adopts a peer-assigned dynamic name, the node field changes as well:
-    /// a reply to a pre-name reference arrives as `Assigned@Host`, while the
-    /// pending request is still keyed under `nonode@nohost`.
-    ///
-    /// OTP decodes a reference naming the current node as an internal ref, whose
-    /// identity is only its id words. DREAM preserves the richer canonical type,
-    /// so it performs the equivalent rewrite at lookup boundaries. Foreign refs
-    /// remain borrowed and unchanged.
-    pub fn localize_ref_for_lookup<'a>(&self, ref_: &'a ErlRef) -> std::borrow::Cow<'a, ErlRef> {
-        let local_creation = self.pid_gen.creation();
-        let node = if self
-            .wire_node_alias
-            .as_ref()
-            .is_some_and(|node| node == ref_.node())
-        {
-            self.local_node()
-        } else if ref_.node() == self.local_node() {
-            ref_.node()
-        } else {
-            return std::borrow::Cow::Borrowed(ref_);
-        };
-
-        if node == ref_.node() && ref_.creation() == local_creation {
-            return std::borrow::Cow::Borrowed(ref_);
-        }
-
-        match ErlRef::new(node.clone(), local_creation, ref_.ids()) {
-            Ok(local) => std::borrow::Cow::Owned(local),
-            Err(_) => std::borrow::Cow::Borrowed(ref_),
-        }
+        self.local_node().as_str() != NON_DISTRIBUTED_NODE
     }
 
     /// Return a clone of the `Arc<PidGenerator>` for callers that need to mint
@@ -4721,11 +4598,10 @@ impl ProcessTable {
     /// With no cross-scheduler outbox, the runtime has one scheduler and every
     /// local-node pid is local. Callers use [`Self::try_route_cross_sched`] when
     /// this method reports a sibling-owned target.
-    pub fn home_is_local(&self, target: &ErlPid) -> bool {
-        let Some(target) = self.canonical_local_pid(target) else {
+    pub fn home_is_local(&self, target: &Pid) -> bool {
+        if target.local_parts(&self.identity_domain).is_none() {
             return false; // remote-node pid: not owned by any local scheduler.
-        };
-        let target = target.as_ref();
+        }
         match &self.cross_sched {
             // N=1: one scheduler owns every local-node pid.
             None => true,
@@ -4744,9 +4620,7 @@ impl ProcessTable {
             // table when packed, so `owns` is false for it and the resolver (now
             // carrying the published override -> sibling) drives the forward-on-miss
             // -- residency and the override agree.
-            Some(outbox) => {
-                self.processes.contains_key(target) || (outbox.home_of)(target) == outbox.home
-            }
+            Some(outbox) => self.contains(target) || (outbox.home_of)(target) == outbox.home,
         }
     }
 
@@ -4764,7 +4638,7 @@ impl ProcessTable {
         &mut self,
         home: usize,
         senders: Vec<CrossSchedSender>,
-        home_of: Box<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+        home_of: Box<dyn Fn(&Pid) -> usize + Send + Sync>,
     ) {
         debug_assert!(
             home < senders.len(),
@@ -4820,7 +4694,7 @@ impl ProcessTable {
 
     /// Current owning scheduler for a live local pid, according to the
     /// migration-stable inbox directory.
-    pub fn inbox_owner(&self, pid: &ErlPid) -> Option<usize> {
+    pub fn inbox_owner(&self, pid: &Pid) -> Option<usize> {
         self.inbox_directory
             .as_ref()
             .and_then(|directory| directory.get(pid))
@@ -4885,10 +4759,10 @@ impl ProcessTable {
     /// to its pure home. Returns `None` for a remote-node pid (it routes via the
     /// dist queue, not a sibling) and at N=1 (no outbox -> no sibling to re-home
     /// to).
-    pub fn resolve_home(&self, target: &ErlPid) -> Option<usize> {
+    pub fn resolve_home(&self, target: &Pid) -> Option<usize> {
         let outbox = self.cross_sched.as_ref()?;
-        let target = self.canonical_local_pid(target)?;
-        Some((outbox.home_of)(target.as_ref()))
+        target.local_parts(&self.identity_domain)?;
+        Some((outbox.home_of)(target))
     }
 
     /// Route `signal` to its target's home scheduler inbox if the target is
@@ -4910,18 +4784,18 @@ impl ProcessTable {
         let Some(outbox) = &self.cross_sched else {
             return false;
         };
-        let Some(target) = self.canonical_local_pid(signal.target().inner()) else {
+        let exact_target = signal.target();
+        let Some(target) = self.project_local_pid(exact_target) else {
             return false; // remote-node: the dist queue handles it, not a sibling.
         };
-        let target = target.as_ref();
         // Physically resident here: do NOT route away (mirrors the residency-first
         // check in `home_is_local`). Closes the spawn-then-send race -- a freshly-
         // spawned child whose override is not yet published lives here and must be
         // delivered locally, not routed to the sibling its pure-resolver home names.
-        if self.processes.contains_key(target) {
+        if self.contains(&target) {
             return false;
         }
-        let home = (outbox.home_of)(target);
+        let home = (outbox.home_of)(exact_target);
         if home == outbox.home {
             return false; // self-owned: local fast path.
         }
@@ -4985,17 +4859,16 @@ impl ProcessTable {
         let Some(outbox) = &self.cross_sched else {
             return false;
         };
-        let Some(target) = self.canonical_local_pid(signal.target().inner()) else {
+        let Some(target) = self.project_local_pid(signal.target()) else {
             return false; // remote-node: the dist queue handles it.
         };
-        let target = target.as_ref();
-        if self.processes.contains_key(target) {
+        if self.contains(&target) {
             return false; // resident here: the caller delivers locally.
         }
         let Some(dir) = &self.inbox_directory else {
             return false;
         };
-        if dir.get(target).is_some() && is_cross_sched_delivery(&signal) {
+        if dir.get(&target).is_some() && is_cross_sched_delivery(&signal) {
             outbox.record_activity();
             return self.deliver_cross_sched_via_producer(outbox, dir, signal);
         }
@@ -5020,10 +4893,13 @@ impl ProcessTable {
         signal: CrossSchedSignal,
     ) -> bool {
         let target = signal.target().clone();
+        let Some(target_key) = self.project_local_pid(&target) else {
+            return false;
+        };
         // The Wake goes to the DIRECTORY's home (published synchronously at spawn /
         // migration), NOT the pure `home_of` -- so it reaches the scheduler the
         // target is actually resident on even inside the spawn window.
-        let Some((wake_home, producer)) = dir.get(target.inner()) else {
+        let Some((wake_home, producer)) = dir.get(&target_key) else {
             // Dead target: directory absence is the liveness oracle (the directory
             // holds every live process). A `Monitor` of a dead pid delivers an
             // immediate `noproc` DOWN to the watcher (OTP's inline noproc DOWN);
@@ -5087,7 +4963,7 @@ impl ProcessTable {
             }
             CrossSchedSignal::Monitor { from, mref, .. } => {
                 if !producer.stage_relationship_signal(Signal::Monitor {
-                    ref_id: mref.inner().clone(),
+                    ref_id: mref.clone(),
                     by: from.clone(),
                 }) {
                     self.deliver_noproc_down(outbox, dir, from, mref, target);
@@ -5095,9 +4971,7 @@ impl ProcessTable {
                 }
             }
             CrossSchedSignal::Demonitor { mref, .. } => {
-                if !producer.stage_relationship_signal(Signal::Demonitor {
-                    ref_id: mref.into_inner(),
-                }) {
+                if !producer.stage_relationship_signal(Signal::Demonitor { ref_id: mref }) {
                     return false;
                 }
             }
@@ -5108,7 +4982,7 @@ impl ProcessTable {
                 ..
             } => {
                 let _ = producer.stage_detached_signal(StagedSignal::down_detached(
-                    mref.into_inner(),
+                    mref,
                     crate::MonitorObject::Pid(watched),
                     reason,
                 ));
@@ -5173,13 +5047,16 @@ impl ProcessTable {
         mref: dreamvm_term::Ref,
         watched: Pid,
     ) {
-        let Some((watcher_home, producer)) = dir.get(watcher.inner()) else {
+        let Some(watcher_key) = self.project_local_pid(&watcher) else {
+            return;
+        };
+        let Some((watcher_home, producer)) = dir.get(&watcher_key) else {
             return; // watcher also gone: nothing to notify.
         };
         let noproc =
             Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
         producer.stage_signal(Signal::Down {
-            ref_id: mref.into_inner(),
+            ref_id: mref,
             object: crate::MonitorObject::Pid(watched),
             reason: noproc,
         });
@@ -5218,7 +5095,7 @@ impl ProcessTable {
     /// signal drain) and when a `Wake` hint schedules it. Nothing-staged is the
     /// fast path (one relaxed atomic load in `take_staged`); at `+S 1` no producer
     /// is ever written, so this is a no-op -- byte-identical to the pre-split path.
-    pub fn ingest(&mut self, pid: &ErlPid) {
+    pub fn ingest(&mut self, pid: &Pid) {
         let _ = self.ingest_with_activity(pid);
     }
 
@@ -5228,8 +5105,8 @@ impl ProcessTable {
     /// process moved only because its prior scheduler went offline. Other
     /// callers use [`Self::ingest`].
     #[doc(hidden)]
-    pub fn ingest_with_activity(&mut self, pid: &ErlPid) -> bool {
-        let staged = match self.processes.get(pid) {
+    pub fn ingest_with_activity(&mut self, pid: &Pid) -> bool {
+        let staged = match self.get(pid) {
             Some(proc) => proc.inbox.take_staged(),
             None => return false,
         };
@@ -5237,8 +5114,8 @@ impl ProcessTable {
     }
 
     /// Close relationship admission, then fold every delivery admitted first.
-    fn close_inbox_and_ingest(&mut self, pid: &ErlPid) {
-        let staged = match self.processes.get(pid) {
+    fn close_inbox_and_ingest(&mut self, pid: &Pid) {
+        let staged = match self.get(pid) {
             Some(proc) => proc.inbox.close_and_take_staged(),
             None => return,
         };
@@ -5257,9 +5134,12 @@ impl ProcessTable {
     /// `Signal::Link` and `Signal::Monitor` carry no priority or registered-name
     /// metadata: priority state lives on the observer/source half, while named
     /// monitors use the table's direct name-monitor path rather than this signal.
-    fn clean_up_exit_relationship_signals(&mut self, pid: &ErlPid) {
+    fn clean_up_exit_relationship_signals(&mut self, pid: &Pid) {
+        let dying_pid = self
+            .get(pid)
+            .map(|process| process.pid.clone())
+            .unwrap_or_else(|| pid.clone());
         let signals: Vec<Signal> = self
-            .processes
             .get(pid)
             .map(|process| {
                 process
@@ -5283,12 +5163,11 @@ impl ProcessTable {
         for signal in signals {
             match signal {
                 Signal::Link { from } => {
-                    let from = from.into_inner();
-                    if !self.is_local_node(from.node()) {
+                    if from.local_parts(&self.identity_domain).is_none() {
                         self.pending_dist_relationship_noprocs.push(
                             PendingDistRelationshipNoproc::Link {
-                                local: pid.clone(),
-                                remote: from,
+                                local: dying_pid.clone(),
+                                remote: from.clone(),
                             },
                         );
                         continue;
@@ -5297,8 +5176,8 @@ impl ProcessTable {
                         self.atom_table.intern("noproc").expect("atom table cap"),
                     );
                     let exit = CrossSchedSignal::Exit {
-                        target: Pid::new(from.clone()),
-                        from: Pid::new(pid.clone()),
+                        target: from.clone(),
+                        from: dying_pid.clone(),
                         reason: OffHeapTerm::detach(&noproc),
                         link_exit: true,
                         priority: false,
@@ -5308,9 +5187,9 @@ impl ProcessTable {
                     {
                         continue;
                     }
-                    let should_wake = if let Some(process) = self.processes.get_mut(&from) {
+                    let should_wake = if let Some(process) = self.get_mut(&from) {
                         process.push_signal(Signal::Exit {
-                            from: Pid::new(pid.clone()),
+                            from: dying_pid.clone(),
                             reason: ExitReason::Abnormal(noproc),
                             link_exit: true,
                             normal_kills: false,
@@ -5326,21 +5205,20 @@ impl ProcessTable {
                     }
                 }
                 Signal::Unlink { from, id } => {
-                    let from = from.into_inner();
-                    let unlinking_back = self.processes.get(pid).is_some_and(|process| {
+                    let unlinking_back = self.get(pid).is_some_and(|process| {
                         process
                             .rare_opt()
                             .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
                     });
-                    if !unlinking_back && let Some(process) = self.processes.get_mut(pid) {
+                    if !unlinking_back && let Some(process) = self.get_mut(pid) {
                         let rare = process.rare_mut();
                         rare.links.remove(&from);
                         rare.priority_links.remove(&from);
                     }
 
                     let ack = CrossSchedSignal::UnlinkAck {
-                        target: Pid::new(from.clone()),
-                        from: Pid::new(pid.clone()),
+                        target: from.clone(),
+                        from: dying_pid.clone(),
                         id,
                     };
                     if self.route_delivery_via_directory(ack.clone())
@@ -5348,9 +5226,9 @@ impl ProcessTable {
                     {
                         continue;
                     }
-                    let should_wake = if let Some(process) = self.processes.get_mut(&from) {
+                    let should_wake = if let Some(process) = self.get_mut(&from) {
                         process.push_signal(Signal::UnlinkAck {
-                            from: Pid::new(pid.clone()),
+                            from: dying_pid.clone(),
                             id,
                         });
                         process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
@@ -5363,13 +5241,12 @@ impl ProcessTable {
                 }
                 Signal::UnlinkAck { .. } => {}
                 Signal::Monitor { ref_id, by } => {
-                    let by = by.into_inner();
-                    if !self.is_local_node(by.node()) {
+                    if by.local_parts(&self.identity_domain).is_none() {
                         self.pending_dist_relationship_noprocs.push(
                             PendingDistRelationshipNoproc::Monitor {
-                                local: pid.clone(),
-                                watcher: by,
-                                ref_: ref_id,
+                                local: dying_pid.clone(),
+                                watcher: by.clone(),
+                                ref_: ref_id.clone(),
                             },
                         );
                         continue;
@@ -5378,9 +5255,9 @@ impl ProcessTable {
                         self.atom_table.intern("noproc").expect("atom table cap"),
                     );
                     let down = CrossSchedSignal::MonitorDown {
-                        target: Pid::new(by.clone()),
-                        mref: dreamvm_term::Ref::new(ref_id.clone()),
-                        watched: Pid::new(pid.clone()),
+                        target: by.clone(),
+                        mref: ref_id.clone(),
+                        watched: dying_pid.clone(),
                         reason: OffHeapTerm::detach(&noproc),
                     };
                     if self.route_delivery_via_directory(down.clone())
@@ -5388,10 +5265,10 @@ impl ProcessTable {
                     {
                         continue;
                     }
-                    let should_wake = if let Some(process) = self.processes.get_mut(&by) {
+                    let should_wake = if let Some(process) = self.get_mut(&by) {
                         process.push_signal(Signal::Down {
                             ref_id,
-                            object: crate::MonitorObject::Pid(Pid::new(pid.clone())),
+                            object: crate::MonitorObject::Pid(dying_pid.clone()),
                             reason: noproc,
                         });
                         process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
@@ -5408,7 +5285,7 @@ impl ProcessTable {
         }
     }
 
-    fn fold_staged(&mut self, pid: &ErlPid, staged: Vec<StagedEntry>) -> bool {
+    fn fold_staged(&mut self, pid: &Pid, staged: Vec<StagedEntry>) -> bool {
         let ingested = !staged.is_empty();
         for entry in staged {
             match entry {
@@ -5433,7 +5310,7 @@ impl ProcessTable {
                     self.send_msg_token_prio(pid, &term, token.into_token(), priority);
                 }
                 StagedEntry::Signal(signal) => {
-                    if let Some(proc) = self.processes.get_mut(pid) {
+                    if let Some(proc) = self.get_mut(pid) {
                         proc.inbox.push_signal((*signal).into_signal());
                     }
                 }
@@ -5447,14 +5324,17 @@ impl ProcessTable {
     /// This is the current-process receive fast lane. Empty ingests avoid the
     /// `ErlPid` node check and full-key recomputation while preserving the same
     /// routed message semantics as [`Self::ingest`] whenever staged work exists.
-    pub fn ingest_by_local_key(&mut self, key: LocalPidKey) {
-        let (pid, staged) = match self.processes.get_by_key(key) {
+    pub fn ingest_by_local_key(&mut self, key: &LocalPidKey) {
+        let Some(packed) = key.packed_for(&self.identity_domain) else {
+            return;
+        };
+        let (pid, staged) = match self.processes.get_by_key(packed) {
             Some(proc) => {
                 let staged = proc.inbox.take_staged();
                 if staged.is_empty() {
                     return;
                 }
-                (proc.pid.inner().clone(), staged)
+                (proc.pid.clone(), staged)
             }
             None => return,
         };
@@ -5468,7 +5348,7 @@ impl ProcessTable {
                     self.send_msg_token_prio(&pid, &term, token.into_token(), priority);
                 }
                 StagedEntry::Signal(signal) => {
-                    if let Some(proc) = self.processes.get_mut_by_key(key) {
+                    if let Some(proc) = self.processes.get_mut_by_key(packed) {
                         proc.inbox.push_signal((*signal).into_signal());
                     }
                 }
@@ -5482,14 +5362,17 @@ impl ProcessTable {
     /// has pending signals after the fold. In the common case (no staged
     /// entries), this is a single read-only table lookup that also checks
     /// the signal queue, saving a separate lookup.
-    pub fn ingest_by_local_key_and_check(&mut self, key: LocalPidKey) -> bool {
-        let (pid, staged) = match self.processes.get_by_key(key) {
+    pub fn ingest_by_local_key_and_check(&mut self, key: &LocalPidKey) -> bool {
+        let Some(packed) = key.packed_for(&self.identity_domain) else {
+            return false;
+        };
+        let (pid, staged) = match self.processes.get_by_key(packed) {
             Some(proc) => {
                 let staged = proc.inbox.take_staged();
                 if staged.is_empty() {
                     return proc.has_pending_signals();
                 }
-                (proc.pid.inner().clone(), staged)
+                (proc.pid.clone(), staged)
             }
             None => return false,
         };
@@ -5503,23 +5386,27 @@ impl ProcessTable {
                     self.send_msg_token_prio(&pid, &term, token.into_token(), priority);
                 }
                 StagedEntry::Signal(signal) => {
-                    if let Some(proc) = self.processes.get_mut_by_key(key) {
+                    if let Some(proc) = self.processes.get_mut_by_key(packed) {
                         proc.inbox.push_signal((*signal).into_signal());
                     }
                 }
             }
         }
         self.processes
-            .get_by_key(key)
+            .get_by_key(packed)
             .is_some_and(|p| p.has_pending_signals())
     }
 
     /// Combined [`Self::ingest`] + signal check, the full-pid variant.
-    pub fn ingest_and_check(&mut self, pid: &ErlPid) -> bool {
-        let Some(key) = self.local_pid_key(pid) else {
+    pub fn ingest_and_check(&mut self, pid: &Pid) -> bool {
+        let Some(key) = self.packed_local_pid_key(pid) else {
             return false;
         };
-        self.ingest_by_local_key_and_check(key)
+        let local_key = LocalPidKey {
+            domain: self.identity_domain.clone(),
+            packed: key,
+        };
+        self.ingest_by_local_key_and_check(&local_key)
     }
     /// poll-cell or the cross-scheduler reply route (the N>1 request/reply RESUME
     /// leg, K-A 5f).
@@ -5556,7 +5443,7 @@ impl ProcessTable {
         // Self-owned requester (every N=1 case): the in-process poll-cell is the
         // transport. `home_is_local` is the pure node check at N=1 (no outbox), so
         // this is always taken there -- byte-identical.
-        if self.home_is_local(requester.inner()) {
+        if self.home_is_local(requester) {
             cell.deliver(result);
             return;
         }
@@ -5640,11 +5527,9 @@ impl ProcessTable {
     /// the caller's responsibility -- this method moves only the `Process` record;
     /// the scheduler sequences the full handoff (pack task, pack process, publish
     /// override, route the `Migrate` signal) in one drain pass under its `&mut`.
-    pub fn pack_for_migration(&mut self, pid: &ErlPid) -> Option<MigratingProcess> {
-        if !self.is_local_node(pid.node()) {
-            return None;
-        }
-        match self.processes.get(pid) {
+    pub fn pack_for_migration(&mut self, pid: &Pid) -> Option<MigratingProcess> {
+        let key = self.packed_local_pid_key(pid)?;
+        match self.processes.get_by_key(key) {
             Some(proc) if proc.is_migratable() => {}
             _ => return None,
         }
@@ -5653,15 +5538,14 @@ impl ProcessTable {
         // VM-wide live-process count.
         let dist_spawn_migration = self
             .processes
-            .get(pid)
+            .get_by_key(key)
             .and_then(Process::rare_opt)
             .is_some_and(|rare| !rare.dist_spawn_reply_state.is_empty())
             .then(|| self.dist_spawn_cleanup.begin_pending_reply_migration());
         let admission = Arc::clone(&self.process_admission);
-        let mut process = self.processes.remove(pid)?;
+        let mut process = self.processes.remove_by_key(key)?;
         let admission = crate::process_limit::ProcessAdmissionReservation::existing(admission);
-        self.pending_work_limited_processes
-            .remove(&LocalPidMap::local_key(pid));
+        self.pending_work_limited_processes.remove(&key);
         // Migrate the `receive ... after T` timer WITH the process. Its live entry
         // sits in THIS (origin) scheduler's per-table timer wheel, which the
         // destination cannot see; left behind, it fires here with the process gone
@@ -5690,8 +5574,12 @@ impl ProcessTable {
     /// links / monitors / mailbox / signal queue are valid as-is because they are
     /// identity sets (pids / refs), not pointers into any table -- identity is
     /// location-independent, so no rewriting is needed on the new home.
-    pub fn install_migrated(&mut self, pid: ErlPid, migrating: MigratingProcess) {
+    pub fn install_migrated(&mut self, migrating: MigratingProcess) {
         let (mut process, admission, dist_spawn_migration) = migrating.into_parts();
+        let pid = process.pid.clone();
+        let key = self
+            .packed_local_pid_key(&pid)
+            .expect("a migrated process must retain this VM's PID authority");
         assert!(
             admission.belongs_to(&self.process_admission),
             "a process can only migrate between tables in the same VM"
@@ -5703,12 +5591,11 @@ impl ProcessTable {
             );
         }
         assert!(
-            !self.processes.contains_key(&pid),
+            self.processes.get_by_key(key).is_none(),
             "a migrated process cannot replace a resident process"
         );
         if !process.pending_work_limits().is_empty() {
-            self.pending_work_limited_processes
-                .insert(LocalPidMap::local_key(&pid));
+            self.pending_work_limited_processes.insert(key);
         }
         // Decoupled-delivery (ADR 0022): re-publish the migrated process's
         // producer into the shared directory + REFRESH its home to this scheduler
@@ -5718,7 +5605,7 @@ impl ProcessTable {
         // double-count).
         let home = self.cross_sched_home();
         if let (Some(dir), Some(home)) = (&self.inbox_directory, home) {
-            dir.set(pid.clone(), home, process.inbox.producer());
+            dir.set(&process.pid, home, process.inbox.producer());
         }
         // Re-arm a migrated `receive ... after T` timer on THIS scheduler's wheel.
         // `pack_for_migration` cancelled the origin entry and cleared the ref but
@@ -5737,7 +5624,7 @@ impl ProcessTable {
             );
             process.receive_timer = Some(timer_ref);
         }
-        self.processes.insert(pid, process);
+        self.processes.insert(key, process);
         if dist_spawn_migration.is_some() {
             // Node-down may have crossed the migration handoff through the
             // separate distribution inbox. The reservation keeps quarantine
@@ -5756,16 +5643,12 @@ impl ProcessTable {
     /// acquires a fresh VM-wide admission slot and publishes the process only
     /// after admission succeeds.
     #[doc(hidden)]
-    pub fn try_install_process(
-        &mut self,
-        pid: ErlPid,
-        process: Process,
-    ) -> Result<(), SpawnLimitError> {
+    pub fn try_install_process(&mut self, process: Process) -> Result<(), SpawnLimitError> {
         let permit = self
             .process_admission_handle()
             .try_reserve()
             .ok_or(SpawnLimitError)?;
-        self.install_reserved_process(pid, process, permit);
+        self.install_reserved_process(process, permit);
         Ok(())
     }
 
@@ -5774,33 +5657,31 @@ impl ProcessTable {
     #[doc(hidden)]
     pub fn install_reserved_process(
         &mut self,
-        pid: ErlPid,
         process: Process,
         permit: crate::ProcessAdmissionPermit,
     ) {
+        let pid = process.pid.clone();
+        let key = self
+            .packed_local_pid_key(&pid)
+            .expect("an installed process must retain this VM's PID authority");
         assert!(
-            !self.processes.contains_key(&pid),
+            self.processes.get_by_key(key).is_none(),
             "an installed process cannot replace a resident process"
-        );
-        assert_eq!(
-            process.pid.inner(),
-            &pid,
-            "the installed process record must carry the installation pid"
         );
         assert!(
             permit.belongs_to(&self.process_admission),
             "a reserved process can only be installed in its originating VM"
         );
         if !process.pending_work_limits().is_empty() {
-            self.pending_work_limited_processes
-                .insert(LocalPidMap::local_key(&pid));
+            self.pending_work_limited_processes.insert(key);
         }
         let home = self.cross_sched_home();
         if let (Some(dir), Some(home)) = (&self.inbox_directory, home) {
-            dir.set(pid.clone(), home, process.inbox.producer());
+            dir.set(&process.pid, home, process.inbox.producer());
         }
-        self.processes.insert(pid.clone(), process);
-        self.live_set.insert(pid);
+        let exact_pid = process.pid.clone();
+        self.processes.insert(key, process);
+        self.live_set.insert(exact_pid);
         permit.commit();
     }
 
@@ -5811,8 +5692,8 @@ impl ProcessTable {
     /// arriving for a pid the table no longer owns (it just migrated away) is
     /// re-routed one hop to the pid's new home rather than dropped. `contains`
     /// already exists; this is its migration-readable alias at the routing seam.
-    pub fn owns(&self, pid: &ErlPid) -> bool {
-        self.is_local_node(pid.node()) && self.processes.contains_key(pid)
+    pub fn owns(&self, pid: &Pid) -> bool {
+        self.contains(pid)
     }
 
     // -----------------------------------------------------------------------
@@ -5839,7 +5720,7 @@ impl ProcessTable {
     /// OTP citation: `erl_process.c::create_process` -- the PID counter is
     /// incremented, a new PCB is allocated, and the process is enqueued on
     /// the run queue.
-    pub fn spawn(&mut self, opts: SpawnOpts) -> ErlPid {
+    pub fn spawn(&mut self, opts: SpawnOpts) -> Pid {
         self.spawn_impl(None, opts, false)
             .expect("ProcessTable::spawn: +P process limit reached; use try_spawn to handle SpawnLimitError")
     }
@@ -5851,7 +5732,7 @@ impl ProcessTable {
     ///
     /// OTP: `bif.c::spawn_3` checks the return value of `create_process`
     /// (`erl_process.c`) and raises `EXC_SYSTEM_LIMIT` on failure.
-    pub fn try_spawn(&mut self, opts: SpawnOpts) -> Result<ErlPid, SpawnLimitError> {
+    pub fn try_spawn(&mut self, opts: SpawnOpts) -> Result<Pid, SpawnLimitError> {
         self.spawn_impl(None, opts, false)
     }
 
@@ -5872,9 +5753,9 @@ impl ProcessTable {
     /// OTP: `erl_create_process` (group-leader copy) and `spawn_3`.
     pub fn try_spawn_from(
         &mut self,
-        parent_pid: &ErlPid,
+        parent_pid: &Pid,
         opts: SpawnOpts,
-    ) -> Result<ErlPid, SpawnLimitError> {
+    ) -> Result<Pid, SpawnLimitError> {
         self.spawn_impl(Some(parent_pid.clone()), opts, false)
     }
 
@@ -5891,10 +5772,8 @@ impl ProcessTable {
     /// OTP: `erlang:spawn_link/1,3` internally calls `erts_internal:create_process`
     /// with the `link` flag set so the link is established atomically at PCB
     /// creation time.
-    pub fn spawn_link(&mut self, parent_pid: &ErlPid, opts: SpawnOpts) -> Option<ErlPid> {
-        if !self.processes.contains_key(parent_pid) {
-            return None;
-        }
+    pub fn spawn_link(&mut self, parent_pid: &Pid, opts: SpawnOpts) -> Option<Pid> {
+        self.resident_pid(parent_pid)?;
         let child_pid = self
             .spawn_impl(Some(parent_pid.clone()), opts, true)
             .expect("ProcessTable::spawn_link: +P process limit reached; use try_spawn_link to handle SpawnLimitError");
@@ -5908,10 +5787,10 @@ impl ProcessTable {
     /// process limit is reached.
     pub fn try_spawn_link(
         &mut self,
-        parent_pid: &ErlPid,
+        parent_pid: &Pid,
         opts: SpawnOpts,
-    ) -> Result<Option<ErlPid>, SpawnLimitError> {
-        if !self.processes.contains_key(parent_pid) {
+    ) -> Result<Option<Pid>, SpawnLimitError> {
+        if self.resident_pid(parent_pid).is_none() {
             return Ok(None);
         }
         let child_pid = self.spawn_impl(Some(parent_pid.clone()), opts, true)?;
@@ -5967,9 +5846,9 @@ impl ProcessTable {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_dist_spawn_request(
         &mut self,
-        remote_parent: &ErlPid,
-        request_ref: &ErlRef,
-        group_leader: ErlPid,
+        remote_parent: &Pid,
+        request_ref: &DreamRef,
+        group_leader: Pid,
         module: AtomIndex,
         function: AtomIndex,
         args: Vec<Term>,
@@ -5981,7 +5860,7 @@ impl ProcessTable {
             Err(SpawnLimitError) => return DistSpawnOutcome::Failed,
         };
 
-        if let Some(proc) = self.processes.get_mut(&child) {
+        if let Some(proc) = self.get_mut(&child) {
             // The wire frame carries the requester's group leader; the child
             // runs under it, same as a local spawn inheriting the parent's GL.
             // OTP: `dist.c` SPAWN_REQUEST sets `so.group_leader = gl`;
@@ -6020,6 +5899,11 @@ impl ProcessTable {
 
         self.pending_wakeups.push(child.clone());
 
+        let child = self
+            .get(&child)
+            .expect("new distributed child remains resident")
+            .pid
+            .clone();
         DistSpawnOutcome::Spawned {
             child,
             link_setup: link,
@@ -6032,10 +5916,10 @@ impl ProcessTable {
     /// Returns a typed error before allocating a pid or publishing state.
     fn spawn_impl(
         &mut self,
-        parent: Option<ErlPid>,
+        parent: Option<Pid>,
         opts: SpawnOpts,
         link_to_parent: bool,
-    ) -> Result<ErlPid, SpawnLimitError> {
+    ) -> Result<Pid, SpawnLimitError> {
         // Check the +P cap before allocating a PID.
         // OTP source: `bif.c::spawn_3` checks `create_process` return value;
         // `erl_process.c::create_process` returns NULL when `erts_max_processes`
@@ -6046,10 +5930,15 @@ impl ProcessTable {
             .ok_or(SpawnLimitError)?;
 
         let has_pending_work_limits = !opts.pending_work_limits.is_empty();
-        let erl_pid = self.pid_gen.next();
-        let pid = Pid::new(erl_pid.clone());
+        let number = self.pid_gen.next();
+        let pid = self
+            .identity_domain
+            .mint_pid(number.id, number.serial)
+            .expect("an active process table owns a live VM identity domain");
+        let local_key = PackedLocalPidKey::from_parts(number.id, number.serial);
         let defaults = self.spawn_defaults.get();
-        let mut process = Process::new_with_defaults(pid, opts, &defaults);
+        let mut process =
+            Process::new_with_defaults(self.identity_domain.clone(), pid.clone(), opts, &defaults);
         process.parent = parent.clone();
         process.status = ProcessStatus::Runnable;
 
@@ -6069,14 +5958,13 @@ impl ProcessTable {
         // (directory not installed).
         let spawn_home = self.cross_sched_home();
         if let (Some(dir), Some(home)) = (&self.inbox_directory, spawn_home) {
-            dir.set(erl_pid.clone(), home, process.inbox.producer());
+            dir.set(&pid, home, process.inbox.producer());
         }
 
-        self.processes.insert(erl_pid.clone(), process);
+        self.processes.insert(local_key, process);
         admission.commit();
         if has_pending_work_limits {
-            self.pending_work_limited_processes
-                .insert(LocalPidMap::local_key(&erl_pid));
+            self.pending_work_limited_processes.insert(local_key);
         }
 
         // Record the pid in the node-global live set (K-A chunk 5f), so a
@@ -6084,7 +5972,7 @@ impl ProcessTable {
         // on / stolen onto a sibling. Removed at exit; migration leaves it in
         // place. The pid is local-node (minted from this node's generator).
         // The set is sharded so this locks only the pid's own shard.
-        self.live_set.insert(erl_pid.clone());
+        self.live_set.insert(pid.clone());
 
         // Inherit group leader from the parent at spawn time
         // (`erl_create_process` in OTP sets `child->group_leader =
@@ -6097,11 +5985,10 @@ impl ProcessTable {
         // `io:format` lands at the right port).
         if let Some(ref p_pid) = parent {
             let inherited = self
-                .processes
                 .get(p_pid)
                 .and_then(|p| p.group_leader.clone())
-                .or_else(|| Some(p_pid.clone()));
-            if let Some(child_proc) = self.processes.get_mut(&erl_pid) {
+                .or_else(|| self.get(p_pid).map(|process| process.pid.clone()));
+            if let Some(child_proc) = self.processes.get_mut_by_key(local_key) {
                 child_proc.group_leader = inherited;
             }
         }
@@ -6123,19 +6010,17 @@ impl ProcessTable {
         // PARENT's arena, so a bare clone would dangle once the parent GCs (the
         // same C4 escape a sent token's label takes in `copy_message_home`).
         if let Some(ref p_pid) = parent {
-            let parent_dream_pid = Pid::new(p_pid.clone());
             let inherited_token: Option<SeqTraceToken> = self
-                .processes
                 .get_mut(p_pid)
                 .and_then(|p| p.flags.seq_trace_token.as_mut())
                 .map(|tok| {
-                    tok.update_serial_for_send(&parent_dream_pid);
+                    tok.update_serial_for_send(p_pid);
                     let mut child_tok = tok.clone();
                     child_tok.detach_label_off_heap();
                     child_tok
                 });
             if let Some(tok) = inherited_token
-                && let Some(child_proc) = self.processes.get_mut(&erl_pid)
+                && let Some(child_proc) = self.processes.get_mut_by_key(local_key)
             {
                 child_proc.flags.seq_trace_token = Some(tok);
             }
@@ -6148,15 +6033,15 @@ impl ProcessTable {
         // must wrap both steps in a single critical section.
         if link_to_parent
             && let Some(ref p_pid) = parent
-            && let Some(parent_proc) = self.processes.get_mut(p_pid)
+            && let Some(parent_proc) = self.get_mut(p_pid)
         {
-            parent_proc.rare_mut().links.insert(erl_pid.clone());
+            parent_proc.rare_mut().links.insert(pid.clone());
         }
 
-        Ok(erl_pid)
+        Ok(pid)
     }
 
-    // NOTE: spawn_impl's return type is intentionally Result<ErlPid, SpawnLimitError>
+    // NOTE: spawn_impl's return type is intentionally Result<Pid, SpawnLimitError>
     // (not Option) because `spawn` and `spawn_link` need to distinguish the
     // "limit hit" case from the "parent not found" case.
 
@@ -6166,62 +6051,49 @@ impl ProcessTable {
 
     /// Look up a process by PID.
     ///
-    /// A local-node pid is normalized to the table key shape first, so a
-    /// dist-round-tripped local pid (carrying the live EPMD creation) resolves
-    /// to the process keyed under the generator's creation. This is the single
-    /// point that makes `is_process_alive/1`, `exit/2`, `process_info/1`, and
-    /// every other BIF-facing pid lookup creation-agnostic for local pids; see
-    /// `localize_pid_for_lookup`.
-    pub fn get(&self, pid: &ErlPid) -> Option<&Process> {
-        // Foreign-node pid: never one of our local processes. This gate is what
-        // makes the (id, serial) local key SOUND -- without it a remote pid whose
-        // (id, serial) happens to match a local process would spuriously hit it
-        // (the node is not in the key). The (id, serial) key is already
-        // creation-agnostic, so it subsumes what `localize_pid_for_lookup` did
-        // (a dist-round-tripped local pid carries a divergent creation but the
-        // same node + (id, serial), so it still hits) -- no creation rewrite,
-        // no allocation.
-        if !self.is_local_node(pid.node()) {
-            return None;
-        }
-        self.processes.get(pid)
+    /// The wrapper must retain Internal provenance for this exact VM.
+    pub fn get(&self, pid: &Pid) -> Option<&Process> {
+        self.processes.get_by_key(self.packed_local_pid_key(pid)?)
     }
 
-    /// Return the packed key for a local-node pid.
+    /// Return cached lookup authority for an exact VM-local pid.
     ///
-    /// The node check stays here so users of [`LocalPidKey`] can rely on the key
-    /// addressing only this table's local process namespace.
-    pub fn local_pid_key(&self, pid: &ErlPid) -> Option<LocalPidKey> {
-        if self.is_local_node(pid.node()) {
-            Some(LocalPidMap::local_key(pid))
-        } else {
-            None
-        }
+    /// The token retains this table's identity domain. A token from another VM
+    /// is rejected even when its visible `(id, serial)` fields collide.
+    pub fn local_pid_key(&self, pid: &Pid) -> Option<LocalPidKey> {
+        Some(LocalPidKey {
+            domain: self.identity_domain.clone(),
+            packed: self.packed_local_pid_key(pid)?,
+        })
+    }
+
+    #[inline]
+    fn packed_local_pid_key(&self, pid: &Pid) -> Option<PackedLocalPidKey> {
+        let (id, serial) = pid.local_parts(&self.identity_domain)?;
+        Some(PackedLocalPidKey::from_parts(id, serial))
     }
 
     /// Look up a process by a cached local pid key.
-    pub fn get_by_local_key(&self, key: LocalPidKey) -> Option<&Process> {
-        self.processes.get_by_key(key)
+    pub fn get_by_local_key(&self, key: &LocalPidKey) -> Option<&Process> {
+        self.processes
+            .get_by_key(key.packed_for(&self.identity_domain)?)
     }
 
-    /// Mutable lookup. Foreign-node pids miss; local pids are creation-agnostic.
-    /// See [`Self::get`].
-    pub fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
-        if !self.is_local_node(pid.node()) {
-            return None;
-        }
-        self.processes.get_mut(pid)
-    }
-
-    /// Mutable lookup by a cached local pid key.
-    pub fn get_mut_by_local_key(&mut self, key: LocalPidKey) -> Option<&mut Process> {
+    /// Mutable lookup after exact VM-domain validation.
+    pub fn get_mut(&mut self, pid: &Pid) -> Option<&mut Process> {
+        let key = self.packed_local_pid_key(pid)?;
         self.processes.get_mut_by_key(key)
     }
 
-    /// Whether a PID is registered in the table. Foreign-node pids are not.
-    /// See [`Self::get`].
-    pub fn contains(&self, pid: &ErlPid) -> bool {
-        self.is_local_node(pid.node()) && self.processes.contains_key(pid)
+    /// Mutable lookup by a cached local pid key.
+    pub fn get_mut_by_local_key(&mut self, key: &LocalPidKey) -> Option<&mut Process> {
+        let packed = key.packed_for(&self.identity_domain)?;
+        self.processes.get_mut_by_key(packed)
+    }
+
+    /// Whether an exact VM-local PID is registered in the table.
+    pub fn contains(&self, pid: &Pid) -> bool {
+        self.get(pid).is_some()
     }
 
     // -----------------------------------------------------------------------
@@ -6248,9 +6120,9 @@ impl ProcessTable {
     ///
     /// OTP: `erts_internal_suspend_process_2` (origin monitor insert/increment +
     /// `suspend_process`).
-    pub fn suspend_target(&mut self, suspender: &ErlPid, target: &ErlPid) -> u32 {
+    pub fn suspend_target(&mut self, suspender: &Pid, target: &Pid) -> u32 {
         let total = {
-            let Some(proc) = self.processes.get_mut(target) else {
+            let Some(proc) = self.get_mut(target) else {
                 return 0;
             };
             let total = proc.add_suspender(suspender.clone());
@@ -6265,7 +6137,7 @@ impl ProcessTable {
             total
         };
         // Origin half: remember that `suspender` is suspending `target`.
-        if let Some(origin) = self.processes.get_mut(suspender) {
+        if let Some(origin) = self.get_mut(suspender) {
             origin.rare_mut().suspending.insert(target.clone());
         }
         total
@@ -6283,9 +6155,9 @@ impl ProcessTable {
     ///
     /// OTP: `resume_process_1`
     /// (origin monitor decrement; delete + resume at zero).
-    pub fn resume_target(&mut self, suspender: &ErlPid, target: &ErlPid) -> Option<u32> {
+    pub fn resume_target(&mut self, suspender: &Pid, target: &Pid) -> Option<u32> {
         let (total, fully_clear) = {
-            let proc = self.processes.get_mut(target)?;
+            let proc = self.get_mut(target)?;
             let total = proc.remove_suspender(suspender)?;
             // Only return the target to the run queue when NO hold remains: a
             // process still parked on a busy distribution port (`dist_busy_ports`)
@@ -6301,12 +6173,11 @@ impl ProcessTable {
         // own count hits zero. Re-check the target's per-suspender map because
         // the suspender may still hold other nested suspends on it.
         let still_suspending = self
-            .processes
             .get(target)
             .map(|p| p.is_suspended_by(suspender))
             .unwrap_or(false);
         if !still_suspending
-            && let Some(origin) = self.processes.get_mut(suspender)
+            && let Some(origin) = self.get_mut(suspender)
             && let Some(r) = origin.rare_opt_mut()
         {
             r.suspending.remove(target);
@@ -6329,8 +6200,8 @@ impl ProcessTable {
     /// off the run queue forever.
     ///
     /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
-    pub fn release_suspends_by(&mut self, suspender: &ErlPid) {
-        let targets: Vec<ErlPid> = match self.processes.get_mut(suspender) {
+    pub fn release_suspends_by(&mut self, suspender: &Pid) {
+        let targets: Vec<Pid> = match self.get_mut(suspender) {
             Some(proc) => proc.rare_mut().suspending.drain().collect(),
             None => return,
         };
@@ -6354,8 +6225,8 @@ impl ProcessTable {
     /// [`CrossSchedSignal::ReleaseSuspend`] drain arm on the target's owner.
     ///
     /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
-    pub fn release_suspend_of(&mut self, suspender: &ErlPid, target: &ErlPid) {
-        if let Some(tproc) = self.processes.get_mut(target)
+    pub fn release_suspend_of(&mut self, suspender: &Pid, target: &Pid) {
+        if let Some(tproc) = self.get_mut(target)
             && tproc
                 .rare_opt_mut()
                 .is_some_and(|r| r.suspenders.remove(suspender).is_some())
@@ -6384,15 +6255,15 @@ impl ProcessTable {
     /// At N=1 (no outbox) `suspending_remote` is always empty -- no suspend ever
     /// routes cross-scheduler -- so this drains nothing and the exit path stays
     /// byte-identical.
-    pub fn release_remote_suspends_by(&mut self, suspender: &ErlPid) {
-        let targets: Vec<ErlPid> = match self.processes.get_mut(suspender) {
+    pub fn release_remote_suspends_by(&mut self, suspender: &Pid) {
+        let targets: Vec<Pid> = match self.get_mut(suspender) {
             Some(proc) => proc.rare_mut().suspending_remote.drain().collect(),
             None => return,
         };
         for target in targets {
             // Migrated to be co-resident since the suspend was routed: release it
             // against our own table (the sibling route no longer applies).
-            if self.home_is_local(&target) {
+            if self.resident_pid(&target).is_some() && self.home_is_local(&target) {
                 self.release_suspend_of(suspender, &target);
                 continue;
             }
@@ -6401,8 +6272,8 @@ impl ProcessTable {
             // routing fails (target raced away entirely) the target is already
             // gone -- nothing to release.
             self.try_route_cross_sched(CrossSchedSignal::ReleaseSuspend {
-                target: Pid::new(target),
-                suspender: Pid::new(suspender.clone()),
+                target,
+                suspender: suspender.clone(),
             });
         }
     }
@@ -6427,9 +6298,9 @@ impl ProcessTable {
     /// OTP: `erts_suspend`, which suspends the sending process (`ctx->c_p`) on
     /// the busy up-crossing and adds it to the distribution entry's suspended
     /// set.
-    pub fn suspend_on_dist_port(&mut self, sender: &ErlPid, dist_port: &ErlPort) {
+    pub fn suspend_on_dist_port(&mut self, sender: &Pid, dist_port: &DreamPort) {
         let newly = {
-            let Some(proc) = self.processes.get_mut(sender) else {
+            let Some(proc) = self.get_mut(sender) else {
                 return;
             };
             // `async_dist`: the sender opted out of busy-dist-port back-pressure.
@@ -6455,10 +6326,13 @@ impl ProcessTable {
             inserted
         };
         if newly {
-            self.dist_port_suspends
-                .entry(dist_port.clone())
-                .or_default()
-                .insert(sender.clone());
+            if let Some(parked) = self.dist_port_suspends.get_mut(dist_port) {
+                parked.insert(sender.clone());
+            } else {
+                let mut parked = PidRegistrySet::new(self.identity_domain.clone());
+                parked.insert(sender.clone());
+                self.dist_port_suspends.insert(dist_port.clone(), parked);
+            }
         }
     }
 
@@ -6477,18 +6351,18 @@ impl ProcessTable {
     /// OTP: the queue draining below `erts_dist_buf_busy_limit/2` triggers
     /// `erts_resume_processes(get_suspended_on_de(dep))`, resuming all senders
     /// suspended on the distribution entry in one shot.
-    pub fn resume_dist_port(&mut self, dist_port: &ErlPort) {
-        let Some(parked) = self.dist_port_suspends.remove(dist_port) else {
+    pub fn resume_dist_port(&mut self, dist_port: &DreamPort) {
+        let Some(mut parked) = self.dist_port_suspends.remove(dist_port) else {
             return;
         };
-        for sender in parked {
-            if let Some(proc) = self.processes.get_mut(&sender) {
+        for sender in parked.drain() {
+            if let Some(proc) = self.get_mut(&sender) {
                 if let Some(r) = proc.rare_opt_mut() {
                     r.dist_busy_ports.remove(dist_port);
                 }
                 if !proc.has_suspend_hold() && proc.status == ProcessStatus::Suspended {
                     proc.status = ProcessStatus::Runnable;
-                    self.pending_wakeups.push(sender.clone());
+                    self.pending_wakeups.push(sender);
                 }
             }
         }
@@ -6502,9 +6376,8 @@ impl ProcessTable {
     /// index still references it, so each is dropped, and any port whose set
     /// thereby empties is removed. A dead sender must not linger in a port's
     /// parked set (a later `resume_dist_port` would iterate a dangling pid).
-    fn release_dist_parks_of(&mut self, sender: &ErlPid) {
-        let ports: Vec<ErlPort> = self
-            .processes
+    fn release_dist_parks_of(&mut self, sender: &Pid) {
+        let ports: Vec<DreamPort> = self
             .get(sender)
             .and_then(|proc| proc.rare_opt())
             .map_or(Vec::new(), |r| r.dist_busy_ports.iter().cloned().collect());
@@ -6540,7 +6413,7 @@ impl ProcessTable {
     /// New `ProcessStatus` variants force a deliberate decision: the
     /// exhaustive `match` below refuses to compile when a new variant is
     /// added without classifying it.
-    pub fn is_alive(&self, pid: &ErlPid) -> bool {
+    pub fn is_alive(&self, pid: &Pid) -> bool {
         let Some(proc) = self.get(pid) else {
             return false;
         };
@@ -6571,7 +6444,7 @@ impl ProcessTable {
     /// report `false`.
     ///
     /// OTP: `is_process_alive_1` (the `ERTS_PSFLG_SIG_Q` trap-out branch).
-    pub fn is_alive_observed(&self, pid: &ErlPid) -> bool {
+    pub fn is_alive_observed(&self, pid: &Pid) -> bool {
         let Some(proc) = self.get(pid) else {
             // Not in THIS scheduler's table. At N>1 a genuinely-live process may
             // be homed on / stolen onto a sibling, so its `Process` record is
@@ -6595,19 +6468,9 @@ impl ProcessTable {
             //
             // At N=1 every local pid is self-owned and present in `processes`, so
             // this arm is never taken -- the answer is byte-identical to before.
-            if !self.is_local_node(pid.node()) {
-                return false;
-            }
-            // Normalize to the local-key shape before the set lookup, the same
-            // way `get` does: the live set is keyed under the generator's
-            // creation (every `spawn_impl` pid), so a sibling-owned local pid
-            // that round-tripped over distribution (carrying a live EPMD
-            // creation) must be re-minted to hit. A non-round-tripped local pid
-            // is returned borrowed unchanged (no allocation on the hot path).
-            let key = self.localize_pid_for_lookup(pid);
             // The set is sharded; this locks only the key's own shard (read),
             // not a node-global lock.
-            return self.live_set.contains(&key);
+            return self.live_set.contains(pid);
         };
         if !self.is_alive(pid) {
             return false;
@@ -6625,7 +6488,7 @@ impl ProcessTable {
     /// Used by the scheduler's spawn-intent polling: after each slot the
     /// scheduler walks the table for PIDs that carry a `spawn_intent` and
     /// don't yet have a Task in the pool, and creates a Task for each.
-    pub fn iter_pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
+    pub fn iter_pids(&self) -> impl Iterator<Item = Pid> + '_ {
         self.processes.pids()
     }
 
@@ -6641,8 +6504,7 @@ impl ProcessTable {
     pub fn pending_trap_count(&self) -> usize {
         self.iter_pids()
             .filter(|pid| {
-                self.processes
-                    .get(pid)
+                self.get(pid)
                     .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
                     .unwrap_or(false)
             })
@@ -6650,24 +6512,27 @@ impl ProcessTable {
     }
 
     /// Install a child process's spawn intent and publish it to the scheduler.
-    pub fn set_spawn_intent(&mut self, pid: &ErlPid, intent: SpawnIntent) -> bool {
-        let Some(proc) = self.processes.get_mut(pid) else {
+    pub fn set_spawn_intent(&mut self, pid: &Pid, intent: SpawnIntent) -> bool {
+        let Some(proc) = self.get_mut(pid) else {
             return false;
         };
         proc.spawn_intent = Some(intent);
-        self.pending_work.spawn_intents.publish(pid);
+        let exact_pid = proc.pid.clone();
+        self.pending_work.spawn_intents.publish(&exact_pid);
         true
     }
 
     /// Re-publish a still-pending spawn intent that could not be consumed yet.
-    pub fn publish_spawn_intent(&mut self, pid: &ErlPid) {
-        self.pending_work.spawn_intents.publish(pid);
+    pub fn publish_spawn_intent(&mut self, pid: &Pid) {
+        if let Some(exact_pid) = self.get(pid).map(|process| process.pid.clone()) {
+            self.pending_work.spawn_intents.publish(&exact_pid);
+        }
     }
 
     /// Take a spawn intent from a published candidate, if one is still present.
-    pub fn take_spawn_intent(&mut self, pid: &ErlPid) -> Option<SpawnIntent> {
+    pub fn take_spawn_intent(&mut self, pid: &Pid) -> Option<SpawnIntent> {
         self.processes
-            .get_mut(pid)
+            .get_mut_by_key(self.packed_local_pid_key(pid)?)
             .and_then(|proc| proc.spawn_intent.take())
     }
 
@@ -6676,7 +6541,7 @@ impl ProcessTable {
     /// This drains the publication index. Callers must still validate the
     /// process state because stale candidates are possible when work is served
     /// by another path before the scheduler consumes the index.
-    pub fn pids_with_spawn_intents(&mut self) -> Vec<ErlPid> {
+    pub fn pids_with_spawn_intents(&mut self) -> Vec<Pid> {
         self.pending_work.spawn_intents.drain()
     }
 
@@ -6688,8 +6553,8 @@ impl ProcessTable {
     /// an interpreter slot. Rejecting it here closes the exit-after-drain race
     /// where new work could otherwise be parked after cleanup had already
     /// resolved the target's accepted requests.
-    pub fn push_pending_introspect(&mut self, pid: &ErlPid, request: PendingIntrospect) -> bool {
-        let Some(proc) = self.processes.get_mut(pid) else {
+    pub fn push_pending_introspect(&mut self, pid: &Pid, request: PendingIntrospect) -> bool {
+        let Some(proc) = self.get_mut(pid) else {
             return false;
         };
         if matches!(
@@ -6699,33 +6564,37 @@ impl ProcessTable {
             return false;
         }
         proc.pending_introspect_mut().push(request);
-        self.pending_work.introspect.publish(pid);
+        let exact_pid = proc.pid.clone();
+        self.pending_work.introspect.publish(&exact_pid);
         true
     }
 
     /// Published candidates whose processes may carry parked introspection work.
-    pub fn pids_with_pending_introspect(&mut self) -> Vec<ErlPid> {
+    pub fn pids_with_pending_introspect(&mut self) -> Vec<Pid> {
         self.pending_work.introspect.drain()
     }
 
     /// Park a process on an async BIF trap and publish it to the scheduler.
-    pub fn install_pending_trap(&mut self, pid: &ErlPid, future: TrapFuture) -> bool {
-        let Some(proc) = self.processes.get_mut(pid) else {
+    pub fn install_pending_trap(&mut self, pid: &Pid, future: TrapFuture) -> bool {
+        let Some(proc) = self.get_mut(pid) else {
             return false;
         };
         proc.status = ProcessStatus::TrapWaiting;
         proc.pending_trap = Some(future);
-        self.pending_work.traps.publish(pid);
+        let exact_pid = proc.pid.clone();
+        self.pending_work.traps.publish(&exact_pid);
         true
     }
 
     /// Re-publish a trap future that returned `Poll::Pending`.
-    pub fn publish_pending_trap(&mut self, pid: &ErlPid) {
-        self.pending_work.traps.publish(pid);
+    pub fn publish_pending_trap(&mut self, pid: &Pid) {
+        if let Some(exact_pid) = self.get(pid).map(|process| process.pid.clone()) {
+            self.pending_work.traps.publish(&exact_pid);
+        }
     }
 
     /// Published candidates whose processes may carry an in-flight async trap.
-    pub fn pids_with_pending_traps(&mut self) -> Vec<ErlPid> {
+    pub fn pids_with_pending_traps(&mut self) -> Vec<Pid> {
         self.pending_work.traps.drain()
     }
 
@@ -6780,8 +6649,8 @@ impl ProcessTable {
     ///
     /// Use [`Self::send_with_token`] when the caller has a live seq_trace token
     /// (i.e. from `deliver_send` / `bif_send` paths).
-    pub fn send(&mut self, target: &ErlPid, msg: Term) -> bool {
-        let trace_msg = if let Some(proc) = self.processes.get_mut(target) {
+    pub fn send(&mut self, target: &Pid, msg: Term) -> bool {
+        let trace_msg = if let Some(proc) = self.get_mut(target) {
             let trace = proc.flags.trace_flags != 0;
             let trace_msg = trace.then(|| msg.clone());
             proc.push_with_token(msg, None);
@@ -6804,9 +6673,32 @@ impl ProcessTable {
     /// as async timer replies and `system_profile/2` events. Returns `false` only
     /// for a genuinely dead target (BEAM's silent drop). At N=1 (no outbox) this
     /// is the byte-identical local delivery.
-    pub fn deliver_routed(&mut self, target: &ErlPid, msg: Term) -> bool {
+    pub fn deliver_routed(&mut self, target: &Pid, msg: Term) -> bool {
         self.deliver_to_local_pid_routed(target.clone(), &msg, MsgToken::Undefined, true, false)
             .is_some()
+    }
+
+    /// Deliver a scheduler-admitted off-VM message to a resolved local process.
+    ///
+    /// An off-VM runtime operation has no executing BEAM process whose
+    /// seq-trace state can be read. Treat the delivery as an ordinary tokenless
+    /// user send, so it resets the receiver's seq-trace token, routes across
+    /// scheduler ownership, and wakes the target without pretending the
+    /// synthetic wire pid is resident.
+    ///
+    /// Runtime integrations must first resolve the exact local target.
+    /// Ordinary BEAM and native-process sends continue to use
+    /// [`Self::deliver_send`], which requires a resident executing sender.
+    #[doc(hidden)]
+    pub fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
+        self.deliver_to_local_pid_routed(
+            target.clone(),
+            message,
+            MsgToken::from_user_send(None),
+            true,
+            false,
+        )
+        .is_some()
     }
 
     /// Synchronous self-mailbox sweep with full `Keep`/`Remove`/`Forward`
@@ -6846,12 +6738,11 @@ impl ProcessTable {
     /// `lib/kernel/src/inet.erl` implements `tcp_sync_input` and
     /// `udp_sync_input` as self-mailbox `receive ... after 0` drains during
     /// `controlling_process/2` handoff.
-    pub fn sweep_self_mailbox<D>(&mut self, who: &ErlPid, decide: D) -> (usize, usize)
+    pub fn sweep_self_mailbox<D>(&mut self, who: &Pid, decide: D) -> (usize, usize)
     where
-        D: FnMut(&Term) -> SweepAction<ErlPid>,
+        D: FnMut(&Term) -> SweepAction<Pid>,
     {
-        let who = self.localize_pid_for_lookup(who).into_owned();
-        let Some(proc) = self.processes.get_mut(&who) else {
+        let Some(proc) = self.get_mut(who) else {
             return (0, 0);
         };
 
@@ -6861,7 +6752,7 @@ impl ProcessTable {
 
         // Collect the forward set before releasing the &mut borrow on `proc`,
         // so we can call `self.send` (which needs &mut self) for each.
-        let mut forwards: Vec<(ErlPid, Term)> = Vec::new();
+        let mut forwards: Vec<(Pid, Term)> = Vec::new();
         let mut removed_count = 0usize;
         for r in removed {
             match r.action {
@@ -6900,7 +6791,7 @@ impl ProcessTable {
     /// the sender's token copy.
     pub fn send_with_token(
         &mut self,
-        target: &ErlPid,
+        target: &Pid,
         msg: Term,
         token: Option<SeqTraceToken>,
     ) -> bool {
@@ -6923,33 +6814,20 @@ impl ProcessTable {
     /// alias, so every other caller keeps the ordinary tail-append behaviour.
     pub fn send_msg_token_prio(
         &mut self,
-        target: &ErlPid,
+        target: &Pid,
         msg: &Term,
         token: MsgToken,
         priority: bool,
     ) -> bool {
-        // Normalize a local-node target to the table key shape: a
-        // dist-round-tripped local pid carries the live EPMD creation while
-        // our processes are keyed under the generator's creation. Without this
-        // the lookup misses and the message is silently dropped. See
-        // `localize_pid_for_lookup`.
-        // `localize_pid_for_lookup` returns `Cow::Borrowed` for a
-        // non-round-tripped local pid (the common case), so hold the Cow and
-        // deref it rather than `into_owned()`-cloning the pid on every send.
-        // The Cow borrows the `target` param, not `&self`, so it coexists with
-        // the `&mut self.processes` lookup below.
-        let target_local = self.localize_pid_for_lookup(target);
-        let target: &ErlPid = &target_local;
-        // For the io_reply intercept below: a ReplyAs ref minted by
-        // `fresh_reply_ref` carries creation 0, but once it round-trips through
-        // dist (a REMOTE group_leader io:format) the inbound ref carries the live
-        // node creation, so the bare `io_reply_waiters` lookup would miss.
-        // Captured before the `proc` borrow (`local_node()` borrows `&self`,
-        // which conflicts with the `&mut self.processes` below). Atom clone is a
-        // cheap interned-handle copy.
-        let local_node = self.local_node().clone();
-        let wire_node_alias = self.wire_node_alias.clone();
-        let trace_receive = if let Some(proc) = self.processes.get_mut(target) {
+        let Some(target_key) = self.packed_local_pid_key(target) else {
+            return false;
+        };
+        // For the io_reply intercept below, a ReplyAs ref retains or regains
+        // this VM's Internal provenance when it round-trips through a remote
+        // group leader. `io_reply_waiters` therefore matches the stable
+        // domain-and-reference identity rather than a rewritten wire
+        // node/creation.
+        let trace_receive = if let Some(proc) = self.processes.get_mut_by_key(target_key) {
             // Intercept `{io_reply, ReplyAs, Reply}` messages that match a
             // pending io_reply_waiters slot registered by the synchronous
             // io_request round-trip (io:format / io:get_line / io:setopts with
@@ -6983,84 +6861,62 @@ impl ProcessTable {
                 && fields.len() == 3
                 && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply")
                 && let ReprView::Ref(reply_as_ref) = fields[1].view()
-            {
-                let reply_ref = reply_as_ref.inner();
-                let ref_node = if wire_node_alias
-                    .as_ref()
-                    .is_some_and(|node| node == reply_ref.node())
-                {
-                    &local_node
-                } else {
-                    reply_ref.node()
-                };
-                let erl_ref = if (ref_node == &local_node || ref_node.as_str() == "nonode@nohost")
-                    && (ref_node != reply_ref.node() || reply_ref.creation() != 0)
-                {
-                    ErlRef::new(ref_node.clone(), 0, reply_ref.ids())
-                        .unwrap_or_else(|_| reply_ref.clone())
-                } else {
-                    reply_ref.clone()
-                };
-                if let Some(slot) = proc
+                && let Some(slot) = proc
                     .rare_opt_mut()
-                    .and_then(|r| r.io_reply_waiters.remove(&erl_ref))
-                {
-                    // The reply's cons spine is arena-resident in the sender's
-                    // (io-server's) collectable heap, but it is now handed to a
-                    // long-lived `Arc<Mutex>` the caller's trap future drains on
-                    // a later slot. Both heaps may collect between store and
-                    // poll, leaving the slot pointing at a bulk-reclaimed cell.
-                    // Copy it into the heap-independent off-heap `Box`-RAII form
-                    // so it survives detached from any process arena (the same
-                    // escape the message/ETS/exception boundaries already use).
-                    let reply = dreamvm_term::OffHeapTerm::detach(&fields[2]);
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = Some(reply);
-                    }
-                    // The io_request round-trip (`send_io_request_to_pid`)
-                    // monitored the io-server using `erl_ref` as the monitor ref
-                    // so a dead io-server resolves the trap (the F11 path). OTP's
-                    // `io.erl::execute_request/3` demonitors with `[flush]` the
-                    // instant the `{io_reply, Mref, Reply}` arrives:
-                    //   `receive {io_reply, Mref, Reply} ->
-                    //        erlang:demonitor(Mref, [flush]), ...`
-                    // Without this, every io:format leaks a monitor on the GL,
-                    // and a later io-server exit drops a spurious
-                    // `{'DOWN', Ref, process, Pid, normal}` into the caller's
-                    // mailbox -- a do-nothing escript accumulated several DOWNs
-                    // C BEAM never produces. Capture the monitor target now (the
-                    // observer is this `send` target -- the caller awaiting the
-                    // reply) and demonitor+flush after the `proc` borrow ends.
-                    let demonitor_target = proc
-                        .rare_opt()
-                        .and_then(|r| r.monitors_out.get(&erl_ref).cloned());
-                    if let Some(mon_target) = demonitor_target {
-                        let observer = target.clone();
-                        // For a REMOTE io-server monitor (the synchronous remote
-                        // io:format round-trip), the `self.demonitor` below only
-                        // scrubs THIS side -- the peer's connection-side
-                        // `local_monitors` entry must be cancelled with a
-                        // DOP_DEMONITOR_P or it leaks one entry per remote
-                        // io:format until nodedown. Queue it, mirroring
-                        // bif_demonitor's remote arm. No-op for the common local
-                        // io-server (the intercept above only matches an
-                        // io_reply_waiters ref).
-                        if !self.is_local_node(mon_target.node())
-                            && let Ok(target_node) = NodeName::parse(mon_target.node().as_str())
-                        {
-                            self.pending_dist_demonitors.push(PendingDistDemonitor {
-                                target_node,
-                                watcher: observer.clone(),
-                                target: mon_target.clone(),
-                                ref_: erl_ref.clone(),
-                                watched_name: None,
-                            });
-                        }
-                        self.demonitor(&observer, &mon_target, &MonitorRef(erl_ref), true);
-                    }
-                    // Slot filled; skip mailbox delivery entirely.
-                    return true;
+                    .and_then(|r| r.io_reply_waiters.remove(reply_as_ref))
+            {
+                // The reply's cons spine is arena-resident in the sender's
+                // (io-server's) collectable heap, but it is now handed to a
+                // long-lived `Arc<Mutex>` the caller's trap future drains on
+                // a later slot. Both heaps may collect between store and
+                // poll, leaving the slot pointing at a bulk-reclaimed cell.
+                // Copy it into the heap-independent off-heap `Box`-RAII form
+                // so it survives detached from any process arena (the same
+                // escape the message/ETS/exception boundaries already use).
+                let reply = dreamvm_term::OffHeapTerm::detach(&fields[2]);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(reply);
                 }
+                // The io_request round-trip (`send_io_request_to_pid`)
+                // monitored the io-server using `erl_ref` as the monitor ref
+                // so a dead io-server resolves the trap (the F11 path). OTP's
+                // `io.erl::execute_request/3` demonitors with `[flush]` the
+                // instant the `{io_reply, Mref, Reply}` arrives:
+                //   `receive {io_reply, Mref, Reply} ->
+                //        erlang:demonitor(Mref, [flush]), ...`
+                // Without this, every io:format leaks a monitor on the GL,
+                // and a later io-server exit drops a spurious
+                // `{'DOWN', Ref, process, Pid, normal}` into the caller's
+                // mailbox -- a do-nothing escript accumulated several DOWNs
+                // C BEAM never produces. Capture the monitor target now (the
+                // observer is this `send` target -- the caller awaiting the
+                // reply) and demonitor+flush after the `proc` borrow ends.
+                let monitor_ref = reply_as_ref.clone();
+                let demonitor_target = proc
+                    .rare_opt()
+                    .and_then(|r| r.monitors_out.get(&monitor_ref).cloned());
+                if let Some(mon_target) = demonitor_target {
+                    let observer = proc.pid.clone();
+                    // For a REMOTE io-server monitor (the synchronous remote
+                    // io:format round-trip), the `self.demonitor` below only
+                    // scrubs THIS side -- the peer's connection-side
+                    // `local_monitors` entry must be cancelled with a
+                    // DOP_DEMONITOR_P or it leaks one entry per remote
+                    // io:format until nodedown. Queue it, mirroring
+                    // bif_demonitor's remote arm. No-op for the common local
+                    // io-server (the intercept above only matches an
+                    // io_reply_waiters ref).
+                    if mon_target.local_parts(&self.identity_domain).is_none() {
+                        self.pending_dist_demonitors.push(PendingDistDemonitor {
+                            watcher: observer.clone(),
+                            target: DistMonitorTarget::Pid(mon_target.clone()),
+                            ref_: reply_as_ref.clone(),
+                        });
+                    }
+                    self.demonitor(&observer, &mon_target, &MonitorRef(monitor_ref), true);
+                }
+                // Slot filled; skip mailbox delivery entirely.
+                return true;
             }
             let trace_receive = proc.flags.trace_flags != 0;
             if priority {
@@ -7083,8 +6939,8 @@ impl ProcessTable {
     /// and queue `target` on [`Self::pending_wakeups`].
     ///
     /// This is the canonical contract for any path that delivers a
-    /// message from OUTSIDE the slot dispatch (inbound dist
-    /// `route_message`, `drain_pending_nodeups`, future timer fires, ...).
+    /// message from OUTSIDE the slot dispatch (retained distribution events,
+    /// `drain_pending_nodeups`, future timer fires, ...).
     /// The signal-wakeup drain (`drain_table_signal_wakeups` in
     /// `dreamvm-sched`) only wakes processes already in `Runnable` or
     /// `Exiting`; in-slot paths flip Waiting -> Runnable before pushing
@@ -7102,7 +6958,7 @@ impl ProcessTable {
     /// "send + wake" lets in-slot paths build their own wakeup story
     /// (`op_send`'s `ctx.wakeups`) while external paths use the
     /// unified delivery shape.
-    pub fn deliver_external(&mut self, target: &ErlPid, msg: Term) -> bool {
+    pub fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool {
         self.deliver_external_with_token(target, msg, None)
     }
 
@@ -7116,7 +6972,10 @@ impl ProcessTable {
     /// Channel aliases retain their one-shot completion behavior. An absent
     /// alias is a silent drop.
     #[doc(hidden)]
-    pub fn deliver_external_alias(&mut self, alias: &ErlRef, msg: Term, priority: bool) -> bool {
+    pub fn deliver_external_alias(&mut self, alias: &DreamRef, msg: Term, priority: bool) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
         if let Some(owner) = self.resolve_alias(alias) {
             let is_prio = priority && self.is_priority_alias(alias);
             return self
@@ -7147,7 +7006,7 @@ impl ProcessTable {
     /// receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate), so `priority` here is
     /// the already-gated verdict. With `priority == false` this is
     /// byte-identical to [`Self::deliver_external`].
-    pub fn deliver_external_prio(&mut self, target: &ErlPid, msg: Term, priority: bool) -> bool {
+    pub fn deliver_external_prio(&mut self, target: &Pid, msg: Term, priority: bool) -> bool {
         // Inbound dist ALIAS_SEND (a gen_server reply / `Task.await` ref, or an
         // EEP-76 priority-alias send) is a plain USER message and carries no wire
         // seq_trace token, so OTP attaches `NIL` -- a token-holding receiver
@@ -7170,16 +7029,21 @@ impl ProcessTable {
     /// scheduler an entry whose `wake` is a no-op against the queue-membership
     /// guard in `Pool::wake` (Pool dedup absorbs the hazard either way; this is the
     /// cycle-saving half). Shared by every `deliver_external*` door.
-    fn wake_external_delivery(&mut self, target: &ErlPid) {
+    fn wake_external_delivery(&mut self, target: &Pid) {
+        let Some(key) = self.packed_local_pid_key(target) else {
+            return;
+        };
         let needs_wake = matches!(
-            self.processes.get_mut(target),
+            self.processes.get_mut_by_key(key),
             Some(proc) if proc.wake_eligible()
         );
         if needs_wake {
-            if let Some(proc) = self.processes.get_mut(target) {
+            if let Some(proc) = self.processes.get_mut_by_key(key) {
                 proc.status = ProcessStatus::Runnable;
             }
-            self.pending_wakeups.push(target.clone());
+            if let Some(process) = self.processes.get_by_key(key) {
+                self.pending_wakeups.push(process.pid.clone());
+            }
         }
     }
 
@@ -7198,18 +7062,18 @@ impl ProcessTable {
     /// Status flips + run-queue re-enqueue are the caller's responsibility (the
     /// interp `port_close` intercept pushes the returned pid onto `ctx.wakeups`),
     /// mirroring the `deliver_send(_, wake_target_on_success = false)` contract.
-    pub fn deliver_exit_reset(&mut self, target: &ErlPid, msg: Term) -> Option<ErlPid> {
-        let target = self.localize_pid_for_lookup(target).into_owned();
+    pub fn deliver_exit_reset(&mut self, target: &Pid, msg: Term) -> Option<Pid> {
+        let key = self.packed_local_pid_key(target)?;
         let trace_receive = {
-            let proc = self.processes.get_mut(&target)?;
+            let proc = self.processes.get_mut_by_key(key)?;
             let trace = proc.flags.trace_flags != 0;
             proc.push_with_nil_token(msg.clone());
             trace
         };
         if trace_receive {
-            self.trace_message_enqueued(&target, &msg);
+            self.trace_message_enqueued(target, &msg);
         }
-        Some(target)
+        Some(target.clone())
     }
 
     /// Token-carrying variant of [`Self::deliver_external`] for inbound
@@ -7227,7 +7091,7 @@ impl ProcessTable {
     /// in `dist.c` -- the `token` arg maps to our `token` parameter here.
     pub fn deliver_external_with_token(
         &mut self,
-        target: &ErlPid,
+        target: &Pid,
         msg: Term,
         token: Option<Term>,
     ) -> bool {
@@ -7268,7 +7132,7 @@ impl ProcessTable {
     /// the OTP silent drop for an inbound send to a gone process.
     pub fn deliver_external_user(
         &mut self,
-        target: &ErlPid,
+        target: &Pid,
         msg: Term,
         wire_token: Option<Term>,
     ) -> bool {
@@ -7289,15 +7153,15 @@ impl ProcessTable {
     /// Establish a bidirectional link between two processes.
     ///
     /// Returns `false` if either PID is not in the table.
-    pub fn link(&mut self, a: &ErlPid, b: &ErlPid) -> bool {
-        let Some(a_key) = self.local_pid_key(a) else {
+    pub fn link(&mut self, a: &Pid, b: &Pid) -> bool {
+        let Some(a_key) = self.packed_local_pid_key(a) else {
             return false;
         };
-        let Some(b_key) = self.local_pid_key(b) else {
+        let Some(b_key) = self.packed_local_pid_key(b) else {
             return false;
         };
         if a_key == b_key {
-            return self.processes.contains_key(a);
+            return self.processes.get_by_key(a_key).is_some();
         }
         let [proc_a, proc_b] = self.processes.get_disjoint_mut(a_key, b_key);
         let (Some(proc_a), Some(proc_b)) = (proc_a, proc_b) else {
@@ -7318,13 +7182,14 @@ impl ProcessTable {
     /// receiver's own link (`bif.c::erts_link_opts`), and the receive-side gate
     /// reads it from the receiver's own link tree
     /// (`erts_proc_sig_handle_exit`). A no-op if `linker` is absent.
-    pub fn mark_link_priority(&mut self, linker: &ErlPid, peer: &ErlPid) {
-        let peer = self
-            .canonical_local_pid(peer)
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_else(|| peer.clone());
-        if let Some(proc) = self.processes.get_mut(linker) {
-            proc.rare_mut().priority_links.insert(peer);
+    pub fn mark_link_priority(&mut self, linker: &Pid, peer: &Pid) {
+        if linker.local_parts(&self.identity_domain).is_none()
+            || peer.local_parts(&self.identity_domain).is_none()
+        {
+            return;
+        }
+        if let Some(proc) = self.get_mut(linker) {
+            proc.rare_mut().priority_links.insert(peer.clone());
         }
     }
 
@@ -7338,8 +7203,11 @@ impl ProcessTable {
     /// sits on the ORIGIN (observer) half in OTP
     /// (`erts_monitor_opts`); the DOWN's priority is decided from that
     /// origin flag. A no-op if `observer` is absent.
-    pub fn mark_monitor_priority(&mut self, observer: &ErlPid, mref: &ErlRef) {
-        if let Some(proc) = self.processes.get_mut(observer) {
+    pub fn mark_monitor_priority(&mut self, observer: &Pid, mref: &DreamRef) {
+        if mref.local_parts(&self.identity_domain).is_none() {
+            return;
+        }
+        if let Some(proc) = self.get_mut(observer) {
             proc.rare_mut().priority_monitors_out.insert(mref.clone());
         }
     }
@@ -7349,27 +7217,31 @@ impl ProcessTable {
     /// Idempotent for a live `a`: if `b` is gone or the processes are not
     /// linked, this still clears any stale half-link held by `a` and returns
     /// `true`. Returns `false` only when `a` itself no longer exists.
-    pub fn unlink(&mut self, a: &ErlPid, b: &ErlPid) -> bool {
-        let Some(a_key) = self.local_pid_key(a) else {
+    pub fn unlink(&mut self, a: &Pid, b: &Pid) -> bool {
+        if a.local_parts(&self.identity_domain).is_none()
+            || b.local_parts(&self.identity_domain).is_none()
+        {
+            return false;
+        }
+        let Some(a_key) = self.packed_local_pid_key(a) else {
             return false;
         };
-        let Some(b_key) = self.local_pid_key(b) else {
+        let Some(b_key) = self.packed_local_pid_key(b) else {
             return false;
         };
         if a_key == b_key {
-            return self.processes.contains_key(a);
+            return self.processes.get_by_key(a_key).is_some();
         }
-        let normalized_peer = self.localize_pid_for_lookup(b).into_owned();
         let [proc_a, proc_b] = self.processes.get_disjoint_mut(a_key, b_key);
         let Some(proc_a) = proc_a else {
             return false;
         };
         let peer_pid = proc_b
             .as_ref()
-            .map(|process| process.canonical_pid().clone())
-            .unwrap_or(normalized_peer);
+            .map(|process| process.pid.clone())
+            .unwrap_or_else(|| b.clone());
         if let Some(proc_b) = proc_b {
-            let local_pid = proc_a.canonical_pid().clone();
+            let local_pid = proc_a.pid.clone();
             SignalDispatch::unlink(proc_a, proc_b);
             proc_a.rare_mut().links_unlinking.remove(&peer_pid);
             proc_b.rare_mut().links_unlinking.remove(&local_pid);
@@ -7409,9 +7281,9 @@ impl ProcessTable {
     /// (`ErtsMonitorData::u.name`).
     pub fn monitor_by_name(
         &mut self,
-        observer_pid: &ErlPid,
+        observer_pid: &Pid,
         name: &AtomIndex,
-        monitor_ref: ErlRef,
+        monitor_ref: DreamRef,
     ) -> bool {
         let target_pid = match self.whereis_name(name) {
             Some(RegName::Pid(p)) => p,
@@ -7426,7 +7298,7 @@ impl ProcessTable {
         }
         // Record the name override on the target so its exit-walk delivers the
         // `{Name, node()}` DOWN object.
-        if let Some(target_proc) = self.processes.get_mut(&target_pid) {
+        if let Some(target_proc) = self.get_mut(&target_pid) {
             target_proc
                 .rare_mut()
                 .name_monitors_in
@@ -7449,8 +7321,8 @@ impl ProcessTable {
     /// `pending_wakeups` so it re-runs its `receive` and sees the DOWN.
     pub fn deliver_immediate_named_down(
         &mut self,
-        observer_pid: &ErlPid,
-        monitor_ref: &ErlRef,
+        observer_pid: &Pid,
+        monitor_ref: &DreamRef,
         name: &AtomIndex,
         reason: &str,
     ) {
@@ -7478,17 +7350,20 @@ impl ProcessTable {
                 &self.atom_table,
             ),
         };
-        let trace_receive = if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
+        let (trace_receive, wake) = if let Some(observer_proc) = self.get_mut(observer_pid) {
             let trace = observer_proc.flags.trace_flags != 0;
             observer_proc.push_with_token(down.clone(), None);
-            if observer_proc.wake_eligible() {
+            let wake = if observer_proc.wake_eligible() {
                 observer_proc.status = ProcessStatus::Runnable;
-                self.pending_wakeups.push(observer_pid.clone());
-            }
-            trace
+                Some(observer_proc.pid.clone())
+            } else {
+                None
+            };
+            (trace, wake)
         } else {
-            false
+            (false, None)
         };
+        self.pending_wakeups.extend(wake);
         if trace_receive {
             self.trace_message_enqueued(observer_pid, &down);
         }
@@ -7498,30 +7373,33 @@ impl ProcessTable {
     /// pid target was already gone when the monitor was established.
     pub fn deliver_immediate_pid_down(
         &mut self,
-        observer_pid: &ErlPid,
-        monitor_ref: &ErlRef,
-        target_pid: &ErlPid,
+        observer_pid: &Pid,
+        monitor_ref: &DreamRef,
+        target_pid: &Pid,
     ) {
         let noproc = erly_symbols::Atom::from_utf8(b"noproc").expect("static atom");
         let reason = Term::atom_indexed(AtomIndex::pack(noproc, 0, 0));
-        let object = Term::pid(dreamvm_term::Pid::new(target_pid.clone()));
+        let object = Term::pid(target_pid.clone());
         let down = crate::signal_queue::down_message_with_object(
             monitor_ref,
             object,
             reason,
             &self.atom_table,
         );
-        let trace_receive = if let Some(observer) = self.processes.get_mut(observer_pid) {
+        let (trace_receive, wake) = if let Some(observer) = self.get_mut(observer_pid) {
             let trace = observer.flags.trace_flags != 0;
             observer.push_with_token(down.clone(), None);
-            if observer.wake_eligible() {
+            let wake = if observer.wake_eligible() {
                 observer.status = ProcessStatus::Runnable;
-                self.pending_wakeups.push(observer_pid.clone());
-            }
-            trace
+                Some(observer.pid.clone())
+            } else {
+                None
+            };
+            (trace, wake)
         } else {
-            false
+            (false, None)
         };
+        self.pending_wakeups.extend(wake);
         if trace_receive {
             self.trace_message_enqueued(observer_pid, &down);
         }
@@ -7547,18 +7425,20 @@ impl ProcessTable {
     ///
     /// A `Waiting` owner that traps is flipped to `Runnable` and pushed onto
     /// `pending_wakeups` so it re-runs its `receive` and observes the `'EXIT'`.
-    pub fn deliver_port_badsig(&mut self, port: &ErlPort, owner: &ErlPid, sender: &ErlPid) {
+    pub fn deliver_port_badsig(&mut self, port: &DreamPort, owner: &Pid, sender: &Pid) {
         let badsig_atom = erly_symbols::Atom::from_utf8(b"badsig").expect("badsig atom");
         let reason = ExitReason::Abnormal(Term::atom_indexed(AtomIndex::pack(badsig_atom, 0, 0)));
-        if let Some(owner_process) = self.processes.get_mut(owner) {
-            owner_process.push_signal(Signal::PortExit {
-                from: dreamvm_term::Port::new(port.clone()),
-                reason,
-            });
-            self.pending_wakeups.push(owner.clone());
-            if owner == sender {
-                self.pending_self_signal_drain = true;
-            }
+        let from = port.clone();
+        let wake = if let Some(owner_process) = self.get_mut(owner) {
+            owner_process.push_signal(Signal::PortExit { from, reason });
+            Some(owner_process.pid.clone())
+        } else {
+            None
+        };
+        let delivered = wake.is_some();
+        self.pending_wakeups.extend(wake);
+        if delivered && owner == sender {
+            self.pending_self_signal_drain = true;
         }
     }
 
@@ -7567,16 +7447,17 @@ impl ProcessTable {
     /// Returns `None` if either PID is not in the table.
     pub fn monitor(
         &mut self,
-        observer_pid: &ErlPid,
-        target_pid: &ErlPid,
-        monitor_ref: ErlRef,
+        observer_pid: &Pid,
+        target_pid: &Pid,
+        monitor_ref: DreamRef,
     ) -> Option<MonitorRef> {
-        let observer_key = self.local_pid_key(observer_pid)?;
-        let target_key = self.local_pid_key(target_pid)?;
+        monitor_ref.local_parts(&self.identity_domain)?;
+        let observer_key = self.packed_local_pid_key(observer_pid)?;
+        let target_key = self.packed_local_pid_key(target_pid)?;
 
         if observer_key == target_key {
             let proc = self.processes.get_mut_by_key(observer_key)?;
-            let proc_pid = proc.canonical_pid().clone();
+            let proc_pid = proc.pid.clone();
             let r = proc.rare_mut();
             r.monitors_out.insert(monitor_ref.clone(), proc_pid.clone());
             r.monitors_in.insert(monitor_ref.clone(), proc_pid);
@@ -7606,16 +7487,19 @@ impl ProcessTable {
     /// target lived or not.
     pub fn demonitor(
         &mut self,
-        observer_pid: &ErlPid,
-        target_pid: &ErlPid,
+        observer_pid: &Pid,
+        target_pid: &Pid,
         mref: &MonitorRef,
         flush: bool,
     ) -> bool {
-        let Some(observer_key) = self.local_pid_key(observer_pid) else {
+        if mref.0.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        let Some(observer_key) = self.packed_local_pid_key(observer_pid) else {
             return false;
         };
 
-        let Some(target_key) = self.local_pid_key(target_pid) else {
+        let Some(target_key) = self.packed_local_pid_key(target_pid) else {
             let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
                 return false;
             };
@@ -7683,7 +7567,7 @@ impl ProcessTable {
     /// Shared by the dead-target arm of [`ProcessTable::demonitor`] and by
     /// [`ProcessTable::flush_down`] (the fired-monitor arm in the
     /// `erlang:demonitor/2` BIF, where the monitor entry is already gone).
-    fn scrub_down(observer: &mut Process, monitor_ref: &ErlRef) {
+    fn scrub_down(observer: &mut Process, monitor_ref: &DreamRef) {
         crate::signals::flush_down_message(observer, monitor_ref);
         observer.inbox.flush_down_signal(monitor_ref);
     }
@@ -7701,8 +7585,11 @@ impl ProcessTable {
     /// it leaves a stale DOWN that surfaces as an unexpected message on the
     /// observer's next receive (`kernel_sup` logged one on every shell boot
     /// after the on_load child's proc_lib sync).
-    pub fn flush_down(&mut self, observer_pid: &ErlPid, monitor_ref: &ErlRef) {
-        if let Some(observer) = self.processes.get_mut(observer_pid) {
+    pub fn flush_down(&mut self, observer_pid: &Pid, monitor_ref: &DreamRef) {
+        if monitor_ref.local_parts(&self.identity_domain).is_none() {
+            return;
+        }
+        if let Some(observer) = self.get_mut(observer_pid) {
             Self::scrub_down(observer, monitor_ref);
         }
     }
@@ -7725,7 +7612,10 @@ impl ProcessTable {
     ///
     /// OTP citation: `erl_process.c::erts_continue_exit_process` -- the exit
     /// sequence walks the link set and monitor table in order.
-    pub fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+    pub fn exit_process(&mut self, pid: &Pid, reason: ExitReason) {
+        let Some(exact_pid) = self.get(pid).map(|process| process.pid.clone()) else {
+            return;
+        };
         self.queue_fiber_apply_cancel(pid);
         // Fold sibling-staged delivery before capturing unfinished system
         // tasks. If the target exits before executing one, OTP notifies the
@@ -7740,16 +7630,15 @@ impl ProcessTable {
         // halves together. Once the queues have drained, DreamNode's ordinary
         // watcher-exit walk owns the distributed DEMONITOR_P cleanup instead.
         let abandoned_remote_calls: Vec<_> = self
-            .processes
             .get(pid)
             .and_then(|proc| proc.fiber_park())
             .map(|park| match park {
-                FiberPark::GenCall { reply_ref, server } if !self.is_local_node(server.node()) => {
+                FiberPark::GenCall { reply_ref, server } if !self.is_local_node(&server.node()) => {
                     vec![(reply_ref.clone(), server.clone())]
                 }
                 FiberPark::MultiCall { pending, .. } => pending
                     .iter()
-                    .filter(|(_, _, server)| !self.is_local_node(server.node()))
+                    .filter(|(_, _, server)| !self.is_local_node(&server.node_atom()))
                     .map(|(_, reply_ref, server)| {
                         (reply_ref.clone(), FiberCallTarget::Pid(server.clone()))
                     })
@@ -7757,25 +7646,34 @@ impl ProcessTable {
                 _ => Vec::new(),
             })
             .unwrap_or_default();
-        let mut handled_remote_monitor_cleanup = HashSet::new();
+        let mut handled_remote_monitor_cleanup: Vec<LocalRefIdentityKey> = Vec::new();
         for (reply_ref, server) in abandoned_remote_calls {
-            if self.cancel_pending_dist_gen_call(pid, &server, &reply_ref) {
-                handled_remote_monitor_cleanup.insert(reply_ref);
+            reply_ref
+                .local_parts(&self.identity_domain)
+                .expect("a parked local call retains a ref from this VM");
+            let reply_key = reply_ref
+                .exact_local_identity_key()
+                .expect("a parked local call retains exact local ref identity");
+            if self.cancel_pending_dist_gen_call(&exact_pid, &server, &reply_ref) {
+                handled_remote_monitor_cleanup.push(reply_key);
                 continue;
             }
             // The setup already reached the daemon. Use the canonical
             // distributed demonitor queue; the daemon removes the
             // connection-side local-monitor entry and emits DEMONITOR_P.
-            if let Ok(target_node) = NodeName::parse(server.node().as_str()) {
-                self.pending_dist_demonitors.push(PendingDistDemonitor {
-                    target_node,
-                    watcher: pid.clone(),
-                    target: server.monitor_pid(),
-                    ref_: reply_ref.clone(),
-                    watched_name: server.watched_name().cloned(),
-                });
-            }
-            handled_remote_monitor_cleanup.insert(reply_ref);
+            let target = match server {
+                FiberCallTarget::Pid(pid) => DistMonitorTarget::Pid(pid.clone()),
+                FiberCallTarget::RemoteName { name, node } => DistMonitorTarget::Name {
+                    node: node.atom().clone(),
+                    name: name.atom().clone(),
+                },
+            };
+            self.pending_dist_demonitors.push(PendingDistDemonitor {
+                watcher: exact_pid.clone(),
+                target,
+                ref_: reply_ref.clone(),
+            });
+            handled_remote_monitor_cleanup.push(reply_key);
         }
 
         // Cancel spawn requests that never left this scheduler. Sent requests
@@ -7784,28 +7682,43 @@ impl ProcessTable {
         // process's actual exit reason and/or remove the target-side monitor.
         // OTP moves the same pending monitors into `pend_spawn_monitors` for
         // `handle_dist_spawn_reply_exiting`.
-        let mut unsent_spawn_refs = HashSet::new();
+        let identity_domain = self.identity_domain.clone();
+        let mut unsent_spawn_refs: Vec<LocalRefIdentityKey> = Vec::new();
         self.pending_dist_spawn_requests.retain(|request| {
-            if &request.from == pid {
-                unsent_spawn_refs.insert(request.request_ref.clone());
+            if request.from == exact_pid {
+                request
+                    .request_ref
+                    .local_parts(&identity_domain)
+                    .expect("a pending local spawn retains a ref from this VM");
+                unsent_spawn_refs.push(
+                    request
+                        .request_ref
+                        .exact_local_identity_key()
+                        .expect("a pending local spawn retains exact local ref identity"),
+                );
                 false
             } else {
                 true
             }
         });
         let pending_spawn_state = self
-            .processes
             .get_mut(pid)
             .and_then(Process::rare_opt_mut)
-            .map(|rare| std::mem::take(&mut rare.dist_spawn_reply_state))
+            .map(|rare| rare.dist_spawn_reply_state.drain().collect::<Vec<_>>())
             .unwrap_or_default();
         let exit_reason = dreamvm_term::OffHeapTerm::detach(&reason.term_clone(&self.atom_table));
         for (request_ref, state) in pending_spawn_state {
-            if unsent_spawn_refs.contains(&request_ref) || !(state.link || state.monitor) {
+            request_ref
+                .local_parts(&identity_domain)
+                .expect("a pending spawn reply retains a ref from this VM");
+            let request_key = request_ref
+                .exact_local_identity_key()
+                .expect("a pending spawn reply retains exact local ref identity");
+            if unsent_spawn_refs.contains(&request_key) || !(state.link || state.monitor) {
                 continue;
             }
             self.record_dist_spawn_cleanup(
-                pid.clone(),
+                exact_pid.clone(),
                 request_ref,
                 DistSpawnCleanupState {
                     peer_node: state.peer_node,
@@ -7829,7 +7742,7 @@ impl ProcessTable {
             exit_seq_token,
             failed_system_tasks,
         ) = {
-            let proc = match self.processes.get_mut(pid) {
+            let proc = match self.get_mut(pid) {
                 Some(p) => p,
                 None => return, // already gone
             };
@@ -7846,7 +7759,7 @@ impl ProcessTable {
             // The label is detached off-heap: the dying process's arena is freed
             // before a linked receiver drains the queued signal, so a bare clone
             // would dangle.
-            let dying_dream_pid = Pid::new(pid.clone());
+            let dying_dream_pid = proc.pid.clone();
             let exit_seq_token: Option<SeqTraceToken> =
                 proc.flags.seq_trace_token.as_mut().map(|t| {
                     t.update_serial_for_send(&dying_dream_pid);
@@ -7867,13 +7780,15 @@ impl ProcessTable {
             // dying process WAS the watcher) it issues a demonitor to the
             // target so both halves come down atomically. We mirror that
             // local half here.
-            // links: ascending-by-pid (BTreeSet) iteration order, matching
-            // C BEAM's `erts_link_tree` (AA-tree).
-            let links: Vec<ErlPid> = proc
+            // Sort the transient snapshot by BEAM pid order. The retained
+            // authority set itself uses lifecycle-stable private keys because
+            // wrapper ordering may change when the local wire identity
+            // activates.
+            let links: Vec<Pid> = proc
                 .rare_opt()
-                .map_or(Vec::new(), |r| r.links.iter().cloned().collect());
+                .map_or(Vec::new(), |r| r.links.sorted_values());
             // monitors_in is keyed by ref (value = observer PID).
-            let monitors_in: Vec<(ErlRef, ErlPid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+            let monitors_in: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
                 r.monitors_in
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
@@ -7882,13 +7797,27 @@ impl ProcessTable {
             // The name-target override map (ADR 0015 C10 / C5 GAP 2): a ref
             // here delivers `{Name, node()}` as the DOWN object instead of the
             // pid. Empty for every pid-target monitor.
-            let name_monitors_in: HashMap<ErlRef, AtomIndex> = proc
-                .rare_opt()
-                .map_or(HashMap::new(), |r| r.name_monitors_in.clone());
+            let name_monitors_in: Vec<(LocalRefIdentityKey, AtomIndex)> =
+                proc.rare_opt().map_or(Vec::new(), |r| {
+                    r.name_monitors_in
+                        .iter()
+                        .map(|(reference, name)| {
+                            reference
+                                .local_parts(&identity_domain)
+                                .expect("a resident name-monitor ref belongs to this VM");
+                            (
+                                reference.exact_local_identity_key().expect(
+                                    "an internal name-monitor ref retains exact local identity",
+                                ),
+                                name.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                });
             // monitors_out is keyed by ref (value = target PID). Captured so
             // we can remove the symmetric `monitors_in` entry from each target
             // before the dying watcher's record is dropped.
-            let monitors_out: Vec<(ErlRef, ErlPid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+            let monitors_out: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
                 r.monitors_out
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
@@ -7896,7 +7825,7 @@ impl ProcessTable {
             });
             // Suspend monitors, target half: the pids currently suspending the
             // dying process.
-            let suspended_by: Vec<ErlPid> = proc
+            let suspended_by: Vec<Pid> = proc
                 .rare_opt()
                 .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
             let exit_pid_term = proc.pid.clone();
@@ -7964,7 +7893,7 @@ impl ProcessTable {
         self.inbound_dist_name_monitors
             .write()
             .expect("inbound distribution name-monitor registry poisoned")
-            .retain(|_, binding| &binding.target != pid);
+            .retain(|_, target| target != &exact_pid);
 
         // A remote monitor's connection half must not outlive its watcher.
         // If setup is still scheduler-local, cancel it. If a worker already
@@ -7972,26 +7901,29 @@ impl ProcessTable {
         // queue is absent, so append DEMONITOR_P to the same worker FIFO. This
         // closes the publication/exit race without sharing the peer pool.
         for (ref_id, target_pid) in &monitors_out {
-            if self.is_local_node(target_pid.node())
-                || handled_remote_monitor_cleanup.contains(ref_id)
-            {
+            let handled_cleanup = ref_id
+                .local_parts(&self.identity_domain)
+                .and_then(|_| ref_id.exact_local_identity_key())
+                .is_some_and(|key| handled_remote_monitor_cleanup.contains(&key));
+            if target_pid.local_parts(&self.identity_domain).is_some() || handled_cleanup {
                 continue;
             }
-            let watched_name = self
-                .processes
+            let target = self
                 .get(pid)
                 .and_then(Process::rare_opt)
                 .and_then(|rare| rare.name_monitors_out.get(ref_id))
-                .map(|(name, _)| name.atom().clone());
-            if !self.cancel_pending_dist_monitor(pid, target_pid, ref_id)
-                && let Ok(target_node) = NodeName::parse(target_pid.node().as_str())
-            {
+                .map_or_else(
+                    || DistMonitorTarget::Pid(target_pid.clone()),
+                    |(name, node)| DistMonitorTarget::Name {
+                        node: node.atom().clone(),
+                        name: name.atom().clone(),
+                    },
+                );
+            if !self.cancel_pending_dist_monitor(&exact_pid, &target, ref_id) {
                 self.pending_dist_demonitors.push(PendingDistDemonitor {
-                    target_node,
-                    watcher: pid.clone(),
-                    target: target_pid.clone(),
+                    watcher: exact_pid.clone(),
+                    target,
                     ref_: ref_id.clone(),
-                    watched_name,
                 });
             }
         }
@@ -8005,7 +7937,7 @@ impl ProcessTable {
         // the parked fiber-call case above queues its DEMONITOR_P explicitly,
         // while DreamNode owns the general watcher-exit connection walk.
         for (ref_id, target_pid) in &monitors_out {
-            if let Some(target_proc) = self.processes.get_mut(target_pid) {
+            if let Some(target_proc) = self.get_mut(target_pid) {
                 target_proc
                     .rare_opt_mut()
                     .map(|r| r.monitors_in.remove(ref_id));
@@ -8028,21 +7960,21 @@ impl ProcessTable {
         //    `suspending` set still names this now-dead pid; drop those stale
         //    origin entries so a later resume_process/exit does not iterate a
         //    dangling target. OTP demonitors the target half on exit.
-        self.release_suspends_by(pid);
+        self.release_suspends_by(&exact_pid);
         // Origin half, SIBLING-owned targets: release the suspends the dying
         // process held on targets owned by other schedulers (the count lives on
         // those owners' tables, unreachable from here -- route a fire-and-forget
         // release to each). #138: OTP's DOWN auto-resume reaches any scheduler.
-        self.release_remote_suspends_by(pid);
+        self.release_remote_suspends_by(&exact_pid);
         // Dist-port parks (`busy_dist_port` back-pressure): drop the dying sender
         // from every busy distribution port's parked set so a later
         // `resume_dist_port` never iterates a dangling pid.
-        self.release_dist_parks_of(pid);
+        self.release_dist_parks_of(&exact_pid);
         for suspender_pid in &suspended_by {
-            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid)
+            if let Some(suspender_proc) = self.get_mut(suspender_pid)
                 && let Some(r) = suspender_proc.rare_opt_mut()
             {
-                r.suspending.remove(pid);
+                r.suspending.remove(&exact_pid);
             }
         }
 
@@ -8083,24 +8015,25 @@ impl ProcessTable {
             && let Ok(target) = std::env::var("DREAMVM_TRACE_EXIT_TO")
         {
             let names = self.name_registry.read().expect("name registry poisoned");
-            let matches: Vec<ErlPid> = links
+            let matches: Vec<(Pid, Pid)> = links
                 .iter()
-                .filter(|link_pid| {
+                .filter_map(|link_pid| {
+                    let exact = self.get(link_pid)?.pid.clone();
                     names
-                        .name_of(&RegName::Pid((*link_pid).clone()))
+                        .name_of(&RegisteredId::Pid(exact.clone()))
                         .map(|n| n.atom().as_str() == target.as_str())
                         .unwrap_or(false)
+                        .then(|| (link_pid.clone(), exact))
                 })
-                .cloned()
                 .collect();
             if !matches.is_empty() {
                 let from_label = names
-                    .name_of(&RegName::Pid(pid.clone()))
+                    .name_of(&RegisteredId::Pid(exact_pid.clone()))
                     .map(|n| format!("{pid:?}:{}", n.atom().as_str()))
                     .unwrap_or_else(|| format!("{pid:?}"));
-                for link_pid in &matches {
+                for (link_pid, exact_link_pid) in &matches {
                     let to_label = names
-                        .name_of(&RegName::Pid(link_pid.clone()))
+                        .name_of(&RegisteredId::Pid(exact_link_pid.clone()))
                         .map(|n| format!("{link_pid:?}:{}", n.atom().as_str()))
                         .unwrap_or_else(|| format!("{link_pid:?}"));
                     tracing::trace!(
@@ -8157,7 +8090,7 @@ impl ProcessTable {
                 reason.term_clone(&self.atom_table)
             };
             let exit_signal = CrossSchedSignal::Exit {
-                target: Pid::new(link_pid.clone()),
+                target: link_pid.clone(),
                 from: exit_pid_term.clone(),
                 reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
                 // Link propagation: the receiver applies link-exit trap
@@ -8195,7 +8128,7 @@ impl ProcessTable {
             if self.inbox_directory.is_some() {
                 self.ingest(link_pid);
             }
-            if let Some(linked_proc) = self.processes.get_mut(link_pid) {
+            if let Some(linked_proc) = self.get_mut(link_pid) {
                 let signal_reason: ExitReason = if is_normal {
                     ExitReason::Normal
                 } else {
@@ -8271,12 +8204,11 @@ impl ProcessTable {
         // DOP_EXIT with reason `normal` (inert against a non-trapping remote
         // linker), matching C BEAM walking the link set on every exit.
         //
-        // BUT gate on distribution being UP. A truly non-distributed node has
-        // the `nonode@nohost` internal identity and no wire alias, so
+        // BUT gate on distribution being UP. A truly non-distributed domain
+        // projects `nonode@nohost` and has no active incarnation, so
         // `dist_links` is provably empty everywhere and this parked entry can
-        // NEVER route -- it is dead weight. Embedded named nodes keep their
-        // pre-distribution internal identity and install `wire_node_alias`, so
-        // that alias is equally authoritative evidence that distribution is up.
+        // NEVER route -- it is dead weight. The shared identity domain is the
+        // authoritative evidence that distribution is up.
         // Worse, on the non-daemon drive paths (escript / `-eval` / Gleam / mix
         // via `boot_executor`) NOTHING drains `pending_dist_*`, so the entries
         // accumulate forever (a slow leak) and get folded into the GC rootset
@@ -8286,7 +8218,7 @@ impl ProcessTable {
         // still queues, so the daemon/dist path is byte-identical.
         if self.has_distribution_identity() {
             self.pending_dist_link_exits.push(PendingDistLinkExit {
-                pid: pid.clone(),
+                pid: exact_pid.clone(),
                 // Detach off-heap: this runs at process exit, which drops the
                 // dying process's heap; the daemon drains + encodes this reason
                 // AFTER, so a reason term still pointing into the (now-freed) heap
@@ -8343,7 +8275,15 @@ impl ProcessTable {
             // signal-queue-ordering interleave the pid path needs does not
             // apply. The common pid-target path (`name_monitors_in` empty) is
             // untouched.
-            if let Some(name_idx) = name_monitors_in.get(monitor_ref) {
+            if let Some(name_idx) = monitor_ref
+                .local_parts(&self.identity_domain)
+                .and_then(|_| monitor_ref.exact_local_identity_key())
+                .and_then(|key| {
+                    name_monitors_in
+                        .iter()
+                        .find_map(|(candidate, name)| (candidate == &key).then_some(name))
+                })
+            {
                 let object = crate::signal_queue::name_node_object(name_idx, &local_node);
                 // OTP 24+ `{tag, T}`: take the custom DOWN tag (one-shot) for this
                 // ref; absent -> default `'DOWN'`.
@@ -8364,7 +8304,7 @@ impl ProcessTable {
                 };
                 let mut deactivate_alias = false;
                 let mut trace_receive = false;
-                if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
+                if let Some(observer_proc) = self.get_mut(observer_pid) {
                     // Gate on the monitor still being live (the observer may have
                     // demonitored), mirroring the interp B1 `still_subscribed`
                     // check the pid path applies at LoopRec.
@@ -8422,8 +8362,8 @@ impl ProcessTable {
             // thread that GCs independently). At N=1 no outbox is installed, so
             // this takes the byte-identical local path.
             if self.try_route_cross_sched(CrossSchedSignal::MonitorDown {
-                target: Pid::new(observer_pid.clone()),
-                mref: dreamvm_term::Ref::new(monitor_ref.clone()),
+                target: observer_pid.clone(),
+                mref: monitor_ref.clone(),
                 watched: exit_pid_term.clone(),
                 reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
             }) {
@@ -8437,7 +8377,7 @@ impl ProcessTable {
             if self.inbox_directory.is_some() {
                 self.ingest(observer_pid);
             }
-            if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
+            if let Some(observer_proc) = self.get_mut(observer_pid) {
                 observer_proc.push_signal(Signal::Down {
                     ref_id: monitor_ref.clone(),
                     object: crate::MonitorObject::Pid(exit_pid_term.clone()),
@@ -8465,7 +8405,7 @@ impl ProcessTable {
         self.name_registry
             .write()
             .expect("name registry poisoned")
-            .unregister_id(&RegName::Pid(pid.clone()));
+            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
 
         // Drain alias_table entries owned by the dying process.
         //
@@ -8484,14 +8424,14 @@ impl ProcessTable {
         // dying pid's aliases from the shared registry under its write lock.
         let off_vm_callers = {
             let mut aliases = self.alias_table.write().expect("alias registry poisoned");
-            let callers = aliases.take_channel_monitors(pid);
-            aliases.remove_owned_by(pid);
+            let callers = aliases.take_channel_monitors(&exact_pid);
+            aliases.remove_owned_by(&exact_pid);
 
             // Keep monitor registration and exit atomic across sibling
             // schedulers: registration checks this live set while holding the
             // same alias lock. Once the pid leaves the set, a later call reports
             // `noproc` instead of installing a monitor that can never fire.
-            self.live_set.remove(pid);
+            self.live_set.remove(&exact_pid);
             callers
         };
         for caller in off_vm_callers {
@@ -8499,19 +8439,21 @@ impl ProcessTable {
         }
 
         // Remove the process from the table.
-        if let Some(proc) = self.processes.get_mut(pid) {
+        let pid_key = self
+            .packed_local_pid_key(pid)
+            .expect("an exiting resident retains this VM's PID authority");
+        if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
             proc.transition_to_exited();
         }
-        if self.processes.remove(pid).is_some() {
+        if self.processes.remove_by_key(pid_key).is_some() {
             self.process_admission.release();
         }
-        self.pending_work_limited_processes
-            .remove(&LocalPidMap::local_key(pid));
+        self.pending_work_limited_processes.remove(&pid_key);
         // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
         // the shared directory in the same path that removes the `Process`. No-op
         // at +S 1, and for a never-published pid.
         if let Some(dir) = &self.inbox_directory {
-            dir.remove(pid);
+            dir.remove(&exact_pid);
         }
     }
 
@@ -8539,11 +8481,21 @@ impl ProcessTable {
     ///
     /// Called by the scheduler's `HaltCalled` arm (the halt-path equivalent of
     /// the `Ok(return_value)` arm that calls `exit_process` for normal exits).
-    pub fn remove_process_halted(&mut self, pid: &ErlPid) {
+    pub fn remove_process_halted(&mut self, pid: &Pid) {
+        let Some(pid_key) = self.packed_local_pid_key(pid) else {
+            return;
+        };
+        let Some(exact_pid) = self
+            .processes
+            .get_by_key(pid_key)
+            .map(|process| process.pid.clone())
+        else {
+            return;
+        };
         self.queue_fiber_apply_cancel(pid);
         self.resolve_pending_introspect_on_exit(pid);
         let (monitors_out, monitors_in, suspended_by) = {
-            let proc = match self.processes.get_mut(pid) {
+            let proc = match self.processes.get_mut_by_key(pid_key) {
                 Some(p) => p,
                 None => return,
             };
@@ -8551,17 +8503,17 @@ impl ProcessTable {
             // The monitor/link cluster lives behind the lazy rare box. A
             // process with no monitors (common) has `rare_opt() == None` and
             // we collect empties without forcing the allocation.
-            let monitors_out: Vec<(ErlRef, ErlPid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+            let monitors_out: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
                 r.monitors_out
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             });
             // Collect monitors_in keys (we will NOT push DOWN signals).
-            let monitors_in: Vec<ErlRef> = proc
+            let monitors_in: Vec<DreamRef> = proc
                 .rare_opt()
                 .map_or(Vec::new(), |r| r.monitors_in.keys().cloned().collect());
-            let suspended_by: Vec<ErlPid> = proc
+            let suspended_by: Vec<Pid> = proc
                 .rare_opt()
                 .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
             (monitors_out, monitors_in, suspended_by)
@@ -8571,7 +8523,7 @@ impl ProcessTable {
         // drop each target's monitors_in entry pointing at this now-dead process
         // so a later exit on the target does not iterate a stale watcher pid.
         for (ref_id, target_pid) in &monitors_out {
-            if let Some(target_proc) = self.processes.get_mut(target_pid) {
+            if let Some(target_proc) = self.get_mut(target_pid) {
                 target_proc
                     .rare_opt_mut()
                     .map(|r| r.monitors_in.remove(ref_id));
@@ -8582,18 +8534,18 @@ impl ProcessTable {
         // Symmetric cleanup of suspend monitors (target half only, same as
         // exit_process): each suspender's `suspending` set still names this
         // now-dead pid; drop those entries.
-        self.release_suspends_by(pid);
+        self.release_suspends_by(&exact_pid);
         // Origin half, SIBLING-owned targets (#138): route a release to each
         // sibling target's owner, as in `exit_process`.
-        self.release_remote_suspends_by(pid);
+        self.release_remote_suspends_by(&exact_pid);
         // Dist-port parks (`busy_dist_port`): drop the dying sender from every
         // busy distribution port's parked set (same rationale as `exit_process`).
-        self.release_dist_parks_of(pid);
+        self.release_dist_parks_of(&exact_pid);
         for suspender_pid in &suspended_by {
-            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid)
+            if let Some(suspender_proc) = self.get_mut(suspender_pid)
                 && let Some(r) = suspender_proc.rare_opt_mut()
             {
-                r.suspending.remove(pid);
+                r.suspending.remove(&exact_pid);
             }
         }
 
@@ -8609,43 +8561,41 @@ impl ProcessTable {
         self.name_registry
             .write()
             .expect("name registry poisoned")
-            .unregister_id(&RegName::Pid(pid.clone()));
+            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
 
         // Drain alias_table entries owned by the halting process (same reason
         // as in exit_process: prevents stale dead-pid entries accumulating).
         let abandoned_callers = {
             let mut aliases = self.alias_table.write().expect("alias registry poisoned");
-            let callers = aliases.take_channel_monitors(pid);
-            aliases.remove_owned_by(pid);
+            let callers = aliases.take_channel_monitors(&exact_pid);
+            aliases.remove_owned_by(&exact_pid);
             // See `exit_process`: this lock pairing closes the registration vs
             // exit race. Halt does not deliver DOWN, so dropping these senders
             // makes callers observe VM closure instead of a fabricated reason.
-            self.live_set.remove_for_vm_halt(pid);
+            self.live_set.remove_for_vm_halt(&exact_pid);
             callers
         };
         drop(abandoned_callers);
 
         // Remove the process from the table.
-        if let Some(proc) = self.processes.get_mut(pid) {
+        if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
             proc.transition_to_exited();
         }
-        if self.processes.remove(pid).is_some() {
+        if self.processes.remove_by_key(pid_key).is_some() {
             self.process_admission.release();
         }
-        self.pending_work_limited_processes
-            .remove(&LocalPidMap::local_key(pid));
+        self.pending_work_limited_processes.remove(&pid_key);
         // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
         // the shared directory in the same path that removes the `Process`. No-op
         // at +S 1, and for a never-published pid.
         if let Some(dir) = &self.inbox_directory {
-            dir.remove(pid);
+            dir.remove(&exact_pid);
         }
     }
 
-    fn queue_fiber_apply_cancel(&mut self, pid: &ErlPid) {
+    fn queue_fiber_apply_cancel(&mut self, pid: &Pid) {
         let runner =
-            self.processes
-                .get(pid)
+            self.get(pid)
                 .and_then(|process| match process.fiber_park()? {
                     FiberPark::ResolverPending { runner }
                     | FiberPark::EvalPending { runner, .. } => runner.clone(),
@@ -8669,9 +8619,8 @@ impl ProcessTable {
     /// completed cannot retain a live old-code frame, so its result is `false`.
     /// Route through the same local-cell/cross-scheduler reply seam as an
     /// ordinary served request so every accepted variant completes exactly once.
-    fn resolve_pending_introspect_on_exit(&mut self, pid: &ErlPid) {
+    fn resolve_pending_introspect_on_exit(&mut self, pid: &Pid) {
         let pending = self
-            .processes
             .get_mut(pid)
             .map(Process::drain_pending_introspect)
             .unwrap_or_default();
@@ -8708,11 +8657,11 @@ impl ProcessTable {
     /// Returns `false` if the PID is not in the table.
     pub fn hibernate(
         &mut self,
-        pid: &ErlPid,
+        pid: &Pid,
         resume_args: &[Term],
         accounting: &dreamvm_gc::GcAccounting,
     ) -> bool {
-        if let Some(proc) = self.processes.get_mut(pid) {
+        if let Some(proc) = self.get_mut(pid) {
             SignalDispatch::hibernate(proc, resume_args, accounting);
             true
         } else {
@@ -8735,11 +8684,11 @@ impl ProcessTable {
     ///   sets `c_p->fvalue = am_notalive`).
     ///
     /// OTP: `erts_register_name`.
-    pub fn register_name(&mut self, name: AtomIndex, pid: ErlPid) -> Result<(), NameRegError> {
-        if !self.processes.contains_key(&pid) {
+    pub fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
+        if !self.contains(&pid) {
             return Err(NameRegError::ProcessNotAlive);
         }
-        self.register_id(name, RegName::Pid(pid))
+        self.register_id(name, RegisteredId::Pid(pid))
     }
 
     /// Register `name` -> `port` in the local name table.
@@ -8755,8 +8704,11 @@ impl ProcessTable {
     /// already-named guard and rejects a NULL `erts_id2port` lookup.
     ///
     /// OTP: `erts_register_name` (the `is_internal_port(id)` branch).
-    pub fn register_port(&mut self, name: AtomIndex, port: ErlPort) -> Result<(), NameRegError> {
-        self.register_id(name, RegName::Port(port))
+    pub fn register_port(&mut self, name: AtomIndex, port: DreamPort) -> Result<(), NameRegError> {
+        if port.local_parts(&self.identity_domain).is_none() {
+            return Err(NameRegError::ProcessNotAlive);
+        }
+        self.register_id(name, RegisteredId::Port(port))
     }
 
     /// Shared registration body for pid-or-port targets.
@@ -8765,7 +8717,7 @@ impl ProcessTable {
     /// most one target, and a target holds at most one name. The check-then-
     /// insert runs under one write lock on the shared node-global registry, so
     /// it is atomic across scheduler threads.
-    fn register_id(&mut self, name: AtomIndex, id: RegName) -> Result<(), NameRegError> {
+    fn register_id(&mut self, name: AtomIndex, id: RegisteredId) -> Result<(), NameRegError> {
         self.name_registry
             .write()
             .expect("name registry poisoned")
@@ -8796,21 +8748,27 @@ impl ProcessTable {
     /// `am_undefined` when the name is not in the hash table. The BIF layer
     /// (`whereis_1`) converts `None` to the atom `undefined`.
     pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
-        self.name_registry
+        let id = self
+            .name_registry
             .read()
             .expect("name registry poisoned")
-            .whereis(name)
+            .whereis(name)?;
+        match id {
+            RegisteredId::Pid(pid) => Some(RegName::Pid(pid)),
+            RegisteredId::Port(port) => Some(RegName::Port(port)),
+        }
     }
 
     /// Look up the name registered by `pid`, if any.
     ///
     /// Used by `process_info/2` with key `registered_name` and by the
     /// exit cleanup path to avoid a scan of the forward map.
-    pub fn name_of_pid(&self, pid: &ErlPid) -> Option<AtomIndex> {
+    pub fn name_of_pid(&self, pid: &Pid) -> Option<AtomIndex> {
+        pid.local_parts(&self.identity_domain)?;
         self.name_registry
             .read()
             .expect("name registry poisoned")
-            .name_of(&RegName::Pid(pid.clone()))
+            .name_of(&RegisteredId::Pid(pid.clone()))
     }
 
     /// Look up the name registered by `port`, if any.
@@ -8820,11 +8778,12 @@ impl ProcessTable {
     ///
     /// OTP citation: `register.c::erts_whereis_name_to_id` stores processes
     /// and ports in the same node-global registry.
-    pub fn name_of_port(&self, port: &ErlPort) -> Option<AtomIndex> {
+    pub fn name_of_port(&self, port: &DreamPort) -> Option<AtomIndex> {
+        port.local_parts(&self.identity_domain)?;
         self.name_registry
             .read()
             .expect("name registry poisoned")
-            .name_of(&RegName::Port(port.clone()))
+            .name_of(&RegisteredId::Port(port.clone()))
     }
 
     /// Remove the name held by `port`, returning it when one was registered.
@@ -8834,11 +8793,12 @@ impl ProcessTable {
     ///
     /// OTP citation: `register.c::erts_unregister_name` is called from port
     /// termination cleanup when `prt->common.u.alive.reg` is set.
-    pub fn unregister_port(&mut self, port: &ErlPort) -> Option<AtomIndex> {
+    pub fn unregister_port(&mut self, port: &DreamPort) -> Option<AtomIndex> {
+        port.local_parts(&self.identity_domain)?;
         self.name_registry
             .write()
             .expect("name registry poisoned")
-            .unregister_id(&RegName::Port(port.clone()))
+            .unregister_id(&RegisteredId::Port(port.clone()))
     }
 
     /// All currently-registered names, order unspecified.
@@ -8879,26 +8839,38 @@ impl ProcessTable {
         self.inbound_dist_name_monitors = Arc::clone(&other.inbound_dist_name_monitors);
     }
 
-    /// Record an alias `ErlRef` -> owner `ErlPid` in the node-global alias table
+    /// Record an exact VM-local alias -> owner `ErlPid` in the node-global alias table
     /// (K-A chunk 5e). Called by `erlang:alias/0,1` and the `monitor/3
     /// {alias,_}` path. Visible immediately to every sibling scheduler.
-    pub fn insert_alias(&mut self, alias: ErlRef, owner: ErlPid) {
-        let alias = self.localize_ref_for_lookup(&alias).into_owned();
+    ///
+    /// Returns `false` rather than accepting a source-erased or foreign-domain
+    /// reference. Matching node text and reference words do not confer local
+    /// alias authority.
+    pub fn insert_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none()
+            || owner.local_parts(&self.identity_domain).is_none()
+        {
+            return false;
+        }
         self.alias_table
             .write()
             .expect("alias registry poisoned")
             .insert(alias, owner);
+        true
     }
 
     /// Record an alias `ErlRef` -> a channel completion route in the node-global
     /// alias table. Off-VM calls, evals, and waits use these routes instead of a
     /// process mailbox. Channel aliases are never BEAM-visible.
-    pub fn insert_channel_alias(&mut self, alias: ErlRef, sender: CompletionSender) {
-        let alias = self.localize_ref_for_lookup(&alias).into_owned();
+    pub fn insert_channel_alias(&mut self, alias: DreamRef, sender: CompletionSender) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
         self.alias_table
             .write()
             .expect("alias registry poisoned")
             .insert_channel(alias, sender);
+        true
     }
 
     /// Register one off-VM channel alias as a monitor of `target`.
@@ -8910,11 +8882,15 @@ impl ProcessTable {
     /// was already gone and lets the scheduler report `noproc` immediately.
     pub fn insert_monitored_channel_alias(
         &mut self,
-        alias: ErlRef,
-        target: ErlPid,
+        alias: DreamRef,
+        target: Pid,
         sender: CompletionSender,
     ) -> Result<(), CompletionSender> {
-        let alias = self.localize_ref_for_lookup(&alias).into_owned();
+        if alias.local_parts(&self.identity_domain).is_none()
+            || target.local_parts(&self.identity_domain).is_none()
+        {
+            return Err(sender);
+        }
         let mut aliases = self.alias_table.write().expect("alias registry poisoned");
         if !self.live_set.contains(&target) {
             return Err(sender);
@@ -8929,18 +8905,18 @@ impl ProcessTable {
     /// (which resolves via [`Self::resolve_alias`]) never disturbs a process
     /// alias here, and a late second reply to a spent channel alias drops
     /// silently.
-    pub fn take_channel_alias(&mut self, alias: &ErlRef) -> Option<CompletionSender> {
-        let alias = self.localize_ref_for_lookup(alias).into_owned();
+    pub fn take_channel_alias(&mut self, alias: &DreamRef) -> Option<CompletionSender> {
+        alias.local_parts(&self.identity_domain)?;
         let sender = self
             .alias_table
             .write()
             .expect("alias registry poisoned")
-            .take_channel(&alias);
+            .take_channel(alias);
         if sender.is_some() {
-            self.cancel_pending_off_vm_remote_channel_monitor(&alias);
-            if let Some(established) = self
-                .established_off_vm_remote_channel_monitors
-                .remove(&alias)
+            self.cancel_pending_off_vm_remote_channel_monitor(alias);
+            if let Some(established) = alias
+                .exact_local_identity_key()
+                .and_then(|key| self.established_off_vm_remote_channel_monitors.remove(&key))
             {
                 self.pending_off_vm_remote_channel_demonitors
                     .push(established.into_demonitor());
@@ -8953,16 +8929,19 @@ impl ProcessTable {
     ///
     /// Unlike reply/cancellation cleanup, a terminal monitor event does not
     /// emit `DOP_DEMONITOR_P`: the remote monitor is already gone.
-    pub fn complete_channel_alias_server_down(&mut self, alias: &ErlRef, reason: Term) -> bool {
-        let alias = self.localize_ref_for_lookup(alias).into_owned();
-        self.cancel_pending_off_vm_remote_channel_monitor(&alias);
-        self.established_off_vm_remote_channel_monitors
-            .remove(&alias);
+    pub fn complete_channel_alias_server_down(&mut self, alias: &DreamRef, reason: Term) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        self.cancel_pending_off_vm_remote_channel_monitor(alias);
+        if let Some(key) = alias.exact_local_identity_key() {
+            self.established_off_vm_remote_channel_monitors.remove(&key);
+        }
         let sender = self
             .alias_table
             .write()
             .expect("alias registry poisoned")
-            .take_channel(&alias);
+            .take_channel(alias);
         let Some(sender) = sender else {
             return false;
         };
@@ -8973,49 +8952,56 @@ impl ProcessTable {
     /// Record an alias `ErlRef` -> owner `ErlPid` AND mark it a *priority alias*
     /// (EEP-76, `erlang:alias([priority])`). A `send(alias, Msg, [priority])`
     /// to it inserts the message ahead of ordinary mailbox traffic.
-    pub fn insert_priority_alias(&mut self, alias: ErlRef, owner: ErlPid) {
-        let alias = self.localize_ref_for_lookup(&alias).into_owned();
+    pub fn insert_priority_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none()
+            || owner.local_parts(&self.identity_domain).is_none()
+        {
+            return false;
+        }
         self.alias_table
             .write()
             .expect("alias registry poisoned")
             .insert_priority(alias, owner);
+        true
     }
 
     /// Whether `alias` is a live *priority alias* (EEP-76). Consulted on the
     /// `erlang:send/3 [priority]` path: a message is delivered with priority only
     /// when the option is set AND the destination is an active priority alias.
-    pub fn is_priority_alias(&self, alias: &ErlRef) -> bool {
-        let alias = self.localize_ref_for_lookup(alias);
+    pub fn is_priority_alias(&self, alias: &DreamRef) -> bool {
+        if alias.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
         self.alias_table
             .read()
             .expect("alias registry poisoned")
-            .is_priority(alias.as_ref())
+            .is_priority(alias)
     }
 
     /// Resolve an alias ref to its owner pid via the node-global alias table.
-    pub fn resolve_alias(&self, alias: &ErlRef) -> Option<ErlPid> {
-        let alias = self.localize_ref_for_lookup(alias);
+    pub fn resolve_alias(&self, alias: &DreamRef) -> Option<Pid> {
+        alias.local_parts(&self.identity_domain)?;
         self.alias_table
             .read()
             .expect("alias registry poisoned")
-            .get(alias.as_ref())
+            .get(alias)
     }
 
     /// Remove a single alias (`erlang:unalias/1` / demonitor-with-flush),
     /// returning the owner it was bound to.
-    pub fn remove_alias(&mut self, alias: &ErlRef) -> Option<ErlPid> {
-        let alias = self.localize_ref_for_lookup(alias).into_owned();
+    pub fn remove_alias(&mut self, alias: &DreamRef) -> Option<Pid> {
+        alias.local_parts(&self.identity_domain)?;
         let removed = self
             .alias_table
             .write()
             .expect("alias registry poisoned")
-            .remove(&alias);
+            .remove(alias);
         // Record every alias deactivation so a captured delivery timeline shows
         // whether the alias was deactivated before or after reply conversion.
         // `was_active` distinguishes a real deactivation from a no-op
         // remove (already gone).
         if dreamvm_resources::alias_trace::enabled() {
-            dreamvm_resources::alias_trace::record_deactivate(&alias, removed.is_some());
+            dreamvm_resources::alias_trace::record_deactivate(alias, removed.is_some());
         }
         removed
     }
@@ -9053,7 +9039,7 @@ impl ProcessTable {
     ///
     /// The returned pids remain addresses, not lifecycle leases. Callers must
     /// tolerate a process exiting before its later owner-routed query runs.
-    pub fn live_pids(&self) -> Vec<ErlPid> {
+    pub fn live_pids(&self) -> Vec<Pid> {
         self.live_set.snapshot()
     }
 
@@ -9081,9 +9067,9 @@ impl ProcessTable {
     pub fn process_snapshot(&self) -> Vec<ProcessSnapshot> {
         let mut out = Vec::with_capacity(self.processes.len());
         let names = self.name_registry.read().expect("name registry poisoned");
-        for (pid, proc) in self.processes.iter() {
+        for (_pid, proc) in self.processes.iter() {
             let registered_name = names
-                .name_of(&RegName::Pid(pid.clone()))
+                .name_of(&RegisteredId::Pid(proc.pid.clone()))
                 .map(|idx| idx.atom().as_str().to_owned());
             let state = match &proc.status {
                 ProcessStatus::Created => "Created",
@@ -9115,7 +9101,7 @@ impl ProcessTable {
             let stack_heap_words = (proc.heap.young_len() + proc.heap.old_len()) as u64;
 
             out.push(ProcessSnapshot {
-                pid: format!("{}", proc.pid.inner()),
+                pid: format!("{}", proc.pid),
                 registered_name,
                 state: state.to_string(),
                 message_queue_len: proc.inbox.message_len() as u64,
@@ -9146,14 +9132,14 @@ impl ProcessTable {
     /// introspection twin projects in both the on-scheduler `Env` context and
     /// the off-VM `SubstrateQuery` round-trip. Every field is real VM-tracked
     /// state; Rust-side heap is NOT included (`dreamvm:native_info` owns that).
-    pub fn process_summary(&self, pid: &ErlPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
-        let proc = self.processes.get(pid)?;
+    pub fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        let proc = self.get(pid)?;
         let pending_work_limits = self
             .pending_work_defaults
             .effective(proc.pending_work_limits());
         Some(dreamvm_bif_traits::ProcessSummary {
-            pid: pid.clone(),
-            registered_name: self.registered_name(pid),
+            pid: pid.to_erly(),
+            registered_name: self.registered_name(&proc.pid),
             status: process_status_atom_name(&proc.status),
             message_queue_len: proc.inbox.message_len(),
             pending_message_count: proc.pending_message_len(),
@@ -9243,12 +9229,12 @@ impl ProcessTable {
         delay_ms: u64,
         msg: Term,
         wrapped: bool,
-    ) -> Result<ErlRef, SendError> {
+    ) -> Result<DreamRef, SendError> {
         // Local pid or atom only. A remote (external) pid, or any non-pid /
         // non-atom term, is badarg at ARM time -- OTP rejects it in
         // `setup_bif_timer` rather than fizzling silently at fire.
         match dest.view() {
-            ReprView::Pid(p) if self.is_local_node(p.inner().node()) => {}
+            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
             ReprView::Atom(_) => {}
             _ => return Err(SendError::BadTarget),
         }
@@ -9283,14 +9269,14 @@ impl ProcessTable {
     /// cancellation.
     pub fn arm_native_timer_with_ref(
         &mut self,
-        timer_ref: ErlRef,
+        timer_ref: DreamRef,
         dest: &Term,
         delay_ms: u64,
         msg: Term,
         wrapped: bool,
     ) -> Result<(), SendError> {
         match dest.view() {
-            ReprView::Pid(p) if self.is_local_node(p.inner().node()) => {}
+            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
             ReprView::Atom(_) => {}
             _ => return Err(SendError::BadTarget),
         }
@@ -9300,14 +9286,16 @@ impl ProcessTable {
             dreamvm_timer::DeliveryKind::Bare
         };
         let now = dreamvm_timer::now_ms();
-        self.timers.start_with_ref(
-            timer_ref,
-            now,
-            delay_ms,
-            dreamvm_term::OffHeapTerm::detach(dest),
-            dreamvm_term::OffHeapTerm::detach(&msg),
-            kind,
-        );
+        self.timers
+            .start_with_ref(
+                timer_ref,
+                now,
+                delay_ms,
+                dreamvm_term::OffHeapTerm::detach(dest),
+                dreamvm_term::OffHeapTerm::detach(&msg),
+                kind,
+            )
+            .map_err(|_| SendError::BadTarget)?;
         Ok(())
     }
 
@@ -9319,14 +9307,17 @@ impl ProcessTable {
     #[doc(hidden)]
     pub fn prepare_native_timer_with_ref(
         &mut self,
-        timer_ref: ErlRef,
+        timer_ref: DreamRef,
         dest: &Term,
         delay_ms: u64,
         msg: Term,
         wrapped: bool,
     ) -> Result<(), SendError> {
+        if timer_ref.local_parts(&self.identity_domain).is_none() {
+            return Err(SendError::BadTarget);
+        }
         match dest.view() {
-            ReprView::Pid(p) if self.is_local_node(p.inner().node()) => {}
+            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
             ReprView::Atom(_) => {}
             _ => return Err(SendError::BadTarget),
         }
@@ -9349,12 +9340,15 @@ impl ProcessTable {
 
     /// Publish a prepared async timer to the live wheel.
     #[doc(hidden)]
-    pub fn commit_prepared_native_timer(&mut self, timer_ref: &ErlRef) -> bool {
+    pub fn commit_prepared_native_timer(&mut self, timer_ref: &DreamRef) -> bool {
+        if timer_ref.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
         let Some(prepared) = self.prepared_native_timers.remove(timer_ref) else {
             return false;
         };
         let now = dreamvm_timer::now_ms();
-        self.timers.start_with_ref(
+        let installed = self.timers.start_with_ref(
             timer_ref.clone(),
             now,
             prepared.deadline.saturating_sub(now),
@@ -9362,7 +9356,7 @@ impl ProcessTable {
             prepared.msg,
             prepared.kind,
         );
-        true
+        installed.is_ok()
     }
 
     /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
@@ -9372,15 +9366,15 @@ impl ProcessTable {
     /// fired / was cancelled / is not a live timer of this scheduler. Reading is
     /// non-destructive; cancelling removes it.
     ///
-    /// Synchronous and LOCAL: the cross-scheduler async routing and the
-    /// wire-round-trip ref normalization that `erlang:cancel_timer/2` performs
-    /// stay above this seam on the BIF path. A native ref comes straight from
-    /// [`Self::arm_native_timer`] (the creation-0 local mint shape) and matches
-    /// the wheel key directly; a ref for a timer armed on a sibling scheduler
-    /// (the owner migrated after arming) reads `None` here -- which the
-    /// gen_server receive-timeout consumer tolerates by design, since a stale
-    /// fire is dropped by ref on delivery.
-    pub fn access_native_timer(&mut self, timer_ref: &ErlRef, cancel: bool) -> Option<u64> {
+    /// Synchronous and LOCAL: the BIF path above this seam validates identity
+    /// provenance and performs cross-scheduler async routing. A native ref
+    /// comes straight from [`Self::arm_native_timer`], retains this VM domain,
+    /// and matches the wheel's stable local key directly. A ref for a timer
+    /// armed on a sibling scheduler (the owner migrated after arming) reads
+    /// `None` here -- which the gen_server receive-timeout consumer tolerates
+    /// by design, since a stale fire is dropped by ref on delivery.
+    pub fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
+        timer_ref.local_parts(&self.identity_domain)?;
         let now = dreamvm_timer::now_ms();
         if cancel {
             if let Some(prepared) = self.prepared_native_timers.remove(timer_ref) {
@@ -9444,8 +9438,10 @@ impl ProcessTable {
                 let ReprView::Pid(p) = dest.view() else {
                     continue;
                 };
-                let target = p.inner().clone();
-                if let Some(proc) = self.processes.get_mut(&target) {
+                let Some(target) = self.project_local_pid(p) else {
+                    continue;
+                };
+                if let Some(proc) = self.get_mut(&target) {
                     // Only fire if this is still the armed timer: a message that
                     // arrived first (and matched) cancels `receive_timer`, so a
                     // stale tombstone here must not resume the process.
@@ -9479,8 +9475,10 @@ impl ProcessTable {
                 let ReprView::Pid(p) = dest.view() else {
                     continue;
                 };
-                let target = p.inner().clone();
-                if let Some(proc) = self.processes.get_mut(&target)
+                let Some(target) = self.project_local_pid(p) else {
+                    continue;
+                };
+                if let Some(proc) = self.get_mut(&target)
                     && let Some(state) = proc.mailbox_await.as_mut()
                     && state.timeout_ref.as_ref() == Some(&timer_ref)
                 {
@@ -9500,8 +9498,10 @@ impl ProcessTable {
                 let ReprView::Pid(p) = dest.view() else {
                     continue;
                 };
-                let target = p.inner().clone();
-                if let Some(proc) = self.processes.get_mut(&target)
+                let Some(target) = self.project_local_pid(p) else {
+                    continue;
+                };
+                if let Some(proc) = self.get_mut(&target)
                     && proc.fiber_wake_timer() == Some(&timer_ref)
                 {
                     proc.take_fiber_wake_timer();
@@ -9517,7 +9517,7 @@ impl ProcessTable {
             // resolved via the local registry. Anything else, or an
             // unregistered name, drops silently (dead-dest send is a no-op).
             let target = match dest.view() {
-                ReprView::Pid(p) => Some(p.inner().clone()),
+                ReprView::Pid(p) => self.project_local_pid(p),
                 // A registered name resolves to its target at fire time. Only a
                 // pid target has a process mailbox; a name bound to a port has
                 // no mailbox here, so the timeout drops silently (dead-dest
@@ -9577,7 +9577,7 @@ impl ProcessTable {
                 // `pending_wakeups` for the local case. For a sibling-owned target
                 // the routed delivery already woke it on the owning scheduler, and it
                 // is absent from `self.processes` here, so this `get_mut` is a no-op.
-                if let Some(proc) = self.processes.get_mut(&target_for_wake)
+                if let Some(proc) = self.get_mut(&target_for_wake)
                     && proc.wake_eligible()
                 {
                     proc.status = ProcessStatus::Runnable;
@@ -9604,8 +9604,8 @@ impl ProcessTable {
     ///
     /// OTP: `erts_set_proc_timer_*` armed from `wait.src`/`wait.int`, which
     /// also stashes `$NEXT_INSTRUCTION` in `c_p->def_arg_reg[0]`.
-    pub fn arm_receive_timer(&mut self, pid: &ErlPid, deadline: u64, resume_ip: usize) {
-        let pid_term = match self.processes.get(pid) {
+    pub fn arm_receive_timer(&mut self, pid: &Pid, deadline: u64, resume_ip: usize) {
+        let pid_term = match self.get(pid) {
             Some(proc) => Term::pid(proc.pid.clone()),
             None => return,
         };
@@ -9620,7 +9620,7 @@ impl ProcessTable {
             dreamvm_term::OffHeapTerm::detach(&Term::nil()),
             dreamvm_timer::DeliveryKind::ReceiveTimeout,
         );
-        if let Some(proc) = self.processes.get_mut(pid) {
+        if let Some(proc) = self.get_mut(pid) {
             proc.receive_timer = Some(timer_ref);
             proc.receive_timeout_ip = Some(resume_ip);
             // Recorded so a cross-scheduler migration can re-arm this timer on the
@@ -9639,8 +9639,8 @@ impl ProcessTable {
     /// on the process's `mailbox_await` state's `timeout_ref`, which the
     /// `expire_timers` `AwaitTimeout` arm consults for the stale-ref guard.
     /// Returns `None` if the pid is not in the table.
-    pub fn arm_await_timeout(&mut self, pid: &ErlPid, deadline: u64) -> Option<ErlRef> {
-        let pid_term = Term::pid(self.processes.get(pid)?.pid.clone());
+    pub fn arm_await_timeout(&mut self, pid: &Pid, deadline: u64) -> Option<DreamRef> {
+        let pid_term = Term::pid(self.get(pid)?.pid.clone());
         // The await timer carries no payload; `Term::nil()` is a placeholder the
         // `AwaitTimeout` branch of `expire_timers` ignores. Both terms are
         // immediates, so the off-heap detach the wheel requires is a word-copy.
@@ -9657,24 +9657,22 @@ impl ProcessTable {
     /// No message is delivered. The generated ref is retained on the process
     /// and checked at expiry, so clearing it after an early mailbox match makes
     /// the old wheel entry stale rather than waking a later park.
-    pub fn arm_fiber_wake(&mut self, pid: &ErlPid, deadline: u64) -> Option<ErlRef> {
-        let pid_term = Term::pid(self.processes.get(pid)?.pid.clone());
+    pub fn arm_fiber_wake(&mut self, pid: &Pid, deadline: u64) -> Option<DreamRef> {
+        let pid_term = Term::pid(self.get(pid)?.pid.clone());
         let timer_ref = self.timers.start_abs(
             deadline,
             dreamvm_term::OffHeapTerm::detach(&pid_term),
             dreamvm_term::OffHeapTerm::detach(&Term::nil()),
             dreamvm_timer::DeliveryKind::FiberWake,
         );
-        self.processes
-            .get_mut(pid)?
-            .set_fiber_wake_timer(timer_ref.clone());
+        self.get_mut(pid)?.set_fiber_wake_timer(timer_ref.clone());
         Some(timer_ref)
     }
 
     /// Disarm the current fiber wake logically. The timer wheel uses lazy
     /// tombstones; expiry will observe the missing ref and do nothing.
-    pub fn clear_fiber_wake(&mut self, pid: &ErlPid) {
-        if let Some(proc) = self.processes.get_mut(pid) {
+    pub fn clear_fiber_wake(&mut self, pid: &Pid) {
+        if let Some(proc) = self.get_mut(pid) {
             proc.take_fiber_wake_timer();
         }
     }
@@ -9688,9 +9686,8 @@ impl ProcessTable {
     ///
     /// OTP: `erts_cancel_proc_timer(c_p)` invoked when the receive completes
     /// (the `remove_message` / `timeout` paths).
-    pub fn cancel_receive_timer(&mut self, pid: &ErlPid) {
+    pub fn cancel_receive_timer(&mut self, pid: &Pid) {
         let armed_ref = self
-            .processes
             .get_mut(pid)
             .and_then(|proc| proc.take_armed_receive_timer());
         if let Some(r) = armed_ref {
@@ -9699,10 +9696,13 @@ impl ProcessTable {
     }
 
     /// Cancel the receive-after timer for a cached local pid key.
-    pub fn cancel_receive_timer_by_local_key(&mut self, key: LocalPidKey) {
+    pub fn cancel_receive_timer_by_local_key(&mut self, key: &LocalPidKey) {
+        let Some(packed) = key.packed_for(&self.identity_domain) else {
+            return;
+        };
         let armed_ref = self
             .processes
-            .get_mut_by_key(key)
+            .get_mut_by_key(packed)
             .and_then(|proc| proc.take_armed_receive_timer());
         if let Some(r) = armed_ref {
             self.cancel_receive_timer_ref(&r);
@@ -9716,7 +9716,7 @@ impl ProcessTable {
     /// [`Process::take_armed_receive_timer`], which yields the ref passed here.
     /// Lets the interpreter's `remove_message` fold the token consume and timer
     /// take into one current-process borrow, then cancel the wheel entry once.
-    pub fn cancel_receive_timer_ref(&mut self, timer_ref: &ErlRef) {
+    pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
         // `now` is only used for the discarded remaining-ms return value.
         self.timers.cancel(timer_ref, 0);
     }
@@ -9729,9 +9729,8 @@ impl ProcessTable {
     /// `task.interp.ip = ip` to run the `after` clause); `None` means the
     /// wakeup came from a message arrival (resume at the already-stored
     /// LoopRec IP).
-    pub fn take_receive_timeout_resume_ip(&mut self, pid: &ErlPid) -> Option<usize> {
-        self.processes
-            .get_mut(pid)
+    pub fn take_receive_timeout_resume_ip(&mut self, pid: &Pid) -> Option<usize> {
+        self.get_mut(pid)
             .and_then(|proc| proc.receive_timed_out.take())
     }
 
@@ -9739,14 +9738,14 @@ impl ProcessTable {
     ///
     /// `timeout` is interned in the shared atom table so the receiving
     /// process's pattern match (which compares canonical `AtomId`s) succeeds.
-    fn timeout_tuple(&self, timer_ref: ErlRef, msg: Term) -> Term {
+    fn timeout_tuple(&self, timer_ref: DreamRef, msg: Term) -> Term {
         let timeout_atom = self
             .atom_table
             .intern("timeout")
             .expect("interning the static atom \"timeout\" must succeed");
         Term::tuple(vec![
             Term::atom_indexed(timeout_atom),
-            Term::reference(dreamvm_term::Ref::new(timer_ref)),
+            Term::reference(timer_ref),
             msg,
         ])
     }
@@ -9772,7 +9771,7 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_term::Term;
-    use erly_symbols::Atom;
+    use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
     struct TestDeferredBuilder;
 
@@ -9802,7 +9801,7 @@ mod tests {
         dreamvm_term::OffHeapTerm::detach(&term)
     }
 
-    fn nif_send(table: &mut ProcessTable, caller: &ErlPid, target: &ErlPid, msg: &Term) -> bool {
+    fn nif_send(table: &mut ProcessTable, caller: &Pid, target: &Pid, msg: &Term) -> bool {
         let Some(prepared) = table.prepare_nif_send(caller, target) else {
             return false;
         };
@@ -9810,20 +9809,18 @@ mod tests {
         true
     }
 
-    fn make_ref(n: u32) -> ErlRef {
-        let node = "nonode@nohost"
-            .parse::<Atom>()
-            .expect("static atom is valid");
-        ErlRef::new(node, 0, &[n]).expect("valid ref")
-    }
-
-    fn pending_remote_call(n: u32) -> PendingOffVmRemoteChannelMonitor {
-        let local = "nonode@nohost".parse::<Atom>().expect("valid atom");
+    fn pending_remote_call(table: &ProcessTable, n: u32) -> PendingOffVmRemoteChannelMonitor {
         let peer = "peer@host".parse::<Atom>().expect("valid atom");
         PendingOffVmRemoteChannelMonitor {
-            ref_: make_ref(n),
-            wire_watcher: ErlPid::new(local, 0, n, 0),
-            target: OffVmRemoteChannelTarget::Pid(ErlPid::new(peer, n, 0, 0)),
+            ref_: table
+                .identity_domain()
+                .mint_ref([n, 0, 0])
+                .expect("valid local channel-monitor ref"),
+            wire_watcher: table
+                .identity_domain()
+                .mint_pid(0, n)
+                .expect("valid local channel watcher"),
+            target: OffVmRemoteChannelTarget::Pid(Pid::external(ErlPid::new(peer, n, 0, 0))),
             action: OffVmRemoteAction::Call(off(Term::from(n as i64))),
         }
     }
@@ -9838,7 +9835,10 @@ mod tests {
         // -- Priority alias: the message jumps ahead of a queued ordinary one.
         let mut t = table();
         let owner = t.spawn(SpawnOpts::default());
-        let prio_alias = make_ref(1);
+        let prio_alias = t
+            .identity_domain()
+            .mint_ref([1, 0, 0])
+            .expect("valid local priority alias");
         t.insert_priority_alias(prio_alias.clone(), owner.clone());
         assert!(t.send(&owner, Term::from(1i64)), "seed an ordinary message");
 
@@ -9857,7 +9857,10 @@ mod tests {
         // -- Ordinary alias: the wire PRIO flag is gated OFF -> tail append.
         let mut t = table();
         let owner = t.spawn(SpawnOpts::default());
-        let plain_alias = make_ref(2);
+        let plain_alias = t
+            .identity_domain()
+            .mint_ref([2, 0, 0])
+            .expect("valid local alias");
         t.insert_alias(plain_alias.clone(), owner.clone());
         assert!(t.send(&owner, Term::from(1i64)), "seed an ordinary message");
 
@@ -9878,7 +9881,10 @@ mod tests {
         let mut t = table();
         let sender = t.spawn(SpawnOpts::default());
         let owner = t.spawn(SpawnOpts::default());
-        let port = ErlPort::new(owner.node().clone(), 77, 0);
+        let port = t
+            .identity_domain()
+            .mint_port(77)
+            .expect("valid local test port");
 
         t.deliver_port_badsig(&port, &owner, &sender);
 
@@ -9888,7 +9894,7 @@ mod tests {
         );
         match t.get_mut(&owner).and_then(Process::next_signal) {
             Some(Signal::PortExit { from, reason }) => {
-                assert_eq!(from.inner(), &port);
+                assert_eq!(from, port);
                 assert!(matches!(reason, ExitReason::Abnormal(term)
                         if matches!(term.view(), ReprView::Atom(atom)
                             if atom.atom().as_str() == "badsig")));
@@ -9904,7 +9910,7 @@ mod tests {
     /// the receiver's *current* `trap_exit` flag and decides kill-vs-message.
     /// Tests use this to verify the async link-exit contract (`exit_process`
     /// enqueues; the receiver decides at drain time -- A.15).
-    fn drain_one_exit(t: &mut ProcessTable, pid: &ErlPid) -> bool {
+    fn drain_one_exit(t: &mut ProcessTable, pid: &Pid) -> bool {
         let sig = t.get_mut(pid).and_then(|p| p.next_signal());
         let (from, reason, link_exit, normal_kills) = match sig {
             Some(Signal::Exit {
@@ -9945,7 +9951,7 @@ mod tests {
         // outbox home is what spawn publishes as each process's directory home.
         let (tx, _rx) = Channel::<CrossSchedSignal>::new();
         t.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
-        let dir = Arc::new(InboxDirectory::new());
+        let dir = Arc::new(InboxDirectory::new(t.identity_domain().clone()));
         t.install_inbox_directory(Arc::clone(&dir));
 
         // Spawn publishes the resident process's producer into the directory.
@@ -10081,18 +10087,18 @@ mod tests {
             "arc_pid_gen must hand out the table's own generator, not a clone of the value"
         );
 
-        let mut seen: HashSet<ErlPid> = HashSet::new();
+        let mut seen: HashSet<(u32, u32)> = HashSet::new();
         // Interleave host mints (off-scheduler self-pid allocation) with table
         // spawns (on-scheduler process creation); every pid must be unique.
         for _ in 0..500 {
             let host_pid = host_gen.next();
             assert!(
-                seen.insert(host_pid.clone()),
+                seen.insert((host_pid.id, host_pid.serial)),
                 "host-minted pid {host_pid:?} collided"
             );
             let table_pid = t.spawn(SpawnOpts::default());
             assert!(
-                seen.insert(table_pid.clone()),
+                seen.insert((table_pid.id(), table_pid.serial())),
                 "table-spawned pid {table_pid:?} collided with a host-minted pid"
             );
         }
@@ -10119,8 +10125,10 @@ mod tests {
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
+        let exact_target = target.clone();
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
+        let delivered =
+            t.try_deliver_local_pid_user_fast(&caller, &exact_target, &Term::from(7i64));
 
         // A freshly-spawned target is `Runnable` (not parked in a receive), so the
         // fast lane delivers but does NOT preflip -- the drain owns eligibility.
@@ -10135,10 +10143,12 @@ mod tests {
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
+        let exact_target = target.clone();
         // Park the target in a plain `receive`.
         t.get_mut(&target).expect("target live").status = ProcessStatus::Waiting;
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
+        let delivered =
+            t.try_deliver_local_pid_user_fast(&caller, &exact_target, &Term::from(7i64));
 
         // Delivered AND preflipped: status flipped to Runnable, priority read out.
         assert!(matches!(
@@ -10161,8 +10171,10 @@ mod tests {
         let caller = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
         t.exit_process(&target, ExitReason::Normal);
+        let exact_target = target;
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
+        let delivered =
+            t.try_deliver_local_pid_user_fast(&caller, &exact_target, &Term::from(7i64));
 
         assert!(matches!(delivered, FastSend::DeadDrop));
     }
@@ -10172,12 +10184,14 @@ mod tests {
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
+        let exact_target = target.clone();
         t.get_mut(&caller)
             .expect("caller remains live")
             .flags
             .seq_trace_token = Some(SeqTraceToken::default());
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
+        let delivered =
+            t.try_deliver_local_pid_user_fast(&caller, &exact_target, &Term::from(7i64));
 
         assert!(matches!(delivered, FastSend::Fallback));
         assert!(
@@ -10195,13 +10209,19 @@ mod tests {
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
+        let exact_target = target.clone();
+        let waiter_ref = t
+            .identity_domain()
+            .mint_ref([99, 0, 0])
+            .expect("valid local waiter ref");
         t.get_mut(&target)
             .expect("target remains live")
             .rare_mut()
             .io_reply_waiters
-            .insert(make_ref(99), Arc::new(Mutex::new(None)));
+            .insert(waiter_ref, Arc::new(Mutex::new(None)));
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
+        let delivered =
+            t.try_deliver_local_pid_user_fast(&caller, &exact_target, &Term::from(7i64));
 
         assert!(matches!(delivered, FastSend::Fallback));
         assert!(
@@ -10230,11 +10250,12 @@ mod tests {
         let mut t = table();
         let root = t.spawn(SpawnOpts::default());
         let child = t.spawn_link(&root, SpawnOpts::default()).unwrap();
+        let exact_root = root;
 
         let child_proc = t.get(&child).unwrap();
         assert_eq!(
             child_proc.group_leader.as_ref(),
-            Some(&root),
+            Some(&exact_root),
             "child must inherit parent's pid as GL when parent had none set"
         );
     }
@@ -10244,16 +10265,17 @@ mod tests {
         let mut t = table();
         let endpoint = t.spawn(SpawnOpts::default());
         let mid = t.spawn(SpawnOpts::default());
+        let exact_endpoint = endpoint.clone();
         // Endpoint sets itself as `mid`'s GL (e.g. Phoenix endpoint
         // overriding `group_leader/2`).
-        t.get_mut(&mid).unwrap().group_leader = Some(endpoint.clone());
+        t.get_mut(&mid).unwrap().group_leader = Some(exact_endpoint.clone());
         // Now a child of `mid` should inherit `endpoint`, not `mid`.
         let child = t.spawn_link(&mid, SpawnOpts::default()).unwrap();
 
         let child_proc = t.get(&child).unwrap();
         assert_eq!(
             child_proc.group_leader.as_ref(),
-            Some(&endpoint),
+            Some(&exact_endpoint),
             "child must inherit the parent's GL field, not the parent's pid"
         );
     }
@@ -10291,7 +10313,7 @@ mod tests {
         assert_eq!(child_tok.serial_curr, 6, "serial bumped at spawn");
         assert_eq!(
             child_tok.sender,
-            Some(Pid::new(parent.clone())),
+            Some(parent.clone()),
             "inherited token's From is the parent"
         );
 
@@ -10356,7 +10378,7 @@ mod tests {
         assert_eq!(tok.serial_curr, 10, "serial bumped at exit");
         assert_eq!(
             tok.sender,
-            Some(Pid::new(child.clone())),
+            Some(child.clone()),
             "captured token's From is the dying child"
         );
     }
@@ -10484,8 +10506,10 @@ mod tests {
     #[test]
     fn send_to_dead_pid_returns_false() {
         let mut t = table();
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let ghost = ErlPid::new(node, 9999, 9999, 0);
+        let ghost = t
+            .identity_domain()
+            .mint_pid(9999, 9999)
+            .expect("valid absent local pid");
         let ok = t.send(&ghost, Term::from(1i64));
         assert!(!ok, "send to dead PID must return false");
     }
@@ -10544,9 +10568,10 @@ mod tests {
         };
         t.get_mut(&target).unwrap().flags.seq_trace_token = Some(receiver_token.clone());
         t.get_mut(&target).unwrap().status = ProcessStatus::Waiting;
+        let exact_target = target.clone();
 
         let prepared = t
-            .prepare_nif_callback_send(&target)
+            .prepare_nif_callback_send(&exact_target)
             .expect("a no-process callback can reserve a live local target");
         t.commit_nif_send(prepared, &Term::from(77_i64));
 
@@ -10568,7 +10593,10 @@ mod tests {
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let ghost = ErlPid::new(t.local_node().clone(), 9999, 0, 0);
+        let ghost = t
+            .identity_domain()
+            .mint_pid(9999, 0)
+            .expect("valid absent local pid");
 
         assert!(!nif_send(&mut t, &caller, &ghost, &Term::from(1_i64)));
 
@@ -10589,16 +10617,22 @@ mod tests {
     #[test]
     fn vm_identity_domains_are_chosen_at_table_construction() {
         let atoms = Arc::new(AtomTable::default());
-        let owner = table();
+        let mut owner = table();
         let independent = table();
         assert!(
             !owner
                 .identity_domain()
                 .same_vm(independent.identity_domain())
         );
+        let owner_pid = owner.spawn(SpawnOpts::default());
+        let owner_local_domain = owner.local_pid_domain();
         assert!(
-            owner.identity_domain().same_vm(&owner.local_pid_domain()),
-            "the Rustler compatibility accessor must not mint a parallel token"
+            owner_local_domain.contains(&owner_pid),
+            "the Rustler compatibility accessor must retain this VM's membership"
+        );
+        assert!(
+            !independent.local_pid_domain().contains(&owner_pid),
+            "an independent table must not accept the owner's pid"
         );
 
         let sibling = ProcessTable::new_in_domain(atoms, owner.identity_domain().clone());
@@ -10628,13 +10662,14 @@ mod tests {
     fn send_with_token_io_reply_matching_waiter_fills_slot_skips_mailbox() {
         use std::sync::Mutex;
 
-        use dreamvm_term::Ref as DreamRef;
-
         let mut t = table();
         let target = t.spawn(SpawnOpts::default());
 
         // Mint a ref to use as the ReplyAs token.
-        let erl_ref = make_ref(1);
+        let local_ref = t
+            .identity_domain()
+            .mint_ref([1, 0, 0])
+            .expect("valid local reply ref");
 
         // Register a reply-slot on the target process (mirrors what the
         // io:format BIF does before returning NativeOutcome::Trap).
@@ -10643,10 +10678,10 @@ mod tests {
             .unwrap()
             .rare_mut()
             .io_reply_waiters
-            .insert(erl_ref.clone(), Arc::clone(&slot));
+            .insert(local_ref.clone(), Arc::clone(&slot));
 
         // Build {io_reply, Ref, ok}.
-        let ref_term = Term::reference(DreamRef::new(erl_ref));
+        let ref_term = Term::reference(local_ref);
         let ok_term = Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap());
         let io_reply_tag = Term::atom(erly_symbols::Atom::from_utf8(b"io_reply").unwrap());
         let msg = Term::tuple(vec![io_reply_tag, ref_term, ok_term.clone()]);
@@ -10680,14 +10715,15 @@ mod tests {
     /// an Erlang-side `receive` can still match it. No slot is created or touched.
     #[test]
     fn send_with_token_io_reply_unknown_ref_falls_through_to_mailbox() {
-        use dreamvm_term::Ref as DreamRef;
-
         let mut t = table();
         let target = t.spawn(SpawnOpts::default());
 
         // A ref that is NOT registered in io_reply_waiters.
-        let unknown_ref = make_ref(2);
-        let ref_term = Term::reference(DreamRef::new(unknown_ref));
+        let unknown_ref = t
+            .identity_domain()
+            .mint_ref([2, 0, 0])
+            .expect("valid unknown local ref");
+        let ref_term = Term::reference(unknown_ref);
         let ok_term = Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap());
         let io_reply_tag = Term::atom(erly_symbols::Atom::from_utf8(b"io_reply").unwrap());
         let msg = Term::tuple(vec![io_reply_tag, ref_term, ok_term]);
@@ -10725,8 +10761,6 @@ mod tests {
     /// in `pending_dist_sends`, not dropped silently.
     #[test]
     fn deliver_send_remote_alias_ref_queues_dist_send() {
-        use dreamvm_term::Ref as DreamRef;
-
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
 
@@ -10735,8 +10769,8 @@ mod tests {
         let remote_node = "peer@host".parse::<Atom>().expect("valid atom");
         let remote_ref =
             ErlRef::new(remote_node.clone(), 1, &[42, 0, 0]).expect("valid remote ref");
-
-        let to = Term::reference(DreamRef::new(remote_ref.clone()));
+        let remote_alias = DreamRef::external(remote_ref);
+        let to = Term::reference(remote_alias.clone());
         let msg = Term::from(99i64);
 
         let result = t.deliver_send(&caller, &to, &msg, false);
@@ -10757,7 +10791,7 @@ mod tests {
         match &entry.target {
             DistSendTarget::AliasRef { alias, priority } => {
                 assert_eq!(
-                    alias, &remote_ref,
+                    alias, &remote_alias,
                     "queued alias ref must match the target ref"
                 );
                 assert!(!priority, "a `!`/send-2 remote alias send is not priority");
@@ -10775,13 +10809,12 @@ mod tests {
     /// actually a priority alias.
     #[test]
     fn deliver_send_prio_remote_alias_ref_carries_priority_bit() {
-        use dreamvm_term::Ref as DreamRef;
-
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
         let remote_node = "peer@host".parse::<Atom>().expect("valid atom");
         let remote_ref = ErlRef::new(remote_node, 1, &[42, 0, 0]).expect("valid remote ref");
-        let to = Term::reference(DreamRef::new(remote_ref.clone()));
+        let remote_alias = DreamRef::external(remote_ref);
+        let to = Term::reference(remote_alias.clone());
 
         let result = t.deliver_send_prio(&caller, &to, &Term::from(99i64), false, true);
         assert!(result.is_ok(), "remote alias must not raise badarg");
@@ -10795,7 +10828,7 @@ mod tests {
         );
         match &pending[0].target {
             DistSendTarget::AliasRef { alias, priority } => {
-                assert_eq!(alias, &remote_ref);
+                assert_eq!(alias, &remote_alias);
                 assert!(
                     priority,
                     "the [priority] option must ride the queued remote alias send"
@@ -10809,18 +10842,18 @@ mod tests {
     /// alias_table and delivers directly -- NOT via the dist queue.
     #[test]
     fn deliver_send_local_alias_ref_delivers_locally() {
-        use dreamvm_term::Ref as DreamRef;
-
         let mut t = table();
         let owner = t.spawn(SpawnOpts::default());
         let caller = t.spawn(SpawnOpts::default());
 
         // Mint a local ref and register it in alias_table.
-        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        let erl_ref = ErlRef::new(local_node, 0, &[7, 0, 0]).expect("valid ref");
-        t.insert_alias(erl_ref.clone(), owner.clone());
+        let alias = t
+            .identity_domain()
+            .mint_ref([7, 0, 0])
+            .expect("valid local alias");
+        assert!(t.insert_alias(alias.clone(), owner.clone()));
 
-        let to = Term::reference(DreamRef::new(erl_ref));
+        let to = Term::reference(alias);
         let msg = Term::from(77i64);
 
         let result = t.deliver_send(&caller, &to, &msg, false);
@@ -10850,7 +10883,7 @@ mod tests {
         );
         match owner_proc.inbox.signal_iter().next() {
             Some(crate::signal_queue::Signal::AliasMsg { msg, .. }) => {
-                assert_eq!(*msg, Term::from(77i64), "the AliasMsg carries the payload");
+                assert_eq!(msg, &Term::from(77i64), "the AliasMsg carries the payload");
             }
             other => panic!("expected an AliasMsg signal, got {other:?}"),
         }
@@ -10864,25 +10897,26 @@ mod tests {
     /// only runs once `resolve_alias` has answered "no live pid alias".
     #[test]
     fn deliver_send_to_channel_alias_routes_reply_and_unregisters() {
-        use dreamvm_term::Ref as DreamRef;
         use std::sync::{Arc, Mutex};
 
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
 
-        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        let erl_ref = ErlRef::new(local_node, 0, &[9, 0, 0]).expect("valid ref");
+        let alias = t
+            .identity_domain()
+            .mint_ref([9, 0, 0])
+            .expect("valid local channel alias");
 
         // The scheduler / host layer would wrap its reply channel here; a test
         // closure into a shared sink stands in for the caller's oneshot.
         let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_w = Arc::clone(&sink);
-        t.insert_channel_alias(
-            erl_ref.clone(),
+        assert!(t.insert_channel_alias(
+            alias.clone(),
             CompletionSender::new(move |term| sink_w.lock().expect("sink lock").push(term)),
-        );
+        ));
 
-        let to = Term::reference(DreamRef::new(erl_ref.clone()));
+        let to = Term::reference(alias.clone());
 
         // First reply: routes to the channel, no pid delivery, no dist queue.
         let result = t.deliver_send(&caller, &to, &Term::from(88i64), false);
@@ -10897,7 +10931,7 @@ mod tests {
             "a local channel alias must not queue a dist send"
         );
         assert_eq!(
-            t.resolve_alias(&erl_ref),
+            t.resolve_alias(&alias),
             None,
             "delivering the reply unregistered the alias"
         );
@@ -10919,11 +10953,12 @@ mod tests {
     #[test]
     fn cancelling_pending_remote_call_never_queues_demonitor() {
         let mut table = table();
-        let call = pending_remote_call(41);
-        table.insert_channel_alias(call.ref_.clone(), CompletionSender::new(|_| {}));
+        let call = pending_remote_call(&table, 41);
+        let alias = call.ref_.clone();
+        assert!(table.insert_channel_alias(alias.clone(), CompletionSender::new(|_| {})));
         table.queue_off_vm_remote_channel_monitor(call.clone());
 
-        assert!(table.take_channel_alias(&call.ref_).is_some());
+        assert!(table.take_channel_alias(&alias).is_some());
         assert!(table.pending_off_vm_remote_channel_monitors.is_empty());
         assert!(
             table
@@ -10935,11 +10970,12 @@ mod tests {
     #[test]
     fn consuming_established_remote_call_queues_exact_connection_cleanup() {
         let mut table = table();
-        let call = pending_remote_call(42);
-        table.insert_channel_alias(call.ref_.clone(), CompletionSender::new(|_| {}));
+        let call = pending_remote_call(&table, 42);
+        let alias = call.ref_.clone();
+        assert!(table.insert_channel_alias(alias.clone(), CompletionSender::new(|_| {})));
         table.establish_off_vm_remote_channel_monitor(&call);
 
-        assert!(table.take_channel_alias(&call.ref_).is_some());
+        assert!(table.take_channel_alias(&alias).is_some());
         assert!(table.pending_off_vm_remote_channel_monitors.is_empty());
         assert_eq!(
             table.take_pending_off_vm_remote_channel_demonitors(),
@@ -10955,19 +10991,20 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let mut table = table();
-        let call = pending_remote_call(43);
+        let call = pending_remote_call(&table, 43);
+        let alias = call.ref_.clone();
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        table.insert_channel_alias(
-            call.ref_.clone(),
+        assert!(table.insert_channel_alias(
+            alias.clone(),
             CompletionSender::new_monitored(move |outcome| {
                 outcomes_w.lock().expect("outcome lock").push(outcome)
             }),
-        );
+        ));
         table.establish_off_vm_remote_channel_monitor(&call);
         let reason = Term::atom(Atom::known("noproc"));
 
-        assert!(table.complete_channel_alias_server_down(&call.ref_, reason.clone()));
+        assert!(table.complete_channel_alias_server_down(&alias, reason.clone()));
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
             vec![Err(off(reason))]
@@ -10977,7 +11014,7 @@ mod tests {
                 .take_pending_off_vm_remote_channel_demonitors()
                 .is_empty()
         );
-        assert!(!table.has_channel_alias(&call.ref_));
+        assert!(!table.has_channel_alias(&alias));
     }
 
     #[test]
@@ -10986,8 +11023,10 @@ mod tests {
 
         let mut table = table();
         let target = table.spawn(SpawnOpts::default());
-        let alias =
-            ErlRef::new(table.local_node().clone(), 0, &[44, 0, 0]).expect("valid channel alias");
+        let alias = table
+            .identity_domain()
+            .mint_ref([44, 0, 0])
+            .expect("valid local channel alias");
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
         table
@@ -11014,14 +11053,14 @@ mod tests {
     fn channel_monitor_rejects_a_stale_pid_generation() {
         let mut table = table();
         let live = table.spawn(SpawnOpts::default());
-        let stale = ErlPid::new(
-            live.node().clone(),
-            live.id(),
-            live.serial().wrapping_add(1),
-            live.creation(),
-        );
-        let alias =
-            ErlRef::new(table.local_node().clone(), 0, &[45, 0, 0]).expect("valid channel alias");
+        let stale = table
+            .identity_domain()
+            .mint_pid(live.id(), live.serial().wrapping_add(1))
+            .expect("valid absent local pid generation");
+        let alias = table
+            .identity_domain()
+            .mint_ref([45, 0, 0])
+            .expect("valid local channel alias");
 
         assert!(table.is_alive(&live));
         assert!(
@@ -11040,16 +11079,15 @@ mod tests {
     /// silently drops -- same as OTP's expired-alias behaviour. No dist send.
     #[test]
     fn deliver_send_dead_local_alias_drops_silently() {
-        use dreamvm_term::Ref as DreamRef;
-
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
 
-        // Ref is local (nonode@nohost) but NOT in alias_table.
-        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        let erl_ref = ErlRef::new(local_node, 0, &[55, 0, 0]).expect("valid ref");
-
-        let to = Term::reference(DreamRef::new(erl_ref));
+        // Ref is local but NOT in alias_table.
+        let alias = t
+            .identity_domain()
+            .mint_ref([55, 0, 0])
+            .expect("valid absent local alias");
+        let to = Term::reference(alias);
         let msg = Term::from(0i64);
 
         let result = t.deliver_send(&caller, &to, &msg, false);
@@ -11066,51 +11104,39 @@ mod tests {
         );
     }
 
-    /// REGRESSION (B-CT-AC): on a DISTRIBUTED node, a locally-minted alias ref
-    /// carries the boot sentinel `nonode@nohost` (NOT the live node name) -- the
-    /// distribution send path substitutes the live name only at wire-encode
-    /// time, mirroring OTP's `erts_this_node`. So `inner.node()` (sentinel) does
-    /// NOT equal `local_node()` (the live EPMD name), yet the alias is still
-    /// LOCAL: it lives in this node's `alias_table`.
-    ///
-    /// The buggy discriminator (`inner.node() != local_node()`) misrouted such
-    /// a reply to the dist queue against `nonode@nohost` -- the reply vanished
-    /// and the originating `gen_server:call` timed out. This is the exact
-    /// mechanism behind the `application_controller`/`ct_run` timeout
-    /// (`{timeout,{gen_server,call,[application_controller,...]}}`): every
-    /// `gen_server:call` reply on a distributed node was lost.
-    ///
-    /// This test pins the fix: a sentinel-node alias ref delivers locally even
-    /// when the table's `local_node()` is a concrete distributed name.
+    /// A locally-minted alias retains VM authority after the node activates
+    /// distribution, so delivery remains local without consulting its
+    /// wire-projected node atom.
     #[test]
-    fn deliver_send_sentinel_alias_ref_is_local_even_on_distributed_node() {
-        use crate::pid_gen::PidGenerator;
-        use dreamvm_term::Ref as DreamRef;
-
-        // A DISTRIBUTED node: the pid generator carries a concrete EPMD name,
-        // so `local_node()` returns `n@host`, NOT `nonode@nohost`.
-        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
-        let mut t = ProcessTable::with_pid_gen(
-            PidGenerator::new(dist_node.clone()),
-            Arc::new(AtomTable::default()),
-        );
+    fn deliver_send_local_alias_is_local_on_distributed_node() {
+        let domain = VmIdentityDomain::new();
+        let incarnation = domain
+            .begin_distribution_incarnation()
+            .expect("reserve distributed test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            NodeName::parse("alias-local@host").expect("valid node"),
+            0,
+        )
+        .expect("reserve distributed identity");
+        domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate distributed identity");
+        let mut t = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain.clone());
         assert_eq!(
             t.local_node().as_str(),
-            "n@host",
+            "alias-local@host",
             "precondition: the table is a distributed node"
         );
 
         let owner = t.spawn(SpawnOpts::default());
         let caller = t.spawn(SpawnOpts::default());
 
-        // The reply tag a `gen_server:call` waits on: a local alias ref minted
-        // with the boot sentinel (exactly how `dreamvm-bif-erlang` mints it),
-        // registered in this node's alias_table for `owner`.
-        let sentinel = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        let erl_ref = ErlRef::new(sentinel, 0, &[7, 0, 0]).expect("valid ref");
-        t.insert_alias(erl_ref.clone(), owner.clone());
+        let alias = domain
+            .mint_ref([7, 0, 0])
+            .expect("valid local distributed alias");
+        t.insert_alias(alias.clone(), owner.clone());
 
-        let to = Term::reference(DreamRef::new(erl_ref));
+        let to = Term::reference(alias);
         let msg = Term::from(77i64);
 
         let result = t.deliver_send(&caller, &to, &msg, false);
@@ -11118,7 +11144,7 @@ mod tests {
         assert_eq!(
             result.unwrap(),
             Some(owner.clone()),
-            "a sentinel-node alias must resolve LOCALLY on a distributed node, \
+            "a VM-owned alias must resolve LOCALLY on a distributed node, \
              not route to the dist queue"
         );
         assert!(
@@ -11146,19 +11172,25 @@ mod tests {
     /// local name count as local; a real peer name is remote.
     #[test]
     fn deliver_send_concrete_peer_alias_ref_still_routes_remote_on_dist_node() {
-        use crate::pid_gen::PidGenerator;
-        use dreamvm_term::Ref as DreamRef;
-
-        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
-        let mut t = ProcessTable::with_pid_gen(
-            PidGenerator::new(dist_node),
-            Arc::new(AtomTable::default()),
-        );
+        let domain = VmIdentityDomain::new();
+        let incarnation = domain
+            .begin_distribution_incarnation()
+            .expect("reserve distributed test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            NodeName::parse("alias-peer-route@host").expect("valid node"),
+            0,
+        )
+        .expect("reserve distributed identity");
+        domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate distributed identity");
+        let mut t = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain);
         let caller = t.spawn(SpawnOpts::default());
 
         let peer_node = "peer@host".parse::<Atom>().expect("valid atom");
         let remote_ref = ErlRef::new(peer_node, 1, &[42, 0, 0]).expect("valid ref");
-        let to = Term::reference(DreamRef::new(remote_ref.clone()));
+        let remote_alias = DreamRef::external(remote_ref);
+        let to = Term::reference(remote_alias.clone());
 
         let result = t.deliver_send(&caller, &to, &Term::from(99i64), false);
         assert!(result.is_ok());
@@ -11166,7 +11198,7 @@ mod tests {
         let pending = t.take_pending_dist_sends();
         assert_eq!(pending.len(), 1, "a concrete peer alias must route to dist");
         match &pending[0].target {
-            DistSendTarget::AliasRef { alias, .. } => assert_eq!(alias, &remote_ref),
+            DistSendTarget::AliasRef { alias, .. } => assert_eq!(alias, &remote_alias),
             other => panic!("expected AliasRef, got {other:?}"),
         }
     }
@@ -11182,28 +11214,31 @@ mod tests {
     fn deliver_send_local_alias_to_nonresident_owner_stages_signal_into_producer() {
         use crate::inbox::Inbox;
         use crate::inbox_directory::InboxDirectory;
-        use dreamvm_term::Ref as DreamRef;
-
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
 
         // An owner that lives on a SIBLING: present in the shared alias table and
         // the directory, but absent from THIS table's `processes`.
-        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        let owner = ErlPid::new(local_node.clone(), 4242, 0, 0);
+        let owner = t
+            .identity_domain()
+            .mint_pid(4242, 0)
+            .expect("valid nonresident sibling pid");
 
         // Install a directory so the non-resident branch is reachable, and publish
         // the owner's producer into it (as spawn does at N>1).
         let owner_inbox = Inbox::new();
         let producer = owner_inbox.producer();
-        let dir = std::sync::Arc::new(InboxDirectory::new());
-        dir.set(owner.clone(), 1, std::sync::Arc::clone(&producer));
+        let dir = std::sync::Arc::new(InboxDirectory::new(t.identity_domain().clone()));
+        dir.set(&owner, 1, std::sync::Arc::clone(&producer));
         t.install_inbox_directory(std::sync::Arc::clone(&dir));
 
-        let erl_ref = ErlRef::new(local_node, 0, &[9, 0, 0]).expect("valid ref");
-        t.insert_alias(erl_ref.clone(), owner.clone());
+        let alias = t
+            .identity_domain()
+            .mint_ref([9, 0, 0])
+            .expect("valid local alias");
+        t.insert_alias(alias.clone(), owner.clone());
 
-        let to = Term::reference(DreamRef::new(erl_ref));
+        let to = Term::reference(alias);
         let result = t.deliver_send(&caller, &to, &Term::from(123i64), false);
         assert_eq!(
             result.unwrap(),
@@ -11243,13 +11278,18 @@ mod tests {
         use crate::inbox_directory::InboxDirectory;
 
         let mut sender_table = table();
-        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        let owner = ErlPid::new(local_node.clone(), 4243, 0, 0);
-        let alias = ErlRef::new(local_node, 0, &[10, 0, 0]).expect("valid ref");
+        let owner = sender_table
+            .identity_domain()
+            .mint_pid(4243, 0)
+            .expect("valid nonresident sibling pid");
+        let alias = sender_table
+            .identity_domain()
+            .mint_ref([10, 0, 0])
+            .expect("valid local alias");
 
         let mut owner_inbox = Inbox::new();
-        let directory = Arc::new(InboxDirectory::new());
-        directory.set(owner.clone(), 1, owner_inbox.producer());
+        let directory = Arc::new(InboxDirectory::new(sender_table.identity_domain().clone()));
+        directory.set(&owner, 1, owner_inbox.producer());
         sender_table.install_inbox_directory(directory);
         sender_table.insert_alias(alias.clone(), owner);
 
@@ -11278,23 +11318,21 @@ mod tests {
     /// resolve to the migrated owner.
     #[test]
     fn alias_reply_ref_survives_migration_move_with_eq_and_resolution_intact() {
-        use dreamvm_term::Ref as DreamRef;
-
         let mut victim = table();
         let owner = victim.spawn(SpawnOpts::default());
 
         // Arm the gen:call alias (Ref -> owner) in the shared node-global table.
-        let erl_ref = make_ref(76);
-        victim.insert_alias(erl_ref.clone(), owner.clone());
+        let alias_ref = victim
+            .identity_domain()
+            .mint_ref([76, 0, 0])
+            .expect("valid local alias");
+        victim.insert_alias(alias_ref.clone(), owner.clone());
 
         // The reply the server sends back: {[alias|Ref], ok}, seated in the
         // owner's mailbox as the resident reply that raced the migration.
         let alias_atom = Term::atom("alias".parse::<Atom>().expect("valid atom"));
         let ok_atom = Term::atom("ok".parse::<Atom>().expect("valid atom"));
-        let tag = Term::cons(
-            alias_atom.clone(),
-            Term::reference(DreamRef::new(erl_ref.clone())),
-        );
+        let tag = Term::cons(alias_atom.clone(), Term::reference(alias_ref.clone()));
         let reply_tuple = Term::tuple(vec![tag, ok_atom]);
         victim
             .get_mut(&owner)
@@ -11305,7 +11343,10 @@ mod tests {
         // MIGRATE: pack the whole record off the victim and install it on a
         // sibling thief that shares the node-global alias registry (as
         // `Scheduler::new_sibling` wires it), so resolution follows the process.
-        let mut thief = table();
+        let mut thief = ProcessTable::new_in_domain(
+            Arc::new(AtomTable::default()),
+            victim.identity_domain().clone(),
+        );
         thief.share_process_admission_with(&victim);
         thief.set_alias_registry(victim.alias_registry_handle());
         let packed = victim
@@ -11315,11 +11356,11 @@ mod tests {
             victim.get(&owner).is_none(),
             "the packed owner is REMOVED from the victim (a MOVE, not a share)"
         );
-        thief.install_migrated(owner.clone(), packed);
+        thief.install_migrated(packed);
 
         // Post-migration: the alias still resolves to the owner.
         assert_eq!(
-            thief.resolve_alias(&erl_ref),
+            thief.resolve_alias(&alias_ref),
             Some(owner.clone()),
             "the armed alias must still resolve to the migrated owner"
         );
@@ -11337,51 +11378,43 @@ mod tests {
             "the migrated reply tuple must `=:=` the original"
         );
         let elems = mailbox[0].as_tuple().expect("reply is a 2-tuple");
-        let pattern_tag = Term::cons(alias_atom, Term::reference(DreamRef::new(erl_ref)));
+        let pattern_tag = Term::cons(alias_atom, Term::reference(alias_ref));
         assert_eq!(
             elems[0], pattern_tag,
             "the migrated `[alias|Ref]` tag must `=:=` the parked receive pattern"
         );
     }
 
-    /// A local pid that round-tripped over Erlang distribution comes back
-    /// carrying the live EPMD-assigned creation (`LocalNodeIdentity::resolve`
-    /// stamps it on the way out), but our processes are keyed under the
-    /// generator's creation (`0`). A local `Pid ! Msg` to such a pid must
-    /// still find the process and deliver -- not silently drop on a hash miss.
+    /// A locally minted pid retains its source VM across Erlang distribution
+    /// projection and exact-current VM-bound decode. A local `Pid ! Msg` must
+    /// therefore find the process through its stable domain-local key rather
+    /// than depending on projected node/creation fields.
     ///
     /// OTP reference: `dec_pid` converts an inbound external pid naming this
     /// node to an *internal* pid via `make_internal_pid`, dropping creation
     /// (gated on `dec_is_this_node`); an internal pid carries no creation.
-    /// DREAM does the equivalent normalization at lookup time.
+    /// DREAM records that distinction in the pid wrapper before lookup.
     #[test]
     fn deliver_send_to_dist_round_tripped_local_pid_delivers() {
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
-        // Spawned at the generator's creation (0 in production).
+        // The spawned pid belongs to this table's identity domain.
         let target = t.spawn(SpawnOpts::default());
-        assert_eq!(
-            target.creation(),
-            0,
-            "newly spawned local pid is keyed at creation 0"
-        );
+        let wire_target = target.to_erly();
 
-        // Reconstruct the SAME process's pid as it returns from the wire:
-        // identical node/id/serial, but the live EPMD creation stamped on.
-        const LIVE_CREATION: u32 = 1_781_443_644;
+        // Construct an exact-current source-erased wire projection and restore
+        // authority at the VM-bound decode boundary.
         let round_tripped = ErlPid::new(
-            target.node().clone(),
+            wire_target.node().clone(),
             target.id(),
             target.serial(),
-            LIVE_CREATION,
+            wire_target.creation(),
         );
-        assert_ne!(
-            round_tripped, target,
-            "the round-tripped pid must NOT hash-equal the table key \
-             (different creation) -- this is the bug surface"
-        );
-
-        let to = Term::pid(Pid::new(round_tripped.clone()));
+        let decoded = t
+            .identity_domain()
+            .classify_pid(round_tripped, None)
+            .expect("exact-current wire pid decodes into this VM");
+        let to = Term::pid(decoded);
         let msg = Term::from(42i64);
 
         let result = t.deliver_send(&caller, &to, &msg, false);
@@ -11393,7 +11426,7 @@ mod tests {
         );
         assert!(
             t.take_pending_dist_sends().is_empty(),
-            "a local pid (any creation) must route locally, never via the dist queue"
+            "an exact-current local pid must route locally, never via the dist queue"
         );
         let target_proc = t.get(&target).expect("target must still exist");
         assert_eq!(
@@ -11403,27 +11436,31 @@ mod tests {
         );
     }
 
-    /// The same normalization must make `is_alive` (the engine behind
-    /// `is_process_alive/1`) creation-agnostic for a dist-round-tripped local
-    /// pid, since it shares the `get` lookup boundary.
+    /// The same provenance contract must make `is_alive` (the engine behind
+    /// `is_process_alive/1`) find a round-tripped Internal pid through the
+    /// shared local-key lookup boundary.
     #[test]
     fn is_alive_for_dist_round_tripped_local_pid() {
         let mut t = table();
         let target = t.spawn(SpawnOpts::default());
-
+        let wire_target = target.to_erly();
         let round_tripped = ErlPid::new(
-            target.node().clone(),
+            wire_target.node().clone(),
             target.id(),
             target.serial(),
-            7_654_321,
+            wire_target.creation(),
+        );
+        let decoded = t
+            .identity_domain()
+            .classify_pid(round_tripped, None)
+            .expect("exact-current wire pid decodes into this VM");
+        assert!(
+            t.is_alive(&decoded),
+            "is_alive must resolve an exact-current decoded local pid"
         );
         assert!(
-            t.is_alive(&round_tripped),
-            "is_alive must resolve a local pid regardless of its creation field"
-        );
-        assert!(
-            t.contains(&round_tripped),
-            "contains must resolve a local pid regardless of its creation field"
+            t.contains(&decoded),
+            "contains must resolve an exact-current decoded local pid"
         );
     }
 
@@ -11477,14 +11514,18 @@ mod tests {
         // even when the resolved pid is presented with a divergent creation (as
         // a dist-round-tripped local pid would be). It must NOT land in the
         // caller's own mailbox and must NOT route off-node.
-        const LIVE_CREATION: u32 = 1_781_443_644;
+        let resolved_wire = resolved.to_erly();
         let resolved_stamped = ErlPid::new(
-            resolved.node().clone(),
+            resolved_wire.node().clone(),
             resolved.id(),
             resolved.serial(),
-            LIVE_CREATION,
+            resolved_wire.creation(),
         );
-        let to = Term::pid(Pid::new(resolved_stamped));
+        let resolved_decoded = t
+            .identity_domain()
+            .classify_pid(resolved_stamped, None)
+            .expect("exact-current resolved pid decodes into this VM");
+        let to = Term::pid(resolved_decoded);
         let routed = t
             .deliver_send(&caller, &to, &Term::from(7i64), false)
             .expect("send to the resolved name must route, not error");
@@ -11495,7 +11536,7 @@ mod tests {
         );
         assert!(
             t.take_pending_dist_sends().is_empty(),
-            "a local owner pid (any creation) routes locally, never via dist"
+            "an exact-current local owner pid routes locally, never via dist"
         );
         assert_eq!(
             t.get(&owner).expect("owner alive").inbox.message_len(),
@@ -11575,7 +11616,10 @@ mod tests {
     fn table_unlink_is_idempotent_after_the_peer_is_gone() {
         let mut t = table();
         let process = t.spawn(SpawnOpts::default());
-        let gone = ErlPid::new(t.local_node().clone(), u32::MAX - 1, 0, 0);
+        let gone = t
+            .identity_domain()
+            .mint_pid(u32::MAX - 1, 0)
+            .expect("valid absent local pid");
         t.get_mut(&process)
             .expect("process exists")
             .rare_mut()
@@ -11604,7 +11648,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(1);
+        let r = t
+            .identity_domain()
+            .mint_ref([1, 0, 0])
+            .expect("valid monitor ref");
         let mref = t.monitor(&observer, &target, r.clone()).unwrap();
 
         assert!(
@@ -11626,7 +11673,10 @@ mod tests {
     fn table_monitor_self_records_in_both_tables() {
         let mut t = table();
         let pid = t.spawn(SpawnOpts::default());
-        let r = make_ref(2);
+        let r = t
+            .identity_domain()
+            .mint_ref([2, 0, 0])
+            .expect("valid monitor ref");
         let mref = t.monitor(&pid, &pid, r.clone()).unwrap();
 
         let proc = t.get(&pid).unwrap();
@@ -11644,15 +11694,28 @@ mod tests {
     }
 
     #[test]
-    fn table_monitor_local_pid_ignores_creation_for_lookup() {
+    fn table_monitor_accepts_exact_current_source_erased_pid() {
         let mut t = table();
         let pid = t.spawn(SpawnOpts::default());
-        let stamped = ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 123);
-        let r = make_ref(3);
+        let wire = pid.to_erly();
+        let stamped = ErlPid::new(
+            wire.node().clone(),
+            wire.id(),
+            wire.serial(),
+            wire.creation(),
+        );
+        let decoded = t
+            .identity_domain()
+            .classify_pid(stamped, None)
+            .expect("exact-current source-erased pid belongs to this VM");
+        let r = t
+            .identity_domain()
+            .mint_ref([3, 0, 0])
+            .expect("valid monitor ref");
 
         let mref = t
-            .monitor(&stamped, &stamped, r.clone())
-            .expect("same-node pid with a divergent creation is still local");
+            .monitor(&decoded, &decoded, r.clone())
+            .expect("exact-current decoded pid is local");
 
         let proc = t.get(&pid).unwrap();
         assert_eq!(
@@ -11681,8 +11744,14 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r1 = make_ref(101);
-        let r2 = make_ref(102);
+        let r1 = t
+            .identity_domain()
+            .mint_ref([101, 0, 0])
+            .expect("valid first monitor ref");
+        let r2 = t
+            .identity_domain()
+            .mint_ref([102, 0, 0])
+            .expect("valid second monitor ref");
         assert_ne!(r1, r2, "the two monitor refs must be distinct");
 
         t.monitor(&observer, &target, r1.clone()).unwrap();
@@ -11742,7 +11811,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(2);
+        let r = t
+            .identity_domain()
+            .mint_ref([2, 0, 0])
+            .expect("valid monitor ref");
         let mref = t.monitor(&observer, &target, r.clone()).unwrap();
         t.demonitor(&observer, &target, &mref, false);
 
@@ -11765,7 +11837,10 @@ mod tests {
     fn table_demonitor_self_clears_both_tables() {
         let mut t = table();
         let pid = t.spawn(SpawnOpts::default());
-        let r = make_ref(22);
+        let r = t
+            .identity_domain()
+            .mint_ref([22, 0, 0])
+            .expect("valid monitor ref");
         let mref = t.monitor(&pid, &pid, r.clone()).unwrap();
 
         assert!(t.demonitor(&pid, &pid, &mref, true));
@@ -11807,7 +11882,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(3);
+        let r = t
+            .identity_domain()
+            .mint_ref([3, 0, 0])
+            .expect("valid monitor ref");
         let mref = t.monitor(&observer, &target, r.clone()).unwrap();
 
         // Target exits abnormally; exit_process routes a Signal::Down into
@@ -11874,7 +11952,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(7);
+        let r = t
+            .identity_domain()
+            .mint_ref([7, 0, 0])
+            .expect("valid monitor ref");
         t.monitor(&observer, &target, r.clone()).unwrap();
 
         // Reproduce the fired-and-drained state: the monitored target exited
@@ -11882,7 +11963,7 @@ mod tests {
         // the LoopRec drain) deactivates the monitor by removing monitors_out[ref].
         let down = crate::signal_queue::down_message(
             &r,
-            &Pid::new(target.clone()),
+            &target,
             Term::atom_indexed(t.atom_table().intern("normal").unwrap()),
             t.atom_table(),
         );
@@ -11924,7 +12005,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(4);
+        let r = t
+            .identity_domain()
+            .mint_ref([4, 0, 0])
+            .expect("valid monitor ref");
         let mref = t.monitor(&observer, &target, r).unwrap();
         t.exit_process(&observer, ExitReason::Normal);
         assert!(
@@ -11958,9 +12042,11 @@ mod tests {
     fn live_set_is_node_global_across_shared_tables() {
         let atoms = Arc::new(AtomTable::default());
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        // A sibling table sharing the owner's pid generator + live set, the way
-        // `Scheduler::new_sibling` wires it.
-        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), Arc::clone(&atoms));
+        // A sibling table sharing the owner's VM domain and process-admission
+        // state, the way `Scheduler::new_sibling` wires it.
+        let mut sibling =
+            ProcessTable::new_in_domain(Arc::clone(&atoms), owner.identity_domain().clone());
+        sibling.share_process_admission_with(&owner);
         sibling.set_live_set(owner.live_set_handle());
         assert!(
             Arc::ptr_eq(&owner.live_set_handle(), &sibling.live_set_handle()),
@@ -12142,7 +12228,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(20);
+        let r = t
+            .identity_domain()
+            .mint_ref([20, 0, 0])
+            .expect("valid monitor ref");
         t.monitor(&observer, &target, r);
 
         t.exit_process(&target, ExitReason::Normal);
@@ -12181,7 +12270,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(30);
+        let r = t
+            .identity_domain()
+            .mint_ref([30, 0, 0])
+            .expect("valid monitor ref");
         t.monitor(&observer, &target, r);
 
         // Observer exits: target should be unaffected.
@@ -12207,17 +12299,20 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let r = make_ref(31);
+        let r = t
+            .identity_domain()
+            .mint_ref([31, 0, 0])
+            .expect("valid monitor ref");
         t.monitor(&observer, &target, r.clone());
 
         // Pre-condition: target's monitors_in has the ref + watcher tuple.
-        let in_before: HashMap<ErlRef, ErlPid> = t
-            .get(&target)
-            .unwrap()
-            .rare_opt()
-            .map_or(HashMap::new(), |r| r.monitors_in.clone());
-        assert_eq!(in_before.len(), 1, "monitor must register on target");
-        assert_eq!(in_before.get(&r), Some(&observer));
+        let in_before = t.get(&target).unwrap().rare_opt().unwrap();
+        assert_eq!(
+            in_before.monitors_in.len(),
+            1,
+            "monitor must register on target"
+        );
+        assert_eq!(in_before.monitors_in.get(&r), Some(&observer));
 
         // Observer exits.
         t.exit_process(&observer, ExitReason::Abnormal(Term::from(1i64)));
@@ -12244,9 +12339,18 @@ mod tests {
         let owner = t.spawn(SpawnOpts::default());
         let other = t.spawn(SpawnOpts::default());
 
-        let r1 = make_ref(50);
-        let r2 = make_ref(51);
-        let r3 = make_ref(52); // owned by `other`, must survive
+        let r1 = t
+            .identity_domain()
+            .mint_ref([50, 0, 0])
+            .expect("valid first alias");
+        let r2 = t
+            .identity_domain()
+            .mint_ref([51, 0, 0])
+            .expect("valid second alias");
+        let r3 = t
+            .identity_domain()
+            .mint_ref([52, 0, 0])
+            .expect("valid surviving alias");
 
         // Manually insert alias entries -- bypasses any higher-level alias
         // creation logic and tests the table invariant directly.
@@ -12321,8 +12425,10 @@ mod tests {
         // registry must round-trip a registered port name back to the port.
         let at = Arc::new(AtomTable::default());
         let mut t = ProcessTable::new(Arc::clone(&at));
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let port = ErlPort::new(node, 7, 0);
+        let port = t
+            .identity_domain()
+            .mint_port(7)
+            .expect("valid local registered port");
         let name = at.intern("my_port").unwrap();
 
         t.register_port(name.clone(), port.clone()).unwrap();
@@ -12349,7 +12455,7 @@ mod tests {
         let target = t.spawn(SpawnOpts::default());
         t.get_mut(&target).unwrap().push_signal(Signal::SystemTask {
             request_id: Term::int(91),
-            requester: Pid::new(requester.clone()),
+            requester: requester.clone(),
             kind: SystemTaskKind::GarbageCollect {
                 mode: crate::GcRequest::Major,
             },
@@ -12376,8 +12482,7 @@ mod tests {
         let at = Arc::new(AtomTable::default());
         let mut t = ProcessTable::new(Arc::clone(&at));
         let pid = t.spawn(SpawnOpts::default());
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let port = ErlPort::new(node, 11, 0);
+        let port = t.identity_domain().mint_port(11).expect("valid local port");
         let name = at.intern("contested").unwrap();
 
         t.register_name(name.clone(), pid).unwrap();
@@ -12391,8 +12496,7 @@ mod tests {
         // cannot be registered under a second name.
         let at = Arc::new(AtomTable::default());
         let mut t = ProcessTable::new(Arc::clone(&at));
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let port = ErlPort::new(node, 13, 0);
+        let port = t.identity_domain().mint_port(13).expect("valid local port");
         let n1 = at.intern("port_one").unwrap();
         let n2 = at.intern("port_two").unwrap();
 
@@ -12405,8 +12509,7 @@ mod tests {
     fn unregister_frees_port_name() {
         let at = Arc::new(AtomTable::default());
         let mut t = ProcessTable::new(Arc::clone(&at));
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let port = ErlPort::new(node, 17, 0);
+        let port = t.identity_domain().mint_port(17).expect("valid local port");
         let name = at.intern("ephemeral_port").unwrap();
 
         t.register_port(name.clone(), port).unwrap();
@@ -12445,8 +12548,10 @@ mod tests {
         let at = Arc::new(AtomTable::default());
         let mut t = ProcessTable::new(Arc::clone(&at));
         let name = at.intern("ghost").unwrap();
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let dead = ErlPid::new(node, 9999, 9999, 0);
+        let dead = t
+            .identity_domain()
+            .mint_pid(9999, 9999)
+            .expect("valid absent local pid");
 
         let err = t.register_name(name, dead).unwrap_err();
         assert_eq!(err, NameRegError::ProcessNotAlive);
@@ -12607,7 +12712,7 @@ mod tests {
         t.get_mut(&target)
             .expect("target is alive")
             .push_signal(Signal::Link {
-                from: Pid::new(source.clone()),
+                from: source.clone(),
             });
 
         t.exit_process(
@@ -12626,7 +12731,7 @@ mod tests {
                 reason: ExitReason::Abnormal(reason),
                 link_exit: true,
                 ..
-            }) if from.inner() == &target
+            }) if from == &target
                 && *reason == Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"))
         ));
     }
@@ -12643,10 +12748,10 @@ mod tests {
         }
         let target_process = t.get_mut(&target).expect("target is alive");
         target_process.push_signal(Signal::Link {
-            from: Pid::new(source.clone()),
+            from: source.clone(),
         });
         target_process.push_signal(Signal::Unlink {
-            from: Pid::new(source.clone()),
+            from: source.clone(),
             id: 17,
         });
 
@@ -12670,8 +12775,8 @@ mod tests {
                     ..
                 },
                 Signal::UnlinkAck { from: ack_from, id: 17 },
-            ] if exit_from.inner() == &target
-                && ack_from.inner() == &target
+            ] if exit_from == &target
+                && ack_from == &target
                 && *reason == Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"))),
             "exit cleanup preserves Link then Unlink acknowledgement order"
         );
@@ -12682,12 +12787,14 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let monitor_ref =
-            ErlRef::new(t.local_node().clone(), 0, &[77]).expect("valid monitor reference");
+        let monitor_ref = t
+            .identity_domain()
+            .mint_ref([77, 0, 0])
+            .expect("valid monitor reference");
         let target_process = t.get_mut(&target).expect("target is alive");
         target_process.push_signal(Signal::Monitor {
             ref_id: monitor_ref.clone(),
-            by: Pid::new(observer.clone()),
+            by: observer.clone(),
         });
         target_process.push_signal(Signal::Demonitor {
             ref_id: monitor_ref.clone(),
@@ -12723,13 +12830,15 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
-        let monitor_ref =
-            ErlRef::new(t.local_node().clone(), 0, &[78]).expect("valid monitor reference");
+        let monitor_ref = t
+            .identity_domain()
+            .mint_ref([78, 0, 0])
+            .expect("valid monitor reference");
         t.get_mut(&target)
             .expect("target is alive")
             .push_signal(Signal::Monitor {
                 ref_id: monitor_ref.clone(),
-                by: Pid::new(observer.clone()),
+                by: observer.clone(),
             });
 
         t.exit_process(
@@ -12755,20 +12864,34 @@ mod tests {
     #[test]
     fn exit_cleanup_queues_exact_noproc_for_remote_relationships() {
         let mut t = table();
-        t.set_wire_node_alias(erly_symbols::Atom::known("dream@host"));
+        let owner = t
+            .identity_domain()
+            .begin_distribution_incarnation()
+            .unwrap();
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse("exit-cleanup@host").unwrap(),
+            7,
+        )
+        .unwrap();
+        t.identity_domain()
+            .activate_distribution(&owner, &mut reservation)
+            .unwrap();
         let target = t.spawn(SpawnOpts::default());
         let remote_node = erly_symbols::Atom::known("peer@host");
         let remote_linker = ErlPid::new(remote_node.clone(), 41, 0, 1);
         let remote_watcher = ErlPid::new(remote_node, 42, 0, 1);
         let monitor_ref =
             ErlRef::new(remote_watcher.node().clone(), 1, &[79]).expect("valid monitor ref");
+        let remote_linker = Pid::external(remote_linker);
+        let remote_watcher = Pid::external(remote_watcher);
+        let monitor_ref = DreamRef::external(monitor_ref);
         let target_process = t.get_mut(&target).expect("target is alive");
         target_process.push_signal(Signal::Link {
-            from: Pid::new(remote_linker.clone()),
+            from: remote_linker.clone(),
         });
         target_process.push_signal(Signal::Monitor {
             ref_id: monitor_ref.clone(),
-            by: Pid::new(remote_watcher.clone()),
+            by: remote_watcher.clone(),
         });
 
         t.exit_process(
@@ -12823,11 +12946,19 @@ mod tests {
         // intent -- a `nonode@nohost` node has no connection/peer, so there can be
         // no remote linker and nothing to back-propagate (see `NON_DISTRIBUTED_NODE`
         // + `exit_process_skips_dist_link_exit_on_undistributed_node`).
-        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
-        let mut t = ProcessTable::with_pid_gen(
-            PidGenerator::new(dist_node),
-            Arc::new(AtomTable::default()),
-        );
+        let domain = VmIdentityDomain::new();
+        let incarnation = domain
+            .begin_distribution_incarnation()
+            .expect("reserve distributed test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            NodeName::parse("reverse-exit-empty-links@host").expect("valid node"),
+            0,
+        )
+        .expect("reserve distributed identity");
+        domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate distributed identity");
+        let mut t = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain);
         let dying = t.spawn(SpawnOpts::default());
 
         let reason = Term::from(99i64); // stands in for `boom`
@@ -12858,15 +12989,23 @@ mod tests {
     fn exit_process_reverse_dop_exit_carries_abnormal_reason() {
         // Distributed node: a remote linker only exists when distribution is up,
         // and only then is the reverse-DOP_EXIT parked (see `NON_DISTRIBUTED_NODE`).
-        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
-        let mut t = ProcessTable::with_pid_gen(
-            PidGenerator::new(dist_node),
-            Arc::new(AtomTable::default()),
-        );
+        let domain = VmIdentityDomain::new();
+        let incarnation = domain
+            .begin_distribution_incarnation()
+            .expect("reserve distributed test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            NodeName::parse("reverse-exit-linked@host").expect("valid node"),
+            0,
+        )
+        .expect("reserve distributed identity");
+        domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate distributed identity");
+        let mut t = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain.clone());
         let dying = t.spawn(SpawnOpts::default());
         // A remote linker as the inbound DOP_LINK would record it on the target.
         let peer_node = "peer@host".parse::<Atom>().expect("valid atom");
-        let remote_linker = ErlPid::new(peer_node, 17, 0, 1);
+        let remote_linker = Pid::external(ErlPid::new(peer_node, 17, 0, 1));
         t.get_mut(&dying)
             .expect("dying process is alive")
             .rare_mut()
@@ -12902,173 +13041,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dynamic_wire_node_alias_resolves_existing_local_pid() {
-        let mut t = table();
-        let local = t.spawn(SpawnOpts::default());
-        let assigned = "dyn_name@host".parse::<Atom>().expect("valid node atom");
-        t.set_wire_node_alias(assigned.clone());
-
-        let from_wire = ErlPid::new(assigned, local.id(), local.serial(), 0);
-        assert!(
-            t.get(&from_wire).is_some(),
-            "a peer-addressed dynamic pid must resolve to its pre-name local process"
-        );
-    }
-
-    #[test]
-    fn dynamic_wire_node_alias_routes_to_a_sibling_owner() {
-        use crate::inbox_directory::InboxDirectory;
-        use dreamvm_resources::cross_sched::Channel;
-
-        let atoms = Arc::new(AtomTable::default());
-        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
-        let assigned = "embedded@host".parse::<Atom>().expect("valid node atom");
-        sched_a.set_wire_node_alias(assigned.clone());
-        sched_b.set_wire_node_alias(assigned.clone());
-
-        let sender = sched_a.spawn(SpawnOpts::default());
-        let target = sched_b.spawn(SpawnOpts::default());
-        let from_wire = ErlPid::new(assigned, target.id(), target.serial(), 41);
-
-        let directory = Arc::new(InboxDirectory::new());
-        let producer = sched_b.get(&target).expect("target on B").inbox.producer();
-        directory.set(target.clone(), 1, producer);
-
-        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
-        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
-        let target_for_home = target.clone();
-        sched_a.install_cross_sched_outbox(
-            0,
-            vec![a_tx, b_tx],
-            Box::new(move |pid| usize::from(pid == &target_for_home)),
-        );
-        sched_a.install_inbox_directory(Arc::clone(&directory));
-
-        assert_eq!(sched_a.resolve_home(&from_wire), Some(1));
-        assert!(!sched_a.home_is_local(&from_wire));
-        assert!(sched_a.try_route_cross_sched(CrossSchedSignal::Link {
-            target: Pid::new(from_wire.clone()),
-            from: Pid::new(sender.clone()),
-        }));
-
-        let wakes = b_rx.drain();
-        assert_eq!(wakes.len(), 1, "the current owner receives one wake hint");
-        assert!(matches!(
-            &wakes[0],
-            CrossSchedSignal::Wake { target } if target.inner() == &from_wire
-        ));
-        assert!(
-            sched_b.ingest_and_check(&from_wire),
-            "the owner accepts the wire identity when it ingests the staged signal"
-        );
-        assert!(matches!(
-            sched_b
-                .get(&target)
-                .expect("target remains on B")
-                .inbox
-                .signal_iter()
-                .next(),
-            Some(crate::signal_queue::Signal::Link { from }) if from.inner() == &sender
-        ));
-
-        let remote = ErlPid::new(Atom::known("peer@host"), target.id(), target.serial(), 1);
-        assert_eq!(sched_a.resolve_home(&remote), None);
-        assert!(!sched_a.try_route_cross_sched(CrossSchedSignal::Link {
-            target: Pid::new(remote),
-            from: Pid::new(sender),
-        }));
-    }
-
-    #[test]
-    fn dynamic_wire_node_alias_resolves_existing_local_ref() {
-        let mut t = table();
-        let owner = t.spawn(SpawnOpts::default());
-        let caller = t.spawn(SpawnOpts::default());
-        let internal_node = t.local_node().clone();
-        let internal = ErlRef::new(internal_node, 0, &[7, 11]).expect("valid ref");
-        t.insert_alias(internal.clone(), owner.clone());
-        let assigned = "dyn_name@host".parse::<Atom>().expect("valid node atom");
-        t.set_wire_node_alias(assigned.clone());
-
-        let from_wire = ErlRef::new(assigned, 23, internal.ids()).expect("valid ref");
-        assert_eq!(
-            t.localize_ref_for_lookup(&from_wire).as_ref(),
-            &internal,
-            "a peer-addressed dynamic ref must resolve to its pre-name local key"
-        );
-
-        let delivered = t
-            .deliver_send(
-                &caller,
-                &Term::reference(dreamvm_term::Ref::new(from_wire)),
-                &Term::from(42i64),
-                false,
-            )
-            .expect("dynamic alias send is valid");
-        assert_eq!(delivered, Some(owner.clone()));
-        assert_eq!(t.get(&owner).expect("owner alive").inbox.signal_len(), 1);
-        assert!(
-            t.take_pending_dist_sends().is_empty(),
-            "an assigned dynamic alias must not be mistaken for a remote ref"
-        );
-    }
-
-    #[test]
-    fn static_wire_named_refs_use_canonical_alias_registry_keys() {
-        let mut t = table();
-        let owner = t.spawn(SpawnOpts::default());
-        let local_node = t.local_node().clone();
-        let wire_node = "static@host".parse::<Atom>().expect("valid node atom");
-        t.set_wire_node_alias(wire_node.clone());
-
-        let local_ref = |id| ErlRef::new(local_node.clone(), 0, &[id]).expect("valid local ref");
-        let wire_ref = |id| ErlRef::new(wire_node.clone(), 0, &[id]).expect("valid wire ref");
-
-        let plain = wire_ref(20);
-        t.insert_alias(plain.clone(), owner.clone());
-        assert_eq!(t.resolve_alias(&plain), Some(owner.clone()));
-        assert_eq!(t.resolve_alias(&local_ref(20)), Some(owner.clone()));
-
-        let priority = wire_ref(21);
-        t.insert_priority_alias(priority.clone(), owner.clone());
-        assert_eq!(t.resolve_alias(&priority), Some(owner.clone()));
-        assert!(t.is_priority_alias(&priority));
-        assert!(t.is_priority_alias(&local_ref(21)));
-
-        let channel = wire_ref(22);
-        t.insert_channel_alias(channel.clone(), CompletionSender::new(|_| {}));
-        assert!(t.has_channel_alias(&channel));
-        assert!(t.has_channel_alias(&local_ref(22)));
-
-        let monitored_channel = wire_ref(23);
-        t.insert_monitored_channel_alias(
-            monitored_channel.clone(),
-            owner,
-            CompletionSender::new_monitored(|_| {}),
-        )
-        .expect("live target accepts the monitored channel alias");
-        assert!(t.has_channel_alias(&monitored_channel));
-        assert!(t.has_channel_alias(&local_ref(23)));
-    }
-
-    #[test]
-    fn wire_node_alias_resolves_channel_reply_route() {
-        let mut t = table();
-        let internal = ErlRef::new(t.local_node().clone(), 0, &[8, 12]).expect("valid ref");
-        t.insert_channel_alias(internal.clone(), CompletionSender::new(|_| {}));
-        let assigned = "named@host".parse::<Atom>().expect("valid node atom");
-        t.set_wire_node_alias(assigned.clone());
-
-        let from_wire = ErlRef::new(assigned, 23, internal.ids()).expect("valid ref");
-        assert!(
-            t.take_channel_alias(&from_wire).is_some(),
-            "a distributed alias reply must consume its pre-name channel route"
-        );
-        assert!(!t.has_channel_alias(&internal));
-    }
-
     // -----------------------------------------------------------------------
     // Hibernate
     // -----------------------------------------------------------------------
@@ -13084,8 +13056,10 @@ mod tests {
     #[test]
     fn hibernate_on_dead_pid_returns_false() {
         let mut t = table();
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let ghost = ErlPid::new(node, 9999, 9999, 0);
+        let ghost = t
+            .identity_domain()
+            .mint_pid(9999, 9999)
+            .expect("valid absent local pid");
         assert!(!t.hibernate(&ghost, &[], &dreamvm_gc::GcAccounting::new()));
     }
 
@@ -13283,7 +13257,7 @@ mod tests {
 
         let expected = Term::tuple(vec![
             Term::atom_indexed(at.intern("timeout").unwrap()),
-            Term::reference(dreamvm_term::Ref::new(r.clone())),
+            Term::reference(r.clone()),
             msg,
         ]);
         assert_eq!(
@@ -13318,7 +13292,10 @@ mod tests {
         let (mut t, _at) = table_with_atoms();
         let pid = t.spawn(SpawnOpts::default());
         let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
-        let timer_ref = ErlRef::new(pid.node().clone(), 0, &[7, 8, 0]).expect("valid timer ref");
+        let timer_ref = t
+            .identity_domain()
+            .mint_ref([7, 8, 0])
+            .expect("valid local timer ref");
 
         t.prepare_native_timer_with_ref(timer_ref.clone(), &dest, 0, Term::from(99_i64), false)
             .expect("a local pid is a valid timer dest");
@@ -13337,7 +13314,10 @@ mod tests {
         let (mut t, _at) = table_with_atoms();
         let pid = t.spawn(SpawnOpts::default());
         let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
-        let timer_ref = ErlRef::new(pid.node().clone(), 0, &[9, 10, 0]).expect("valid timer ref");
+        let timer_ref = t
+            .identity_domain()
+            .mint_ref([9, 10, 0])
+            .expect("valid local timer ref");
 
         t.prepare_native_timer_with_ref(timer_ref.clone(), &dest, 0, Term::from(101_i64), false)
             .expect("a local pid is a valid timer dest");
@@ -13467,7 +13447,7 @@ mod tests {
         // OTP `setup_bif_timer`'s `is_not_internal_pid && is_not_atom` guard.
         let (mut t, _at) = table_with_atoms();
         let remote_node = "other@host".parse::<Atom>().unwrap();
-        let remote = Term::pid(Pid::new(ErlPid::new(remote_node, 5, 0, 0)));
+        let remote = Term::pid(Pid::external(ErlPid::new(remote_node, 5, 0, 0)));
 
         assert_eq!(
             t.arm_native_timer(&remote, 0, Term::from(1i64), true),
@@ -13672,20 +13652,23 @@ mod tests {
     #[test]
     fn pending_work_defaults_are_shared_by_siblings_but_isolated_between_vms() {
         let atoms = Arc::new(AtomTable::default());
-        let pid_gen = Arc::new(PidGenerator::local());
+        let domain = VmIdentityDomain::new();
+        let pid_gen = Arc::new(PidGenerator::new());
         let spawn_defaults = Arc::new(SpawnDefaultsStore::new());
         let pending_work_defaults = Arc::new(PendingWorkDefaultsStore::new());
-        let first = ProcessTable::with_arc_pid_gen_and_defaults(
+        let first = ProcessTable::with_arc_pid_gen_and_defaults_in_domain(
             Arc::clone(&pid_gen),
             Arc::clone(&atoms),
             Arc::clone(&spawn_defaults),
             Arc::clone(&pending_work_defaults),
+            domain.clone(),
         );
-        let mut sibling = ProcessTable::with_arc_pid_gen_and_defaults(
+        let mut sibling = ProcessTable::with_arc_pid_gen_and_defaults_in_domain(
             pid_gen,
             Arc::clone(&atoms),
             spawn_defaults,
             pending_work_defaults,
+            domain,
         );
         let separate_vm = ProcessTable::new(atoms);
         let sibling_pid = sibling.try_spawn(SpawnOpts::default()).unwrap();
@@ -13731,22 +13714,25 @@ mod tests {
     #[test]
     fn pending_work_constraints_move_with_migrated_process() {
         let atoms = Arc::new(AtomTable::default());
-        let pid_gen = Arc::new(PidGenerator::local());
+        let domain = VmIdentityDomain::new();
+        let pid_gen = Arc::new(PidGenerator::new());
         let spawn_defaults = Arc::new(SpawnDefaultsStore::new());
         let pending_work_defaults = Arc::new(PendingWorkDefaultsStore::new());
         pending_work_defaults
             .set(PendingWorkLimits::new().with_pending_messages(pending_work_limit(100)));
-        let mut owner = ProcessTable::with_arc_pid_gen_and_defaults(
+        let mut owner = ProcessTable::with_arc_pid_gen_and_defaults_in_domain(
             Arc::clone(&pid_gen),
             Arc::clone(&atoms),
             Arc::clone(&spawn_defaults),
             Arc::clone(&pending_work_defaults),
+            domain.clone(),
         );
-        let mut sibling = ProcessTable::with_arc_pid_gen_and_defaults(
+        let mut sibling = ProcessTable::with_arc_pid_gen_and_defaults_in_domain(
             pid_gen,
             atoms,
             spawn_defaults,
             pending_work_defaults,
+            domain,
         );
         sibling.share_process_admission_with(&owner);
         let pid = owner
@@ -13759,7 +13745,7 @@ mod tests {
 
         let process = owner.pack_for_migration(&pid).expect("process migrates");
         assert!(!owner.has_pending_work_limited_processes());
-        sibling.install_migrated(pid.clone(), process);
+        sibling.install_migrated(process);
         assert!(sibling.has_pending_work_limited_processes());
         assert_eq!(
             sibling
@@ -13795,9 +13781,9 @@ mod tests {
     }
 
     /// A pid on a *remote* node, as carried by an inbound DOP_SPAWN_REQUEST.
-    fn remote_parent_pid() -> ErlPid {
+    fn remote_parent_pid() -> Pid {
         let node = "peer@host".parse::<Atom>().expect("static atom is valid");
-        ErlPid::new(node, 99, 0, 0)
+        Pid::external(ErlPid::new(node, 99, 0, 0))
     }
 
     /// REGRESSION (BEAM-compat): a SPAWN_REQUEST carrying the link option from
@@ -13819,6 +13805,9 @@ mod tests {
         let function = t.atom_table.intern("fun").expect("intern fun");
         let remote = remote_parent_pid();
         let gl = remote.clone();
+        let request_ref = DreamRef::external(
+            ErlRef::new(Atom::known("peer@host"), 0, &[1]).expect("valid remote request ref"),
+        );
 
         // Sanity: the old path rejects a remote parent (the bug).
         assert_eq!(
@@ -13830,7 +13819,7 @@ mod tests {
 
         let outcome = t.apply_dist_spawn_request(
             &remote,
-            &make_ref(1),
+            &request_ref,
             gl,
             module.clone(),
             function.clone(),
@@ -13882,10 +13871,13 @@ mod tests {
         let function = t.atom_table.intern("fun").expect("intern fun");
         let remote = remote_parent_pid();
         let gl = remote.clone();
+        let request_ref = DreamRef::external(
+            ErlRef::new(Atom::known("peer@host"), 0, &[1]).expect("valid remote request ref"),
+        );
 
         let outcome = t.apply_dist_spawn_request(
             &remote,
-            &make_ref(1),
+            &request_ref,
             gl,
             module,
             function,
@@ -13942,7 +13934,9 @@ mod tests {
         let function = t.atom_table.intern("fun").expect("intern fun");
         let remote = remote_parent_pid();
         let gl = remote.clone();
-        let spawn_ref = make_ref(42);
+        let spawn_ref = DreamRef::external(
+            ErlRef::new(Atom::known("peer@host"), 0, &[42]).expect("valid remote spawn ref"),
+        );
 
         let outcome = t.apply_dist_spawn_request(
             &remote,
@@ -13998,7 +13992,9 @@ mod tests {
         let function = t.atom_table.intern("fun").expect("intern fun");
         let remote = remote_parent_pid();
         let gl = remote.clone();
-        let spawn_ref = make_ref(7);
+        let spawn_ref = DreamRef::external(
+            ErlRef::new(Atom::known("peer@host"), 0, &[7]).expect("valid remote spawn ref"),
+        );
 
         let outcome = t.apply_dist_spawn_request(
             &remote,
@@ -14043,13 +14039,16 @@ mod tests {
         let function = t.atom_table.intern("fun").expect("intern fun");
         let remote = remote_parent_pid();
         let gl = remote.clone();
+        let request_ref = DreamRef::external(
+            ErlRef::new(Atom::known("peer@host"), 0, &[1]).expect("valid remote request ref"),
+        );
 
         // Fill the table.
         t.try_spawn(SpawnOpts::default()).expect("fill spawn ok");
 
         let outcome = t.apply_dist_spawn_request(
             &remote,
-            &make_ref(1),
+            &request_ref,
             gl,
             module,
             function,
@@ -14087,12 +14086,15 @@ mod tests {
         let function = t.atom_table.intern("fun").expect("intern fun");
         let remote = remote_parent_pid();
         let gl = remote.clone();
+        let request_ref = DreamRef::external(
+            ErlRef::new(Atom::known("peer@host"), 0, &[1]).expect("valid remote request ref"),
+        );
 
         let DistSpawnOutcome::Spawned {
             child, link_setup, ..
         } = t.apply_dist_spawn_request(
             &remote,
-            &make_ref(1),
+            &request_ref,
             gl,
             module,
             function,
@@ -14164,7 +14166,11 @@ mod tests {
     fn shared_process_admission_is_vm_wide_and_migration_neutral() {
         let atoms = Arc::new(AtomTable::default());
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), atoms);
+        let mut sibling = ProcessTable::with_arc_pid_gen_in_domain(
+            owner.arc_pid_gen(),
+            atoms,
+            owner.identity_domain().clone(),
+        );
         sibling.share_process_admission_with(&owner);
         owner.set_max_processes(2);
 
@@ -14181,7 +14187,7 @@ mod tests {
         let packed = owner
             .pack_for_migration(&first)
             .expect("first process migrates");
-        sibling.install_migrated(first.clone(), packed);
+        sibling.install_migrated(packed);
         assert_eq!(
             owner.try_spawn(SpawnOpts::default()),
             Err(SpawnLimitError),
@@ -14199,7 +14205,11 @@ mod tests {
     fn abandoned_migration_returns_its_process_admission_slot() {
         let atoms = Arc::new(AtomTable::default());
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), atoms);
+        let mut sibling = ProcessTable::with_arc_pid_gen_in_domain(
+            owner.arc_pid_gen(),
+            atoms,
+            owner.identity_domain().clone(),
+        );
         sibling.share_process_admission_with(&owner);
         owner.set_max_processes(1);
 
@@ -14225,7 +14235,11 @@ mod tests {
     fn dropping_a_table_releases_only_its_resident_processes() {
         let atoms = Arc::new(AtomTable::default());
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), atoms);
+        let mut sibling = ProcessTable::with_arc_pid_gen_in_domain(
+            owner.arc_pid_gen(),
+            atoms,
+            owner.identity_domain().clone(),
+        );
         sibling.share_process_admission_with(&owner);
         owner.set_max_processes(2);
 
@@ -14246,15 +14260,20 @@ mod tests {
     fn installed_runtime_processes_participate_in_process_admission() {
         let mut table = table();
         table.set_max_processes(1);
-        let pid = table.pid_gen.next();
+        let number = table.pid_gen.next();
+        let pid = table
+            .identity_domain()
+            .mint_pid(number.id, number.serial)
+            .expect("valid runtime helper pid");
         let process = Process::new_with_defaults(
-            Pid::new(pid.clone()),
+            table.identity_domain().clone(),
+            pid.clone(),
             SpawnOpts::default(),
             &table.spawn_defaults().get(),
         );
 
         table
-            .try_install_process(pid.clone(), process)
+            .try_install_process(process)
             .expect("runtime helper uses the only slot");
         assert_eq!(table.try_spawn(SpawnOpts::default()), Err(SpawnLimitError));
 
@@ -14280,7 +14299,7 @@ mod tests {
             "with no outbox, a local-node pid must be self-owned"
         );
         let routed = t.try_route_cross_sched(CrossSchedSignal::Send {
-            target: Pid::new(pid),
+            target: pid,
             msg: off(Term::from(1i64)),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
@@ -14304,7 +14323,11 @@ mod tests {
         // (`nonode@nohost`) -- the multi-scheduler case is same node, distinct
         // schedulers, exactly what a sibling-owned pid looks like.
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::new(atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
 
         // Each scheduler owns an inbox; the senders form the routing registry.
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
@@ -14321,7 +14344,7 @@ mod tests {
             0,
             vec![a_tx, b_tx],
             Box::new(
-                move |pid: &ErlPid| {
+                move |pid: &Pid| {
                     if *pid == receiver_for_resolver { 1 } else { 0 }
                 },
             ),
@@ -14337,7 +14360,7 @@ mod tests {
         // and NOT be delivered into A's table (A does not even hold the pid).
         let msg = Term::from(42i64);
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
-            target: Pid::new(receiver.clone()),
+            target: receiver.clone(),
             msg: off(msg.clone()),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
@@ -14356,9 +14379,8 @@ mod tests {
         for signal in queued {
             match signal {
                 CrossSchedSignal::Send { target, msg, .. } => {
-                    let key = target.into_inner();
-                    if sched_b.send(&key, msg.into_term()) {
-                        sched_b.pending_wakeups.push(key);
+                    if sched_b.send(&target, msg.into_term()) {
+                        sched_b.pending_wakeups.push(target);
                     }
                 }
                 other => panic!("expected a Send signal, got {other:?}"),
@@ -14387,7 +14409,11 @@ mod tests {
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::new(atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -14396,14 +14422,14 @@ mod tests {
 
         // The shared producer directory: publish B's receiver so any scheduler
         // resolves its migration-stable producer without B's &mut table.
-        let dir = Arc::new(InboxDirectory::new());
+        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
         let receiver_producer = sched_b
             .get(&receiver)
             .expect("receiver on B")
             .inbox
             .producer();
         // Publish the receiver at home 1 (B) -- the Wake is posted to THIS home.
-        dir.set(receiver.clone(), 1, Arc::clone(&receiver_producer));
+        dir.set(&receiver, 1, Arc::clone(&receiver_producer));
 
         // A homes the receiver on B (index 1); install the SAME directory on A.
         let receiver_for_resolver = receiver.clone();
@@ -14411,7 +14437,7 @@ mod tests {
             0,
             vec![a_tx, b_tx],
             Box::new(
-                move |pid: &ErlPid| {
+                move |pid: &Pid| {
                     if *pid == receiver_for_resolver { 1 } else { 0 }
                 },
             ),
@@ -14422,7 +14448,7 @@ mod tests {
         // STAGE into the receiver's producer, then a Wake hint to B (home 1).
         let msg = Term::from(42i64);
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
-            target: Pid::new(receiver.clone()),
+            target: receiver.clone(),
             msg: off(msg.clone()),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
@@ -14434,7 +14460,7 @@ mod tests {
         assert_eq!(queued.len(), 1, "exactly one Wake hint reaches B");
         match &queued[0] {
             CrossSchedSignal::Wake { target } => {
-                assert_eq!(target.inner(), &receiver, "the Wake names the receiver")
+                assert_eq!(target, &receiver, "the Wake names the receiver")
             }
             other => panic!("expected a Wake hint, got {other:?}"),
         }
@@ -14475,8 +14501,8 @@ mod tests {
         let caller = sched_a.spawn(SpawnOpts::default());
         let target = sched_b.spawn(SpawnOpts::default());
         let producer = sched_b.get(&target).unwrap().inbox.producer();
-        let directory = Arc::new(InboxDirectory::new());
-        directory.set(target.clone(), 1, Arc::clone(&producer));
+        let directory = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        directory.set(&target, 1, Arc::clone(&producer));
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
         let target_for_home = target.clone();
@@ -14490,7 +14516,7 @@ mod tests {
         assert!(nif_send(&mut sched_a, &caller, &target, &Term::from(7_i64)));
         assert!(matches!(
             b_rx.drain().as_slice(),
-            [CrossSchedSignal::Wake { target: wake }] if wake.inner() == &target
+            [CrossSchedSignal::Wake { target: wake }] if wake == &target
         ));
         sched_b.ingest(&target);
         let process = sched_b.get_mut(&target).unwrap();
@@ -14534,17 +14560,21 @@ mod tests {
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
         let watcher = sched_a.spawn(SpawnOpts::default());
         let target = sched_b.spawn(SpawnOpts::default());
-        let dir = Arc::new(InboxDirectory::new());
+        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
         dir.set(
-            watcher.clone(),
+            &watcher,
             0,
             sched_a.get(&watcher).expect("watcher").inbox.producer(),
         );
         dir.set(
-            target.clone(),
+            &target,
             1,
             sched_b.get(&target).expect("target").inbox.producer(),
         );
@@ -14566,11 +14596,14 @@ mod tests {
             .expect("target")
             .inbox
             .close_and_take_staged();
-        let mref = ErlRef::new(watcher.node().clone(), 0, &[91]).expect("valid ref");
+        let mref = sched_a
+            .identity_domain()
+            .mint_ref([91, 0, 0])
+            .expect("valid local monitor ref");
         assert!(sched_a.try_route_cross_sched(CrossSchedSignal::Monitor {
-            target: Pid::new(target.clone()),
-            from: Pid::new(watcher.clone()),
-            mref: dreamvm_term::Ref::new(mref.clone()),
+            target: target.clone(),
+            from: watcher.clone(),
+            mref: mref.clone(),
         }));
 
         sched_a.ingest(&watcher);
@@ -14587,7 +14620,7 @@ mod tests {
                         ref_id,
                         object: crate::MonitorObject::Pid(watched),
                         reason,
-                    } if ref_id == &mref && watched.inner() == &target && reason == &noproc
+                    } if ref_id == &mref && watched == &target && reason == &noproc
                 )
             })
             .count();
@@ -14611,7 +14644,11 @@ mod tests {
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::new(atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
@@ -14623,20 +14660,20 @@ mod tests {
         assert!(sched_b.send(&receiver, ordinary.clone()));
 
         // Shared producer directory: publish B's receiver at home 1.
-        let dir = Arc::new(InboxDirectory::new());
+        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
         let receiver_producer = sched_b
             .get(&receiver)
             .expect("receiver on B")
             .inbox
             .producer();
-        dir.set(receiver.clone(), 1, Arc::clone(&receiver_producer));
+        dir.set(&receiver, 1, Arc::clone(&receiver_producer));
 
         let receiver_for_resolver = receiver.clone();
         sched_a.install_cross_sched_outbox(
             0,
             vec![a_tx, b_tx],
             Box::new(
-                move |pid: &ErlPid| {
+                move |pid: &Pid| {
                     if *pid == receiver_for_resolver { 1 } else { 0 }
                 },
             ),
@@ -14646,7 +14683,7 @@ mod tests {
         // Route a PRIORITY Send from A -> stages into the receiver's producer.
         let prio_msg = Term::from(99i64);
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
-            target: Pid::new(receiver.clone()),
+            target: receiver.clone(),
             msg: off(prio_msg.clone()),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: true,
@@ -14677,14 +14714,18 @@ mod tests {
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::new(atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
 
         // The target actually lives on B; publish it in the shared directory at
         // home 1 (B) with its migration-stable producer.
         let target = sched_b.spawn(SpawnOpts::default());
         let target_producer = sched_b.get(&target).expect("target on B").inbox.producer();
-        let dir = Arc::new(InboxDirectory::new());
-        dir.set(target.clone(), 1, Arc::clone(&target_producer));
+        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        dir.set(&target, 1, Arc::clone(&target_producer));
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -14692,7 +14733,7 @@ mod tests {
         // A's STATIC resolver homes EVERY pid to A (index 0) -- the migration-blind
         // `pid.id() % N` shape. So `home_is_local(target)` is wrongly TRUE (pure home
         // matches) even though the target migrated to B and is absent from A.
-        sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &ErlPid| 0));
+        sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &Pid| 0));
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         // A `!`-send from A to the migrated-away target: must NOT drop.
@@ -14727,7 +14768,10 @@ mod tests {
         // Control: a target the directory does NOT hold is genuinely dead -> the
         // local push misses and the send is the OTP dead-pid no-op (None), NOT a
         // spurious reroute.
-        let ghost = ErlPid::new(sched_a.local_node().clone(), 987_654, 0, 0);
+        let ghost = sched_a
+            .identity_domain()
+            .mint_pid(987_654, 0)
+            .expect("valid absent local pid");
         assert_eq!(
             sched_a.deliver_to_local_pid_routed(
                 ghost,
@@ -14757,8 +14801,6 @@ mod tests {
     fn alias_reply_to_migrated_owner_routes_to_current_home_not_arming_scheduler() {
         use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
-        use dreamvm_term::Ref as DreamRef;
-
         let atoms = Arc::new(AtomTable::default());
         // A = the alias-arming / reply-sending scheduler (home 0).
         // B = the owner's CURRENT home after migration (home 1).
@@ -14766,7 +14808,11 @@ mod tests {
         // so pids are node-unique across the two tables -- a per-table generator
         // would mint COLLIDING pids and make the decoy/owner the same identity.
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
         // One node-global alias table across both siblings (as `new_sibling` wires
         // it in production), so an alias armed by a process on B resolves from a send
         // running on A.
@@ -14778,13 +14824,16 @@ mod tests {
         let decoy = sched_a.spawn(SpawnOpts::default());
 
         // Arm the alias: `alias_ref -> owner` in the shared node-global registry.
-        let alias_ref = make_ref(4242);
+        let alias_ref = sched_a
+            .identity_domain()
+            .mint_ref([4242, 0, 0])
+            .expect("valid local alias");
         sched_a.insert_alias(alias_ref.clone(), owner.clone());
 
         // Publish P's migration-stable producer at its CURRENT home (B, index 1).
-        let dir = Arc::new(InboxDirectory::new());
+        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
         let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
-        dir.set(owner.clone(), 1, Arc::clone(&owner_producer));
+        dir.set(&owner, 1, Arc::clone(&owner_producer));
 
         // A's outbox homes the owner on B (index 1) and everything else on A -- the
         // override-wrapped resolver's post-migration answer for the stolen owner.
@@ -14795,7 +14844,7 @@ mod tests {
             0,
             vec![a_tx, b_tx],
             Box::new(
-                move |pid: &ErlPid| {
+                move |pid: &Pid| {
                     if *pid == owner_for_resolver { 1 } else { 0 }
                 },
             ),
@@ -14807,7 +14856,7 @@ mod tests {
         // the tuple `{[alias|Ref], ok}` shape is orthogonal to which process it
         // reaches; the int makes the mailbox assertion crisp.
         let reply = Term::from(4242i64);
-        let alias_term = Term::reference(DreamRef::new(alias_ref));
+        let alias_term = Term::reference(alias_ref);
         let out = sched_a
             .deliver_send(&decoy, &alias_term, &reply, true)
             .expect("alias send is well-formed");
@@ -14830,7 +14879,7 @@ mod tests {
         assert_eq!(queued.len(), 1, "exactly one Wake hint reaches B");
         match &queued[0] {
             CrossSchedSignal::Wake { target } => {
-                assert_eq!(target.inner(), &owner, "the Wake names the alias owner")
+                assert_eq!(target, &owner, "the Wake names the alias owner")
             }
             other => panic!("expected a Wake hint for the owner, got {other:?}"),
         }
@@ -14862,36 +14911,41 @@ mod tests {
     fn alias_reply_static_home_here_but_migrated_reroutes_via_directory() {
         use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
-        use dreamvm_term::Ref as DreamRef;
-
         let atoms = Arc::new(AtomTable::default());
         // Shared pid generator (see the sibling note in the test above): distinct
         // node-unique pids for the owner and the decoy.
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
         sched_a.set_alias_registry(sched_b.alias_registry_handle());
 
         // The owner actually lives on B; a decoy lives on A (the sender).
         let owner = sched_b.spawn(SpawnOpts::default());
         let decoy = sched_a.spawn(SpawnOpts::default());
 
-        let alias_ref = make_ref(777);
+        let alias_ref = sched_a
+            .identity_domain()
+            .mint_ref([777, 0, 0])
+            .expect("valid local alias");
         sched_a.insert_alias(alias_ref.clone(), owner.clone());
 
-        let dir = Arc::new(InboxDirectory::new());
+        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
         let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
-        dir.set(owner.clone(), 1, Arc::clone(&owner_producer));
+        dir.set(&owner, 1, Arc::clone(&owner_producer));
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
         // The migration-BLIND resolver homes EVERY pid to A (index 0): `home_is_local`
         // is wrongly TRUE for the owner even though it migrated to B and is absent
         // from A -- exactly the stale pure-home shape.
-        sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &ErlPid| 0));
+        sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &Pid| 0));
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         let reply = Term::from(777i64);
-        let alias_term = Term::reference(DreamRef::new(alias_ref));
+        let alias_term = Term::reference(alias_ref);
         let out = sched_a
             .deliver_send(&decoy, &alias_term, &reply, true)
             .expect("alias send is well-formed");
@@ -14962,10 +15016,10 @@ mod tests {
         // receiver to THIS scheduler (index 0), and the receiver is physically
         // resident, so `home_is_local(receiver)` is true -> the resident
         // direct-push arm of `deliver_to_local_pid_routed` is taken.
-        let dir = Arc::new(InboxDirectory::new());
-        dir.set(receiver.clone(), 0, Arc::clone(&receiver_producer));
+        let dir = Arc::new(InboxDirectory::new(sched_b.identity_domain().clone()));
+        dir.set(&receiver, 0, Arc::clone(&receiver_producer));
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
-        sched_b.install_cross_sched_outbox(0, vec![b_tx], Box::new(|_pid: &ErlPid| 0));
+        sched_b.install_cross_sched_outbox(0, vec![b_tx], Box::new(|_pid: &Pid| 0));
         sched_b.install_inbox_directory(Arc::clone(&dir));
 
         // Step 2 (the sender migrated here and is now co-resident): a
@@ -15013,7 +15067,10 @@ mod tests {
         // Observer monitors target; both resident on THIS scheduler.
         let observer = sched.spawn(SpawnOpts::default());
         let target = sched.spawn(SpawnOpts::default());
-        let mref = make_ref(7);
+        let mref = sched
+            .identity_domain()
+            .mint_ref([7, 0, 0])
+            .expect("valid local monitor ref");
         sched
             .monitor(&observer, &target, mref)
             .expect("monitor recorded");
@@ -15027,10 +15084,10 @@ mod tests {
         // scheduler (index 0); the observer is resident, so the exit-walk's
         // monitor-DOWN takes the resident push_signal arm (not the cross route),
         // where the fold now runs.
-        let dir = Arc::new(InboxDirectory::new());
-        dir.set(observer.clone(), 0, Arc::clone(&observer_producer));
+        let dir = Arc::new(InboxDirectory::new(sched.identity_domain().clone()));
+        dir.set(&observer, 0, Arc::clone(&observer_producer));
         let (tx, _rx) = Channel::<CrossSchedSignal>::new();
-        sched.install_cross_sched_outbox(0, vec![tx], Box::new(|_pid: &ErlPid| 0));
+        sched.install_cross_sched_outbox(0, vec![tx], Box::new(|_pid: &Pid| 0));
         sched.install_inbox_directory(dir);
 
         // Target exits abnormally: the exit walk delivers a Signal::Down to the
@@ -15059,7 +15116,11 @@ mod tests {
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
+            sched_a.arc_pid_gen(),
+            atoms,
+            sched_a.identity_domain().clone(),
+        );
 
         let child = sched_a.spawn(SpawnOpts::default());
         let parent = sched_b.spawn(SpawnOpts::default());
@@ -15076,9 +15137,9 @@ mod tests {
             .links
             .insert(child.clone());
 
-        let directory = Arc::new(InboxDirectory::new());
+        let directory = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
         let parent_producer = sched_b.get(&parent).expect("parent on B").inbox.producer();
-        directory.set(parent.clone(), 1, parent_producer);
+        directory.set(&parent, 1, parent_producer);
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -15104,7 +15165,7 @@ mod tests {
                     .signal_iter()
                     .next(),
                 Some(crate::signal_queue::Signal::Exit { from, .. })
-                    if from.inner() == &child
+                    if from == &child
             ),
             "the migrated parent must receive the linked child's EXIT signal"
         );
@@ -15156,8 +15217,10 @@ mod tests {
         assert!(table.get(&deferred).is_some());
 
         // A pid with no record at all: pack is a clean None.
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let ghost = ErlPid::new(node, 123_456, 0, 0);
+        let ghost = table
+            .identity_domain()
+            .mint_pid(123_456, 0)
+            .expect("valid absent local pid");
         assert!(table.pack_for_migration(&ghost).is_none());
     }
 
@@ -15166,7 +15229,7 @@ mod tests {
         let mut table = table();
         let local = table.spawn(SpawnOpts::default());
         let foreign_node = "foreign@host".parse::<Atom>().expect("valid node atom");
-        let collision = ErlPid::new(foreign_node, local.id(), local.serial(), 0);
+        let collision = Pid::external(ErlPid::new(foreign_node, local.id(), local.serial(), 0));
 
         assert!(!table.owns(&collision));
         assert!(table.pack_for_migration(&collision).is_none());
@@ -15263,15 +15326,20 @@ mod tests {
         let empty = table.spawn(SpawnOpts::default());
         let parked = table.spawn(SpawnOpts::default());
 
-        assert!(table.push_pending_introspect(
-            &parked,
-            crate::PendingIntrospect {
-                requester: Pid::new(requester),
-                req_ref: dreamvm_term::Ref::new(make_ref(101)),
-                items: dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace,
-                reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-            }
-        ));
+        assert!(
+            table.push_pending_introspect(
+                &parked,
+                crate::PendingIntrospect {
+                    requester,
+                    req_ref: table
+                        .identity_domain()
+                        .mint_ref([101, 0, 0])
+                        .expect("valid introspection request ref"),
+                    items: dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace,
+                    reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                }
+            )
+        );
 
         let pids = table.pids_with_pending_introspect();
         assert_eq!(pids, vec![parked]);
@@ -15310,15 +15378,20 @@ mod tests {
 
         for (index, item) in items.into_iter().enumerate() {
             let reply = IntrospectReply::new();
-            assert!(table.push_pending_introspect(
-                &target,
-                crate::PendingIntrospect {
-                    requester: Pid::new(requester.clone()),
-                    req_ref: dreamvm_term::Ref::new(make_ref(index as u32 + 200)),
-                    items: item.clone(),
-                    reply: reply.clone(),
-                }
-            ));
+            assert!(
+                table.push_pending_introspect(
+                    &target,
+                    crate::PendingIntrospect {
+                        requester: requester.clone(),
+                        req_ref: table
+                            .identity_domain()
+                            .mint_ref([index as u32 + 200, 0, 0])
+                            .expect("valid introspection request ref"),
+                        items: item.clone(),
+                        reply: reply.clone(),
+                    }
+                )
+            );
             replies.push((item, reply));
         }
 
@@ -15352,15 +15425,20 @@ mod tests {
             .transition_to_exiting(ExitStatusReason { is_normal: true });
         let reply = IntrospectReply::new();
 
-        assert!(!table.push_pending_introspect(
-            &target,
-            crate::PendingIntrospect {
-                requester: Pid::new(requester),
-                req_ref: dreamvm_term::Ref::new(make_ref(300)),
-                items: IntrospectItems::CurrentStacktrace,
-                reply: reply.clone(),
-            }
-        ));
+        assert!(
+            !table.push_pending_introspect(
+                &target,
+                crate::PendingIntrospect {
+                    requester,
+                    req_ref: table
+                        .identity_domain()
+                        .mint_ref([300, 0, 0])
+                        .expect("valid introspection request ref"),
+                    items: IntrospectItems::CurrentStacktrace,
+                    reply: reply.clone(),
+                }
+            )
+        );
         assert!(reply.take().is_none(), "rejected work owns no reply");
         assert!(
             table.pids_with_pending_introspect().is_empty(),
@@ -15389,7 +15467,7 @@ mod tests {
     fn install_migrated_reseats_the_record_verbatim() {
         let atoms = Arc::new(AtomTable::default());
         let mut victim = ProcessTable::new(Arc::clone(&atoms));
-        let mut thief = ProcessTable::new(atoms);
+        let mut thief = ProcessTable::new_in_domain(atoms, victim.identity_domain().clone());
         thief.share_process_admission_with(&victim);
 
         let p = victim.spawn(SpawnOpts::default());
@@ -15402,7 +15480,7 @@ mod tests {
             .expect("ordinary process packs");
         assert!(!victim.owns(&p), "packed process leaves the victim");
 
-        thief.install_migrated(p.clone(), packed);
+        thief.install_migrated(packed);
         assert!(thief.owns(&p), "installed process joins the thief");
         let proc = thief.get(&p).expect("P on thief");
         assert_eq!(
@@ -15424,7 +15502,7 @@ mod tests {
     fn receive_after_timer_migrates_with_the_process() {
         let atoms = Arc::new(AtomTable::default());
         let mut victim = ProcessTable::new(Arc::clone(&atoms));
-        let mut thief = ProcessTable::new(atoms);
+        let mut thief = ProcessTable::new_in_domain(atoms, victim.identity_domain().clone());
         thief.share_process_admission_with(&victim);
 
         let p = victim.spawn(SpawnOpts::default());
@@ -15454,7 +15532,7 @@ mod tests {
         assert_eq!(packed.receive_timeout_ip, Some(42), "so does the resume IP");
 
         // Install: the timer is re-armed on the thief's wheel.
-        thief.install_migrated(p.clone(), packed);
+        thief.install_migrated(packed);
         assert_eq!(
             thief.next_timer_deadline(),
             Some(100),
@@ -15496,7 +15574,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Read the integer payloads of a process's mailbox in arrival order.
-    fn mailbox_ints(t: &ProcessTable, pid: &ErlPid) -> Vec<i64> {
+    fn mailbox_ints(t: &ProcessTable, pid: &Pid) -> Vec<i64> {
         t.get(pid)
             .expect("process present")
             .inbox
@@ -15514,7 +15592,7 @@ mod tests {
         let mut t = table();
         // A pid that was never spawned (no table entry).
         let ghost = t.spawn(SpawnOpts::default());
-        t.processes.remove(&ghost);
+        t.remove_process_halted(&ghost);
 
         let (fwd, rm) = t.sweep_self_mailbox(&ghost, |_| SweepAction::Remove);
         assert_eq!((fwd, rm), (0, 0), "absent process yields no work");
@@ -15600,7 +15678,7 @@ mod tests {
         let mut t = table();
         let p = t.spawn(SpawnOpts::default());
         let dead = t.spawn(SpawnOpts::default());
-        t.processes.remove(&dead); // dead is gone from the table
+        t.remove_process_halted(&dead); // dead is gone from the table
 
         t.send(&p, Term::from(7i64));
 
@@ -15707,11 +15785,6 @@ mod tests {
     // pending_dist_* GC rootset (compile-enforced via exhaustive destructure)
     // -----------------------------------------------------------------------
 
-    fn pid(num: u32) -> ErlPid {
-        let node = "nonode@nohost".parse::<Atom>().expect("static atom");
-        ErlPid::new(node, num, 0, 0)
-    }
-
     fn dist_spawn_cleanup(peer: &NodeName) -> DistSpawnCleanupState {
         DistSpawnCleanupState {
             peer_node: peer.clone(),
@@ -15729,14 +15802,21 @@ mod tests {
             DistributedSpawnCleanupLimit::new(2).expect("non-zero test limit"),
         );
         let peer = NodeName::parse("peer@host").expect("valid node name");
+        let domain = table.identity_domain().clone();
+        let pid = |id| domain.mint_pid(id, 0).expect("valid local requester");
+        let reference = |id| {
+            domain
+                .mint_ref([id, 0, 0])
+                .expect("valid local request ref")
+        };
 
-        assert!(table.record_dist_spawn_cleanup(pid(1), make_ref(1), dist_spawn_cleanup(&peer)));
-        assert!(table.record_dist_spawn_cleanup(pid(2), make_ref(2), dist_spawn_cleanup(&peer)));
-        assert!(!table.record_dist_spawn_cleanup(pid(3), make_ref(3), dist_spawn_cleanup(&peer)));
+        assert!(table.record_dist_spawn_cleanup(pid(1), reference(1), dist_spawn_cleanup(&peer)));
+        assert!(table.record_dist_spawn_cleanup(pid(2), reference(2), dist_spawn_cleanup(&peer)));
+        assert!(!table.record_dist_spawn_cleanup(pid(3), reference(3), dist_spawn_cleanup(&peer)));
         assert_eq!(table.dist_spawn_cleanup_len(), 2);
-        assert!(table.has_dist_spawn_cleanup(&pid(1), &make_ref(1)));
-        assert!(table.has_dist_spawn_cleanup(&pid(2), &make_ref(2)));
-        assert!(!table.has_dist_spawn_cleanup(&pid(3), &make_ref(3)));
+        assert!(table.has_dist_spawn_cleanup(&pid(1), &reference(1)));
+        assert!(table.has_dist_spawn_cleanup(&pid(2), &reference(2)));
+        assert!(!table.has_dist_spawn_cleanup(&pid(3), &reference(3)));
         assert_eq!(
             table.take_dist_spawn_cleanup_quarantines(),
             vec![peer.clone()]
@@ -15745,19 +15825,22 @@ mod tests {
 
         // Draining the notification does not reopen admission before the
         // connection's node-down is applied.
-        assert!(!table.record_dist_spawn_cleanup(pid(4), make_ref(4), dist_spawn_cleanup(&peer)));
+        assert!(!table.record_dist_spawn_cleanup(pid(4), reference(4), dist_spawn_cleanup(&peer)));
         assert_eq!(table.dist_spawn_cleanup_len(), 2);
 
         table.drop_dist_spawn_cleanup_for_node(&peer);
         assert_eq!(table.dist_spawn_cleanup_len(), 0);
-        assert!(table.record_dist_spawn_cleanup(pid(5), make_ref(5), dist_spawn_cleanup(&peer)));
+        assert!(table.record_dist_spawn_cleanup(pid(5), reference(5), dist_spawn_cleanup(&peer)));
     }
 
     #[test]
     fn applied_nodedown_prevents_later_process_exit_from_recreating_cleanup() {
         let mut table = table();
         let requester = table.spawn(SpawnOpts::default());
-        let request_ref = make_ref(20);
+        let request_ref = table
+            .identity_domain()
+            .mint_ref([20, 0, 0])
+            .expect("valid local request ref");
         let peer = NodeName::parse("peer@host").expect("valid node name");
         assert!(table.record_dist_spawn_reply_state(
             &requester,
@@ -15782,7 +15865,10 @@ mod tests {
 
         let mut full_atom_table = ProcessTable::new(Arc::new(AtomTable::new(0)));
         let requester = full_atom_table.spawn(SpawnOpts::default());
-        let request_ref = make_ref(21);
+        let request_ref = full_atom_table
+            .identity_domain()
+            .mint_ref([21, 0, 0])
+            .expect("valid local request ref");
         assert!(full_atom_table.record_dist_spawn_reply_state(
             &requester,
             request_ref.clone(),
@@ -15805,18 +15891,16 @@ mod tests {
     // Port-keyed `busy_dist_port` suspend / resume (distribution back-pressure)
     // -----------------------------------------------------------------------
 
-    fn dist_port(num: u64) -> ErlPort {
-        let node = "nonode@nohost".parse::<Atom>().expect("static atom");
-        ErlPort::new(node, num, 0)
-    }
-
     /// A sender parked on a busy dist port leaves the run queue (Suspended); when
     /// the port drains, EVERY sender parked on it resumes at once (Runnable +
     /// pushed onto `pending_wakeups`). The port-keyed resume-all semantics.
     #[test]
     fn dist_port_park_suspends_then_resume_all_releases() {
         let mut t = table();
-        let port = dist_port(42);
+        let port = t
+            .identity_domain()
+            .mint_port(42)
+            .expect("valid local dist port");
         let a = t.spawn(SpawnOpts::default());
         let b = t.spawn(SpawnOpts::default());
 
@@ -15842,7 +15926,14 @@ mod tests {
     #[test]
     fn dist_port_resume_only_clears_its_own_port() {
         let mut t = table();
-        let (port_a, port_b) = (dist_port(1), dist_port(2));
+        let port_a = t
+            .identity_domain()
+            .mint_port(1)
+            .expect("valid first local dist port");
+        let port_b = t
+            .identity_domain()
+            .mint_port(2)
+            .expect("valid second local dist port");
         let p = t.spawn(SpawnOpts::default());
 
         t.suspend_on_dist_port(&p, &port_a);
@@ -15864,7 +15955,10 @@ mod tests {
     #[test]
     fn dist_park_and_suspend_process_are_independent_holds() {
         let mut t = table();
-        let port = dist_port(9);
+        let port = t
+            .identity_domain()
+            .mint_port(9)
+            .expect("valid local dist port");
         let suspender = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
 
@@ -15893,7 +15987,10 @@ mod tests {
     #[test]
     fn suspend_process_resume_does_not_release_a_dist_park() {
         let mut t = table();
-        let port = dist_port(11);
+        let port = t
+            .identity_domain()
+            .mint_port(11)
+            .expect("valid local dist port");
         let suspender = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
 
@@ -15919,7 +16016,10 @@ mod tests {
     #[test]
     fn dist_port_park_is_idempotent() {
         let mut t = table();
-        let port = dist_port(5);
+        let port = t
+            .identity_domain()
+            .mint_port(5)
+            .expect("valid local dist port");
         let p = t.spawn(SpawnOpts::default());
 
         t.suspend_on_dist_port(&p, &port);
@@ -15936,7 +16036,10 @@ mod tests {
     #[test]
     fn exiting_sender_is_removed_from_dist_park_set() {
         let mut t = table();
-        let port = dist_port(7);
+        let port = t
+            .identity_domain()
+            .mint_port(7)
+            .expect("valid local dist port");
         let doomed = t.spawn(SpawnOpts::default());
         let survivor = t.spawn(SpawnOpts::default());
 
@@ -15957,7 +16060,11 @@ mod tests {
     #[test]
     fn resume_unknown_dist_port_is_noop() {
         let mut t = table();
-        t.resume_dist_port(&dist_port(99));
+        let port = t
+            .identity_domain()
+            .mint_port(99)
+            .expect("valid unknown local dist port");
+        t.resume_dist_port(&port);
         assert!(t.take_pending_wakeups().is_empty());
     }
 
@@ -15970,8 +16077,10 @@ mod tests {
         let mut t = table();
         let peer_node = NodeName::parse("peer@host").expect("valid peer node");
         let peer_atom = "peer@host".parse::<Atom>().expect("valid peer atom");
-        let local = pid(1);
-        let remote = ErlPid::new(peer_atom, 2, 0, 1);
+        let domain = t.identity_domain().clone();
+        let local = domain.mint_pid(1, 0).expect("valid local pid");
+        let remote = Pid::external(ErlPid::new(peer_atom, 2, 0, 1));
+        let reference = |id| domain.mint_ref([id, 0, 0]).expect("valid local ref");
         t.set_dist_spawn_cleanup_limit(
             DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
         );
@@ -15983,28 +16092,24 @@ mod tests {
             trace_token: None,
         });
         t.pending_dist_monitors.push(PendingDistMonitor {
-            target_node: peer_node.clone(),
             watcher: local.clone(),
-            target: remote.clone(),
-            ref_: make_ref(2),
-            watched_name: None,
+            target: DistMonitorTarget::Pid(remote.clone()),
+            ref_: reference(2),
         });
-        let channel_monitor = pending_remote_call(3);
+        let channel_monitor = pending_remote_call(&t, 3);
         t.establish_off_vm_remote_channel_monitor(&channel_monitor);
         t.pending_off_vm_remote_channel_monitors
             .push(channel_monitor);
         t.pending_off_vm_remote_channel_demonitors
             .push(PendingOffVmRemoteChannelDemonitor {
                 target_node: peer_node.clone(),
-                ref_: make_ref(4),
+                ref_: reference(4),
             });
-        t.bind_inbound_dist_name_monitor(peer_node.clone(), make_ref(5), local.clone());
+        t.bind_inbound_dist_name_monitor(peer_node.clone(), reference(5), local.clone());
         t.pending_dist_demonitors.push(PendingDistDemonitor {
-            target_node: peer_node.clone(),
             watcher: local.clone(),
-            target: remote.clone(),
-            ref_: make_ref(6),
-            watched_name: None,
+            target: DistMonitorTarget::Pid(remote.clone()),
+            ref_: reference(6),
         });
         t.pending_dist_links.push(PendingDistLink {
             target_node: peer_node.clone(),
@@ -16031,7 +16136,7 @@ mod tests {
             .push(PendingDistRelationshipNoproc::Monitor {
                 local: local.clone(),
                 watcher: remote.clone(),
-                ref_: make_ref(7),
+                ref_: reference(7),
             });
         t.pending_dist_unlinks.push(PendingDistUnlink {
             target_node: peer_node.clone(),
@@ -16047,7 +16152,7 @@ mod tests {
             function: Atom::known("apply"),
             arity: 0,
             args: off(Term::nil()),
-            request_ref: make_ref(9),
+            request_ref: reference(9),
             link: true,
             monitor: true,
         });
@@ -16061,20 +16166,20 @@ mod tests {
             .push(PendingDistSpawnReply {
                 peer_node,
                 to: remote,
-                request_id: make_ref(10),
+                request_id: reference(10),
                 result: Some(local),
                 error_reason: String::new(),
                 link_setup: true,
                 monitor_setup: true,
             });
         assert!(t.record_dist_spawn_cleanup(
-            pid(11),
-            make_ref(11),
+            domain.mint_pid(11, 0).expect("valid local requester"),
+            reference(11),
             dist_spawn_cleanup(&NodeName::parse("retained@host").expect("valid retained peer")),
         ));
         assert!(!t.record_dist_spawn_cleanup(
-            pid(12),
-            make_ref(12),
+            domain.mint_pid(12, 0).expect("valid local requester"),
+            reference(12),
             dist_spawn_cleanup(
                 &NodeName::parse("quarantined@host").expect("valid quarantine peer")
             ),
@@ -16144,32 +16249,37 @@ mod tests {
         let exit_reason = Term::int(1002);
         let linkexit_reason = Term::int(1003);
         let spawn_args = Term::int(1004);
+        let domain = t.identity_domain().clone();
+        let local = |id| domain.mint_pid(id, 0).expect("valid local pid");
+        let remote = |id| Pid::external(ErlPid::new(Atom::known("n@h"), id, 0, 1));
         t.pending_dist_sends.push(PendingDistSend {
-            target: DistSendTarget::Pid(pid(1)),
-            from: pid(2),
+            target: DistSendTarget::Pid(remote(1)),
+            from: local(2),
             msg: off(msg.clone()),
             trace_token: None,
         });
         t.pending_dist_exits.push(PendingDistExit {
             target_node: NodeName::parse("n@h").unwrap(),
-            from: pid(3),
-            to: DistExitTarget::Pid(pid(4)),
+            from: local(3),
+            to: DistExitTarget::Pid(remote(4)),
             reason: off(exit_reason.clone()),
             priority: false,
         });
         t.pending_dist_link_exits.push(PendingDistLinkExit {
-            pid: pid(5),
+            pid: local(5),
             reason: off(linkexit_reason.clone()),
         });
         t.pending_dist_spawn_requests.push(PendingDistSpawnRequest {
             target_node: NodeName::parse("n@h").unwrap(),
-            from: pid(6),
-            group_leader: pid(7),
+            from: local(6),
+            group_leader: local(7),
             module: "m".parse().expect("atom"),
             function: "f".parse().expect("atom"),
             arity: 0,
             args: off(spawn_args.clone()),
-            request_ref: make_ref(1),
+            request_ref: domain
+                .mint_ref([1, 0, 0])
+                .expect("valid local spawn-request ref"),
             link: false,
             monitor: true,
         });

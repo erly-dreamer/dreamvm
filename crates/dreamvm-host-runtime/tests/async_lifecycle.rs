@@ -8,7 +8,8 @@ use dreamvm_host_runtime::{
     Child, ProcessHandle, ProcessSpec, ShutdownOutcome, SupervisorSpec, Vm, VmConfig,
 };
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::Pid;
+use erly_symbols::Atom;
 
 static LIVE_CANCEL_PROBES: AtomicUsize = AtomicUsize::new(0);
 
@@ -102,7 +103,11 @@ async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
             .is_cancelled()
     );
 
-    wait_until_reaped(node.assume_pid_scope(pid.clone())).await;
+    wait_until_reaped(
+        node.try_assume_pid_scope(pid.to_erly())
+            .expect("spawned process PID belongs to this VM"),
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
         .await
         .expect("cancelled fiber stack is dropped")
@@ -166,7 +171,11 @@ async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
             .is_cancelled()
     );
 
-    wait_until_reaped(node.assume_pid_scope(pid)).await;
+    wait_until_reaped(
+        node.try_assume_pid_scope(pid.to_erly())
+            .expect("spawned process PID belongs to this VM"),
+    )
+    .await;
 
     assert_eq!(
         vm.stop().await.expect("shutdown task completes"),

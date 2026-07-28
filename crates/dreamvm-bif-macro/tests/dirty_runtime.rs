@@ -221,7 +221,7 @@ type Trap = Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'stati
 
 fn test_pid() -> dreamvm_term::Pid {
     let node = Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
-    dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
+    dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
 }
 
 fn block_on_without_runtime(mut future: Trap) -> Result<Term, Exception> {

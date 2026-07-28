@@ -113,7 +113,7 @@ mod tests {
         }
 
         let node = Atom::from_utf8(b"nonode@nohost").expect("atom");
-        let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+        let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0));
         assert!(dreamvm_resources::vm_settings::current_cacerts().is_none());
         async_bif::set_current_pid(pid);
         let _clear_attribution = ClearAttribution;

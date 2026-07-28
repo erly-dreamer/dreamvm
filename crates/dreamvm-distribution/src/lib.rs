@@ -59,8 +59,10 @@
 //! - [`collect_dist_events`] / [`apply_events_to_table`]: decode an inbound
 //!   wire message into a DREAM event and apply a batch of events to a
 //!   `ProcessTable`.
-//! - [`LocalNodeIdentity`]: stamps the registered node name and creation onto
-//!   locally-minted pids, ports, and refs as they cross the wire.
+//!
+//! Local pids, ports, and refs retain their VM identity domain and project its
+//! current node incarnation directly when encoded; distribution does not
+//! infer local ownership from visible node text.
 //! - [`DistTlsConfig`] / [`PeerVerifyMode`]: build the mutual- or one-way-TLS
 //!   rustls configuration for the `-proto_dist inet_tls` equivalent.
 //!
@@ -87,7 +89,6 @@ pub mod cn_san_verifier;
 pub mod dist_link_table;
 pub mod dist_out_queue;
 pub mod error;
-pub mod local_identity;
 pub mod router;
 pub mod server;
 pub mod term_conv;
@@ -102,10 +103,8 @@ pub use dist_link_table::{
 pub use dist_out_queue::{DEFAULT_DIST_BUF_BUSY_LIMIT, DistOutQueue, DistOutQueueShared};
 pub use dreamvm_process::DistSpawnReplyAction;
 pub use error::DistError;
-pub use local_identity::LocalNodeIdentity;
 pub use router::{
-    ApplyOutcome, RouteOutcome, apply_events_to_table, collect_dist_events,
-    collect_dist_events_for_recipient, route_message,
+    ApplyOutcome, apply_events_to_table, collect_dist_events, collect_dist_events_for_recipient,
 };
 pub use server::DistServer;
 pub use tls_config::{DistTlsConfig, PeerVerifyMode};

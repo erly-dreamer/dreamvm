@@ -141,7 +141,7 @@ fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Term
         .unwrap();
 }
 
-fn seed_application_master(sched: &mut Scheduler, app: &str, master: &erly_symbols::Pid) {
+fn seed_application_master(sched: &mut Scheduler, app: &str, master: &dreamvm_term::Pid) {
     sched.init_otp_ac_tab_ets();
     let atoms = sched.arc_atom_table();
     let caller = sched.process_table().iter_pids().next().unwrap();
@@ -157,7 +157,7 @@ fn seed_application_master(sched: &mut Scheduler, app: &str, master: &erly_symbo
         .insert(
             &table,
             &caller,
-            Term::tuple2(row_key, Term::pid(dreamvm_term::Pid::new(master.clone()))),
+            Term::tuple2(row_key, Term::pid(master.clone())),
         )
         .unwrap();
 }

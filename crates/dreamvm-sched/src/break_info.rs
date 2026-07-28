@@ -156,26 +156,23 @@ impl Scheduler {
     fn render_one_process(
         &self,
         out: &mut String,
-        pid: &erly_symbols::Pid,
+        pid: &dreamvm_term::Pid,
         s: &dreamvm_process::ProcessSnapshot,
     ) {
-        let current_function = self
-            .pool
-            .get_task(pid)
-            .and_then(|task| {
-                let module = task
-                    .interp
-                    .dispatch_module
-                    .as_ref()
-                    .or(task.interp.module.as_ref())?;
-                let func = module.function_at_ip(task.interp.ip)?;
-                Some(format!(
-                    "{}:{}/{}",
-                    module.name.atom().as_str(),
-                    func.name.atom().as_str(),
-                    func.arity
-                ))
-            });
+        let current_function = self.pool.get_task(pid).and_then(|task| {
+            let module = task
+                .interp
+                .dispatch_module
+                .as_ref()
+                .or(task.interp.module.as_ref())?;
+            let func = module.function_at_ip(task.interp.ip)?;
+            Some(format!(
+                "{}:{}/{}",
+                module.name.atom().as_str(),
+                func.name.atom().as_str(),
+                func.arity
+            ))
+        });
 
         let _ = writeln!(out, "=proc:{}", s.pid);
         let _ = writeln!(out, "State: {}", s.state);
@@ -310,10 +307,17 @@ impl Scheduler {
     /// navigation over the tty and routes a `k` back through
     /// [`dreamvm_node_substrate::SubstrateQuery::KillProcess`].
     pub(crate) fn render_break_process_entries(&self) -> Vec<ProcessKillEntry> {
-        let pids: HashMap<String, erly_symbols::Pid> = self
-            .kernel.table
+        let pids: HashMap<String, dreamvm_term::Pid> = self
+            .kernel
+            .table
             .iter_pids()
-            .map(|pid| (format!("{pid}"), pid.clone()))
+            .filter_map(|pid| {
+                self.kernel
+                    .table
+                    .get(&pid)
+                    .map(|process| process.pid.clone())
+                    .map(|resident| (format!("{pid}"), resident))
+            })
             .collect();
         self.kernel
             .table
@@ -341,17 +345,21 @@ impl Scheduler {
     /// wakeup) but pins the reason to [`ExitReason::Kill`]. Only local pids are
     /// killable from the break menu (the process list is this node's live
     /// table); a non-local pid is a no-op.
-    pub(crate) fn kill_process_from_break(&mut self, pid: &erly_symbols::Pid) -> bool {
+    pub(crate) fn kill_process_from_break(&mut self, pid: &dreamvm_term::Pid) -> bool {
         use dreamvm_process::ExitReason;
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::Pid as DreamPid;
-
-        if !self.kernel.table.is_local_node(pid.node()) || !self.kernel.table.is_alive(pid) {
+        if pid
+            .local_parts(self.kernel.table.identity_domain())
+            .is_none()
+        {
+            return false;
+        }
+        if !self.kernel.table.is_alive(pid) {
             return false;
         }
         if let Some(proc) = self.kernel.table.get_mut(pid) {
             proc.push_signal(Signal::Exit {
-                from: DreamPid::new(pid.clone()),
+                from: pid.clone(),
                 reason: ExitReason::Kill,
                 link_exit: false,
                 normal_kills: false,
@@ -396,10 +404,10 @@ impl Scheduler {
     pub(crate) fn render_break_port_entries(&self) -> Vec<BreakInfoEntry> {
         let table = &self.io.port_table;
         let mut entries = Vec::new();
-        for id in table.port_erl_ids() {
+        for id in table.port_ids() {
             let mut info = String::new();
             let _ = writeln!(info, "=port:{id}");
-            if let Some(port) = table.get(id.id()) {
+            if let Ok(Some(port)) = table.get(&id) {
                 let _ = writeln!(info, "Connected: {}", port.owner_pid);
                 if let Some(os_pid) = port.os_pid {
                     let _ = writeln!(info, "OS pid: {os_pid}");
@@ -408,11 +416,7 @@ impl Scheduler {
                 // spawn port (`io.c:5178`). DREAM's spawn/fd ports carry the
                 // program / command string in `Port::name`.
                 if !port.name.is_empty() {
-                    let _ = writeln!(
-                        info,
-                        "Port controls external process: {}",
-                        port.name
-                    );
+                    let _ = writeln!(info, "Port controls external process: {}", port.name);
                 }
                 let _ = writeln!(
                     info,
@@ -428,7 +432,7 @@ impl Scheduler {
             // The opaque `port_set_data/2` slot (`Port Data: %T`, `io.c:5192`).
             // `get_port_data` returns `undefined` for a live port with no data
             // set; OTP only prints the line when the data is not `undefined`.
-            if let Some(data) = table.get_port_data(id.id())
+            if let Ok(Some(data)) = table.get_port_data(&id)
                 && !matches!(data.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "undefined")
             {
                 let _ = writeln!(info, "Port Data: {data}");
@@ -520,15 +524,28 @@ mod tests {
     /// uses, so this proves the layer-clean read hatch is wired end to end.
     #[test]
     fn distribution_renders_connected_peer_entries() {
-        let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some("dream@host"));
+        let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let token = sched
+            .vm_identity_domain()
+            .begin_distribution_incarnation()
+            .expect("reserve distribution incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse("dream@host").expect("valid node name"),
+            0,
+        )
+        .expect("reserve wire identity");
+        sched
+            .vm_identity_domain()
+            .activate_distribution(&token, &mut reservation)
+            .expect("activate distribution");
         // Seed the daemon-pushed pool mirror into THIS scheduler's per-VM
         // registries (the break render reads via `connected_peers_snapshot_on`,
         // not the process-wide fallback), so the write and the read see the
         // same store.
         dreamvm_bif_erlang::lifecycle::update_node_pool_on(
             &sched.vm_registries(),
-            vec![("visible@host".to_owned(), 7)],
-            vec![("hidden@host".to_owned(), 42)],
+            vec![("visible@host".to_owned(), 7, 11)],
+            vec![("hidden@host".to_owned(), 42, 12)],
         );
         let out = sched.render_break_info(BreakInfoKind::Distribution);
 
@@ -616,13 +633,17 @@ mod tests {
 
         let mut sched = scheduler();
         let victim = sched.process_table_mut().spawn(SpawnOpts::default());
+        let victim_pid = sched
+            .process_table()
+            .resident_pid(&victim)
+            .expect("victim remains resident");
         assert!(
             sched.process_table().is_alive(&victim),
             "victim must start alive"
         );
 
         assert!(
-            sched.kill_process_from_break(&victim),
+            sched.kill_process_from_break(&victim_pid),
             "killing a live local process must report the signal was delivered"
         );
         // The queued signal is an untrappable Kill from the break menu.
@@ -643,8 +664,11 @@ mod tests {
         );
 
         // A pid that is not in the live table cannot be killed.
-        let ghost =
-            erly_symbols::Pid::new(sched.process_table().local_node().clone(), 999_999, 0, 0);
+        let ghost = sched
+            .process_table()
+            .identity_domain()
+            .mint_pid(999_999, 0)
+            .expect("valid absent local pid");
         assert!(
             !sched.kill_process_from_break(&ghost),
             "killing a pid absent from the live table must report false"
@@ -688,7 +712,11 @@ mod tests {
         let _guard = rt.enter();
         let mut sched = scheduler();
         // A fresh owner pid on the local node.
-        let owner = erly_symbols::Pid::new(sched.process_table().local_node().clone(), 7, 0, 0);
+        let owner = sched
+            .process_table()
+            .identity_domain()
+            .mint_pid(7, 0)
+            .expect("valid local port owner");
         let config = PortConfig {
             name: "/bin/cat".to_string(),
             program: "/bin/cat".to_string(),
@@ -718,6 +746,6 @@ mod tests {
         );
 
         // Close the port so the reader task tears down cleanly.
-        let _ = sched.port_table_mut().remove_port(port_id.id());
+        let _ = sched.port_table_mut().remove_port(&port_id);
     }
 }

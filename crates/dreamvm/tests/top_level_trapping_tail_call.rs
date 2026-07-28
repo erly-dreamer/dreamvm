@@ -98,7 +98,7 @@ impl AtomLowerer for TableLowerer<'_> {
 /// `run_one` loop's `resume_completed_traps` polls it and unparks the process,
 /// which then hits the top-level terminate one-shot. The drain budget tolerates
 /// the transient "all parked" window while the fsync future is in flight.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..200_000 {
         match sched.run_one() {

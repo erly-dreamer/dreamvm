@@ -7,7 +7,7 @@
 //! mailbox, dispatches each message through `handle_message`, and owns the
 //! resource wrapper whose closure runs `T::drop` deterministically on exit.
 //! [`spawn_rust_process`] admits a process to a `ProcessTable` and returns its
-//! canonical pid and host.
+//! VM-bound pid and host.
 //!
 //! Most application authors do not use this crate directly. The process and
 //! service APIs in `dreamvm-native` and the process homes in
@@ -36,7 +36,7 @@
 //! let atom_table = Arc::new(AtomTable::new(64));
 //! let mut table = ProcessTable::new(atom_table);
 //! let (pid, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table)?;
-//! table.send(&pid, Term::from(42_i64));
+//! table.send(&pid.to_erly(), Term::from(42_i64));
 //! let replies = host.drive(&mut table);
 //! assert_eq!(replies, vec![Term::from(42_i64)]);
 //! # Ok::<(), dreamvm_process::SpawnLimitError>(())

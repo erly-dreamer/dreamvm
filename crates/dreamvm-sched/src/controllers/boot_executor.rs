@@ -32,7 +32,7 @@ use dreamvm_etf::etf_to_dream;
 use dreamvm_nif::OwnedTerm;
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 use crate::{EntryPoint, InterpError, RunResult, Scheduler};
 
@@ -432,6 +432,9 @@ impl<'a> BootExecutor<'a> {
             },
             SpawnOpts::default(),
         );
+        driver_pid
+            .local_parts(scheduler.process_table().identity_domain())
+            .expect("boot driver must belong to this VM");
         if starts_application_controller {
             // Kernel processes started inline by the driver retain this pid as
             // their OTP parent identity even after the driver exits. Graceful
@@ -542,7 +545,7 @@ impl<'a> BootExecutor<'a> {
 /// to the `user` io server (OTP `-run`/`-s` boot-process GL parity); the `None`
 /// case keeps the GL self-fallback for the kernel-io bring-up boot that runs
 /// before `user` exists.
-fn resolve_user_io_server(scheduler: &Scheduler) -> Option<ErlPid> {
+fn resolve_user_io_server(scheduler: &Scheduler) -> Option<dreamvm_term::Pid> {
     let user_idx = scheduler.atom_table().intern("user").ok()?;
     match scheduler.process_table().whereis_name(&user_idx) {
         Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
@@ -820,7 +823,7 @@ fn park_idle(wait_ms: u64) -> u64 {
 /// wedged boot finite.
 fn drive_until_exit(
     scheduler: &mut Scheduler,
-    target: &ErlPid,
+    target: &dreamvm_term::Pid,
     budget: usize,
     mut idle_hook: Option<&mut BootIdleHook<'_>>,
     mut progress_hook: Option<&mut BootProgressHook<'_>>,
@@ -1052,15 +1055,14 @@ fn drive_until_exit(
                 // `Waiting` to `Runnable`. Charge the retry budget so a process
                 // that repeatedly parks without consuming its message cannot
                 // spin forever.
-                let stuck_waiters: Vec<ErlPid> = scheduler
+                let stuck_waiters: Vec<dreamvm_term::Pid> = scheduler
                     .process_table()
                     .iter_pids()
-                    .filter(|pid| {
-                        scheduler
-                            .process_table()
-                            .get(pid)
-                            .map(|p| p.wake_eligible() && !p.inbox.message_is_empty())
-                            .unwrap_or(false)
+                    .filter_map(|pid| {
+                        scheduler.process_table().get(&pid).and_then(|process| {
+                            (process.wake_eligible() && !process.inbox.message_is_empty())
+                                .then(|| process.pid.clone())
+                        })
                     })
                     .collect();
                 if !stuck_waiters.is_empty() {
@@ -1214,12 +1216,10 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_ir::{AtomLowerer, DreamModule, lower};
     use dreamvm_process::SpawnOpts;
     use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
-    use dreamvm_term::Pid as TermPid;
-
-    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
 
     use crate::EntryPoint;
 
@@ -1238,7 +1238,7 @@ mod tests {
 
     /// Register the embedded `user` I/O server before dispatching `-run` or
     /// `-s`. After this, `whereis(user)` resolves to a live pid.
-    fn bring_up_user_io(sched: &mut Scheduler) -> ErlPid {
+    fn bring_up_user_io(sched: &mut Scheduler) -> dreamvm_term::Pid {
         BootExecutor::new(sched)
             .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
             .expect("dreamvm_user_io:ensure_kernel_io must register user");
@@ -1294,9 +1294,7 @@ mod tests {
         BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
             .run(&apply_script("gltest_child_io", "go"))
-            .expect(
-                "boot-process child io:format must reach the user I/O server and return",
-            );
+            .expect("boot-process child io:format must reach the user I/O server and return");
 
         // The user io server must still be alive (the child's io_request was
         // answered by it, not stranded on a dead pid).
@@ -1631,8 +1629,10 @@ mod tests {
         let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"race_sock").expect("atom"));
         let (tx, rx) = channel();
         let reg = sched.socket_delivery_registry();
-        let owner = TermPid::new(target.clone());
-        let id = reg.register(owner.clone(), socket_term, SocketKind::Tcp);
+        let owner = target.clone();
+        let id = reg
+            .register(owner.clone(), socket_term, SocketKind::Tcp)
+            .expect("the socket registration fits the VM-local id space");
         reg.arm(id, ActiveMode::Once, owner, Some(rx));
 
         let feeder = std::thread::spawn(move || {
@@ -1641,13 +1641,7 @@ mod tests {
         });
 
         let start = Instant::now();
-        let outcome = drive_until_exit(
-            &mut sched,
-            &target,
-            DEFAULT_APPLY_SLOT_BUDGET,
-            None,
-            None,
-        );
+        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None, None);
         let elapsed = start.elapsed();
         feeder.join().expect("feeder thread");
 
@@ -1767,13 +1761,7 @@ mod tests {
         );
 
         // The boot pump must recover the stranded waiter rather than wedging.
-        let outcome = drive_until_exit(
-            &mut sched,
-            &target,
-            DEFAULT_APPLY_SLOT_BUDGET,
-            None,
-            None,
-        );
+        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None, None);
         match outcome {
             DriveOutcome::Returned(value) => match value.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {

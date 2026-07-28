@@ -15,9 +15,9 @@ use dreamvm_process::PidGenerator;
 use dreamvm_term::{OffHeapTerm, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
-    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
 };
-use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+use erly_symbols::{Atom, MonitorTarget, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::{DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SendDest, SubstrateError};
 
@@ -35,22 +35,38 @@ fn off(term: DreamTerm) -> OffHeapTerm {
     OffHeapTerm::detach(&term)
 }
 
-fn test_pid(id: u32) -> Pid {
-    Pid::new(atom(NODE), id, 0, 0)
+fn test_pid(id: u32) -> ErlPid {
+    ErlPid::new(atom(NODE), id, 0, 0)
 }
 
-fn test_ref(id: u32) -> Ref {
-    Ref::new(atom(NODE), 0, &[id, 0, 0]).expect("valid ref")
+fn test_ref(id: u32) -> ErlRef {
+    ErlRef::new(atom(NODE), 0, &[id, 0, 0]).expect("valid ref")
 }
 
 /// A substrate wired to a fresh channel; returns the Tx + the drain-side
 /// receiver so a test can assert on what was pushed.
 fn substrate() -> (DreamSubstrateTx, mpsc::Receiver<HostOp>) {
     let (tx, rx) = mpsc::channel();
-    let pid_gen = Arc::new(PidGenerator::new(atom(NODE)));
+    let pid_gen = Arc::new(PidGenerator::new());
     let atom_table = Arc::new(AtomTable::new(1024));
+    let identity_domain = dreamvm_term::VmIdentityDomain::new();
+    let incarnation = identity_domain
+        .begin_distribution_incarnation()
+        .expect("begin substrate test incarnation");
+    let mut reservation = dreamvm_term::NodeIdentityReservation::select(
+        erly_symbols::NodeName::parse(NODE).expect("valid test node"),
+        0,
+    );
+    identity_domain
+        .activate_distribution(&incarnation, &mut reservation)
+        .expect("activate substrate test identity");
+    drop(incarnation);
     (
-        DreamSubstrateTx::new(HostOpSender::without_wake(tx), pid_gen, atom_table),
+        DreamSubstrateTx::new(
+            HostOpSender::without_wake_in_domain(tx, identity_domain),
+            pid_gen,
+            atom_table,
+        ),
         rx,
     )
 }
@@ -80,8 +96,12 @@ fn reply_gen_call_mref_builds_two_tuple_with_bare_ref() {
         HostOp::Reply { from, to, msg } => (from, to, msg),
         other => panic!("expected HostOp::Reply, got {other:?}"),
     };
-    assert_eq!(from, test_pid(0), "reply retains the host sender pid");
-    assert_eq!(to, caller, "reply targets the caller pid");
+    assert_eq!(
+        from.to_erly(),
+        test_pid(0),
+        "reply retains the host sender pid"
+    );
+    assert_eq!(to.to_erly(), caller, "reply targets the caller pid");
 
     // {Mref, pong} -- match by reference; `Term` is `Drop`, so its `Repr`
     // cannot be moved out of (the canonical `match &term.0` destructure).
@@ -91,7 +111,7 @@ fn reply_gen_call_mref_builds_two_tuple_with_bare_ref() {
     };
     assert_eq!(elems.len(), 2, "reply is a 2-tuple");
     match elems[0].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), &mref, "first element is the bare Mref"),
+        ReprView::Ref(r) => assert_eq!(r.to_erly(), mref, "first element is the bare Mref"),
         other => panic!("expected a bare Ref tag, got {other:?}"),
     }
     assert!(
@@ -129,7 +149,7 @@ fn reply_gen_call_local_alias_routes_to_the_alias_ref() {
             msg,
             ..
         } => {
-            assert_eq!(alias_ref, mref, "routes to the local alias ref");
+            assert_eq!(alias_ref.to_erly(), mref, "routes to the local alias ref");
             msg
         }
         other => panic!("expected HostOp::Send to a LocalAliasRef, got {other:?}"),
@@ -153,7 +173,7 @@ fn reply_gen_call_local_alias_routes_to_the_alias_ref() {
         other => panic!("expected the 'alias' atom as cons head, got {other:?}"),
     }
     match tail.view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), &mref, "cons tail is the Mref"),
+        ReprView::Ref(r) => assert_eq!(r.to_erly(), mref, "cons tail is the Mref"),
         other => panic!("expected the Mref as cons tail, got {other:?}"),
     }
 
@@ -172,14 +192,26 @@ fn direct_reply_term_preserves_the_complete_multi_call_alias_tag() {
     let monitor = test_ref(100);
     let alias_tag = DreamTerm::cons(
         DreamTerm::atom(Atom::known("alias")),
-        DreamTerm::reference(dreamvm_term::Ref::new(alias.clone())),
+        DreamTerm::reference(
+            sub.identity_domain
+                .classify_ref(alias.clone(), None)
+                .expect("local alias identity"),
+        ),
     );
     let full_tag = DreamTerm::cons(
         alias_tag,
-        DreamTerm::reference(dreamvm_term::Ref::new(monitor)),
+        DreamTerm::reference(
+            sub.identity_domain
+                .classify_ref(monitor, None)
+                .expect("local monitor identity"),
+        ),
     );
     let from = DreamTerm::tuple2(
-        DreamTerm::pid(dreamvm_term::Pid::new(caller)),
+        DreamTerm::pid(
+            sub.identity_domain
+                .classify_pid(caller, None)
+                .expect("local caller identity"),
+        ),
         full_tag.clone(),
     );
     let reply_to =
@@ -194,7 +226,11 @@ fn direct_reply_term_preserves_the_complete_multi_call_alias_tag() {
             msg,
             ..
         } => {
-            assert_eq!(alias_ref, alias, "the nested alias is the reply target");
+            assert_eq!(
+                alias_ref.to_erly(),
+                alias,
+                "the nested alias is the reply target"
+            );
             msg
         }
         other => panic!("expected HostOp::Send to a LocalAliasRef, got {other:?}"),
@@ -211,14 +247,14 @@ fn direct_reply_term_preserves_the_complete_multi_call_alias_tag() {
 
 /// A pid on a different node -- a remote `'$gen_call'` caller (e.g. an OTP
 /// peer's `net_adm:ping` reaching the native `net_kernel` host over dist).
-fn remote_pid(id: u32) -> Pid {
-    Pid::new(atom("peer@host"), id, 0, 0)
+fn remote_pid(id: u32) -> ErlPid {
+    ErlPid::new(atom("peer@host"), id, 0, 0)
 }
 
 /// A ref minted on a different node -- the alias an OTP 24+ remote `gen:call`
 /// registers; `ref.node()` names the peer the reply dials.
-fn remote_ref(id: u32) -> Ref {
-    Ref::new(atom("peer@host"), 0, &[id, 0, 0]).expect("valid ref")
+fn remote_ref(id: u32) -> ErlRef {
+    ErlRef::new(atom("peer@host"), 0, &[id, 0, 0]).expect("valid ref")
 }
 
 #[test]
@@ -247,8 +283,8 @@ fn reply_gen_call_remote_alias_routes_over_dist_as_alias_send() {
             dest: SendDest::AliasRef { alias_ref },
             ..
         } => {
-            assert_eq!(alias_ref.node(), &atom("peer@host"));
-            assert_eq!(alias_ref, mref, "alias is the gen:call Mref");
+            assert_eq!(alias_ref.node_atom(), atom("peer@host"));
+            assert_eq!(alias_ref.to_erly(), mref, "alias is the gen:call Mref");
         }
         other => panic!("expected HostOp::Send AliasRef for a remote alias caller, got {other:?}"),
     }
@@ -275,11 +311,105 @@ fn reply_gen_call_remote_mref_routes_over_dist_as_remote_pid_send() {
             dest: SendDest::RemotePid(p),
             ..
         } => assert_eq!(
-            p, caller,
+            p.to_erly(),
+            caller,
             "remote-mref reply targets the caller pid over dist"
         ),
         other => panic!("expected HostOp::Send RemotePid for a remote mref caller, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// reply_spawn_request -- retained transport authority
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reply_spawn_request_consumes_the_retained_peer_exactly_once() {
+    let (mut sub, rx) = substrate();
+    let request_ref = remote_ref(140);
+    let requester = remote_pid(141);
+    let peer_node = NodeName::parse("carrier@host").expect("valid peer node");
+    sub.remember_spawn_request_peer(request_ref.clone(), peer_node.clone());
+
+    sub.reply_spawn_request(
+        &request_ref,
+        &requester,
+        SpawnResponse::Refused {
+            reason: atom("not_supported"),
+        },
+    )
+    .expect("first reply queues");
+
+    match rx.try_recv().expect("first reply publishes one effect") {
+        HostOp::SpawnReply {
+            peer_node: actual_peer,
+            request_ref: actual_ref,
+            requester: actual_requester,
+            ..
+        } => {
+            assert_eq!(actual_peer, peer_node);
+            assert_eq!(actual_ref.to_erly(), request_ref);
+            assert_eq!(actual_requester.to_erly(), requester);
+        }
+        other => panic!("expected HostOp::SpawnReply, got {other:?}"),
+    }
+
+    sub.reply_spawn_request(
+        &request_ref,
+        &requester,
+        SpawnResponse::Refused {
+            reason: atom("duplicate"),
+        },
+    )
+    .expect("duplicate reply is an infallible no-op");
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "a consumed request cannot publish a second spawn reply"
+    );
+}
+
+#[test]
+fn reply_spawn_request_for_unknown_ref_is_an_infallible_noop() {
+    let (mut sub, rx) = substrate();
+
+    sub.reply_spawn_request(
+        &remote_ref(142),
+        &remote_pid(143),
+        SpawnResponse::Refused {
+            reason: atom("unknown"),
+        },
+    )
+    .expect("unknown request is an infallible no-op");
+
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "an unknown request has no carrying-peer authority to publish"
+    );
+}
+
+#[test]
+fn reply_spawn_request_for_pruned_ref_is_an_infallible_noop() {
+    let (mut sub, rx) = substrate();
+    let request_ref = remote_ref(144);
+    sub.remember_spawn_request_peer(
+        request_ref.clone(),
+        NodeName::parse("disconnected@host").expect("valid peer node"),
+    );
+    sub.forget_spawn_request_peer(&request_ref);
+
+    sub.reply_spawn_request(
+        &request_ref,
+        &remote_pid(145),
+        SpawnResponse::Refused {
+            reason: atom("disconnected"),
+        },
+    )
+    .expect("pruned request is an infallible no-op");
+
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "a pruned request has no carrying-peer authority to publish"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -299,9 +429,87 @@ fn send_pushes_local_pid_dest() {
         HostOp::Send {
             dest: SendDest::LocalPid(p),
             ..
-        } => assert_eq!(p, target),
+        } => assert_eq!(p.to_erly(), target),
         other => panic!("expected HostOp::Send LocalPid, got {other:?}"),
     }
+}
+
+#[test]
+fn send_classifies_nested_etf_identities_against_the_substrate_vm() {
+    let (mut sub, rx) = substrate();
+    let domain = sub.identity_domain.clone();
+    let current_pid = test_pid(31);
+    let current_ref = test_ref(32);
+    let stale_pid = ErlPid::new(atom(NODE), 33, 0, 1);
+    let foreign_ref = ErlRef::new(atom("peer@host"), 2, &[34, 0, 0]).expect("valid foreign ref");
+    let message = EtfTerm::Tuple(vec![
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(current_pid),
+            EtfTerm::Reference(current_ref),
+        ]),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(stale_pid),
+            EtfTerm::Reference(foreign_ref),
+        ]),
+    ]);
+
+    sub.send(SendTarget::LocalPid(test_pid(3)), message)
+        .expect("send queues");
+    let msg = match rx.try_recv().expect("pushed") {
+        HostOp::Send { msg, .. } => msg,
+        other => panic!("expected HostOp::Send, got {other:?}"),
+    };
+    let ReprView::Tuple(groups) = msg.view() else {
+        panic!("expected outer tuple, got {:?}", msg.view());
+    };
+    let ReprView::Tuple(current) = groups[0].view() else {
+        panic!("expected current-identity tuple");
+    };
+    let ReprView::Pid(current_pid) = current[0].view() else {
+        panic!("expected current pid");
+    };
+    let ReprView::Ref(current_ref) = current[1].view() else {
+        panic!("expected current ref");
+    };
+    assert!(
+        current_pid.local_parts(&domain).is_some(),
+        "an exact-current pid nested in the ETF payload recovers VM-local provenance"
+    );
+    assert!(
+        current_ref.local_parts(&domain).is_some(),
+        "an exact-current ref nested in the ETF payload recovers VM-local provenance"
+    );
+
+    let ReprView::Tuple(external) = groups[1].view() else {
+        panic!("expected external-identity tuple");
+    };
+    let ReprView::Pid(stale_pid) = external[0].view() else {
+        panic!("expected stale pid");
+    };
+    let ReprView::Ref(foreign_ref) = external[1].view() else {
+        panic!("expected foreign ref");
+    };
+    assert!(
+        !stale_pid.is_internal(),
+        "a stale same-name pid remains external"
+    );
+    assert!(!foreign_ref.is_internal(), "a foreign ref remains external");
+}
+
+#[test]
+fn send_rejects_an_oversized_exact_current_identity_before_queueing() {
+    let (mut sub, rx) = substrate();
+    let oversized = EtfTerm::Pid(ErlPid::new(atom(NODE), 1 << 28, 0, 0));
+
+    let error = sub
+        .send(SendTarget::LocalPid(test_pid(3)), oversized)
+        .expect_err("an oversized exact-current pid must fail classification");
+
+    assert!(matches!(error, SubstrateError::TermConversion(_)));
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "conversion failure must not publish a partial host effect"
+    );
 }
 
 #[test]
@@ -325,7 +533,8 @@ fn send_carries_the_host_self_pid_as_from() {
     // the send is the only queued op.
     match rx.try_recv().expect("send pushed a HostOp") {
         HostOp::Send { from, .. } => assert_eq!(
-            from, self_pid,
+            from.to_erly(),
+            self_pid,
             "HostOp::Send must carry the host's own pid as the dist From"
         ),
         other => panic!("expected HostOp::Send, got {other:?}"),
@@ -345,8 +554,12 @@ fn exit_carries_the_host_self_pid_as_from() {
 
     match rx.try_recv().expect("exit pushed a HostOp") {
         HostOp::Exit { from, to, .. } => {
-            assert_eq!(from, self_pid, "exit signals retain their real sender");
-            assert_eq!(to, target);
+            assert_eq!(
+                from.to_erly(),
+                self_pid,
+                "exit signals retain their real sender"
+            );
+            assert_eq!(to.to_erly(), target);
         }
         other => panic!("expected HostOp::Exit, got {other:?}"),
     }
@@ -364,7 +577,7 @@ fn spawn_local_named_pushes_register_and_resolves_via_whereis() {
     match rx.try_recv().expect("pushed") {
         HostOp::Register { name: n, pid: p } => {
             assert_eq!(n, name);
-            assert_eq!(p, pid);
+            assert_eq!(p.to_erly(), pid);
         }
         other => panic!("expected HostOp::Register, got {other:?}"),
     }
@@ -381,8 +594,25 @@ fn register_then_unregister_updates_snapshot_and_channel() {
     let pid = test_pid(11);
 
     sub.register(name.clone(), pid.clone()).expect("register");
+    let retained = sub
+        .own_names
+        .lock()
+        .expect("own_names mutex poisoned")
+        .get(&name)
+        .cloned()
+        .expect("registered name retains its pid");
+    assert!(
+        retained.local_parts(&sub.identity_domain).is_some(),
+        "the private snapshot retains VM authority until the erly whereis boundary"
+    );
     assert_eq!(sub.whereis(&name), Some(pid.clone()));
-    assert!(matches!(rx.try_recv(), Ok(HostOp::Register { .. })));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HostOp::Register {
+            pid: registered,
+            ..
+        }) if registered == retained
+    ));
 
     sub.unregister(name.clone()).expect("unregister");
     assert_eq!(sub.whereis(&name), None);
@@ -406,10 +636,11 @@ fn monitor_mints_ref_and_queues_bookkeeping() {
             deferred: false,
             ack: None,
         } => {
-            assert_eq!(f, from);
-            assert_eq!(t, target);
+            assert_eq!(f.to_erly(), from);
+            assert_eq!(t.to_erly(), target);
             assert_eq!(
-                r, ref_,
+                r.to_erly(),
+                ref_,
                 "the queued ref matches the one returned to the host"
             );
         }
@@ -431,8 +662,8 @@ fn link_flattens_target_to_pid() {
             deferred: false,
             ack: None,
         } => {
-            assert_eq!(f, from);
-            assert_eq!(t, to);
+            assert_eq!(f.to_erly(), from);
+            assert_eq!(t.to_erly(), to);
         }
         other => panic!("expected HostOp::Link, got {other:?}"),
     }
@@ -451,7 +682,7 @@ fn terminate_local_drops_name_and_queues_teardown() {
     assert_eq!(sub.whereis(&name), None, "name dropped from snapshot");
     match rx.try_recv().expect("pushed") {
         HostOp::TerminateLocal { pid: p, reason } => {
-            assert_eq!(p, pid);
+            assert_eq!(p.to_erly(), pid);
             assert_eq!(
                 reason, None,
                 "the trait-driven terminate_local is an orderly Normal teardown"
@@ -493,7 +724,7 @@ fn local_pid_and_ref_are_unique_and_node_scoped() {
 fn is_local_pid_compares_node_and_creation() {
     let (sub, _rx) = substrate();
     assert!(sub.is_local_pid(&test_pid(1)), "same-node pid is local");
-    let remote = Pid::new(atom("other@host"), 1, 0, 0);
+    let remote = ErlPid::new(atom("other@host"), 1, 0, 0);
     assert!(
         !sub.is_local_pid(&remote),
         "different-node pid is not local"
@@ -501,7 +732,7 @@ fn is_local_pid_compares_node_and_creation() {
     // Same node name but a different creation: a stale pid from a prior
     // incarnation. OTP keys node identity on `(sysname, creation)`, so this is
     // not local even though the node atom matches.
-    let stale = Pid::new(atom(NODE), 1, 0, 1);
+    let stale = ErlPid::new(atom(NODE), 1, 0, 1);
     assert!(
         !sub.is_local_pid(&stale),
         "same-node pid with a different creation is a prior incarnation, not local"
@@ -513,7 +744,7 @@ fn is_process_alive_reports_remote_as_live() {
     // The owning node is authoritative for a remote pid (global:where/1
     // contract): the substrate does not claim a remote process is dead.
     let (sub, _rx) = substrate();
-    let remote = Pid::new(atom("other@host"), 1, 0, 0);
+    let remote = ErlPid::new(atom("other@host"), 1, 0, 0);
     assert!(sub.is_process_alive(&remote));
 }
 
@@ -525,9 +756,10 @@ fn is_process_alive_reports_remote_as_live() {
 fn host_op_variants_are_clone_and_eq() {
     // The scheduler consumes these by value. Keep the enum cloneable and
     // comparable so its routing contract remains easy to test.
+    let domain = dreamvm_term::VmIdentityDomain::new();
     let reply = HostOp::Reply {
-        from: test_pid(2),
-        to: test_pid(1),
+        from: domain.mint_pid(2, 0).expect("valid local sender"),
+        to: domain.mint_pid(1, 0).expect("valid local recipient"),
         msg: off(DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(
             atom("ok"),
             0,
@@ -537,7 +769,7 @@ fn host_op_variants_are_clone_and_eq() {
     assert_eq!(reply.clone(), reply);
 
     let send = HostOp::Send {
-        from: test_pid(5),
+        from: domain.mint_pid(5, 0).expect("valid local sender"),
         dest: SendDest::RemoteName {
             node: erly_symbols::NodeName::parse("n@h").expect("valid node name"),
             name: atom("svc"),

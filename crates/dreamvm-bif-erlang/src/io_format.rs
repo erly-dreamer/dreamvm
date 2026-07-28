@@ -28,7 +28,7 @@ use dreamvm_process::ProcessTable;
 use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::{PrintableRange, format_with_printable_range};
-use erly_symbols::{NodeName, Pid as ErlPid};
+use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -63,7 +63,7 @@ enum Device {
     /// `{io_request, From, ReplyAs, {put_chars, unicode, Chars}}` message.
     /// For local GLs: ReplyAs is a fresh ref; the BIF traps on
     /// `{io_reply, ReplyAs, _}`. For remote GLs: fire-and-forget (no trap).
-    IoServer(ErlPid),
+    IoServer(Pid),
     /// A `{file_descriptor, prim_file, <Resource>}` fd tuple opened via
     /// `prim_file:open/2`. Formatted output is written directly to the
     /// underlying `std::fs::File` via `dreamvm_bif_file::write_prim_file_fd`,
@@ -123,6 +123,11 @@ fn classify_device(device: &Term) -> Device {
     Device::Stdout
 }
 
+fn local_pid_key(pid: &Pid, table: &ProcessTable) -> Option<Pid> {
+    pid.local_parts(table.identity_domain())?;
+    Some(pid.clone())
+}
+
 /// Resolve the output device for `io:format/1,2` (and the `standard_io`
 /// alias in `io:format/3`).
 ///
@@ -130,13 +135,15 @@ fn classify_device(device: &Term) -> Device {
 /// If the caller has a non-self group leader, route to it; otherwise
 /// fast-path to stdout.
 fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
-    let caller_erl = caller.inner();
-    let gl = table.get(caller_erl).and_then(|p| p.group_leader.clone());
+    let Some(caller_key) = local_pid_key(caller, table) else {
+        return Device::Stdout;
+    };
+    let gl = table.get(&caller_key).and_then(|p| p.group_leader.clone());
     match gl {
         // No explicit GL => self is the GL => fast-path stdout.
         None => Device::Stdout,
         // GL == self => fast-path stdout.
-        Some(ref gl_pid) if gl_pid == caller_erl => Device::Stdout,
+        Some(ref gl_pid) if gl_pid == caller => Device::Stdout,
         // Explicit GL is a different process => route to it.
         Some(gl_pid) => Device::IoServer(gl_pid),
     }
@@ -160,21 +167,24 @@ fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
 /// per-process store fast-path then applies, preserving the no-TTY
 /// `getopts`-after-`setopts` round-trip).
 fn gl_io_server_target(caller: &Pid, table: &ProcessTable) -> Option<Term> {
-    let caller_erl = caller.inner();
-    let gl = table.get(caller_erl).and_then(|p| p.group_leader.clone())?;
+    let caller_key = local_pid_key(caller, table)?;
+    let gl = table
+        .get(&caller_key)
+        .and_then(|p| p.group_leader.clone())?;
     // GL == self => no real io_server; use the per-process store.
-    if &gl == caller_erl {
+    if &gl == caller {
         return None;
     }
     // Only forward to a live local process. A remote / dead GL falls back to
     // the per-process store (matching the dead-io_server handling elsewhere).
-    if !table.is_local_node(gl.node()) {
+    let gl_key = local_pid_key(&gl, table)?;
+    if !table.is_local_node(&gl_key.node_atom()) {
         return None;
     }
     if !table.is_alive(&gl) {
         return None;
     }
-    Some(Term::pid(Pid::new(gl)))
+    Some(Term::pid(gl))
 }
 
 /// Resolve the device for `io:format/3`.
@@ -212,21 +222,16 @@ fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Devic
 /// `execute_request(Pid, ...) when Pid =:= self()` refuses an io_request-to-self.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `request(Name, Request) when is_atom(Name)`.
-fn registered_format_io_server(
-    device: &Term,
-    caller: &Pid,
-    table: &ProcessTable,
-) -> Option<ErlPid> {
+fn registered_format_io_server(device: &Term, caller: &Pid, table: &ProcessTable) -> Option<Pid> {
+    local_pid_key(caller, table)?;
     let ReprView::Atom(a) = device.view() else {
         return None;
     };
     match a.atom().as_str() {
         "standard_io" | "standard_error" | "dreamvm_host_stdout" | "dreamvm_host_stderr" => None,
         _ => match table.whereis_name(a) {
-            Some(dreamvm_process::RegName::Pid(p))
-                if table.is_local_node(p.node()) && table.is_alive(&p) && &p != caller.inner() =>
-            {
-                Some(p)
+            Some(dreamvm_process::RegName::Pid(p)) if table.is_alive(&p) && p != *caller => {
+                table.resident_pid(&p)
             }
             _ => None,
         },
@@ -248,6 +253,7 @@ fn registered_format_io_server(
 /// prim_file, _}` fd tuple, or a non-registered device that has no server to
 /// down-code through).
 fn resolve_put_chars_device(device: &Term, caller: &Pid, table: &ProcessTable) -> Device {
+    let caller_key = local_pid_key(caller, table);
     if let ReprView::Atom(a) = device.view() {
         // `standard_io` is OTP's alias for `group_leader()`.
         if a.atom().as_str() == "standard_io" {
@@ -258,14 +264,16 @@ fn resolve_put_chars_device(device: &Term, caller: &Pid, table: &ProcessTable) -
         // live local process so it applies its device encoding. A remote /
         // dead / unregistered name falls through to the raw classification.
         if let Some(dreamvm_process::RegName::Pid(p)) = table.whereis_name(a)
-            && table.is_local_node(p.node())
             && table.is_alive(&p)
             // OTP's `execute_request(Pid, ...) when Pid =:= self()` refuses to
             // send an io_request to self (`{ErrorTag, calling_self}`). An
             // io_server resolving its OWN registered name must not message
             // itself; fall through to the raw host write of its already-encoded
             // bytes instead.
-            && &p != caller.inner()
+            && caller_key
+                .as_ref()
+                .is_some_and(|caller| p != *caller)
+            && let Some(p) = table.resident_pid(&p)
         {
             return Device::IoServer(p);
         }
@@ -517,8 +525,11 @@ fn stdio_default_encoding_atom() -> Term {
 /// ([`stdio_default_encoding`]) -- `unicode` under a valid installed UTF-8
 /// locale, `latin1` otherwise -- matching OTP's standard_io default.
 fn caller_output_encoding(caller: &Pid, table: &ProcessTable) -> OutputEncoding {
+    let Some(caller_key) = local_pid_key(caller, table) else {
+        return stdio_default_encoding();
+    };
     let enc = table
-        .get(caller.inner())
+        .get(&caller_key)
         .and_then(|p| p.rare_opt())
         .and_then(|r| r.io_opts.get(&atom_index("encoding")).cloned());
     match enc.as_ref().map(|t| t.view()) {
@@ -573,7 +584,7 @@ fn format_and_write(
             // only produced by resolve_gl_device which requires a table).
             return Ok(NativeOutcome::Return(atom_ok()));
         };
-        let gl_term = Term::pid(Pid::new(gl_pid));
+        let gl_term = Term::pid(gl_pid);
         return format_to_io_pid(caller, &gl_term, func, format, args, table);
     }
 
@@ -784,7 +795,7 @@ fn conv_reason_exception(reason: &Term) -> Exception {
 // fresh_reply_ref -- generate a unique ref for io_request ReplyAs tagging
 // ---------------------------------------------------------------------------
 
-/// Generate a fresh `erly_symbols::Ref` + the corresponding `Term` for use
+/// Generate a fresh DREAM reference + the corresponding `Term` for use
 /// as the `ReplyAs` field in an `io_request` envelope.
 ///
 /// Uses the same global ref-counter as `erlang:make_ref/0` so io_request
@@ -792,13 +803,15 @@ fn conv_reason_exception(reason: &Term) -> Exception {
 ///
 /// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- `MRef =
 /// make_ref()` then `{io_request, self(), MRef, Request}`.
-fn fresh_reply_ref(table: &ProcessTable) -> (erly_symbols::Ref, Term) {
+fn fresh_reply_ref(table: &ProcessTable) -> (DreamRef, Term) {
     let counter = dreamvm_term::next_ref_counter();
     let ids = dreamvm_term::ref_counter_words(counter);
-    let node = table.local_node().clone();
-    let erl_ref = erly_symbols::Ref::new(node, 0, &ids).expect("3-word ref is always valid");
-    let term = Term::reference(DreamRef::new(erl_ref.clone()));
-    (erl_ref, term)
+    let reference = table
+        .identity_domain()
+        .mint_ref(ids)
+        .expect("3-word ref is always valid");
+    let term = Term::reference(reference.clone());
+    (reference, term)
 }
 
 // ---------------------------------------------------------------------------
@@ -839,6 +852,9 @@ fn deliver_io_request_to_local_pid(
     msg: Term,
     table: &mut ProcessTable,
 ) -> bool {
+    let Some(caller_key) = local_pid_key(caller, table) else {
+        return false;
+    };
     // Cross-scheduler routing (a local-node io-server owned by a sibling) is
     // handled INSIDE `deliver_send` -> `deliver_send_prio` -> the
     // `deliver_to_local_pid_routed` seam, which ships the request onto the home
@@ -849,7 +865,7 @@ fn deliver_io_request_to_local_pid(
     // `deliver_send` seam closes it. At N=1 this is the direct local delivery it
     // always was.
     table
-        .deliver_send(caller.inner(), io_pid_term, &msg, true)
+        .deliver_send(&caller_key, io_pid_term, &msg, true)
         .ok()
         .flatten()
         .is_some()
@@ -885,8 +901,9 @@ fn send_io_request_to_pid(
     let ReprView::Pid(io_pid) = io_pid_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
-    let io_erl_pid = io_pid.inner().clone();
-    let is_local = table.is_local_node(io_pid.inner().node());
+    let io_erl_pid = io_pid.to_erly();
+    let is_local = io_pid.local_parts(table.identity_domain()).is_some();
+    let caller_key = local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
 
     let (erl_ref, reply_as_term) = fresh_reply_ref(table);
     let from_term = Term::pid(caller.clone());
@@ -911,7 +928,7 @@ fn send_io_request_to_pid(
         // reachable via a crafted binary_to_term) can never reply, so degrade to
         // the prior fire-and-forget `ok` rather than trap the caller forever.
         if !crate::lifecycle::is_alive_override() {
-            let _ = table.deliver_send(caller.inner(), io_pid_term, &msg, true);
+            let _ = table.deliver_send(&caller_key, io_pid_term, &msg, true);
             return undelivered_io_request(mode);
         }
 
@@ -919,14 +936,14 @@ fn send_io_request_to_pid(
         // PendingDistSend and returns `Ok(None)` ("queued", NOT "dead"), so unlike
         // the local branch there is no delivery gate -- a dropped connection
         // surfaces as the monitor DOWN below, not as a failed send.
-        let _ = table.deliver_send(caller.inner(), io_pid_term, &msg, true);
+        let _ = table.deliver_send(&caller_key, io_pid_term, &msg, true);
 
         // Register the reply slot keyed by ref. The inbound dist `{io_reply,Ref,_}`
         // rides `deliver_external_with_token -> send_with_token`, which fills this
         // slot and short-circuits the mailbox (the same intercept as the local
         // path).
         let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
-        if let Some(proc) = table.get_mut(caller.inner()) {
+        if let Some(proc) = table.get_mut(&caller_key) {
             proc.rare_mut()
                 .io_reply_waiters
                 .insert(erl_ref.clone(), Arc::clone(&slot));
@@ -940,21 +957,18 @@ fn send_io_request_to_pid(
         // unreachable peer yields an immediate `noconnection` DOWN per
         // PendingDistMonitor's contract) and record `monitors_out[ref]` so the F11
         // `still_subscribed` gate passes and the io_reply demonitor resolves.
+        NodeName::parse(io_erl_pid.node().as_str()).map_err(|_| Exception::badarg_no_interner())?;
         table
             .pending_dist_monitors
             .push(dreamvm_process::PendingDistMonitor {
-                target_node: NodeName::parse(io_erl_pid.node().as_str())
-                    .map_err(|_| Exception::badarg_no_interner())?,
-                watcher: caller.inner().clone(),
-                target: io_erl_pid.clone(),
+                watcher: caller.clone(),
+                target: dreamvm_process::DistMonitorTarget::Pid(io_pid.clone()),
                 ref_: erl_ref.clone(),
-                // Remote-PID monitor: no registered name on the wire.
-                watched_name: None,
             });
-        if let Some(proc) = table.get_mut(caller.inner()) {
+        if let Some(proc) = table.get_mut(&caller_key) {
             proc.rare_mut()
                 .monitors_out
-                .insert(erl_ref.clone(), io_erl_pid.clone());
+                .insert(erl_ref.clone(), io_pid.clone());
         }
 
         let fut: Pin<
@@ -978,12 +992,12 @@ fn send_io_request_to_pid(
 
     // Register reply slot keyed by ref; monitor the io_pid for early death.
     let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
-    if let Some(proc) = table.get_mut(caller.inner()) {
+    if let Some(proc) = table.get_mut(&caller_key) {
         proc.rare_mut()
             .io_reply_waiters
             .insert(erl_ref.clone(), Arc::clone(&slot));
     }
-    table.monitor(caller.inner(), &io_erl_pid, erl_ref);
+    table.monitor(caller, io_pid, erl_ref);
 
     let fut: Pin<Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>> =
         match mode {
@@ -1213,7 +1227,7 @@ pub fn bif_io_format_3(
     // relays the io_request to its parent group leader, so under `rebar3 ct` the
     // `ct_error_notify` separator block reaches `ct.latest.log`, not stdout (#175a).
     if let Some(server) = registered_format_io_server(&device, caller, table) {
-        let server_term = Term::pid(Pid::new(server));
+        let server_term = Term::pid(server);
         return format_to_io_pid(caller, &server_term, "format", &format, &args, table);
     }
     let dev = classify_device_3(&device, caller, table);
@@ -1301,7 +1315,7 @@ pub fn bif_io_fwrite_3(
     }
     // Registered io_server name -> whereis -> pid path (see bif_io_format_3).
     if let Some(server) = registered_format_io_server(&device, caller, table) {
-        let server_term = Term::pid(Pid::new(server));
+        let server_term = Term::pid(server);
         return format_to_io_pid(caller, &server_term, "fwrite", &format, &args, table);
     }
     let dev = classify_device_3(&device, caller, table);
@@ -1410,7 +1424,7 @@ pub fn bif_io_put_chars_1(
 ) -> Result<NativeOutcome, Exception> {
     match resolve_gl_device(caller, table) {
         Device::IoServer(gl_pid) => {
-            let gl_term = Term::pid(Pid::new(gl_pid));
+            let gl_term = Term::pid(gl_pid);
             put_chars_to_io_pid(caller, &gl_term, &chars, table)
         }
         device => put_chars_to(device, &chars).map(NativeOutcome::Return),
@@ -1472,7 +1486,7 @@ pub fn bif_io_put_chars_2(
         // forward through the io_protocol so the server applies its device
         // encoding (the latin1 down-coding the raw fast path skips).
         Device::IoServer(server_pid) => {
-            let server_term = Term::pid(Pid::new(server_pid));
+            let server_term = Term::pid(server_pid);
             put_chars_to_io_pid(caller, &server_term, &chars, table)
         }
         device => put_chars_to(device, &chars).map(NativeOutcome::Return),
@@ -1700,7 +1714,8 @@ fn forward_getopts_to_gl_or_store(
 /// the OTP behaviour where an io_request to a dead process is dropped).
 fn apply_setopts(caller: &Pid, opts: &Term, table: &mut ProcessTable) -> Result<Term, Exception> {
     let parsed = parse_setopts_list(opts).ok_or_else(Exception::badarg_no_interner)?;
-    if let Some(proc) = table.get_mut(caller.inner()) {
+    let caller_key = local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
+    if let Some(proc) = table.get_mut(&caller_key) {
         let io_opts = &mut proc.rare_mut().io_opts;
         for (key, value) in parsed {
             io_opts.insert(key, value);
@@ -1762,8 +1777,10 @@ fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
 /// Build the `io:getopts` reply list -- per-process stored values overriding
 /// the OTP-faithful defaults.
 fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
-    let stored = table
-        .get(caller.inner())
+    let caller_key = local_pid_key(caller, table);
+    let stored = caller_key
+        .as_ref()
+        .and_then(|caller| table.get(caller))
         .and_then(|p| p.rare_opt())
         .map(|r| r.io_opts.clone())
         .unwrap_or_default();
@@ -1883,9 +1900,10 @@ fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
             // whereis. A live process forwards; an unregistered name is an
             // error, matching OTP's request/3 -> whereis/1 -> {error, arguments}.
             _ => match table.whereis_name(a) {
-                Some(dreamvm_process::RegName::Pid(p)) => {
-                    IoDeviceTarget::Pid(Term::pid(Pid::new(p)))
-                }
+                Some(dreamvm_process::RegName::Pid(p)) => table
+                    .resident_pid(&p)
+                    .map(Term::pid)
+                    .map_or(IoDeviceTarget::Unknown, IoDeviceTarget::Pid),
                 _ => IoDeviceTarget::Unknown,
             },
         },
@@ -1982,7 +2000,7 @@ fn send_input_request(
             Ok(NativeOutcome::Return(term_atom("eof")))
         }
         Device::IoServer(gl_pid) => {
-            let is_local_gl = table.is_local_node(gl_pid.node());
+            let is_local_gl = gl_pid.local_parts(table.identity_domain()).is_some();
 
             if !is_local_gl {
                 // Remote GL: ROUTE the input io_request to the remote group
@@ -2009,7 +2027,7 @@ fn send_input_request(
                 if !crate::lifecycle::is_alive_override() {
                     return Ok(NativeOutcome::Return(term_atom("eof")));
                 }
-                let gl_term = Term::pid(Pid::new(gl_pid));
+                let gl_term = Term::pid(gl_pid);
                 return send_io_request_to_pid(
                     caller,
                     &gl_term,
@@ -2030,7 +2048,7 @@ fn send_input_request(
                 request_inner,
             ]);
 
-            let gl_term = Term::pid(Pid::new(gl_pid));
+            let gl_term = Term::pid(gl_pid);
             let delivered = deliver_io_request_to_local_pid(caller, &gl_term, msg, table);
 
             if !delivered {
@@ -2042,10 +2060,12 @@ fn send_input_request(
 
             // Register the reply-slot.
             let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
-            if let Some(proc) = table.get_mut(caller.inner()) {
+            let caller_key =
+                local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
+            if let Some(proc) = table.get_mut(&caller_key) {
                 proc.rare_mut()
                     .io_reply_waiters
-                    .insert(erl_ref, Arc::clone(&slot));
+                    .insert(erl_ref.clone(), Arc::clone(&slot));
             }
 
             let fut: Pin<
@@ -2075,7 +2095,7 @@ fn send_input_request_to_device(
     request_inner: Term,
 ) -> Result<NativeOutcome, Exception> {
     if let ReprView::Pid(device_pid) = device.view() {
-        let is_local = table.is_local_node(device_pid.inner().node());
+        let is_local = device_pid.local_parts(table.identity_domain()).is_some();
         if !is_local {
             // Remote device: distributed I/O is deferred; degrade to eof.
             return Ok(NativeOutcome::Return(term_atom("eof")));
@@ -2099,10 +2119,11 @@ fn send_input_request_to_device(
         }
 
         let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
-        if let Some(proc) = table.get_mut(caller.inner()) {
+        let caller_key = local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
+        if let Some(proc) = table.get_mut(&caller_key) {
             proc.rare_mut()
                 .io_reply_waiters
-                .insert(erl_ref, Arc::clone(&slot));
+                .insert(erl_ref.clone(), Arc::clone(&slot));
         }
         let fut: Pin<
             Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
@@ -2273,17 +2294,17 @@ fn request_geometry(
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
     let target = match device.view() {
-        ReprView::Pid(pid) if pid.inner() != caller.inner() => Some(device.clone()),
+        ReprView::Pid(pid) if pid != caller => Some(device.clone()),
         ReprView::Pid(_) => None,
         ReprView::Atom(atom) if atom.atom().as_str() == "standard_io" => {
             match resolve_gl_device(caller, table) {
-                Device::IoServer(pid) if &pid != caller.inner() => Some(Term::pid(Pid::new(pid))),
+                Device::IoServer(pid) if &pid != caller => Some(Term::pid(pid)),
                 _ => None,
             }
         }
         ReprView::Atom(atom) => match table.whereis_name(atom) {
-            Some(dreamvm_process::RegName::Pid(pid)) if &pid != caller.inner() => {
-                Some(Term::pid(Pid::new(pid)))
+            Some(dreamvm_process::RegName::Pid(pid)) if pid != *caller => {
+                table.resident_pid(&pid).map(Term::pid)
             }
             _ => None,
         },
@@ -3038,7 +3059,9 @@ mod phase4_iter_tests {
     fn make_table_with_caller() -> (ProcessTable, Pid) {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl);
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
         (table, caller)
     }
 
@@ -3232,11 +3255,16 @@ mod phase4_iter_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let server_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let server = table
+            .resident_pid(&server_erl)
+            .expect("spawned server belongs to this process table");
 
         let NativeOutcome::Trap(mut future) = bif_io_setopts_2_inner(
             &caller,
-            Term::pid(Pid::new(server_erl.clone())),
+            Term::pid(server),
             elist(vec![atom("binary")]),
             &mut table,
         )
@@ -3387,8 +3415,13 @@ mod phase4_iter_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        table.get_mut(&caller_erl).unwrap().group_leader = Some(gl_erl.clone());
-        let caller = Pid::new(caller_erl.clone());
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
+        table.get_mut(&caller_erl).unwrap().group_leader = Some(gl);
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
 
         let NativeOutcome::Trap(mut future) =
             bif_io_columns_0_inner(&caller, &mut table).expect("geometry request")
@@ -3474,14 +3507,16 @@ mod gl_routing_tests {
     fn make_table_with_caller() -> (ProcessTable, Pid) {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl);
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
         (table, caller)
     }
 
     /// Snapshot all messages in a process's mailbox without consuming them.
     fn peek_mailbox(table: &ProcessTable, pid: &Pid) -> Vec<Term> {
         table
-            .get(pid.inner())
+            .get(pid)
             .map(|p| p.inbox.peek_all())
             .unwrap_or_default()
     }
@@ -3524,13 +3559,17 @@ mod gl_routing_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
-        let gl = Pid::new(gl_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         // Set the GL on the caller.
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl.clone());
         }
 
         let r = bif_io_format_1_inner(&caller, estr("hi"), &mut table).unwrap();
@@ -3582,12 +3621,16 @@ mod gl_routing_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
-        let gl = Pid::new(gl_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl.clone());
         }
 
         let r = bif_io_format_2_inner(
@@ -3636,12 +3679,16 @@ mod gl_routing_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
-        let gl = Pid::new(gl_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl.clone());
         }
 
         let r = bif_io_format_3_inner(
@@ -3681,17 +3728,22 @@ mod gl_routing_tests {
     fn format_1_dead_gl_raises_terminated() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
 
         // Spawn a GL, record its ErlPid, then immediately exit it so it is
         // gone from the table (ProcessTable::send returns false silently).
         let gl_erl = table.spawn(SpawnOpts::default());
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
         use dreamvm_process::ExitReason;
         table.exit_process(&gl_erl, ExitReason::Normal);
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         let error = bif_io_format_1_inner(&caller, estr("lost"), &mut table)
@@ -3711,16 +3763,19 @@ mod gl_routing_tests {
         // whether it is local or remote; the distribution layer routes it.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
 
         // Craft a GL pid on a different node.  Its node atom differs from
         // the local "nonode@nohost" so deliver_send classifies it as remote.
         let remote_node: erly_symbols::Atom = "peer@remotehost".parse().unwrap();
         let gl_erl = erly_symbols::Pid::new(remote_node, 42, 0, 1);
+        let gl = Pid::external(gl_erl);
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl.clone());
         }
 
         let error = bif_io_format_1_inner(&caller, estr("hello"), &mut table)
@@ -3738,7 +3793,7 @@ mod gl_routing_tests {
         // Target must be the remote GL pid.
         match &pending[0].target {
             dreamvm_process::DistSendTarget::Pid(p) => {
-                assert_eq!(p, &gl_erl, "pending dist send must target the GL pid");
+                assert_eq!(p, &gl, "pending dist send must target the GL pid");
             }
             other => panic!("expected Pid dist target, got {other:?}"),
         }
@@ -3798,12 +3853,16 @@ mod gl_routing_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
-        let _gl = Pid::new(gl_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         // BIF call: returns Trap.
@@ -3973,15 +4032,18 @@ mod gl_routing_tests {
     fn f10_remote_gl_reply_as_is_a_fresh_ref_not_caller_pid() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
 
         // GL on a remote node so deliver_send routes it as dist.
         let remote_node: erly_symbols::Atom = "peer@remotehost".parse().unwrap();
         let gl_erl = erly_symbols::Pid::new(remote_node, 77, 0, 1);
+        let gl = Pid::external(gl_erl.clone());
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         let _ = bif_io_format_1_inner(&caller, estr("msg"), &mut table);
@@ -4030,11 +4092,16 @@ mod gl_routing_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         // BIF call: local live GL -> returns Trap.
@@ -4136,11 +4203,16 @@ mod gl_routing_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         // BIF call: local live GL -> Trap. This registers a reply slot AND a
@@ -4239,7 +4311,9 @@ mod get_line_get_chars_tests {
     fn make_table_with_caller() -> (ProcessTable, Pid) {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl);
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
         (table, caller)
     }
 
@@ -4248,11 +4322,7 @@ mod get_line_get_chars_tests {
     /// Extracts the ReplyAs ref from the io_request in `target`'s mailbox,
     /// then delivers `{io_reply, ReplyAs, eof}` to `caller` via
     /// `send_with_token`. Returns `true` if the io_request was found.
-    fn simulate_eof_reply(
-        table: &mut ProcessTable,
-        target: &erly_symbols::Pid,
-        caller: &erly_symbols::Pid,
-    ) -> bool {
+    fn simulate_eof_reply(table: &mut ProcessTable, target: &Pid, caller: &Pid) -> bool {
         let msgs = table
             .get(target)
             .map(|p| p.inbox.peek_all())
@@ -4348,11 +4418,16 @@ mod get_line_get_chars_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         let r = bif_io_get_line_1_inner(&caller, atom("prompt>"), &mut table).unwrap();
@@ -4405,11 +4480,16 @@ mod get_line_get_chars_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         let r = bif_io_get_line_1_inner(&caller, atom(">"), &mut table).unwrap();
@@ -4447,11 +4527,16 @@ mod get_line_get_chars_tests {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
+        let gl = table
+            .resident_pid(&gl_erl)
+            .expect("spawned group leader belongs to this process table");
 
         {
             let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
+            proc.group_leader = Some(gl);
         }
 
         let r = bif_io_get_chars_2_inner(&caller, atom("read:"), Term::int(8), &mut table).unwrap();
@@ -4528,7 +4613,9 @@ mod prim_file_fd_routing_tests {
     fn make_table_with_caller() -> (ProcessTable, Pid) {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl);
+        let caller = table
+            .resident_pid(&caller_erl)
+            .expect("spawned caller belongs to this process table");
         (table, caller)
     }
 
@@ -4743,14 +4830,20 @@ mod pid_device_routing_tests {
     /// io_request to it lands there.
     fn make_table_caller_and_device() -> (ProcessTable, Pid, Pid) {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller = Pid::new(table.spawn(SpawnOpts::default()));
-        let device = Pid::new(table.spawn(SpawnOpts::default()));
+        let caller_key = table.spawn(SpawnOpts::default());
+        let caller = table
+            .resident_pid(&caller_key)
+            .expect("spawned caller belongs to this process table");
+        let device_key = table.spawn(SpawnOpts::default());
+        let device = table
+            .resident_pid(&device_key)
+            .expect("spawned device belongs to this process table");
         (table, caller, device)
     }
 
     /// Drain the device's single mailbox message.
     fn take_device_msg(table: &mut ProcessTable, device: &Pid) -> Term {
-        let proc = table.get_mut(device.inner()).expect("device alive");
+        let proc = table.get_mut(device).expect("device alive");
         match proc.inbox.try_receive(|_| true) {
             RecvResult::Consumed(msg) => msg,
             other => panic!("device mailbox must hold one io_request, got {other:?}"),
@@ -4770,7 +4863,9 @@ mod pid_device_routing_tests {
             t[0]
         );
         match t[1].view() {
-            ReprView::Pid(p) => assert_eq!(p.inner(), from.inner(), "From must be the caller pid"),
+            ReprView::Pid(p) => {
+                assert_eq!(p.to_erly(), from.to_erly(), "From must be the caller pid")
+            }
             other => panic!("From must be a pid, got {other:?}"),
         }
         assert!(
@@ -4820,7 +4915,9 @@ mod pid_device_routing_tests {
             t[0]
         );
         match t[1].view() {
-            ReprView::Pid(p) => assert_eq!(p.inner(), from.inner(), "From must be the caller pid"),
+            ReprView::Pid(p) => {
+                assert_eq!(p.to_erly(), from.to_erly(), "From must be the caller pid")
+            }
             other => panic!("From must be a pid, got {other:?}"),
         }
         assert!(
@@ -5032,9 +5129,15 @@ mod pid_device_routing_tests {
     #[test]
     fn io_format_3_to_dead_pid_device_raises_terminated() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller = Pid::new(table.spawn(SpawnOpts::default()));
-        let dead = Pid::new(table.spawn(SpawnOpts::default()));
-        table.exit_process(dead.inner(), dreamvm_process::ExitReason::Normal);
+        let caller_key = table.spawn(SpawnOpts::default());
+        let caller = table
+            .resident_pid(&caller_key)
+            .expect("spawned caller belongs to this process table");
+        let dead_key = table.spawn(SpawnOpts::default());
+        let dead = table
+            .resident_pid(&dead_key)
+            .expect("spawned device belongs to this process table");
+        table.exit_process(&dead, dreamvm_process::ExitReason::Normal);
 
         let error = bif_io_format_3_inner(
             &caller,

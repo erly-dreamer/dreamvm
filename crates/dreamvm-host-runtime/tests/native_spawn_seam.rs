@@ -12,6 +12,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use std::sync::Arc;
@@ -29,9 +31,9 @@ use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode, OwnedTerm, Resource, resource};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -140,7 +142,7 @@ fn load_fixture(sched: &mut Scheduler, name: &str) {
     sched.register_module(Arc::new(module));
 }
 
-fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
+fn whereis(sched: &Scheduler, name: &str) -> Option<DreamPid> {
     match sched
         .process_table()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
@@ -185,7 +187,7 @@ fn pump_spawn_reply(
 #[test]
 fn typed_native_start_decodes_input_and_preserves_failure_terms() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
     let spawner = Arc::clone(
         sched
@@ -248,7 +250,7 @@ fn typed_native_start_decodes_input_and_preserves_failure_terms() {
 #[test]
 fn typed_native_start_preserves_a_public_non_etf_resource() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
     let spawner = Arc::clone(
         sched
@@ -291,7 +293,7 @@ fn typed_native_start_preserves_a_public_non_etf_resource() {
 #[test]
 fn real_beam_calls_spawn_native_and_observes_exact_typed_failures() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
     load_fixture(&mut sched, "native_spawn_contract");
 
@@ -334,7 +336,7 @@ fn real_beam_calls_spawn_native_and_observes_exact_typed_failures() {
 #[test]
 fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // What the daemon does at boot.
     install_native_spawner(&mut sched, rt.handle());
@@ -355,12 +357,8 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
 
     // An unknown type never reaches the scheduler -- it fails at the registry,
     // naming what IS registered (the diagnostic a typo'd child spec needs).
-    match spawner.request_spawn(
-        "nope",
-        empty_init(),
-        None,
-        sched.process_table_mut().spawn(SpawnOpts::default()),
-    ) {
+    let unknown_caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    match spawner.request_spawn("nope", empty_init(), None, unknown_caller) {
         Err(dreamvm_bif_traits::NativeSpawnError::UnknownType { requested, known }) => {
             assert_eq!(requested, "nope");
             assert!(known.iter().any(|t| t == "planner"));
@@ -370,14 +368,10 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
 
     // The caller a supervisor would be: the child links to it.
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let exact_caller = caller.clone();
 
     let rx = spawner
-        .request_spawn(
-            "planner",
-            empty_init(),
-            Some(atom("planner")),
-            caller.clone(),
-        )
+        .request_spawn("planner", empty_init(), Some(atom("planner")), exact_caller)
         .expect("a registered type issues a request");
 
     // The factory runs at the scheduler's next slot boundary, NOT here: this is
@@ -417,8 +411,8 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     let call = DreamTerm::tuple(vec![
         DreamTerm::atom(atom("$gen_call")),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(client.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(client.clone()),
+            DreamTerm::reference(common::local_ref(&sched, mref.clone())),
         ]),
         DreamTerm::atom(atom("ping")),
     ]);
@@ -434,7 +428,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
             .expect("client alive");
         match proc.inbox.try_receive(|t| {
             matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == &mref))
+                && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == mref))
         }) {
             RecvResult::Consumed(msg) => {
                 let ReprView::Tuple(pair) = msg.view() else {
@@ -459,7 +453,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
 #[test]
 fn dropping_the_native_spawn_reply_reaps_the_unclaimed_child() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
     let spawner = Arc::clone(
         sched
@@ -564,7 +558,7 @@ register_native_fiber!(init_failing_fiber, InitFailingFiber);
 #[test]
 fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
     let spawner = Arc::clone(
         sched
@@ -610,7 +604,7 @@ fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
 #[test]
 fn boot_deferred_fiber_uses_the_explicit_early_ack_exception() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     sched.set_defer_fiber_polls(true);
     install_native_spawner(&mut sched, rt.handle());
     let spawner = Arc::clone(
@@ -620,12 +614,13 @@ fn boot_deferred_fiber_uses_the_explicit_early_ack_exception() {
             .expect("the hook the BIF reads through"),
     );
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let exact_caller = caller.clone();
     let mut rx = spawner
         .request_spawn(
             "init_failing_fiber",
             empty_init(),
             Some(atom("boot_deferred_fiber")),
-            caller.clone(),
+            exact_caller,
         )
         .expect("a registered fiber type issues a request");
 
@@ -656,7 +651,7 @@ fn boot_deferred_fiber_uses_the_explicit_early_ack_exception() {
 #[test]
 fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
 
     let spawner = Arc::clone(
@@ -674,8 +669,9 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     );
 
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let exact_caller = caller.clone();
     let mut rx = spawner
-        .request_spawn("pinger", empty_init(), Some(atom("pinger")), caller.clone())
+        .request_spawn("pinger", empty_init(), Some(atom("pinger")), exact_caller)
         .expect("a registered fiber type issues a request");
 
     let pid = pump_until(&mut sched, 400, |s| whereis(s, "pinger"))
@@ -728,8 +724,8 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     let call = DreamTerm::tuple(vec![
         DreamTerm::atom(atom("$gen_call")),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(client.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(client.clone()),
+            DreamTerm::reference(common::local_ref(&sched, mref.clone())),
         ]),
         DreamTerm::atom(atom("ping")),
     ]);
@@ -745,7 +741,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
             .expect("client alive");
         match proc.inbox.try_receive(|t| {
             matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == &mref))
+                && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == mref))
         }) {
             RecvResult::Consumed(msg) => {
                 let ReprView::Tuple(pair) = msg.view() else {

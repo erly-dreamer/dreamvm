@@ -262,16 +262,6 @@ fn build_named_node(
         dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, config.name.as_str());
         let creation = node.node_creation();
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, creation);
-        // The VM booted before distribution selected its public node name, so
-        // local pids remain keyed under the internal nonode identity. Refs
-        // minted after static naming already carry the public name, while refs
-        // minted before naming acquire it only on the wire. Teach process-table
-        // identity boundaries that both forms name this VM; local registries
-        // can then use one internal key without changing the BEAM-visible ref.
-        scheduler
-            .process_table_mut()
-            .set_wire_node_alias(node_name.clone());
-
         if let Err(error) = install_net_kernel_host(
             scheduler,
             node_name.clone(),
@@ -301,7 +291,7 @@ fn build_named_node(
 
 #[cfg(test)]
 mod multi_scheduler_tests {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::convert::Infallible;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::{
@@ -316,14 +306,14 @@ mod multi_scheduler_tests {
     };
     use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
     use dreamvm_process::{
-        DistExitTarget, DistSpawnCleanupState, DistSpawnReplyState, ExitReason, MonitorNodesOpts,
-        MonitorObject, PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistMonitor,
-        PendingDistSpawnRequest, PendingDistUnlink, Process, ProcessStatus, SpawnOpts,
-        signal_queue::Signal,
+        DistExitTarget, DistMonitorTarget, DistSpawnCleanupState, DistSpawnReplyState, ExitReason,
+        MonitorNodesOpts, MonitorObject, PendingDistDemonitor, PendingDistExit, PendingDistLink,
+        PendingDistMonitor, PendingDistSpawnRequest, PendingDistUnlink, Process, ProcessStatus,
+        SpawnOpts, signal_queue::Signal,
     };
     use dreamvm_resources::{DistInbox, connect_queue::ConnectReq};
     use dreamvm_sched::{EntryPoint, Scheduler};
-    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
     use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
     use erly_erldist_tokio::{
         AsyncAdapter, ConnectOptions, DFlag, DistEvent, DistMessage, HandshakeIdentity,
@@ -338,6 +328,30 @@ mod multi_scheduler_tests {
     const NODE: &str = "multi_send_embed@127.0.0.1";
     const PEER: &str = "multi_send_peer@127.0.0.1";
     const COOKIE: &str = "multi_scheduler_send_cookie";
+
+    fn exact_pid(scheduler: &Scheduler, pid: Pid) -> DreamPid {
+        scheduler
+            .vm_identity_domain()
+            .classify_pid(pid, None)
+            .expect("test fixture pid is valid")
+    }
+
+    fn exact_ref(scheduler: &Scheduler, reference: Ref) -> dreamvm_term::Ref {
+        scheduler
+            .vm_identity_domain()
+            .classify_ref(reference, None)
+            .expect("test fixture reference is valid")
+    }
+
+    fn monitor_target(target: &DreamPid, watched_name: Option<&Atom>) -> DistMonitorTarget {
+        match watched_name {
+            Some(name) => DistMonitorTarget::Name {
+                node: target.node_atom(),
+                name: name.clone(),
+            },
+            None => DistMonitorTarget::Pid(target.clone()),
+        }
+    }
 
     #[tokio::test]
     async fn rejected_named_service_keeps_the_prior_identity_snapshot() {
@@ -368,7 +382,7 @@ mod multi_scheduler_tests {
 
     struct SendProducer {
         trigger: Arc<AtomicBool>,
-        target: Pid,
+        target: DreamPid,
         source: mpsc::Sender<u32>,
         worker: bool,
         sent: bool,
@@ -377,23 +391,23 @@ mod multi_scheduler_tests {
     struct RelationshipProducer {
         trigger: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
-        target: Pid,
+        target: DreamPid,
         watched_name: Option<Atom>,
-        completion_ref: Ref,
-        cancel_ref: Ref,
-        setup: mpsc::Sender<(u32, Pid)>,
+        completion_ref: DreamRef,
+        cancel_ref: DreamRef,
+        setup: mpsc::Sender<(u32, DreamPid)>,
         down: mpsc::Sender<u32>,
         worker: bool,
-        watcher: Option<Pid>,
+        watcher: Option<DreamPid>,
         cancelled: bool,
         reported_down: bool,
     }
 
     struct AutoConnectMonitorProducer {
         trigger: Arc<AtomicBool>,
-        target: Pid,
-        ref_: Ref,
-        setup: mpsc::Sender<(u32, Pid)>,
+        target: DreamPid,
+        ref_: DreamRef,
+        setup: mpsc::Sender<(u32, DreamPid)>,
         connected: mpsc::Sender<bool>,
         worker: bool,
         queued: bool,
@@ -401,8 +415,8 @@ mod multi_scheduler_tests {
 
     struct ExitProducer {
         trigger: Arc<AtomicBool>,
-        target: Pid,
-        alias: Ref,
+        target: DreamPid,
+        alias: DreamRef,
         source: mpsc::Sender<u32>,
         worker: bool,
         queued: bool,
@@ -411,14 +425,14 @@ mod multi_scheduler_tests {
     struct LinkLifecycleProducer {
         trigger: Arc<AtomicBool>,
         unlink: Arc<AtomicBool>,
-        unlink_target: Pid,
-        exit_target: Pid,
-        setup: mpsc::Sender<(u32, Pid, Pid)>,
+        unlink_target: DreamPid,
+        exit_target: DreamPid,
+        setup: mpsc::Sender<(u32, DreamPid, DreamPid)>,
         unlink_ack: mpsc::Sender<u32>,
         peer_exit: mpsc::Sender<u32>,
         worker: bool,
-        unlinker: Option<Pid>,
-        exit_receiver: Option<Pid>,
+        unlinker: Option<DreamPid>,
+        exit_receiver: Option<DreamPid>,
         unlink_queued: bool,
         reported_ack: bool,
         reported_exit: bool,
@@ -426,32 +440,32 @@ mod multi_scheduler_tests {
 
     struct MonitorFailureProducer {
         trigger: Arc<AtomicBool>,
-        target: Pid,
+        target: DreamPid,
         watched_name: Option<Atom>,
-        ref_: Ref,
-        setup: mpsc::Sender<(u32, Pid)>,
+        ref_: DreamRef,
+        setup: mpsc::Sender<(u32, DreamPid)>,
         down: mpsc::Sender<u32>,
         worker: bool,
-        watcher: Option<Pid>,
+        watcher: Option<DreamPid>,
         reported_down: bool,
     }
 
     struct NodeDownLifecycleProducer {
         trigger: Arc<AtomicBool>,
-        target: Pid,
-        ref_: Ref,
-        setup: mpsc::Sender<(u32, Pid)>,
+        target: DreamPid,
+        ref_: DreamRef,
+        setup: mpsc::Sender<(u32, DreamPid)>,
         completed: mpsc::Sender<(u32, bool, bool, bool)>,
         worker: bool,
-        owner: Option<Pid>,
+        owner: Option<DreamPid>,
         reported: bool,
     }
 
     struct WorkerNoprocReplyProducer {
         trigger: Arc<AtomicBool>,
-        watcher: Pid,
-        target: Pid,
-        ref_: Ref,
+        watcher: DreamPid,
+        target: DreamPid,
+        ref_: DreamRef,
         source: mpsc::Sender<u32>,
         worker: bool,
         queued: bool,
@@ -459,16 +473,16 @@ mod multi_scheduler_tests {
 
     struct NodeLifecycleObserver {
         peer: Atom,
-        ready: mpsc::Sender<(u32, Pid)>,
+        ready: mpsc::Sender<(u32, DreamPid)>,
         observed: mpsc::Sender<(u32, usize, usize)>,
         worker: bool,
-        owner: Option<Pid>,
+        owner: Option<DreamPid>,
         last_counts: (usize, usize),
     }
 
     struct AutoConnectSendProducer {
         trigger: Arc<AtomicBool>,
-        target: Pid,
+        target: DreamPid,
         source: mpsc::Sender<u32>,
         connected: mpsc::Sender<bool>,
         worker: bool,
@@ -478,11 +492,11 @@ mod multi_scheduler_tests {
     struct MigrationMonitorProducer {
         trigger: Arc<AtomicBool>,
         evacuate: Arc<AtomicBool>,
-        target: Pid,
-        ref_: Ref,
-        owner: Arc<Mutex<Option<Pid>>>,
-        setup: mpsc::Sender<(u32, Pid)>,
-        migrated: mpsc::Sender<(u32, Pid)>,
+        target: DreamPid,
+        ref_: DreamRef,
+        owner: Arc<Mutex<Option<DreamPid>>>,
+        setup: mpsc::Sender<(u32, DreamPid)>,
+        migrated: mpsc::Sender<(u32, DreamPid)>,
         down: mpsc::Sender<u32>,
         down_reported: Arc<AtomicBool>,
         worker: bool,
@@ -492,7 +506,7 @@ mod multi_scheduler_tests {
     }
 
     struct ShutdownSendProducer {
-        target: Pid,
+        target: DreamPid,
         source: mpsc::Sender<u32>,
         worker: bool,
     }
@@ -500,22 +514,22 @@ mod multi_scheduler_tests {
     struct SpawnRequestProducer {
         trigger: Arc<AtomicBool>,
         target_node: NodeName,
-        setup: mpsc::Sender<(u32, Pid, Ref)>,
+        setup: mpsc::Sender<(u32, DreamPid, DreamRef)>,
         reply: mpsc::Sender<(u32, String)>,
         worker: bool,
-        requester: Option<(Pid, Ref)>,
+        requester: Option<(DreamPid, DreamRef)>,
         reported_reply: bool,
     }
 
     struct InboundSpawnProducer {
         trigger: Arc<AtomicBool>,
         exit_child: Arc<AtomicBool>,
-        requester: Pid,
-        request_ref: Ref,
-        spawned: mpsc::Sender<(u32, Pid)>,
+        requester: DreamPid,
+        request_ref: DreamRef,
+        spawned: mpsc::Sender<(u32, DreamPid)>,
         worker: bool,
         queued: bool,
-        child: Option<Pid>,
+        child: Option<DreamPid>,
         exited: bool,
     }
 
@@ -523,10 +537,10 @@ mod multi_scheduler_tests {
         trigger: Arc<AtomicBool>,
         abandon: Arc<AtomicBool>,
         target_node: NodeName,
-        setup: mpsc::Sender<(u32, Pid, Ref)>,
+        setup: mpsc::Sender<(u32, DreamPid, DreamRef)>,
         abandoned: mpsc::Sender<u32>,
         worker: bool,
-        requester: Option<(Pid, Ref)>,
+        requester: Option<(DreamPid, DreamRef)>,
         cleanup_recorded: bool,
     }
 
@@ -534,29 +548,29 @@ mod multi_scheduler_tests {
         name: Atom,
         rename: Arc<AtomicBool>,
         exit_original: Arc<AtomicBool>,
-        ready: mpsc::Sender<(u32, Pid, Pid)>,
+        ready: mpsc::Sender<(u32, DreamPid, DreamPid)>,
         rename_done: mpsc::Sender<()>,
-        monitor_seen: mpsc::Sender<(u32, Pid)>,
-        demonitor_seen: mpsc::Sender<(u32, Pid)>,
+        monitor_seen: mpsc::Sender<(u32, DreamPid)>,
+        demonitor_seen: mpsc::Sender<(u32, DreamPid)>,
         worker: bool,
-        original: Option<Pid>,
-        replacement: Option<Pid>,
+        original: Option<DreamPid>,
+        replacement: Option<DreamPid>,
         renamed: bool,
         exited: bool,
-        active_monitors: HashSet<(u32, Pid)>,
+        active_monitors: HashMap<(u32, (u32, u32)), DreamPid>,
     }
 
     fn process_has_monitor_down(
         process: &Process,
-        ref_: &Ref,
-        target: &Pid,
+        ref_: &DreamRef,
+        target: &DreamPid,
         watched_name: Option<&Atom>,
         reason_name: &str,
     ) -> bool {
         let object_matches_signal = |object: &MonitorObject| match (object, watched_name) {
-            (MonitorObject::Pid(pid), None) => pid.inner() == target,
+            (MonitorObject::Pid(pid), None) => pid == target,
             (MonitorObject::Name { name, node }, Some(expected_name)) => {
-                name.atom() == expected_name && node.atom() == target.node()
+                name.atom() == expected_name && node.atom() == &target.node_atom()
             }
             _ => false,
         };
@@ -575,14 +589,14 @@ mod multi_scheduler_tests {
             )
         });
         let object_matches_message = |object: &Term| match watched_name {
-            None => matches!(object.view(), ReprView::Pid(pid) if pid.inner() == target),
+            None => matches!(object.view(), ReprView::Pid(pid) if pid == target),
             Some(expected_name) => {
                 let ReprView::Tuple(elements) = object.view() else {
                     return false;
                 };
                 elements.len() == 2
                     && matches!(elements[0].view(), ReprView::Atom(name) if name.atom() == expected_name)
-                    && matches!(elements[1].view(), ReprView::Atom(node) if node.atom() == target.node())
+                    && matches!(elements[1].view(), ReprView::Atom(node) if node.atom() == &target.node_atom())
             }
         };
         let materialized = process.inbox.message_iter().any(|message| {
@@ -591,7 +605,7 @@ mod multi_scheduler_tests {
             };
             elements.len() == 5
                 && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
-                && matches!(elements[1].view(), ReprView::Ref(actual) if actual.inner() == ref_)
+                && matches!(elements[1].view(), ReprView::Ref(actual) if actual == ref_)
                 && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "process")
                 && object_matches_message(&elements[3])
                 && matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == reason_name)
@@ -599,7 +613,7 @@ mod multi_scheduler_tests {
         queued || materialized
     }
 
-    fn process_has_link_exit(process: &Process, target: &Pid, reason_name: &str) -> bool {
+    fn process_has_link_exit(process: &Process, target: &DreamPid, reason_name: &str) -> bool {
         let queued = process.inbox.signal_iter().any(|signal| {
             matches!(
                 signal,
@@ -608,7 +622,7 @@ mod multi_scheduler_tests {
                     reason: ExitReason::Abnormal(reason),
                     link_exit: true,
                     ..
-                } if from.inner() == target
+                } if from == target
                     && reason
                         .as_atom()
                         .is_some_and(|atom| atom.atom().as_str() == reason_name)
@@ -620,7 +634,7 @@ mod multi_scheduler_tests {
             };
             elements.len() == 3
                 && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "EXIT")
-                && matches!(elements[1].view(), ReprView::Pid(pid) if pid.inner() == target)
+                && matches!(elements[1].view(), ReprView::Pid(pid) if pid == target)
                 && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == reason_name)
         });
         queued || materialized
@@ -676,7 +690,7 @@ mod multi_scheduler_tests {
                 replacement: None,
                 renamed: false,
                 exited: false,
-                active_monitors: HashSet::new(),
+                active_monitors: HashMap::new(),
             }))
         }
 
@@ -740,7 +754,7 @@ mod multi_scheduler_tests {
                                 .expect("monitor target remains resident")
                                 .rare_mut()
                                 .monitors_in
-                                .insert(ref_id.clone(), by.into_inner());
+                                .insert(ref_id.clone(), by);
                         }
                         Signal::Demonitor { ref_id } => {
                             scheduler
@@ -756,7 +770,8 @@ mod multi_scheduler_tests {
                 }
             }
 
-            let current_monitors = live_targets
+            let identity_domain = scheduler.vm_identity_domain();
+            let current_monitors: HashMap<(u32, (u32, u32)), DreamPid> = live_targets
                 .iter()
                 .flat_map(|target| {
                     scheduler
@@ -765,17 +780,28 @@ mod multi_scheduler_tests {
                         .into_iter()
                         .flat_map(|process| process.rare_opt())
                         .flat_map(|rare| rare.monitors_in.keys())
-                        .map(|ref_| (ref_.ids()[0], target.clone()))
+                        .map(|ref_| {
+                            let target_key = target
+                                .local_parts(identity_domain)
+                                .expect("a monitored test target belongs to this VM");
+                            ((ref_.ids()[0], target_key), target.clone())
+                        })
                 })
-                .collect::<HashSet<_>>();
-            for setup in current_monitors.difference(&self.active_monitors) {
+                .collect();
+            for (key, target) in &current_monitors {
+                if self.active_monitors.contains_key(key) {
+                    continue;
+                }
                 self.monitor_seen
-                    .send(setup.clone())
+                    .send((key.0, target.clone()))
                     .expect("test still awaits monitor setup");
             }
-            for teardown in self.active_monitors.difference(&current_monitors) {
+            for (key, target) in &self.active_monitors {
+                if current_monitors.contains_key(key) {
+                    continue;
+                }
                 self.demonitor_seen
-                    .send(teardown.clone())
+                    .send((key.0, target.clone()))
                     .expect("test still awaits monitor teardown");
             }
             self.active_monitors = current_monitors;
@@ -797,8 +823,7 @@ mod multi_scheduler_tests {
             }
             if self.exit_original.load(Ordering::Acquire) && !self.exited {
                 self.exited = true;
-                self.active_monitors
-                    .retain(|(_, target)| target != &original);
+                self.active_monitors.retain(|_, target| target != &original);
                 let finished = Term::atom(Atom::from_utf8(b"finished").expect("static exit atom"));
                 scheduler
                     .terminate_process(&original, dreamvm_process::ExitReason::Abnormal(finished));
@@ -836,23 +861,24 @@ mod multi_scheduler_tests {
                 return;
             }
             self.sent = true;
-            let from = Pid::new("nonode@nohost".parse().unwrap(), 17, 0, 0);
+            let from = scheduler
+                .vm_identity_domain()
+                .mint_pid(17, 0)
+                .expect("test sender id is in range");
             assert_eq!(
                 scheduler
                     .process_table()
-                    .wire_node_alias()
-                    .map(|node| node.as_str()),
-                Some(NODE),
+                    .identity_domain()
+                    .wire_identity()
+                    .node()
+                    .as_str(),
+                NODE,
                 "the named runtime installs its static identity on every worker"
             );
+            let target = Term::pid(self.target.clone());
             scheduler
                 .process_table_mut()
-                .deliver_send(
-                    &from,
-                    &Term::pid(DreamPid::new(self.target.clone())),
-                    &Term::int(4242),
-                    false,
-                )
+                .deliver_send(&from, &target, &Term::int(4242), false)
                 .expect("ordinary BEAM send resolution queues the remote target");
             self.source
                 .send(scheduler.scheduler_id().get())
@@ -907,10 +933,12 @@ mod multi_scheduler_tests {
                             .expect("registered monitor name is internable"),
                         scheduler
                             .atom_table()
-                            .intern(self.target.node().as_str())
+                            .intern(self.target.node_atom().as_str())
                             .expect("remote monitor node is internable"),
                     )
                 });
+                let completion_ref = self.completion_ref.clone();
+                let cancel_ref = self.cancel_ref.clone();
                 let process = scheduler
                     .process_table_mut()
                     .get_mut(&watcher)
@@ -919,15 +947,15 @@ mod multi_scheduler_tests {
                 process
                     .rare_mut()
                     .monitors_out
-                    .insert(self.completion_ref.clone(), self.target.clone());
+                    .insert(completion_ref.clone(), self.target.clone());
                 process
                     .rare_mut()
                     .monitors_out
-                    .insert(self.cancel_ref.clone(), self.target.clone());
+                    .insert(cancel_ref.clone(), self.target.clone());
                 if let Some((name, node)) = watched_name_indices {
                     process.rare_mut().name_monitors_out.extend([
-                        (self.completion_ref.clone(), (name.clone(), node.clone())),
-                        (self.cancel_ref.clone(), (name, node)),
+                        (completion_ref, (name.clone(), node.clone())),
+                        (cancel_ref, (name, node)),
                     ]);
                 }
 
@@ -936,11 +964,9 @@ mod multi_scheduler_tests {
                         .process_table_mut()
                         .pending_dist_monitors
                         .push(PendingDistMonitor {
-                            target_node: NodeName::parse(self.target.node().as_str()).unwrap(),
                             watcher: watcher.clone(),
-                            target: self.target.clone(),
+                            target: monitor_target(&self.target, self.watched_name.as_ref()),
                             ref_: ref_.clone(),
-                            watched_name: self.watched_name.clone(),
                         });
                 }
                 self.setup
@@ -952,13 +978,14 @@ mod multi_scheduler_tests {
             let watcher = self.watcher.as_ref().expect("watcher was initialized");
             if self.cancel.load(Ordering::Acquire) && !self.cancelled {
                 self.cancelled = true;
+                let cancel_ref = self.cancel_ref.clone();
                 scheduler
                     .process_table_mut()
                     .get_mut(watcher)
                     .expect("suspended watcher remains resident")
                     .rare_mut()
                     .monitors_out
-                    .remove(&self.cancel_ref);
+                    .remove(&cancel_ref);
                 if self.watched_name.is_some() {
                     scheduler
                         .process_table_mut()
@@ -966,17 +993,15 @@ mod multi_scheduler_tests {
                         .expect("suspended watcher remains resident")
                         .rare_mut()
                         .name_monitors_out
-                        .remove(&self.cancel_ref);
+                        .remove(&cancel_ref);
                 }
                 scheduler
                     .process_table_mut()
                     .pending_dist_demonitors
                     .push(PendingDistDemonitor {
-                        target_node: NodeName::parse(self.target.node().as_str()).unwrap(),
                         watcher: watcher.clone(),
-                        target: self.target.clone(),
+                        target: monitor_target(&self.target, self.watched_name.as_ref()),
                         ref_: self.cancel_ref.clone(),
-                        watched_name: self.watched_name.clone(),
                     });
             }
 
@@ -1038,15 +1063,16 @@ mod multi_scheduler_tests {
             self.queued = true;
 
             let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let monitor_ref = self.ref_.clone();
             scheduler
                 .process_table_mut()
                 .get_mut(&watcher)
                 .expect("new watcher remains resident on scheduler 2")
                 .rare_mut()
                 .monitors_out
-                .insert(self.ref_.clone(), self.target.clone());
+                .insert(monitor_ref, self.target.clone());
 
-            let peer = NodeName::parse(self.target.node().as_str()).unwrap();
+            let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             let state = scheduler.connect_state();
             assert!(
                 state.mark_pending(&peer),
@@ -1065,11 +1091,9 @@ mod multi_scheduler_tests {
                 .process_table_mut()
                 .pending_dist_monitors
                 .push(PendingDistMonitor {
-                    target_node: peer,
                     watcher: watcher.clone(),
-                    target: self.target.clone(),
+                    target: DistMonitorTarget::Pid(self.target.clone()),
                     ref_: self.ref_.clone(),
-                    watched_name: None,
                 });
             self.setup
                 .send((scheduler.scheduler_id().get(), watcher))
@@ -1108,8 +1132,11 @@ mod multi_scheduler_tests {
                 return;
             }
             self.queued = true;
-            let from = Pid::new("nonode@nohost".parse().unwrap(), 23, 0, 0);
-            let target_node = NodeName::parse(self.target.node().as_str()).unwrap();
+            let from = scheduler
+                .vm_identity_domain()
+                .mint_pid(23, 0)
+                .expect("test sender id is in range");
+            let target_node = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             scheduler.process_table_mut().pending_dist_exits.extend([
                 PendingDistExit {
                     target_node: target_node.clone(),
@@ -1188,7 +1215,7 @@ mod multi_scheduler_tests {
                         .process_table_mut()
                         .pending_dist_links
                         .push(PendingDistLink {
-                            target_node: NodeName::parse(remote.node().as_str()).unwrap(),
+                            target_node: NodeName::parse(remote.node_atom().as_str()).unwrap(),
                             local: local.clone(),
                             remote: remote.clone(),
                         });
@@ -1219,7 +1246,8 @@ mod multi_scheduler_tests {
                     .process_table_mut()
                     .pending_dist_unlinks
                     .push(PendingDistUnlink {
-                        target_node: NodeName::parse(self.unlink_target.node().as_str()).unwrap(),
+                        target_node: NodeName::parse(self.unlink_target.node_atom().as_str())
+                            .unwrap(),
                         id: UNLINK_ID,
                         local: unlinker.clone(),
                         remote: self.unlink_target.clone(),
@@ -1233,8 +1261,8 @@ mod multi_scheduler_tests {
                     .is_some_and(|process| {
                         let queued = process.inbox.signal_iter().any(|signal| {
                             matches!(signal, Signal::UnlinkAck { from, id }
-                            if from.inner().node() == self.unlink_target.node()
-                                && from.inner().id() == self.unlink_target.id()
+                                if from.node_atom() == self.unlink_target.node_atom()
+                                    && from.id() == self.unlink_target.id()
                                 && *id == 73)
                         });
                         let applied = process.rare_opt().is_some_and(|rare| {
@@ -1261,8 +1289,8 @@ mod multi_scheduler_tests {
                     .is_some_and(|process| {
                         let queued = process.inbox.signal_iter().any(|signal| {
                             matches!(signal, Signal::Exit { from, reason: dreamvm_process::ExitReason::Abnormal(reason), link_exit: true, .. }
-                                if from.inner().node() == self.exit_target.node()
-                                    && from.inner().id() == self.exit_target.id()
+                                    if from.node_atom() == self.exit_target.node_atom()
+                                        && from.id() == self.exit_target.id()
                                     && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "peer_finished"))
                         });
                         let applied = process
@@ -1322,10 +1350,11 @@ mod multi_scheduler_tests {
                             .expect("registered monitor name is internable"),
                         scheduler
                             .atom_table()
-                            .intern(self.target.node().as_str())
+                            .intern(self.target.node_atom().as_str())
                             .expect("remote monitor node is internable"),
                     )
                 });
+                let monitor_ref = self.ref_.clone();
                 let process = scheduler
                     .process_table_mut()
                     .get_mut(&watcher)
@@ -1334,22 +1363,20 @@ mod multi_scheduler_tests {
                 process
                     .rare_mut()
                     .monitors_out
-                    .insert(self.ref_.clone(), self.target.clone());
+                    .insert(monitor_ref.clone(), self.target.clone());
                 if let Some(indices) = watched_name_indices {
                     process
                         .rare_mut()
                         .name_monitors_out
-                        .insert(self.ref_.clone(), indices);
+                        .insert(monitor_ref, indices);
                 }
                 scheduler
                     .process_table_mut()
                     .pending_dist_monitors
                     .push(PendingDistMonitor {
-                        target_node: NodeName::parse(self.target.node().as_str()).unwrap(),
                         watcher: watcher.clone(),
-                        target: self.target.clone(),
+                        target: monitor_target(&self.target, self.watched_name.as_ref()),
                         ref_: self.ref_.clone(),
-                        watched_name: self.watched_name.clone(),
                     });
                 self.setup
                     .send((scheduler.scheduler_id().get(), watcher.clone()))
@@ -1414,6 +1441,7 @@ mod multi_scheduler_tests {
             }
             if self.owner.is_none() {
                 let owner = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let monitor_ref = self.ref_.clone();
                 let process = scheduler
                     .process_table_mut()
                     .get_mut(&owner)
@@ -1427,8 +1455,8 @@ mod multi_scheduler_tests {
                 process
                     .rare_mut()
                     .monitors_out
-                    .insert(self.ref_.clone(), self.target.clone());
-                let peer = NodeName::parse(self.target.node().as_str()).unwrap();
+                    .insert(monitor_ref, self.target.clone());
+                let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
                 scheduler
                     .process_table_mut()
                     .pending_dist_links
@@ -1441,11 +1469,9 @@ mod multi_scheduler_tests {
                     .process_table_mut()
                     .pending_dist_monitors
                     .push(PendingDistMonitor {
-                        target_node: peer,
                         watcher: owner.clone(),
-                        target: self.target.clone(),
+                        target: DistMonitorTarget::Pid(self.target.clone()),
                         ref_: self.ref_.clone(),
-                        watched_name: None,
                     });
                 self.setup
                     .send((scheduler.scheduler_id().get(), owner.clone()))
@@ -1463,7 +1489,7 @@ mod multi_scheduler_tests {
             let link_exit = process_has_link_exit(process, &self.target, "noconnection");
             let monitor_down =
                 process_has_monitor_down(process, &self.ref_, &self.target, None, "noconnection");
-            let node_down = process_has_nodedown(process, self.target.node());
+            let node_down = process_has_nodedown(process, &self.target.node_atom());
             if link_exit && monitor_down && node_down {
                 self.reported = true;
                 self.completed
@@ -1513,9 +1539,10 @@ mod multi_scheduler_tests {
             scheduler
                 .dist_inbox_sender()
                 .push(dreamvm_resources::DistEvent::MonitorP {
-                    to: DreamPid::new(self.target.clone()),
-                    ref_: dreamvm_term::Ref::new(self.ref_.clone()),
-                    by: DreamPid::new(self.watcher.clone()),
+                    peer_node: NodeName::parse(self.watcher.node_atom().as_str()).unwrap(),
+                    to: self.target.clone(),
+                    ref_: self.ref_.clone(),
+                    by: self.watcher.clone(),
                 });
             scheduler.dist_inbox_notify().notify_one();
             self.source
@@ -1615,7 +1642,7 @@ mod multi_scheduler_tests {
                 return;
             }
             self.queued = true;
-            let peer = NodeName::parse(self.target.node().as_str()).unwrap();
+            let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             let state = scheduler.connect_state();
             assert!(
                 state.mark_pending(&peer),
@@ -1632,14 +1659,10 @@ mod multi_scheduler_tests {
             });
 
             let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let target = Term::pid(self.target.clone());
             scheduler
                 .process_table_mut()
-                .deliver_send(
-                    &from,
-                    &Term::pid(DreamPid::new(self.target.clone())),
-                    &Term::int(5150),
-                    false,
-                )
+                .deliver_send(&from, &target, &Term::int(5150), false)
                 .expect("the pending noconnect send queues its remote payload");
             self.source
                 .send(scheduler.scheduler_id().get())
@@ -1714,22 +1737,21 @@ mod multi_scheduler_tests {
                     },
                     SpawnOpts::default(),
                 );
+                let monitor_ref = self.ref_.clone();
                 scheduler
                     .process_table_mut()
                     .get_mut(&watcher)
                     .expect("new watcher is resident until publication")
                     .rare_mut()
                     .monitors_out
-                    .insert(self.ref_.clone(), self.target.clone());
+                    .insert(monitor_ref, self.target.clone());
                 scheduler
                     .process_table_mut()
                     .pending_dist_monitors
                     .push(PendingDistMonitor {
-                        target_node: NodeName::parse(self.target.node().as_str()).unwrap(),
                         watcher: watcher.clone(),
-                        target: self.target.clone(),
+                        target: DistMonitorTarget::Pid(self.target.clone()),
                         ref_: self.ref_.clone(),
-                        watched_name: None,
                     });
                 *self.owner.lock().expect("migration owner lock") = Some(watcher.clone());
                 self.setup
@@ -1804,14 +1826,10 @@ mod multi_scheduler_tests {
                 return;
             }
             let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let target = Term::pid(self.target.clone());
             scheduler
                 .process_table_mut()
-                .deliver_send(
-                    &from,
-                    &Term::pid(DreamPid::new(self.target.clone())),
-                    &Term::int(9090),
-                    false,
-                )
+                .deliver_send(&from, &target, &Term::int(9090), false)
                 .expect("shutdown send queues on its worker");
             self.source
                 .send(scheduler.scheduler_id().get())
@@ -1851,8 +1869,10 @@ mod multi_scheduler_tests {
                     .get_mut(&requester)
                     .expect("new spawn requester remains resident on scheduler 2")
                     .status = ProcessStatus::Suspended;
-                let request_ref =
-                    Ref::new("nonode@nohost".parse().unwrap(), 0, &[81]).expect("valid ref");
+                let request_ref = scheduler
+                    .vm_identity_domain()
+                    .mint_ref([81, 0, 0])
+                    .expect("valid local ref");
                 assert!(scheduler.process_table_mut().record_dist_spawn_reply_state(
                     &requester,
                     request_ref.clone(),
@@ -1908,7 +1928,7 @@ mod multi_scheduler_tests {
                     };
                     if parts.len() != 4
                         || !matches!(parts[0].view(), ReprView::Atom(tag) if tag.atom().as_str() == "worker_spawn_reply")
-                        || !matches!(parts[1].view(), ReprView::Ref(ref_) if ref_.inner() == request_ref)
+                        || !matches!(parts[1].view(), ReprView::Ref(ref_) if ref_ == request_ref)
                     {
                         return None;
                     }
@@ -1975,9 +1995,10 @@ mod multi_scheduler_tests {
                 scheduler
                     .dist_inbox_sender()
                     .push(dreamvm_resources::DistEvent::SpawnRequest {
-                        request_id: dreamvm_term::Ref::new(self.request_ref.clone()),
-                        from: DreamPid::new(self.requester.clone()),
-                        group_leader: DreamPid::new(self.requester.clone()),
+                        peer_node: NodeName::parse(self.requester.node_atom().as_str()).unwrap(),
+                        request_id: self.request_ref.clone(),
+                        from: self.requester.clone(),
+                        group_leader: self.requester.clone(),
                         module: "erlang".to_owned(),
                         function: "node".to_owned(),
                         arity: 0,
@@ -2055,8 +2076,10 @@ mod multi_scheduler_tests {
                     .get_mut(&requester)
                     .expect("new spawn requester remains resident on scheduler 2")
                     .status = ProcessStatus::Suspended;
-                let request_ref =
-                    Ref::new("nonode@nohost".parse().unwrap(), 0, &[83]).expect("valid ref");
+                let request_ref = scheduler
+                    .vm_identity_domain()
+                    .mint_ref([83, 0, 0])
+                    .expect("valid local ref");
                 assert!(scheduler.process_table_mut().record_dist_spawn_reply_state(
                     &requester,
                     request_ref.clone(),
@@ -2167,7 +2190,8 @@ mod multi_scheduler_tests {
             .expect("real peer registers before the worker requests a connection");
 
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new(PEER.parse().unwrap(), 99, 0, peer.node_creation());
+        let target =
+            DreamPid::external(Pid::new(PEER.parse().unwrap(), 99, 0, peer.node_creation()));
         let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[51]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
@@ -2177,11 +2201,11 @@ mod multi_scheduler_tests {
         let producer_ref = monitor_ref.clone();
         let config = runtime_assembly::attach_runtime_service(
             VmConfig::new().scheduler_topology(topology),
-            move |_, _| {
+            move |scheduler, _| {
                 Ok::<_, Infallible>(AutoConnectMonitorProducer {
                     trigger: Arc::clone(&producer_trigger),
                     target: producer_target.clone(),
-                    ref_: producer_ref.clone(),
+                    ref_: exact_ref(scheduler, producer_ref.clone()),
                     setup: setup_tx.clone(),
                     connected: connected_tx.clone(),
                     worker: false,
@@ -2216,17 +2240,17 @@ mod multi_scheduler_tests {
             "the worker-triggered auto-connect succeeds"
         );
 
-        let (dist_tx, dist_rx) = DistInbox::new();
+        let (dist_tx, dist_rx) = DistInbox::new_in_domain(peer.identity_domain().clone());
         let saw_monitor = runtime.block_on(async {
             for _ in 0..100 {
                 peer.poll_all(&dist_tx)
                     .await
                     .expect("peer polling succeeds");
                 for event in dist_rx.drain() {
-                    if let dreamvm_resources::DistEvent::MonitorP { to, ref_, by } = event
-                        && to.inner().id() == target.id()
-                        && ref_.inner().ids() == monitor_ref.ids()
-                        && by.inner().id() == watcher.id()
+                    if let dreamvm_resources::DistEvent::MonitorP { to, ref_, by, .. } = event
+                        && to.id() == target.id()
+                        && ref_.ids() == monitor_ref.ids()
+                        && by.id() == watcher.id()
                     {
                         return true;
                     }
@@ -2252,7 +2276,12 @@ mod multi_scheduler_tests {
     fn named_runtime_returns_worker_monitor_noconnection_to_its_owner() {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new("missing_monitor_peer@127.0.0.1".parse().unwrap(), 31, 0, 1);
+        let target = DreamPid::external(Pid::new(
+            "missing_monitor_peer@127.0.0.1".parse().unwrap(),
+            31,
+            0,
+            1,
+        ));
         let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[61]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
@@ -2262,12 +2291,12 @@ mod multi_scheduler_tests {
         let producer_ref = monitor_ref.clone();
         let config = runtime_assembly::attach_runtime_service(
             VmConfig::new().scheduler_topology(topology),
-            move |_, _| {
+            move |scheduler, _| {
                 Ok::<_, Infallible>(MonitorFailureProducer {
                     trigger: Arc::clone(&producer_trigger),
                     target: producer_target.clone(),
                     watched_name: None,
-                    ref_: producer_ref.clone(),
+                    ref_: exact_ref(scheduler, producer_ref.clone()),
                     setup: setup_tx.clone(),
                     down: down_tx.clone(),
                     worker: false,
@@ -2306,7 +2335,12 @@ mod multi_scheduler_tests {
     fn named_runtime_returns_worker_name_monitor_noconnection_with_tuple_object() {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new("missing_name_peer@127.0.0.1".parse().unwrap(), 0, 0, 1);
+        let target = DreamPid::external(Pid::new(
+            "missing_name_peer@127.0.0.1".parse().unwrap(),
+            0,
+            0,
+            1,
+        ));
         let watched_name: Atom = "registered_worker".parse().unwrap();
         let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[62]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
@@ -2318,12 +2352,12 @@ mod multi_scheduler_tests {
         let producer_ref = monitor_ref.clone();
         let config = runtime_assembly::attach_runtime_service(
             VmConfig::new().scheduler_topology(topology),
-            move |_, _| {
+            move |scheduler, _| {
                 Ok::<_, Infallible>(MonitorFailureProducer {
                     trigger: Arc::clone(&producer_trigger),
                     target: producer_target.clone(),
                     watched_name: Some(producer_name.clone()),
-                    ref_: producer_ref.clone(),
+                    ref_: exact_ref(scheduler, producer_ref.clone()),
                     setup: setup_tx.clone(),
                     down: down_tx.clone(),
                     worker: false,
@@ -2508,8 +2542,9 @@ mod multi_scheduler_tests {
             ))
             .expect("private EPMD starts");
         let epmd_address = epmd.address();
-        let requester = Pid::new(PEER.parse().unwrap(), 92, 0, 1);
-        let request_ref = Ref::new(PEER.parse().unwrap(), 1, &[82]).expect("valid ref");
+        let requester = DreamPid::external(Pid::new(PEER.parse().unwrap(), 92, 0, 1));
+        let request_ref =
+            DreamRef::external(Ref::new(PEER.parse().unwrap(), 1, &[82]).expect("valid ref"));
         let trigger = Arc::new(AtomicBool::new(false));
         let exit_child = Arc::new(AtomicBool::new(false));
         let (spawned_tx, spawned_rx) = mpsc::channel();
@@ -2592,14 +2627,14 @@ mod multi_scheduler_tests {
                                 flags,
                                 result: SpawnResult::Spawned(wire_child),
                                 ..
-                            } if request_id == request_ref => {
-                                assert_eq!(to, requester);
+                            } if request_id == request_ref.to_erly() => {
+                                assert_eq!(to, requester.to_erly());
                                 assert!(flags.link_setup);
                                 assert!(flags.monitor_setup);
                                 reply_child = Some(wire_child);
                             }
                             DistMessage::PayloadExit { from, to, .. }
-                                if from.id() == child.id() && to == requester =>
+                                if from.id() == child.id() && to == requester.to_erly() =>
                             {
                                 assert!(
                                     reply_child.is_some(),
@@ -2608,7 +2643,7 @@ mod multi_scheduler_tests {
                                 saw_exit = true;
                             }
                             DistMessage::PayloadMonitorPExit { ref_, .. }
-                                if ref_ == request_ref =>
+                                if ref_ == request_ref.to_erly() =>
                             {
                                 assert!(
                                     reply_child.is_some(),
@@ -2639,12 +2674,12 @@ mod multi_scheduler_tests {
                     if let DistEvent::Message(message) = event {
                         match *message {
                             DistMessage::PayloadExit { from, to, .. }
-                                if from.id() == child.id() && to == requester =>
+                                if from.id() == child.id() && to == requester.to_erly() =>
                             {
                                 saw_exit = true;
                             }
                             DistMessage::PayloadMonitorPExit { ref_, .. }
-                                if ref_ == request_ref =>
+                                if ref_ == request_ref.to_erly() =>
                             {
                                 saw_down = true;
                             }
@@ -2995,7 +3030,7 @@ mod multi_scheduler_tests {
     fn named_runtime_serializes_non_primary_scheduler_sends_through_its_peer_pool() {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new(PEER.parse().unwrap(), 99, 0, 1);
+        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 99, 0, 1));
         let trigger = Arc::new(AtomicBool::new(false));
         let (source_tx, source_rx) = mpsc::channel();
         let producer_trigger = Arc::clone(&trigger);
@@ -3097,8 +3132,10 @@ mod multi_scheduler_tests {
     fn named_runtime_serializes_non_primary_scheduler_exit2_signals() {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new(PEER.parse().unwrap(), 101, 0, 1);
-        let alias = Ref::new(PEER.parse().unwrap(), 1, &[61]).expect("valid remote alias");
+        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 101, 0, 1));
+        let alias = DreamRef::external(
+            Ref::new(PEER.parse().unwrap(), 1, &[61]).expect("valid remote alias"),
+        );
         let trigger = Arc::new(AtomicBool::new(false));
         let (source_tx, source_rx) = mpsc::channel();
         let producer_trigger = Arc::clone(&trigger);
@@ -3196,7 +3233,7 @@ mod multi_scheduler_tests {
                         }
                         | DistMessage::PayloadExit2 {
                             from, to, reason, ..
-                        } if to == &target => {
+                        } if to == &target.to_erly() => {
                             assert_eq!(from.node().as_str(), NODE);
                             assert!(
                                 matches!(reason, EtfTerm::Atom(atom) if atom.as_str() == "worker_pid_exit")
@@ -3210,7 +3247,7 @@ mod multi_scheduler_tests {
                             prio: true,
                             payload,
                             ..
-                        } if ref_ == &alias => {
+                        } if ref_ == &alias.to_erly() => {
                             assert_eq!(from.node().as_str(), NODE);
                             assert!(
                                 matches!(payload, EtfTerm::Atom(atom) if atom.as_str() == "worker_alias_exit")
@@ -3249,7 +3286,7 @@ mod multi_scheduler_tests {
     fn named_runtime_routes_worker_monitors_demonitors_and_down_completions() {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new(PEER.parse().unwrap(), 99, 0, 1);
+        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 99, 0, 1));
         let public_node: Atom = NODE.parse().unwrap();
         let completion_ref = Ref::new(public_node.clone(), 0, &[41]).expect("valid ref");
         let cancel_ref = Ref::new(public_node, 0, &[42]).expect("valid ref");
@@ -3264,14 +3301,14 @@ mod multi_scheduler_tests {
         let producer_cancel_ref = cancel_ref.clone();
         let config = runtime_assembly::attach_runtime_service(
             VmConfig::new().scheduler_topology(topology),
-            move |_, _| {
+            move |scheduler, _| {
                 Ok::<_, Infallible>(RelationshipProducer {
                     trigger: Arc::clone(&producer_trigger),
                     cancel: Arc::clone(&producer_cancel),
                     target: producer_target.clone(),
                     watched_name: None,
-                    completion_ref: producer_completion_ref.clone(),
-                    cancel_ref: producer_cancel_ref.clone(),
+                    completion_ref: exact_ref(scheduler, producer_completion_ref.clone()),
+                    cancel_ref: exact_ref(scheduler, producer_cancel_ref.clone()),
                     setup: setup_tx.clone(),
                     down: down_tx.clone(),
                     worker: false,
@@ -3352,7 +3389,7 @@ mod multi_scheduler_tests {
                             ref_,
                         } = *message
                     {
-                        assert_eq!(watched, target);
+                        assert_eq!(watched, target.to_erly());
                         wire_watcher.get_or_insert(from.clone());
                         assert_eq!(wire_watcher.as_ref(), Some(&from));
                         if ref_.ids() == completion_ref.ids() {
@@ -3385,7 +3422,7 @@ mod multi_scheduler_tests {
 
         runtime
             .block_on(peer.send(DistMessage::MonitorPExit {
-                from: MonitorTarget::Pid(target.clone()),
+                from: MonitorTarget::Pid(target.to_erly()),
                 to: wire_watcher.clone(),
                 ref_: wire_completion_ref,
                 reason: EtfTerm::Atom("finished".parse().unwrap()),
@@ -3403,7 +3440,7 @@ mod multi_scheduler_tests {
                     if let DistEvent::Message(message) = event
                         && let DistMessage::DemonitorP { from, to, ref_ } = *message
                         && from == wire_watcher
-                        && to == MonitorTarget::Pid(target.clone())
+                        && to == MonitorTarget::Pid(target.to_erly())
                         && ref_ == wire_cancel_ref
                     {
                         return true;
@@ -3431,7 +3468,7 @@ mod multi_scheduler_tests {
     fn named_runtime_routes_worker_name_monitor_lifecycle_with_otp_wire_terms() {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new(PEER.parse().unwrap(), 0, 0, 1);
+        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 0, 0, 1));
         let watched_name: Atom = "registered_worker".parse().unwrap();
         let public_node: Atom = NODE.parse().unwrap();
         let completion_ref = Ref::new(public_node.clone(), 0, &[43]).expect("valid ref");
@@ -3448,14 +3485,14 @@ mod multi_scheduler_tests {
         let producer_cancel_ref = cancel_ref.clone();
         let config = runtime_assembly::attach_runtime_service(
             VmConfig::new().scheduler_topology(topology),
-            move |_, _| {
+            move |scheduler, _| {
                 Ok::<_, Infallible>(RelationshipProducer {
                     trigger: Arc::clone(&producer_trigger),
                     cancel: Arc::clone(&producer_cancel),
                     target: producer_target.clone(),
                     watched_name: Some(producer_name.clone()),
-                    completion_ref: producer_completion_ref.clone(),
-                    cancel_ref: producer_cancel_ref.clone(),
+                    completion_ref: exact_ref(scheduler, producer_completion_ref.clone()),
+                    cancel_ref: exact_ref(scheduler, producer_cancel_ref.clone()),
                     setup: setup_tx.clone(),
                     down: down_tx.clone(),
                     worker: false,
@@ -3626,10 +3663,13 @@ mod multi_scheduler_tests {
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
         let watched_name: Atom = "local_worker_name".parse().unwrap();
         let remote_node: Atom = PEER.parse().unwrap();
-        let remote_watcher = Pid::new(remote_node.clone(), 17, 0, 1);
-        let completion_ref = Ref::new(remote_node.clone(), 1, &[71]).expect("valid ref");
-        let cancel_ref = Ref::new(remote_node.clone(), 1, &[72]).expect("valid ref");
-        let disconnect_ref = Ref::new(remote_node, 1, &[73]).expect("valid ref");
+        let remote_watcher = DreamPid::external(Pid::new(remote_node.clone(), 17, 0, 1));
+        let completion_ref =
+            DreamRef::external(Ref::new(remote_node.clone(), 1, &[71]).expect("valid ref"));
+        let cancel_ref =
+            DreamRef::external(Ref::new(remote_node.clone(), 1, &[72]).expect("valid ref"));
+        let disconnect_ref =
+            DreamRef::external(Ref::new(remote_node, 1, &[73]).expect("valid ref"));
         let rename = Arc::new(AtomicBool::new(false));
         let exit_original = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -3655,7 +3695,7 @@ mod multi_scheduler_tests {
                     replacement: None,
                     renamed: false,
                     exited: false,
-                    active_monitors: HashSet::new(),
+                    active_monitors: HashMap::new(),
                 })
             },
         );
@@ -3719,9 +3759,9 @@ mod multi_scheduler_tests {
         for ref_ in [&completion_ref, &cancel_ref] {
             runtime
                 .block_on(peer.send(DistMessage::MonitorP {
-                    from: remote_watcher.clone(),
+                    from: remote_watcher.to_erly(),
                     to: MonitorTarget::Name(watched_name.clone()),
-                    ref_: ref_.clone(),
+                    ref_: ref_.to_erly(),
                 }))
                 .expect("peer sends registered-name monitor");
         }
@@ -3742,9 +3782,9 @@ mod multi_scheduler_tests {
             .expect("worker reassigns the registered name");
         runtime
             .block_on(peer.send(DistMessage::DemonitorP {
-                from: remote_watcher.clone(),
+                from: remote_watcher.to_erly(),
                 to: MonitorTarget::Name(watched_name.clone()),
-                ref_: cancel_ref.clone(),
+                ref_: cancel_ref.to_erly(),
             }))
             .expect("peer cancels the original named monitor");
         assert_eq!(
@@ -3771,8 +3811,8 @@ mod multi_scheduler_tests {
                             reason: EtfTerm::Atom(reason),
                         } = message.as_ref()
                         && name == &watched_name
-                        && to == &remote_watcher
-                        && ref_ == &completion_ref
+                        && to == &remote_watcher.to_erly()
+                        && ref_ == &completion_ref.to_erly()
                         && reason.as_str() == "finished"
                     {
                         return true;
@@ -3785,9 +3825,9 @@ mod multi_scheduler_tests {
 
         runtime
             .block_on(peer.send(DistMessage::MonitorP {
-                from: remote_watcher,
+                from: remote_watcher.to_erly(),
                 to: MonitorTarget::Name(watched_name),
-                ref_: disconnect_ref,
+                ref_: disconnect_ref.to_erly(),
             }))
             .expect("peer monitors the replacement name owner");
         assert_eq!(
@@ -3825,7 +3865,7 @@ mod multi_scheduler_tests {
             .expect("private EPMD starts");
         let epmd_address = epmd.address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let target = Pid::new(PEER.parse().unwrap(), 129, 0, 1);
+        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 129, 0, 1));
         let ref_ = Ref::new("nonode@nohost".parse().unwrap(), 0, &[97]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
@@ -3835,11 +3875,11 @@ mod multi_scheduler_tests {
         let producer_ref = ref_.clone();
         let config = runtime_assembly::attach_runtime_service(
             VmConfig::new().scheduler_topology(topology),
-            move |_, _| {
+            move |scheduler, _| {
                 Ok::<_, Infallible>(NodeDownLifecycleProducer {
                     trigger: Arc::clone(&producer_trigger),
                     target: producer_target.clone(),
-                    ref_: producer_ref.clone(),
+                    ref_: exact_ref(scheduler, producer_ref.clone()),
                     setup: setup_tx.clone(),
                     completed: completed_tx.clone(),
                     worker: false,
@@ -3904,14 +3944,14 @@ mod multi_scheduler_tests {
                         continue;
                     };
                     match *message {
-                        DistMessage::Link { from, to } if to == target => {
+                        DistMessage::Link { from, to } if to == target.to_erly() => {
                             wire_owner = Some(from);
                         }
                         DistMessage::MonitorP {
                             from,
                             to: MonitorTarget::Pid(watched),
                             ref_: actual_ref,
-                        } if watched == target && actual_ref.ids() == ref_.ids() => {
+                        } if watched == target.to_erly() && actual_ref.ids() == ref_.ids() => {
                             if let Some(existing) = wire_owner.as_ref() {
                                 assert_eq!(existing.id(), from.id());
                             }
@@ -3963,9 +4003,11 @@ mod multi_scheduler_tests {
             .expect("private EPMD starts");
         let epmd_address = epmd.address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let watcher = Pid::new(PEER.parse().unwrap(), 131, 0, 1);
+        let watcher = DreamPid::external(Pid::new(PEER.parse().unwrap(), 131, 0, 1));
         let target = Pid::new("nonode@nohost".parse().unwrap(), 8_081, 0, 0);
-        let ref_ = Ref::new(PEER.parse().unwrap(), 1, &[101]).expect("valid remote ref");
+        let ref_ = DreamRef::external(
+            Ref::new(PEER.parse().unwrap(), 1, &[101]).expect("valid remote ref"),
+        );
         let trigger = Arc::new(AtomicBool::new(false));
         let (source_tx, source_rx) = mpsc::channel();
         let producer_trigger = Arc::clone(&trigger);
@@ -3974,11 +4016,11 @@ mod multi_scheduler_tests {
         let producer_ref = ref_.clone();
         let config = runtime_assembly::attach_runtime_service(
             VmConfig::new().scheduler_topology(topology),
-            move |_, _| {
+            move |scheduler, _| {
                 Ok::<_, Infallible>(WorkerNoprocReplyProducer {
                     trigger: Arc::clone(&producer_trigger),
                     watcher: producer_watcher.clone(),
-                    target: producer_target.clone(),
+                    target: exact_pid(scheduler, producer_target.clone()),
                     ref_: producer_ref.clone(),
                     source: source_tx.clone(),
                     worker: false,
@@ -4046,8 +4088,8 @@ mod multi_scheduler_tests {
                         } = message.as_ref()
                         && from.id() == target.id()
                         && from.node().as_str() == NODE
-                        && to == &watcher
-                        && actual_ref == &ref_
+                        && to == &watcher.to_erly()
+                        && actual_ref == &ref_.to_erly()
                         && reason.as_str() == "noproc"
                     {
                         return true;
@@ -4205,7 +4247,12 @@ mod multi_scheduler_tests {
             .block_on(peer.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
             .expect("peer listens before the worker requests a connection");
 
-        let target = Pid::new(PEER.parse().unwrap(), 211, 0, peer.node_creation());
+        let target = DreamPid::external(Pid::new(
+            PEER.parse().unwrap(),
+            211,
+            0,
+            peer.node_creation(),
+        ));
         let trigger = Arc::new(AtomicBool::new(false));
         let (source_tx, source_rx) = mpsc::channel();
         let (connected_tx, connected_rx) = mpsc::channel();
@@ -4254,7 +4301,7 @@ mod multi_scheduler_tests {
                 .expect("auto-connect resolves")
         );
 
-        let (dist_tx, dist_rx) = DistInbox::new();
+        let (dist_tx, dist_rx) = DistInbox::new_in_domain(peer.identity_domain().clone());
         let saw_send = runtime.block_on(async {
             for _ in 0..100 {
                 peer.poll_all(&dist_tx)
@@ -4262,7 +4309,7 @@ mod multi_scheduler_tests {
                     .expect("peer polling succeeds");
                 for event in dist_rx.drain() {
                     if let dreamvm_resources::DistEvent::Send { to, msg, .. } = event
-                        && to.inner().id() == target.id()
+                        && to.id() == target.id()
                         && msg.into_term().as_int() == Some(5150)
                     {
                         return true;
@@ -4292,7 +4339,7 @@ mod multi_scheduler_tests {
             ))
             .expect("private EPMD starts");
         let epmd_address = epmd.address();
-        let target = Pid::new(PEER.parse().unwrap(), 223, 0, 1);
+        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 223, 0, 1));
         let ref_ = Ref::new(NODE.parse().unwrap(), 0, &[109]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let evacuate = Arc::new(AtomicBool::new(false));
@@ -4311,12 +4358,12 @@ mod multi_scheduler_tests {
                 let down_reported = Arc::clone(&down_reported);
                 let target = target.clone();
                 let ref_ = ref_.clone();
-                move |_, _| {
+                move |scheduler, _| {
                     Ok::<_, Infallible>(MigrationMonitorProducer {
                         trigger: Arc::clone(&trigger),
                         evacuate: Arc::clone(&evacuate),
                         target: target.clone(),
-                        ref_: ref_.clone(),
+                        ref_: exact_ref(scheduler, ref_.clone()),
                         owner: Arc::clone(&owner),
                         setup: setup_tx.clone(),
                         migrated: migrated_tx.clone(),
@@ -4383,7 +4430,7 @@ mod multi_scheduler_tests {
                             to: MonitorTarget::Pid(watched),
                             ref_: wire_ref,
                         } = *message
-                        && watched == target
+                        && watched == target.to_erly()
                         && wire_ref.ids() == ref_.ids()
                     {
                         return (from, wire_ref);
@@ -4403,7 +4450,7 @@ mod multi_scheduler_tests {
 
         runtime
             .block_on(peer.send(DistMessage::MonitorPExit {
-                from: MonitorTarget::Pid(target.clone()),
+                from: MonitorTarget::Pid(target.to_erly()),
                 to: wire_watcher,
                 ref_: wire_ref,
                 reason: EtfTerm::Atom("migrated".parse().unwrap()),
@@ -4435,7 +4482,7 @@ mod multi_scheduler_tests {
             ))
             .expect("private EPMD starts");
         let epmd_address = epmd.address();
-        let target = Pid::new(PEER.parse().unwrap(), 227, 0, 1);
+        let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 227, 0, 1));
         let (source_tx, source_rx) = mpsc::channel();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
         let config = runtime_assembly::attach_runtime_service(
@@ -4528,8 +4575,8 @@ mod multi_scheduler_tests {
     fn named_runtime_routes_worker_link_unlink_and_peer_exit_lifecycle() {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
-        let unlink_target = Pid::new(PEER.parse().unwrap(), 120, 0, 1);
-        let exit_target = Pid::new(PEER.parse().unwrap(), 121, 0, 1);
+        let unlink_target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 120, 0, 1));
+        let exit_target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 121, 0, 1));
         let trigger = Arc::new(AtomicBool::new(false));
         let unlink = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
@@ -4618,9 +4665,9 @@ mod multi_scheduler_tests {
                     if let DistEvent::Message(message) = event
                         && let DistMessage::Link { from, to } = *message
                     {
-                        if to == unlink_target {
+                        if to == unlink_target.to_erly() {
                             wire_unlinker = Some(from);
-                        } else if to == exit_target {
+                        } else if to == exit_target.to_erly() {
                             wire_exit_receiver = Some(from);
                         }
                     }
@@ -4640,7 +4687,7 @@ mod multi_scheduler_tests {
 
         runtime
             .block_on(peer.send(DistMessage::Exit {
-                from: exit_target.clone(),
+                from: exit_target.to_erly(),
                 to: wire_exit_receiver,
                 reason: EtfTerm::Atom("peer_finished".parse().unwrap()),
                 trace_token: None,
@@ -4658,7 +4705,7 @@ mod multi_scheduler_tests {
                     if let DistEvent::Message(message) = event
                         && let DistMessage::UnlinkId { id, from, to } = *message
                         && from == wire_unlinker
-                        && to == unlink_target
+                        && to == unlink_target.to_erly()
                     {
                         return Some((id, from, to));
                     }

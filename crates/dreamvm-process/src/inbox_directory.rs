@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid, VmIdentityDomain};
 
 use crate::inbox::InboxProducer;
 
@@ -32,6 +32,7 @@ type DirectoryEntry = (usize, Arc<InboxProducer>);
 /// `Arc`-shared across every sibling `ProcessTable` via the scheduler
 /// `Environment`. See the module docs for the lifecycle and the N=1 fast path.
 pub struct InboxDirectory {
+    domain: VmIdentityDomain,
     /// Per-shard `(id, serial) -> (home, producer)` maps. Empty until the first cross-
     /// scheduler-reachable process is published (never, at `+S 1`).
     ///
@@ -59,25 +60,27 @@ pub struct InboxDirectory {
 
 impl InboxDirectory {
     /// Create an empty directory (no entries; the resident fast path applies).
-    pub fn new() -> Self {
+    pub fn new(domain: VmIdentityDomain) -> Self {
         let mut shards = Vec::with_capacity(DIRECTORY_SHARDS);
         for _ in 0..DIRECTORY_SHARDS {
             shards.push(RwLock::new(HashMap::new()));
         }
         InboxDirectory {
+            domain,
             shards,
             len: AtomicUsize::new(0),
         }
     }
 
     #[inline]
-    fn shard_index(pid: &ErlPid) -> usize {
+    fn shard_index(pid: &Pid) -> usize {
         (pid.id() as usize) % DIRECTORY_SHARDS
     }
 
     #[inline]
-    fn local_key(pid: &ErlPid) -> u64 {
-        (pid.id() as u64) | ((pid.serial() as u64) << 32)
+    fn local_key(&self, pid: &Pid) -> Option<u64> {
+        let (id, serial) = pid.local_parts(&self.domain)?;
+        Some((id as u64) | ((serial as u64) << 32))
     }
 
     /// `true` when no producer entry exists -- the resident `&mut` delivery path
@@ -99,13 +102,14 @@ impl InboxDirectory {
     /// Clones the entry out so the caller stages + posts the `Wake` without
     /// holding the shard lock.
     #[inline]
-    pub fn get(&self, pid: &ErlPid) -> Option<DirectoryEntry> {
+    pub fn get(&self, pid: &Pid) -> Option<DirectoryEntry> {
         if self.is_empty() {
             return None;
         }
+        let key = self.local_key(pid)?;
         let shard = &self.shards[Self::shard_index(pid)];
         let guard = shard.read().expect("inbox directory shard poisoned");
-        guard.get(&Self::local_key(pid)).cloned()
+        guard.get(&key).cloned()
     }
 
     /// Publish the local pid's `(id, serial) -> (home, producer)` entry (at
@@ -113,13 +117,13 @@ impl InboxDirectory {
     /// Overwrites a prior entry; the producer handle is migration-stable, so a
     /// re-publish on migration re-inserts the SAME `Arc` and refreshes `home` to
     /// the new owning scheduler.
-    pub fn set(&self, pid: ErlPid, home: usize, producer: Arc<InboxProducer>) {
-        let shard = &self.shards[Self::shard_index(&pid)];
+    pub fn set(&self, pid: &Pid, home: usize, producer: Arc<InboxProducer>) {
+        let key = self
+            .local_key(pid)
+            .expect("an inbox directory only accepts its VM's exact local pids");
+        let shard = &self.shards[Self::shard_index(pid)];
         let mut guard = shard.write().expect("inbox directory shard poisoned");
-        if guard
-            .insert(Self::local_key(&pid), (home, producer))
-            .is_none()
-        {
+        if guard.insert(key, (home, producer)).is_none() {
             self.len.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -127,23 +131,20 @@ impl InboxDirectory {
     /// Scrub `pid`'s entry at process exit (the same path that removes the
     /// `Process` from its table). A no-op for a pid that was never published
     /// (e.g. every pid at `+S 1`).
-    pub fn remove(&self, pid: &ErlPid) {
+    pub fn remove(&self, pid: &Pid) {
         // Fast path: nothing to scrub if no entry was ever published. Avoids a
         // write lock on every process exit at N=1.
         if self.is_empty() {
             return;
         }
+        let Some(key) = self.local_key(pid) else {
+            return;
+        };
         let shard = &self.shards[Self::shard_index(pid)];
         let mut guard = shard.write().expect("inbox directory shard poisoned");
-        if guard.remove(&Self::local_key(pid)).is_some() {
+        if guard.remove(&key).is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
-    }
-}
-
-impl Default for InboxDirectory {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -164,31 +165,31 @@ impl std::fmt::Debug for InboxDirectory {
 mod tests {
     use super::*;
     use dreamvm_term::Term;
-    use erly_symbols::Atom;
 
-    fn pid(n: u32) -> ErlPid {
-        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        ErlPid::new(node, n, 0, 0)
+    fn pid(domain: &VmIdentityDomain, n: u32) -> Pid {
+        domain.mint_pid(n, 0).expect("valid local test pid")
     }
 
     #[test]
     fn empty_directory_is_the_resident_fast_path() {
-        let dir = InboxDirectory::new();
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
         assert!(dir.is_empty());
         // get short-circuits to None without ever touching a shard lock.
-        assert!(dir.get(&pid(1)).is_none());
+        assert!(dir.get(&pid(&domain, 1)).is_none());
         assert_eq!(dir.len(), 0);
     }
 
     #[test]
     fn set_then_get_returns_the_same_producer_handle() {
-        let dir = InboxDirectory::new();
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
         let inbox = crate::inbox::Inbox::new();
         let producer = inbox.producer();
-        dir.set(pid(7), 0, Arc::clone(&producer));
+        dir.set(&pid(&domain, 7), 0, Arc::clone(&producer));
         assert!(!dir.is_empty());
         assert_eq!(dir.len(), 1);
-        let (home, got) = dir.get(&pid(7)).expect("entry present");
+        let (home, got) = dir.get(&pid(&domain, 7)).expect("entry present");
         assert_eq!(home, 0, "the published home is returned");
         assert!(
             Arc::ptr_eq(&got, &producer),
@@ -203,58 +204,59 @@ mod tests {
 
     #[test]
     fn remove_scrubs_and_restores_the_fast_path() {
-        let dir = InboxDirectory::new();
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
         let inbox = crate::inbox::Inbox::new();
-        dir.set(pid(3), 0, inbox.producer());
+        dir.set(&pid(&domain, 3), 0, inbox.producer());
         assert_eq!(dir.len(), 1);
-        dir.remove(&pid(3));
+        dir.remove(&pid(&domain, 3));
         assert!(dir.is_empty(), "scrub restores the empty fast path");
-        assert!(dir.get(&pid(3)).is_none());
+        assert!(dir.get(&pid(&domain, 3)).is_none());
     }
 
     #[test]
     fn re_set_same_pid_does_not_double_count() {
-        let dir = InboxDirectory::new();
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
         let inbox = crate::inbox::Inbox::new();
-        dir.set(pid(5), 0, inbox.producer());
-        dir.set(pid(5), 1, inbox.producer()); // re-publish (e.g. migration install) refreshes home
+        dir.set(&pid(&domain, 5), 0, inbox.producer());
+        dir.set(&pid(&domain, 5), 1, inbox.producer()); // re-publish (e.g. migration install) refreshes home
         assert_eq!(dir.len(), 1, "overwrite does not bump the live count");
-        dir.remove(&pid(5));
+        dir.remove(&pid(&domain, 5));
         assert_eq!(dir.len(), 0);
     }
 
     #[test]
-    fn wire_round_tripped_local_pid_uses_the_same_directory_entry() {
-        let dir = InboxDirectory::new();
+    fn exact_current_source_erased_pid_uses_the_same_directory_entry() {
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
         let inbox = crate::inbox::Inbox::new();
-        let internal = pid(9);
-        dir.set(internal.clone(), 2, inbox.producer());
+        let internal = pid(&domain, 9);
+        dir.set(&internal, 2, inbox.producer());
 
-        let wire = ErlPid::new(
-            "embedded@host".parse::<Atom>().expect("valid atom"),
-            internal.id(),
-            internal.serial(),
-            73,
-        );
+        let source_erased = domain
+            .classify_pid(internal.to_erly(), None)
+            .expect("exact-current source-erased pid");
         assert_eq!(
-            dir.get(&wire).map(|(home, _)| home),
+            dir.get(&source_erased).map(|(home, _)| home),
             Some(2),
-            "node alias and wire creation do not change local process ownership"
+            "VM-bound classification recovers the existing local directory key"
         );
-        dir.remove(&wire);
+        dir.remove(&source_erased);
         assert!(dir.is_empty());
     }
 
     #[test]
     fn distinct_pids_route_to_their_own_producers() {
-        let dir = InboxDirectory::new();
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
         let a = crate::inbox::Inbox::new();
         let b = crate::inbox::Inbox::new();
-        dir.set(pid(1), 0, a.producer());
-        dir.set(pid(2), 1, b.producer());
+        dir.set(&pid(&domain, 1), 0, a.producer());
+        dir.set(&pid(&domain, 2), 1, b.producer());
         assert_eq!(dir.len(), 2);
         // A message for pid(1) reaches a, not b.
-        dir.get(&pid(1))
+        dir.get(&pid(&domain, 1))
             .expect("a")
             .1
             .stage_message(Term::int(1), None);
@@ -267,10 +269,11 @@ mod tests {
 
     #[test]
     fn remove_of_unpublished_pid_is_a_noop() {
-        let dir = InboxDirectory::new();
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
         let inbox = crate::inbox::Inbox::new();
-        dir.set(pid(1), 0, inbox.producer());
-        dir.remove(&pid(99)); // never published
+        dir.set(&pid(&domain, 1), 0, inbox.producer());
+        dir.remove(&pid(&domain, 99)); // never published
         assert_eq!(dir.len(), 1, "scrubbing an absent pid leaves the count");
     }
 }

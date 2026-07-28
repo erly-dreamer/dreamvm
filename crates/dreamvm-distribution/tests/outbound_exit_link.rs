@@ -39,12 +39,13 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
+use dreamvm_term::Pid as DreamPid;
 
 use dreamvm_distribution::{apply_events_to_table, collect_dist_events};
 
 use erly_erldist::{Connection, DFlag, DFlags, DistEvent as ErlyDistEvent, DistMessage};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
 /// Encode `msg` over the shared erly codec and decode it back through a peer
 /// connection, returning the decoded `DistMessage`. This is the exact codec
@@ -97,7 +98,7 @@ fn link_emits_dop_link_and_receiver_records_link() {
     // Outbound op as PeerConnection::send_link builds it.
     let outbound = DistMessage::Link {
         from: local.clone(),
-        to: target.clone(),
+        to: target.to_erly(),
     };
 
     // 1. Wire shape: round-trips as DOP_LINK with the same from/to.
@@ -111,9 +112,10 @@ fn link_emits_dop_link_and_receiver_records_link() {
     }
 
     // 2. Receiver effect: the inbound handler queues Signal::Link on the target.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(recv_table.identity_domain().clone());
     assert!(
-        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, &NodeName::parse("dream1@host").unwrap(),)
+            .expect("collect"),
         "DOP_LINK must push a DistEvent"
     );
     drop(tx);
@@ -128,7 +130,7 @@ fn link_emits_dop_link_and_receiver_records_link() {
         .expect("target must have a queued signal");
     match sig {
         Signal::Link { from } => assert_eq!(
-            from.inner().id(),
+            from.to_erly().id(),
             local.id(),
             "Signal::Link.from = the remote linker"
         ),
@@ -148,7 +150,7 @@ fn exit_2_emits_dop_exit2_and_receiver_delivers_exit() {
 
     let outbound = DistMessage::Exit2 {
         from: from.clone(),
-        to: target.clone(),
+        to: target.to_erly(),
         reason: EtfTerm::Atom(Atom::from_utf8(b"kill").unwrap()),
         trace_token: None,
     };
@@ -185,9 +187,10 @@ fn exit_2_emits_dop_exit2_and_receiver_delivers_exit() {
 
     // 2. Receiver effect: the inbound handler delivers an Exit signal (not
     // link-propagated).
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(recv_table.identity_domain().clone());
     assert!(
-        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, &NodeName::parse("dream1@host").unwrap(),)
+            .expect("collect"),
         "DOP_EXIT2 must push a DistEvent"
     );
     drop(tx);
@@ -204,7 +207,7 @@ fn exit_2_emits_dop_exit2_and_receiver_delivers_exit() {
         Signal::Exit {
             from: f, link_exit, ..
         } => {
-            assert_eq!(f.inner().id(), from.id(), "Exit.from = the signaller");
+            assert_eq!(f.to_erly().id(), from.id(), "Exit.from = the signaller");
             assert!(
                 !link_exit,
                 "exit/2 is a direct (non-link-propagated) exit signal"
@@ -228,7 +231,7 @@ fn unlink_emits_dop_unlink_id_and_receiver_acks() {
     let outbound = DistMessage::UnlinkId {
         id: unlink_id,
         from: local.clone(),
-        to: target.clone(),
+        to: target.to_erly(),
     };
 
     // 1. Wire shape: DOP_UNLINK_ID (op 35) carrying the id.
@@ -243,9 +246,10 @@ fn unlink_emits_dop_unlink_id_and_receiver_acks() {
     }
 
     // 2. Receiver effect: Signal::Unlink queued + a DOP_UNLINK_ID_ACK reply.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(recv_table.identity_domain().clone());
     assert!(
-        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, &NodeName::parse("dream1@host").unwrap(),)
+            .expect("collect"),
         "DOP_UNLINK_ID must push a DistEvent"
     );
     drop(tx);
@@ -260,7 +264,11 @@ fn unlink_emits_dop_unlink_id_and_receiver_acks() {
         .expect("target must have a queued unlink signal");
     match sig {
         Signal::Unlink { from, id } => {
-            assert_eq!(from.inner().id(), local.id(), "Unlink.from = the unlinker");
+            assert_eq!(
+                from.to_erly().id(),
+                local.id(),
+                "Unlink.from = the unlinker"
+            );
             assert_eq!(id, unlink_id, "Unlink carries the dist id for the ack");
         }
         other => panic!("expected Signal::Unlink, got {other:?}"),
@@ -295,7 +303,7 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
     let inbound_ack = DistMessage::UnlinkIdAck {
         id: unlink_id,
         from: remote.clone(),
-        to: initiator.clone(),
+        to: initiator.to_erly(),
     };
 
     // 1. Wire shape: round-trips as DOP_UNLINK_ID_ACK with the id intact.
@@ -311,9 +319,10 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
 
     // 2. Initiator effect: Signal::UnlinkAck queued (the interp drain clears the
     // link iff links_unlinking[from] == id).
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(init_table.identity_domain().clone());
     assert!(
-        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, &NodeName::parse("dream2@host").unwrap(),)
+            .expect("collect"),
         "DOP_UNLINK_ID_ACK must push a DistEvent"
     );
     drop(tx);
@@ -328,7 +337,11 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
         .expect("initiator must have a queued unlink-ack signal");
     match sig {
         Signal::UnlinkAck { from, id } => {
-            assert_eq!(from.inner().id(), remote.id(), "ack from the remote acker");
+            assert_eq!(
+                from.to_erly().id(),
+                remote.id(),
+                "ack from the remote acker"
+            );
             assert_eq!(id, unlink_id, "ack id matches the outbound unlink id");
         }
         other => panic!("expected Signal::UnlinkAck, got {other:?}"),
@@ -357,7 +370,7 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
 
     // The dead local process (on the node whose process just died) and the
     // remote linker that linked to it (lives on the receiving peer).
-    let dead_local = remote_pid("dream1@host", 21);
+    let dead_local = DreamPid::external(remote_pid("dream1@host", 21));
     let remote_linker = remote_pid("dream2@host", 23);
 
     // The connection-level dist_links table records the inbound DOP_LINK half
@@ -414,15 +427,16 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
     // router resolves it to the local pid). Rebuild the inbound message with the
     // receiver's actual linker pid as the target.
     let inbound = DistMessage::Exit {
-        from: dead_local.clone(),
-        to: linker.clone(),
+        from: dead_local.to_erly(),
+        to: linker.to_erly(),
         reason,
         trace_token: None,
     };
 
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(recv_table.identity_domain().clone());
     assert!(
-        collect_dist_events(&inbound, &at, &tx, None, 0).expect("collect"),
+        collect_dist_events(&inbound, &at, &tx, &NodeName::parse("dream1@host").unwrap(),)
+            .expect("collect"),
         "DOP_EXIT must push a DistEvent"
     );
     drop(tx);
@@ -443,7 +457,7 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
             from: f, link_exit, ..
         } => {
             assert_eq!(
-                f.inner().id(),
+                f.to_erly().id(),
                 dead_local.id(),
                 "Exit.from = the dead process"
             );

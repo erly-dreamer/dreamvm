@@ -22,8 +22,8 @@ use dreamvm_term::Term;
 use erly_symbols::Atom;
 
 use crate::helpers::{
-    as_map, badarg, badkey, badmap, is_function_of_arity, make_map_sorted, map_put,
-    map_put_persistent, map_repr, map_repr_get,
+    as_map, badarg, badkey, badmap, is_function_of_arity, make_map_preserved, make_map_sorted,
+    map_put, map_put_persistent, map_repr, map_repr_get,
 };
 
 /// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
@@ -104,16 +104,17 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
         Some(v) => v.clone(),
         None => return Err(badkey(key.clone())),
     };
-    // Key is present -- materialise sorted Vec for the continuation.
+    // Key is present -- materialise the stored order for the continuation.
     // For HamtMap this is O(n log n), but that cost is unavoidable: the
-    // ApplyFunContinuation stores a sorted Vec so the resume hook can use
-    // map_put (which maintains sorted order). The sort happens only on the
-    // success path (key found), never on the fast-reject path (key absent).
+    // ApplyFunContinuation stores a Vec so the resume hook can update the
+    // existing position without recanonicalizing lifecycle-stale enumeration.
+    // HAMTs are sorted by `as_map`; flat maps retain their stored order.
     let pairs_owned = as_map(map)
         .expect("map_repr confirmed this is a map")
         .into_owned();
     let idx = pairs_owned
-        .binary_search_by(|(k, _)| k.cmp(key))
+        .iter()
+        .position(|(candidate, _)| candidate == key)
         .expect("key was confirmed present via map_repr_get");
     process.charge_reductions(1);
 
@@ -145,7 +146,7 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
         return Ok(NativeOutcome::Return(ok_term()));
     }
     let new_pairs = map_put(pairs_owned, key.clone(), new_value);
-    Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
+    Ok(NativeOutcome::Return(make_map_preserved(new_pairs)))
 }
 
 // ---------------------------------------------------------------------------
@@ -183,16 +184,17 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
         return Err(badarg());
     }
     let found_value = map_repr_get(&repr, key).cloned();
-    // Materialise sorted Vec only when needed (key present) for the continuation.
+    // Materialise stored order only when needed (key present) for the continuation.
     // Absent-key path inserts Init directly without a sort on HamtMap.
     match found_value {
         Some(old_value) => {
-            // Key present -- materialise for the sorted-Vec continuation.
+            // Key present -- materialise for the continuation.
             let pairs_owned = as_map(map)
                 .expect("map_repr confirmed this is a map")
                 .into_owned();
             let idx = pairs_owned
-                .binary_search_by(|(k, _)| k.cmp(key))
+                .iter()
+                .position(|(candidate, _)| candidate == key)
                 .expect("key was confirmed present via map_repr_get");
             process.charge_reductions(1);
 
@@ -222,7 +224,7 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
                 return Ok(NativeOutcome::Return(ok_term()));
             }
             let new_pairs = map_put(pairs_owned, key.clone(), new_value);
-            Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
+            Ok(NativeOutcome::Return(make_map_preserved(new_pairs)))
         }
         None => {
             // Key absent: insert Init directly, no fun call. This is a plain
@@ -253,7 +255,7 @@ pub fn resume_maps_update_with_3(
     closure_result: Term,
 ) -> Result<NativeOutcome, Exception> {
     let new_pairs = map_put(pairs, key, closure_result);
-    Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
+    Ok(NativeOutcome::Return(make_map_preserved(new_pairs)))
 }
 
 /// Resume hook for `maps:update_with/4`, with the same shape as
@@ -265,7 +267,7 @@ pub fn resume_maps_update_with_4(
     closure_result: Term,
 ) -> Result<NativeOutcome, Exception> {
     let new_pairs = map_put(pairs, key, closure_result);
-    Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
+    Ok(NativeOutcome::Return(make_map_preserved(new_pairs)))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,12 +315,16 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     let mut result = pairs1.into_owned();
     let mut collisions: Vec<(usize, Term, Term, Term)> = Vec::new();
     for (k2, v2) in pairs2.iter() {
-        match result.binary_search_by(|(k, _)| k.cmp(k2)) {
-            Ok(idx) => {
+        match result.iter().position(|(candidate, _)| candidate == k2) {
+            Some(idx) => {
                 let v1 = result[idx].1.clone();
                 collisions.push((idx, k2.clone(), v1, v2.clone()));
             }
-            Err(idx) => {
+            None => {
+                let idx = result
+                    .iter()
+                    .position(|(candidate, _)| candidate > k2)
+                    .unwrap_or(result.len());
                 result.insert(idx, (k2.clone(), v2.clone()));
                 // Indices recorded earlier shift by one if they were >= idx.
                 for c in collisions.iter_mut() {
@@ -331,7 +337,7 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     }
 
     if collisions.is_empty() {
-        return Ok(NativeOutcome::Return(make_map_sorted(result)));
+        return Ok(NativeOutcome::Return(make_map_preserved(result)));
     }
 
     let (_, k, v1, v2) = collisions[0].clone();
@@ -358,7 +364,7 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
             }
             result[idx].1 = combined;
         }
-        Ok(NativeOutcome::Return(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_preserved(result)))
     }
 }
 
@@ -377,7 +383,7 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
     let prev = &collisions[next_idx - 1];
     result[prev.0].1 = closure_result;
     if next_idx >= collisions.len() {
-        return Ok(NativeOutcome::Return(make_map_sorted(result)));
+        return Ok(NativeOutcome::Return(make_map_preserved(result)));
     }
     let (_, k, v1, v2) = collisions[next_idx].clone();
     process.charge_reductions(1);
@@ -402,7 +408,7 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
             }
             result[idx].1 = combined;
         }
-        Ok(NativeOutcome::Return(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_preserved(result)))
     }
 }
 
@@ -443,7 +449,7 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
     // shared key, `Fun(K, V1, V2)`, one trap+resume step at a time.
     let mut shared: Vec<(Term, Term, Term)> = Vec::new();
     for (k1, v1) in pairs1.iter() {
-        if let Ok(idx2) = pairs2.binary_search_by(|(k, _)| k.cmp(k1)) {
+        if let Some(idx2) = pairs2.iter().position(|(candidate, _)| candidate == k1) {
             shared.push((k1.clone(), v1.clone(), pairs2[idx2].1.clone()));
         }
     }
@@ -477,7 +483,7 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
             }
             result.push((k, combined));
         }
-        Ok(NativeOutcome::Return(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_preserved(result)))
     }
 }
 
@@ -495,7 +501,7 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
     // The in-flight call was for shared[next_idx - 1].
     result.push((shared[next_idx - 1].0.clone(), closure_result));
     if next_idx >= shared.len() {
-        return Ok(NativeOutcome::Return(make_map_sorted(result)));
+        return Ok(NativeOutcome::Return(make_map_preserved(result)));
     }
     let (k, v1, v2) = shared[next_idx].clone();
     process.charge_reductions(1);
@@ -521,7 +527,7 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
             }
             result.push((k, combined));
         }
-        Ok(NativeOutcome::Return(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_preserved(result)))
     }
 }
 

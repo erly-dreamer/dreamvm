@@ -22,8 +22,8 @@ use dreamvm_process::{
 };
 use dreamvm_rust_process::{ExitDisposition, RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{
     ApplyResult, ContinueApply, GenServer, GenServerError, Timeout, apply_outcome,
@@ -33,7 +33,7 @@ use erly_node_substrate::{
     GenCallEnvelope, NodeSubstrate, SubstrateEvent, TimerError, classify_system_message,
     try_decode_system_message,
 };
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Pid as ErlPid};
 use futures_util::FutureExt;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -51,12 +51,11 @@ use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 /// the shared live identity before application services start.
 pub(crate) fn callback_can_route_pid(
     host_op_tx: &HostOpSender,
-    service_pid: &ErlPid,
-    target: &ErlPid,
+    _service_pid: &dreamvm_term::Pid,
+    target: &dreamvm_term::Pid,
 ) -> bool {
     let live_node = host_op_tx.live_node();
-    target.node() == service_pid.node()
-        || target.node().as_str() == live_node.as_str()
+    target.local_parts(host_op_tx.identity_domain()).is_some()
         || live_node.as_str() != "nonode@nohost"
 }
 
@@ -336,7 +335,7 @@ where
             .is_err()
         {
             let holder = match sched.process_table().whereis_name(name_idx) {
-                Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
+                Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.to_erly()),
                 _ => erly_etf::Term::Atom(Atom::known("undefined")),
             };
             sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
@@ -397,7 +396,7 @@ fn startup_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// hibernating spawn share one boot path (name registration, init, teardown on
 /// failure, host install) and differ only in which drive loop they launch.
 struct GenServerBoot<S> {
-    pid: ErlPid,
+    pid: DreamPid,
     inbound: GenServerInbound,
     wiring: SubstrateWiring,
     state: S,
@@ -406,7 +405,7 @@ struct GenServerBoot<S> {
 }
 
 struct PreparedGenServer {
-    pid: ErlPid,
+    pid: DreamPid,
     inbound: GenServerInbound,
     wiring: SubstrateWiring,
     name_idx: Option<dreamvm_term::AtomIndex>,
@@ -421,19 +420,19 @@ struct PreparedGenServer {
 pub(crate) trait HostedDriver: Send + 'static {
     type State: Send + 'static;
 
-    fn bind_pid(_state: &mut Self::State, _pid: &ErlPid) {}
+    fn bind_pid(_state: &mut Self::State, _pid: &DreamPid) {}
 
     fn started(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
-        pid: &ErlPid,
+        pid: &DreamPid,
         state: Self::State,
     ) -> Served<Self::State>;
 
     fn run_continue(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
-        pid: &ErlPid,
+        pid: &DreamPid,
         state: Self::State,
         cont: EtfTerm,
     ) -> ContinueControl<Self::State>;
@@ -441,23 +440,28 @@ pub(crate) trait HostedDriver: Send + 'static {
     fn serve_one(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
-        pid: &ErlPid,
+        pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
         term: DreamTerm,
     ) -> Served<Self::State>;
 
-    fn stop_continue(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm, state: Self::State);
+    fn stop_continue(
+        tx: &mut DreamSubstrateTx,
+        pid: &DreamPid,
+        reason: EtfTerm,
+        state: Self::State,
+    );
 
     fn terminate_from_vm_exit(
         tx: &mut DreamSubstrateTx,
-        pid: &ErlPid,
+        pid: &DreamPid,
         atom_table: &AtomTable,
         reason: DreamTerm,
         state: Self::State,
     );
 
-    fn shutdown(tx: &mut DreamSubstrateTx, pid: &ErlPid, state: Self::State);
+    fn shutdown(tx: &mut DreamSubstrateTx, pid: &DreamPid, state: Self::State);
 }
 
 pub(crate) trait HostedHibernateDriver: HostedDriver {
@@ -713,14 +717,14 @@ struct FacadeDriver<G>(PhantomData<G>);
 impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     type State = FacadeState<G>;
 
-    fn bind_pid(state: &mut Self::State, pid: &ErlPid) {
-        state.reply_router.bind_pid(pid);
+    fn bind_pid(state: &mut Self::State, pid: &DreamPid) {
+        state.reply_router.bind_pid(&pid.to_erly());
     }
 
     fn started(
         _tx: &mut DreamSubstrateTx,
         _timer: &mut ReceiveTimeout,
-        _pid: &ErlPid,
+        _pid: &DreamPid,
         state: Self::State,
     ) -> Served<Self::State> {
         Served::Continue(state)
@@ -729,7 +733,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     fn run_continue(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
-        pid: &ErlPid,
+        pid: &DreamPid,
         state: Self::State,
         cont: EtfTerm,
     ) -> ContinueControl<Self::State> {
@@ -739,7 +743,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     fn serve_one(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
-        pid: &ErlPid,
+        pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
         term: DreamTerm,
@@ -747,7 +751,12 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         serve_one_facade::<G>(tx, timer, pid, atom_table, state, term)
     }
 
-    fn stop_continue(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm, state: Self::State) {
+    fn stop_continue(
+        tx: &mut DreamSubstrateTx,
+        pid: &DreamPid,
+        reason: EtfTerm,
+        state: Self::State,
+    ) {
         let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
         let mut context = raw::Context::new(&state.reply_router);
         G::terminate(reason.clone(), state.inner, &mut context);
@@ -758,7 +767,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
 
     fn terminate_from_vm_exit(
         _tx: &mut DreamSubstrateTx,
-        _pid: &ErlPid,
+        _pid: &DreamPid,
         _atom_table: &AtomTable,
         reason: DreamTerm,
         state: Self::State,
@@ -769,7 +778,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         G::terminate(reason, state.inner, &mut context);
     }
 
-    fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &ErlPid, state: Self::State) {
+    fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &DreamPid, state: Self::State) {
         let mut context = raw::Context::new(&state.reply_router);
         G::terminate(
             EtfTerm::Atom(Atom::known("shutdown")),
@@ -804,7 +813,7 @@ pub fn spawn_gen_server<G: RawGenServer>(
     name: Atom,
     init_args: EtfTerm,
     runtime: &Handle,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
+) -> Result<DreamPid, GenServerError<SubstrateError>> {
     spawn_raw_gen_server_with_limits::<G>(
         sched,
         Some(name),
@@ -820,7 +829,7 @@ pub(crate) fn spawn_raw_gen_server_with_limits<G: RawGenServer>(
     init_args: EtfTerm,
     runtime: &Handle,
     pending_work_limits: PendingWorkLimits,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
+) -> Result<DreamPid, GenServerError<SubstrateError>> {
     let reply_router = raw::ReplyRouter::from_scheduler(sched);
     spawn_gen_server_with_init_reason_driver::<FacadeAdapter<G>, FacadeDriver<G>, _, EtfTerm>(
         sched,
@@ -842,7 +851,7 @@ pub(crate) fn spawn_gen_server_with_state_driver<G, D>(
     registration: Option<Atom>,
     state: D::State,
     runtime: &Handle,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
+) -> Result<DreamPid, GenServerError<SubstrateError>>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
@@ -860,7 +869,7 @@ pub(crate) fn spawn_gen_server_with_init_reason_driver<G, D, F, R>(
     runtime: &Handle,
     pending_work_limits: PendingWorkLimits,
     init: F,
-) -> Result<ErlPid, GenServerBootError<R>>
+) -> Result<DreamPid, GenServerBootError<R>>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
@@ -872,10 +881,10 @@ where
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
     // a callback panic exits it abnormally with `{rust_panic, Msg}`.
-    let exit_route = Some(crate::supervise::HostExitRoute {
-        pid: boot.pid.clone(),
-        host_op_tx: boot.wiring.host_op_tx.clone(),
-    });
+    let exit_route = Some(crate::supervise::HostExitRoute::new(
+        boot.pid.clone(),
+        boot.wiring.host_op_tx.clone(),
+    ));
     crate::supervise::spawn_supervised(
         runtime,
         "gen_server",
@@ -914,10 +923,10 @@ where
     let prepared = prepare_gen_server::<G, OffHeapTerm>(sched, registration, pending_work_limits)?;
     let pid = prepared.pid.clone();
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    let exit_route = Some(crate::supervise::HostExitRoute {
-        pid: pid.clone(),
-        host_op_tx: prepared.wiring.host_op_tx.clone(),
-    });
+    let exit_route = Some(crate::supervise::HostExitRoute::new(
+        pid.clone(),
+        prepared.wiring.host_op_tx.clone(),
+    ));
     crate::supervise::spawn_supervised(runtime, "gen_server", exit_route, async move {
         let Some(result) = await_async_owned_init(prepared.inbound.cancel_rx.clone(), init).await
         else {
@@ -993,7 +1002,7 @@ fn async_init_panic_reason(payload: Box<dyn std::any::Any + Send>) -> OffHeapTer
 
 fn fail_async_init(
     host_op_tx: &HostOpSender,
-    pid: &ErlPid,
+    pid: &DreamPid,
     reason: OffHeapTerm,
     ack_tx: tokio::sync::oneshot::Sender<InitAck>,
 ) {
@@ -1011,7 +1020,7 @@ fn spawn_gen_server_with_init_driver<G, D, F>(
     registration: Option<Atom>,
     runtime: &Handle,
     init: F,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
+) -> Result<DreamPid, GenServerError<SubstrateError>>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
@@ -1033,7 +1042,7 @@ pub(crate) fn spawn_gen_server_with_owned_init_driver<G, D, F>(
     registration: Option<Atom>,
     runtime: &Handle,
     init: F,
-) -> Result<ErlPid, OffHeapTerm>
+) -> Result<DreamPid, OffHeapTerm>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
@@ -1060,7 +1069,7 @@ pub fn spawn_hibernating_gen_server<G: raw::Hibernate>(
     init_args: EtfTerm,
     runtime: &Handle,
     hibernate_after: HibernateAfter,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
+) -> Result<DreamPid, GenServerError<SubstrateError>> {
     spawn_raw_hibernating_gen_server_with_limits::<G>(
         sched,
         Some(name),
@@ -1078,7 +1087,7 @@ pub(crate) fn spawn_raw_hibernating_gen_server_with_limits<G: raw::Hibernate>(
     runtime: &Handle,
     hibernate_after: HibernateAfter,
     pending_work_limits: PendingWorkLimits,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
+) -> Result<DreamPid, GenServerError<SubstrateError>> {
     let reply_router = raw::ReplyRouter::from_scheduler(sched);
     spawn_hibernating_gen_server_with_init_reason_driver::<
         FacadeAdapter<G>,
@@ -1108,7 +1117,7 @@ pub(crate) fn spawn_hibernating_gen_server_with_init_reason_driver<G, D, F, R>(
     hibernate_after: HibernateAfter,
     pending_work_limits: PendingWorkLimits,
     init: F,
-) -> Result<ErlPid, GenServerBootError<R>>
+) -> Result<DreamPid, GenServerBootError<R>>
 where
     G: Hibernate<State = D::State>,
     D: HostedHibernateDriver,
@@ -1118,10 +1127,10 @@ where
     let mut boot = boot_gen_server::<G, _, R>(sched, registration, pending_work_limits, init)?;
     D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
-    let exit_route = Some(crate::supervise::HostExitRoute {
-        pid: boot.pid.clone(),
-        host_op_tx: boot.wiring.host_op_tx.clone(),
-    });
+    let exit_route = Some(crate::supervise::HostExitRoute::new(
+        boot.pid.clone(),
+        boot.wiring.host_op_tx.clone(),
+    ));
     crate::supervise::spawn_supervised(
         runtime,
         "gen_server",
@@ -1159,10 +1168,10 @@ where
     let prepared = prepare_gen_server::<G, OffHeapTerm>(sched, registration, pending_work_limits)?;
     let pid = prepared.pid.clone();
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    let exit_route = Some(crate::supervise::HostExitRoute {
-        pid: pid.clone(),
-        host_op_tx: prepared.wiring.host_op_tx.clone(),
-    });
+    let exit_route = Some(crate::supervise::HostExitRoute::new(
+        pid.clone(),
+        prepared.wiring.host_op_tx.clone(),
+    ));
     crate::supervise::spawn_supervised(runtime, "gen_server", exit_route, async move {
         let Some(result) = await_async_owned_init(prepared.inbound.cancel_rx.clone(), init).await
         else {
@@ -1229,7 +1238,7 @@ fn decode_event(etf: &EtfTerm) -> SubstrateEvent {
 
 #[derive(Default)]
 pub(crate) struct ReceiveTimeout {
-    pending: Option<ErlRef>,
+    pending: Option<DreamRef>,
 }
 
 impl ReceiveTimeout {
@@ -1244,7 +1253,7 @@ impl ReceiveTimeout {
     fn intercept(
         &mut self,
         tx: &mut DreamSubstrateTx,
-        owner: &ErlPid,
+        owner: &DreamPid,
         atom_table: &AtomTable,
         term: DreamTerm,
     ) -> Option<DreamTerm> {
@@ -1264,17 +1273,23 @@ impl ReceiveTimeout {
         Some(term)
     }
 
-    pub(crate) fn arm(&mut self, tx: &mut DreamSubstrateTx, owner: &ErlPid, after: Duration) {
+    pub(crate) fn arm(&mut self, tx: &mut DreamSubstrateTx, owner: &DreamPid, after: Duration) {
         self.cancel(tx, owner);
         let after_ms = duration_to_relative_ms(after);
         match tx.start_timer(
-            owner.clone(),
-            owner.clone(),
+            owner.to_erly(),
+            owner.to_erly(),
             after_ms,
             EtfTerm::Atom(Atom::known("$gen_timeout")),
             true,
         ) {
-            Ok(timer) => self.pending = Some(timer),
+            Ok(timer) => {
+                self.pending = Some(
+                    tx.identity_domain()
+                        .classify_ref(timer, None)
+                        .expect("the substrate timer belongs to its VM identity"),
+                );
+            }
             Err(TimerError::Unsupported) => panic!(
                 "gen_server returned a receive-timeout on a substrate without a timer engine"
             ),
@@ -1284,14 +1299,14 @@ impl ReceiveTimeout {
         }
     }
 
-    fn cancel(&mut self, tx: &mut DreamSubstrateTx, owner: &ErlPid) {
+    fn cancel(&mut self, tx: &mut DreamSubstrateTx, owner: &DreamPid) {
         if let Some(timer) = self.pending.take() {
-            let _ = tx.cancel_timer(owner.clone(), &timer);
+            let _ = tx.cancel_timer(owner.to_erly(), &timer.to_erly());
         }
     }
 }
 
-fn decode_timeout_fire(term: &DreamTerm) -> Option<ErlRef> {
+fn decode_timeout_fire(term: &DreamTerm) -> Option<DreamRef> {
     let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
         return None;
     };
@@ -1301,9 +1316,7 @@ fn decode_timeout_fire(term: &DreamTerm) -> Option<ErlRef> {
     {
         return None;
     }
-    elements[1]
-        .as_reference()
-        .map(|reference| reference.inner().clone())
+    elements[1].as_reference().cloned()
 }
 
 pub(crate) fn is_system_message(term: &DreamTerm, _atom_table: &AtomTable) -> bool {
@@ -1338,7 +1351,7 @@ pub(crate) enum ContinueControl<S> {
 fn run_continue_chain<G: GenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
-    pid: &ErlPid,
+    pid: &DreamPid,
     mut state: G::State,
     mut cont: EtfTerm,
 ) -> ContinueControl<G::State> {
@@ -1379,7 +1392,7 @@ async fn drive<D: HostedDriver>(
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    pid: ErlPid,
+    pid: DreamPid,
     mut state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
@@ -1388,7 +1401,7 @@ async fn drive<D: HostedDriver>(
         host_op_tx,
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
-        pid.clone(),
+        pid.to_erly(),
     );
     let mut timer = ReceiveTimeout::new();
 
@@ -1472,7 +1485,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    pid: ErlPid,
+    pid: DreamPid,
     state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
@@ -1482,7 +1495,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
         host_op_tx,
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
-        pid.clone(),
+        pid.to_erly(),
     );
     let mut timer = ReceiveTimeout::new();
 
@@ -1609,7 +1622,7 @@ pub(crate) enum Served<S> {
 pub(crate) fn serve_one_raw<G: GenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
-    pid: &ErlPid,
+    pid: &DreamPid,
     _atom_table: &AtomTable,
     state: G::State,
     dream_term: DreamTerm,
@@ -1666,7 +1679,7 @@ pub(crate) fn serve_one_raw<G: GenServer>(
 fn serve_one_facade<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
-    pid: &ErlPid,
+    pid: &DreamPid,
     atom_table: &AtomTable,
     state: FacadeState<G>,
     dream_term: DreamTerm,
@@ -1819,7 +1832,7 @@ fn decode_facade_call(
     if from.len() != 2 {
         return Ok(None);
     }
-    let Some(caller) = from[0].as_pid().map(|pid| pid.inner().clone()) else {
+    let Some(caller) = from[0].as_pid().map(dreamvm_term::Pid::to_erly) else {
         return Ok(None);
     };
     let Some(reply_to) = dreamvm_messaging::runtime::reply_to_from_wire(&elements[1]) else {
@@ -1835,7 +1848,8 @@ fn queue_facade_reply(
     reply: EtfTerm,
     atom_table: &AtomTable,
 ) -> Result<(), dreamvm_etf::EtfError> {
-    let reply = dreamvm_etf::etf_to_dream(&reply, atom_table)?;
+    let reply =
+        dreamvm_etf::etf_to_dream_in_domain(&reply, atom_table, tx.identity_domain(), None)?;
     match tx.reply_term(reply_to.into_inner(), reply) {
         Ok(()) | Err(SubstrateError::ChannelClosed) => Ok(()),
         Err(error) => panic!("valid raw reply capability was rejected: {error}"),
@@ -1844,7 +1858,7 @@ fn queue_facade_reply(
 
 fn stop_for_term_conversion<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
-    pid: &ErlPid,
+    pid: &DreamPid,
     reason_tag: &'static str,
     error: dreamvm_etf::EtfError,
     state: G::State,
@@ -1878,26 +1892,26 @@ fn stop_for_term_conversion<G: RawGenServer>(
     Served::Stopped
 }
 
-fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm) -> bool {
-    if tx.begin_hosted_exit_etf(pid.clone(), reason).is_err() {
-        tx.terminate_local(pid);
+fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) -> bool {
+    if tx.begin_hosted_exit_etf(pid.to_erly(), reason).is_err() {
+        tx.terminate_local(&pid.to_erly());
         false
     } else {
         true
     }
 }
 
-fn complete_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm) {
-    let _ = tx.complete_hosted_exit_etf(pid.clone(), reason);
+fn complete_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) {
+    let _ = tx.complete_hosted_exit_etf(pid.to_erly(), reason);
 }
 
 pub(crate) fn begin_hosted_exit_term(
     tx: &mut DreamSubstrateTx,
-    pid: &ErlPid,
+    pid: &DreamPid,
     reason: DreamTerm,
 ) -> bool {
-    if tx.begin_hosted_exit(pid.clone(), reason).is_err() {
-        tx.terminate_local(pid);
+    if tx.begin_hosted_exit(pid.to_erly(), reason).is_err() {
+        tx.terminate_local(&pid.to_erly());
         false
     } else {
         true
@@ -1906,8 +1920,8 @@ pub(crate) fn begin_hosted_exit_term(
 
 pub(crate) fn complete_hosted_exit_term(
     tx: &mut DreamSubstrateTx,
-    pid: &ErlPid,
+    pid: &DreamPid,
     reason: DreamTerm,
 ) {
-    let _ = tx.complete_hosted_exit(pid.clone(), reason);
+    let _ = tx.complete_hosted_exit(pid.to_erly(), reason);
 }

@@ -39,8 +39,14 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::Term;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, Term};
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
 
 /// A module whose single 0-arity function blocks forever in `receive` -- a
 /// genuine parked receiver with a real mailbox. We never need it to *run* the
@@ -91,7 +97,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 
 /// Spawn `count` receiver processes on `sched` and drive each until it parks
 /// (status Waiting). Returns the spawned pids.
-fn spawn_parked_receivers(sched: &mut Scheduler, suffix: &str, count: usize) -> Vec<ErlPid> {
+fn spawn_parked_receivers(sched: &mut Scheduler, suffix: &str, count: usize) -> Vec<DreamPid> {
     let mut pids = Vec::with_capacity(count);
     for i in 0..count {
         let (module, func) = recv_loop_module(sched.atom_table(), &format!("{suffix}_{i}"));
@@ -137,7 +143,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     // unit test used, here driven across real threads. (The production `id % N`
     // resolver pairs with home-by-pid-id placement, the documented follow-on;
     // this test isolates the cross-thread transport, which is the new R6 code.)
-    let placement: Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>> =
+    let placement: Arc<std::sync::Mutex<std::collections::HashMap<LocalPidKey, usize>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
     // Build the N-scheduler set over one shared Arc<Environment>, with the
@@ -146,6 +152,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     // (it is: we seed receivers fully before spawning the producer threads).
     let placement_for_resolver = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     // Steal-on-idle DISABLED (multi-scheduler M2): this test isolates the
     // cross-scheduler transport and relies on FIXED placement (a receiver spawned
     // on scheduler k stays on k, so a sibling's send always takes the cross-sched
@@ -155,11 +162,11 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement map poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 // A pid not in the map is self-owned by definition (it is one of
                 // the never-routed-to placeholder/AC pids); home it on 0 so it
                 // never takes the cross-sched arm in this test.
@@ -170,13 +177,13 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
 
     // Seed receivers on each scheduler and record their actual placement.
     let mut schedulers = set.into_schedulers();
-    let mut receivers_by_sched: Vec<Vec<ErlPid>> = Vec::with_capacity(N);
+    let mut receivers_by_sched: Vec<Vec<DreamPid>> = Vec::with_capacity(N);
     for (k, sched) in schedulers.iter_mut().enumerate() {
         let pids = spawn_parked_receivers(sched, &format!("s{k}"), RECEIVERS_PER_SCHED);
         {
             let mut map = placement.lock().expect("placement map poisoned");
             for p in &pids {
-                map.insert(p.clone(), k);
+                map.insert(local_pid_key(p, sched.vm_identity_domain()), k);
             }
         }
         receivers_by_sched.push(pids);
@@ -184,7 +191,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
 
     // The full set of (home_index, pid) targets, so each producer thread can
     // route to every receiver not owned by itself.
-    let all_targets: Vec<(usize, ErlPid)> = receivers_by_sched
+    let all_targets: Vec<(usize, DreamPid)> = receivers_by_sched
         .iter()
         .enumerate()
         .flat_map(|(k, pids)| pids.iter().map(move |p| (k, p.clone())))
@@ -222,7 +229,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                             sched
                                 .process_table()
                                 .try_route_cross_sched(CrossSchedSignal::Send {
-                                    target: dreamvm_term::Pid::new(target.clone()),
+                                    target: target.clone(),
                                     msg: dreamvm_term::OffHeapTerm::detach(&Term::from(payload)),
                                     token: dreamvm_sched::StagedToken::Preserve,
                                     priority: false,

@@ -7,8 +7,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::{Atom, Pid};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
 
 fn atom(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("atom"))
@@ -18,7 +18,7 @@ fn start_arg(name: &str) -> Term {
     Term::cons(atom(name), Term::cons(atom("shortnames"), Term::nil()))
 }
 
-fn scheduler_with_start(name: &str) -> (Scheduler, Pid) {
+fn scheduler_with_start(name: &str) -> (Scheduler, DreamPid) {
     let atoms = AtomTable::default();
     let module_name = atoms.intern(&format!("start_{name}")).expect("module");
     let function = atoms.intern("run").expect("function");
@@ -60,7 +60,7 @@ fn scheduler_with_start(name: &str) -> (Scheduler, Pid) {
     (scheduler, pid)
 }
 
-fn drive_until_trapped(scheduler: &mut Scheduler, pid: &Pid) {
+fn drive_until_trapped(scheduler: &mut Scheduler, pid: &DreamPid) {
     for _ in 0..10 {
         if scheduler
             .process_table()
@@ -75,7 +75,7 @@ fn drive_until_trapped(scheduler: &mut Scheduler, pid: &Pid) {
     panic!("net_kernel:start caller did not trap");
 }
 
-fn drive_until_exit(scheduler: &mut Scheduler, pid: &Pid) -> Term {
+fn drive_until_exit(scheduler: &mut Scheduler, pid: &DreamPid) -> Term {
     for _ in 0..20 {
         if let RunResult::Exited(exited, _, value) = scheduler.run_one()
             && &exited == pid
@@ -86,20 +86,28 @@ fn drive_until_exit(scheduler: &mut Scheduler, pid: &Pid) -> Term {
     panic!("net_kernel:start caller did not resume");
 }
 
-fn assert_ok_pid(result: &Term, expected: &Pid) {
+fn assert_ok_pid(result: &Term, expected: &DreamPid) {
     let ReprView::Tuple(parts) = result.view() else {
         panic!("expected {{ok, Pid}}, got {result:?}");
     };
     assert_eq!(parts.len(), 2);
     assert!(matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"));
-    assert!(matches!(parts[1].view(), ReprView::Pid(pid) if pid.inner() == expected));
+    assert!(matches!(parts[1].view(), ReprView::Pid(pid) if pid == expected));
 }
 
 #[test]
 fn trapped_starts_and_replies_stay_with_their_exact_vm() {
     let (mut a, pid_a) = scheduler_with_start("a");
     let (mut b, pid_b) = scheduler_with_start("b");
-    assert_eq!(pid_a, pid_b, "independent nonode pid spaces overlap");
+    assert_eq!(
+        pid_a.to_erly(),
+        pid_b.to_erly(),
+        "independent nonode raw pid spaces overlap"
+    );
+    assert_ne!(
+        pid_a, pid_b,
+        "equal raw pid coordinates from independent VMs remain distinct identities"
+    );
 
     let queue_a = a.net_kernel_start_queue();
     let queue_b = b.net_kernel_start_queue();
@@ -119,7 +127,7 @@ fn trapped_starts_and_replies_stay_with_their_exact_vm() {
     assert_eq!(queue_b.len(), 1, "draining A must not consume B");
 
     let node_a: Atom = "a@host".parse().expect("node A");
-    let reply_a = Pid::new(node_a, 101, 0, 0);
+    let reply_a = DreamPid::external(ErlPid::new(node_a, 101, 0, 0));
     request_a.reply.send(Ok(reply_a.clone())).expect("A reply");
     assert_ok_pid(&drive_until_exit(&mut a, &pid_a), &reply_a);
     assert_eq!(
@@ -133,7 +141,7 @@ fn trapped_starts_and_replies_stay_with_their_exact_vm() {
         .expect("VM B request");
     assert_eq!(request_b.name, "b");
     let node_b: Atom = "b@host".parse().expect("node B");
-    let reply_b = Pid::new(node_b, 202, 0, 0);
+    let reply_b = DreamPid::external(ErlPid::new(node_b, 202, 0, 0));
     request_b.reply.send(Ok(reply_b.clone())).expect("B reply");
     assert_ok_pid(&drive_until_exit(&mut b, &pid_b), &reply_b);
 }

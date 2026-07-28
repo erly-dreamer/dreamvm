@@ -5,7 +5,7 @@
 //! the BIF table.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::ProcessBifCtx;
 
@@ -18,7 +18,7 @@ pub(crate) fn dispatch_erts_internal_bif(
     arity: u32,
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
-    caller_pid: &erly_symbols::Pid,
+    caller_pid: &Pid,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -259,15 +259,22 @@ pub(crate) fn dispatch_erts_internal_bif(
         //   `erts_internal_notify_breakpoint_hit_3` + `erts_send_debugger_event`;
         //   `erts/preloaded/src/erts_internal.erl` `breakpoint/4` (the caller).
         ("notify_breakpoint_hit", 3) => {
+            let caller_identity = caller_pid
+                .local_parts(ctx.table.identity_domain())
+                .map(|_| caller_pid.clone());
             match dreamvm_bif_erlang::debugger::registered() {
-                Some((debugger_pid, _)) if &debugger_pid == caller_pid => {
+                Some((debugger_pid, _))
+                    if caller_identity
+                        .as_ref()
+                        .is_some_and(|caller| caller == &debugger_pid) =>
+                {
                     // The debugger hit its own breakpoint: abort, do not suspend.
                     Some(Ok(atom("abort")))
                 }
-                Some((debugger_pid, session)) => {
+                Some((debugger_pid, session)) if caller_identity.is_some() => {
                     let event = Term::tuple(vec![
                         atom("breakpoint"),
-                        Term::pid(dreamvm_term::Pid::new(caller_pid.clone())),
+                        Term::pid(caller_identity.expect("guarded above")),
                         args[0].clone(), // {Module, Function, Arity}
                         args[1].clone(), // Line
                         args[2].clone(), // ResumeAction closure
@@ -277,6 +284,9 @@ pub(crate) fn dispatch_erts_internal_bif(
                         Term::int(session as i64),
                         event,
                     ]);
+                    let Some(_) = debugger_pid.local_parts(ctx.table.identity_domain()) else {
+                        return Some(Ok(atom("noproc")));
+                    };
                     if ctx.table.send(&debugger_pid, envelope) {
                         ctx.wakeups.push(crate::Wake::plain(debugger_pid));
                         Some(Ok(atom("ok")))
@@ -285,6 +295,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                         Some(Ok(atom("noproc")))
                     }
                 }
+                Some(_) => Some(Ok(atom("noproc"))),
                 None => Some(Ok(atom("noproc"))),
             }
         }

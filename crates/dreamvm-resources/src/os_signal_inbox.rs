@@ -4,15 +4,16 @@
 //! captures its typed inbox, and each VM drains only its own queue into
 //! `erl_signal_server` and native `Env::trap_signal` subscribers.
 //!
-//! A replacement VM starts with an empty queue and subscription set. Async I/O
-//! and watcher lifetimes stay in `dreamvm-bif-erlang`; this module remains
-//! sans-I/O.
+//! A replacement VM starts with an empty queue and subscription set. The inbox
+//! is bound to that VM's identity domain, so a same-looking pid imported from
+//! another VM cannot subscribe or prune a local subscriber. Async I/O and
+//! watcher lifetimes stay in `dreamvm-bif-erlang`; this module remains sans-I/O.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use erly_symbols::Pid;
+use dreamvm_term::{Pid, VmIdentityDomain};
 
 /// One host signal occurrence pending delivery inside a VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,16 +22,29 @@ pub struct OsSignalEvent {
     pub signal_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalPidKey {
+    id: u32,
+    serial: u32,
+}
+
+#[derive(Debug)]
+struct Subscriber {
+    key: LocalPidKey,
+    pid: Pid,
+}
+
 #[derive(Debug, Default)]
 struct SubscriptionState {
-    subscribers: HashMap<String, Vec<Pid>>,
+    subscribers: HashMap<String, Vec<Subscriber>>,
     pending_arms: Vec<String>,
     server_delivery: HashSet<String>,
 }
 
 /// Queue and BEAM subscriptions owned by one VM.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OsSignalInbox {
+    identity_domain: VmIdentityDomain,
     events: Mutex<Vec<OsSignalEvent>>,
     queued: AtomicUsize,
     subscriptions: Mutex<SubscriptionState>,
@@ -39,8 +53,19 @@ pub struct OsSignalInbox {
 
 impl OsSignalInbox {
     /// Construct an empty VM signal inbox.
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(identity_domain: VmIdentityDomain) -> Self {
+        Self {
+            identity_domain,
+            events: Mutex::new(Vec::new()),
+            queued: AtomicUsize::new(0),
+            subscriptions: Mutex::new(SubscriptionState::default()),
+            pending_arms: AtomicBool::new(false),
+        }
+    }
+
+    fn local_pid_key(&self, pid: &Pid) -> Option<LocalPidKey> {
+        let (id, serial) = pid.local_parts(&self.identity_domain)?;
+        Some(LocalPidKey { id, serial })
     }
 
     /// Queue one occurrence for this VM.
@@ -73,20 +98,24 @@ impl OsSignalInbox {
     }
 
     /// Subscribe a native process and request the host watcher once per signal.
-    pub fn subscribe(&self, pid: Pid, signal_name: &str) {
+    pub fn subscribe(&self, pid: Pid, signal_name: &str) -> bool {
+        let Some(key) = self.local_pid_key(&pid) else {
+            return false;
+        };
         let mut state = self
             .subscriptions
             .lock()
             .expect("OS signal subscriptions poisoned");
         let subscribers = state.subscribers.entry(signal_name.to_owned()).or_default();
         let first_for_signal = subscribers.is_empty();
-        if !subscribers.contains(&pid) {
-            subscribers.push(pid);
+        if !subscribers.iter().any(|subscriber| subscriber.key == key) {
+            subscribers.push(Subscriber { key, pid });
         }
         if first_for_signal && !state.pending_arms.iter().any(|name| name == signal_name) {
             state.pending_arms.push(signal_name.to_owned());
             self.pending_arms.store(true, Ordering::Relaxed);
         }
+        true
     }
 
     /// Whether this VM has a watcher request waiting to be serviced.
@@ -119,22 +148,31 @@ impl OsSignalInbox {
             .expect("OS signal subscriptions poisoned")
             .subscribers
             .get(signal_name)
-            .cloned()
+            .map(|subscribers| {
+                subscribers
+                    .iter()
+                    .map(|subscriber| subscriber.pid.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// Remove a dead native subscriber.
-    pub fn prune_subscriber(&self, signal_name: &str, pid: &Pid) {
+    pub fn prune_subscriber(&self, signal_name: &str, pid: &Pid) -> bool {
+        let Some(key) = self.local_pid_key(pid) else {
+            return false;
+        };
         let mut state = self
             .subscriptions
             .lock()
             .expect("OS signal subscriptions poisoned");
         if let Some(subscribers) = state.subscribers.get_mut(signal_name) {
-            subscribers.retain(|subscriber| subscriber != pid);
+            subscribers.retain(|subscriber| subscriber.key != key);
             if subscribers.is_empty() {
                 state.subscribers.remove(signal_name);
             }
         }
+        true
     }
 
     /// Configure whether this VM delivers a signal to `erl_signal_server`.
@@ -174,10 +212,14 @@ impl OsSignalInbox {
 mod tests {
     use super::*;
 
+    fn inbox() -> OsSignalInbox {
+        OsSignalInbox::new(VmIdentityDomain::new())
+    }
+
     #[test]
     fn independent_vm_queues_do_not_consume_each_other() {
-        let vm_a = OsSignalInbox::new();
-        let vm_b = OsSignalInbox::new();
+        let vm_a = inbox();
+        let vm_b = inbox();
         vm_a.push("sigwinch");
         vm_b.push("sigwinch");
         assert_eq!(vm_a.drain().len(), 1);
@@ -186,24 +228,68 @@ mod tests {
 
     #[test]
     fn recreated_vm_starts_empty() {
-        let old_vm = OsSignalInbox::new();
+        let old_vm = inbox();
         old_vm.push("sigcont");
         assert_eq!(old_vm.drain().len(), 1);
         drop(old_vm);
 
-        let new_vm = OsSignalInbox::new();
+        let new_vm = inbox();
         assert!(new_vm.drain().is_empty());
     }
 
     #[test]
     fn watcher_readiness_tracks_pending_arms() {
-        let inbox = OsSignalInbox::new();
-        let pid = Pid::new(erly_symbols::Atom::known("nonode@nohost"), 1, 0, 0);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let inbox = OsSignalInbox::new(domain.clone());
+        let pid = domain.mint_pid(1, 0).expect("test pid");
 
         assert!(!inbox.has_pending_arms());
-        inbox.subscribe(pid, "sigterm");
+        assert!(inbox.subscribe(pid, "sigterm"));
         assert!(inbox.has_pending_arms());
         assert_eq!(inbox.take_pending_arms(), vec!["sigterm"]);
         assert!(!inbox.has_pending_arms());
+    }
+
+    #[test]
+    fn same_visible_foreign_and_external_pids_cannot_change_subscriptions() {
+        let domain = VmIdentityDomain::new();
+        let inbox = OsSignalInbox::new(domain.clone());
+        let local = domain.mint_pid(7, 3).expect("local pid");
+        let foreign = VmIdentityDomain::new().mint_pid(7, 3).expect("foreign pid");
+        let external = Pid::external(local.to_erly());
+
+        assert!(!inbox.subscribe(foreign.clone(), "sigterm"));
+        assert!(!inbox.subscribe(external.clone(), "sigterm"));
+        assert!(inbox.subscribe(local.clone(), "sigterm"));
+        assert_eq!(inbox.subscribers_for("sigterm"), vec![local.clone()]);
+
+        assert!(!inbox.prune_subscriber("sigterm", &foreign));
+        assert!(!inbox.prune_subscriber("sigterm", &external));
+        assert_eq!(inbox.subscribers_for("sigterm"), vec![local.clone()]);
+        assert!(inbox.prune_subscriber("sigterm", &local));
+        assert!(inbox.subscribers_for("sigterm").is_empty());
+    }
+
+    #[test]
+    fn subscriber_identity_survives_distribution_activation() {
+        use dreamvm_term::{NodeIdentityReservation, NodeName};
+
+        let domain = VmIdentityDomain::new();
+        let inbox = OsSignalInbox::new(domain.clone());
+        let pid = domain.mint_pid(9, 1).expect("local pid");
+        assert!(inbox.subscribe(pid.clone(), "sigcont"));
+
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let node = NodeName::parse("signals@lifecycle.test").unwrap();
+        let mut reservation = NodeIdentityReservation::exact(node.clone(), 17).unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+
+        let subscribers = inbox.subscribers_for("sigcont");
+        assert_eq!(subscribers, vec![pid.clone()]);
+        assert_eq!(subscribers[0].node_atom().as_str(), node.as_str());
+        assert!(inbox.prune_subscriber("sigcont", &pid));
+        assert!(inbox.subscribers_for("sigcont").is_empty());
     }
 }

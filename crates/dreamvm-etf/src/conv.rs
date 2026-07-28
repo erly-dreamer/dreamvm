@@ -6,8 +6,8 @@
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{
-    AtomIndex, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, ReprView,
-    Term,
+    AtomIndex, ExternalNodeLease, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort,
+    Ref as DreamRef, ReprView, Term, VmIdentityDomain,
 };
 use erly_etf::{
     BigInt as EtfBigInt, BitBinary as EtfBitBinary, EtfFloat, Export as EtfExport,
@@ -60,7 +60,30 @@ fn unindexed_atom(a: &ErlAtom) -> Result<AtomIndex, EtfError> {
 ///
 /// Returns [`EtfError::UnsupportedTermShape`] for shapes with no DREAM analogue.
 pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, EtfError> {
-    etf_to_dream_with(etf, &intern_into(atom_table))
+    etf_to_dream_with(etf, &intern_into(atom_table), IdentityDecode::raw())
+}
+
+/// Convert a source-erased ETF tree under one VM's identity policy.
+///
+/// Exact-current values become Internal, foreign and stale values remain
+/// External, and `peer_lease` is reused for identities that carry that exact
+/// remote incarnation. Five-word pid-reference encodings are classified
+/// structurally before the same exact-current/stale/foreign policy is applied.
+#[doc(hidden)]
+pub fn etf_to_dream_in_domain(
+    etf: &EtfTerm,
+    atom_table: &AtomTable,
+    domain: &VmIdentityDomain,
+    peer_lease: Option<&ExternalNodeLease>,
+) -> Result<Term, EtfError> {
+    etf_to_dream_with(
+        etf,
+        &intern_into(atom_table),
+        IdentityDecode {
+            domain: Some(domain),
+            peer_lease,
+        },
+    )
 }
 
 /// Convert an `erly_etf::Term` into a `dreamvm_term::Term` without an atom
@@ -70,7 +93,7 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, EtfEr
 /// in scope. Atom identity comes from the canonical `erly_symbols::Atom`; only
 /// lookup by a node-local atom-table index is unavailable.
 pub fn etf_to_dream_unindexed(etf: &EtfTerm) -> Result<Term, EtfError> {
-    etf_to_dream_with(etf, &unindexed_atom)
+    etf_to_dream_with(etf, &unindexed_atom, IdentityDecode::raw())
 }
 
 /// Convert an `erly_etf::Term` into a DREAM term with caller-owned atom
@@ -86,7 +109,43 @@ pub fn etf_to_dream_with_atom(
     etf: &EtfTerm,
     mk_atom: &dyn Fn(&ErlAtom) -> Result<AtomIndex, EtfError>,
 ) -> Result<Term, EtfError> {
-    etf_to_dream_with(etf, mk_atom)
+    etf_to_dream_with(etf, mk_atom, IdentityDecode::raw())
+}
+
+#[derive(Clone, Copy)]
+struct IdentityDecode<'a> {
+    domain: Option<&'a VmIdentityDomain>,
+    peer_lease: Option<&'a ExternalNodeLease>,
+}
+
+impl IdentityDecode<'_> {
+    const fn raw() -> Self {
+        Self {
+            domain: None,
+            peer_lease: None,
+        }
+    }
+
+    fn pid(self, value: erly_symbols::Pid) -> Result<DreamPid, EtfError> {
+        match self.domain {
+            Some(domain) => Ok(domain.classify_pid(value, self.peer_lease)?),
+            None => Ok(DreamPid::external(value)),
+        }
+    }
+
+    fn port(self, value: erly_symbols::Port) -> Result<DreamPort, EtfError> {
+        match self.domain {
+            Some(domain) => Ok(domain.classify_port(value, self.peer_lease)?),
+            None => Ok(DreamPort::external(value)),
+        }
+    }
+
+    fn reference(self, value: erly_symbols::Ref) -> Result<DreamRef, EtfError> {
+        match self.domain {
+            Some(domain) => Ok(domain.classify_ref(value, self.peer_lease)?),
+            None => Ok(DreamRef::external(value)),
+        }
+    }
 }
 
 enum EtfToDreamWork<'a> {
@@ -121,6 +180,7 @@ where
 fn etf_to_dream_with(
     etf: &EtfTerm,
     mk_atom: &dyn Fn(&ErlAtom) -> Result<AtomIndex, EtfError>,
+    identity: IdentityDecode<'_>,
 ) -> Result<Term, EtfError> {
     let mut work: SmallVec<[EtfToDreamWork<'_>; 8]> = smallvec![EtfToDreamWork::Visit(etf)];
     let mut values: SmallVec<[Term; 8]> = SmallVec::new();
@@ -142,11 +202,11 @@ fn etf_to_dream_with(
             }
             EtfToDreamWork::Visit(EtfTerm::Pid(pid)) => {
                 mk_atom(pid.node())?;
-                values.push(Term::pid(DreamPid::new(pid.clone())));
+                values.push(Term::pid(identity.pid(pid.clone())?));
             }
             EtfToDreamWork::Visit(EtfTerm::Reference(reference)) => {
                 mk_atom(reference.node())?;
-                values.push(Term::reference(DreamRef::new(reference.clone())));
+                values.push(Term::reference(identity.reference(reference.clone())?));
             }
             EtfToDreamWork::Visit(EtfTerm::Tuple(elements)) => {
                 work.push(EtfToDreamWork::FinishTuple(elements.len()));
@@ -192,7 +252,7 @@ fn etf_to_dream_with(
 
             EtfToDreamWork::Visit(EtfTerm::Port(port)) => {
                 mk_atom(port.node())?;
-                values.push(Term::port(DreamPort::new(port.clone())));
+                values.push(Term::port(identity.port(port.clone())?));
             }
 
             EtfToDreamWork::Visit(EtfTerm::Export(export)) => {
@@ -280,7 +340,7 @@ fn etf_to_dream_with(
                     old_uniq: fun.old_uniq as u32,
                     new_uniq: Some(Box::new(fun.uniq)),
                     kind: FunKind::Local,
-                    creator: Some(DreamPid::new(fun.pid.clone())),
+                    creator: Some(identity.pid(fun.pid.clone())?),
                 }));
             }
             EtfToDreamWork::FinishNativeRecord {
@@ -407,7 +467,7 @@ fn new_fun_header(fun: &FunClosure) -> Result<DreamNewFunHeader, &'static str> {
         module: fun.module.atom().clone(),
         old_index: i32::try_from(fun.index).unwrap_or(0),
         old_uniq: fun.old_uniq as i32,
-        pid: creator.inner().clone(),
+        pid: creator.to_erly(),
     })
 }
 
@@ -430,8 +490,8 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
             Err(_) => unsupported_leaf(policy, "non-finite float cannot be encoded in ETF")?,
         },
         ReprView::Atom(index) => EtfTerm::Atom(index.atom().clone()),
-        ReprView::Pid(pid) => EtfTerm::Pid(pid.inner().clone()),
-        ReprView::Ref(reference) => EtfTerm::Reference(reference.inner().clone()),
+        ReprView::Pid(pid) => EtfTerm::Pid(pid.to_erly()),
+        ReprView::Ref(reference) => EtfTerm::Reference(reference.to_erly()),
         ReprView::Tuple([]) => EtfTerm::Tuple(Vec::new()),
         ReprView::Tuple(_) | ReprView::Cons(_, _) => return Ok(None),
         ReprView::Binary(bytes) => EtfTerm::Binary(bytes.to_vec()),
@@ -447,7 +507,7 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
         ReprView::HamtMap(map) if map.is_empty() => EtfTerm::Map(Vec::new()),
         ReprView::HamtMap(_) => return Ok(None),
         ReprView::BigInt(value) => bigint_to_etf(value),
-        ReprView::Port(port) => EtfTerm::Port(port.inner().clone()),
+        ReprView::Port(port) => EtfTerm::Port(port.to_erly()),
         ReprView::Fun(fun) => {
             let arity = match u8::try_from(fun.arity) {
                 Ok(arity) => arity,
@@ -485,7 +545,7 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
                             module: fun.module.atom().clone(),
                             old_index: i32::try_from(fun.index).unwrap_or(0),
                             old_uniq: fun.old_uniq as i32,
-                            pid: creator.inner().clone(),
+                            pid: creator.to_erly(),
                         }
                         .finish(Vec::new())
                     } else {
@@ -1003,10 +1063,232 @@ fn make_map(pairs: Vec<(Term, Term)>) -> Term {
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::{ReprView, Term};
+    use dreamvm_term::{
+        ExternalNodeLease, IdentityClassificationError, NodeIdentityReservation, NodeName,
+        ReprView, Term,
+    };
 
     fn atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    #[test]
+    fn raw_and_vm_bound_generic_conversion_keep_distinct_identity_policies() {
+        let atoms = atom_table();
+        let domain = VmIdentityDomain::new();
+        let etf = EtfTerm::Pid(erly_symbols::Pid::new(
+            ErlAtom::known("nonode@nohost"),
+            23,
+            4,
+            0,
+        ));
+
+        let raw = etf_to_dream(&etf, &atoms).unwrap();
+        let ReprView::Pid(raw_pid) = raw.view() else {
+            panic!("converted pid");
+        };
+        assert_eq!(raw_pid.local_parts(&domain), None);
+
+        let bound = etf_to_dream_in_domain(&etf, &atoms, &domain, None).unwrap();
+        let ReprView::Pid(bound_pid) = bound.view() else {
+            panic!("converted pid");
+        };
+        assert_eq!(bound_pid.local_parts(&domain), Some((23, 4)));
+    }
+
+    #[test]
+    fn generic_identity_policy_covers_exact_stale_foreign_nested_fun_and_bounds() {
+        let atoms = atom_table();
+        let domain = VmIdentityDomain::new();
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::exact(
+            NodeName::parse("generic-current@identity.test").unwrap(),
+            9,
+        )
+        .unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+
+        let current = ErlAtom::known("generic-current@identity.test");
+        let foreign = ErlAtom::known("generic-foreign@identity.test");
+        let exact_pid = erly_symbols::Pid::new(current.clone(), 31, 4, 9);
+        let stale_pid = erly_symbols::Pid::new(current.clone(), 32, 5, 8);
+        let foreign_pid = erly_symbols::Pid::new(foreign.clone(), 33, 6, 7);
+        let peer_lease = ExternalNodeLease::acquire_atom(foreign, 7);
+        let fun = EtfNewFun {
+            size: 0,
+            arity: 0,
+            uniq: [7; 16],
+            index: 2,
+            module: ErlAtom::known("identity_fun"),
+            old_index: 3,
+            old_uniq: 4,
+            pid: exact_pid.clone(),
+            free_vars: vec![EtfTerm::Pid(exact_pid.clone())],
+        };
+        let tree = EtfTerm::Tuple(vec![
+            EtfTerm::Pid(exact_pid),
+            EtfTerm::Pid(stale_pid.clone()),
+            EtfTerm::Pid(foreign_pid.clone()),
+            EtfTerm::NewFun(fun),
+        ]);
+
+        let raw = etf_to_dream(&tree, &atoms).unwrap();
+        let ReprView::Tuple(raw_fields) = raw.view() else {
+            panic!("raw tuple");
+        };
+        assert!(raw_fields.iter().take(3).all(
+            |term| matches!(term.view(), ReprView::Pid(pid) if pid.local_parts(&domain).is_none())
+        ));
+
+        let bound = etf_to_dream_in_domain(&tree, &atoms, &domain, Some(&peer_lease)).unwrap();
+        let ReprView::Tuple(fields) = bound.view() else {
+            panic!("bound tuple");
+        };
+        assert!(matches!(
+            fields[0].view(),
+            ReprView::Pid(pid) if pid.local_parts(&domain) == Some((31, 4))
+        ));
+        assert!(matches!(
+            fields[1].view(),
+            ReprView::Pid(pid)
+                if pid.local_parts(&domain).is_none() && pid.to_erly() == stale_pid
+        ));
+        assert!(matches!(
+            fields[2].view(),
+            ReprView::Pid(pid)
+                if pid.local_parts(&domain).is_none()
+                    && pid.to_erly() == foreign_pid
+                    && pid.retains_external_lease(&peer_lease)
+        ));
+        let ReprView::Fun(fun) = fields[3].view() else {
+            panic!("fun");
+        };
+        assert_eq!(
+            fun.creator
+                .as_ref()
+                .and_then(|pid| pid.local_parts(&domain)),
+            Some((31, 4))
+        );
+        assert!(matches!(
+            fun.env[0].view(),
+            ReprView::Pid(pid) if pid.local_parts(&domain) == Some((31, 4))
+        ));
+
+        let oversized = EtfTerm::Pid(erly_symbols::Pid::new(current, 1 << 28, 0, 9));
+        assert!(matches!(
+            etf_to_dream_in_domain(&oversized, &atoms, &domain, None),
+            Err(EtfError::IdentityClassification(
+                IdentityClassificationError::PidNumberOutOfRange
+            ))
+        ));
+        let raw_oversized = etf_to_dream(&oversized, &atoms).unwrap();
+        assert!(matches!(
+            raw_oversized.view(),
+            ReprView::Pid(pid) if pid.local_parts(&domain).is_none()
+        ));
+    }
+
+    #[test]
+    fn generic_port_and_reference_policy_matrix_covers_shapes_and_bounds() {
+        const PID_MARKER: u32 = 1 << 16;
+        const MAGIC_MARKER: u32 = 1 << 17;
+
+        let atoms = atom_table();
+        let domain = VmIdentityDomain::new();
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::exact(
+            NodeName::parse("generic-kinds@identity.test").unwrap(),
+            13,
+        )
+        .unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        let current = ErlAtom::known("generic-kinds@identity.test");
+        let foreign = ErlAtom::known("generic-kinds-foreign@identity.test");
+        let ordinary = [51, 0, 0];
+        let magic = [52, MAGIC_MARKER, 0];
+        let pid_ref = [53, PID_MARKER, 0, 0x43, 0];
+        let tree = EtfTerm::Tuple(vec![
+            EtfTerm::Port(erly_symbols::Port::new(current.clone(), 61, 13)),
+            EtfTerm::Port(erly_symbols::Port::new(current.clone(), 62, 12)),
+            EtfTerm::Port(erly_symbols::Port::new(foreign.clone(), 63, 7)),
+            EtfTerm::Reference(erly_symbols::Ref::new(current.clone(), 13, &ordinary).unwrap()),
+            EtfTerm::Reference(erly_symbols::Ref::new(current.clone(), 13, &magic).unwrap()),
+            EtfTerm::Reference(erly_symbols::Ref::new(current.clone(), 13, &pid_ref).unwrap()),
+            EtfTerm::Reference(erly_symbols::Ref::new(current.clone(), 12, &ordinary).unwrap()),
+            EtfTerm::Reference(erly_symbols::Ref::new(foreign, 7, &ordinary).unwrap()),
+        ]);
+        let bound = etf_to_dream_in_domain(&tree, &atoms, &domain, None).unwrap();
+        let ReprView::Tuple(fields) = bound.view() else {
+            panic!("tuple");
+        };
+        assert!(matches!(
+            fields[0].view(),
+            ReprView::Port(port) if port.local_parts(&domain) == Some(61)
+        ));
+        assert!(matches!(
+            fields[1].view(),
+            ReprView::Port(port) if port.local_parts(&domain).is_none()
+        ));
+        assert!(matches!(
+            fields[2].view(),
+            ReprView::Port(port) if port.local_parts(&domain).is_none()
+        ));
+        for (index, expected) in [(3, &ordinary[..]), (4, &magic[..]), (5, &pid_ref[..])] {
+            assert!(matches!(
+                fields[index].view(),
+                ReprView::Ref(reference)
+                    if reference.local_parts(&domain) == Some(expected)
+            ));
+        }
+        assert!(matches!(
+            fields[6].view(),
+            ReprView::Ref(reference) if reference.local_parts(&domain).is_none()
+        ));
+        assert!(matches!(
+            fields[7].view(),
+            ReprView::Ref(reference) if reference.local_parts(&domain).is_none()
+        ));
+
+        let raw = etf_to_dream(&tree, &atoms).unwrap();
+        let ReprView::Tuple(raw_fields) = raw.view() else {
+            panic!("raw tuple");
+        };
+        assert!(raw_fields.iter().all(|term| match term.view() {
+            ReprView::Port(port) => port.local_parts(&domain).is_none(),
+            ReprView::Ref(reference) => reference.local_parts(&domain).is_none(),
+            _ => false,
+        }));
+
+        let oversized_port = EtfTerm::Port(erly_symbols::Port::new(current.clone(), 1 << 60, 13));
+        assert!(matches!(
+            etf_to_dream_in_domain(&oversized_port, &atoms, &domain, None),
+            Err(EtfError::IdentityClassification(
+                IdentityClassificationError::PortNumberOutOfRange
+            ))
+        ));
+        assert!(etf_to_dream(&oversized_port, &atoms).is_ok());
+
+        let oversized_ref =
+            EtfTerm::Reference(erly_symbols::Ref::new(current.clone(), 13, &[1 << 18]).unwrap());
+        assert!(matches!(
+            etf_to_dream_in_domain(&oversized_ref, &atoms, &domain, None),
+            Err(EtfError::IdentityClassification(
+                IdentityClassificationError::ReferenceNumberOutOfRange
+            ))
+        ));
+        assert!(etf_to_dream(&oversized_ref, &atoms).is_ok());
+
+        let stale_oversized =
+            EtfTerm::Reference(erly_symbols::Ref::new(current, 12, &[1 << 18]).unwrap());
+        let stale = etf_to_dream_in_domain(&stale_oversized, &atoms, &domain, None).unwrap();
+        assert!(matches!(
+            stale.view(),
+            ReprView::Ref(reference) if reference.local_parts(&domain).is_none()
+        ));
     }
 
     #[test]
@@ -1227,7 +1509,7 @@ mod tests {
         let ReprView::Port(dp) = dream.view() else {
             panic!("expected Repr::Port, got {:?}", dream);
         };
-        assert_eq!(dp.inner(), &erl_port);
+        assert_eq!(dp.to_erly(), erl_port);
 
         // DREAM -> ETF
         let etf_out = dream_to_etf(&dream).unwrap();
@@ -1284,7 +1566,7 @@ mod tests {
     fn local_fun_round_trips() {
         let at = atom_table();
         let module = AtomIndex::pack(ErlAtom::from_utf8(b"mymod").unwrap(), 0, 0);
-        let creator = DreamPid::new(erly_symbols::Pid::new(
+        let creator = DreamPid::external(erly_symbols::Pid::new(
             ErlAtom::from_utf8(b"nonode@nohost").unwrap(),
             7,
             0,

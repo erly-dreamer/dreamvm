@@ -10,6 +10,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use dreamvm_host_runtime::ServiceContext as SvcCtx;
 
 use std::sync::{Arc, Mutex};
@@ -27,8 +29,10 @@ use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, Inspect, OwnedTerm, TermBuilder, TermRef};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{
+    AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm,
+};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -365,9 +369,9 @@ impl HandleCall<Ping> for StartedEffects {
 }
 
 struct TerminationEffects {
-    observer: ErlPid,
-    timer: Option<ErlRef>,
-    published_timer: Arc<Mutex<Option<ErlRef>>>,
+    observer: DreamPid,
+    timer: Option<DreamRef>,
+    published_timer: Arc<Mutex<Option<DreamRef>>>,
 }
 
 impl TypedGenServer for TerminationEffects {
@@ -456,12 +460,13 @@ impl HandleCall<Add> for Session {
 
 /// Enqueue `{system, {Caller, Tag}, get_state}` -- the exact wire term
 /// `sys:get_state` (and `dreamvm_native:get_state`) put on the target's mailbox.
-fn send_sys_get_state(sched: &mut Scheduler, server: &ErlPid, caller: &ErlPid, tag: &ErlRef) {
+fn send_sys_get_state(sched: &mut Scheduler, server: &DreamPid, caller: &DreamPid, tag: &ErlRef) {
+    let tag = common::local_ref(sched, tag.clone());
     let envelope = DreamTerm::tuple(vec![
         atom_term("system"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(tag.clone())),
+            DreamTerm::pid(caller.clone()),
+            DreamTerm::reference(tag),
         ]),
         atom_term("get_state"),
     ]);
@@ -475,7 +480,7 @@ fn send_sys_get_state(sched: &mut Scheduler, server: &ErlPid, caller: &ErlPid, t
 // harness (raw-wire path -- the Elixir-caller stand-in)
 // ===========================================================================
 
-fn whereis(sched: &Scheduler, name: &str) -> ErlPid {
+fn whereis(sched: &Scheduler, name: &str) -> DreamPid {
     match sched
         .process_table()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
@@ -486,7 +491,7 @@ fn whereis(sched: &Scheduler, name: &str) -> ErlPid {
 }
 
 /// A fresh caller parked `Waiting` so a reply wakes it.
-fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
+fn spawn_caller(sched: &mut Scheduler) -> DreamPid {
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
     sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
     caller
@@ -496,16 +501,17 @@ fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
 /// `gen_server:call` emits for a local caller.
 fn send_gen_call(
     sched: &mut Scheduler,
-    server: &ErlPid,
-    caller: &ErlPid,
+    server: &DreamPid,
+    caller: &DreamPid,
     mref: &ErlRef,
     request: DreamTerm,
 ) {
+    let mref = common::local_ref(sched, mref.clone());
     let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller.clone()),
+            DreamTerm::reference(mref),
         ]),
         request,
     ]);
@@ -515,7 +521,7 @@ fn send_gen_call(
     );
 }
 
-fn send_message(sched: &mut Scheduler, server: &ErlPid, message: DreamTerm) {
+fn send_message(sched: &mut Scheduler, server: &DreamPid, message: DreamTerm) {
     assert!(
         sched.process_table_mut().send(server, message),
         "the message must enqueue into the server's mailbox"
@@ -526,7 +532,7 @@ fn send_message(sched: &mut Scheduler, server: &ErlPid, message: DreamTerm) {
 /// returning the `Reply` element; or `None` after `tries` slots (no reply).
 fn poll_reply(
     sched: &mut Scheduler,
-    caller: &ErlPid,
+    caller: &DreamPid,
     mref: &ErlRef,
     tries: usize,
 ) -> Option<DreamTerm> {
@@ -538,7 +544,7 @@ fn poll_reply(
             .expect("caller alive");
         if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
             matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == mref))
+                && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == *mref))
         }) {
             let ReprView::Tuple(pair) = msg.view() else {
                 unreachable!("matched a 2-tuple")
@@ -550,7 +556,7 @@ fn poll_reply(
     None
 }
 
-fn pop_message(sched: &mut Scheduler, pid: &ErlPid) -> Option<DreamTerm> {
+fn pop_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<DreamTerm> {
     let process = sched.process_table_mut().get_mut(pid)?;
     match process.inbox.try_receive(|_| true) {
         dreamvm_mailbox::RecvResult::Consumed(message) => Some(message),
@@ -592,7 +598,7 @@ fn sum_and_foreign(reply: &DreamTerm) -> (i64, i64) {
 #[test]
 fn started_runs_before_first_mailbox_and_its_effects_keep_fifo_order() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("started_effects"),
@@ -636,7 +642,7 @@ fn started_runs_before_first_mailbox_and_its_effects_keep_fifo_order() {
 #[test]
 fn termination_effects_finish_before_down_is_published() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let observer = spawn_caller(&mut sched);
     let published_timer = Arc::new(Mutex::new(None));
     let pid = spawn_typed_gen_server(
@@ -668,10 +674,11 @@ fn termination_effects_finish_before_down_is_published() {
         .expect("started callback publishes its timer ref");
 
     let monitor = ErlRef::new(atom(NODE), 0, &[91_000, 0, 0]).expect("monitor ref");
+    let monitor_identity = common::local_ref(&sched, monitor.clone());
     assert!(
         sched
             .process_table_mut()
-            .monitor(&observer, &pid, monitor.clone())
+            .monitor(&observer, &pid, monitor_identity)
             .is_some(),
         "observer installs a live monitor"
     );
@@ -714,7 +721,7 @@ fn termination_effects_finish_before_down_is_published() {
         matches!(observed[1].view(), ReprView::Tuple(fields)
             if fields.len() == 5
                 && fields[0].as_atom().is_some_and(|atom| atom.atom().as_str() == "DOWN")
-                && matches!(fields[1].view(), ReprView::Ref(reference) if reference.inner() == &monitor)),
+                && matches!(fields[1].view(), ReprView::Ref(reference) if reference.to_erly() == monitor)),
         "the monitor notification follows the cleanup message: {observed:?}"
     );
     assert!(
@@ -729,7 +736,7 @@ fn termination_effects_finish_before_down_is_published() {
 #[test]
 fn kill_and_termination_panics_bypass_the_orderly_completion_fence() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let killed = spawn_typed_gen_server(
         &mut sched,
@@ -768,7 +775,7 @@ fn kill_and_termination_panics_bypass_the_orderly_completion_fence() {
 #[test]
 fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let default_pid = spawn_typed_gen_server(
         &mut sched,
@@ -849,7 +856,7 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
 #[test]
 fn raw_wire_gen_call_reaches_the_typed_service() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let pid = spawn_typed_gen_server(
         &mut sched,
@@ -898,7 +905,7 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
 #[test]
 fn typed_deferred_reply_keeps_the_service_responsive() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let pid = spawn_typed_gen_server(
         &mut sched,
@@ -948,7 +955,7 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("panicking_deferred"),
@@ -958,7 +965,10 @@ async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
     .expect("spawn deferred lifecycle service");
     let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
         .expect("scheduler runtime starts");
-    let service = vm.node().assume_pid_scope(pid);
+    let service = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("spawned service PID belongs to this VM");
     let waiter = service.clone();
 
     // Register the lifecycle monitor before sending the call so both observers
@@ -983,7 +993,7 @@ async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
 async fn stopping_typed_service_cancels_its_pending_deferred_reply() {
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("stopped_deferred"),
@@ -998,7 +1008,10 @@ async fn stopping_typed_service_cancels_its_pending_deferred_reply() {
     .expect("spawn deferred lifecycle service");
     let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
         .expect("scheduler runtime starts");
-    let service = vm.node().assume_pid_scope(pid);
+    let service = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("spawned service PID belongs to this VM");
 
     let mut pending = Box::pin(service.call(PendingDeferred, Duration::from_secs(5)));
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
@@ -1027,7 +1040,7 @@ async fn stopping_typed_service_cancels_its_pending_deferred_reply() {
 async fn vm_shutdown_cancels_pending_deferred_reply_on_borrowed_runtime() {
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("shutdown_deferred"),
@@ -1042,7 +1055,10 @@ async fn vm_shutdown_cancels_pending_deferred_reply_on_borrowed_runtime() {
     .expect("spawn deferred lifecycle service");
     let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
         .expect("scheduler runtime starts");
-    let service = vm.node().assume_pid_scope(pid);
+    let service = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("spawned service PID belongs to this VM");
 
     let mut pending = Box::pin(service.call(PendingDeferred, Duration::from_secs(5)));
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
@@ -1067,7 +1083,7 @@ async fn vm_shutdown_cancels_pending_deferred_reply_on_borrowed_runtime() {
 async fn cancelling_typed_caller_reclaims_alias_and_drops_late_reply() {
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("cancelled_deferred"),
@@ -1080,7 +1096,10 @@ async fn cancelling_typed_caller_reclaims_alias_and_drops_late_reply() {
     .expect("spawn deferred calculator");
     let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
         .expect("scheduler runtime starts");
-    let service = vm.node().assume_pid_scope(pid);
+    let service = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("spawned service PID belongs to this VM");
 
     let mut call = Box::pin(service.call(DeferredAdd { value: 41 }, Duration::from_secs(5)));
     assert!(futures_util::poll!(call.as_mut()).is_pending());
@@ -1106,7 +1125,7 @@ async fn cancelling_typed_caller_reclaims_alias_and_drops_late_reply() {
 #[test]
 fn foreign_call_override_replies_without_crashing() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let pid = spawn_typed_gen_server(
         &mut sched,
@@ -1157,7 +1176,7 @@ fn foreign_call_override_replies_without_crashing() {
 #[test]
 fn foreign_casts_and_info_messages_preserve_updated_state() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("calc"),
@@ -1190,7 +1209,7 @@ fn foreign_casts_and_info_messages_preserve_updated_state() {
 #[test]
 fn default_foreign_call_stops_with_the_exact_bad_call_request() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let terminated = Arc::new(Mutex::new(None));
     spawn_typed_gen_server(
         &mut sched,
@@ -1231,7 +1250,7 @@ fn default_foreign_call_stops_with_the_exact_bad_call_request() {
 #[test]
 fn owned_binary_keeps_one_arc_backing_across_the_typed_call_path() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_typed_gen_server(
         &mut sched,
         atom("echo_owned"),
@@ -1272,7 +1291,7 @@ fn owned_binary_keeps_one_arc_backing_across_the_typed_call_path() {
 #[test]
 fn beam_constructor_failures_leave_the_name_available_for_retry() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let name = atom("calc");
     let name_index = AtomIndex::pack(name.clone(), 0, 0);
 
@@ -1307,7 +1326,7 @@ fn beam_constructor_failures_leave_the_name_available_for_retry() {
 #[test]
 fn native_node_call_speaks_the_same_protocol() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_typed_gen_server(
         &mut sched,
         atom("calc"),
@@ -1367,7 +1386,7 @@ fn native_node_call_speaks_the_same_protocol() {
 #[test]
 fn sys_get_state_returns_the_inspect_rendered_state() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let pid = spawn_typed_gen_server(
         &mut sched,
@@ -1432,7 +1451,7 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
             .lookup("dreamvm_native", "get_state", 1)
             .is_some()
     );
-    let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
 
     let pid = spawn_typed_gen_server(
@@ -1450,7 +1469,10 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
 
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
         .expect("scheduler runtime starts");
-    let process = vm.node().assume_pid_scope(pid);
+    let process = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("spawned process PID belongs to this VM");
     let state: dreamvm_nif::OwnedTerm = vm
         .node()
         .eval_blocking(
@@ -1481,12 +1503,15 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
 fn dreamvm_native_get_state_softens_timeout_to_busy() {
     let rt = runtime();
     let bifs = BifTable::new();
-    let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
     let silent = sched.process_table_mut().spawn(SpawnOpts::default());
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
         .expect("scheduler runtime starts");
-    let process = vm.node().assume_pid_scope(silent);
+    let process = vm
+        .node()
+        .try_assume_pid_scope(silent.to_erly())
+        .expect("spawned process PID belongs to this VM");
 
     let result: Atom = vm
         .node()
@@ -1504,7 +1529,7 @@ fn dreamvm_native_get_state_softens_timeout_to_busy() {
 fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
     let rt = runtime();
     let bifs = BifTable::new();
-    let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
     let dead = sched.process_table_mut().spawn(SpawnOpts::default());
     sched
@@ -1512,7 +1537,10 @@ fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
         .exit_process(&dead, dreamvm_process::ExitReason::Normal);
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
         .expect("scheduler runtime starts");
-    let process = vm.node().assume_pid_scope(dead);
+    let process = vm
+        .node()
+        .try_assume_pid_scope(dead.to_erly())
+        .expect("spawned process PID belongs to this VM");
 
     let result: Atom = vm
         .node()

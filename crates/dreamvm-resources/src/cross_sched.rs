@@ -2,7 +2,7 @@
 //! [`Channel`].
 //!
 //! `ProcessTable` is per-scheduler:
-//! scheduler A owns the `HashMap<ErlPid, Process>` for the processes *it* runs.
+//! scheduler A owns the process map for the VM-bound pids *it* runs.
 //! A send/signal targeting a pid owned by scheduler B cannot reach B's table
 //! directly (`&mut self` single-owner). The mechanism is a per-scheduler MPSC
 //! inbox carrying [`CrossSchedSignal`] values to the owning scheduler, drained
@@ -450,7 +450,11 @@ pub enum CrossSchedSignal {
         /// The `0`-based home index of the scheduler that armed the timer -- the
         /// routing key (where the wheel lives).
         arming_home: usize,
-        /// The timer ref in the wheel's key shape (creation-0 normalized).
+        /// The provenance-bearing timer ref retained by the owning wheel.
+        ///
+        /// Its numeric words carry the arming home and remain stable across
+        /// distribution lifecycle changes; routing never reconstructs it from
+        /// its currently visible node/creation.
         timer_ref: Ref,
         /// The caller that gets the ack / async info message.
         requester: Pid,
@@ -864,6 +868,19 @@ impl std::fmt::Debug for MigratePayload {
 /// the index (`pid.id() % SHARDS`) a cheap mask and bounds lock contention.
 const OVERRIDE_SHARDS: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LocalMigrationPid {
+    id: u32,
+    serial: u32,
+}
+
+impl LocalMigrationPid {
+    fn from_pid(pid: &Pid, domain: &dreamvm_term::VmIdentityDomain) -> Option<Self> {
+        let (id, serial) = pid.local_parts(domain)?;
+        Some(Self { id, serial })
+    }
+}
+
 /// The post-migration `pid -> home-scheduler-index` override directory.
 ///
 /// The normal home resolver is the pure function `pid.id() % N`. Migration
@@ -886,7 +903,8 @@ const OVERRIDE_SHARDS: usize = 16;
 ///
 /// # Structure
 ///
-/// `OVERRIDE_SHARDS` independent `RwLock<HashMap<ErlPid, usize>>` shards, indexed
+/// `OVERRIDE_SHARDS` independent `RwLock<HashMap<LocalMigrationPid, usize>>`
+/// shards, indexed
 /// by `pid.id() % SHARDS`. The sharded-`RwLock` choice (over `dashmap`) avoids a
 /// new dependency, mirroring [`Channel`]'s hand-rolled `Arc<Mutex<Vec>>`.
 /// The map is `Arc`-shared across all schedulers
@@ -900,40 +918,42 @@ const OVERRIDE_SHARDS: usize = 16;
 /// removes the `Process` from its table). The map's size is bounded by the count
 /// of currently-migrated-live processes, not total migrations.
 pub struct MigrationOverride {
+    /// The one VM whose local pids may enter this routing directory.
+    identity_domain: dreamvm_term::VmIdentityDomain,
     /// Per-shard `pid -> home-index` maps. Empty until the first migration.
-    /// Keyed on the canonical `erly_symbols::Pid` (`ErlPid`), the same key the
-    /// per-scheduler `ProcessTable` and the home resolver use, so the override
-    /// consultation is a direct `&ErlPid` lookup with no wrapper allocation.
-    shards: Vec<RwLock<std::collections::HashMap<erly_symbols::Pid, usize>>>,
+    /// Keys are derived only after exact-domain validation and remain stable
+    /// across node activation.
+    shards: Vec<RwLock<std::collections::HashMap<LocalMigrationPid, usize>>>,
     /// Total live entries across all shards. The `is_empty()` fast-path guard:
     /// `home_of` reads this one atomic and skips the shard lock entirely when it
     /// is zero -- so the no-migration case (every one-scheduler run and every
     /// unmigrated pid)
-    /// pays one relaxed atomic load, never a lock.
+    /// pays one acquire atomic load, never a lock.
     len: AtomicUsize,
 }
 
 impl MigrationOverride {
     /// Create an empty override directory (no entries; the pure-resolver fast
     /// path is active).
-    pub fn new() -> Self {
+    pub fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
         let mut shards = Vec::with_capacity(OVERRIDE_SHARDS);
         for _ in 0..OVERRIDE_SHARDS {
             shards.push(RwLock::new(std::collections::HashMap::new()));
         }
         MigrationOverride {
+            identity_domain,
             shards,
             len: AtomicUsize::new(0),
         }
     }
 
     #[inline]
-    fn shard_index(pid: &erly_symbols::Pid) -> usize {
-        (pid.id() as usize) % OVERRIDE_SHARDS
+    fn shard_index(pid: LocalMigrationPid) -> usize {
+        (pid.id as usize) % OVERRIDE_SHARDS
     }
 
     /// `true` when no override entry exists -- the pure `pid.id() % N` resolver is
-    /// authoritative. One relaxed atomic load; no shard lock.
+    /// authoritative. One acquire atomic load; no shard lock.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len.load(Ordering::Acquire) == 0
@@ -943,47 +963,50 @@ impl MigrationOverride {
     /// applies. Short-circuits on the `is_empty` guard so the no-migration path
     /// never takes a shard read lock.
     #[inline]
-    pub fn get(&self, pid: &erly_symbols::Pid) -> Option<usize> {
+    pub fn get(&self, pid: &Pid) -> Option<usize> {
         if self.is_empty() {
             return None;
         }
-        let shard = &self.shards[Self::shard_index(pid)];
+        let key = LocalMigrationPid::from_pid(pid, &self.identity_domain)?;
+        let shard = &self.shards[Self::shard_index(key)];
         let guard = shard.read().expect("migration override shard poisoned");
-        guard.get(pid).copied()
+        guard.get(&key).copied()
     }
 
     /// Publish `pid -> home` (the victim writes this when it packs the process,
     /// before releasing its `&mut`, so a racing send routes to the new home).
     /// Overwrites a prior entry (a second migration re-homes the same pid).
-    pub fn set(&self, pid: erly_symbols::Pid, home: usize) {
-        let shard = &self.shards[Self::shard_index(&pid)];
+    pub fn set(&self, pid: Pid, home: usize) -> bool {
+        let Some(key) = LocalMigrationPid::from_pid(&pid, &self.identity_domain) else {
+            return false;
+        };
+        let shard = &self.shards[Self::shard_index(key)];
         let mut guard = shard.write().expect("migration override shard poisoned");
-        if guard.insert(pid, home).is_none() {
+        if guard.insert(key, home).is_none() {
             // A new entry: bump the live count so the fast-path guard sees it.
             self.len.fetch_add(1, Ordering::AcqRel);
         }
+        true
     }
 
     /// Scrub `pid`'s entry at process exit (the owning scheduler calls this in
     /// the same path that removes the `Process` from its table). A no-op for a
     /// never-migrated pid.
-    pub fn remove(&self, pid: &erly_symbols::Pid) {
+    pub fn remove(&self, pid: &Pid) -> bool {
+        let Some(key) = LocalMigrationPid::from_pid(pid, &self.identity_domain) else {
+            return false;
+        };
         // Fast path: nothing to scrub if no migration has ever registered an
         // entry. Avoids a write lock on every process exit at N=1.
         if self.is_empty() {
-            return;
+            return true;
         }
-        let shard = &self.shards[Self::shard_index(pid)];
+        let shard = &self.shards[Self::shard_index(key)];
         let mut guard = shard.write().expect("migration override shard poisoned");
-        if guard.remove(pid).is_some() {
+        if guard.remove(&key).is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
-    }
-}
-
-impl Default for MigrationOverride {
-    fn default() -> Self {
-        Self::new()
+        true
     }
 }
 
@@ -1089,8 +1112,13 @@ mod tests {
     }
 
     fn test_pid(n: u32) -> Pid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+        test_domain().mint_pid(n, 0).expect("test pid")
+    }
+
+    fn test_domain() -> &'static dreamvm_term::VmIdentityDomain {
+        static DOMAIN: std::sync::OnceLock<dreamvm_term::VmIdentityDomain> =
+            std::sync::OnceLock::new();
+        DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
     }
 
     #[test]
@@ -1132,7 +1160,7 @@ mod tests {
     fn introspect_request_target_matches_constructed_pid() {
         let target = test_pid(7);
         let requester = test_pid(8);
-        let req_ref = Ref::new(
+        let req_ref = Ref::external(
             erly_symbols::Ref::new(
                 erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom"),
                 0,
@@ -1174,7 +1202,7 @@ mod tests {
         // orchestrator's (same `target()` contract as every other variant).
         let target = test_pid(11);
         let requester = test_pid(12);
-        let req_ref = Ref::new(
+        let req_ref = Ref::external(
             erly_symbols::Ref::new(
                 erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom"),
                 0,
@@ -1216,48 +1244,68 @@ mod tests {
 
     #[test]
     fn migration_override_empty_until_first_set() {
-        let ov = MigrationOverride::new();
+        let ov = MigrationOverride::new(test_domain().clone());
         assert!(ov.is_empty(), "a fresh override directory is empty");
         // The N=1 byte-identical guarantee: every lookup short-circuits to None
         // without taking a shard lock, so the pure pid.id() % N resolver applies.
-        assert_eq!(ov.get(test_pid(1).inner()), None);
-        assert_eq!(ov.get(test_pid(999).inner()), None);
+        assert_eq!(ov.get(&test_pid(1)), None);
+        assert_eq!(ov.get(&test_pid(999)), None);
     }
 
     #[test]
     fn migration_override_set_get_remove_roundtrip() {
-        let ov = MigrationOverride::new();
+        let ov = MigrationOverride::new(test_domain().clone());
         let p = test_pid(7);
         // After a migration registers p -> home 2, the resolver consults it.
-        ov.set(p.inner().clone(), 2);
+        ov.set(p.clone(), 2);
         assert!(!ov.is_empty(), "an entry flips the fast-path guard");
-        assert_eq!(ov.get(p.inner()), Some(2));
+        assert_eq!(ov.get(&p), Some(2));
         // A never-migrated pid still falls through to the pure resolver.
-        assert_eq!(ov.get(test_pid(8).inner()), None);
+        assert_eq!(ov.get(&test_pid(8)), None);
         // A second migration overwrites (V->T then T->U): the entry follows.
-        ov.set(p.inner().clone(), 3);
-        assert_eq!(ov.get(p.inner()), Some(3));
+        ov.set(p.clone(), 3);
+        assert_eq!(ov.get(&p), Some(3));
         // Exit scrubs the entry; the directory returns to empty.
-        ov.remove(p.inner());
+        ov.remove(&p);
         assert!(
             ov.is_empty(),
             "scrubbing the last entry re-arms the fast path"
         );
-        assert_eq!(ov.get(p.inner()), None);
+        assert_eq!(ov.get(&p), None);
     }
 
     #[test]
     fn migration_override_remove_unmigrated_pid_is_noop() {
-        let ov = MigrationOverride::new();
+        let ov = MigrationOverride::new(test_domain().clone());
         // Removing a pid that was never migrated must not underflow the count or
         // flip is_empty (the exit path calls remove for every dying process).
-        ov.remove(test_pid(5).inner());
+        ov.remove(&test_pid(5));
         assert!(ov.is_empty());
         // One real entry, then a spurious remove of a different pid leaves it.
-        ov.set(test_pid(5).inner().clone(), 1);
-        ov.remove(test_pid(6).inner());
-        assert_eq!(ov.get(test_pid(5).inner()), Some(1));
+        ov.set(test_pid(5), 1);
+        ov.remove(&test_pid(6));
+        assert_eq!(ov.get(&test_pid(5)), Some(1));
         assert!(!ov.is_empty());
+    }
+
+    #[test]
+    fn migration_override_rejects_foreign_and_external_same_visible_pids() {
+        let local_domain = dreamvm_term::VmIdentityDomain::new();
+        let foreign_domain = dreamvm_term::VmIdentityDomain::new();
+        let local = local_domain.mint_pid(7, 0).expect("local pid");
+        let foreign = foreign_domain.mint_pid(7, 0).expect("foreign pid");
+        let external = Pid::external(local.to_erly());
+        let ov = MigrationOverride::new(local_domain);
+
+        assert!(ov.set(local.clone(), 2));
+        assert!(!ov.set(foreign.clone(), 3));
+        assert!(!ov.set(external.clone(), 4));
+        assert_eq!(ov.get(&local), Some(2));
+        assert_eq!(ov.get(&foreign), None);
+        assert_eq!(ov.get(&external), None);
+        assert!(!ov.remove(&foreign));
+        assert!(!ov.remove(&external));
+        assert_eq!(ov.get(&local), Some(2));
     }
 
     #[test]

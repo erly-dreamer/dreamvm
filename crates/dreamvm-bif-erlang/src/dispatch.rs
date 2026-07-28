@@ -18,7 +18,7 @@ use dreamvm_error::{
     BifCostPole, BifRegistration, BifSchedule, EmbeddedBifCostOverlay, Exception,
     NativeAuthoringSurface, ResolvedBifCostProvenance,
 };
-use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Term};
+use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Pid, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -566,7 +566,7 @@ impl BifTable {
         &mut self,
         atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
         export_registry: std::sync::Arc<crate::ExportRegistry>,
-        local_allocator_node: Atom,
+        identity_domain: VmIdentityDomain,
     ) {
         let Some(state) = self.rustler_dirty.as_mut() else {
             return;
@@ -577,7 +577,7 @@ impl BifTable {
         state.vm = Some(crate::dirty_rustler_vm::bind(
             atom_table,
             export_registry,
-            local_allocator_node,
+            identity_domain,
         ));
     }
 
@@ -591,7 +591,6 @@ impl BifTable {
     pub fn bind_rustler_dirty_process_queries(
         &mut self,
         queries: std::sync::Arc<dyn crate::dirty_rustler_vm::RustlerDirtyProcessQueries>,
-        local_pid_domain: dreamvm_bif_traits::LocalPidDomain,
     ) {
         let Some(state) = self.rustler_dirty.as_mut() else {
             return;
@@ -600,7 +599,7 @@ impl BifTable {
             .vm
             .as_mut()
             .expect("dirty Rustler VM state must bind before process queries");
-        crate::dirty_rustler_vm::bind_process(vm, queries, local_pid_domain);
+        crate::dirty_rustler_vm::bind_process(vm, queries);
     }
 
     /// Bind scheduler-owned process effects for admitted Rustler dirty calls.
@@ -986,7 +985,7 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-        caller: &erly_symbols::Pid,
+        caller: &Pid,
     ) -> dreamvm_error::NativeOutcome {
         self.dispatch_with_caller(bif, args, Some(caller))
     }
@@ -1002,7 +1001,7 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-        caller: &erly_symbols::Pid,
+        caller: &Pid,
         loaded_resource_call: dreamvm_resources::LoadedResourceCallCapability,
     ) -> dreamvm_error::NativeOutcome {
         let idx = bif.index() as usize;
@@ -1062,7 +1061,7 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-        caller: Option<&erly_symbols::Pid>,
+        caller: Option<&Pid>,
     ) -> dreamvm_error::NativeOutcome {
         let idx = bif.index() as usize;
         if bif.index() >= PROCESS_BIF_SENTINEL_BASE {
@@ -1112,7 +1111,7 @@ impl BifTable {
     fn dispatch_rustler_dirty_isolated(
         func: RustlerDirtyBifFn,
         vm: &std::sync::Arc<DirtyRustlerVm>,
-        caller: Option<&erly_symbols::Pid>,
+        caller: Option<&Pid>,
         loaded_resource_call: Option<dreamvm_resources::LoadedResourceCallCapability>,
         args: &[Term],
     ) -> dreamvm_error::NativeOutcome {

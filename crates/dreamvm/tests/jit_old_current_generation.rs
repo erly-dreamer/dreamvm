@@ -52,9 +52,10 @@ fn old_and_current_processes_use_their_exact_native_generation() {
     let old = lower_fixture(&scheduler, "delete_reload_target");
     let current = lower_fixture(&scheduler, "delete_reload_target_v2");
     let run = scheduler.atom_table().intern("run").expect("intern run");
+    let identity_domain = scheduler.vm_identity_domain().clone();
 
     scheduler.register_module(Arc::new(old.clone()));
-    let mut expected = HashMap::new();
+    let mut expected: HashMap<(u32, u32), i64> = HashMap::new();
     for _ in 0..12 {
         let pid = scheduler.spawn(
             old.clone(),
@@ -64,7 +65,10 @@ fn old_and_current_processes_use_their_exact_native_generation() {
             },
             SpawnOpts::default(),
         );
-        expected.insert(pid, 1);
+        let key = pid
+            .local_parts(&identity_domain)
+            .expect("an old-generation process belongs to this VM");
+        expected.insert(key, 1);
     }
 
     // Reload before either generation runs. Old processes still own `old`,
@@ -79,13 +83,19 @@ fn old_and_current_processes_use_their_exact_native_generation() {
             },
             SpawnOpts::default(),
         );
-        expected.insert(pid, 2);
+        let key = pid
+            .local_parts(&identity_domain)
+            .expect("a current-generation process belongs to this VM");
+        expected.insert(key, 2);
     }
 
     while !expected.is_empty() {
         match scheduler.run_one() {
             RunResult::Exited(pid, _, value) => {
-                let wanted = expected.remove(&pid).expect("known process exited");
+                let key = pid
+                    .local_parts(&identity_domain)
+                    .expect("an exited process belongs to this VM");
+                let wanted = expected.remove(&key).expect("known process exited");
                 assert_eq!(
                     int_value(&value),
                     wanted,

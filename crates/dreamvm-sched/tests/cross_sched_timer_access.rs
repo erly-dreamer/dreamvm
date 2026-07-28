@@ -41,8 +41,15 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_term::Pid as DreamPid;
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
 use dreamvm_term::{AtomIndex, OffHeapTerm, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 const SCHED_A: usize = 0; // the caller's home (its process ran here after migration)
 const SCHED_B: usize = 1; // the arming scheduler (its wheel holds the timer)
@@ -139,19 +146,20 @@ fn async_cancel_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomInd
     (module, func_name)
 }
 
-fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
+fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>>) {
     const N: usize = 2;
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -161,7 +169,7 @@ fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
 /// Arm a timer (large delay so it never fires during the test) directly into
 /// scheduler B's wheel and return the minted ref. The ref carries arming-home B
 /// (OTP's word-one thread-id field) once B's outbox is installed.
-fn arm_on_b(scheds: &mut [Scheduler], delay_ms: u64) -> ErlRef {
+fn arm_on_b(scheds: &mut [Scheduler], delay_ms: u64) -> DreamRef {
     let now = dreamvm_timer::now_ms();
     // A self-addressed timer is fine: we only exercise cancel/read routing, not
     // fire-time delivery. The dest/msg content is irrelevant to the access path.
@@ -178,9 +186,9 @@ fn arm_on_b(scheds: &mut [Scheduler], delay_ms: u64) -> ErlRef {
 
 /// Spawn `do_op/1` on scheduler A with the ref arg; drive both schedulers until A
 /// exits, returning its exit value (the BIF result).
-fn run_access(scheds: &mut [Scheduler], op: &str, suffix: &str, timer_ref: &ErlRef) -> Term {
+fn run_access(scheds: &mut [Scheduler], op: &str, suffix: &str, timer_ref: &DreamRef) -> Term {
     let (module, func) = access_module(scheds[SCHED_A].atom_table(), suffix, op);
-    let ref_arg = Term::reference(DreamRef::new(timer_ref.clone()));
+    let ref_arg = Term::reference(timer_ref.clone());
     let a = scheds[SCHED_A].spawn(
         module,
         EntryPoint {
@@ -324,7 +332,7 @@ fn async_cancel_timer_of_sibling_delivers_info_message() {
     let async_atom = Term::atom_indexed(atoms.intern("async").expect("intern async"));
     let true_atom = Term::atom_indexed(atoms.intern("true").expect("intern true"));
     let opts = Term::cons(Term::tuple(vec![async_atom, true_atom]), Term::nil());
-    let ref_arg = Term::reference(DreamRef::new(timer_ref.clone()));
+    let ref_arg = Term::reference(timer_ref.clone());
 
     let (module, func) = async_cancel_module(scheds[SCHED_A].atom_table(), "async");
     let a = scheds[SCHED_A].spawn(
@@ -361,7 +369,7 @@ fn async_cancel_timer_of_sibling_delivers_info_message() {
         };
         t.len() == 3
             && matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(x)) if x.atom().as_str() == "cancel_timer")
-            && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(rr)) if *rr.inner() == timer_ref)
+            && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(rr)) if rr == &timer_ref)
             && matches!(t.get(2).map(|e| e.view()), Some(ReprView::Int(ms)) if ms > 0)
     });
     assert!(

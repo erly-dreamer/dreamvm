@@ -238,7 +238,7 @@ fn etf_pids_to_dream_list_single_pid() {
             );
             // Verify pid identity.
             if let ReprView::Pid(dream_pid) = cell_h.view() {
-                assert_eq!(dream_pid.inner(), &pid);
+                assert_eq!(dream_pid.to_erly(), pid);
             }
         }
         other => panic!("expected Cons, got {other:?}"),
@@ -269,12 +269,12 @@ fn etf_pids_to_dream_list_two_pids_preserves_order() {
     }
     assert_eq!(items.len(), 2);
     if let ReprView::Pid(p) = items[0].view() {
-        assert_eq!(p.inner(), &pid0, "first pid should be pid0");
+        assert_eq!(p.to_erly(), pid0, "first pid should be pid0");
     } else {
         panic!("items[0] not a Pid: {:?}", items[0]);
     }
     if let ReprView::Pid(p) = items[1].view() {
-        assert_eq!(p.inner(), &pid1, "second pid should be pid1");
+        assert_eq!(p.to_erly(), pid1, "second pid should be pid1");
     } else {
         panic!("items[1] not a Pid: {:?}", items[1]);
     }
@@ -683,7 +683,7 @@ fn dream_to_etf_group_bigint_converts() {
 fn dream_to_etf_group_ref_converts() {
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
     let erl_ref = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("test ref");
-    let t = Term::reference(dreamvm_term::Ref::new(erl_ref.clone()));
+    let t = Term::reference(dreamvm_term::Ref::external(erl_ref.clone()));
     let etf = dream_to_etf_group(&t).expect("ref group is a valid term()");
     match &etf {
         EtfTerm::Reference(r) => assert_eq!(r, &erl_ref),
@@ -696,7 +696,7 @@ fn dream_to_etf_group_ref_converts() {
 fn dream_to_etf_group_port_converts() {
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
     let erl_port = erly_symbols::Port::new(node, 7, 1);
-    let t = Term::port(dreamvm_term::Port::new(erl_port.clone()));
+    let t = Term::port(dreamvm_term::Port::external(erl_port.clone()));
     let etf = dream_to_etf_group(&t).expect("port group is a valid term()");
     match &etf {
         EtfTerm::Port(p) => assert_eq!(p, &erl_port),
@@ -758,7 +758,9 @@ fn etf_to_dream_group_round_trips_map_key() {
 fn etf_to_dream_group_round_trips_port_key() {
     let table = fresh_atom_table();
     let node = ErlAtom::from_utf8(b"nonode@nohost").expect("test atom");
-    let original = Term::port(dreamvm_term::Port::new(erly_symbols::Port::new(node, 7, 1)));
+    let original = Term::port(dreamvm_term::Port::external(erly_symbols::Port::new(
+        node, 7, 1,
+    )));
     let etf = dream_to_etf_group(&original).expect("port group encodes");
     let decoded = etf_groups_to_dream_list(vec![etf], &table).expect("port group decodes");
     match decoded.into_repr_owned() {

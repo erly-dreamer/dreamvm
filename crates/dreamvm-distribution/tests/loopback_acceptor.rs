@@ -9,7 +9,7 @@
 //! minus the EPMD port lookup). After the handshake completes, a `DOP_SEND`
 //! control message sent by the initiator is routed by `DistServer::poll_all`
 //! into a local process mailbox -- proving an accepted peer reuses the exact
-//! `router::route_message` inbound path that outbound-initiated peers use.
+//! retained collect/apply inbound path that outbound-initiated peers use.
 //!
 //! This is the analogue of `live_node.rs`: instead of DREAM dialing OTP, an
 //! initiator dials DREAM. Both ends are in-process; since v0.5 C2 the acceptor's
@@ -101,7 +101,7 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
     // The initiator sends a SEND control message addressed to the local pid.
     peer_conn
         .send(DistMessage::Send {
-            to: target_pid.clone(),
+            to: target_pid.to_erly(),
             message: EtfTerm::Integer(4242),
             trace_token: None,
         })
@@ -216,7 +216,7 @@ async fn dop_send_sender_tt_token_installed_on_receiver() {
                 0,
                 1,
             ),
-            to: target_pid.clone(),
+            to: target_pid.to_erly(),
             message: EtfTerm::SmallInteger(99),
             trace_token: Some(trace_token_etf),
         })
@@ -487,8 +487,8 @@ async fn spawn_request_round_trip() {
     peer_conn
         .send(DistMessage::SpawnRequest {
             request_id: request_ref.clone(),
-            from: requester_pid.clone(),
-            group_leader: requester_pid.clone(),
+            from: requester_pid.to_erly(),
+            group_leader: requester_pid.to_erly(),
             module: module_atom,
             function: function_atom,
             arity: 0,
@@ -692,7 +692,7 @@ async fn dop_exit_tt_token_installed_on_receiver() {
     peer_conn
         .send(DistMessage::Exit {
             from: sender_pid,
-            to: target_pid.clone(),
+            to: target_pid.to_erly(),
             reason: exit_reason,
             trace_token: Some(trace_token_etf),
         })
@@ -877,7 +877,7 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
     );
     // The sending process (DREAM-local).  Supplied as `from` so `send_term` takes
     // the `DOP_SEND_SENDER*` branch when `DFLAG_SEND_SENDER` is negotiated.
-    let from = dreamvm_term::Pid::new(erly_symbols::Pid::new(
+    let from = dreamvm_term::Pid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::from_utf8(b"dream_send_tt@localhost").expect("atom"),
         3,
         0,
@@ -905,13 +905,7 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
     let message = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1234));
 
     dream_peer
-        .send_term(
-            &target,
-            &message,
-            Some(&from),
-            None, // local_id: non-registered local node -> nonode@nohost shapes (fine for this assertion)
-            Some(&token),
-        )
+        .send_term(&target, &message, Some(&from), Some(&token))
         .await
         .expect("DREAM send_term with a seq_trace token must flush");
 

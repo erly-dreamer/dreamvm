@@ -59,7 +59,7 @@ mod rig {
     use dreamvm_sched::{
         CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts,
     };
-    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
+    use dreamvm_term::{OffHeapTerm, Term};
     use erly_symbols::Pid as ErlPid;
 
     const VICTIM: usize = 0;
@@ -143,7 +143,7 @@ mod rig {
                 break;
             }
         }
-        pid
+        pid.to_erly()
     }
 
     // -----------------------------------------------------------------------------
@@ -216,6 +216,10 @@ mod rig {
                             thief_home,
                             ack,
                         } => {
+                            let pid = sched
+                                .vm_identity_domain()
+                                .classify_pid(pid, None)
+                                .expect("the migration target belongs to this scheduler set's VM");
                             // The real steal request: the thief enqueues a
                             // `MigrateRequest` onto the victim's inbox (and pokes it).
                             // The victim grants it under its own `&mut` on the victim
@@ -223,7 +227,7 @@ mod rig {
                             sched.process_table().route_migration_to(
                                 victim_home,
                                 CrossSchedSignal::MigrateRequest {
-                                    pid: DreamPid::new(pid),
+                                    pid,
                                     requester_home: thief_home,
                                 },
                             );
@@ -235,6 +239,10 @@ mod rig {
                             slots,
                             ack,
                         } => {
+                            let pid = sched
+                                .vm_identity_domain()
+                                .classify_pid(pid, None)
+                                .expect("the send target belongs to this scheduler set's VM");
                             // The real reply: a cross-scheduler `Send` that (A being
                             // sibling-owned + a directory installed) takes the ADR-0022
                             // producer path -- stage into A's migration-stable producer,
@@ -242,7 +250,7 @@ mod rig {
                             sched
                                 .process_table()
                                 .try_route_cross_sched(CrossSchedSignal::Send {
-                                    target: DreamPid::new(pid),
+                                    target: pid,
                                     msg: OffHeapTerm::detach(&Term::from(seq)),
                                     token: dreamvm_sched::StagedToken::Preserve,
                                     priority: false,
@@ -314,11 +322,11 @@ mod rig {
             let set = SchedulerSet::build_with_home_of(
                 primary,
                 N,
-                Arc::new(move |pid: &ErlPid| {
+                Arc::new(move |pid: &dreamvm_term::Pid| {
                     *placement_for_resolver
                         .lock()
                         .expect("placement poisoned")
-                        .get(pid)
+                        .get(&pid.to_erly())
                         .unwrap_or(&VICTIM)
                 }),
             );

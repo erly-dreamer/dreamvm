@@ -174,6 +174,7 @@ fn automatic_registration(name: &str) -> dreamvm_resources::NativeResourceRegist
 
 struct TestCallbackEnv {
     atoms: dreamvm_atom_table::AtomTable,
+    identity_domain: dreamvm_term::VmIdentityDomain,
     domain: dreamvm_bif_traits::LocalPidDomain,
     local_node: erly_symbols::Atom,
     sends: usize,
@@ -181,18 +182,21 @@ struct TestCallbackEnv {
 
 impl Default for TestCallbackEnv {
     fn default() -> Self {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let local_node = identity_domain.wire_identity().atom().clone();
         Self {
             atoms: dreamvm_atom_table::AtomTable::new(64),
-            domain: dreamvm_bif_traits::LocalPidDomain::new(),
-            local_node: erly_symbols::Atom::known("resource-callbacks@localhost"),
+            domain: dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone()),
+            identity_domain,
+            local_node,
             sends: 0,
         }
     }
 }
 
 impl dreamvm_bif_traits::NifReferenceMint for TestCallbackEnv {
-    fn make_ref(&mut self) -> erly_symbols::Ref {
-        erly_symbols::Ref::new(self.local_node.clone(), 0, &[9, 0, 0]).unwrap()
+    fn make_ref(&mut self) -> dreamvm_term::Ref {
+        self.identity_domain.mint_ref([9, 0, 0]).unwrap()
     }
 }
 
@@ -213,6 +217,10 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for TestCallbackEnv {
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
         self.domain.clone()
+    }
+
+    fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
+        self.identity_domain.clone()
     }
 
     fn intern_atom(&mut self, name: &str) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
@@ -238,21 +246,22 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for TestCallbackEnv {
             .map(|atom| atom.atom().clone())
     }
 
-    fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
-        (pid.node() == &self.local_node).then(|| pid.clone())
+    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+        pid.local_parts(&self.identity_domain)?;
+        Some(pid.clone())
     }
 
-    fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
-        pid == &erly_symbols::Pid::new(self.local_node.clone(), 42, 0, 0)
+    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
+        pid.local_parts(&self.identity_domain) == Some((42, 0))
     }
 
-    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
         (name.as_str() == "resource_callback_receiver")
-            .then(|| erly_symbols::Pid::new(self.local_node.clone(), 42, 0, 0))
+            .then(|| self.identity_domain.mint_pid(42, 0).unwrap())
     }
 
-    fn nif_send(&mut self, target: &erly_symbols::Pid, _msg: dreamvm_term::Term) -> bool {
-        if target.node() != &self.local_node {
+    fn nif_send(&mut self, target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
+        if target.local_parts(&self.identity_domain).is_none() {
             return false;
         }
         self.sends += 1;
@@ -286,7 +295,7 @@ fn final_owner_queues_callback_then_runs_ordinary_drop_once() {
     let resource = dreamvm_resources::NativeResourceArc::new(
         AutomaticDestructor(Arc::clone(&events)),
         set.lease_for::<AutomaticDestructor>().unwrap(),
-        dreamvm_term::Ref::new(reference),
+        dreamvm_term::Ref::external(reference),
     )
     .unwrap();
 
@@ -326,7 +335,7 @@ fn callback_panic_is_contained_and_ordinary_drop_still_runs_once() {
     let resource = dreamvm_resources::NativeResourceArc::new(
         PanickingDestructor(Arc::clone(&drops)),
         set.lease_for::<PanickingDestructor>().unwrap(),
-        dreamvm_term::Ref::new(reference),
+        dreamvm_term::Ref::external(reference),
     )
     .unwrap();
     drop(resource);
@@ -364,7 +373,7 @@ fn drop_only_payload_uses_the_same_scheduler_owned_finalizer_path() {
     let resource = dreamvm_resources::NativeResourceArc::new(
         DropOnly(Arc::clone(&drops)),
         set.lease_for::<DropOnly>().unwrap(),
-        dreamvm_term::Ref::new(reference),
+        dreamvm_term::Ref::external(reference),
     )
     .unwrap();
 
@@ -397,7 +406,7 @@ fn callback_allocation_requires_its_retained_generation_to_remain_searchable() {
     set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
         .unwrap();
     let reference = |id| {
-        dreamvm_term::Ref::new(
+        dreamvm_term::Ref::external(
             erly_symbols::Ref::new(
                 erly_symbols::Atom::known("resource-callbacks@localhost"),
                 0,
@@ -468,7 +477,7 @@ fn callback_allocation_race(
             outcomes: Arc::clone(&outcomes),
         },
         set.lease_for::<RacingAllocatingDestructor>().unwrap(),
-        dreamvm_term::Ref::new(reference),
+        dreamvm_term::Ref::external(reference),
     )
     .unwrap();
     drop(resource);
@@ -515,7 +524,7 @@ fn stopping_rejects_new_admission_but_drains_already_admitted_callbacks() {
     set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
         .unwrap();
     let reference = |id| {
-        dreamvm_term::Ref::new(
+        dreamvm_term::Ref::external(
             erly_symbols::Ref::new(
                 erly_symbols::Atom::known("resource-callbacks@localhost"),
                 0,
@@ -571,7 +580,7 @@ fn final_scheduler_detach_uses_drop_only_fallback_and_stops_admission() {
         .unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     let reference = |id| {
-        dreamvm_term::Ref::new(
+        dreamvm_term::Ref::external(
             erly_symbols::Ref::new(
                 erly_symbols::Atom::known("resource-callbacks@localhost"),
                 0,
@@ -633,7 +642,7 @@ fn bounded_batch_keeps_pending_state_until_the_backlog_is_empty() {
         let resource = dreamvm_resources::NativeResourceArc::new(
             AutomaticDestructor(Arc::clone(&events)),
             set.lease_for::<AutomaticDestructor>().unwrap(),
-            dreamvm_term::Ref::new(reference),
+            dreamvm_term::Ref::external(reference),
         )
         .unwrap();
         drop(resource);
@@ -678,7 +687,7 @@ fn finalizer_queues_are_isolated_between_vms() {
     let first_events = Arc::new(Mutex::new(Vec::new()));
     let second_events = Arc::new(Mutex::new(Vec::new()));
     let reference = |node: &'static str, id| {
-        dreamvm_term::Ref::new(
+        dreamvm_term::Ref::external(
             erly_symbols::Ref::new(erly_symbols::Atom::known(node), 0, &[id, 0, 0]).unwrap(),
         )
     };
@@ -755,20 +764,18 @@ impl NativeLoadTimeslice for TestTimeslice {
 }
 
 struct TestLoadProcess {
+    identity_domain: dreamvm_term::VmIdentityDomain,
     domain: dreamvm_bif_traits::LocalPidDomain,
-    caller: erly_symbols::Pid,
+    caller: dreamvm_term::Pid,
 }
 
 impl Default for TestLoadProcess {
     fn default() -> Self {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
         Self {
-            domain: dreamvm_bif_traits::LocalPidDomain::new(),
-            caller: erly_symbols::Pid::new(
-                erly_symbols::Atom::known("resource-callbacks@localhost"),
-                1,
-                0,
-                0,
-            ),
+            domain: dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone()),
+            caller: identity_domain.mint_pid(1, 0).unwrap(),
+            identity_domain,
         }
     }
 }
@@ -784,18 +791,15 @@ impl rustler::__private::bif_traits::NifExternalTermDecoder for TestLoadProcess 
 }
 
 impl rustler::__private::bif_traits::NifReferenceMint for TestLoadProcess {
-    fn make_ref(&mut self) -> erly_symbols::Ref {
-        erly_symbols::Ref::new(
-            erly_symbols::Atom::known("resource-callbacks@localhost"),
-            0,
-            &[1, 0, 0],
-        )
-        .expect("test initialization reference")
+    fn make_ref(&mut self) -> dreamvm_term::Ref {
+        self.identity_domain
+            .mint_ref([1, 0, 0])
+            .expect("test initialization reference")
     }
 }
 
 impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
-    fn self_pid(&self) -> erly_symbols::Pid {
+    fn self_pid(&self) -> dreamvm_term::Pid {
         self.caller.clone()
     }
 
@@ -821,19 +825,20 @@ impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
         None
     }
 
-    fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
-        (pid.node() == self.caller.node()).then(|| pid.clone())
+    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+        pid.local_parts(&self.identity_domain)?;
+        Some(pid.clone())
     }
 
-    fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
         pid == &self.caller
     }
 
-    fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+    fn whereis(&mut self, _name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
         None
     }
 
-    fn nif_send(&mut self, _target: &erly_symbols::Pid, _msg: dreamvm_term::Term) -> bool {
+    fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
         false
     }
 }

@@ -100,6 +100,21 @@ boot path used for relative configuration includes. This mirrors the state the
 C runtime keeps in its `init` process and avoids rereading a closed descriptor
 on restart.
 
+Values read by the launcher begin as portable ETF artifacts. They have not
+entered a DREAM VM yet, so the cache keeps them source-erased and converts them
+through the receiving VM's atom and identity rules when
+`init:get_configfd/1` first reads them. An exact-current pid or reference then
+recovers that VM's internal provenance, while stale and foreign incarnations
+remain external.
+
+`init:set_configfd/2` is different: its value is already a live term in this
+VM. The cache detaches that term into heap-independent storage instead of
+serializing it back through ETF. A later `init:get_configfd/1` copies the
+stored value into the caller's arena. Internal pids and references therefore
+retain their exact VM provenance, resources retain their allocation identity,
+and binaries retain their ordinary DREAM value semantics across configuration
+cache reads.
+
 `init:get_arguments/0` preserves user-selection order for stock `user_sup`.
 The noninteractive synthetic `dreamvm_user_io` default is omitted when
 `-master` is present, because `-master` itself selects the OTP user relay and a

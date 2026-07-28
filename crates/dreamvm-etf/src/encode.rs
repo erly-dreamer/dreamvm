@@ -242,32 +242,34 @@ impl Encoder<'_> {
             ReprView::Atom(idx) => self.write_atom(idx.atom()),
 
             ReprView::Pid(p) => {
-                let pid = p.inner();
-                self.push_u8(TAG_NEW_PID_EXT);
-                self.write_atom(pid.node());
-                self.push_u32_be(pid.id());
-                self.push_u32_be(pid.serial());
-                self.push_u32_be(pid.creation());
+                p.with_erly_parts(|node, id, serial, creation| {
+                    self.push_u8(TAG_NEW_PID_EXT);
+                    self.write_atom(node);
+                    self.push_u32_be(id);
+                    self.push_u32_be(serial);
+                    self.push_u32_be(creation);
+                });
             }
 
             ReprView::Port(p) => {
-                let port = p.inner();
-                self.push_u8(TAG_V4_PORT_EXT);
-                self.write_atom(port.node());
-                self.push_u64_be(port.id());
-                self.push_u32_be(port.creation());
+                p.with_erly_parts(|node, id, creation| {
+                    self.push_u8(TAG_V4_PORT_EXT);
+                    self.write_atom(node);
+                    self.push_u64_be(id);
+                    self.push_u32_be(creation);
+                });
             }
 
             ReprView::Ref(r) => {
-                let r = r.inner();
-                let ids = r.ids();
-                self.push_u8(TAG_NEWER_REFERENCE_EXT);
-                self.push_u16_be(ids.len() as u16);
-                self.write_atom(r.node());
-                self.push_u32_be(r.creation());
-                for &word in ids {
-                    self.push_u32_be(word);
-                }
+                r.with_erly_parts(|node, creation, ids| {
+                    self.push_u8(TAG_NEWER_REFERENCE_EXT);
+                    self.push_u16_be(ids.len() as u16);
+                    self.write_atom(node);
+                    self.push_u32_be(creation);
+                    for &word in ids {
+                        self.push_u32_be(word);
+                    }
+                });
             }
 
             ReprView::Tuple(elems) => {
@@ -543,12 +545,13 @@ impl Encoder<'_> {
                 self.write_integer_field(old_index);
                 self.write_integer_field(old_uniq);
                 // Creator pid as NEW_PID_EXT.
-                let pid = creator.inner();
-                self.push_u8(TAG_NEW_PID_EXT);
-                self.write_atom(pid.node());
-                self.push_u32_be(pid.id());
-                self.push_u32_be(pid.serial());
-                self.push_u32_be(pid.creation());
+                creator.with_erly_parts(|node, id, serial, creation| {
+                    self.push_u8(TAG_NEW_PID_EXT);
+                    self.write_atom(node);
+                    self.push_u32_be(id);
+                    self.push_u32_be(serial);
+                    self.push_u32_be(creation);
+                });
                 pending.push(EncodeFrame::FinishNewFun { body_start });
                 pending.push(EncodeFrame::Terms {
                     terms: &closure.env,
@@ -655,7 +658,7 @@ mod tests {
     }
 
     fn creator() -> DreamPid {
-        DreamPid::new(erly_symbols::Pid::new(
+        DreamPid::external(erly_symbols::Pid::new(
             "nonode@nohost".parse().expect("valid node atom"),
             7,
             0,

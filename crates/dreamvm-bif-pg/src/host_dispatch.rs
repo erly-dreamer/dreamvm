@@ -31,13 +31,14 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::Exception;
 use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle};
-use dreamvm_term::{ReprOwned, ReprView, Term};
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain};
+use erly_symbols::Atom as ErlAtom;
 
 use crate::error::PgBifError;
 use crate::term_conv::{
-    dream_to_etf_group, erl_ref_to_dream, etf_groups_to_dream_list, etf_pids_to_dream_list,
-    extract_pids, extract_ref, extract_scope_atom,
+    dream_to_etf_group, erl_ref_to_dream, etf_groups_to_dream_list_in_domain,
+    etf_pids_to_dream_list_in_domain, etf_to_dream_group_in_domain, extract_pids, extract_ref,
+    extract_scope_atom,
 };
 
 // ---------------------------------------------------------------------------
@@ -91,10 +92,9 @@ pub struct PgHostBifDispatch {
     /// This DREAM node's own name. `join/3` / `leave/3` validate pid locality
     /// against it in list order so a `{nolocal, Bad}` reason names the first
     /// bad element exactly as OTP's `ensure_local/1` does. Must be the same
-    /// name the host task's erly node carries (the name passed to
-    /// [`PgHostHandle::spawn`]), so the BIF-side and host-side locality checks
-    /// agree.
-    self_node: ErlAtom,
+    /// identity domain the host task captured when it was spawned, so the
+    /// BIF-side and host-side locality checks cannot drift apart.
+    identity_domain: VmIdentityDomain,
     /// Maps subscription `Ref` to the caller pid that owns the subscription and
     /// the scope it was made in.
     ///
@@ -104,20 +104,21 @@ pub struct PgHostBifDispatch {
     /// subscription lives in (each scope is an independent registry). Mirrors
     /// OTP `data_publisher`'s `subscribe_refs` map of
     /// `#{reference() => subscription()}`.
-    subscriber_map: HashMap<ErlRef, (ErlPid, ErlAtom)>,
+    subscriber_map: HashMap<DreamRef, (DreamPid, ErlAtom)>,
 }
 
 impl PgHostBifDispatch {
     /// Build a host-backed dispatch table around a spawned host handle.
     ///
-    /// `self_node` is the DREAM node's own name (the same name passed to
-    /// [`PgHostHandle::spawn`]); it is the locality reference for `join/3` /
-    /// `leave/3` argument validation.
-    pub fn new(handle: PgHostHandle, atom_table: Arc<AtomTable>, self_node: ErlAtom) -> Self {
+    /// The VM identity authority is derived from `handle`; accepting it as a
+    /// second argument would let a caller accidentally pair the host with a
+    /// different VM or distribution incarnation.
+    pub fn new(handle: PgHostHandle, atom_table: Arc<AtomTable>) -> Self {
+        let identity_domain = handle.identity_domain().clone();
         Self {
             handle,
             atom_table,
-            self_node,
+            identity_domain,
             subscriber_map: HashMap::new(),
         }
     }
@@ -148,7 +149,7 @@ impl PgHostBifDispatch {
     /// this pid, and [`Self::cleanup_dead_subscriber`] sweeps all subscriptions
     /// owned by it when the process exits.
     ///
-    /// Pass the interpreter's `process.pid.inner()` here. For the remaining
+    /// Pass the interpreter's provenance-preserving process pid here. For the remaining
     /// BIFs (`join`, `leave`, `demonitor`, the read BIFs) the `caller_pid` is
     /// ignored; pass any valid pid.
     ///
@@ -161,7 +162,7 @@ impl PgHostBifDispatch {
         &mut self,
         id: PgHostBifId,
         args: &[Term],
-        caller_pid: &ErlPid,
+        caller_pid: &DreamPid,
     ) -> Result<Term, Exception> {
         match id {
             PgHostBifId::JOIN => self.bif_join(args),
@@ -186,8 +187,11 @@ impl PgHostBifDispatch {
     /// calls `remove_subscribe(Ref, State)` when the subscriber process exits.
     /// The cancellation is best-effort: a scope server that is already gone or
     /// a ref it no longer holds is silently ignored.
-    pub fn cleanup_dead_subscriber(&mut self, pid: &ErlPid) {
-        let owned: Vec<(ErlRef, ErlAtom)> = self
+    pub fn cleanup_dead_subscriber(&mut self, pid: &DreamPid) {
+        if pid.local_parts(&self.identity_domain).is_none() {
+            return;
+        }
+        let owned: Vec<(DreamRef, ErlAtom)> = self
             .subscriber_map
             .iter()
             .filter_map(|(ref_, (owner, scope))| {
@@ -216,7 +220,7 @@ impl PgHostBifDispatch {
     fn host_err(e: HostRuntimeError) -> PgBifError {
         match e {
             HostRuntimeError::PidNotLocal { pid } => {
-                PgBifError::NotLocal(Term::pid(dreamvm_term::Pid::new(pid)))
+                PgBifError::NotLocal(Term::pid(DreamPid::external(pid)))
             }
             other => PgBifError::Host(other.to_string()),
         }
@@ -239,7 +243,8 @@ impl PgHostBifDispatch {
         debug_assert_eq!(args.len(), 3, "pg:join/3 needs exactly 3 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
-        let pids = extract_pids(&args[2], &self.self_node).map_err(PgBifError::into_exception)?;
+        let pids =
+            extract_pids(&args[2], &self.identity_domain).map_err(PgBifError::into_exception)?;
         self.handle
             .join_in(scope, group, pids)
             .map_err(|e| Self::host_err(e).into_exception())?;
@@ -261,7 +266,8 @@ impl PgHostBifDispatch {
         debug_assert_eq!(args.len(), 3, "pg:leave/3 needs exactly 3 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
-        let pids = extract_pids(&args[2], &self.self_node).map_err(PgBifError::into_exception)?;
+        let pids =
+            extract_pids(&args[2], &self.identity_domain).map_err(PgBifError::into_exception)?;
 
         let removed_any = self
             .handle
@@ -289,24 +295,39 @@ impl PgHostBifDispatch {
     /// [`Self::cleanup_dead_subscriber`] can sweep the subscription when the
     /// process exits, mirroring the OTP `data_publisher` monitor placed with
     /// `[{tag, {'DOWN', subscribe}}]`.
-    fn bif_monitor_scope(&mut self, args: &[Term], caller_pid: &ErlPid) -> Result<Term, Exception> {
+    fn bif_monitor_scope(
+        &mut self,
+        args: &[Term],
+        caller_pid: &DreamPid,
+    ) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:monitor_scope/1 needs exactly 1 arg");
+        if caller_pid.local_parts(&self.identity_domain).is_none() {
+            return Err(PgBifError::NotLocal(Term::pid(caller_pid.clone())).into_exception());
+        }
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let (ref_, snapshot) = self
             .handle
-            .monitor_scope_in(scope.clone(), caller_pid.clone())
+            .monitor_scope_in(scope.clone(), caller_pid.to_erly())
             .map_err(|e| Self::host_err(e).into_exception())?;
 
+        let dream_ref =
+            erl_ref_to_dream(&ref_, &self.identity_domain).map_err(PgBifError::into_exception)?;
         self.subscriber_map
-            .insert(ref_.clone(), (caller_pid.clone(), scope));
+            .insert(dream_ref.clone(), (caller_pid.clone(), scope));
 
         let mut pairs = Vec::with_capacity(snapshot.len());
         for (group_etf, pids) in snapshot {
-            let group = single_etf_to_dream(&group_etf, &self.atom_table)?;
-            pairs.push((group, etf_pids_to_dream_list(pids)));
+            let group =
+                etf_to_dream_group_in_domain(&group_etf, &self.atom_table, &self.identity_domain)
+                    .map_err(PgBifError::into_exception)?;
+            pairs.push((
+                group,
+                etf_pids_to_dream_list_in_domain(pids, &self.identity_domain)
+                    .map_err(PgBifError::into_exception)?,
+            ));
         }
         let snapshot_map = Term::map_from_pairs(pairs);
-        Ok(Term::tuple(vec![erl_ref_to_dream(ref_), snapshot_map]))
+        Ok(Term::tuple(vec![Term::reference(dream_ref), snapshot_map]))
     }
 
     // -----------------------------------------------------------------------
@@ -321,21 +342,27 @@ impl PgHostBifDispatch {
     /// The `caller_pid` is recorded in `subscriber_map` so that
     /// [`Self::cleanup_dead_subscriber`] can sweep the subscription when the
     /// process exits.
-    fn bif_monitor(&mut self, args: &[Term], caller_pid: &ErlPid) -> Result<Term, Exception> {
+    fn bif_monitor(&mut self, args: &[Term], caller_pid: &DreamPid) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:monitor/2 needs exactly 2 args");
+        if caller_pid.local_parts(&self.identity_domain).is_none() {
+            return Err(PgBifError::NotLocal(Term::pid(caller_pid.clone())).into_exception());
+        }
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
         let (ref_, members) = self
             .handle
-            .monitor_in(scope.clone(), group, caller_pid.clone())
+            .monitor_in(scope.clone(), group, caller_pid.to_erly())
             .map_err(|e| Self::host_err(e).into_exception())?;
 
+        let dream_ref =
+            erl_ref_to_dream(&ref_, &self.identity_domain).map_err(PgBifError::into_exception)?;
         self.subscriber_map
-            .insert(ref_.clone(), (caller_pid.clone(), scope));
+            .insert(dream_ref.clone(), (caller_pid.clone(), scope));
 
         Ok(Term::tuple(vec![
-            erl_ref_to_dream(ref_),
-            etf_pids_to_dream_list(members),
+            Term::reference(dream_ref),
+            etf_pids_to_dream_list_in_domain(members, &self.identity_domain)
+                .map_err(PgBifError::into_exception)?,
         ]))
     }
 
@@ -358,11 +385,12 @@ impl PgHostBifDispatch {
     fn bif_demonitor(&mut self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:demonitor/2 needs exactly 2 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
-        let ref_ = extract_ref(&args[1]).map_err(PgBifError::into_exception)?;
-        self.subscriber_map.remove(&ref_);
+        let dream_ref =
+            extract_ref(&args[1], &self.identity_domain).map_err(PgBifError::into_exception)?;
+        self.subscriber_map.remove(&dream_ref);
         let _removed = self
             .handle
-            .demonitor_in(scope, ref_)
+            .demonitor_in(scope, dream_ref)
             .map_err(|e| Self::host_err(e).into_exception())?;
         Ok(ok_atom())
     }
@@ -385,7 +413,8 @@ impl PgHostBifDispatch {
             .handle
             .get_members_in(scope, group)
             .map_err(|e| Self::host_err(e).into_exception())?;
-        Ok(etf_pids_to_dream_list(pids))
+        etf_pids_to_dream_list_in_domain(pids, &self.identity_domain)
+            .map_err(PgBifError::into_exception)
     }
 
     /// `pg:get_local_members(Scope, Group) -> [pid()]`: members on this node
@@ -399,7 +428,8 @@ impl PgHostBifDispatch {
             .handle
             .get_local_members_in(scope, group)
             .map_err(|e| Self::host_err(e).into_exception())?;
-        Ok(etf_pids_to_dream_list(pids))
+        etf_pids_to_dream_list_in_domain(pids, &self.identity_domain)
+            .map_err(PgBifError::into_exception)
     }
 
     /// `pg:which_groups(Scope) -> [group()]`: groups in the merged overlay.
@@ -416,7 +446,8 @@ impl PgHostBifDispatch {
             .handle
             .which_groups_in(scope)
             .map_err(|e| Self::host_err(e).into_exception())?;
-        etf_groups_to_dream_list(groups, &self.atom_table).map_err(PgBifError::into_exception)
+        etf_groups_to_dream_list_in_domain(groups, &self.atom_table, &self.identity_domain)
+            .map_err(PgBifError::into_exception)
     }
 
     // -----------------------------------------------------------------------
@@ -452,16 +483,4 @@ fn atom(name: &str) -> Term {
         0,
         0,
     ))
-}
-
-/// Convert a single `erly_etf::Term` group key to a DREAM `Term`, interning
-/// atoms into `atom_table`. Reuses `etf_groups_to_dream_list`'s element
-/// converter by wrapping the single group in a one-element list and unwrapping.
-fn single_etf_to_dream(etf: &erly_etf::Term, atom_table: &AtomTable) -> Result<Term, Exception> {
-    let list = etf_groups_to_dream_list(vec![etf.clone()], atom_table)
-        .map_err(PgBifError::into_exception)?;
-    match list.into_repr_owned() {
-        ReprOwned::Cons(cell_h, _cell_t) => Ok(cell_h),
-        _ => Ok(Term::nil()),
-    }
 }

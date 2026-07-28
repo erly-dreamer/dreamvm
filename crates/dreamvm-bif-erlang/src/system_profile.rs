@@ -42,10 +42,10 @@
 //! emitter always appends a timestamp, defaulting to `TRACE_TS_NOW`.
 
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 use dreamvm_trace::flags as trace_flags;
 use dreamvm_trace::message::timestamp_term;
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 use crate::vm_registries::VmRegistries;
 
@@ -133,7 +133,7 @@ pub fn runnable_procs_active(vm: &VmRegistries) -> bool {
 pub fn emit_runnable_proc(
     vm: &VmRegistries,
     table: &mut ProcessTable,
-    pid: &ErlPid,
+    pid: &dreamvm_term::Pid,
     activity: &str,
     where_term: Term,
 ) {
@@ -152,9 +152,12 @@ pub fn emit_runnable_proc(
         _ => where_term,
     };
     let ts = profile_timestamp(ts_type_from_options(&options));
+    let Some(pid) = table.resident_pid(pid) else {
+        return;
+    };
     let msg = Term::tuple(vec![
         atom("profile"),
-        Term::pid(DreamPid::new(pid.clone())),
+        Term::pid(pid),
         atom(activity),
         where_term,
         ts,

@@ -28,8 +28,12 @@
 //! - [`Arena`] selects the destination for a cross-heap copy. [`OffHeapTerm`]
 //!   owns a detached value suitable for tables and other storage that is not a
 //!   process GC root.
-//! - [`AtomIndex`], [`Pid`], [`Port`], [`Ref`], and [`NodeName`] preserve the
-//!   canonical identities defined by `erly-symbols`.
+//! - [`AtomIndex`] and [`NodeName`] preserve canonical identities defined by
+//!   `erly-symbols`. [`Pid`], [`Port`], and [`Ref`] additionally retain whether
+//!   a value was minted by one exact DREAM VM or imported from outside it.
+//!   Their BEAM value equality follows visible node/incarnation fields, while
+//!   local runtime authority requires validation against an explicitly held
+//!   [`VmIdentityDomain`].
 //! - [`BinaryBuilder`] and [`BinaryMatchContext`] implement BEAM bit syntax.
 //! - [`ResourceRef`] is the type-erased resource handle stored in a term.
 //!
@@ -90,6 +94,7 @@ pub mod resource;
 #[allow(unsafe_code)]
 mod tagged;
 mod term;
+mod transfer;
 mod vm_identity;
 
 /// The fixnum (small-integer) tag scheme used by the JIT.
@@ -137,8 +142,8 @@ pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 pub use bit_binary::{BitBinary, BitstringBoundsError};
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{
-    NodeName, Pid, Port, Ref, magic_ref_counter_words, next_ref_counter, ref_counter_words,
-    ref_counter_words_with_thread_id,
+    LocalPidIdentityKey, LocalRefIdentityKey, NodeName, Pid, Port, Ref, magic_ref_counter_words,
+    next_ref_counter, ref_counter_words, ref_counter_words_with_thread_id,
 };
 pub use magic::MagicPayload;
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
@@ -147,7 +152,11 @@ pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
 pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term};
 #[doc(hidden)]
+pub use transfer::{TermTransferError, transfer_off_heap_term_to_vm};
+#[doc(hidden)]
 pub use vm_identity::{
-    ExternalNodeLease, NodeIdentityCollision, NodeIdentityReservation, VmIdentityDomain,
-    VmIdentityIncarnationToken, VmIdentityLifecycleError, VmIdentityRuntimeOwner, VmWireIdentity,
+    ExternalNodeLease, IdentityClassificationError, LocalTextRef, LocalTextRefError,
+    LocalTextRefKind, NodeIdentityCollision, NodeIdentityReservation, VmActiveIdentityError,
+    VmIdentityDomain, VmIdentityError, VmIdentityIncarnationToken, VmIdentityLifecycleError,
+    VmIdentityRuntimeOwner, VmWireIdentity,
 };

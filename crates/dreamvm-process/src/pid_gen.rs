@@ -1,9 +1,9 @@
-//! Thread-safe local pid generation.
+//! Thread-safe local pid-number generation.
 //!
 //! DREAM increments BEAM's 28-bit local pid number and advances the serial when
-//! that number wraps. Every pid also carries the node's current creation value,
-//! so a pid from an earlier node incarnation is not mistaken for a live local
-//! process.
+//! that number wraps. VM ownership and wire identity deliberately do not live
+//! here: the owning [`dreamvm_term::VmIdentityDomain`] mints the term wrapper
+//! from these numeric fields.
 //!
 //! OTP reference: the internal pid number field is 28 bits wide
 //! (`_PID_NUM_SIZE`), and `ERTS_MAX_INTERNAL_PID_NUMBER` is `(1 << 28) - 1`.
@@ -11,9 +11,7 @@
 //! exceeding the limit. DREAM uses a 28-bit `id` counter matching both the
 //! internal layout and the `NEW_PID_EXT` wire-format `id` field range.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-
-use erly_symbols::{Atom, Pid as ErlPid};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum pid id value before the counter wraps. BEAM's `NEW_PID_EXT` carries
 /// a 28-bit id field; we cap there to stay compatible with the wire format.
@@ -34,12 +32,21 @@ const fn unpack_state(state: u64) -> (u32, u32) {
     (state as u32, (state >> 32) as u32)
 }
 
-/// Monotonically-increasing PID generator for a single DREAM node.
+/// The numeric fields of one locally allocated pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PidNumber {
+    /// BEAM's 28-bit pid number.
+    pub id: u32,
+    /// Serial advanced when the pid number wraps.
+    pub serial: u32,
+}
+
+/// Monotonically-increasing PID-number generator for one VM.
 ///
 /// Thread-safe: the `(id, serial)` counter lives in a single atomic word
 /// advanced by one CAS, so the whole advance is indivisible. The generator
-/// issues each new process a unique `erly_symbols::Pid` by incrementing the
-/// `id` counter; when it wraps past `PID_ID_MAX`, the `serial` is incremented.
+/// issues each new process unique numeric fields by incrementing the `id`
+/// counter; when it wraps past `PID_ID_MAX`, the `serial` is incremented.
 ///
 /// # Uniqueness guarantee
 ///
@@ -49,17 +56,6 @@ const fn unpack_state(state: u64) -> (u32, u32) {
 /// the generator silently wraps; this edge case does not arise in practice
 /// for processes that live shorter than years.
 ///
-/// # Node incarnation (creation)
-///
-/// Each minted pid carries the running node's CREATION, the incarnation
-/// value OTP keeps in `erts_this_node->creation`. A non-distributed node has
-/// creation `0` (matching `nonode@nohost`'s `am_Noname` / creation `0`);
-/// `setnode/2` adopts the EPMD-assigned value. The creation participates in
-/// pid IDENTITY: OTP resolves an incoming pid against the node table by
-/// `(sysname, creation)`, so a pid bearing this node's name but a DIFFERENT
-/// creation is a stale pid from a prior incarnation and is NOT local. The
-/// generator carries the live creation so
-/// [`is_local`](Self::is_local) can make that distinction.
 pub struct PidGenerator {
     /// The `(id, serial)` counter packed into a single word: `serial` in the
     /// high 32 bits, the next `id` to issue in the low 32 bits. The whole
@@ -72,38 +68,19 @@ pub struct PidGenerator {
     /// Production always uses [`PID_ID_MAX`]; a test constructor lowers it so
     /// the wrap transition can be exercised without minting 2^28 pids.
     id_wrap_max: u32,
-    /// The canonical node atom for this generator.
-    node: Atom,
-    /// The running node's creation (incarnation). `0` until distribution
-    /// starts; set to the EPMD-assigned value by [`Self::set_creation`] at
-    /// `setnode/2` time. Interior-mutable so the shared `Arc<PidGenerator>`
-    /// can adopt the live creation without re-allocating the generator.
-    creation: AtomicU32,
 }
 
 impl PidGenerator {
-    /// Create a new generator for the given node name.
+    /// Create a numeric generator.
     ///
     /// The first PID issued will have `id = 1, serial = 0` (BEAM skips pid 0;
     /// OTP reserves it for the "init" process and for internal sentinels).
-    pub fn new(node: Atom) -> Self {
+    pub fn new() -> Self {
         Self {
             // The first PID issued is (id = 1, serial = 0).
             state: AtomicU64::new(pack_state(1, 0)),
             id_wrap_max: PID_ID_MAX,
-            node,
-            // A freshly-booted node is non-distributed: creation `0`, matching
-            // OTP's `erts_this_node->creation == 0` for `nonode@nohost`.
-            creation: AtomicU32::new(0),
         }
-    }
-
-    /// Create a generator for the standard `nonode@nohost` local node.
-    pub fn local() -> Self {
-        let node = "nonode@nohost"
-            .parse::<Atom>()
-            .expect("static node name is a valid atom");
-        Self::new(node)
     }
 
     /// Test-only constructor that seeds the internal counter and lowers the
@@ -111,48 +88,11 @@ impl PidGenerator {
     /// exercise the wrap transition (where a duplicate `(id, serial)` could be
     /// minted) without generating 2^28 pids first.
     #[cfg(test)]
-    fn with_counters(node: Atom, id: u32, serial: u32, id_wrap_max: u32) -> Self {
+    fn with_counters(id: u32, serial: u32, id_wrap_max: u32) -> Self {
         Self {
             state: AtomicU64::new(pack_state(id, serial)),
             id_wrap_max,
-            node,
-            creation: AtomicU32::new(0),
         }
-    }
-
-    /// The canonical node atom this generator stamps onto every PID.
-    ///
-    /// Consumed by `ProcessTable::local_node` so `bif_send` can dispatch by
-    /// pid locality.
-    pub fn node(&self) -> &Atom {
-        &self.node
-    }
-
-    /// The running node's creation (incarnation) this generator stamps onto
-    /// every PID. `0` for a non-distributed node; the EPMD-assigned value
-    /// after [`Self::set_creation`].
-    pub fn creation(&self) -> u32 {
-        self.creation.load(Ordering::Relaxed)
-    }
-
-    /// Adopt the node's live creation (incarnation), as `setnode/2` does in
-    /// OTP (`erts_set_this_node`). Called when distribution starts and the
-    /// EPMD-assigned creation becomes known; from that point every minted pid
-    /// carries it, and [`Self::is_local`] rejects pids from a prior
-    /// incarnation. Idempotent and safe to call on the shared `Arc`.
-    pub fn set_creation(&self, creation: u32) {
-        self.creation.store(creation, Ordering::Relaxed);
-    }
-
-    /// Classify a pid as local to THIS node incarnation.
-    ///
-    /// A pid is local iff its node name AND its creation both match this
-    /// generator's, by OTP's identity rule (`is_internal_pid` resolves against
-    /// `erts_this_node`, which is keyed on `(sysname, creation)`). A pid
-    /// bearing this node's name but a DIFFERENT creation is a stale pid from a
-    /// prior incarnation and is NOT local.
-    pub fn is_local(&self, pid: &ErlPid) -> bool {
-        pid.node() == &self.node && pid.creation() == self.creation()
     }
 
     /// Issue the next unique PID.
@@ -170,13 +110,7 @@ impl PidGenerator {
     /// `AcqRel` on success orders the transition against sibling schedulers;
     /// `Relaxed` on the failed-CAS reload is sufficient because the retry
     /// re-reads and re-validates.
-    pub fn next(&self) -> ErlPid {
-        // Every minted pid carries the node's live creation (incarnation) so
-        // it classifies as local to THIS incarnation and not a prior one. A
-        // non-distributed node stamps creation `0`, which the distribution
-        // ETF encoder still recognises as "locally minted, stamp the live
-        // EPMD creation at wire-encode time" (local_identity.rs).
-        let creation = self.creation.load(Ordering::Relaxed);
+    pub fn next(&self) -> PidNumber {
         let mut cur = self.state.load(Ordering::Relaxed);
         loop {
             let (id, serial) = unpack_state(cur);
@@ -192,10 +126,16 @@ impl PidGenerator {
                 .state
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
             {
-                Ok(_) => return ErlPid::new(self.node.clone(), id, serial, creation),
+                Ok(_) => return PidNumber { id, serial },
                 Err(observed) => cur = observed,
             }
         }
+    }
+}
+
+impl Default for PidGenerator {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -206,71 +146,20 @@ mod tests {
 
     #[test]
     fn first_pid_has_id_one() {
-        let pid_gen = PidGenerator::local();
+        let pid_gen = PidGenerator::new();
         let pid = pid_gen.next();
-        assert_eq!(pid.id(), 1, "first PID id must be 1");
-        assert_eq!(pid.serial(), 0, "first PID serial must be 0");
+        assert_eq!(pid.id, 1, "first PID id must be 1");
+        assert_eq!(pid.serial, 0, "first PID serial must be 0");
     }
 
     #[test]
     fn successive_pids_have_monotone_ids() {
-        let pid_gen = PidGenerator::local();
+        let pid_gen = PidGenerator::new();
         let p1 = pid_gen.next();
         let p2 = pid_gen.next();
         let p3 = pid_gen.next();
-        assert!(
-            p1.id() < p2.id(),
-            "successive PIDs must have increasing ids"
-        );
-        assert!(p2.id() < p3.id());
-    }
-
-    #[test]
-    fn minted_pid_carries_zero_creation_on_a_fresh_node() {
-        let pid_gen = PidGenerator::local();
-        assert_eq!(
-            pid_gen.creation(),
-            0,
-            "a non-distributed node has creation 0 (nonode@nohost / am_Noname)"
-        );
-        assert_eq!(
-            pid_gen.next().creation(),
-            0,
-            "minted pids stamp the generator's creation"
-        );
-    }
-
-    #[test]
-    fn set_creation_is_stamped_onto_subsequent_pids() {
-        let pid_gen = PidGenerator::local();
-        pid_gen.set_creation(42);
-        assert_eq!(pid_gen.creation(), 42);
-        assert_eq!(
-            pid_gen.next().creation(),
-            42,
-            "after setnode the generator stamps the EPMD-assigned creation"
-        );
-    }
-
-    #[test]
-    fn is_local_requires_matching_node_and_creation() {
-        let pid_gen = PidGenerator::local();
-        let mine = pid_gen.next();
-        assert!(pid_gen.is_local(&mine), "a freshly-minted pid is local");
-
-        // Same node name, DIFFERENT creation: a stale pid from a prior
-        // incarnation. OTP keys node identity on (sysname, creation), so this
-        // is NOT local.
-        let stale = ErlPid::new(mine.node().clone(), mine.id(), mine.serial(), 1);
-        assert!(
-            !pid_gen.is_local(&stale),
-            "a same-name pid with a different creation is a prior incarnation, not local"
-        );
-
-        // A different node name is likewise not local.
-        let other_node = "other@host".parse::<Atom>().expect("valid atom");
-        let remote = ErlPid::new(other_node, 1, 0, 0);
-        assert!(!pid_gen.is_local(&remote), "a remote-node pid is not local");
+        assert!(p1.id < p2.id, "successive PIDs must have increasing ids");
+        assert!(p2.id < p3.id);
     }
 
     #[test]
@@ -287,17 +176,11 @@ mod tests {
         const THREADS: usize = 8;
         const PER_THREAD: usize = 40_000;
 
-        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
         // Seed the id AT the wrap bound so the very first mint wraps, and keep
         // it there via the small bound so every few mints cross again.
         let seed_id = WRAP_MAX;
         let seed_serial = 0;
-        let pid_gen = Arc::new(PidGenerator::with_counters(
-            node,
-            seed_id,
-            seed_serial,
-            WRAP_MAX,
-        ));
+        let pid_gen = Arc::new(PidGenerator::with_counters(seed_id, seed_serial, WRAP_MAX));
 
         let seen: Arc<Mutex<HashSet<(u32, u32)>>> = Arc::new(Mutex::new(HashSet::new()));
         let dup: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
@@ -315,7 +198,7 @@ mod tests {
                     let mut local = Vec::with_capacity(PER_THREAD);
                     for _ in 0..PER_THREAD {
                         let pid = pid_gen.next();
-                        local.push((pid.id(), pid.serial()));
+                        local.push((pid.id, pid.serial));
                     }
                     let mut seen = seen.lock().expect("seen lock");
                     for key in local {
@@ -341,11 +224,11 @@ mod tests {
 
     #[test]
     fn pids_are_unique_across_many_generations() {
-        let pid_gen = PidGenerator::local();
+        let pid_gen = PidGenerator::new();
         let mut seen: HashSet<(u32, u32)> = HashSet::new();
         for _ in 0..1000 {
             let pid = pid_gen.next();
-            let key = (pid.id(), pid.serial());
+            let key = (pid.id, pid.serial);
             assert!(
                 seen.insert(key),
                 "PID ({}, {}) was issued twice",

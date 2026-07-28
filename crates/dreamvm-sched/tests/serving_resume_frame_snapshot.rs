@@ -45,11 +45,19 @@ use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{
     CrossSchedSignal, EntryPoint, ResumeFrameSnapshot, RunResult, Scheduler, SchedulerSet,
 };
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::Pid as DreamPid;
+use dreamvm_term::{Ref as DreamRef, ReprView, Term, VmIdentityDomain};
 
 const VICTIM: usize = 0;
 const THIEF: usize = 1;
+
+type LocalPidKey = (u32, u32);
+type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// A caller parked in a selective receive that matches only the reference bound in
 /// `Y(0)`: `await(Ref) -> receive Ref -> Ref end`. `arity` 1, `Ref` arriving in
@@ -133,30 +141,33 @@ fn selective_ref_receiver(
     (module, func_name)
 }
 
-fn make_ref(seed: u32) -> ErlRef {
-    let node: Atom = "nonode@nohost".parse().expect("valid atom");
-    ErlRef::new(node, 0, &[seed]).expect("valid ref")
+fn make_ref(sched: &Scheduler, seed: u32) -> DreamRef {
+    sched
+        .vm_identity_domain()
+        .mint_ref([seed, 0, 0])
+        .expect("the selective-receive reference fits the scheduler VM")
 }
 
-fn ref_term(erl_ref: &ErlRef) -> Term {
-    Term::reference(DreamRef::new(erl_ref.clone()))
+fn ref_term(ref_: &DreamRef) -> Term {
+    Term::reference(ref_.clone())
 }
 
 /// Two schedulers with steal ENABLED (real migration machinery) and an explicit
 /// placement resolver homing every fresh pid on the victim (0). The M1 override
 /// wrapper takes over once a pid migrates.
-fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+fn two_scheds() -> (Vec<Scheduler>, Placement) {
+    let placement: Placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         2,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&VICTIM)
         }),
     );
@@ -168,20 +179,23 @@ fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
 /// the `LoopRec` offset and `Y(0)` holds the awaited reference.
 fn spawn_parked_awaiter(
     scheds: &mut [Scheduler],
-    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    placement: &Placement,
     suffix: &str,
-    erl_ref: &ErlRef,
-) -> ErlPid {
+    ref_: &DreamRef,
+) -> DreamPid {
     let (module, func) = selective_ref_receiver(scheds[VICTIM].atom_table(), suffix);
     let pid = scheds[VICTIM].spawn(
         module,
         EntryPoint {
             function: func,
-            args: vec![ref_term(erl_ref)],
+            args: vec![ref_term(ref_)],
         },
         SpawnOpts::default(),
     );
-    placement.lock().unwrap().insert(pid.clone(), VICTIM);
+    placement.lock().unwrap().insert(
+        local_pid_key(&pid, scheds[VICTIM].vm_identity_domain()),
+        VICTIM,
+    );
     for _ in 0..64 {
         let _ = scheds[VICTIM].run_one();
         if scheds[VICTIM]
@@ -201,11 +215,12 @@ fn spawn_parked_awaiter(
 /// packs (`pack_for_migration` + `pack_task`) + routes the `Migrate`; the thief
 /// installs it. Drives both a bounded number of slots until `pid` leaves the
 /// victim's table and appears on the thief's.
-fn migrate_victim_to_thief(scheds: &mut [Scheduler], pid: &ErlPid) {
+fn migrate_victim_to_thief(scheds: &mut [Scheduler], pid: &DreamPid) {
+    let pid_term = pid.clone();
     scheds[THIEF].process_table().route_migration_to(
         VICTIM,
         CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(pid.clone()),
+            pid: pid_term,
             requester_home: THIEF,
         },
     );
@@ -221,16 +236,16 @@ fn migrate_victim_to_thief(scheds: &mut [Scheduler], pid: &ErlPid) {
     panic!("pid never migrated victim -> thief within 200 slots");
 }
 
-fn is_ref_named(t: &Term, expected: &ErlRef) -> bool {
-    matches!(t.view(), ReprView::Ref(r) if r.inner() == expected)
+fn is_ref_named(t: &Term, expected: &DreamRef) -> bool {
+    matches!(t.view(), ReprView::Ref(r) if r == expected)
 }
 
 /// Drive the thief until `pid` exits; return the exit value, or `None` if it
 /// never exits (stays parked -- the orphan) within the bounded budget.
-fn drive_thief_to_exit(scheds: &mut [Scheduler], pid: &ErlPid) -> Option<Term> {
+fn drive_thief_to_exit(scheds: &mut [Scheduler], pid: &DreamPid) -> Option<Term> {
     for _ in 0..200 {
         if let RunResult::Exited(p, _, value) = scheds[THIEF].run_one()
-            && &p == pid
+            && p == *pid
         {
             return Some(value);
         }
@@ -244,7 +259,7 @@ fn drive_thief_to_exit(scheds: &mut [Scheduler], pid: &ErlPid) -> Option<Term> {
 #[test]
 fn parked_selective_receive_caller_resume_frame_survives_migration_move() {
     let (mut scheds, placement) = two_scheds();
-    let mref = make_ref(3207);
+    let mref = make_ref(&scheds[VICTIM], 3207);
     let pid = spawn_parked_awaiter(&mut scheds, &placement, "survive", &mref);
 
     // Snapshot the resume frame on the victim, just before the steal.
@@ -301,8 +316,8 @@ fn parked_selective_receive_caller_resume_frame_survives_migration_move() {
 #[test]
 fn migrated_awaiter_does_not_match_a_different_ref_proving_the_gate() {
     let (mut scheds, placement) = two_scheds();
-    let awaited = make_ref(4100);
-    let other = make_ref(4200);
+    let awaited = make_ref(&scheds[VICTIM], 4100);
+    let other = make_ref(&scheds[VICTIM], 4200);
     let pid = spawn_parked_awaiter(&mut scheds, &placement, "teeth", &awaited);
 
     migrate_victim_to_thief(&mut scheds, &pid);

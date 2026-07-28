@@ -3862,12 +3862,10 @@ async fn run_node(
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
 
-    // D5 fix: qualify a bare node name with the local hostname BEFORE the
-    // scheduler is constructed. `Scheduler::with_node` bakes the node name into
-    // `PidGenerator`, which is what `erlang:node/0` reads via
-    // `ProcessTable::local_node`. Qualifying here (not only in the B-DIST block
-    // below) ensures `node()` returns `name@host` even on a non-distributed
-    // node (escript with `%%! -sname`, `erl -sname -noshell -eval ...`).
+    // Qualify a bare node name before constructing the distribution
+    // coordinator. The scheduler begins node-neutral; DreamNode atomically
+    // activates this VM's identity domain after the listener and registered
+    // creation are ready. `erlang:node/0` then observes that complete snapshot.
     //
     // OTP semantics (net_kernel.erl::create_name/3):
     //   - bare `-sname foo`    -> `foo@<shorthostname>`
@@ -3895,20 +3893,14 @@ async fn run_node(
     // The scheduler is the VM substrate: it owns the ProcessTable the node
     // routes incoming dist traffic into and the ac_tab the seeders write.
     //
-    // Pass the configured node name so the PID generator stamps the live
-    // identity onto every pid. Without it, `erlang:node/0` would return the
-    // `nonode@nohost` sentinel even on a distributed daemon -- pg.erl's
-    // `Node =:= node()` guard would misfire (the second clause would still
-    // run, but `global`/`global_group` `Node =:= node()` checks would also
-    // be wrong), and `bif_send`'s pid-locality classification would mark
-    // every minted pid as remote relative to the live node atom (or, more
-    // commonly under today's shape, as local relative to the sentinel,
-    // hiding remote-routing bugs behind a silent same-node default).
+    // Locally minted identities retain their VM provenance and follow the
+    // identity domain's current wire snapshot. They do not need to be stamped
+    // with a guessed node name before distribution owns a real creation.
     //
     // `+t N` (atom table size): parsed pre-boot so the AtomTable constructor
     // receives the requested cap. OTP's `erl_init.c::process_runtime_flags`
     // sets `atom_table_size` before `erts_atom_table_init` is called; DREAM
-    // mirrors this by extracting `+t` before `Scheduler::with_node`.
+    // mirrors this by extracting `+t` before constructing the scheduler.
     //
     // Daemon canonical table: the scheduler takes ownership and wraps it in Arc
     // internally. All subsystems (DreamNode, ProcessTable, etc.) receive a clone
@@ -3925,12 +3917,8 @@ async fn run_node(
     // optional TempDir guard in this async frame until the VM stops.
     let _self_tool_commands =
         expose_self_tool_commands(&environment, args.beam_env).map_err(DaemonError::load)?;
-    let mut scheduler = Scheduler::with_node_and_environment(
-        atom_table,
-        crate::build_bif_table(),
-        config.node.as_deref(),
-        environment,
-    );
+    let mut scheduler =
+        Scheduler::with_environment(atom_table, crate::build_bif_table(), environment);
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
     // Capture the exact VM boot gate up front. Boot completion may run after a
     // scheduler slot has cleared its ambient VM context; this owned handle keeps
@@ -4715,8 +4703,6 @@ async fn run_node(
         let canonical_name = node.local_name().clone();
         let creation = node.node_creation();
         node_name = canonical_name.as_str().to_owned();
-        let wire_node = erly_symbols::Atom::from_utf8(node_name.as_bytes())
-            .map_err(|_| DaemonError::load("assigned dynamic node name is not a valid atom"))?;
         let vm_regs = scheduler.vm_registries();
         dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
@@ -4725,8 +4711,7 @@ async fn run_node(
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
         // The node coordinator committed the immutable handshake result before
         // pooling the connection. Assigned-name validation and registry seeding
-        // are now complete; publish the remaining BEAM-side alias and host.
-        scheduler.process_table_mut().set_wire_node_alias(wire_node);
+        // are now complete; install the remaining BEAM-side host.
         install_native_net_kernel_host(&mut scheduler, &node_name, false);
         daemon_note!(
             "dreamvm daemon: remote shell connected to {target} as hidden dynamic node {node_name}"
@@ -4797,15 +4782,15 @@ async fn run_node(
             &scheduler.vm_registries(),
             distribution
                 .node()
-                .nodes_with_ids()
+                .nodes_with_ids_and_creations()
                 .into_iter()
-                .map(|(name, id)| (name.to_string(), id))
+                .map(|(name, id, creation)| (name.to_string(), id, creation))
                 .collect(),
             distribution
                 .node()
-                .nodes_hidden_with_ids()
+                .nodes_hidden_with_ids_and_creations()
                 .into_iter()
-                .map(|(name, id)| (name.to_string(), id))
+                .map(|(name, id, creation)| (name.to_string(), id, creation))
                 .collect(),
         );
     }
@@ -7721,7 +7706,10 @@ fn release_init_started_gate(
         ])
     };
     for pid in subscribers {
-        let to = Term::pid(dreamvm_term::Pid::new(pid.clone()));
+        let Some(local_pid) = scheduler.process_table().resident_pid(&pid) else {
+            continue;
+        };
+        let to = Term::pid(local_pid);
         // `wake_target_on_success = true`: flip the parked shell Runnable so the
         // serve loop resumes it. Sender identity is immaterial to the shell's
         // `receive {init,started}`, so the shell's own pid stands in for the
@@ -7841,7 +7829,7 @@ fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) ->
 /// `+t` must be parsed pre-boot so [`configured_atom_table`] can receive the
 /// operator-supplied cap. OTP's `erl_init.c::process_runtime_flags` sets
 /// `atom_table_size` before `erts_atom_table_init` is called; DREAM mirrors this
-/// by extracting `+t` before `Scheduler::with_node`.
+/// by extracting `+t` before scheduler construction.
 ///
 /// Returns `None` when `+t` is absent (use `AtomTable::default()`).
 fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Option<u64> {
@@ -7982,7 +7970,7 @@ fn configure_vm_flags(
         tracing::info!(max_ports = limit, "+Q: port-table limit set");
     }
     // +t: the atom-table cap is wired at scheduler-construction time in
-    // `run_node` via `extract_atom_table_size` (before `Scheduler::with_node`).
+    // `run_node` via `extract_atom_table_size` (before scheduler construction).
     // Log here to confirm the value was received; the actual cap was already
     // applied at boot.
     if let Some(n) = vm_flags.atom_table_size {
@@ -11214,7 +11202,7 @@ async fn service_inbound_listener(distribution: &mut DistributionRuntime) {
 struct OnDemandDist {
     runtime: DistributionRuntime,
     workers: Option<DynamicDistWorkers>,
-    net_kernel_pid: erly_symbols::Pid,
+    net_kernel_pid: dreamvm_term::Pid,
     net_kernel_lifecycle: dreamvm_host_runtime::NetKernelHostLifecycle,
     listener_stopped: bool,
 }
@@ -11479,22 +11467,23 @@ fn resolve_on_demand_cookie() -> String {
 ///
 /// Runs the daemon's exact bring-up sequence (`run_node`), minus the daemon-only
 /// concerns (seeds, TLS, sys.config): qualify the name, resolve a cookie, embed
-/// EPMD, build + bind the listener on an ephemeral port, re-stamp the
-/// BIF-observable identity surface in the daemon's order, install the
+/// EPMD, build + bind the listener on an ephemeral port, activate the shared
+/// VM identity domain, seed the BIF-observable state in the daemon's order,
+/// install the
 /// `net_kernel` query host, and drain its registration so `whereis(net_kernel)`
 /// resolves. Returns the live `OnDemandDist` plus the `net_kernel` supervisor
 /// pid (the `{ok, Pid}` the trapped caller resolves with).
 ///
-/// Re-stamps ONLY the BIF-observable identity (`is_alive` / `node()` /
-/// `creation`), never `pid_gen` -- matching the daemon (`pid_gen` stays
-/// `nonode@nohost`; `LocalNodeIdentity` rewrites wire identity at the send
-/// boundary).
+/// Locally minted identities retain their Internal provenance across this
+/// transition. Their canonical node and creation follow the domain snapshot
+/// committed by `DreamNode`; no value-based rewrite or PID-generator mutation
+/// is involved.
 async fn bring_up_on_demand_dist(
     scheduler: &mut Scheduler,
     req: &dreamvm_bif_erlang::NetKernelStartReq,
     dynamic_dist: Option<&DynamicDistWorkers>,
     handle: &tokio::runtime::Handle,
-) -> Result<(OnDemandDist, erly_symbols::Pid), String> {
+) -> Result<(OnDemandDist, dreamvm_term::Pid), String> {
     use dreamvm_host_runtime::install_net_kernel_host_with_lifecycle;
     use erly_symbols::Atom;
 
@@ -11610,17 +11599,16 @@ async fn bring_up_on_demand_dist(
 
     // Host installation succeeded. The listener already committed the exact
     // shared identity before it became accept-capable; publish the remaining
-    // BEAM-visible surfaces before applying the queued registration.
+    // BEAM-visible registries before applying the queued registration.
     let vm_regs = scheduler.vm_registries();
     dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-    scheduler.process_table_mut().set_wire_node_alias(name_atom);
     let _ = scheduler.run_one();
 
     // The start reply is held until every worker installs the live capability
-    // and wire alias. Any failure after publication is terminal.
+    // and shared identity. Any failure after publication is terminal.
     if let Some(workers) = dynamic_dist
         && let Err(error) = workers.activate(&mut runtime, scheduler).await
     {
@@ -12031,7 +12019,7 @@ fn break_process_killer_list() -> Option<Vec<dreamvm_sched::ProcessKillEntry>> {
 /// scheduler. `false` if no scheduler sender is published, it did not answer, or
 /// the target was already dead.
 #[cfg(unix)]
-fn break_kill_process(pid: erly_symbols::Pid) -> bool {
+fn break_kill_process(pid: dreamvm_term::Pid) -> bool {
     let Some(slot) = BREAK_QUERY_TX.get() else {
         return false;
     };
@@ -14794,11 +14782,7 @@ mod tests {
         };
         config.dist.epmd = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
         config.dist.epmd_mode = EpmdMode::Embedded;
-        let mut scheduler = Scheduler::with_node(
-            AtomTable::default(),
-            crate::build_bif_table(),
-            Some(node_name),
-        );
+        let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table());
         let before_activation = scheduler.eval_handle();
 
         assert_eq!(
@@ -14867,11 +14851,7 @@ mod tests {
             ..VmConfig::default()
         };
         config.dist.erl_dist_port = Some(occupied_port);
-        let mut scheduler = Scheduler::with_node(
-            AtomTable::default(),
-            crate::build_bif_table(),
-            Some(node_name),
-        );
+        let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table());
         let before_activation = scheduler.eval_handle().vm_identity_domain().wire_identity();
 
         let error =
@@ -15189,10 +15169,9 @@ mod tests {
 
     /// Helper: build a minimal Scheduler for testing `configure_init_args`.
     fn test_scheduler() -> dreamvm_sched::Scheduler {
-        dreamvm_sched::Scheduler::with_node(
+        dreamvm_sched::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             crate::build_bif_table(),
-            None,
         )
     }
 
@@ -17401,7 +17380,7 @@ mod tests {
     ///
     /// OTP: `erl_init.c::process_runtime_flags` sets `atom_table_size` before
     /// `erts_atom_table_init` is called -- a pre-boot flag.
-    /// DREAM mirrors this by extracting `+t` before `Scheduler::with_node`.
+    /// DREAM mirrors this by extracting `+t` before scheduler construction.
     #[test]
     fn extract_atom_table_size_reads_plus_t_from_erl_flags() {
         let mut args = bare_daemon_args();
@@ -18073,10 +18052,9 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
     }
 
     fn bare_scheduler() -> dreamvm_sched::Scheduler {
-        dreamvm_sched::Scheduler::with_node(
+        dreamvm_sched::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             crate::build_bif_table(),
-            None,
         )
     }
 

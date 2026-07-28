@@ -112,7 +112,7 @@ fn charlist(s: &str) -> Term {
 
 /// Drive the scheduler until `entry` exits. A short, BIF-only call -- the
 /// budget only needs to cover one external call plus the probe wrapper.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..200_000 {
         match sched.run_one() {

@@ -49,6 +49,7 @@ use dreamvm_node::DreamNode;
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
+use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
@@ -69,13 +70,6 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("runtime builds")
-}
-
-/// A local member pid on `node`: its node part is `node`, so the host's
-/// `ensure_local` check (`pid.node() == host_node.name()`) passes. Creation 1
-/// matches the host node's creation (`host_node_config`).
-fn local_member(node: &str, id: u32) -> ErlPid {
-    ErlPid::new(erl_atom(node), id, 0, 1)
 }
 
 /// Everything a DREAM node needs to participate in the pg overlay: the
@@ -112,19 +106,39 @@ impl PgNode {
             .get_members(EtfTerm::Atom(erl_atom(GROUP)))
             .expect("get_members")
     }
+
+    fn local_member(&self, id: u32) -> DreamPid {
+        self.node
+            .identity_domain()
+            .mint_pid(id, 0)
+            .expect("active node identity mints the test member")
+    }
 }
 
 /// Build a DREAM node hosting a pg scope: spawn the host task, register the
 /// scope name -> the supervised host process in the shared table, attach the
 /// host (handle + outbound receiver) to the coordinator, and enable peer
 /// broadcast. `runtime` is the tokio runtime the host task runs on; this is
-/// called from the sync test body (PgHostHandle::spawn block_ons internally).
+/// called from the sync test body (`spawn_in_domain` block_ons internally).
 fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Handle) -> PgNode {
     let atom_table = Arc::new(AtomTable::new(1024));
-    let mut table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = VmIdentityDomain::new();
+    let mut table = ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
+
+    let mut node = DreamNode::with_epmd_in_domain(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        Arc::clone(&atom_table),
+        epmd_addr,
+        identity_domain.clone(),
+    )
+    .expect("valid node name")
+    .with_visibility(true);
+    rt.block_on(node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap()))
+        .expect("activate DREAM distribution before pg host creation");
 
     let (handle, _events, outbound) =
-        PgHostHandle::spawn(node_name, COOKIE, erl_atom(SCOPE), rt.clone())
+        PgHostHandle::spawn_in_domain(identity_domain.clone(), COOKIE, erl_atom(SCOPE), rt.clone())
             .expect("pg host task spawns");
     handle
         .enable_peer_broadcast()
@@ -145,17 +159,10 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         .register_name(scope_idx, host_pid)
         .expect("register scope name");
 
-    let mut node = DreamNode::with_epmd(
-        NodeName::parse(node_name).unwrap(),
-        COOKIE,
-        Arc::clone(&atom_table),
-        epmd_addr,
-    )
-    .expect("valid node name")
-    .with_visibility(true);
-    node.attach_pg_host(handle.clone(), outbound);
+    node.attach_pg_host(handle.clone(), outbound)
+        .expect("pg host shares the node's exact identity");
 
-    let (dist_tx, dist_rx) = DistInbox::new();
+    let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
     PgNode {
         node,
         table,
@@ -189,18 +196,14 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // --- Scenario 1: join-then-connect (sync-on-connect via local_data). ---
     // A joins a local member BEFORE the cluster is formed. When B connects, A's
     // local_data reply to B's discover must carry the member.
-    let a_member = local_member(node_a_name, 100);
+    let a_member_dream = a.local_member(100);
+    let a_member = a_member_dream.to_erly();
     a.handle
-        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member.clone()])
+        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member_dream.clone()])
         .expect("A joins its local member");
 
-    // Form the cluster: B listens + registers with EPMD, A dials B while B
-    // accepts concurrently.
-    let b_port = rt
-        .block_on(b.node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap()))
-        .expect("B listens + registers with EPMD");
-    assert!(b_port > 0, "B got a real listen port");
-
+    // Form the cluster: both nodes already listen so their pg hosts could bind
+    // to exact active incarnations; A dials B while B accepts concurrently.
     rt.block_on(async {
         let node_b = NodeName::parse(node_b_name).unwrap();
         let connect_a = a.node.connect(&node_b);
@@ -241,9 +244,10 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // --- Scenario 2: connect-then-join (incremental update delta). ---
     // B joins a NEW local member now that the cluster is formed. A must learn it
     // through B's update broadcast.
-    let b_member = local_member(node_b_name, 200);
+    let b_member_dream = b.local_member(200);
+    let b_member = b_member_dream.to_erly();
     b.handle
-        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member.clone()])
+        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member_dream.clone()])
         .expect("B joins its local member after cluster formation");
 
     for _ in 0..100 {
@@ -285,7 +289,7 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // `remove` set). OTP `pg.erl::leave/3` lines 259-268.
     let removed = a
         .handle
-        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member.clone()])
+        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member_dream])
         .expect("A leaves its local member");
     assert!(removed, "A's member was a member, so leave removes it");
 
@@ -320,7 +324,7 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // Symmetric: B's member leaves; A must drop it from its remote overlay.
     let removed = b
         .handle
-        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member.clone()])
+        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member_dream])
         .expect("B leaves its local member");
     assert!(removed, "B's member was a member, so leave removes it");
 

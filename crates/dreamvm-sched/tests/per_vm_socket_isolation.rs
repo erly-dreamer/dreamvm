@@ -30,12 +30,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{Pid, Term};
-
-fn make_pid(n: u32) -> Pid {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-    Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
-}
+use dreamvm_term::{Term, VmIdentityDomain};
 
 fn dummy_socket_term(name: &str) -> Term {
     let bytes = name.as_bytes();
@@ -59,12 +54,34 @@ fn two_schedulers_have_disjoint_socket_registries() {
 
     let (tx_a, rx_a) = channel();
     let (tx_b, rx_b) = channel();
+    let owner_a = sched_a
+        .process_table()
+        .identity_domain()
+        .mint_pid(100, 0)
+        .expect("valid VM A owner");
+    let owner_b = sched_b
+        .process_table()
+        .identity_domain()
+        .mint_pid(200, 0)
+        .expect("valid VM B owner");
 
-    let id_a = reg_a.register(make_pid(100), dummy_socket_term("sock_a"), SocketKind::Tcp);
-    let id_b = reg_b.register(make_pid(200), dummy_socket_term("sock_b"), SocketKind::Tcp);
+    let id_a = reg_a
+        .register(
+            owner_a.clone(),
+            dummy_socket_term("sock_a"),
+            SocketKind::Tcp,
+        )
+        .expect("VM A accepts its local socket owner");
+    let id_b = reg_b
+        .register(
+            owner_b.clone(),
+            dummy_socket_term("sock_b"),
+            SocketKind::Tcp,
+        )
+        .expect("VM B accepts its local socket owner");
 
-    reg_a.arm(id_a, ActiveMode::True, make_pid(100), Some(rx_a));
-    reg_b.arm(id_b, ActiveMode::True, make_pid(200), Some(rx_b));
+    reg_a.arm(id_a, ActiveMode::True, owner_a, Some(rx_a));
+    reg_b.arm(id_b, ActiveMode::True, owner_b, Some(rx_b));
 
     tx_a.send(SocketMessage::Data(b"alpha".to_vec())).unwrap();
     tx_b.send(SocketMessage::Data(b"beta".to_vec())).unwrap();
@@ -122,13 +139,35 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     );
 
     // Deliberately COLLIDING destination pid -- same number in both VMs.
-    let colliding = make_pid(7);
+    let colliding_a = sched_a
+        .process_table()
+        .identity_domain()
+        .mint_pid(7, 0)
+        .expect("valid VM A destination");
+    let colliding_b = sched_b
+        .process_table()
+        .identity_domain()
+        .mint_pid(7, 0)
+        .expect("valid VM B destination");
+    assert_eq!(
+        colliding_a, colliding_b,
+        "the two VM-owned pids deliberately collide as BEAM terms"
+    );
+    assert!(
+        colliding_a
+            .local_parts(sched_b.process_table().identity_domain())
+            .is_none()
+            && colliding_b
+                .local_parts(sched_a.process_table().identity_domain())
+                .is_none(),
+        "the colliding terms must retain distinct VM authority"
+    );
     inbox_a.push(
-        colliding.clone(),
+        colliding_a.clone(),
         dreamvm_term::OffHeapTerm::detach(&dummy_socket_term("alpha")),
     );
     inbox_b.push(
-        colliding.clone(),
+        colliding_b.clone(),
         dreamvm_term::OffHeapTerm::detach(&dummy_socket_term("beta")),
     );
 
@@ -139,14 +178,14 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     let drained_b = inbox_b.drain_where(|_| true);
 
     assert_eq!(drained_a.len(), 1, "VM A drains exactly its own completion");
-    assert_eq!(drained_a[0].to, colliding);
+    assert_eq!(drained_a[0].to, colliding_a);
     assert!(
         matches!(drained_a[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "alpha"),
         "VM A sees `alpha`, never `beta`"
     );
 
     assert_eq!(drained_b.len(), 1, "VM B drains exactly its own completion");
-    assert_eq!(drained_b[0].to, colliding);
+    assert_eq!(drained_b[0].to, colliding_b);
     assert!(
         matches!(drained_b[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "beta"),
         "VM B sees `beta`, never `alpha`"
@@ -165,18 +204,22 @@ fn two_async_bif_vm_states_isolate() {
     // structural invariant: two Schedulers' attribution slots are disjoint.
     let vm_a = Arc::new(AsyncBifVmState::new());
     let vm_b = Arc::new(AsyncBifVmState::new());
+    let domain_a = VmIdentityDomain::new();
+    let domain_b = VmIdentityDomain::new();
+    let pid_a = domain_a.mint_pid(1, 0).expect("valid VM A pid");
+    let pid_b = domain_b.mint_pid(2, 0).expect("valid VM B pid");
 
-    vm_a.set_current_pid(make_pid(1));
-    vm_b.set_current_pid(make_pid(2));
+    vm_a.set_current_pid(pid_a.clone());
+    vm_b.set_current_pid(pid_b.clone());
 
-    assert_eq!(vm_a.current_pid(), Some(make_pid(1)));
-    assert_eq!(vm_b.current_pid(), Some(make_pid(2)));
+    assert_eq!(vm_a.current_pid(), Some(pid_a));
+    assert_eq!(vm_b.current_pid(), Some(pid_b.clone()));
 
     vm_a.clear_current_pid();
     assert_eq!(vm_a.current_pid(), None);
     assert_eq!(
         vm_b.current_pid(),
-        Some(make_pid(2)),
+        Some(pid_b),
         "clearing vm_a must not bleed into vm_b"
     );
 }

@@ -26,7 +26,6 @@ use dreamvm_error::{BifCostMetadata, BifRegistration};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_process::SpawnOpts;
 use dreamvm_term::Term;
-use erly_symbols::Pid as ErlPid;
 
 use crate::{EntryPoint, Scheduler};
 
@@ -125,7 +124,7 @@ pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
 /// retrieved from the registry rather than passed in, so an off-VM caller
 /// (`Node::spawn_process`) whose factory holds only `&mut Scheduler` can spawn a
 /// fiber with no module reference to thread through.
-pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> ErlPid {
+pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> dreamvm_term::Pid {
     spawn_fiber_with_opts(sched, fiber, SpawnOpts::default())
 }
 
@@ -134,7 +133,9 @@ pub fn spawn_fiber_with_opts(
     sched: &mut Scheduler,
     fiber: dreamvm_fiber::FiberFuture,
     mut opts: SpawnOpts,
-) -> ErlPid {
+) -> dreamvm_term::Pid {
+    let install_identity_domain = fiber.identity_domain_setter();
+    install_identity_domain(sched.process_table().identity_domain().clone());
     let module = installed_fiber_module(sched);
     let token = dreamvm_fiber::deposit_pending_fiber(fiber);
     let boot_fn = sched
@@ -152,6 +153,8 @@ pub fn spawn_fiber_with_opts(
             opts
         },
     );
+    pid.local_parts(sched.process_table().identity_domain())
+        .expect("fiber process must belong to this VM");
     if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
         proc.flags.is_fiber = true;
         // Belt-and-braces R5 pin: a fiber is permanently TrapWaiting, so it is
@@ -164,20 +167,31 @@ pub fn spawn_fiber_with_opts(
 }
 
 impl Scheduler {
-    fn track_pending_fiber_bootstrap(&mut self, pid: ErlPid, token: u64) {
-        let replaced = self.pending_fiber_bootstraps.insert(pid, token);
-        debug_assert!(replaced.is_none(), "a fresh pid cannot replace a pending fiber");
+    fn track_pending_fiber_bootstrap(&mut self, pid: dreamvm_term::Pid, token: u64) {
+        let key = pid
+            .local_parts(self.process_table().identity_domain())
+            .expect("a pending fiber bootstrap belongs to this VM");
+        let replaced = self.pending_fiber_bootstraps.insert(key, token);
+        debug_assert!(
+            replaced.is_none(),
+            "a fresh pid cannot replace a pending fiber"
+        );
     }
 
     /// Transfer cleanup ownership from the pre-bootstrap registry to the
     /// process's installed trap future.
-    pub(crate) fn finish_pending_fiber_bootstrap(&mut self, pid: &ErlPid) {
-        self.pending_fiber_bootstraps.remove(pid);
+    pub(crate) fn finish_pending_fiber_bootstrap(&mut self, pid: &dreamvm_term::Pid) {
+        if let Some(key) = pid.local_parts(self.process_table().identity_domain()) {
+            self.pending_fiber_bootstraps.remove(&key);
+        }
     }
 
     /// Drop a fiber that exited before its bootstrap BIF claimed the deposit.
-    pub(crate) fn reap_pending_fiber_bootstrap(&mut self, pid: &ErlPid) {
-        if let Some(token) = self.pending_fiber_bootstraps.remove(pid) {
+    pub(crate) fn reap_pending_fiber_bootstrap(&mut self, pid: &dreamvm_term::Pid) {
+        let Some(key) = pid.local_parts(self.process_table().identity_domain()) else {
+            return;
+        };
+        if let Some(token) = self.pending_fiber_bootstraps.remove(&key) {
             let _ = dreamvm_fiber::take_pending_fiber(token);
         }
     }

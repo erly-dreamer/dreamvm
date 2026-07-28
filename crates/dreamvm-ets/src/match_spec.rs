@@ -1072,7 +1072,7 @@ impl MatchEnv {
     /// The local node atom term, derived from the caller pid (`node/0`).
     fn local_node(&self) -> Option<Term> {
         match self.caller_pid.as_ref().map(|t| t.view()) {
-            Some(ReprView::Pid(p)) => Some(Term::atom(p.inner().node().clone())),
+            Some(ReprView::Pid(p)) => Some(Term::atom(p.node_atom())),
             _ => None,
         }
     }
@@ -2907,9 +2907,9 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         Expr::Node(e) => {
             let v = eval_expr(e, obj, bindings, env)?;
             match v.view() {
-                ReprView::Pid(p) => Some(Term::atom(p.inner().node().clone())),
-                ReprView::Port(p) => Some(Term::atom(p.inner().node().clone())),
-                ReprView::Ref(r) => Some(Term::atom(r.inner().node().clone())),
+                ReprView::Pid(p) => Some(Term::atom(p.node_atom())),
+                ReprView::Port(p) => Some(Term::atom(p.node_atom())),
+                ReprView::Ref(r) => Some(Term::atom(r.node_atom())),
                 _ => None, // not a node container -> guard-fail (badarg in OTP)
             }
         }
@@ -6624,7 +6624,7 @@ mod tests {
     /// A pid Term on the given node atom with the given id.
     fn pid_on(node: &str, id: u32) -> Term {
         let node_atom = node.parse::<erly_symbols::Atom>().unwrap();
-        Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+        Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
             node_atom, id, 0, 0,
         )))
     }

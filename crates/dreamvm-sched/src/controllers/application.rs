@@ -81,9 +81,7 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
     let atom = |name: &str| {
         Term::atom_indexed(atoms.intern(name).expect("application descriptor atom cap"))
     };
-    let atom_list = |items: &[String]| {
-        list(items.iter().map(|item| atom(item)).collect())
-    };
+    let atom_list = |items: &[String]| list(items.iter().map(|item| atom(item)).collect());
     let pair = |key: &str, value: Term| Term::tuple2(atom(key), value);
     let limit = |value| match value {
         MaxLimit::Limit(value) => Term::from(value as i64),
@@ -91,19 +89,27 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
     };
 
     let mut properties = vec![
-        pair("description", charlist(keys.description.as_deref().unwrap_or_default())),
+        pair(
+            "description",
+            charlist(keys.description.as_deref().unwrap_or_default()),
+        ),
         pair("vsn", charlist(keys.vsn.as_deref().unwrap_or_default())),
         pair("id", charlist(keys.id.as_deref().unwrap_or_default())),
         pair("modules", atom_list(&keys.modules)),
         pair("registered", atom_list(&keys.registered)),
         pair("applications", atom_list(&keys.dependencies)),
-        pair("optional_applications", atom_list(&keys.optional_applications)),
-        pair("included_applications", atom_list(&keys.included_applications)),
+        pair(
+            "optional_applications",
+            atom_list(&keys.optional_applications),
+        ),
+        pair(
+            "included_applications",
+            atom_list(&keys.included_applications),
+        ),
         pair(
             "env",
             list(
-                keys
-                    .env
+                keys.env
                     .iter()
                     .map(|(key, value)| Term::tuple2(key.clone(), value.clone()))
                     .collect(),
@@ -138,11 +144,7 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
 }
 
 /// Build the ETF form of [`pack_app_descriptor_term`].
-pub fn pack_app_descriptor_etf(
-    name: &str,
-    keys: &AppKeys,
-    atoms: &AtomTable,
-) -> erly_etf::Term {
+pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys, atoms: &AtomTable) -> erly_etf::Term {
     dreamvm_etf::dream_to_etf(&pack_app_descriptor_term(name, keys, atoms))
         .expect("application descriptors contain only ETF-encodable terms")
 }
@@ -154,12 +156,8 @@ pub fn load_app_keys_from_bytes(
 ) -> Result<(String, AppKeys), AppKeysLoadError> {
     let app = erly_app_resource::from_source_bytes(bytes)
         .map_err(|error| AppKeysLoadError::Parse(error.to_string()))?;
-    let atom_names = |items: &[erly_symbols::Atom]| {
-        items
-            .iter()
-            .map(|atom| atom.as_str().to_owned())
-            .collect()
-    };
+    let atom_names =
+        |items: &[erly_symbols::Atom]| items.iter().map(|atom| atom.as_str().to_owned()).collect();
     let max_limit = |value| match value {
         Some(erly_app_resource::MaxLimit::Limit(value)) => MaxLimit::Limit(value),
         None | Some(erly_app_resource::MaxLimit::Infinity) => MaxLimit::Infinity,
@@ -239,7 +237,12 @@ pub fn kernel_app_keys_from_code_path(
 }
 
 fn charlist(value: &str) -> Term {
-    list(value.chars().map(|character| Term::int(character as i64)).collect())
+    list(
+        value
+            .chars()
+            .map(|character| Term::int(character as i64))
+            .collect(),
+    )
 }
 
 fn list(items: Vec<Term>) -> Term {
@@ -268,8 +271,12 @@ mod tests {
             panic!("descriptor must be a tuple");
         };
         assert_eq!(elements.len(), 3);
-        assert!(matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "application"));
-        assert!(matches!(elements[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "sample"));
+        assert!(
+            matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "application")
+        );
+        assert!(
+            matches!(elements[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "sample")
+        );
         assert!(matches!(elements[2].view(), ReprView::Cons(_, _)));
     }
 
@@ -310,8 +317,8 @@ mod tests {
 
     #[test]
     fn reports_invalid_application_source() {
-        let error = load_app_keys_from_bytes(b"not an application", &AtomTable::default())
-            .unwrap_err();
+        let error =
+            load_app_keys_from_bytes(b"not an application", &AtomTable::default()).unwrap_err();
         assert!(matches!(error, AppKeysLoadError::Parse(_)));
     }
 

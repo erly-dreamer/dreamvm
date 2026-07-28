@@ -33,14 +33,24 @@ mechanism and the linked-in drivers described below.
 ## Runtime model
 
 Each scheduler owns a `PortTable` and mutates it without a lock. Sibling tables
-share a `PortIdGenerator`, so every port receives a VM-wide unique canonical
-`erly_symbols::Port` identity without putting ordinary table access behind a
-global mutex. Owners are stored as complete `erly_symbols::Pid` values.
+share a `PortIdGenerator`, so every port receives a VM-wide unique numeric key
+without putting ordinary table access behind a global mutex. The table retains
+port IDs, owners, and monitor references as `dreamvm_term` wrappers rather than
+canonical `erly_symbols` values.
 
 Each table also receives the VM's `VmIdentityDomain` at construction. This is
-the same handle held by its sibling process table and scheduler views; the
-current port representation and routing remain unchanged until ADR 0040's
-later provenance slice.
+the same handle held by its sibling process table and scheduler views. Public
+table operations that can route, mutate, close, inspect, or transfer a port
+take `dreamvm_term::Port`, `Pid`, or `Ref` wrappers and validate that they belong
+to this domain before deriving a compact map key. An external identity, or an
+internal identity from another VM with the same visible number, is rejected
+without mutating the table. Canonical `erly_symbols` projection is reserved for
+wire, display, and other explicit BEAM-facing boundaries. This also means a
+retained local identity follows distribution activation instead of becoming a
+stale `nonode@nohost` snapshot.
+
+Port message builders consume the retained DREAM wrappers directly. They do
+not rebuild local authority from a canonical node name and numeric ID.
 
 An OS-backed port contains the child or inherited streams and a channel from
 its reader task. The scheduler drains pending `PortMessage` values and turns
@@ -145,9 +155,10 @@ the truncated case has no defined oracle result.
   differentials.
 - `port_info` reports live ownership, registration, byte, OS pid, and queue
   data. `memory` is an explicit estimate because DREAM does not use OTP's port
-  allocation layout. Port monitor sets are not represented yet, so `monitors`
-  and `monitored_by` remain empty. `parallelism` and `locking` describe DREAM's
-  scheduler-owned driver model rather than OTP driver flags.
+  allocation layout. `monitored_by` reports the processes currently monitoring
+  a port; `monitors` remains empty because DREAM ports do not initiate driver
+  monitors. `parallelism` and `locking` describe DREAM's scheduler-owned driver
+  model rather than OTP driver flags.
 - User-loaded native drivers through `erl_ddll` are outside DREAM's safe Rust
   runtime. DREAM implements required built-in drivers directly; it does not
   load arbitrary driver shared libraries into the VM process.

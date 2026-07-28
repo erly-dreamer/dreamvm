@@ -27,6 +27,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -34,9 +36,9 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::install_file_server_2;
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_file_host_core::{FileHostConfig, FileRoot};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -73,7 +75,7 @@ fn install_file_server_2_serves_read_file_under_run_one() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("hello.txt"), b"BEAM lives").expect("seed file");
 
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // The Chain-A unlock under test: boot file_server_2 into the scheduler.
     let supervisor_pid = install_file_server_2(
@@ -101,13 +103,14 @@ fn install_file_server_2_serves_read_file_under_run_one() {
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
 
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
+    let mref_identity = common::local_ref(&sched, mref.clone());
 
     // {'$gen_call', {CallerPid, Mref}, {read_file, "hello.txt"}}
     let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller_pid.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller_pid.clone()),
+            DreamTerm::reference(mref_identity),
         ]),
         DreamTerm::tuple(vec![atom_term("read_file"), charlist("hello.txt")]),
     ]);
@@ -127,7 +130,7 @@ fn install_file_server_2_serves_read_file_under_run_one() {
     };
     assert_eq!(pair.len(), 2, "reply tuple arity: {pair:?}");
     match pair[0].view() {
-        ReprView::Ref(r) => assert_eq!(r.inner(), &mref, "reply tag must be the caller's Mref"),
+        ReprView::Ref(r) => assert_eq!(r.to_erly(), mref, "reply tag must be the caller's Mref"),
         other => panic!("reply tag must be the Mref, got {other:?}"),
     }
     match pair[1].view() {
@@ -147,7 +150,7 @@ fn install_file_server_2_serves_read_file_under_run_one() {
 }
 
 /// Drive `run_one` until the caller's mailbox holds a message, returning it.
-fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched

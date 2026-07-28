@@ -17,7 +17,6 @@
 //! process-table seams; the network transport remains above this crate.
 
 use dreamvm_term::{AtomIndex, Pid, Port, Ref, Term};
-use erly_symbols::Ref as ErlRef;
 
 use crate::process::{MsgToken, SeqTraceToken};
 use crate::signals::ExitReason;
@@ -183,7 +182,7 @@ pub enum Signal {
     /// OTP: `ERTS_SIG_Q_OP_MONITOR_DOWN` (2).
     Down {
         /// The monitor reference originally issued by `monitor/2`.
-        ref_id: ErlRef,
+        ref_id: Ref,
         /// The creation-time monitor object.
         object: MonitorObject,
         /// The exit reason of the monitored process.
@@ -197,7 +196,7 @@ pub enum Signal {
     /// OTP: `ERTS_SIG_Q_OP_MONITOR` (3).
     Monitor {
         /// The monitor reference issued by the observer.
-        ref_id: ErlRef,
+        ref_id: Ref,
         /// The PID of the monitoring process (the observer).
         by: Pid,
     },
@@ -219,7 +218,7 @@ pub enum Signal {
     /// OTP: `ERTS_SIG_Q_OP_DEMONITOR`.
     Demonitor {
         /// The monitor reference being cancelled.
-        ref_id: ErlRef,
+        ref_id: Ref,
     },
 
     /// A link request: `from` is asking to establish a link.
@@ -331,7 +330,7 @@ pub enum Signal {
     AliasMsg {
         /// The alias reference the message was sent to. Re-checked against the
         /// node-global alias table at drain to decide convert-or-drop.
-        alias: ErlRef,
+        alias: dreamvm_term::Ref,
         /// The message term to deliver if the alias is still active.
         msg: Term,
         /// The three-state seq_trace message token (PRESERVE / RESET / INSTALL),
@@ -633,7 +632,7 @@ pub(crate) fn is_high_priority(signal: &Signal) -> bool {
 /// Called by the interpreter's signal-drain loop when it converts a
 /// `Signal::Down` into a mailbox message.
 pub fn down_message(
-    ref_id: &ErlRef,
+    ref_id: &Ref,
     pid: &Pid,
     reason: Term,
     atom_table: &dreamvm_atom_table::AtomTable,
@@ -653,7 +652,7 @@ pub fn down_message(
 /// `object` is the pid for a pid-target monitor or `{Name, Node}` for a
 /// name-target one.
 pub fn down_message_with_object(
-    ref_id: &ErlRef,
+    ref_id: &Ref,
     object: Term,
     reason: Term,
     atom_table: &dreamvm_atom_table::AtomTable,
@@ -677,7 +676,7 @@ pub fn down_message_with_object(
 /// OTP: `erl_proc_sig_queue.c` builds `TUPLE5(tag, ...)` where `tag` is the
 /// monitor's `tag` term (`am_DOWN` when none was given).
 pub fn down_message_with_object_tagged(
-    ref_id: &ErlRef,
+    ref_id: &Ref,
     tag: Term,
     object: Term,
     reason: Term,
@@ -688,7 +687,7 @@ pub fn down_message_with_object_tagged(
         .expect("atom table cap exceeded");
     Term::tuple(vec![
         tag,
-        Term::reference(Ref::new(ref_id.clone())),
+        Term::reference(ref_id.clone()),
         Term::atom_indexed(process_idx),
         object,
         reason,
@@ -723,14 +722,23 @@ mod tests {
     use dreamvm_term::{ReprOwned, ReprView, Term};
     use erly_symbols::Atom;
 
-    fn make_ref(n: u32) -> ErlRef {
-        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        ErlRef::new(node, 0, &[n]).expect("valid ref")
+    fn identity_domain() -> &'static dreamvm_term::VmIdentityDomain {
+        use std::sync::OnceLock;
+        static DOMAIN: OnceLock<dreamvm_term::VmIdentityDomain> = OnceLock::new();
+        DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
+    }
+
+    fn make_ref(n: u32) -> Ref {
+        identity_domain()
+            .mint_ref_words(&[n])
+            .expect("valid local ref")
     }
 
     fn make_pid() -> Pid {
         let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
+        identity_domain()
+            .classify_pid(erly_symbols::Pid::new(node, 1, 0, 0), None)
+            .expect("valid local pid")
     }
 
     // -----------------------------------------------------------------------

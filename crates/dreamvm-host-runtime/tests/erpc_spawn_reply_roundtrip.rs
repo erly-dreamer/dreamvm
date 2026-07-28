@@ -1,7 +1,9 @@
 //! ADR 0015 C9 proof: an inbound `erpc:execute_call/4` spawn request, fed
 //! through the `SupervisedErpcHost` over the `NodeSubstrate` seam, is accepted
 //! and the `SPAWN_REPLY` routes back to the REAL requester pid -- the exact
-//! resolve-not-hang Decision 2b kills.
+//! resolve-not-hang Decision 2b kills. The carrying peer deliberately differs
+//! from the semantic requester so the test also proves transport authority is
+//! never derived from a pid inside the request.
 //!
 //! The full seam against the REAL pieces, no mocks:
 //!
@@ -19,10 +21,12 @@
 //! stood in. With the sentinel, the reply routes to a non-existent pid on the
 //! requester's node and the requester's `receive {spawn_reply, Ref, ...}` hangs;
 //! with the threaded requester it resolves. The test asserts `to == requester`
-//! and `peer_node == requester.node()`, which is exactly what makes the reply
-//! deliverable back to the parked requester.
+//! and `peer_node == carrying_peer`, which is exactly what makes the reply
+//! return on the connection that admitted it.
 
 #![cfg(feature = "beam")]
+
+mod common;
 
 use std::time::Duration;
 
@@ -38,7 +42,8 @@ use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
-const PEER: &str = "requester@127.0.0.1";
+const CARRYING_PEER: &str = "carrier@127.0.0.1";
+const REQUESTER_NODE: &str = "requester@127.0.0.1";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -94,9 +99,9 @@ fn erpc_spawn_request(requester: &ErlPid, request_ref: &ErlRef, call_ref: &ErlRe
 }
 
 #[test]
-fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
+fn erpc_spawn_reply_retains_requester_and_independent_carrying_peer() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // The erpc host supervisor (no registered name; erpc is a per-request
     // handler). spawn_rust_process gives us the supervisor pid + the handle the
@@ -125,14 +130,18 @@ fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
 
     // The requester lives on a PEER node (the inbound erpc:call came from there).
     // Its pid is what the SPAWN_REPLY must route back to.
-    let requester = ErlPid::new(atom(PEER), 7, 0, 1);
-    let request_ref = ErlRef::new(atom(PEER), 0, &[1, 0, 0]).expect("request ref");
-    let call_ref = ErlRef::new(atom(PEER), 0, &[2, 0, 0]).expect("call ref");
+    let requester = ErlPid::new(atom(REQUESTER_NODE), 7, 0, 1);
+    let request_ref = ErlRef::new(atom(REQUESTER_NODE), 0, &[1, 0, 0]).expect("request ref");
+    let call_ref = ErlRef::new(atom(REQUESTER_NODE), 0, &[2, 0, 0]).expect("call ref");
+    let carrying_peer = erly_symbols::NodeName::parse(CARRYING_PEER).expect("valid carrying peer");
 
     // Forward the inbound erpc spawn request onto the host's typed channel (what
     // the scheduler dist drain does for an erpc:execute_call/4 MFA).
     assert!(
-        handle.forward(erpc_spawn_request(&requester, &request_ref, &call_ref)),
+        handle.forward(
+            carrying_peer.clone(),
+            erpc_spawn_request(&requester, &request_ref, &call_ref),
+        ),
         "the erpc host must accept the forwarded spawn request"
     );
 
@@ -142,17 +151,18 @@ fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
 
     // --- The Decision 2b guard: the reply routes to the REAL requester. ---
     assert_eq!(
-        reply.to, requester,
+        reply.to.to_erly(),
+        requester,
         "SPAWN_REPLY `to` must be the real requester pid (not the node-local \
          sentinel) -- the resolve-not-hang Decision 2b kills"
     );
     assert_eq!(
-        reply.peer_node,
-        erly_symbols::NodeName::parse(requester.node().as_str()).expect("valid requester node"),
-        "SPAWN_REPLY must route to the requester's node"
+        reply.peer_node, carrying_peer,
+        "SPAWN_REPLY must route on the connection that carried the request"
     );
     assert_eq!(
-        reply.request_id, request_ref,
+        reply.request_id.to_erly(),
+        request_ref,
         "SPAWN_REPLY must correlate to the request ref"
     );
     // Accepted: the host allocated a work pid (result is Some), on this node.
@@ -161,8 +171,8 @@ fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
         .as_ref()
         .expect("erpc spawn request must be Accepted with a work pid");
     assert_eq!(
-        work_pid.node(),
-        &atom(NODE),
+        work_pid.node_atom(),
+        atom(NODE),
         "the allocated work pid is local to the accepting node"
     );
     assert!(

@@ -14,7 +14,7 @@ use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, Schedule
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::NodeSubstrate;
-use erly_symbols::{Atom, Pid};
+use erly_symbols::Atom;
 
 const OWNER_HOME: usize = 0;
 const DEST_HOME: usize = 1;
@@ -55,7 +55,7 @@ fn receive_loop(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     )
 }
 
-fn spawn_waiting(scheduler: &mut Scheduler, suffix: &str) -> Pid {
+fn spawn_waiting(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, function) = receive_loop(scheduler.atom_table(), suffix);
     let pid = scheduler.spawn(
         module,
@@ -73,14 +73,14 @@ fn spawn_waiting(scheduler: &mut Scheduler, suffix: &str) -> Pid {
     pid
 }
 
-fn two_schedulers() -> (Vec<Scheduler>, Pid, Pid) {
+fn two_schedulers() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
-        Arc::new(move |pid: &Pid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_placement
                 .lock()
                 .expect("placement mutex poisoned")
@@ -107,8 +107,8 @@ fn cancellation_uses_the_arming_wheel_after_the_owner_migrates() {
     let owner_for_arm = owner.clone();
     let arm = std::thread::spawn(move || {
         let result = substrate.start_timer(
-            owner_for_arm,
-            dest,
+            owner_for_arm.to_erly(),
+            dest.to_erly(),
             60_000,
             EtfTerm::Atom(Atom::known("migration")),
             true,
@@ -120,12 +120,19 @@ fn cancellation_uses_the_arming_wheel_after_the_owner_migrates() {
     let (mut substrate, timer) = drive_until(&mut schedulers, &arm_rx);
     arm.join().expect("timer caller thread");
     let timer = timer.expect("timer arm succeeds");
-    assert_eq!(dreamvm_timer::arming_home_of_ref(&timer), Some(OWNER_HOME));
+    let timer_identity = schedulers[OWNER_HOME]
+        .vm_identity_domain()
+        .classify_ref(timer.clone(), None)
+        .expect("the scheduler domain classifies its timer reference");
+    assert_eq!(
+        dreamvm_timer::arming_home_of_ref(&timer_identity),
+        Some(OWNER_HOME)
+    );
 
     schedulers[OWNER_HOME]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: DreamPid::new(owner.clone()),
+            pid: owner.clone(),
             requester_home: DEST_HOME,
         });
     let _ = schedulers[OWNER_HOME].run_one();
@@ -141,7 +148,7 @@ fn cancellation_uses_the_arming_wheel_after_the_owner_migrates() {
 
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
     let cancel = std::thread::spawn(move || {
-        let result = substrate.cancel_timer(owner, &timer);
+        let result = substrate.cancel_timer(owner.to_erly(), &timer);
         cancel_tx.send(result).expect("test receiver alive");
     });
     let remaining = drive_until(&mut schedulers, &cancel_rx);
@@ -201,8 +208,8 @@ fn synchronous_timer_ack_completes_on_a_borrowed_current_thread_runtime() {
     runtime.block_on(async {
         let timer = substrate
             .start_timer(
-                owner.clone(),
-                dest,
+                owner.to_erly(),
+                dest.to_erly(),
                 60_000,
                 EtfTerm::Atom(Atom::known("current_thread")),
                 true,
@@ -210,7 +217,7 @@ fn synchronous_timer_ack_completes_on_a_borrowed_current_thread_runtime() {
             .expect("arm through scheduler thread");
         assert!(
             substrate
-                .cancel_timer(owner, &timer)
+                .cancel_timer(owner.to_erly(), &timer)
                 .expect("cancel through scheduler thread")
                 .is_some()
         );
@@ -232,7 +239,13 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     let owner_for_arm = owner.clone();
     let dest_for_arm = dest.clone();
     let arm = std::thread::spawn(move || {
-        let result = substrate.start_timer(owner_for_arm, dest_for_arm, 60_000, wake, true);
+        let result = substrate.start_timer(
+            owner_for_arm.to_erly(),
+            dest_for_arm.to_erly(),
+            60_000,
+            wake,
+            true,
+        );
         call_tx
             .send((substrate, result))
             .expect("test receiver alive");
@@ -241,7 +254,14 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     let timer = timer.expect("timer arm succeeds");
     arm.join().expect("timer caller thread");
 
-    assert_eq!(dreamvm_timer::arming_home_of_ref(&timer), Some(OWNER_HOME));
+    let timer_identity = schedulers[OWNER_HOME]
+        .vm_identity_domain()
+        .classify_ref(timer.clone(), None)
+        .expect("the scheduler domain classifies its timer reference");
+    assert_eq!(
+        dreamvm_timer::arming_home_of_ref(&timer_identity),
+        Some(OWNER_HOME)
+    );
     assert_eq!(schedulers[OWNER_HOME].process_table().timers().len(), 1);
     assert!(schedulers[DEST_HOME].process_table().timers().is_empty());
 
@@ -249,7 +269,7 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     let owner_for_cancel = owner.clone();
     let timer_for_cancel = timer.clone();
     let cancel = std::thread::spawn(move || {
-        let result = substrate.cancel_timer(owner_for_cancel, &timer_for_cancel);
+        let result = substrate.cancel_timer(owner_for_cancel.to_erly(), &timer_for_cancel);
         cancel_tx
             .send((substrate, result))
             .expect("test receiver alive");
@@ -266,7 +286,7 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     let (unknown_tx, unknown_rx) = std::sync::mpsc::channel();
     let owner_for_unknown = owner.clone();
     let unknown_call = std::thread::spawn(move || {
-        let result = substrate.cancel_timer(owner_for_unknown, &unknown);
+        let result = substrate.cancel_timer(owner_for_unknown.to_erly(), &unknown);
         unknown_tx
             .send((substrate, result))
             .expect("test receiver alive");
@@ -280,8 +300,8 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     let dest_for_fire = dest.clone();
     let fire_call = std::thread::spawn(move || {
         let result = substrate.start_timer(
-            owner_for_fire,
-            dest_for_fire,
+            owner_for_fire.to_erly(),
+            dest_for_fire.to_erly(),
             60_000,
             EtfTerm::Atom(Atom::known("delivered")),
             true,
@@ -312,13 +332,13 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
         };
         elements.len() == 3
             && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "timeout")
-            && matches!(elements[1].view(), ReprView::Ref(ref_ ) if ref_.inner() == &fired_ref)
+            && matches!(elements[1].view(), ReprView::Ref(ref_ ) if ref_.to_erly() == fired_ref)
             && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "delivered")
     }));
 
     let (spent_tx, spent_rx) = std::sync::mpsc::channel();
     let spent_call = std::thread::spawn(move || {
-        let result = substrate.cancel_timer(owner, &fired_ref);
+        let result = substrate.cancel_timer(owner.to_erly(), &fired_ref);
         spent_tx.send(result).expect("test receiver alive");
     });
     let spent = drive_until(&mut schedulers, &spent_rx);

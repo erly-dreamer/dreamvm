@@ -142,7 +142,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. The budget covers the full compiler
 /// pass pipeline (encrypting the debug_info) plus the beam_lib decrypt path and
 /// the `beam_lib__crypto_key_server` gen_server round-trips.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..3_000_000 {
         match sched.run_one() {

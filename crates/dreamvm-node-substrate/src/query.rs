@@ -17,8 +17,8 @@
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::OffHeapTerm;
-use erly_symbols::{Atom, NodeName, Pid};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid};
+use erly_symbols::{Atom, NodeName};
 
 use crate::{HostOp, HostOpSender, SendDest};
 
@@ -82,9 +82,9 @@ pub struct LargestProcessMemoryAggregation {
 
 struct LargestProcessMemoryAggregationState {
     remaining: usize,
-    largest: Option<(Pid, usize)>,
+    largest: Option<(DreamPid, usize)>,
     incomplete: bool,
-    requester: Pid,
+    requester: DreamPid,
     tag: dreamvm_term::OffHeapTerm,
     completion: Option<HostOpSender>,
 }
@@ -102,7 +102,7 @@ impl LargestProcessMemoryAggregation {
     #[must_use]
     pub fn new(
         process_count: usize,
-        requester: Pid,
+        requester: DreamPid,
         tag: dreamvm_term::OffHeapTerm,
         completion: HostOpSender,
     ) -> Self {
@@ -136,7 +136,7 @@ impl LargestProcessMemoryAggregation {
     /// owner. Equal sizes use the lower pid, matching OTP's first-winner scan
     /// over process-table order.
     #[doc(hidden)]
-    pub fn contribute(&self, pid: Pid, bytes: Option<usize>) {
+    pub fn contribute(&self, pid: DreamPid, bytes: Option<usize>) {
         let mut state = self
             .state
             .lock()
@@ -196,7 +196,7 @@ impl LargestProcessMemoryAggregation {
                 || dreamvm_term::Term::atom(Atom::known("undefined")),
                 |(pid, bytes)| {
                     dreamvm_term::Term::tuple2(
-                        dreamvm_term::Term::pid(dreamvm_term::Pid::new(pid)),
+                        dreamvm_term::Term::pid(pid),
                         dreamvm_term::Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
                     )
                 },
@@ -641,7 +641,7 @@ impl QueryHandle {
     /// VM-side state is leaked.
     pub async fn process_summary(
         &self,
-        pid: &Pid,
+        pid: &DreamPid,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, QueryError> {
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -660,7 +660,7 @@ impl QueryHandle {
     #[doc(hidden)]
     pub fn process_summary_blocking(
         &self,
-        pid: &Pid,
+        pid: &DreamPid,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, QueryError> {
         let (reply, reply_rx) = channel();
         self.tx
@@ -746,14 +746,14 @@ pub enum BreakInfoKind {
 /// `(k)ill (n)ext (r)eturn:` prompt, then reads one key. DREAM cannot run that
 /// interactive loop on the scheduler thread because the keystrokes arrive on
 /// the SIGINT/break-handler thread. The scheduler hands the handler the whole
-/// listing up front, one entry per process, each carrying the resolved [`Pid`]
+/// listing up front, one entry per process, each carrying the resolved [`DreamPid`]
 /// (so a `k` keypress routes straight back to a [`SubstrateQuery::KillProcess`]
 /// without re-parsing the pid text) and the pre-rendered `print_process_info`
 /// block the handler prints before the prompt.
 #[derive(Debug, Clone)]
 pub struct ProcessKillEntry {
     /// The process to kill if the operator presses `k` at this entry's prompt.
-    pub pid: Pid,
+    pub pid: DreamPid,
     /// The pre-rendered `print_process_info` block (the OTP break-menu layout)
     /// shown above the `(k)ill (n)ext (r)eturn:` prompt.
     pub info: String,
@@ -778,9 +778,9 @@ pub enum SubstrateQuery {
     #[doc(hidden)]
     RustlerNifSend {
         /// The process whose admitted dirty invocation issued the send.
-        caller: Pid,
+        caller: DreamPid,
         /// The local destination process.
-        target: Pid,
+        target: DreamPid,
         /// Detached message crossing from the dirty worker.
         msg: OffHeapTerm,
         /// `true` when delivery was admitted and committed.
@@ -796,7 +796,7 @@ pub enum SubstrateQuery {
     /// the snapshot.
     IsProcessAlive {
         /// The pid whose liveness is asked.
-        pid: Pid,
+        pid: DreamPid,
         /// The one-shot reply channel the scheduler fills with the verdict.
         reply: Sender<bool>,
     },
@@ -808,9 +808,9 @@ pub enum SubstrateQuery {
     /// local-node aliases.
     CanonicalLocalPid {
         /// The pid whose ownership is being classified.
-        pid: Pid,
+        pid: DreamPid,
         /// `Some` with the canonical local value, or `None` for a remote pid.
-        reply: Sender<Option<Pid>>,
+        reply: Sender<Option<DreamPid>>,
     },
 
     /// What pid (if any) is `name` registered to in the authoritative table?
@@ -824,7 +824,7 @@ pub enum SubstrateQuery {
         /// The registered name to resolve.
         name: Atom,
         /// The one-shot reply channel the scheduler fills with the resolved pid.
-        reply: Sender<Option<Pid>>,
+        reply: Sender<Option<DreamPid>>,
     },
 
     /// Render an ERTS break-menu state dump from live VM state.
@@ -894,7 +894,7 @@ pub enum SubstrateQuery {
     /// delivered), `false` for an already-dead pid. See [`query_kill_process`].
     KillProcess {
         /// The process to kill.
-        pid: Pid,
+        pid: DreamPid,
         /// The one-shot reply channel: `true` if the target was alive.
         reply: Sender<bool>,
     },
@@ -922,7 +922,7 @@ pub enum SubstrateQuery {
     /// for it), so this operation round-trips through the owning scheduler.
     ProcessSummary {
         /// The process to summarise.
-        pid: Pid,
+        pid: DreamPid,
         /// The one-shot reply channel the scheduler fills with the summary.
         reply: QueryReply<Option<dreamvm_bif_traits::ProcessSummary>>,
     },
@@ -952,7 +952,7 @@ pub enum SubstrateQuery {
     #[doc(hidden)]
     LargestProcessMemoryPart {
         /// The snapshotted process to read.
-        pid: Pid,
+        pid: DreamPid,
         /// Shared aggregate completed by the final pid lookup.
         aggregation: Arc<LargestProcessMemoryAggregation>,
     },
@@ -966,12 +966,12 @@ impl SubstrateQuery {
     /// ownership is a separate runtime contract.
     #[doc(hidden)]
     #[must_use]
-    pub fn process_target(&self) -> Option<&Pid> {
+    pub fn process_target(&self) -> Option<&DreamPid> {
         match self {
             Self::RustlerNifSend { caller, .. } => Some(caller),
             Self::IsProcessAlive { pid, .. }
-            | Self::ProcessSummary { pid, .. }
             | Self::KillProcess { pid, .. }
+            | Self::ProcessSummary { pid, .. }
             | Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
             Self::CanonicalLocalPid { .. }
             | Self::Whereis { .. }
@@ -997,7 +997,7 @@ impl SubstrateQuery {
 /// process dead, matching the push-only fallback. Factored out of
 /// `DreamSubstrateTx` so the request/reply handshake lives next to the
 /// `SubstrateQuery` definition.
-pub(crate) fn query_is_process_alive(tx: &Sender<SubstrateQuery>, pid: &Pid) -> bool {
+pub(crate) fn query_is_process_alive(tx: &Sender<SubstrateQuery>, pid: &DreamPid) -> bool {
     let (reply, reply_rx) = channel::<bool>();
     if tx
         .send(SubstrateQuery::IsProcessAlive {
@@ -1063,7 +1063,7 @@ pub fn query_process_killer_list(tx: &Sender<SubstrateQuery>) -> Option<Vec<Proc
 /// forget) guarantees the untrappable kill signal is queued before the sub-loop
 /// advances. The process reaches its exit boundary asynchronously; this reply
 /// is not a termination fence.
-pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: Pid) -> bool {
+pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: DreamPid) -> bool {
     use std::time::Duration;
     let (reply, reply_rx) = channel::<bool>();
     if tx.send(SubstrateQuery::KillProcess { pid, reply }).is_err() {
@@ -1078,8 +1078,8 @@ pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: Pid) -> bool {
 ///
 /// Returns `None` when the name is unregistered or the scheduler stops before
 /// answering.
-pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<Pid> {
-    let (reply, reply_rx) = channel::<Option<Pid>>();
+pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<DreamPid> {
+    let (reply, reply_rx) = channel::<Option<DreamPid>>();
     if tx
         .send(SubstrateQuery::Whereis {
             name: name.clone(),
@@ -1115,7 +1115,7 @@ pub(crate) fn query_nodes(tx: &Sender<SubstrateQuery>) -> Vec<NodeName> {
 /// not-live pid.
 pub(crate) fn query_process_summary(
     tx: &Sender<SubstrateQuery>,
-    pid: &Pid,
+    pid: &DreamPid,
 ) -> Option<dreamvm_bif_traits::ProcessSummary> {
     let (reply, reply_rx) = channel::<Option<dreamvm_bif_traits::ProcessSummary>>();
     if tx
@@ -1156,26 +1156,29 @@ pub(crate) fn query_memory(tx: &Sender<SubstrateQuery>) -> dreamvm_bif_traits::M
 mod tests {
     use super::*;
 
-    fn pid(id: u32) -> Pid {
-        Pid::new(Atom::known("nonode@nohost"), id, 0, 0)
+    fn pid(domain: &dreamvm_term::VmIdentityDomain, id: u32) -> dreamvm_term::Pid {
+        domain.mint_pid(id, 0).expect("valid local test pid")
     }
 
     #[test]
     fn largest_process_reduction_waits_for_every_lookup_and_uses_node_order_on_ties() {
-        let requester = pid(1);
-        let tag = dreamvm_term::Term::atom(Atom::known("sample"));
         let (tx, rx) = channel();
+        let completion =
+            HostOpSender::without_wake_in_domain(tx, dreamvm_term::VmIdentityDomain::new());
+        let domain = completion.identity_domain().clone();
+        let requester = pid(&domain, 1);
+        let tag = dreamvm_term::Term::atom(Atom::known("sample"));
         let aggregation = LargestProcessMemoryAggregation::new(
             3,
             requester.clone(),
             dreamvm_term::OffHeapTerm::detach(&tag),
-            HostOpSender::without_wake(tx),
+            completion,
         );
 
-        aggregation.contribute(pid(9), Some(4096));
-        aggregation.contribute(pid(7), None);
+        aggregation.contribute(pid(&domain, 9), Some(4096));
+        aggregation.contribute(pid(&domain, 7), None);
         assert!(rx.try_recv().is_err(), "partial reductions must not reply");
-        aggregation.contribute(pid(3), Some(4096));
+        aggregation.contribute(pid(&domain, 3), Some(4096));
 
         let HostOp::Send { from, dest, msg } =
             rx.recv().expect("final contribution queues the result")
@@ -1189,7 +1192,7 @@ mod tests {
             dreamvm_term::Term::tuple2(
                 tag,
                 dreamvm_term::Term::tuple2(
-                    dreamvm_term::Term::pid(dreamvm_term::Pid::new(pid(3))),
+                    dreamvm_term::Term::pid(pid(&domain, 3)),
                     dreamvm_term::Term::int(4096),
                 ),
             )
@@ -1199,13 +1202,16 @@ mod tests {
     #[test]
     fn unavailable_largest_process_lookup_publishes_undefined_after_admitted_queries_finish() {
         let (tx, rx) = channel();
+        let completion =
+            HostOpSender::without_wake_in_domain(tx, dreamvm_term::VmIdentityDomain::new());
+        let domain = completion.identity_domain().clone();
         let aggregation = LargestProcessMemoryAggregation::new(
             2,
-            pid(1),
+            pid(&domain, 1),
             dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::atom(Atom::known("sample"))),
-            HostOpSender::without_wake(tx),
+            completion,
         );
-        aggregation.contribute(pid(2), Some(1024));
+        aggregation.contribute(pid(&domain, 2), Some(1024));
         assert!(rx.try_recv().is_err());
         aggregation.unavailable();
 

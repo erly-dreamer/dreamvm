@@ -2,7 +2,7 @@
 
 use dreamvm_process::{ProcessTable, SpawnLimitError, SpawnOpts};
 use dreamvm_resources::Resource;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::Pid as DreamPid;
 
 use crate::host::RustProcessHost;
 use crate::trait_def::RustProcess;
@@ -15,14 +15,14 @@ use crate::trait_def::RustProcess;
 ///
 /// Allocates a PID via [`ProcessTable::try_spawn`], wraps the `RustProcess` impl in a
 /// `Resource<T>` (so the GC drop hook fires on process exit), constructs a
-/// `RustProcessHost`, and returns both the canonical `ErlPid` and the host.
+/// `RustProcessHost`, and returns both the VM-owned pid and the host.
 ///
 /// # Process table registration
 ///
 /// `table.try_spawn()` inserts the process into the table with `Runnable` status,
-/// allocating a real `ErlPid` from the same counter used for BEAM processes.
+/// allocating a real pid from the same counter used for BEAM processes.
 /// The process identity (PID) is therefore globally valid: other processes can
-/// send messages to the returned `ErlPid` via `table.send()`, and those
+/// send messages to the returned pid via `table.send()`, and those
 /// messages will arrive in the host's mailbox.
 ///
 /// # OTP analogy
@@ -49,7 +49,7 @@ use crate::trait_def::RustProcess;
 /// let atom_table = Arc::new(AtomTable::new(64));
 /// let mut table = ProcessTable::new(Arc::clone(&atom_table));
 /// let (pid, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table)?;
-/// table.send(&pid, Term::from(42_i64));
+/// table.send(&pid.to_erly(), Term::from(42_i64));
 /// let replies = host.drive(&mut table);
 /// assert_eq!(replies, vec![Term::from(42_i64)]);
 /// # Ok::<(), dreamvm_process::SpawnLimitError>(())
@@ -93,7 +93,7 @@ pub fn spawn_rust_process<T: RustProcess>(
     impl_value: T,
     mut opts: SpawnOpts,
     table: &mut ProcessTable,
-) -> Result<(ErlPid, RustProcessHost<T>), SpawnLimitError> {
+) -> Result<(DreamPid, RustProcessHost<T>), SpawnLimitError> {
     opts.message_queue_data_off_heap = Some(true);
     let pending_messages = impl_value.pending_message_tracker();
     let pid = table.try_spawn(opts)?;

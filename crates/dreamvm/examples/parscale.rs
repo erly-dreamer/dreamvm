@@ -36,8 +36,12 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::Term;
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, Term, VmIdentityDomain};
+
+fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("placement only tracks pids owned by this VM")
+}
 
 /// A terminating CPU-bound countdown: `loop(N)` runs `N` iterations then returns.
 ///
@@ -107,17 +111,19 @@ fn countdown_module(
 /// Build `n` schedulers, clump `m` countdown workers (K iterations each) on
 /// scheduler 0, drive to completion on `n` OS threads, return wall-clock ms.
 fn run_scaling(n: usize, m: usize, k: i64, spawn_placement: bool) -> u128 {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_map = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
+    let resolver_domain = domain.clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &DreamPid| {
             *resolver_map
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -145,7 +151,10 @@ fn run_scaling(n: usize, m: usize, k: i64, spawn_placement: bool) -> u128 {
             },
             SpawnOpts::default(),
         );
-        placement.lock().expect("placement poisoned").insert(pid, 0);
+        placement
+            .lock()
+            .expect("placement poisoned")
+            .insert(local_pid_key(&pid, &domain), 0);
     }
 
     let completed = Arc::new(AtomicUsize::new(0));

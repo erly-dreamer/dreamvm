@@ -7,6 +7,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use std::sync::Arc;
@@ -25,7 +27,7 @@ use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, Term};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, NodeName, Port};
+use erly_symbols::{Atom, NodeName};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -46,9 +48,9 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 /// A `{via, Module, Name}` destination for the committed resolver fixture.
-fn via_dest(module: &str, target: &erly_symbols::Pid) -> NodeDest {
+fn via_dest(module: &str, target: &dreamvm_term::Pid) -> NodeDest {
     let name_term = OwnedTerm::from_raw(&Term::tuple(vec![
-        Term::pid(dreamvm_term::Pid::new(target.clone())),
+        Term::pid(target.clone()),
         Term::atom_indexed(AtomIndex::pack(atom("resolver_probe"), 0, 0)),
     ]));
     NodeDest::via(atom(module), name_term)
@@ -264,7 +266,7 @@ impl Request for CountedSumReq {
 #[test]
 fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<Sum>(&mut sched, atom("sum"), EtfTerm::Nil, rt.handle()).expect("spawn sum");
 
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
@@ -299,7 +301,7 @@ fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
 #[test]
 fn call_blocking_to_an_absent_name_returns_noproc_promptly() {
     let rt = runtime();
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let started = std::time::Instant::now();
 
@@ -329,7 +331,7 @@ fn call_blocking_to_an_absent_name_returns_noproc_promptly() {
 async fn multi_call_scatters_and_gathers_partial_results() {
     // The slow timeout is first in the input. Outcomes must still keep input
     // order while retaining distinct timeout, decode, and resolve errors.
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<Sum>(
         &mut sched,
         atom("sum_a"),
@@ -407,7 +409,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
 
 #[tokio::test]
 async fn multi_call_reports_a_stopped_vm() {
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let node = runtime_assembly::node_from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
@@ -434,7 +436,7 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
     // The thread-tier twin: same scatter/gather from a non-async thread while the
     // VM drives replies on the SchedulerRuntime thread.
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<Sum>(&mut sched, atom("msum"), EtfTerm::Nil, rt.handle()).expect("spawn");
     spawn_gen_server::<WrongReply>(&mut sched, atom("mwrong_reply"), EtfTerm::Nil, rt.handle())
         .expect("spawn wrong-reply server");
@@ -526,7 +528,7 @@ struct Ping {}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_reaches_a_gen_server_as_handle_info() {
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     // The gen_server drive task rides the test's own runtime; the scheduler runs
     // on the SchedulerRuntime thread.
     spawn_gen_server::<InfoCounter>(
@@ -560,7 +562,7 @@ async fn send_reaches_a_gen_server_as_handle_info() {
 #[test]
 fn send_blocking_reaches_a_gen_server_from_an_os_thread() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<InfoCounter>(&mut sched, atom("blocking_ic"), EtfTerm::Nil, rt.handle())
         .expect("spawn info counter");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
@@ -589,7 +591,7 @@ fn send_blocking_reaches_a_gen_server_from_an_os_thread() {
 async fn embedded_runtime_borrows_the_host_runtime() {
     // The `14-embedding.md` lent-runtime mode: the host owns the tokio runtime
     // and DREAM's scheduler thread + drive tasks land on it via a Handle.
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<Sum>(
         &mut sched,
         atom("sum_lent"),
@@ -623,7 +625,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
     // No pre-spawn, no separate runtime: boot the VM, then spawn the gen_server
     // OFF-VM through the Node (its drive task rides the VM's own runtime), and
     // call it -- the whole service lifecycle driven from outside the VM.
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let pid = vm
@@ -631,7 +633,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
         .spawn_service_blocking(registered_raw_service::<Sum>(atom("sum2")))
         .expect("spawn sum2 through the node");
     assert_eq!(
-        pid.pid().node().as_str(),
+        pid.pid().node_atom().as_str(),
         NODE,
         "the spawned pid is node-local"
     );
@@ -651,7 +653,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
 
 #[test]
 fn node_spawn_preserves_the_gen_server_init_reason() {
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let result = vm
@@ -667,7 +669,7 @@ fn node_spawn_preserves_the_gen_server_init_reason() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_stop_reply_survives_a_terminate_panic() {
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let service = vm
         .node()
@@ -697,9 +699,13 @@ async fn raw_stop_reply_survives_a_terminate_panic() {
 
 #[test]
 fn raw_service_collision_reports_a_registered_port_owner() {
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let name = atom("port_owned_service");
-    let port = Port::new(atom(NODE), 7, 0);
+    let port = sched
+        .process_table()
+        .identity_domain()
+        .mint_port(7)
+        .expect("mint local port fixture");
     sched
         .process_table_mut()
         .register_port(AtomIndex::pack(name.clone(), 0, 0), port.clone())
@@ -722,7 +728,7 @@ fn raw_service_collision_reports_a_registered_port_owner() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_and_blocking_service_spawns_report_the_same_collision() {
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let node = vm.node().clone();
     let name = atom("one_service_owner");
@@ -751,14 +757,14 @@ async fn async_and_blocking_service_spawns_report_the_same_collision() {
             SpawnError::AlreadyStarted {
                 name: conflicting,
                 existing: RegisteredNameOwner::Pid(pid),
-            } if conflicting == name && pid == *first.pid()
+            } if conflicting == name && pid == first.pid().clone()
         ));
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_resolves_a_via_dest_through_whereis_name() {
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let bytes = dreamvm_test_fixtures::fixture_bytes("fiber_via_registry");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse resolver fixture");
     let module: DreamModule =
@@ -806,7 +812,7 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
 
 #[tokio::test]
 async fn call_timeout_includes_the_ingress_wait() {
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let node = node_with_saturated_ingress(&sched);
 
     let outcome: Result<i64, CallError> = node
@@ -830,7 +836,7 @@ async fn call_timeout_includes_the_ingress_wait() {
 
 #[test]
 fn call_blocking_timeout_includes_the_ingress_wait() {
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let node = node_with_saturated_ingress(&sched);
 
     let outcome: Result<i64, CallError> = node.call_blocking(
@@ -849,7 +855,7 @@ fn call_blocking_timeout_includes_the_ingress_wait() {
 
 #[test]
 fn call_blocking_reports_vm_stop_while_waiting_for_ingress() {
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let node = node_with_saturated_ingress(&sched);
     let stopper = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -869,7 +875,7 @@ fn call_blocking_reports_vm_stop_while_waiting_for_ingress() {
 #[test]
 fn blocking_call_to_an_unresolved_global_dest_is_a_typed_resolve_error() {
     let rt = runtime();
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     // Blocking calls run the same resolver as async calls and retain its typed

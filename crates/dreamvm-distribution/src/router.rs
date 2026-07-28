@@ -6,10 +6,10 @@
 //!
 //! # Design
 //!
-//! `route_message` is a pure function: it takes the decoded message, the local
-//! process table, and the atom table, then applies the BEAM-faithful routing
-//! rules.  No I/O; no async.  The caller (`DistClient`) drives the connection
-//! loop and calls this function for each `DistEvent::Message`.
+//! The receive path has one boundary: decoded wire messages are classified
+//! against the receiving inbox's exact VM identity domain and become retained
+//! [`DistEvent`] values. The scheduler later applies those events to its local
+//! process table. No second router rewrites visible node or creation fields.
 
 use std::sync::Arc;
 
@@ -30,305 +30,135 @@ fn transfer_term(term: Term) -> OffHeapTerm {
 }
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::error::DistError;
-use crate::term_conv::etf_to_dream;
+use crate::term_conv::etf_to_dream_in_domain;
 
-// ---------------------------------------------------------------------------
-// Local-pid creation normalization
-// ---------------------------------------------------------------------------
-
-/// Normalize an inbound-from-dist local pid for process-table lookup,
-/// with real stale-incarnation detection.
+/// Enforce the OTP control opcodes whose source pid must belong to the
+/// distribution entry that carried the frame.
 ///
-/// DREAM's `PidGenerator` mints local pids with `creation = 0`.  When a peer
-/// node receives one of those pids (after `LocalNodeIdentity::resolve` has
-/// stamped the EPMD creation onto it) and later sends a message *back* to
-/// that pid, the `to` field in the SEND / SEND_SENDER control tuple carries
-/// the EPMD-assigned creation (e.g. `creation = 4`).  DREAM's process table
-/// stores the canonical key with `creation = 0`, so the HashMap lookup must
-/// strip the wire creation before consulting the table.
-///
-/// `local_creation` is the EPMD-assigned creation for the *current* node
-/// incarnation (from `LocalNodeIdentity::creation`).  Pass `0` when the node
-/// has not yet registered with EPMD (non-distributed VM, or client-only mode
-/// before the first `connect`).
-///
-/// # Return value
-///
-/// - `Some(stripped)` -- the pid is from the current (or pre-registration)
-///   incarnation; `stripped` has `creation = 0` and is safe to use as a
-///   process-table key.
-/// - `None` -- the pid carries a creation that does not match the current
-///   node incarnation.  The pid refers to a process on a *previous* (or
-///   future) restart of this node.  The caller must treat it as dead
-///   (drop the signal, or reply `noproc` for monitors).
-///
-/// # Stale-pid rules
-///
-/// | pid.creation() | local_creation | outcome |
-/// |---|---|---|
-/// | 0 | any | accept -- pre-EPMD or already-stripped pid |
-/// | N > 0 | 0 | accept -- node not yet EPMD-registered; cannot tell stale from live |
-/// | N > 0 | N (match) | accept -- current incarnation |
-/// | N > 0 | M != N | **reject** -- stale incarnation |
-///
-/// This mirrors OTP's `erts_this_node` comparison: a pid whose sysname
-/// matches the local node but whose creation differs from the live node's
-/// creation is treated as an *external* (stale) pid, never routed to an
-/// internal process slot.
-pub(crate) fn normalize_inbound_pid(pid: ErlPid, local_creation: u32) -> Option<ErlPid> {
-    let creation = pid.creation();
-
-    // creation=0: pre-EPMD / already-stripped; always accept.
-    if creation == 0 {
-        return Some(pid); // already has the canonical key form
+/// This is deliberately role-sensitive. Message senders, group leaders,
+/// spawn parents/group leaders, monitor-exit objects, and alternative-action
+/// senders are semantic identities and are not connection-bound by OTP.
+pub(crate) fn validate_peer_bound_control_source(
+    msg: &DistMessage,
+    peer_node: &erly_symbols::NodeName,
+) -> Result<(), DistError> {
+    let (opcode, source) = match msg {
+        DistMessage::Link { from, .. } => ("LINK", from),
+        DistMessage::UnlinkId { from, .. } => ("UNLINK_ID", from),
+        DistMessage::UnlinkIdAck { from, .. } => ("UNLINK_ID_ACK", from),
+        DistMessage::MonitorP { from, .. } => ("MONITOR_P", from),
+        DistMessage::DemonitorP { from, .. } => ("DEMONITOR_P", from),
+        DistMessage::Exit { from, .. } => ("EXIT", from),
+        DistMessage::PayloadExit { from, .. } => ("PAYLOAD_EXIT", from),
+        DistMessage::Exit2 { from, .. } => ("EXIT2", from),
+        DistMessage::PayloadExit2 { from, .. } => ("PAYLOAD_EXIT2", from),
+        _ => return Ok(()),
+    };
+    if source.node().as_str() == peer_node.as_str() {
+        return Ok(());
     }
-
-    // local_creation=0: node not yet registered with EPMD; accept any non-zero
-    // creation rather than treating everything as stale.
-    if local_creation == 0 {
-        return Some(ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0));
-    }
-
-    // Both non-zero: compare incarnations.
-    if creation == local_creation {
-        Some(ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0))
-    } else {
-        // Stale incarnation: previous or future node restart.
-        None
-    }
+    Err(DistError::PeerSourceMismatch {
+        opcode,
+        expected: peer_node.clone(),
+        actual: source.node().as_str().to_owned(),
+    })
 }
 
-/// Normalize an inbound-from-dist local pid without stale detection.
-///
-/// Strips the creation field unconditionally, regardless of whether the
-/// incoming creation matches the current node incarnation.  Use this only
-/// where the operation is idempotent with respect to stale pids, specifically
-/// removal / lookup paths where the worst case is a no-op:
-///
-/// - `UNLINK_ID` / `DEMONITOR_P` removals from `dist_links` / `dist_monitors`:
-///   stripping unconditionally is correct because a removal for a pid that was
-///   never recorded (stale) is a harmless no-op.
-/// - The legacy `route_message` path (still used as a fallback for message
-///   types not yet migrated to `collect_dist_events + apply_events_to_table`).
-/// - Tests that do not need to exercise stale detection.
-///
-/// All *insert* paths in the connection-level bookkeeping (`LINK`,
-/// `MONITOR_P`) and all signal-delivery paths (`collect_dist_events`) use
-/// [`normalize_inbound_pid`] instead.
-///
-/// See [`normalize_inbound_pid`] for the authoritative OTP reference.
-pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
-    ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
+fn classify_local_pid(
+    pid: ErlPid,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<Option<DreamPid>, DistError> {
+    let classified = domain.classify_pid(pid, None)?;
+    Ok(classified
+        .local_parts(domain)
+        .is_some()
+        .then_some(classified))
 }
 
-/// Normalize an inbound-from-dist local monitor/alias ref to the creation-0
-/// key shape `monitors_in` / `alias_table` are keyed under.
-///
-/// DREAM mints monitor / alias / `make_ref` refs creation-0 via `freshref`,
-/// and the lookup tables key on that exact `(node, creation = 0, ids)` shape.
-/// On the wire-send path `LocalNodeIdentity::resolve` stamps the EPMD creation
-/// onto a local ref; when a peer bounces that ref back in a DOP_DEMONITOR_P,
-/// DOP_ALIAS_SEND, or an ALTACT alias-exit, the inbound ref carries the EPMD
-/// creation. A lookup keyed on the wire ref then MISSES the creation-0 entry,
-/// the same failure the timer-ref analogue established for `make_ref`-keyed
-/// timers.
-///
-/// This is the ref analogue of [`normalize_inbound_pid`], with one disposition
-/// difference: a ref the demonitor/alias path cannot resolve is a *harmless
-/// no-op* (the lookup misses and nothing is removed / delivered), not a dropped
-/// signal. So a stale-incarnation or foreign-node ref is returned **unchanged**
-/// rather than mapped to `None`: it still will not match a live entry, which is
-/// exactly OTP's behaviour (an external ref never keys an internal monitor).
-///
-/// # Rules (`creation` is the inbound ref's creation)
-///
-/// - A ref naming another node stays external, including its creation. Remote
-///   monitor refs must distinguish node incarnations.
-/// - A creation-zero local ref is already canonical.
-/// - A stamped local ref is re-minted with creation zero when it matches the
-///   current incarnation, or while the node is not registered yet.
-/// - A local ref from another creation stays unchanged so lookup misses.
-pub(crate) fn normalize_inbound_ref(
-    ref_: ErlRef,
-    local_node: Option<&ErlAtom>,
-    local_creation: u32,
-) -> ErlRef {
-    // A monitor ref sent by another node belongs to that node. Keep its
-    // creation: stripping it would alias two incarnations of the remote node.
-    if local_node.is_some_and(|node| node != ref_.node()) {
-        return ref_;
+fn admitted_local_ref(
+    reference: ErlRef,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<DreamRef, DistError> {
+    let display = reference.to_string();
+    let classified = domain.classify_ref(reference, None)?;
+    if classified.local_parts(domain).is_none() {
+        return Err(DistError::NonLocalControlIdentity {
+            kind: "reference",
+            value: display,
+        });
     }
-
-    let creation = ref_.creation();
-
-    // creation=0: already the canonical key shape.
-    if creation == 0 {
-        return ref_;
-    }
-
-    // A stamped creation that does not match the current incarnation (and the
-    // node IS registered) is a stale/foreign ref: leave it so the lookup misses.
-    // `local_creation == 0` means the node is not yet EPMD-registered, so any
-    // stamped ref is treated as live (cannot distinguish stale from current).
-    if local_creation != 0 && creation != local_creation {
-        return ref_;
-    }
-
-    // Wire round-trip shape: strip the stamped creation back to the creation-0
-    // key the entry was registered under. `Ref::new` only errors on an
-    // out-of-range id-word count, which `ref_` already satisfies; fall back to
-    // the original on the impossible error rather than panicking on the route
-    // path (a lookup miss is the worst case).
-    ErlRef::new(ref_.node().clone(), 0, ref_.ids()).unwrap_or(ref_)
+    Ok(classified)
 }
 
-/// Strip a ref's creation unconditionally, for the legacy `route_message`
-/// path which has no `local_creation` to compare against.
-///
-/// The ref analogue of [`strip_creation`]: used only on demonitor / alias
-/// *removal* and *lookup* sites where a ref that does not match a live entry is
-/// a harmless no-op. The live daemon path ([`collect_dist_events`]) uses
-/// [`normalize_inbound_ref`] with real stale-incarnation detection instead.
-fn strip_ref_creation(ref_: &ErlRef) -> ErlRef {
-    ErlRef::new(ref_.node().clone(), 0, ref_.ids()).unwrap_or_else(|_| ref_.clone())
-}
-
-/// Whether an inbound pid/port/ref identified by `(node, creation)` is a
-/// THIS-NODE term that round-tripped through a peer and should have its creation
-/// stripped back to the canonical `0` key shape.
-///
-/// Node-aware (unlike the creation-only envelope normalizers, which only ever
-/// see this-node identity in the `to`/`ref_`/`alias` slot): a payload can carry
-/// a peer's pid whose creation *coincidentally* equals our own incarnation's
-/// (EPMD creations are not globally unique), so the node atom is the load-bearing
-/// discriminator. Strip iff the node atom matches ours AND the creation is the
-/// live one (or already `0`, or we are not yet registered). A foreign node is
-/// never stripped -- its creation is real identity (the task's invariant).
-fn is_this_node_roundtrip(
-    node: &ErlAtom,
-    creation: u32,
-    local_node: &ErlAtom,
-    local_creation: u32,
-) -> bool {
-    if node != local_node {
-        return false;
+fn admitted_external_pid(
+    pid: ErlPid,
+    domain: &dreamvm_term::VmIdentityDomain,
+    kind: &'static str,
+) -> Result<DreamPid, DistError> {
+    let display = pid.to_string();
+    let classified = domain.classify_pid(pid, None)?;
+    if classified.local_parts(domain).is_some() {
+        return Err(DistError::UnexpectedLocalControlIdentity {
+            kind,
+            value: display,
+        });
     }
-    // Our-node term: creation 0 is already canonical; a live-creation round-trip
-    // strips; an unregistered node (local_creation 0) has no live creation so any
-    // value is treated as ours. A non-matching non-zero creation on our own node
-    // atom is a stale incarnation -- left so the (correctly missing) lookup fails.
-    creation == 0 || local_creation == 0 || creation == local_creation
+    Ok(classified)
 }
 
-/// Walk an inbound message payload and normalize every THIS-NODE pid / port /
-/// ref's creation back to `0` -- the symmetric inverse of the outbound
-/// [`LocalNodeIdentity::resolve`](crate::local_identity::LocalNodeIdentity::resolve),
-/// which stamps the live EPMD creation onto every local term during the
-/// `dream->etf` walk.
-///
-/// # Why this exists
-///
-/// The envelope identity fields (`to` / `from` / `alias` / `ref_`) are
-/// normalized at each [`collect_dist_events`] arm. But a this-node pid / port /
-/// ref nested *inside* the message payload (e.g. `{kill_child, ChildPid}`, a
-/// captured `self()` in a closure, a reply pid in a tuple) also comes back from
-/// a real peer bearing the live creation the outbound encoder stamped. Without
-/// this inverse the receiver decodes a this-node pid with creation `N`; a
-/// later `Pid ! Msg` / monitor / link against it then misses the creation-0
-/// process-table key, silently dropping the operation. This was invisible
-/// DREAM<->DREAM (both tolerate creation `0` on the wire) and surfaced only
-/// against a real C BEAM peer, which echoes DREAM's live creation back.
-///
-/// The container set walked here mirrors `LocalNodeIdentity::resolve` exactly
-/// (tuple / list / map / fun env / native-record), so the two are true
-/// inverses: whatever the outbound walk stamps, this strips. Foreign-node and
-/// stale-incarnation identities are preserved -- real identity (see
-/// [`is_this_node_roundtrip`]).
-fn normalize_inbound_payload(
-    mut term: erly_etf::Term,
-    local_node: &ErlAtom,
-    local_creation: u32,
-) -> erly_etf::Term {
-    use erly_etf::Term as EtfTerm;
-    let recur = |t| normalize_inbound_payload(t, local_node, local_creation);
-    match &mut term {
-        EtfTerm::Pid(p)
-            if is_this_node_roundtrip(p.node(), p.creation(), local_node, local_creation) =>
-        {
-            *p = ErlPid::new(p.node().clone(), p.id(), p.serial(), 0);
-        }
-        EtfTerm::Port(p)
-            if is_this_node_roundtrip(p.node(), p.creation(), local_node, local_creation) =>
-        {
-            *p = ErlPort::new(p.node().clone(), p.id(), 0);
-        }
-        EtfTerm::Reference(r)
-            if is_this_node_roundtrip(r.node(), r.creation(), local_node, local_creation) =>
-        {
-            if let Ok(stripped) = ErlRef::new(r.node().clone(), 0, r.ids()) {
-                *r = stripped;
-            }
-        }
-        EtfTerm::Tuple(elems) => {
-            *elems = std::mem::take(elems).into_iter().map(recur).collect();
-        }
-        EtfTerm::List { elements, tail } => {
-            *elements = std::mem::take(elements).into_iter().map(recur).collect();
-            let tail_term = std::mem::replace(tail.as_mut(), EtfTerm::Nil);
-            **tail = recur(tail_term);
-        }
-        EtfTerm::Map(pairs) => {
-            *pairs = std::mem::take(pairs)
-                .into_iter()
-                .map(|(k, v)| (recur(k), recur(v)))
-                .collect();
-        }
-        EtfTerm::NewFun(f) => {
-            if is_this_node_roundtrip(f.pid.node(), f.pid.creation(), local_node, local_creation) {
-                f.pid = ErlPid::new(f.pid.node().clone(), f.pid.id(), f.pid.serial(), 0);
-            }
-            f.free_vars = std::mem::take(&mut f.free_vars)
-                .into_iter()
-                .map(recur)
-                .collect();
-        }
-        EtfTerm::NativeRecord(r) => {
-            r.fields = std::mem::take(&mut r.fields)
-                .into_iter()
-                .map(|(name, value)| (name, recur(value)))
-                .collect();
-        }
-        _ => {}
+fn admitted_external_ref(
+    reference: ErlRef,
+    domain: &dreamvm_term::VmIdentityDomain,
+    kind: &'static str,
+) -> Result<DreamRef, DistError> {
+    let display = reference.to_string();
+    let classified = domain.classify_ref(reference, None)?;
+    if classified.local_parts(domain).is_some() {
+        return Err(DistError::UnexpectedLocalControlIdentity {
+            kind,
+            value: display,
+        });
     }
-    term
+    Ok(classified)
 }
 
-/// Decode an inbound peer payload to a DREAM term, first normalizing every
-/// this-node pid / port / ref's creation back to `0` (see
-/// [`normalize_inbound_payload`]) when the local node identity is known. The
-/// payload-carrying counterpart to the envelope normalizers; the single choke
-/// point every `collect_dist_events` message/payload decode routes through so a
-/// nested this-node identity is restored to its table-key shape before the
-/// scheduler ever looks it up.
+/// Decode a peer payload directly into the receiving VM's identity domain.
 ///
-/// `local_node` is `None` only for a non-distributed VM / unit-test caller with
-/// no registered identity; the nested normalization is then a no-op (there is no
-/// "this node" to match), and decoding proceeds verbatim.
+/// Exact-current pids, ports, and refs become Internal identities. Foreign or
+/// stale-incarnation identities remain External. This domain-aware decode is
+/// the single payload choke point; no visible-field rewrite may manufacture
+/// local authority.
 fn decode_inbound_payload(
     payload: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
-    local_node: Option<&ErlAtom>,
-    local_creation: u32,
+    domain: &dreamvm_term::VmIdentityDomain,
 ) -> Result<Option<Term>, DistError> {
-    match local_node {
-        Some(node) => etf_to_dream_checked(
-            &normalize_inbound_payload(payload.clone(), node, local_creation),
-            atom_table,
-        ),
-        None => etf_to_dream_checked(payload, atom_table),
+    etf_to_dream_checked(payload, atom_table, domain)
+}
+
+fn decode_optional_trace_token(
+    token: Option<&erly_etf::Term>,
+    atom_table: &Arc<AtomTable>,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<Option<Term>, DistError> {
+    token
+        .map(|term| etf_to_dream_in_domain(term, atom_table, domain))
+        .transpose()
+}
+
+fn decode_exit_reason(
+    reason: &erly_etf::Term,
+    atom_table: &Arc<AtomTable>,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<Term, DistError> {
+    match etf_to_dream_in_domain(reason, atom_table, domain) {
+        Ok(reason) => Ok(reason),
+        Err(error @ DistError::AtomCapExceeded { .. })
+        | Err(error @ DistError::IdentityClassification(_)) => Err(error),
+        Err(_) => Ok(malformed_exit_reason_dream_term(atom_table)),
     }
 }
 
@@ -564,10 +394,12 @@ fn summarize_global_arg(t: &erly_etf::Term) -> String {
 fn etf_to_dream_checked(
     etf: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
+    domain: &dreamvm_term::VmIdentityDomain,
 ) -> Result<Option<dreamvm_term::Term>, DistError> {
-    match etf_to_dream(etf, atom_table) {
+    match etf_to_dream_in_domain(etf, atom_table, domain) {
         Ok(term) => Ok(Some(term)),
         Err(DistError::AtomCapExceeded { .. }) => Err(DistError::AtomCapExceeded { cap: 0 }),
+        Err(error @ DistError::IdentityClassification(_)) => Err(error),
         Err(_) => Ok(None), // benign error: unsupported shape, etc.
     }
 }
@@ -575,21 +407,18 @@ fn etf_to_dream_checked(
 /// Push one decoded distribution message onto a [`DistInboxSender`] as a
 /// [`DistEvent`], without touching `ProcessTable`.
 ///
-/// All ETF-to-DREAM term conversion and pid normalization happen here; the
+/// All ETF-to-DREAM term conversion and identity classification happen here; the
 /// scheduler receives ready-to-apply values via the inbox and performs all
 /// `ProcessTable` mutations itself at slot entry.
 ///
 /// # Stale-pid detection
 ///
-/// `local_creation` is the EPMD-assigned creation for the current node
-/// incarnation (from `LocalNodeIdentity`).  Pass `0` for a non-distributed
-/// VM or when the node has not yet registered.  For each locally-destined
-/// pid field (`to` on SEND/EXIT/LINK/UNLINK/MONITOR_P/MONITOR_P_EXIT),
-/// `normalize_inbound_pid(to, local_creation)` is called:
+/// For each locally-destined pid field (`to` on
+/// SEND/EXIT/LINK/UNLINK/MONITOR_P/MONITOR_P_EXIT), the receiving inbox's
+/// identity domain classifies the exact wire value:
 ///
-/// - `Some(stripped)`: valid pid for the current incarnation; `stripped` has
-///   `creation = 0`, safe for process-table lookup.
-/// - `None`: stale pid from a previous node incarnation.  Most event types
+/// - exact-current values retain VM-local provenance;
+/// - stale or foreign values remain external. Most event types
 ///   are silently dropped (mirrors OTP's silent drop for a send to an old
 ///   pid: the process does not exist in this incarnation).  `MONITOR_P` with
 ///   a stale pid is forwarded to the apply path, which synthesises the
@@ -648,10 +477,9 @@ pub fn collect_dist_events(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
     inbox: &DistInboxSender,
-    local_node: Option<&ErlAtom>,
-    local_creation: u32,
+    peer_node: &erly_symbols::NodeName,
 ) -> Result<bool, DistError> {
-    collect_dist_events_for_recipient(msg, atom_table, inbox, local_node, local_creation, None)
+    collect_dist_events_for_recipient(msg, atom_table, inbox, peer_node, None)
 }
 
 /// Collect one wire message while preserving a connection-classified monitor
@@ -666,14 +494,11 @@ pub fn collect_dist_events_for_recipient(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
     inbox: &DistInboxSender,
-    local_node: Option<&ErlAtom>,
-    local_creation: u32,
-    monitor_route: Option<(ErlRef, DistMonitorRecipient)>,
+    peer_node: &erly_symbols::NodeName,
+    monitor_route: Option<(DreamRef, DistMonitorRecipient)>,
 ) -> Result<bool, DistError> {
-    // `DistEvent` pids/refs use `dreamvm_term` wrappers (ADR 0004); `DistMessage`
-    // uses `erly_symbols` types directly. `.into()` converts via the From impls
-    // in `dreamvm_term::identity`. `normalize_inbound_pid` checks the creation
-    // and strips it for the `DistEvent` field.
+    validate_peer_bound_control_source(msg, peer_node)?;
+    let identity_domain = inbox.identity_domain();
     match msg {
         // -------------------------------------------------------------------
         // SEND -- deliver a message to a local pid by pid.
@@ -693,16 +518,15 @@ pub fn collect_dist_events_for_recipient(
             trace_token,
         } => {
             trace_pg_payload(message, "SEND", to.node().as_str(), to.id());
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
-            match decode_inbound_payload(message, atom_table, local_node, local_creation)? {
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
+            match decode_inbound_payload(message, atom_table, identity_domain)? {
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
-                        to: normalized_to.into(),
+                        to: normalized_to,
                         msg: transfer_term(dream_msg),
                         trace_token: token_term.map(transfer_term),
                     });
@@ -728,16 +552,15 @@ pub fn collect_dist_events_for_recipient(
             ..
         } => {
             trace_pg_payload(message, "SEND_SENDER", to.node().as_str(), to.id());
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
-            match decode_inbound_payload(message, atom_table, local_node, local_creation)? {
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
+            match decode_inbound_payload(message, atom_table, identity_domain)? {
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
-                        to: normalized_to.into(),
+                        to: normalized_to,
                         msg: transfer_term(dream_msg),
                         trace_token: token_term.map(transfer_term),
                     });
@@ -783,10 +606,9 @@ pub fn collect_dist_events_for_recipient(
             //
             // OTP reference: `dist.c case DOP_REG_SEND_TT` (op 16):
             // `token = tuple[5]`, then passed to `erts_queue_dist_message`.
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
-            match decode_inbound_payload(message, atom_table, local_node, local_creation) {
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
+            match decode_inbound_payload(message, atom_table, identity_domain) {
                 Ok(Some(dream_msg)) => {
                     inbox.push(DistEvent::RegSend {
                         to_name: to_name.as_str().to_owned(),
@@ -797,7 +619,10 @@ pub fn collect_dist_events_for_recipient(
                 }
                 Ok(None) => Ok(false),
                 Err(e) => {
-                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                    if matches!(
+                        e,
+                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
+                    ) {
                         return Err(e);
                     }
                     Ok(false)
@@ -825,20 +650,18 @@ pub fn collect_dist_events_for_recipient(
             reason,
             trace_token,
         } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let reason_term = etf_to_dream(reason, atom_table)
-                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            let reason_term = decode_exit_reason(reason, atom_table, identity_domain)?;
             // Convert the raw ETF token to a DREAM Term. A decode failure
             // is silently dropped (the exit signal is delivered without a
             // token), matching OTP's resilience policy for dist messages.
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
             inbox.push(DistEvent::Exit {
-                to: normalized_to.into(),
-                from: from.clone().into(),
+                to: normalized_to,
+                from: DreamPid::external(from.clone()),
                 reason: transfer_term(reason_term),
                 link_exit: true,
                 trace_token: token_term.map(transfer_term),
@@ -858,17 +681,15 @@ pub fn collect_dist_events_for_recipient(
             reason,
             trace_token,
         } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let reason_term = etf_to_dream(reason, atom_table)
-                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
+            let reason_term = decode_exit_reason(reason, atom_table, identity_domain)?;
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
             inbox.push(DistEvent::Exit {
-                to: normalized_to.into(),
-                from: from.clone().into(),
+                to: normalized_to,
+                from: DreamPid::external(from.clone()),
                 reason: transfer_term(reason_term),
                 link_exit: false,
                 trace_token: token_term.map(transfer_term),
@@ -886,17 +707,15 @@ pub fn collect_dist_events_for_recipient(
             reason,
             trace_token,
         } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let reason_term = etf_to_dream(reason, atom_table)
-                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
+            let reason_term = decode_exit_reason(reason, atom_table, identity_domain)?;
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
             inbox.push(DistEvent::Exit {
-                to: normalized_to.into(),
-                from: from.clone().into(),
+                to: normalized_to,
+                from: DreamPid::external(from.clone()),
                 reason: transfer_term(reason_term),
                 link_exit: true,
                 trace_token: token_term.map(transfer_term),
@@ -910,17 +729,15 @@ pub fn collect_dist_events_for_recipient(
             reason,
             trace_token,
         } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
-            let reason_term = etf_to_dream(reason, atom_table)
-                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
+            let reason_term = decode_exit_reason(reason, atom_table, identity_domain)?;
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
             inbox.push(DistEvent::Exit {
-                to: normalized_to.into(),
-                from: from.clone().into(),
+                to: normalized_to,
+                from: DreamPid::external(from.clone()),
                 reason: transfer_term(reason_term),
                 link_exit: false,
                 trace_token: token_term.map(transfer_term),
@@ -932,12 +749,22 @@ pub fn collect_dist_events_for_recipient(
         // LINK -- remote process establishes a link to a local one.
         // -------------------------------------------------------------------
         DistMessage::Link { from, to } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return Ok(false); // stale pid: drop silently
-            };
+            // OTP replies with EXIT noproc when the pid names this node but
+            // an old incarnation. Retain that stale target as External so
+            // the apply path cannot address a recycled resident process and
+            // can queue the reply on the connection that carried this LINK.
+            let normalized_to = identity_domain.classify_pid(to.clone(), None)?;
+            if normalized_to.local_parts(identity_domain).is_none()
+                && identity_domain.wire_identity().atom() != to.node()
+            {
+                return Err(DistError::NonLocalControlIdentity {
+                    kind: "link target pid",
+                    value: to.to_string(),
+                });
+            }
             inbox.push(DistEvent::Link {
-                to: normalized_to.into(),
-                from: from.clone().into(),
+                to: normalized_to,
+                from: DreamPid::external(from.clone()),
             });
             Ok(true)
         }
@@ -949,15 +776,24 @@ pub fn collect_dist_events_for_recipient(
         // -------------------------------------------------------------------
         DistMessage::MonitorP { from, to, ref_ } => match to {
             MonitorTarget::Pid(target_pid) => {
-                // Stale pids are forwarded with creation=0 so the apply path
-                // synthesises the correct `noproc` reply. Dropping here would
-                // leave the remote watcher's monitor/2 call hanging forever.
-                let normalized_to = normalize_inbound_pid(target_pid.clone(), local_creation)
-                    .unwrap_or_else(|| strip_creation(target_pid.clone()));
+                // A stale pid for this node must still receive the required
+                // `noproc` reply, but it remains External so it cannot address a
+                // recycled current process. A pid for another node is malformed
+                // on this connection and fails closed.
+                let admitted_to = identity_domain.classify_pid(target_pid.clone(), None)?;
+                if admitted_to.local_parts(identity_domain).is_none()
+                    && identity_domain.wire_identity().atom() != target_pid.node()
+                {
+                    return Err(DistError::NonLocalControlIdentity {
+                        kind: "monitor target pid",
+                        value: target_pid.to_string(),
+                    });
+                }
                 inbox.push(DistEvent::MonitorP {
-                    to: normalized_to.into(),
-                    ref_: ref_.clone().into(),
-                    by: from.clone().into(),
+                    peer_node: peer_node.clone(),
+                    to: admitted_to,
+                    ref_: DreamRef::external(ref_.clone()),
+                    by: DreamPid::external(from.clone()),
                 });
                 Ok(true)
             }
@@ -969,9 +805,10 @@ pub fn collect_dist_events_for_recipient(
                 // resolves the atom; if undefined or a port, the noproc
                 // reply is sent immediately.
                 inbox.push(DistEvent::MonitorPName {
+                    peer_node: peer_node.clone(),
                     name: name.as_str().to_owned(),
-                    ref_: ref_.clone().into(),
-                    by: from.clone().into(),
+                    ref_: DreamRef::external(ref_.clone()),
+                    by: DreamPid::external(from.clone()),
                 });
                 Ok(true)
             }
@@ -982,16 +819,24 @@ pub fn collect_dist_events_for_recipient(
         // -------------------------------------------------------------------
         DistMessage::DemonitorP { to, ref_, .. } => match to {
             MonitorTarget::Pid(watched) => {
-                // Use strip_creation here: a stale DEMONITOR_P for a pid we
-                // no longer own is a no-op at apply time (the process is not
-                // found), which is correct. Rejecting it here would leave a
-                // stale monitors_in entry on the apply side if the process
-                // happened to be re-spawned with the same id+serial.
+                let Some(normalized_to) = classify_local_pid(watched.clone(), identity_domain)?
+                else {
+                    // A stale demonitor for this node is a no-op. Crucially, do
+                    // not let it bind a recycled current process.
+                    if identity_domain.wire_identity().atom() == watched.node() {
+                        return Ok(false);
+                    }
+                    return Err(DistError::NonLocalControlIdentity {
+                        kind: "demonitor target pid",
+                        value: watched.to_string(),
+                    });
+                };
                 inbox.push(DistEvent::DemonitorP {
-                    to: strip_creation(watched.clone()).into(),
-                    // Normalize the wire ref to the creation-0 `monitors_in` key
-                    // shape; a bounced-back monitor ref carries the EPMD creation.
-                    ref_: normalize_inbound_ref(ref_.clone(), local_node, local_creation).into(),
+                    to: normalized_to,
+                    // The peer minted this ref when it established MONITOR_P.
+                    // Preserve that external provenance: visible equality with
+                    // one of this VM's refs must never confer local authority.
+                    ref_: DreamRef::external(ref_.clone()),
                 });
                 Ok(true)
             }
@@ -1002,8 +847,11 @@ pub fn collect_dist_events_for_recipient(
                 // OTP: dist.c:2440-2456 -- `is_atom(watched)` looks up the
                 // name-keyed monitor by ref and deletes it.
                 inbox.push(DistEvent::DemonitorPName {
+                    peer_node: peer_node.clone(),
                     name: name.as_str().to_owned(),
-                    ref_: normalize_inbound_ref(ref_.clone(), local_node, local_creation).into(),
+                    // As above, this is the remote initiator's ref, not a
+                    // locally minted ref bounced back by the peer.
+                    ref_: DreamRef::external(ref_.clone()),
                 });
                 Ok(true)
             }
@@ -1019,33 +867,32 @@ pub fn collect_dist_events_for_recipient(
             reason,
         } => {
             let from = match from {
-                MonitorTarget::Pid(p) => DistMonitorObject::Pid(p.clone().into()),
+                MonitorTarget::Pid(p) => DistMonitorObject::Pid(admitted_external_pid(
+                    p.clone(),
+                    identity_domain,
+                    "MONITOR_P_EXIT watched pid",
+                )?),
                 MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
             };
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: watcher is on a previous incarnation, drop
             };
-            match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
+            match decode_inbound_payload(reason, atom_table, identity_domain) {
                 Ok(Some(reason_term)) => {
+                    let recipient = match monitor_route.as_ref() {
+                        Some((_, recipient)) => recipient.clone(),
+                        None => DistMonitorRecipient::Process(normalized_to),
+                    };
+                    let admitted_ref = match monitor_route.as_ref() {
+                        Some((retained_ref, _)) => retained_ref.clone(),
+                        None => admitted_local_ref(ref_.clone(), identity_domain)?,
+                    };
                     inbox.push(DistEvent::MonitorPExit {
-                        recipient: monitor_route
-                            .as_ref()
-                            .map(|(_, recipient)| recipient.clone())
-                            .unwrap_or_else(|| DistMonitorRecipient::Process(normalized_to.into())),
-                        // The monitor ref is DREAM's own (this-node): stamped to
-                        // the live creation on the outbound `MONITOR_P` and echoed
-                        // back here by the peer. Strip it to the creation-0
-                        // `monitors_out` key shape so the watcher's `Signal::Down`
-                        // matches the ref it holds from `monitor/2`. Without this
-                        // the inbound cross-node DOWN misses and is silently
-                        // dropped -- the demonitor divergence this fix closes.
-                        ref_: monitor_route
-                            .as_ref()
-                            .map(|(canonical_ref, _)| canonical_ref.clone())
-                            .unwrap_or_else(|| {
-                                normalize_inbound_ref(ref_.clone(), local_node, local_creation)
-                            })
-                            .into(),
+                        recipient,
+                        // The connection table retained the original local
+                        // capability; otherwise the exact echoed wire ref was
+                        // classified once against the receiving domain.
+                        ref_: admitted_ref,
                         from,
                         reason: transfer_term(reason_term),
                     });
@@ -1053,7 +900,10 @@ pub fn collect_dist_events_for_recipient(
                 }
                 Ok(None) => Ok(false),
                 Err(e) => {
-                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                    if matches!(
+                        e,
+                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
+                    ) {
                         return Err(e);
                     }
                     Ok(false)
@@ -1071,33 +921,31 @@ pub fn collect_dist_events_for_recipient(
             reason,
         } => {
             let from = match from {
-                MonitorTarget::Pid(p) => DistMonitorObject::Pid(p.clone().into()),
+                MonitorTarget::Pid(p) => DistMonitorObject::Pid(admitted_external_pid(
+                    p.clone(),
+                    identity_domain,
+                    "PAYLOAD_MONITOR_P_EXIT watched pid",
+                )?),
                 MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
             };
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: watcher is on a previous incarnation, drop
             };
-            match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
+            match decode_inbound_payload(reason, atom_table, identity_domain) {
                 Ok(Some(reason_term)) => {
+                    let recipient = match monitor_route.as_ref() {
+                        Some((_, recipient)) => recipient.clone(),
+                        None => DistMonitorRecipient::Process(normalized_to),
+                    };
+                    let admitted_ref = match monitor_route.as_ref() {
+                        Some((retained_ref, _)) => retained_ref.clone(),
+                        None => admitted_local_ref(ref_.clone(), identity_domain)?,
+                    };
                     inbox.push(DistEvent::MonitorPExit {
-                        recipient: monitor_route
-                            .as_ref()
-                            .map(|(_, recipient)| recipient.clone())
-                            .unwrap_or_else(|| DistMonitorRecipient::Process(normalized_to.into())),
-                        // The monitor ref is DREAM's own (this-node): stamped to
-                        // the live creation on the outbound `MONITOR_P` and echoed
-                        // back here by the peer. Strip it to the creation-0
-                        // `monitors_out` key shape so the watcher's `Signal::Down`
-                        // matches the ref it holds from `monitor/2`. Without this
-                        // the inbound cross-node DOWN misses and is silently
-                        // dropped -- the demonitor divergence this fix closes.
-                        ref_: monitor_route
-                            .as_ref()
-                            .map(|(canonical_ref, _)| canonical_ref.clone())
-                            .unwrap_or_else(|| {
-                                normalize_inbound_ref(ref_.clone(), local_node, local_creation)
-                            })
-                            .into(),
+                        recipient,
+                        // Retained/classified exactly as in the legacy payload
+                        // variant above.
+                        ref_: admitted_ref,
                         from,
                         reason: transfer_term(reason_term),
                     });
@@ -1105,7 +953,10 @@ pub fn collect_dist_events_for_recipient(
                 }
                 Ok(None) => Ok(false),
                 Err(e) => {
-                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                    if matches!(
+                        e,
+                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
+                    ) {
                         return Err(e);
                     }
                     Ok(false)
@@ -1117,12 +968,12 @@ pub fn collect_dist_events_for_recipient(
         // UNLINK_ID -- OTP-23 unlink protocol.
         // -------------------------------------------------------------------
         DistMessage::UnlinkId { id, from, to } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
             inbox.push(DistEvent::Unlink {
-                to: normalized_to.into(),
-                from: from.clone().into(),
+                to: normalized_to,
+                from: DreamPid::external(from.clone()),
                 id: *id,
             });
             Ok(true)
@@ -1137,12 +988,12 @@ pub fn collect_dist_events_for_recipient(
         // -> initiator removal at `erl_proc_sig_queue.c:6752`.
         // -------------------------------------------------------------------
         DistMessage::UnlinkIdAck { id, from, to } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
             inbox.push(DistEvent::UnlinkAck {
-                to: normalized_to.into(),
-                from: from.clone().into(),
+                to: normalized_to,
+                from: DreamPid::external(from.clone()),
                 id: *id,
             });
             Ok(true)
@@ -1156,12 +1007,16 @@ pub fn collect_dist_events_for_recipient(
         // `to = tuple[3]` is the member process.
         // -------------------------------------------------------------------
         DistMessage::GroupLeader { from, to } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
             inbox.push(DistEvent::SetGroupLeader {
-                to: normalized_to.into(),
-                leader: from.clone().into(),
+                to: normalized_to,
+                // The leader field is a semantic pid, not a declaration that
+                // the identity belongs to the sending peer. OTP forwards a
+                // process's group leader verbatim, so a remote request can
+                // legitimately point back into this receiving VM.
+                leader: identity_domain.classify_pid(from.clone(), None)?,
             });
             Ok(true)
         }
@@ -1178,13 +1033,12 @@ pub fn collect_dist_events_for_recipient(
         // OTP citation: `dist.c:2555-2576` (receive handler).
         // -------------------------------------------------------------------
         DistMessage::AliasSend { alias, message, .. } => {
-            match decode_inbound_payload(message, atom_table, local_node, local_creation) {
+            match decode_inbound_payload(message, atom_table, identity_domain) {
                 Ok(Some(dream_msg)) => {
                     inbox.push(DistEvent::AliasSend {
                         // Normalize the wire alias ref to the creation-0 key the
                         // alias was registered under in `alias_table`.
-                        alias: normalize_inbound_ref(alias.clone(), local_node, local_creation)
-                            .into(),
+                        alias: admitted_local_ref(alias.clone(), identity_domain)?,
                         msg: transfer_term(dream_msg),
                         // Legacy DOP_ALIAS_SEND (op 33/34) has no priority form on
                         // the wire: always ordinary. A priority alias-send arrives
@@ -1195,7 +1049,10 @@ pub fn collect_dist_events_for_recipient(
                 }
                 Ok(None) => Ok(false),
                 Err(e) => {
-                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                    if matches!(
+                        e,
+                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
+                    ) {
                         return Err(e);
                     }
                     Ok(false)
@@ -1223,23 +1080,28 @@ pub fn collect_dist_events_for_recipient(
             options,
             ..
         } => {
-            // Convert the ETF arg list to a DREAM Term, normalizing every
-            // this-node pid / port / ref nested in the args back to creation 0
-            // (the same decode-boundary treatment SEND / REG_SEND payloads get).
-            // A this-node pid the caller round-tripped through this node -- e.g.
-            // `erpc:call(N, M, F, [SelfPidThatCameFromN])` -- arrives here bearing
-            // the live EPMD creation the outbound encoder stamped; without this
-            // the spawned worker's later `Pid ! Msg` / link / monitor against it
-            // would miss the creation-0 process-table key and silently drop. See
-            // `normalize_inbound_payload` (the RegSend/rex path shares this).
-            match decode_inbound_payload(arg_list, atom_table, local_node, local_creation) {
+            let request_id = admitted_external_ref(
+                request_id.clone(),
+                identity_domain,
+                "SPAWN_REQUEST request id",
+            )?;
+            let from =
+                admitted_external_pid(from.clone(), identity_domain, "SPAWN_REQUEST parent pid")?;
+            // Decode the ETF arg list under the inbox's VM identity domain.
+            // Exact-current identities become provenance-bearing local
+            // wrappers; stale and foreign identities remain external.
+            match decode_inbound_payload(arg_list, atom_table, identity_domain) {
                 Ok(Some(args_term)) => {
                     let link = options.iter().any(|o| matches!(o, SpawnOption::Link));
                     let monitor = options.iter().any(|o| matches!(o, SpawnOption::Monitor));
                     inbox.push(DistEvent::SpawnRequest {
-                        request_id: request_id.clone().into(),
-                        from: from.clone().into(),
-                        group_leader: group_leader.clone().into(),
+                        peer_node: peer_node.clone(),
+                        request_id,
+                        from,
+                        // Like DOP_GROUP_LEADER's leader field, the spawn
+                        // group leader is forwarded verbatim by the sender and
+                        // may identify a process in the receiving VM.
+                        group_leader: identity_domain.classify_pid(group_leader.clone(), None)?,
                         module: module.as_str().to_owned(),
                         function: function.as_str().to_owned(),
                         arity: *arity,
@@ -1251,7 +1113,10 @@ pub fn collect_dist_events_for_recipient(
                 }
                 Ok(None) => Ok(false),
                 Err(e) => {
-                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                    if matches!(
+                        e,
+                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
+                    ) {
                         return Err(e);
                     }
                     Ok(false)
@@ -1273,23 +1138,23 @@ pub fn collect_dist_events_for_recipient(
             flags,
             ..
         } => {
-            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+            let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(false); // stale pid: drop silently
             };
             let link = flags.link_setup;
             let monitor = flags.monitor_setup;
             match result {
                 SpawnResult::Spawned(pid) => {
+                    let pid = admitted_external_pid(
+                        pid.clone(),
+                        identity_domain,
+                        "SPAWN_REPLY child pid",
+                    )?;
                     inbox.push(DistEvent::SpawnReply {
-                        to: normalized_to.into(),
-                        request_id: normalize_inbound_ref(
-                            request_id.clone(),
-                            local_node,
-                            local_creation,
-                        )
-                        .into(),
+                        to: normalized_to,
+                        request_id: admitted_local_ref(request_id.clone(), identity_domain)?,
                         ok: true,
-                        pid: pid.clone().into(),
+                        pid,
                         error_reason: String::new(),
                         link,
                         monitor,
@@ -1298,17 +1163,11 @@ pub fn collect_dist_events_for_recipient(
                 }
                 SpawnResult::Error(reason_atom) => {
                     // Use a zero pid as the error-case pid (not meaningful).
-                    let to_clone = normalized_to.clone();
                     inbox.push(DistEvent::SpawnReply {
-                        to: normalized_to.into(),
-                        request_id: normalize_inbound_ref(
-                            request_id.clone(),
-                            local_node,
-                            local_creation,
-                        )
-                        .into(),
+                        to: normalized_to.clone(),
+                        request_id: admitted_local_ref(request_id.clone(), identity_domain)?,
                         ok: false,
-                        pid: to_clone.into(),
+                        pid: normalized_to,
                         error_reason: reason_atom.as_str().to_owned(),
                         link: false,
                         monitor: false,
@@ -1335,9 +1194,8 @@ pub fn collect_dist_events_for_recipient(
         //   is_exit=true,  Pid    -> DistEvent::Exit { link_exit: false } (EXIT2 semantics:
         //                            direct erlang:exit/2, not link-propagated)
         //   is_exit=true,  Name   -> resolve + DistEvent::Exit (same exit semantics)
-        //   is_exit=true,  Alias  -> silently drop: no alias-exit in DREAM's
-        //                            ProcessTable (alias resolution requires the
-        //                            apply path which has no exit-via-alias arm).
+        //   is_exit=true,  Alias  -> DistEvent::AliasExit (resolve the alias
+        //                            in the scheduler's apply path).
         //
         // OTP encode side: dist.c:1646 (emit), dist.h:182 (op 37),
         // dist.h:188-192 (flag bits PRIO/TOKEN/ALIAS/NAME/EXIT).
@@ -1352,23 +1210,32 @@ pub fn collect_dist_events_for_recipient(
             trace_token: altact_trace_token,
             ..
         } => {
+            // OTP accepts any pid in this semantic field and its decoder
+            // internalizes an exact-current identity. Exit delivery retains
+            // the sender (including in a trapped {'EXIT', From, Reason}), so
+            // preserving local authority here is observable.
+            let exit_from = (*is_exit)
+                .then(|| identity_domain.classify_pid(from.clone(), None))
+                .transpose()?;
             match (is_exit, to) {
                 // ---- message signals (is_exit = false) --------------------
                 (false, AltactTarget::Pid(pid)) => {
-                    let Some(normalized_to) = normalize_inbound_pid(pid.clone(), local_creation)
+                    let Some(normalized_to) = classify_local_pid(pid.clone(), identity_domain)?
                     else {
                         return Ok(false); // stale pid: drop silently
                     };
                     // AltactSigSend carries a token in `trace_token` when
                     // `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02) is set. Decode it
                     // and forward in `DistEvent::Send::trace_token`.
-                    let token_term = altact_trace_token
-                        .as_ref()
-                        .and_then(|t| etf_to_dream(t, atom_table).ok());
-                    match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
+                    let token_term = decode_optional_trace_token(
+                        altact_trace_token.as_ref(),
+                        atom_table,
+                        identity_domain,
+                    )?;
+                    match decode_inbound_payload(payload, atom_table, identity_domain)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::Send {
-                                to: normalized_to.into(),
+                                to: normalized_to,
                                 msg: transfer_term(dream_msg),
                                 trace_token: token_term.map(transfer_term),
                             });
@@ -1386,10 +1253,12 @@ pub fn collect_dist_events_for_recipient(
                     }
                     // Forward the token when `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02)
                     // was set -- same pattern as the `DOP_REG_SEND_TT` path above.
-                    let token_term = altact_trace_token
-                        .as_ref()
-                        .and_then(|t| etf_to_dream(t, atom_table).ok());
-                    match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
+                    let token_term = decode_optional_trace_token(
+                        altact_trace_token.as_ref(),
+                        atom_table,
+                        identity_domain,
+                    )?;
+                    match decode_inbound_payload(payload, atom_table, identity_domain)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::RegSend {
                                 to_name: name.as_str().to_owned(),
@@ -1408,15 +1277,10 @@ pub fn collect_dist_events_for_recipient(
                     // only honours it when the resolved alias is itself an active
                     // priority alias (OTP's receiver-side `prio &
                     // ERTS_ML_FLG_PRIO_ALIAS` gate).
-                    match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
+                    match decode_inbound_payload(payload, atom_table, identity_domain)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::AliasSend {
-                                alias: normalize_inbound_ref(
-                                    alias.clone(),
-                                    local_node,
-                                    local_creation,
-                                )
-                                .into(),
+                                alias: admitted_local_ref(alias.clone(), identity_domain)?,
                                 msg: transfer_term(dream_msg),
                                 priority: *prio,
                             });
@@ -1431,15 +1295,17 @@ pub fn collect_dist_events_for_recipient(
                 // signal (not link-propagated), matching EXIT2 semantics.
                 // OTP: dist.c:2628 -- `erts_proc_sig_send_dist_exit`.
                 (true, AltactTarget::Pid(pid)) => {
-                    let Some(normalized_to) = normalize_inbound_pid(pid.clone(), local_creation)
+                    let Some(normalized_to) = classify_local_pid(pid.clone(), identity_domain)?
                     else {
                         return Ok(false); // stale pid: drop silently
                     };
-                    let reason_term = etf_to_dream(payload, atom_table)
-                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+                    let reason_term = decode_exit_reason(payload, atom_table, identity_domain)?;
                     inbox.push(DistEvent::Exit {
-                        to: normalized_to.into(),
-                        from: from.clone().into(),
+                        to: normalized_to,
+                        from: exit_from
+                            .as_ref()
+                            .expect("exit sender classified above")
+                            .clone(),
                         reason: transfer_term(reason_term),
                         link_exit: false, // EXIT2 semantics: direct, not link-propagated
                         trace_token: None,
@@ -1455,11 +1321,13 @@ pub fn collect_dist_events_for_recipient(
                 // OTP: dist.c:2654-2683 (NAME flag -> whereis; drop if not an
                 // internal pid; EXIT flag -> erts_proc_sig_send_dist_exit).
                 (true, AltactTarget::Name(name)) => {
-                    let reason_term = etf_to_dream(payload, atom_table)
-                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+                    let reason_term = decode_exit_reason(payload, atom_table, identity_domain)?;
                     inbox.push(DistEvent::RegExit {
                         name: name.as_str().to_owned(),
-                        from: from.clone().into(),
+                        from: exit_from
+                            .as_ref()
+                            .expect("exit sender classified above")
+                            .clone(),
                         reason: transfer_term(reason_term),
                     });
                     Ok(true)
@@ -1472,12 +1340,10 @@ pub fn collect_dist_events_for_recipient(
                 // OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag
                 // -> erts_proc_sig_send_dist_exit resolves the alias owner).
                 (true, AltactTarget::Alias(alias)) => {
-                    let reason_term = etf_to_dream(payload, atom_table)
-                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+                    let reason_term = decode_exit_reason(payload, atom_table, identity_domain)?;
                     inbox.push(DistEvent::AliasExit {
-                        alias: normalize_inbound_ref(alias.clone(), local_node, local_creation)
-                            .into(),
-                        from: from.clone().into(),
+                        alias: admitted_local_ref(alias.clone(), identity_domain)?,
+                        from: exit_from.expect("exit sender classified above"),
                         reason: transfer_term(reason_term),
                         priority: *prio,
                     });
@@ -1502,9 +1368,8 @@ pub fn collect_dist_events_for_recipient(
 ///
 /// Carries both the wire-level reply messages that must be flushed back over
 /// the connection AND a count of events that produced an observable effect.
-/// The count is what callers add to the `routed` metric so it mirrors the
-/// legacy `route_message` accounting (only delivered / signal-pushed /
-/// reply-only / monitor-removed outcomes count; silent drops do not).
+/// The count is what callers add to the `routed` metric: deliveries, pushed
+/// signals, replies, and monitor removals count; silent drops do not.
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
     /// Reply messages that must be sent back to the peer on the same
@@ -1520,19 +1385,19 @@ pub struct ApplyOutcome {
     /// the peer connection's `dist_links` so the reverse `DOP_EXIT` fires when
     /// the local child exits (the process table has no handle to the
     /// per-connection table).
-    pub spawn_links: Vec<(erly_symbols::Pid, erly_symbols::Pid)>,
+    pub spawn_links: Vec<(DreamPid, erly_symbols::Pid)>,
     /// `(spawn_ref, local_child, remote_watcher)` monitor triples established
     /// by a `SPAWN_REQUEST` carrying the monitor option. The caller inserts
     /// each into the peer connection's `dist_monitors` so the reverse
     /// `DOP_MONITOR_P_EXIT` fires when the local child exits
     /// (`PeerConnection::notify_local_exit` drains `dist_monitors`). Parallel
     /// to `spawn_links`.
-    pub spawn_monitors: Vec<(erly_symbols::Ref, erly_symbols::Pid, erly_symbols::Pid)>,
+    pub spawn_monitors: Vec<(erly_symbols::Ref, DreamPid, erly_symbols::Pid)>,
     /// Registered-name monitors resolved by the compatibility router. The
     /// caller binds each ref to the selected process in its peer connection;
     /// later demonitor operations remain tied to that process even if the name
     /// is unregistered or registered to somebody else.
-    pub name_monitor_binds: Vec<(String, erly_symbols::Ref, erly_symbols::Pid)>,
+    pub name_monitor_binds: Vec<(erly_symbols::Ref, DreamPid)>,
     /// Initiator-side connection work confirmed by a `SPAWN_REPLY`.
     ///
     /// `apply_events_to_table` owns process state but has no connection handle,
@@ -1544,9 +1409,9 @@ pub struct ApplyOutcome {
 
 /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
 ///
-/// This is the receiving half of `collect_dist_events`: it performs the
-/// `ProcessTable` mutations that `route_message` used to do inline, now driven
-/// by the `DistEvent` enum rather than the raw `DistMessage`.
+/// This is the receiving half of `collect_dist_events`: it performs
+/// `ProcessTable` mutations from retained `DistEvent` values rather than
+/// reinterpreting raw wire messages.
 ///
 /// # Return value
 ///
@@ -1559,9 +1424,7 @@ pub struct ApplyOutcome {
 /// - `delivered`: count of events that produced an observable effect (a
 ///   mailbox delivery, signal push, monitor-table mutation, or reply). Events
 ///   that were silently dropped (e.g. `Send` to a dead pid, `RegSend` to an
-///   unregistered name) do NOT contribute. This is what `route_events` adds
-///   to its `routed` metric so the metric mirrors the legacy `route_message`
-///   accounting (which only counted delivered / signal-pushed / reply-only).
+///   unregistered name) do not contribute.
 /// - `spawn_reply_actions`: connection work confirmed by an initiator-side
 ///   distributed-spawn reply. Actions preserve monitor-cleanup-before-link-exit
 ///   ordering for late successful replies.
@@ -1580,15 +1443,11 @@ pub fn apply_events_to_table(
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) -> ApplyOutcome {
-    // Invariant: all `ErlPid` fields in `DistEvent`s have been creation-stripped
-    // at collect time by `collect_dist_events`. Do NOT call `strip_creation` here
-    // -- doing so would be a double-strip and obscures where the strip contract lives.
-    // The SEND arm serves as the reference: it calls `.inner()` directly, no strip.
-    //
-    // `DistEvent` pids/refs use `dreamvm_term` wrappers; `ProcessTable`
-    // and `Signal` types use `erly_symbols` types directly (ErlPid / ErlRef).
-    // `.into_inner()` / `.inner()` unwrap the wrappers for table lookups and
-    // signal construction.
+    // Invariant: every local pid/ref in a `DistEvent` has already been
+    // classified by the receiving inbox's exact VM identity domain. Applying
+    // an event projects the retained wrapper only at table/signal APIs; it
+    // must never rewrite visible node or creation fields to manufacture local
+    // authority.
     let mut outcome = ApplyOutcome::default();
     for event in events {
         match event {
@@ -1597,10 +1456,10 @@ pub fn apply_events_to_table(
                 msg,
                 trace_token,
             } => {
-                // `deliver_external_with_token` takes `&erly_symbols::Pid`. Returns true
-                // when the pid is live -- false is a silent drop (dead pid),
-                // which legacy `route_message` reported as `Dropped` and did
-                // NOT count as routed.
+                // `to` retained exact-current provenance at collect time.
+                // `deliver_external_user` validates that wrapper against the
+                // process table and returns true when the pid is live -- false
+                // is a silent drop (dead pid) and does not count as routed.
                 //
                 // Inbound `DOP_SEND` (op 2) / `DOP_SEND_TT` (op 12) is a USER
                 // message: `deliver_external_user` classifies the receiver's token
@@ -1609,7 +1468,7 @@ pub fn apply_events_to_table(
                 // `NIL` token (`dist.c:2493`), so a token-holding receiver resets to
                 // `[]` on receive, never PRESERVES (the #96a residual).
                 if table.deliver_external_user(
-                    to.inner(),
+                    &to,
                     msg.into_term(),
                     trace_token.map(OffHeapTerm::into_term),
                 ) {
@@ -1631,7 +1490,8 @@ pub fn apply_events_to_table(
                 let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
                     continue;
                 };
-                // `target` is `erly_symbols::Pid` (from `RegName::Pid`).
+                // `target` is a provenance-bearing `dreamvm_term::Pid` from
+                // `RegName::Pid`.
                 //
                 // Inbound `DOP_REG_SEND` (op 6) / `DOP_REG_SEND_TT` (op 16) is a
                 // USER message: `deliver_external_user` INSTALLs the `_TT` token and
@@ -1654,8 +1514,8 @@ pub fn apply_events_to_table(
                 trace_token,
             } => {
                 // Exit-to trace: dist-inbound leg, fires before the signal
-                // is pushed onto the local target. `registered_name` takes
-                // `&erly_symbols::Pid`. Enable with:
+                // is pushed onto the local target. `registered_name` validates
+                // the retained DREAM pid wrapper. Enable with:
                 //   DREAM_LOG=dreamvm_distribution::exit_to=trace \
                 //   DREAMVM_TRACE_EXIT_TO=<registered-name>
                 if tracing::enabled!(
@@ -1664,7 +1524,7 @@ pub fn apply_events_to_table(
                 ) && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
                 {
                     let to_label = table
-                        .registered_name(to.inner())
+                        .registered_name(&to)
                         .map(|atom| atom.as_str().to_string());
                     if to_label.as_deref() == Some(target_name.as_str()) {
                         let via = if link_exit {
@@ -1704,8 +1564,8 @@ pub fn apply_events_to_table(
                     // receiver.
                     priority: false,
                 };
-                // Already stripped at collect time; unwrap wrapper only.
-                let key = to.into_inner();
+                // Exact-current locality was classified at collect time.
+                let key = to.clone();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -1716,8 +1576,8 @@ pub fn apply_events_to_table(
             DistEvent::Link { to, from } => {
                 // `Signal::Link.from` is `dreamvm_term::Pid`.
                 let signal = Signal::Link { from: from.clone() };
-                // Already stripped at collect time; unwrap wrapper only.
-                let key = to.into_inner();
+                // Exact-current locality was classified at collect time.
+                let key = to.clone();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -1726,21 +1586,27 @@ pub fn apply_events_to_table(
                     table.pending_dist_relationship_noprocs.push(
                         PendingDistRelationshipNoproc::Link {
                             local: key,
-                            remote: from.into_inner(),
+                            remote: from,
                         },
                     );
                     outcome.delivered += 1;
                 }
             }
 
-            DistEvent::MonitorP { to, ref_, by } => {
-                // `Signal::Monitor.ref_id` is `erly_symbols::Ref`; `ref_` is `dreamvm_term::Ref`.
+            DistEvent::MonitorP {
+                peer_node: _,
+                to,
+                ref_,
+                by,
+            } => {
+                // `Signal::Monitor.ref_id` and `ref_` both retain the
+                // provenance-bearing `dreamvm_term::Ref`.
                 let signal = Signal::Monitor {
-                    ref_id: ref_.clone().into_inner(),
+                    ref_id: ref_.clone(),
                     by: by.clone(),
                 };
-                // Already stripped at collect time; unwrap wrapper only.
-                let key = to.clone().into_inner();
+                // Exact-current locality was classified at collect time.
+                let key = to.clone();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -1753,26 +1619,22 @@ pub fn apply_events_to_table(
                         erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
                     );
                     outcome.replies.push(DistMessage::MonitorPExit {
-                        from: MonitorTarget::Pid(to.into_inner()),
-                        to: by.into_inner(),
-                        ref_: ref_.into_inner(),
+                        from: MonitorTarget::Pid(to.to_erly()),
+                        to: by.to_erly(),
+                        ref_: ref_.to_erly(),
                         reason: noproc,
                     });
-                    // Reply IS the observable effect (mirrors legacy
-                    // `RouteOutcome::ReplyOnly` which counted as routed).
+                    // The reply is the observable routed effect.
                     outcome.delivered += 1;
                 }
             }
 
             DistEvent::DemonitorP { to, ref_ } => {
-                // Already stripped at collect time; unwrap wrapper only.
-                let key = to.into_inner();
+                // Exact-current locality was classified at collect time.
+                let key = to;
                 if let Some(proc) = table.get_mut(&key) {
-                    // `monitors_in` keyed by `erly_symbols::Ref`.
-                    proc.rare_opt_mut()
-                        .map(|r| r.monitors_in.remove(ref_.inner()));
-                    // Mirrors legacy `RouteOutcome::MonitorRemoved` which
-                    // counted as routed.
+                    proc.rare_opt_mut().map(|r| r.monitors_in.remove(&ref_));
+                    // A successful monitor removal counts as routed.
                     outcome.delivered += 1;
                 }
                 // Target gone: no-op (OTP semantics).
@@ -1790,15 +1652,15 @@ pub fn apply_events_to_table(
                     // has only a ProcessTable and therefore no channel owner.
                     continue;
                 };
-                // Already stripped at collect time; unwrap wrapper only.
-                let key = to.clone().into_inner();
+                // Exact-current locality was classified at collect time.
+                let key = to;
                 if let Some(proc) = table.get_mut(&key) {
                     let object = match from {
                         DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
                         DistMonitorObject::Name(_) => {
                             let Some((name, node)) = proc
                                 .rare_opt()
-                                .and_then(|rare| rare.name_monitors_out.get(ref_.inner()))
+                                .and_then(|rare| rare.name_monitors_out.get(&ref_))
                                 .cloned()
                             else {
                                 continue;
@@ -1807,7 +1669,7 @@ pub fn apply_events_to_table(
                         }
                     };
                     let signal = Signal::Down {
-                        ref_id: ref_.into_inner(),
+                        ref_id: ref_,
                         object,
                         reason: reason.into_term(),
                     };
@@ -1824,8 +1686,8 @@ pub fn apply_events_to_table(
                     from: from.clone(),
                     id,
                 };
-                // Already stripped at collect time; unwrap wrapper only.
-                let key = to.clone().into_inner();
+                // Exact-current locality was classified at collect time.
+                let key = to.clone();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key.clone());
@@ -1835,8 +1697,8 @@ pub fn apply_events_to_table(
                         // `DistMessage.from` and `.to` are `erly_symbols::Pid`.
                         outcome.replies.push(DistMessage::UnlinkIdAck {
                             id,
-                            from: to.into_inner(),
-                            to: from.into_inner(),
+                            from: to.to_erly(),
+                            to: from.to_erly(),
                         });
                     }
                 }
@@ -1849,7 +1711,7 @@ pub fn apply_events_to_table(
                 // iff `links_unlinking[from] == id` (replay-safe). `from` is
                 // `dreamvm_term::Pid`; `Signal::UnlinkAck.from` is the same.
                 let signal = Signal::UnlinkAck { from, id };
-                let key = to.into_inner();
+                let key = to;
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -1860,11 +1722,11 @@ pub fn apply_events_to_table(
 
             // SetGroupLeader -- DOP_GROUP_LEADER: update the member's GL.
             DistEvent::SetGroupLeader { to, leader } => {
-                let key = to.into_inner();
+                let key = to;
                 if let Some(proc) = table.get_mut(&key) {
                     // Signal::SetGroupLeader is queued; drain_signals applies it.
                     proc.push_signal(dreamvm_process::signal_queue::Signal::SetGroupLeader {
-                        new_leader: DreamPid::new(leader.into_inner()),
+                        new_leader: leader,
                     });
                     table.pending_wakeups.push(key);
                     outcome.delivered += 1;
@@ -1875,7 +1737,12 @@ pub fn apply_events_to_table(
             // MonitorPName -- DOP_MONITOR_P with a registered-name target.
             // Resolve the name; deliver Signal::Monitor or a noproc reply.
             // Mirrors OTP dist.c:2375-2412.
-            DistEvent::MonitorPName { name, ref_, by } => {
+            DistEvent::MonitorPName {
+                peer_node,
+                name,
+                ref_,
+                by,
+            } => {
                 // The wire reply is `{DOP_MONITOR_P_EXIT, Watched, Watcher, Ref,
                 // Reason}` (`dist.c:1494-1516`). For a name-target monitor the
                 // `Watched` slot (our `from`) is the *name atom* the remote
@@ -1888,8 +1755,8 @@ pub fn apply_events_to_table(
                 );
                 let noproc_reply = || DistMessage::MonitorPExit {
                     from: watched_name.clone(),
-                    to: by.clone().into_inner(),
-                    ref_: ref_.clone().into_inner(),
+                    to: by.to_erly(),
+                    ref_: ref_.to_erly(),
                     reason: erly_etf::Term::Atom(
                         erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
                     ),
@@ -1903,21 +1770,21 @@ pub fn apply_events_to_table(
                 match table.whereis_name(&name_idx) {
                     Some(RegName::Pid(target)) => {
                         let signal = Signal::Monitor {
-                            ref_id: ref_.clone().into_inner(),
+                            ref_id: ref_.clone(),
                             by: by.clone(),
                         };
                         if let Some(proc) = table.get_mut(&target) {
+                            let retained_target = proc.pid.clone();
                             proc.push_signal(signal);
                             table.pending_wakeups.push(target.clone());
                             table.remember_inbound_dist_name_monitor(
-                                ref_.inner().clone(),
+                                peer_node,
+                                ref_.clone(),
                                 target.clone(),
                             );
-                            outcome.name_monitor_binds.push((
-                                by.inner().node().as_str().to_owned(),
-                                ref_.inner().clone(),
-                                target,
-                            ));
+                            outcome
+                                .name_monitor_binds
+                                .push((ref_.to_erly(), retained_target));
                             outcome.delivered += 1;
                         } else {
                             // Name resolved but process already gone: noproc.
@@ -1945,16 +1812,13 @@ pub fn apply_events_to_table(
                 msg,
                 priority,
             } => {
-                // The alias ref is `dreamvm_term::Ref`; `alias_table` keys on
-                // `erly_symbols::Ref`.  `.into_inner()` unwraps the wrapper.
-                let alias_inner = alias.into_inner();
                 // EEP-76: honour priority ONLY when the wire flag was set AND the
                 // resolved alias is itself an active priority alias -- OTP's
                 // receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate
                 // (`erl_proc_sig_queue.c`). A priority send to an ordinary alias
                 // is an ordinary message.
-                let is_prio = priority && table.is_priority_alias(&alias_inner);
-                if let Some(owner) = table.resolve_alias(&alias_inner)
+                let is_prio = priority && table.is_priority_alias(&alias);
+                if let Some(owner) = table.resolve_alias(&alias)
                     && table.deliver_external_prio(&owner, msg.into_term(), is_prio)
                 {
                     outcome.delivered += 1;
@@ -1970,6 +1834,7 @@ pub fn apply_events_to_table(
             //
             // OTP citation: `dist.c case DOP_SPAWN_REQUEST` (~line 2791).
             DistEvent::SpawnRequest {
+                peer_node: _peer_node,
                 request_id,
                 from,
                 group_leader,
@@ -1980,8 +1845,8 @@ pub fn apply_events_to_table(
                 link,
                 monitor,
             } => {
-                let from_inner = from.inner().clone();
-                let request_ref = request_id.inner().clone();
+                let from_inner = from.clone();
+                let request_ref = request_id.clone();
 
                 // Atom-table exhaustion is the one pre-spawn failure: a
                 // flooding peer cannot mint unbounded module/function atoms.
@@ -1994,8 +1859,8 @@ pub fn apply_events_to_table(
                     let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
                         .expect("system_limit is valid");
                     outcome.replies.push(DistMessage::SpawnReply {
-                        request_id: request_id.into_inner(),
-                        to: from.into_inner(),
+                        request_id: request_id.to_erly(),
+                        to: from.to_erly(),
                         flags: SpawnReplyFlags::from_raw(0),
                         result: SpawnResult::Error(system_limit),
                         trace_token: None,
@@ -2025,7 +1890,7 @@ pub fn apply_events_to_table(
                 let reply = match table.apply_dist_spawn_request(
                     &from_inner,
                     &request_ref,
-                    group_leader.into_inner(),
+                    group_leader,
                     module_idx,
                     func_idx,
                     spawn_args,
@@ -2037,6 +1902,7 @@ pub fn apply_events_to_table(
                         link_setup,
                         monitor_setup,
                     } => {
+                        let retained_child = child.clone();
                         // Record the dist-side reverse-link entry so the child's
                         // death fires a DOP_EXIT back to the remote parent. The
                         // legacy single-peer path (`route_events`) owns the
@@ -2049,7 +1915,7 @@ pub fn apply_events_to_table(
                         if link_setup {
                             outcome
                                 .spawn_links
-                                .push((child.clone(), from_inner.clone()));
+                                .push((retained_child.clone(), from_inner.to_erly()));
                         }
                         // Parallel reverse-monitor entry: the child's death
                         // fires a DOP_MONITOR_P_EXIT back to the remote watcher.
@@ -2062,17 +1928,17 @@ pub fn apply_events_to_table(
                         // ERTS_DIST_SPAWN_FLAG_MONITOR.
                         if monitor_setup {
                             outcome.spawn_monitors.push((
-                                request_ref.clone(),
-                                child.clone(),
-                                from_inner.clone(),
+                                request_ref.to_erly(),
+                                retained_child,
+                                from_inner.to_erly(),
                             ));
                         }
                         let flags_raw = u64::from(link_setup) | (u64::from(monitor_setup) << 1);
                         DistMessage::SpawnReply {
-                            request_id: request_id.into_inner(),
-                            to: from.into_inner(),
+                            request_id: request_id.to_erly(),
+                            to: from.to_erly(),
                             flags: SpawnReplyFlags::from_raw(flags_raw),
-                            result: SpawnResult::Spawned(child),
+                            result: SpawnResult::Spawned(child.to_erly()),
                             trace_token: None,
                         }
                     }
@@ -2080,8 +1946,8 @@ pub fn apply_events_to_table(
                         let system_limit = erly_symbols::Atom::from_utf8(b"system_limit")
                             .expect("system_limit is valid");
                         DistMessage::SpawnReply {
-                            request_id: request_id.into_inner(),
-                            to: from.into_inner(),
+                            request_id: request_id.to_erly(),
+                            to: from.to_erly(),
                             flags: SpawnReplyFlags::from_raw(0),
                             result: SpawnResult::Error(system_limit),
                             trace_token: None,
@@ -2109,10 +1975,10 @@ pub fn apply_events_to_table(
                 monitor,
             } => {
                 let reply = table.apply_dist_spawn_reply(DistSpawnReplyInput {
-                    wire_requester: to.into_inner(),
-                    wire_request_ref: request_id.into_inner(),
+                    requester: to,
+                    request_ref: request_id,
                     ok,
-                    child: pid.into_inner(),
+                    child: pid,
                     error_reason,
                     link_confirmed: link,
                     monitor_confirmed: monitor,
@@ -2197,8 +2063,7 @@ pub fn apply_events_to_table(
                 reason: reason_term,
                 priority,
             } => {
-                let alias_inner = alias.into_inner();
-                let Some(owner) = table.resolve_alias(&alias_inner) else {
+                let Some(owner) = table.resolve_alias(&alias) else {
                     continue;
                 };
                 // EEP-76: honour the wire priority flag ONLY when the resolved
@@ -2207,7 +2072,7 @@ pub fn apply_events_to_table(
                 // the exit-signal twin of the `AliasSend` priority gate above. A
                 // trapping owner then gets the `{'EXIT', ...}` message in its
                 // priority prefix; a non-trapping owner dies/absorbs as usual.
-                let is_prio = priority && table.is_priority_alias(&alias_inner);
+                let is_prio = priority && table.is_priority_alias(&alias);
                 let exit_reason = term_to_exit_reason(reason_term.into_term());
                 let signal = Signal::Exit {
                     from,
@@ -2226,14 +2091,16 @@ pub fn apply_events_to_table(
 
             // OTP keys inbound name monitors by ref. Repeating `whereis` here
             // would demonitor a replacement owner after unregister/re-register.
-            DistEvent::DemonitorPName { name: _, ref_ } => {
-                let Some(target) = table.cancel_inbound_dist_name_monitor(ref_.inner()) else {
+            DistEvent::DemonitorPName {
+                peer_node,
+                name: _,
+                ref_,
+            } => {
+                let Some(target) = table.cancel_inbound_dist_name_monitor(&peer_node, &ref_) else {
                     continue;
                 };
                 if let Some(proc) = table.get_mut(&target) {
-                    proc.push_signal(Signal::Demonitor {
-                        ref_id: ref_.into_inner(),
-                    });
+                    proc.push_signal(Signal::Demonitor { ref_id: ref_ });
                     table.pending_wakeups.push(target);
                     outcome.delivered += 1;
                 }
@@ -2350,7 +2217,7 @@ fn deliver_nodeup(
     // order, mirroring OTP's per-monitor `send_nodes_mon_msgs` loop. A process
     // holding multiple distinct subscriptions receives one distinct Info shape
     // per subscription. OTP source: `dist.c::send_nodes_mon_msgs`.
-    let subscribers: Vec<(ErlPid, Vec<MonitorNodesOpts>)> = table
+    let subscribers: Vec<(DreamPid, Vec<MonitorNodesOpts>)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
@@ -2460,14 +2327,28 @@ fn deliver_nodedown(
     // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }.
     // The process-owned scan covers a spawn-reply link confirmed in the same
     // event batch before daemon-side connection bookkeeping could observe it.
-    let mut links: std::collections::HashSet<_> = link_pairs
-        .into_iter()
-        .map(|(local, remote)| (local.into_inner(), remote.into_inner()))
-        .collect();
+    let mut links = link_pairs;
     links.extend(table.remote_link_pairs(node.as_str()));
+    for (local_pid, _) in &links {
+        local_pid
+            .local_parts(table.identity_domain())
+            .expect("a recorded local distribution link belongs to this VM");
+    }
+    links.sort_by(|(local_a, remote_a), (local_b, remote_b)| {
+        local_a
+            .local_parts(table.identity_domain())
+            .expect("a recorded local distribution link belongs to this VM")
+            .cmp(
+                &local_b
+                    .local_parts(table.identity_domain())
+                    .expect("a recorded local distribution link belongs to this VM"),
+            )
+            .then_with(|| remote_a.cmp(remote_b))
+    });
+    links.dedup();
     for (key, remote_pid) in links {
         let signal = Signal::Exit {
-            from: DreamPid::new(remote_pid),
+            from: remote_pid,
             reason: ExitReason::Abnormal(reason_atom.clone()),
             link_exit: true,
             normal_kills: false,
@@ -2489,7 +2370,7 @@ fn deliver_nodedown(
             // The scheduler-facing inbox path handles these completions.
             continue;
         };
-        let key = watcher.into_inner();
+        let key = watcher;
         let object = match remote_target {
             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
             DistMonitorObject::Name(name) => {
@@ -2502,7 +2383,7 @@ fn deliver_nodedown(
             }
         };
         let signal = Signal::Down {
-            ref_id: ref_.into_inner(),
+            ref_id: ref_,
             object,
             reason: reason_atom.clone(),
         };
@@ -2523,21 +2404,26 @@ fn deliver_nodedown(
     // DOWN instead.
     let (stale_pending, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending_dist_monitors)
         .into_iter()
-        .partition(|e| &e.target_node == node);
+        .partition(|e| {
+            NodeName::parse(e.target.node_atom().as_str()).is_ok_and(|peer| &peer == node)
+        });
     table.pending_dist_monitors = keep;
     for entry in stale_pending {
         let key = entry.watcher.clone();
-        let object = match entry.watched_name {
-            Some(name) => {
+        let object = match entry.target {
+            dreamvm_process::DistMonitorTarget::Name {
+                name,
+                node: target_node,
+            } => {
                 let (Ok(name), Ok(node)) = (
                     atom_table.intern(name.as_str()),
-                    atom_table.intern(entry.target_node.as_str()),
+                    atom_table.intern(target_node.as_str()),
                 ) else {
                     continue;
                 };
                 MonitorObject::Name { name, node }
             }
-            None => MonitorObject::Pid(DreamPid::new(entry.target)),
+            dreamvm_process::DistMonitorTarget::Pid(pid) => MonitorObject::Pid(pid),
         };
         let signal = Signal::Down {
             ref_id: entry.ref_,
@@ -2596,7 +2482,7 @@ fn deliver_nodedown_subscribers(
         return;
     };
 
-    let subscribers: Vec<(ErlPid, Vec<MonitorNodesOpts>)> = table
+    let subscribers: Vec<(DreamPid, Vec<MonitorNodesOpts>)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
@@ -2698,1081 +2584,6 @@ fn deliver_nodedown_subscribers(
     }
 }
 
-/// The outcome of routing a single incoming distribution message.
-///
-/// Callers inspect this to decide whether a signal wakeup is needed (a process
-/// received a message or signal and may now be runnable).
-#[derive(Debug)]
-pub enum RouteOutcome {
-    /// The message was delivered to a local pid's mailbox.
-    Delivered {
-        /// The pid that received the message.
-        to: ErlPid,
-    },
-    /// A signal was pushed onto a local pid's signal queue.
-    SignalPushed {
-        /// The pid that received the signal.
-        to: ErlPid,
-    },
-    /// A signal was pushed onto a local pid's signal queue AND a control
-    /// message must be sent back to the peer on the same connection.
-    ///
-    /// Used by the OTP-23 unlink protocol: receiving `UNLINK_ID` removes the
-    /// link on the local side (via `Signal::Unlink`) and replies with
-    /// `UNLINK_ID_ACK` so the originator can finalise its own unlink.  The
-    /// pure router cannot perform I/O, so it returns the reply for the async
-    /// caller (`DistClient::poll_all`) to flush over the connection.  The ack
-    /// carries the same `id`, swapped pids, on the same connection.
-    SignalPushedWithReply {
-        /// The pid that received the signal.
-        to: ErlPid,
-        /// The control message to send back to the peer.
-        reply: Box<DistMessage>,
-    },
-    /// No local signal was pushed, but a control message must be sent back to
-    /// the peer on the same connection.
-    ///
-    /// Used by `MONITOR_P` against a dead/missing local pid: OTP does not
-    /// silently drop, it immediately replies `DOP_MONITOR_P_EXIT` with reason
-    /// `noproc` so the remote `monitor/2` resolves to a `{'DOWN', Ref,
-    /// process, Pid, noproc}` instead of hanging.  The pure router cannot
-    /// perform I/O, so it returns the reply for the async caller to flush.
-    ReplyOnly {
-        /// The control message to send back to the peer.
-        reply: Box<DistMessage>,
-    },
-    /// A monitor recorded on a local process was removed (inbound DEMONITOR_P).
-    ///
-    /// No signal is enqueued and no wakeup is recorded: removing a monitor
-    /// does not make the target runnable.  The caller counts it as routed.
-    MonitorRemoved {
-        /// The local process whose `monitors_in` entry was removed.
-        to: ErlPid,
-    },
-    /// The target pid was not in the local process table (process already
-    /// exited). The message is silently dropped per BEAM semantics.
-    Dropped,
-    /// The message was an unsupported opcode or a shape DREAM does not
-    /// handle; logged and skipped.
-    Skipped {
-        /// Human-readable reason.
-        reason: &'static str,
-    },
-}
-
-/// Route a single decoded distribution message to the appropriate local process.
-///
-/// # Arguments
-///
-/// - `msg`: the decoded distribution control message from `erly-erldist`.
-/// - `table`: mutable reference to the local process table.
-/// - `atom_table`: the shared atom intern table; used for ETF-to-DREAM term conversion.
-///
-/// # BEAM compatibility
-///
-/// All routing rules follow OTP's dist dispatch table. Deviations are
-/// documented inline.
-pub fn route_message(
-    msg: Box<DistMessage>,
-    table: &mut ProcessTable,
-    atom_table: &Arc<AtomTable>,
-) -> RouteOutcome {
-    match *msg {
-        // -----------------------------------------------------------------------
-        // SEND (op 2 / 12) -- deliver a message to a local pid by pid.
-        //
-        // OTP: `dist.c case DOP_SEND` (line 2519) -- `erts_proc_lookup` + `erts_queue_message`.
-        // -----------------------------------------------------------------------
-        DistMessage::Send { to, message, .. } => {
-            trace_pg_payload(&message, "SEND", to.node().as_str(), to.id());
-            match etf_to_dream(&message, atom_table) {
-                Ok(dream_msg) => {
-                    // Strip the EPMD-assigned creation from `to` before the
-                    // table lookup: DREAM mints local pids with creation=0,
-                    // but a peer stamps the EPMD creation on any local pid
-                    // before sending it back. The process table key uses
-                    // creation=0, so the lookup would miss without the strip.
-                    // See `strip_creation` for the OTP analogue.
-                    let target = strip_creation(to);
-                    // `deliver_external_user` enqueues, flips Waiting -> Runnable,
-                    // and queues the wakeup -- the shape every outside-the-slot
-                    // delivery path uses. Without the status flip, the receiver's
-                    // `receive` would never re-schedule (the signal-wakeup drain
-                    // only wakes Runnable processes). OTP analogue:
-                    // `erts_queue_message` raises `ERTS_PROC_LOCKS_NEED_WRITE` so the
-                    // scheduler sees the wakeup atomically. Plain `DOP_SEND` (op 2)
-                    // is a tokenless USER message: it carries `NIL` and RESETS the
-                    // receiver's active seq_trace token (`None` -> RESET), never
-                    // PRESERVES (#96a).
-                    if table.deliver_external_user(&target, dream_msg, None) {
-                        RouteOutcome::Delivered { to: target }
-                    } else {
-                        // Dead pid: silently drop per BEAM semantics.
-                        RouteOutcome::Dropped
-                    }
-                }
-                Err(_) => RouteOutcome::Skipped {
-                    reason: "SEND payload contains unsupported ETF shape",
-                },
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // SEND_SENDER (op 22 / 23) -- same delivery, sender pid included.
-        //
-        // OTP: `dist.c case DOP_SEND_SENDER` (line 2518) -- same queue path as SEND; sender pid is
-        // used for tracing only and is not surfaced to the receiver.
-        // -----------------------------------------------------------------------
-        DistMessage::SendSender { to, message, .. } => {
-            trace_pg_payload(&message, "SEND_SENDER", to.node().as_str(), to.id());
-            match etf_to_dream(&message, atom_table) {
-                Ok(dream_msg) => {
-                    // Strip EPMD creation before table lookup (same as SEND above).
-                    let target = strip_creation(to);
-                    // `DOP_SEND_SENDER` (op 22) is a tokenless USER message (the
-                    // sender pid is trace-only): RESET the receiver (`None`), never
-                    // PRESERVE (#96a; same queue path as `DOP_SEND`).
-                    if table.deliver_external_user(&target, dream_msg, None) {
-                        RouteOutcome::Delivered { to: target }
-                    } else {
-                        RouteOutcome::Dropped
-                    }
-                }
-                Err(_) => RouteOutcome::Skipped {
-                    reason: "SEND_SENDER payload contains unsupported ETF shape",
-                },
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // REG_SEND (op 6 / 16) -- deliver a message to a process registered
-        // under a name.
-        //
-        // OTP: `dist.c case DOP_REG_SEND` -- looks up the registered name via
-        // `erts_whereis_name`; delivers to the found pid via `erts_queue_message`.
-        //
-        // The registered-name table lives on `ProcessTable`
-        // (`whereis_name`).  We resolve `to_name` to a local pid and deliver
-        // the message exactly like a pid-targeted SEND.  A name that is not
-        // interned cannot name a live local process, so we look it up with
-        // `by_name` (no interning of peer-supplied bytes) and drop on miss,
-        // mirroring OTP's silent drop for an unresolved name
-        // (`dist.c:2462-2506`: `erts_whereis_process` returns NULL, the heap
-        // fragment is freed, no error to the sender).
-        // -----------------------------------------------------------------------
-        DistMessage::RegSend {
-            to_name,
-            message,
-            trace_token,
-            ..
-        } => {
-            trace_pg_payload(&message, "REG_SEND", to_name.as_str(), 0);
-            let Some(name_idx) = atom_table.by_name(to_name.as_str()) else {
-                // Name never interned locally -> no such registered process.
-                return RouteOutcome::Dropped;
-            };
-            // `whereis_name` resolves to a pid OR a port. REG_SEND delivers
-            // only to processes (OTP `erts_whereis_process`); a name bound to
-            // a port has no mailbox here, so drop it like an unresolved name.
-            let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
-                // Name not registered (or bound to a port) -> silent drop per OTP.
-                return RouteOutcome::Dropped;
-            };
-            // Decode the trace token from ETF when `DOP_REG_SEND_TT` (op 16).
-            // `route_message` is the legacy direct-apply path (still used as a
-            // fallback for some message types); it shares the same token install
-            // contract as `apply_events_to_table` above.
-            let token_term = trace_token
-                .as_ref()
-                .and_then(|t| etf_to_dream(t, atom_table).ok());
-            match etf_to_dream(&message, atom_table) {
-                Ok(dream_msg) => {
-                    // `DOP_REG_SEND` (op 6) / `DOP_REG_SEND_TT` (op 16) is a USER
-                    // message: INSTALL the `_TT` token, RESET on the tokenless plain
-                    // send (`None`), never PRESERVE (#96a).
-                    if table.deliver_external_user(&target, dream_msg, token_term) {
-                        RouteOutcome::Delivered { to: target }
-                    } else {
-                        RouteOutcome::Dropped
-                    }
-                }
-                Err(_) => RouteOutcome::Skipped {
-                    reason: "REG_SEND payload contains unsupported ETF shape",
-                },
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // EXIT (op 3 / 13) -- deliver an exit signal to a local process.
-        //
-        // OTP: `dist.c case DOP_EXIT` (line 2747) -- `erts_proc_sig_send_exit`.
-        // Signal model: `erl_proc_sig_queue.c` `ERTS_SIG_Q_OP_EXIT`.
-        // -----------------------------------------------------------------------
-        DistMessage::Exit {
-            from, to, reason, ..
-        } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
-            // DOP_EXIT is link-propagated: OTP routes it through
-            // `erts_proc_sig_send_dist_link_exit` (`dist.c:2800`), which uses
-            // `ERTS_SIG_Q_OP_EXIT_LINKED`.  The drain removes the link.
-            push_exit_signal(table, &to, from, exit_reason, true)
-        }
-
-        // -----------------------------------------------------------------------
-        // EXIT2 (op 8 / 18) -- a direct `erlang:exit/2` exit signal.
-        //
-        // OTP: `dist.c case DOP_EXIT2` (line 2808) -- routed through
-        // `erts_proc_sig_send_dist_exit` (`dist.c:2868`), using
-        // `ERTS_SIG_Q_OP_EXIT` (not link-propagated): no link is removed.
-        // -----------------------------------------------------------------------
-        DistMessage::Exit2 {
-            from, to, reason, ..
-        } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
-            push_exit_signal(table, &to, from, exit_reason, false)
-        }
-
-        // -----------------------------------------------------------------------
-        // PAYLOAD_EXIT (op 24 / 25) -- exit with payload (DFLAG_EXIT_PAYLOAD).
-        //
-        // OTP: `dist.c:2621-2640` -- identical semantic to DOP_EXIT (link-
-        // propagated), payload variant is a wire-format optimisation.
-        // -----------------------------------------------------------------------
-        DistMessage::PayloadExit {
-            from, to, reason, ..
-        } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
-            push_exit_signal(table, &to, from, exit_reason, true)
-        }
-
-        // -----------------------------------------------------------------------
-        // PAYLOAD_EXIT2 (op 26 / 27) -- payload exit2 variant (direct exit/2).
-        // -----------------------------------------------------------------------
-        DistMessage::PayloadExit2 {
-            from, to, reason, ..
-        } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
-            push_exit_signal(table, &to, from, exit_reason, false)
-        }
-
-        // -----------------------------------------------------------------------
-        // LINK (op 1) -- establish a link from a remote process to a local one.
-        //
-        // OTP: `dist.c case DOP_LINK` (line 2223) -- `erts_proc_sig_send_link`.
-        // The link is recorded in the local process's signal queue as
-        // `Signal::Link`; the signal-drain loop inserts `from` into `links`.
-        // -----------------------------------------------------------------------
-        DistMessage::Link { from, to } => {
-            let from_pid = DreamPid::new(from);
-            let signal = Signal::Link { from: from_pid };
-            push_signal_to(table, &to, signal)
-        }
-
-        // -----------------------------------------------------------------------
-        // MONITOR_P (op 19) -- a remote process establishes a monitor on a local one.
-        //
-        // OTP: `dist.c case DOP_MONITOR_P` (line 2340) -- `erts_proc_sig_send_monitor`.
-        // -----------------------------------------------------------------------
-        DistMessage::MonitorP { from, to, ref_ } => {
-            // `from` is the remote watcher; `to` is the monitored target (a pid
-            // or a registered name); `ref_` is the monitor reference.
-            //
-            // OTP `dist.c:2340-2380`: `erts_proc_sig_send_monitor` delivers a
-            // monitor signal to the local target, which records the watcher in
-            // its `monitors_in` table.  When the target later exits, the
-            // dist-monitor entry drives the reverse `DOP_MONITOR_P_EXIT`.
-            //
-            // We push `Signal::Monitor { ref_id, by }`; the drain records
-            // `monitors_in[ref] = watcher`.  The reverse DOP_MONITOR_P_EXIT
-            // send is the node-side exit hook (see crate docs / report): the
-            // watcher pid is remote, so the local exit-cleanup path cannot
-            // deliver a local DOWN -- it must emit DOP_MONITOR_P_EXIT over the
-            // peer connection.
-            match to {
-                MonitorTarget::Pid(target_pid) => {
-                    let signal = Signal::Monitor {
-                        ref_id: ref_.clone(),
-                        by: DreamPid::new(from.clone()),
-                    };
-                    match push_signal_to(table, &target_pid, signal) {
-                        // Target already dead/missing: OTP does not drop -- it
-                        // replies DOP_MONITOR_P_EXIT with reason `noproc` so the
-                        // remote `monitor/2` resolves instead of hanging.
-                        //
-                        // OTP `dist.c:2379-2412`: internal-but-not-alive watched
-                        // pid -> `erts_dsig_send_m_exit(ctx, watcher, watched,
-                        // ref, am_noproc)`.  The reply tuple (`dist.c:1494-1513`)
-                        // is `{DOP_MONITOR_P_EXIT, watched, watcher, ref, noproc}`
-                        // -> `from = watched`, `to = watcher`.
-                        RouteOutcome::Dropped => {
-                            let noproc = erly_etf::Term::Atom(
-                                erly_symbols::Atom::from_utf8(b"noproc")
-                                    .expect("noproc is a valid atom"),
-                            );
-                            let reply = Box::new(DistMessage::MonitorPExit {
-                                from: MonitorTarget::Pid(target_pid),
-                                to: from,
-                                ref_,
-                                reason: noproc,
-                            });
-                            RouteOutcome::ReplyOnly { reply }
-                        }
-                        other => other,
-                    }
-                }
-                MonitorTarget::Name(name) => {
-                    // OTP `dist.c:2375-2378`: resolve via `erts_whereis_name_to_id`.
-                    // If undefined or a port, reply noproc immediately.
-                    //
-                    // The wire reply is `{DOP_MONITOR_P_EXIT, Watched, Watcher,
-                    // Ref, Reason}` (`dist.c:1494-1516`). For a name-target
-                    // monitor `Watched` is the *name atom* the remote watched,
-                    // not the watcher pid -- the receiver delivers the immediate
-                    // `DOWN` as `{Name, Node}`. Carry the name atom in `from`.
-                    let noproc_reply = || {
-                        let noproc = erly_etf::Term::Atom(
-                            erly_symbols::Atom::from_utf8(b"noproc")
-                                .expect("noproc is a valid atom"),
-                        );
-                        Box::new(DistMessage::MonitorPExit {
-                            from: MonitorTarget::Name(name.clone()),
-                            to: from.clone(),
-                            ref_: ref_.clone(),
-                            reason: noproc,
-                        })
-                    };
-                    let Some(name_idx) = atom_table.by_name(name.as_str()) else {
-                        return RouteOutcome::ReplyOnly {
-                            reply: noproc_reply(),
-                        };
-                    };
-                    match table.whereis_name(&name_idx) {
-                        Some(RegName::Pid(target)) => {
-                            let signal = Signal::Monitor {
-                                ref_id: ref_.clone(),
-                                by: DreamPid::new(from.clone()),
-                            };
-                            let routed = push_signal_to(table, &target, signal);
-                            match routed {
-                                RouteOutcome::Dropped => RouteOutcome::ReplyOnly {
-                                    reply: noproc_reply(),
-                                },
-                                other => {
-                                    let Ok(peer_node) =
-                                        erly_symbols::NodeName::parse(from.node().as_str())
-                                    else {
-                                        return RouteOutcome::ReplyOnly {
-                                            reply: noproc_reply(),
-                                        };
-                                    };
-                                    table.bind_inbound_dist_name_monitor(
-                                        peer_node,
-                                        ref_.clone(),
-                                        target,
-                                    );
-                                    other
-                                }
-                            }
-                        }
-                        // Unregistered name or port: noproc.
-                        _ => RouteOutcome::ReplyOnly {
-                            reply: noproc_reply(),
-                        },
-                    }
-                }
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // DEMONITOR_P (op 20) -- remove a monitor.
-        //
-        // OTP `dist.c:2433-2434`: for a pid target,
-        // `erts_proc_sig_send_dist_demonitor(watcher, watched, ref)` removes the
-        // monitor entry on the local watched process.  DREAM records inbound
-        // monitors in the watched process's `monitors_in` (keyed by ref), so the
-        // mirror is to drop that entry.
-        //
-        // In the single-scheduler v0.4 model `demonitor` is already applied
-        // synchronously rather than via a queued signal (see
-        // `dreamvm_process::signal_queue` module docs), so the removal runs
-        // inline here -- symmetric with the MONITOR_P record above.  Name
-        // targets stay deferred until the registered-name path lands.
-        // -----------------------------------------------------------------------
-        DistMessage::DemonitorP { to, ref_, .. } => match to {
-            MonitorTarget::Pid(watched) => {
-                // Strip EPMD creation before table lookup (see `strip_creation`).
-                let key = strip_creation(watched);
-                if let Some(proc) = table.get_mut(&key) {
-                    // The wire ref carries the EPMD creation; `monitors_in` keys
-                    // on the creation-0 mint shape. Strip before removal.
-                    proc.rare_opt_mut()
-                        .map(|r| r.monitors_in.remove(&strip_ref_creation(&ref_)));
-                    RouteOutcome::MonitorRemoved { to: key }
-                } else {
-                    // Target already gone: nothing to remove, nothing to reply
-                    // (OTP's demonitor signal to a dead pid is a no-op).
-                    RouteOutcome::Dropped
-                }
-            }
-            MonitorTarget::Name(_) => {
-                let normalized_ref = strip_ref_creation(&ref_);
-                let Some(target) = table.cancel_inbound_dist_name_monitor(&normalized_ref) else {
-                    return RouteOutcome::Dropped;
-                };
-                let signal = Signal::Demonitor {
-                    ref_id: normalized_ref,
-                };
-                push_signal_to(table, &target, signal)
-            }
-        },
-
-        // -----------------------------------------------------------------------
-        // MONITOR_P_EXIT (op 21) -- a monitored remote process exited.
-        //
-        // OTP: `dist.c case DOP_MONITOR_P_EXIT` (line 2688) -- `erts_proc_sig_send_monitor_down`.
-        // Delivers `Signal::Down` to the local monitoring process.
-        // -----------------------------------------------------------------------
-        DistMessage::MonitorPExit {
-            from,
-            to,
-            ref_,
-            reason,
-        } => {
-            let normalized_ref = strip_ref_creation(&ref_);
-            let object = match from {
-                MonitorTarget::Pid(pid) => MonitorObject::Pid(DreamPid::new(pid)),
-                MonitorTarget::Name(_) => {
-                    let key = strip_creation(to.clone());
-                    let Some((name, node)) = table
-                        .get(&key)
-                        .and_then(|proc| proc.rare_opt())
-                        .and_then(|rare| rare.name_monitors_out.get(&normalized_ref))
-                        .cloned()
-                    else {
-                        return RouteOutcome::Dropped;
-                    };
-                    MonitorObject::Name { name, node }
-                }
-            };
-            match etf_to_dream(&reason, atom_table) {
-                Ok(reason_term) => {
-                    let signal = Signal::Down {
-                        ref_id: normalized_ref,
-                        object,
-                        reason: reason_term,
-                    };
-                    push_signal_to(table, &to, signal)
-                }
-                Err(_) => RouteOutcome::Skipped {
-                    reason: "MONITOR_P_EXIT reason contains unsupported ETF shape",
-                },
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // PAYLOAD_MONITOR_P_EXIT (op 28) -- payload variant of MONITOR_P_EXIT.
-        //
-        // OTP: `dist.c case DOP_PAYLOAD_MONITOR_P_EXIT` (line 2687) -- same path as MONITOR_P_EXIT.
-        // -----------------------------------------------------------------------
-        DistMessage::PayloadMonitorPExit {
-            from,
-            to,
-            ref_,
-            reason,
-        } => {
-            let normalized_ref = strip_ref_creation(&ref_);
-            let object = match from {
-                MonitorTarget::Pid(pid) => MonitorObject::Pid(DreamPid::new(pid)),
-                MonitorTarget::Name(_) => {
-                    let key = strip_creation(to.clone());
-                    let Some((name, node)) = table
-                        .get(&key)
-                        .and_then(|proc| proc.rare_opt())
-                        .and_then(|rare| rare.name_monitors_out.get(&normalized_ref))
-                        .cloned()
-                    else {
-                        return RouteOutcome::Dropped;
-                    };
-                    MonitorObject::Name { name, node }
-                }
-            };
-            match etf_to_dream(&reason, atom_table) {
-                Ok(reason_term) => {
-                    let signal = Signal::Down {
-                        ref_id: normalized_ref,
-                        object,
-                        reason: reason_term,
-                    };
-                    push_signal_to(table, &to, signal)
-                }
-                Err(_) => RouteOutcome::Skipped {
-                    reason: "PAYLOAD_MONITOR_P_EXIT reason contains unsupported ETF shape",
-                },
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // UNLINK_ID (op 35) -- OTP-23 unlink protocol, mandatory at OTP 26+.
-        //
-        // OTP: `dist.c:2283-2311` enqueues an unlink signal to the local target
-        // (`erts_proc_sig_send_dist_unlink`); when the target drains it, OTP
-        // replies `UNLINK_ID_ACK` (`erl_proc_sig_queue.c:2753`,
-        // `reply_dist_unlink_ack`) on the same connection with the same `id`
-        // and swapped pids.  The pure router removes the link via
-        // `Signal::Unlink` and returns the ack for the async caller to send.
-        // A zero `id` means the peer does not expect an ack (OTP skips it).
-        // -----------------------------------------------------------------------
-        DistMessage::UnlinkId { id, from, to } => {
-            let signal = Signal::Unlink {
-                from: DreamPid::new(from.clone()),
-                id,
-            };
-            match push_signal_to(table, &to, signal) {
-                RouteOutcome::SignalPushed { to: pushed_to } if id != 0 => {
-                    // Ack flows local -> remote: from = our local pid (`to`),
-                    // to = the remote unlinker (`from`).
-                    let reply = Box::new(DistMessage::UnlinkIdAck {
-                        id,
-                        from: to,
-                        to: from,
-                    });
-                    RouteOutcome::SignalPushedWithReply {
-                        to: pushed_to,
-                        reply,
-                    }
-                }
-                other => other,
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // UNLINK_ID_ACK (op 36) -- the originator's confirmation that the peer
-        // processed our unlink.  At v0.4 single-link-per-pair the local unlink
-        // already completed when `unlink/1` ran; the ack needs no local action.
-        //
-        // OTP: `dist.c:2314-2337` -> `erts_proc_sig_send_dist_unlink_ack`
-        // finalises the pending-unlink state machine; DREAM has no pending
-        // state to clear at v0.4, so this is a no-op.
-        // -----------------------------------------------------------------------
-        DistMessage::UnlinkIdAck { .. } => RouteOutcome::Skipped {
-            reason: "UNLINK_ID_ACK: no pending unlink state to clear at v0.4",
-        },
-
-        // -----------------------------------------------------------------------
-        // GROUP_LEADER (op 7) -- update a process's group leader.
-        //
-        // Wire shape: {7, LeaderPid, MemberPid}. Push Signal::SetGroupLeader
-        // onto the member's signal queue; drain_signals applies it.
-        //
-        // OTP: `dist.c:2871-2882` -- `erts_proc_sig_send_group_leader(NULL,
-        // to, from, NIL)` where `from = leader`, `to = member`.
-        // -----------------------------------------------------------------------
-        DistMessage::GroupLeader { from, to } => {
-            let signal = Signal::SetGroupLeader {
-                new_leader: DreamPid::new(from),
-            };
-            push_signal_to(table, &strip_creation(to), signal)
-        }
-
-        // -----------------------------------------------------------------------
-        // SPAWN_REQUEST (ops 29/30) / SPAWN_REPLY (ops 31/32).
-        //
-        // Handled in the collect_dist_events + apply_events_to_table path.
-        // The legacy route_message path never sees these -- they are consumed
-        // by collect_dist_events before route_message is called.
-        // OTP: `dist.c:2791-2900`.
-        // -----------------------------------------------------------------------
-        DistMessage::SpawnRequest { .. } => RouteOutcome::Skipped {
-            reason: "SPAWN_REQUEST: handled by collect_dist_events + apply_events_to_table",
-        },
-
-        DistMessage::SpawnReply { .. } => RouteOutcome::Skipped {
-            reason: "SPAWN_REPLY: handled by collect_dist_events + apply_events_to_table",
-        },
-
-        // -----------------------------------------------------------------------
-        // ALIAS_SEND (ops 33/34) -- send to a process alias (OTP-24+).
-        //
-        // Resolve the alias ref in the local ProcessTable::alias_table; deliver
-        // to the owning pid.  Silent drop if alias is absent (deregistered),
-        // matching OTP `erts_proc_sig_send_alias_msg`.
-        //
-        // OTP: `dist.c:2555-2576`.
-        // -----------------------------------------------------------------------
-        DistMessage::AliasSend { alias, message, .. } => {
-            match etf_to_dream(&message, atom_table) {
-                Ok(dream_msg) => {
-                    // `alias_table` keys on the creation-0 mint shape; the wire
-                    // alias ref carries the EPMD creation -- strip before lookup.
-                    let alias_key = strip_ref_creation(&alias);
-                    // `DOP_ALIAS_SEND` (op 33) is a tokenless USER message
-                    // (`erts_proc_sig_send_alias_msg`): RESET the receiver (`None`),
-                    // never PRESERVE (#96a).
-                    if let Some(owner) = table.resolve_alias(&alias_key)
-                        && table.deliver_external_user(&owner, dream_msg, None)
-                    {
-                        return RouteOutcome::Delivered { to: owner };
-                    }
-                    // Alias absent or owner process dead: silent drop.
-                    RouteOutcome::Dropped
-                }
-                Err(_) => RouteOutcome::Skipped {
-                    reason: "ALIAS_SEND payload contains unsupported ETF shape",
-                },
-            }
-        }
-
-        // -----------------------------------------------------------------------
-        // ALTACT_SIG_SEND (op 37, OTP 28+, DFLAG_ALTACT_SIG).
-        //
-        // Unified signal replacing ALIAS_SEND (op 33), priority sends, and some
-        // exits when DFLAG_ALTACT_SIG is negotiated (the OTP 28+ default).
-        //
-        // Routing matrix (same logic as collect_dist_events):
-        //
-        //   is_exit=false, Pid    -> Delivered  (DOP_SEND path)
-        //   is_exit=false, Name   -> Delivered  (DOP_REG_SEND path)
-        //   is_exit=false, Alias  -> alias_table lookup + deliver (DOP_ALIAS_SEND path)
-        //   is_exit=true,  Pid    -> SignalPushed (EXIT2 semantics, not link-propagated)
-        //   is_exit=true,  Name   -> resolve + SignalPushed (EXIT2 path)
-        //   is_exit=true,  Alias  -> Dropped    (no alias-exit in DREAM ProcessTable)
-        //
-        // OTP reference: dist.c:1646 (encode), dist.c:2579 (decode),
-        // dist.h:182 (DOP_ALTACT_SIG_SEND = 37), dist.h:188-192 (flag bits),
-        // dist.h:69 (DFLAG_ALTACT_SIG = 0x20 << 32).
-        // -----------------------------------------------------------------------
-        DistMessage::AltactSigSend {
-            from,
-            to,
-            is_exit,
-            prio,
-            payload,
-            ..
-        } => {
-            match (is_exit, to) {
-                // ---- message signals (is_exit = false) --------------------
-                (false, AltactTarget::Pid(pid)) => match etf_to_dream(&payload, atom_table) {
-                    Ok(dream_msg) => {
-                        let target = strip_creation(pid.clone());
-                        // `DOP_ALTACT_SIG_SEND` (op 37) pid-message form is a
-                        // tokenless USER message: RESET the receiver (`None`), never
-                        // PRESERVE (#96a).
-                        if table.deliver_external_user(&target, dream_msg, None) {
-                            RouteOutcome::Delivered { to: target }
-                        } else {
-                            RouteOutcome::Dropped
-                        }
-                    }
-                    Err(_) => RouteOutcome::Skipped {
-                        reason: "ALTACT_SIG_SEND pid-message payload contains unsupported ETF shape",
-                    },
-                },
-                (false, AltactTarget::Name(name)) => {
-                    let Some(name_idx) = atom_table.by_name(name.as_str()) else {
-                        return RouteOutcome::Dropped;
-                    };
-                    let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
-                        return RouteOutcome::Dropped;
-                    };
-                    match etf_to_dream(&payload, atom_table) {
-                        Ok(dream_msg) => {
-                            // `DOP_ALTACT_SIG_SEND` (op 37) name-message form is a
-                            // tokenless USER message: RESET the receiver (`None`),
-                            // never PRESERVE (#96a).
-                            if table.deliver_external_user(&target, dream_msg, None) {
-                                RouteOutcome::Delivered { to: target }
-                            } else {
-                                RouteOutcome::Dropped
-                            }
-                        }
-                        Err(_) => RouteOutcome::Skipped {
-                            reason: "ALTACT_SIG_SEND name-message payload contains unsupported ETF shape",
-                        },
-                    }
-                }
-                (false, AltactTarget::Alias(alias)) => {
-                    // Alias-targeted message: same resolution as DOP_ALIAS_SEND,
-                    // but op 37 can carry the EEP-76 priority flag. Honour it only
-                    // when the resolved alias is an active priority alias (OTP's
-                    // `prio & ERTS_ML_FLG_PRIO_ALIAS` receiver-side gate).
-                    match etf_to_dream(&payload, atom_table) {
-                        Ok(dream_msg) => {
-                            let alias_key = strip_ref_creation(&alias);
-                            let is_prio = prio && table.is_priority_alias(&alias_key);
-                            if let Some(owner) = table.resolve_alias(&alias_key)
-                                && table.deliver_external_prio(&owner, dream_msg, is_prio)
-                            {
-                                return RouteOutcome::Delivered { to: owner };
-                            }
-                            RouteOutcome::Dropped
-                        }
-                        Err(_) => RouteOutcome::Skipped {
-                            reason: "ALTACT_SIG_SEND alias-message payload contains unsupported ETF shape",
-                        },
-                    }
-                }
-
-                // ---- exit signals (is_exit = true) ------------------------
-                // ALTACT_SIG exit is a direct exit/2 (not link-propagated),
-                // matching EXIT2 semantics. OTP: dist.c:2628.
-                (true, AltactTarget::Pid(pid)) => {
-                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
-                    push_exit_signal(table, &pid, from.clone(), exit_reason, false)
-                }
-                (true, AltactTarget::Name(name)) => {
-                    let Some(name_idx) = atom_table.by_name(name.as_str()) else {
-                        return RouteOutcome::Dropped;
-                    };
-                    let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
-                        return RouteOutcome::Dropped;
-                    };
-                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
-                    push_exit_signal(table, &target, from.clone(), exit_reason, false)
-                }
-                (true, AltactTarget::Alias(alias)) => {
-                    // Alias-targeted exit: resolve the alias ref to its owning
-                    // pid and deliver the exit (EXIT2 semantics, not
-                    // link-propagated). OTP passes the alias ref straight to
-                    // `erts_proc_sig_send_dist_exit`, which resolves it to the
-                    // owner at delivery time (`dist.c:2649-2683`). A
-                    // deregistered / unaliased ref is a no-op.
-                    let alias_key = strip_ref_creation(&alias);
-                    let Some(owner) = table.resolve_alias(&alias_key) else {
-                        return RouteOutcome::Dropped;
-                    };
-                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
-                    push_exit_signal(table, &owner, from.clone(), exit_reason, false)
-                }
-                // Future AltactTarget variant (the enum is #[non_exhaustive]):
-                // silently drop until DREAM learns to route it.
-                _ => RouteOutcome::Dropped,
-            }
-        }
-
-        // Catch-all for future DistMessage variants added to erly-erldist.
-        _ => RouteOutcome::Skipped {
-            reason: "unrecognised DistMessage variant; update router.rs when erly-erldist adds new ops",
-        },
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Maximum nesting depth allowed for an inbound dist exit-reason term.
-///
-/// Mirrors the depth cap applied to `binary_to_term/2` with `[safe]` in OTP.
-/// A malicious peer could send a deeply-nested tuple/list tree; bounding depth
-/// prevents pathological stack use in `etf_to_dream`.
-const MAX_EXIT_REASON_DEPTH: usize = 32;
-
-/// Maximum byte footprint allowed for an inbound dist exit-reason term.
-///
-/// Counts atoms by their name length, integers by their digit bytes, binaries
-/// by their content, and recurses into compound terms.  A 4 KiB ceiling is
-/// generous for any legitimate exit reason while blocking payloads designed to
-/// OOM the receiver.
-const MAX_EXIT_REASON_SIZE_BYTES: usize = 4096;
-
-/// Walk an `erly_etf::Term` and return `(depth, byte_size)`.
-///
-/// `byte_size` counts the logical content size of each node:
-/// - Atoms: name length in bytes.
-/// - SmallInteger: 1 byte; Integer: 4 bytes; BigInt: digit slice length.
-/// - Float: 8 bytes.
-/// - Binary / BitBinary: byte buffer length.
-/// - Compound (Tuple, List, Map, NewFun free-vars, NativeRecord fields):
-///   sum of their children, depth capped by recursion.
-/// - Pid / Port / Ref: 8 bytes each (identity reference, not full wire bytes).
-/// - Export: 3 atom name bytes (module + function + 1 for arity).
-/// - Nil: 1 byte.
-///
-/// Returns as soon as either limit is exceeded so the walk is O(min(n, cap)).
-fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
-    use erly_etf::Term as T;
-
-    fn walk(t: &T, depth: usize) -> (usize, usize) {
-        let self_depth = depth + 1;
-        match t {
-            T::Nil => (self_depth, 1),
-            T::SmallInteger(_) => (self_depth, 1),
-            T::Integer(_) => (self_depth, 4),
-            T::BigInt(b) => (self_depth, b.digits.len().max(1)),
-            T::Float(_) => (self_depth, 8),
-            T::Atom(a) => (self_depth, a.as_str().len().max(1)),
-            T::Binary(b) => (self_depth, b.len().max(1)),
-            T::BitBinary(b) => (self_depth, b.bytes().len().max(1)),
-            T::Pid(_) | T::Port(_) | T::Reference(_) => (self_depth, 8),
-            T::Export(e) => {
-                let sz = e.module.as_str().len() + e.function.as_str().len() + 1;
-                (self_depth, sz)
-            }
-            T::Tuple(elems) => {
-                let mut max_d = self_depth;
-                let mut total_sz = 0usize;
-                for elem in elems {
-                    let (d, s) = walk(elem, self_depth);
-                    max_d = max_d.max(d);
-                    total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
-                        return (max_d, total_sz);
-                    }
-                }
-                (max_d, total_sz)
-            }
-            T::List { elements, tail } => {
-                let mut max_d = self_depth;
-                let mut total_sz = 0usize;
-                for elem in elements {
-                    let (d, s) = walk(elem, self_depth);
-                    max_d = max_d.max(d);
-                    total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
-                        return (max_d, total_sz);
-                    }
-                }
-                let (td, ts) = walk(tail, self_depth);
-                (max_d.max(td), total_sz.saturating_add(ts))
-            }
-            T::Map(pairs) => {
-                let mut max_d = self_depth;
-                let mut total_sz = 0usize;
-                for (k, v) in pairs {
-                    for t in [k, v] {
-                        let (d, s) = walk(t, self_depth);
-                        max_d = max_d.max(d);
-                        total_sz = total_sz.saturating_add(s);
-                        if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
-                            return (max_d, total_sz);
-                        }
-                    }
-                }
-                (max_d, total_sz)
-            }
-            T::NewFun(f) => {
-                let base = f.module.as_str().len() + 16 + 8; // uniq + pid
-                let mut max_d = self_depth;
-                let mut total_sz = base;
-                for fv in &f.free_vars {
-                    let (d, s) = walk(fv, self_depth);
-                    max_d = max_d.max(d);
-                    total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
-                        return (max_d, total_sz);
-                    }
-                }
-                (max_d, total_sz)
-            }
-            T::NativeRecord(r) => {
-                let base = r.module.as_str().len() + r.name.as_str().len();
-                let mut max_d = self_depth;
-                let mut total_sz = base;
-                for (_field_name, val) in &r.fields {
-                    let (d, s) = walk(val, self_depth);
-                    max_d = max_d.max(d);
-                    total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
-                        return (max_d, total_sz);
-                    }
-                }
-                (max_d, total_sz)
-            }
-        }
-    }
-
-    walk(term, 0)
-}
-
-/// Convert an ETF term carrying an exit reason to `ExitReason`.
-///
-/// OTP representation: the atom `kill` from `erlang:exit(Pid, kill)` is
-/// the designated kill signal; the atom `normal` is the normal-exit sentinel;
-/// everything else is an abnormal reason.
-///
-/// # Exit-reason validation
-///
-/// A cookie-authenticated peer is partially trusted, but a malformed reason
-/// (an ETF shape that `etf_to_dream` cannot decode) must not silently become
-/// a raw unintelligible internal state.  When decode fails, the reason is
-/// substituted with `{error, malformed_reason}` -- an observable abnormal
-/// exit that a trapping receiver can pattern-match on, rather than a
-/// silent drop or a meaningless atom.
-///
-/// # Depth + size cap (resilience)
-///
-/// An exit-reason term that exceeds `MAX_EXIT_REASON_DEPTH` (32) or
-/// `MAX_EXIT_REASON_SIZE_BYTES` (4 096) is replaced by the atom
-/// `oversized_exit_reason` and logged at WARN level naming the peer.  The exit
-/// signal is still delivered -- the semantics are preserved; only the reason
-/// is sanitised.
-///
-/// ERTS does not impose an explicit size cap on dist exit reasons (it trusts
-/// the authenticated peer); this cap is a DREAM resilience extension for
-/// single-tenant deployments that want defense-in-depth against an unexpected
-/// misbehaving peer.
-fn etf_term_to_exit_reason(
-    reason: &erly_etf::Term,
-    atom_table: &Arc<AtomTable>,
-    peer: &ErlPid,
-) -> ExitReason {
-    use erly_etf::Term as EtfTerm;
-    match reason {
-        EtfTerm::Atom(a) if a.as_str() == "kill" => ExitReason::Kill,
-        EtfTerm::Atom(a) if a.as_str() == "normal" => ExitReason::Normal,
-        other => {
-            // Depth + size guard: walk the ETF tree before decoding.
-            let (depth, size) = etf_term_depth_and_size(other);
-            if depth > MAX_EXIT_REASON_DEPTH || size > MAX_EXIT_REASON_SIZE_BYTES {
-                tracing::warn!(
-                    target: "dreamvm_distribution::exit_reason",
-                    peer = %peer,
-                    depth,
-                    size,
-                    max_depth = MAX_EXIT_REASON_DEPTH,
-                    max_size = MAX_EXIT_REASON_SIZE_BYTES,
-                    "dist exit reason from peer exceeds size/depth cap; \
-                     substituting oversized_exit_reason atom"
-                );
-                return oversized_exit_reason_term(atom_table);
-            }
-            match etf_to_dream(other, atom_table) {
-                Ok(t) => ExitReason::Abnormal(t),
-                Err(_) => {
-                    // Malformed peer reason: substitute {error, malformed_reason}.
-                    // A trapping receiver observes this rather than an opaque
-                    // internal state; the `error` tag signals the substitution.
-                    tracing::debug!(
-                        target: "dreamvm_distribution::exit_reason",
-                        "dist exit reason could not be decoded from ETF; substituting \
-                         {{error, malformed_reason}}"
-                    );
-                    malformed_reason_term(atom_table)
-                }
-            }
-        }
-    }
-}
-
-/// Build the `oversized_exit_reason` atom substitution for exit-reason terms
-/// that exceed the depth or size cap.
-///
-/// Returns an `ExitReason::Abnormal` carrying a single atom so a trapping
-/// receiver can observe the substitution via pattern-match on
-/// `oversized_exit_reason`.
-fn oversized_exit_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
-    let idx = atom_table
-        .intern("oversized_exit_reason")
-        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
-    ExitReason::Abnormal(Term::atom_indexed(idx))
-}
-
-/// Build the `{error, malformed_reason}` substitution term for undecipherable
-/// peer exit reasons.
-///
-/// Used by both `etf_term_to_exit_reason` (legacy route_message path) and
-/// `term_to_exit_reason` (apply_events_to_table path).
-fn malformed_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
-    let error_idx = atom_table
-        .intern("error")
-        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
-    let reason_idx = atom_table
-        .intern("malformed_reason")
-        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
-    ExitReason::Abnormal(Term::tuple(vec![
-        Term::atom_indexed(error_idx),
-        Term::atom_indexed(reason_idx),
-    ]))
-}
-
-/// Push an exit signal onto a local process's signal queue.
-///
-/// `link_exit` distinguishes a link-propagated exit (DOP_EXIT /
-/// DOP_PAYLOAD_EXIT, OTP `ERTS_SIG_Q_OP_EXIT_LINKED`) from a direct
-/// `erlang:exit/2` (DOP_EXIT2 / DOP_PAYLOAD_EXIT2, `ERTS_SIG_Q_OP_EXIT`).
-/// The drain path consults the flag to remove the link from the receiver's
-/// link set on a link-propagated exit.
-fn push_exit_signal(
-    table: &mut ProcessTable,
-    to: &ErlPid,
-    from: ErlPid,
-    reason: ExitReason,
-    link_exit: bool,
-) -> RouteOutcome {
-    // Exit-to trace: matches the registered name of the local target
-    // receiving a cross-node exit signal (DOP_EXIT / DOP_EXIT2 / their
-    // PAYLOAD variants). Lookup uses the stripped creation key because
-    // the table is indexed without creation; the trace fires before
-    // push_signal_to performs the same lookup, so a match here proves
-    // the inbound signal will reach the table. Enable with:
-    //   DREAM_LOG=dreamvm_distribution::exit_to=trace \
-    //   DREAMVM_TRACE_EXIT_TO=<registered-name>
-    if tracing::enabled!(target: "dreamvm_distribution::exit_to", tracing::Level::TRACE)
-        && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
-    {
-        let key = strip_creation(to.clone());
-        let to_label = table
-            .registered_name(&key)
-            .map(|atom| atom.as_str().to_string());
-        if to_label.as_deref() == Some(target_name.as_str()) {
-            let via = if link_exit {
-                "dist-link-prop"
-            } else {
-                "dist-exit/2"
-            };
-            tracing::trace!(
-                target: "dreamvm_distribution::exit_to",
-                from = ?from,
-                to = ?key,
-                to_name = %target_name,
-                reason = ?reason,
-                link_exit,
-                via,
-                "exit_to",
-            );
-        }
-    }
-    let from_dream = DreamPid::new(from);
-    let signal = Signal::Exit {
-        from: from_dream,
-        reason,
-        link_exit,
-        // A cross-node exit signal is never a self-exit (sender and receiver
-        // live on different nodes), so the NORMAL_KILLS quirk never applies.
-        normal_kills: false,
-        trace_token: None,
-        // Plain dist EXIT/EXIT2 / link-exit: priority is either not read (plain
-        // EXIT) or re-derived at the receiver (link-exit).
-        priority: false,
-    };
-    push_signal_to(table, to, signal)
-}
-
-/// Push a typed signal onto the signal queue of the process identified by `to`.
-///
-/// Returns `SignalPushed` on success, `Dropped` if the pid is not in the table.
-///
-/// `to` is normalised to `creation = 0` before the table lookup, matching the
-/// `strip_creation` rationale on the SEND / SEND_SENDER arms: DREAM's process-
-/// table key includes creation, but DREAM mints local pids with creation = 0
-/// and the inbound `to` field carries the EPMD-assigned creation. Without
-/// stripping, every cross-node Link / Exit / Monitor / Demonitor / Unlink
-/// signal silently drops on the receive side.
-fn push_signal_to(table: &mut ProcessTable, to: &ErlPid, signal: Signal) -> RouteOutcome {
-    let key = strip_creation(to.clone());
-    if let Some(proc) = table.get_mut(&key) {
-        proc.push_signal(signal);
-        table.pending_wakeups.push(key.clone());
-        RouteOutcome::SignalPushed { to: key }
-    } else {
-        RouteOutcome::Dropped
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3801,775 +2612,138 @@ mod tests {
         ErlRef::new(node, 0, &[n]).expect("valid ref")
     }
 
-    fn spawn_pid(table: &mut ProcessTable) -> ErlPid {
+    fn make_peer_ref(node: &str, n: u32) -> ErlRef {
+        ErlRef::new(node.parse::<ErlAtom>().unwrap(), 0, &[n]).expect("valid peer ref")
+    }
+
+    fn spawn_pid(table: &mut ProcessTable) -> DreamPid {
         use dreamvm_process::SpawnOpts;
         table.spawn(SpawnOpts::default())
+    }
+
+    fn carrying_peer(message: &DistMessage) -> erly_symbols::NodeName {
+        let source = match message {
+            DistMessage::Link { from, .. }
+            | DistMessage::UnlinkId { from, .. }
+            | DistMessage::UnlinkIdAck { from, .. }
+            | DistMessage::MonitorP { from, .. }
+            | DistMessage::DemonitorP { from, .. }
+            | DistMessage::Exit { from, .. }
+            | DistMessage::PayloadExit { from, .. }
+            | DistMessage::Exit2 { from, .. }
+            | DistMessage::PayloadExit2 { from, .. } => from.node().as_str(),
+            _ => "remote@host",
+        };
+        erly_symbols::NodeName::parse(source).expect("test peer source is a valid node")
+    }
+
+    fn collect_dist_events(
+        message: &DistMessage,
+        atom_table: &Arc<AtomTable>,
+        inbox: &dreamvm_resources::DistInboxSender,
+    ) -> Result<bool, DistError> {
+        super::collect_dist_events(message, atom_table, inbox, &carrying_peer(message))
+    }
+
+    fn collect_dist_events_for_recipient(
+        message: &DistMessage,
+        atom_table: &Arc<AtomTable>,
+        inbox: &dreamvm_resources::DistInboxSender,
+        monitor_route: Option<(DreamRef, DistMonitorRecipient)>,
+    ) -> Result<bool, DistError> {
+        super::collect_dist_events_for_recipient(
+            message,
+            atom_table,
+            inbox,
+            &carrying_peer(message),
+            monitor_route,
+        )
     }
 
     fn off(term: dreamvm_term::Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
     }
 
+    fn distributed_inbox(
+        node: &str,
+        creation: u32,
+    ) -> (
+        dreamvm_resources::DistInboxSender,
+        dreamvm_resources::DistInboxReceiver,
+    ) {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let owner = domain
+            .begin_distribution_incarnation()
+            .expect("fresh test domain");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse(node).expect("valid test node"),
+            creation,
+        )
+        .expect("test identity is not already live");
+        domain
+            .activate_distribution(&owner, &mut reservation)
+            .expect("activate test identity");
+        dreamvm_resources::DistInbox::new_in_domain(domain)
+    }
+
+    fn distributed_domain(node: &str, creation: u32) -> dreamvm_term::VmIdentityDomain {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let owner = domain
+            .begin_distribution_incarnation()
+            .expect("fresh test domain");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse(node).expect("valid test node"),
+            creation,
+        )
+        .expect("test identity is not already live");
+        domain
+            .activate_distribution(&owner, &mut reservation)
+            .expect("activate test identity");
+        domain
+    }
+
+    fn local_inbox() -> (
+        dreamvm_resources::DistInboxSender,
+        dreamvm_resources::DistInboxReceiver,
+    ) {
+        dreamvm_resources::DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new())
+    }
+
     // -----------------------------------------------------------------------
     // SEND routing
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn send_to_live_pid_delivers_message() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-
-        let msg = Box::new(DistMessage::Send {
-            to: pid.clone(),
-            message: EtfTerm::Integer(42),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Delivered { .. }));
-
-        // Confirm message is in the mailbox.
-        let proc = table.get(&pid).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1);
-    }
-
-    #[test]
-    fn send_to_dead_pid_is_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let dead_pid = make_erl_pid("nonode@nohost");
-
-        let msg = Box::new(DistMessage::Send {
-            to: dead_pid,
-            message: EtfTerm::Integer(1),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Dropped));
-    }
 
     // -----------------------------------------------------------------------
     // EXIT signal routing
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn exit_normal_pushes_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::Exit {
-            from: from.clone(),
-            to: pid.clone(),
-            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap()),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::SignalPushed { .. }));
-
-        let proc = table.get(&pid).unwrap();
-        assert!(proc.has_pending_signals());
-        // Wakeups recorded.
-        assert!(!table.pending_wakeups.is_empty());
-    }
-
-    #[test]
-    fn exit_kill_pushes_kill_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::Exit {
-            from: from.clone(),
-            to: pid.clone(),
-            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        let proc = table.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        assert!(matches!(
-            sig,
-            Signal::Exit {
-                reason: ExitReason::Kill,
-                ..
-            }
-        ));
-    }
-
-    /// DOP_EXIT is link-propagated: the pushed signal must carry
-    /// `link_exit == true` so the drain removes the link.  DOP_EXIT2 is a
-    /// direct `exit/2` and must carry `link_exit == false`.
-    #[test]
-    fn exit_sets_link_exit_true_exit2_sets_false() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let from = make_erl_pid("sender@host");
-
-        // DOP_EXIT -> link_exit == true.
-        let pid_link = spawn_pid(&mut table);
-        route_message(
-            Box::new(DistMessage::Exit {
-                from: from.clone(),
-                to: pid_link.clone(),
-                reason: EtfTerm::Atom(ErlAtom::from_utf8(b"crash").unwrap()),
-                trace_token: None,
-            }),
-            &mut table,
-            &at,
-        );
-        let sig = table.get_mut(&pid_link).unwrap().next_signal().unwrap();
-        assert!(
-            matches!(
-                sig,
-                Signal::Exit {
-                    link_exit: true,
-                    ..
-                }
-            ),
-            "DOP_EXIT must set link_exit=true (ERTS_SIG_Q_OP_EXIT_LINKED)"
-        );
-
-        // DOP_EXIT2 -> link_exit == false.
-        let pid_exit2 = spawn_pid(&mut table);
-        route_message(
-            Box::new(DistMessage::Exit2 {
-                from: from.clone(),
-                to: pid_exit2.clone(),
-                reason: EtfTerm::Atom(ErlAtom::from_utf8(b"crash").unwrap()),
-                trace_token: None,
-            }),
-            &mut table,
-            &at,
-        );
-        let sig = table.get_mut(&pid_exit2).unwrap().next_signal().unwrap();
-        assert!(
-            matches!(
-                sig,
-                Signal::Exit {
-                    link_exit: false,
-                    ..
-                }
-            ),
-            "DOP_EXIT2 must set link_exit=false (ERTS_SIG_Q_OP_EXIT)"
-        );
-
-        // DOP_PAYLOAD_EXIT follows DOP_EXIT (link-propagated).
-        let pid_payload = spawn_pid(&mut table);
-        route_message(
-            Box::new(DistMessage::PayloadExit {
-                from,
-                to: pid_payload.clone(),
-                reason: EtfTerm::Atom(ErlAtom::from_utf8(b"crash").unwrap()),
-                trace_token: None,
-            }),
-            &mut table,
-            &at,
-        );
-        let sig = table.get_mut(&pid_payload).unwrap().next_signal().unwrap();
-        assert!(
-            matches!(
-                sig,
-                Signal::Exit {
-                    link_exit: true,
-                    ..
-                }
-            ),
-            "DOP_PAYLOAD_EXIT must set link_exit=true"
-        );
-    }
-
-    #[test]
-    fn exit_abnormal_pushes_abnormal_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::Exit {
-            from,
-            to: pid.clone(),
-            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"oops").unwrap()),
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        let proc = table.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        assert!(matches!(
-            sig,
-            Signal::Exit {
-                reason: ExitReason::Abnormal(_),
-                ..
-            }
-        ));
-    }
-
     // -----------------------------------------------------------------------
     // LINK signal routing
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn link_pushes_link_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("remote@host");
-
-        let msg = Box::new(DistMessage::Link {
-            from: from.clone(),
-            to: pid.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::SignalPushed { .. }));
-
-        let proc = table.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        assert!(matches!(sig, Signal::Link { .. }));
-    }
 
     // -----------------------------------------------------------------------
     // MONITOR_P_EXIT signal routing
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn monitor_p_exit_pushes_down_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from_pid = make_erl_pid("monitored@host");
-        let ref_ = make_erl_ref(77);
-
-        let msg = Box::new(DistMessage::MonitorPExit {
-            from: MonitorTarget::Pid(from_pid.clone()),
-            to: pid.clone(),
-            ref_: ref_.clone(),
-            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap()),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::SignalPushed { .. }));
-
-        let proc = table.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        assert!(matches!(sig, Signal::Down { .. }));
-    }
-
     // -----------------------------------------------------------------------
     // SEND wakeup propagation (must-fix 1 regression)
     // -----------------------------------------------------------------------
-
-    /// Inbound SEND to a *Waiting* pid must push the pid into
-    /// `pending_wakeups` so the scheduler can wake a parked process.
-    ///
-    /// Regression test for C2 fix-pass: SEND delivery previously deposited
-    /// the message without recording a wakeup, leaving Waiting processes
-    /// stranded. Post-#46: `deliver_external` only generates a wakeup
-    /// when the receiver is parked (`Waiting`) -- a `Runnable` receiver
-    /// is already scheduled and a redundant wake would just feed the
-    /// dedup guard. Test parks the receiver first to exercise the live
-    /// case.
-    #[test]
-    fn send_to_waiting_pid_populates_wakeup_vec() {
-        use dreamvm_process::ProcessStatus;
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
-
-        let msg = Box::new(DistMessage::Send {
-            to: pid.clone(),
-            message: EtfTerm::Integer(42),
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        assert!(
-            !table.pending_wakeups.is_empty(),
-            "wakeup must be recorded after SEND to a Waiting receiver"
-        );
-        assert_eq!(
-            table.pending_wakeups[0], pid,
-            "wakeup pid must be the delivery target"
-        );
-    }
-
-    /// Inbound SEND to a *Runnable* pid must NOT generate a redundant
-    /// wakeup: the receiver is already on the run queue. Post-#46 fix
-    /// dedup at `deliver_external` saves the scheduler one drain entry
-    /// per cross-node message to an already-scheduled process.
-    #[test]
-    fn send_to_runnable_pid_skips_redundant_wakeup() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        // Default spawn leaves the process Runnable.
-
-        let msg = Box::new(DistMessage::Send {
-            to: pid.clone(),
-            message: EtfTerm::Integer(42),
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        assert!(
-            table.pending_wakeups.is_empty(),
-            "no wakeup obligation for a Runnable receiver (already scheduled)"
-        );
-    }
-
-    /// Inbound SEND_SENDER to a *Waiting* pid must populate `pending_wakeups`.
-    #[test]
-    fn send_sender_to_waiting_pid_populates_wakeup_vec() {
-        use dreamvm_process::ProcessStatus;
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
-        let from = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::SendSender {
-            from,
-            to: pid.clone(),
-            message: EtfTerm::Integer(7),
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        assert!(
-            !table.pending_wakeups.is_empty(),
-            "wakeup must be recorded after SEND_SENDER to a Waiting receiver"
-        );
-        assert_eq!(
-            table.pending_wakeups[0], pid,
-            "wakeup pid must be the delivery target"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // SEND_SENDER routing
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn send_sender_delivers_message() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::SendSender {
-            from: from.clone(),
-            to: pid.clone(),
-            message: EtfTerm::Integer(99),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Delivered { .. }));
-
-        let proc = table.get(&pid).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1);
-    }
-
     // -----------------------------------------------------------------------
     // Skipped / deferred paths
     // -----------------------------------------------------------------------
-
-    /// REG_SEND to a name that is not registered locally is silently
-    /// dropped, matching OTP `dist.c:2462-2506` (unresolved name -> heap
-    /// fragment freed, no error to sender).
-    #[test]
-    fn reg_send_to_unregistered_name_is_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let from = make_erl_pid("sender@host");
-        let to_name = ErlAtom::from_utf8(b"no_such_name").unwrap();
-
-        let msg = Box::new(DistMessage::RegSend {
-            from,
-            to_name,
-            message: EtfTerm::Nil,
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Dropped));
-    }
-
-    /// REG_SEND to a registered name resolves via the name table and
-    /// delivers to the resolved pid's mailbox, recording a wakeup when
-    /// the resolved process is parked (Waiting).
-    #[test]
-    fn reg_send_to_registered_name_delivers() {
-        use dreamvm_process::ProcessStatus;
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let name_idx = at.intern("worker").unwrap();
-        table.register_name(name_idx, pid.clone()).unwrap();
-        // Park the receiver so the wakeup obligation is exercised; a
-        // Runnable receiver would not generate one post-#46.
-        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
-        let from = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::RegSend {
-            from,
-            to_name: ErlAtom::from_utf8(b"worker").unwrap(),
-            message: EtfTerm::Integer(123),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Delivered { .. }));
-
-        let proc = table.get(&pid).unwrap();
-        assert_eq!(
-            proc.inbox.message_len(),
-            1,
-            "message must reach the named pid"
-        );
-        assert!(
-            !table.pending_wakeups.is_empty(),
-            "REG_SEND delivery must record a wakeup for a Waiting receiver"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // MONITOR_P routing
     // -----------------------------------------------------------------------
 
-    /// MONITOR_P with a pid target pushes a `Signal::Monitor` so the local
-    /// target records the remote watcher in `monitors_in`.
-    #[test]
-    fn monitor_p_pid_target_pushes_monitor_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let watcher = make_erl_pid("watcher@host");
-        let ref_ = make_erl_ref(55);
-
-        let msg = Box::new(DistMessage::MonitorP {
-            from: watcher.clone(),
-            to: MonitorTarget::Pid(pid.clone()),
-            ref_,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::SignalPushed { .. }));
-
-        let sig = table.get_mut(&pid).unwrap().next_signal().unwrap();
-        match sig {
-            Signal::Monitor { by, .. } => {
-                assert_eq!(by.inner(), &watcher, "watcher must be the remote pid");
-            }
-            other => panic!("expected Signal::Monitor; got {other:?}"),
-        }
-    }
-
-    /// MONITOR_P against a local pid that is dead/missing must reply with a
-    /// `DOP_MONITOR_P_EXIT` carrying reason `noproc`, not silently drop.
-    ///
-    /// OTP `dist.c:2379-2412`: when the watched pid is internal but
-    /// `erts_proc_sig_send_monitor` fails (target not alive), OTP falls through
-    /// to `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)`.  The
-    /// reply tuple is `{DOP_MONITOR_P_EXIT, watched, watcher, ref, noproc}`
-    /// (`dist.c:1494-1513`), i.e. `from = watched`, `to = watcher`.
-    #[test]
-    fn monitor_p_dead_pid_replies_noproc() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        // Never spawned -> not in the table (mirrors an already-exited pid).
-        let dead = make_erl_pid("nonode@nohost");
-        let watcher = make_erl_pid("watcher@host");
-        let ref_ = make_erl_ref(91);
-
-        let msg = Box::new(DistMessage::MonitorP {
-            from: watcher.clone(),
-            to: MonitorTarget::Pid(dead.clone()),
-            ref_: ref_.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        match outcome {
-            RouteOutcome::ReplyOnly { reply } => match reply.as_ref() {
-                DistMessage::MonitorPExit {
-                    from,
-                    to,
-                    ref_: r,
-                    reason,
-                } => {
-                    assert_eq!(
-                        from,
-                        &MonitorTarget::Pid(dead),
-                        "noproc reply `from` must be the watched (dead) pid"
-                    );
-                    assert_eq!(to, &watcher, "noproc reply `to` must be the remote watcher");
-                    assert_eq!(r, &ref_, "noproc reply must echo the monitor ref");
-                    assert!(
-                        matches!(reason, EtfTerm::Atom(a) if a.as_str() == "noproc"),
-                        "reason must be the atom noproc"
-                    );
-                }
-                other => panic!("expected MonitorPExit reply; got {other:?}"),
-            },
-            other => panic!("expected ReplyOnly with a noproc MONITOR_P_EXIT; got {other:?}"),
-        }
-    }
-
-    /// MONITOR_P with an unregistered name target replies noproc immediately,
-    /// and the reply's `from` (watched) slot must be the *name atom* -- not the
-    /// watcher pid. OTP delivers the immediate `DOWN` as `{Name, Node}`, so the
-    /// wire `Watched` field must carry the monitored name.
-    ///
-    /// OTP `dist.c:2375-2408`: `erts_whereis_name_to_id` returns `am_undefined`
-    /// when the name is not registered; the handler replies `noproc` via
-    /// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)` where
-    /// `watched` is the atom name. Wire shape `dist.c:1494-1516`:
-    /// `{DOP_MONITOR_P_EXIT, Watched, Watcher, Ref, Reason}`.
-    #[test]
-    fn monitor_p_unregistered_name_replies_noproc_with_name_as_watched() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let watcher = make_erl_pid("watcher@host");
-        let ref_ = make_erl_ref(56);
-        let name = ErlAtom::from_utf8(b"some_name").unwrap();
-
-        let msg = Box::new(DistMessage::MonitorP {
-            from: watcher.clone(),
-            to: MonitorTarget::Name(name.clone()),
-            ref_: ref_.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        match outcome {
-            RouteOutcome::ReplyOnly { reply } => match reply.as_ref() {
-                DistMessage::MonitorPExit {
-                    from,
-                    to,
-                    ref_: r,
-                    reason,
-                } => {
-                    assert_eq!(
-                        from,
-                        &MonitorTarget::Name(name),
-                        "noproc reply `from` must be the watched name atom, not the watcher pid"
-                    );
-                    assert_eq!(to, &watcher, "noproc reply `to` must be the remote watcher");
-                    assert_eq!(r, &ref_, "noproc reply must echo the monitor ref");
-                    assert!(
-                        matches!(reason, EtfTerm::Atom(a) if a.as_str() == "noproc"),
-                        "reason must be the atom noproc"
-                    );
-                }
-                other => panic!("expected MonitorPExit reply; got {other:?}"),
-            },
-            other => panic!("expected ReplyOnly with a noproc MONITOR_P_EXIT; got {other:?}"),
-        }
-    }
-
-    /// MONITOR_P with a registered name target pushes Signal::Monitor.
-    ///
-    /// OTP `dist.c:2387-2412`: when the name resolves to a live pid,
-    /// `erts_proc_sig_send_monitor` is called on the target.
-    #[test]
-    fn monitor_p_registered_name_delivers_monitor_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let target = spawn_pid(&mut table);
-        // Register the target under an atom name.
-        let name_idx = at.intern("myserver").unwrap();
-        table
-            .register_name(name_idx.clone(), target.clone())
-            .expect("register should succeed");
-        let watcher = make_erl_pid("watcher@host");
-        let ref_ = make_erl_ref(88);
-
-        let msg = Box::new(DistMessage::MonitorP {
-            from: watcher,
-            to: MonitorTarget::Name(ErlAtom::from_utf8(b"myserver").unwrap()),
-            ref_: ref_.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::SignalPushed { .. }),
-            "MONITOR_P to a registered name must push Signal::Monitor; got {outcome:?}"
-        );
-        // The target should have a Monitor signal in its queue.
-        let proc = table.get(&target).unwrap();
-        assert_eq!(proc.inbox.signal_len(), 1, "one signal queued");
-    }
-
-    /// DEMONITOR_P with a pid target removes the monitor recorded on the local
-    /// watched process (`monitors_in`), mirroring the MONITOR_P path.
-    ///
-    /// OTP `dist.c:2433-2434`: `is_internal_pid(watched)` ->
-    /// `erts_proc_sig_send_dist_demonitor(watcher, watched, ref)`, which
-    /// removes the monitor entry on the local target.
-    #[test]
-    fn demonitor_p_pid_target_removes_local_monitor() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let watched = spawn_pid(&mut table);
-        let watcher = make_erl_pid("watcher@host");
-        let ref_ = make_erl_ref(64);
-
-        // Record the inbound monitor on the local target as the MONITOR_P
-        // drain would (`monitors_in[ref] = watcher`).
-        table
-            .get_mut(&watched)
-            .unwrap()
-            .rare_mut()
-            .monitors_in
-            .insert(ref_.clone(), watcher.clone());
-
-        let msg = Box::new(DistMessage::DemonitorP {
-            from: watcher,
-            to: MonitorTarget::Pid(watched.clone()),
-            ref_: ref_.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::MonitorRemoved { .. }),
-            "DEMONITOR_P to a live local pid must act, not Skip; got {outcome:?}"
-        );
-        assert!(
-            !table
-                .get(&watched)
-                .unwrap()
-                .rare_opt()
-                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
-            "DEMONITOR_P must remove the local monitors_in entry"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // UNLINK_ID / UNLINK_ID_ACK routing
     // -----------------------------------------------------------------------
-
-    /// UNLINK_ID to a live local pid pushes a `Signal::Unlink` and returns an
-    /// UNLINK_ID_ACK reply with swapped pids and the same id.
-    #[test]
-    fn unlink_id_pushes_unlink_and_replies_ack() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let remote = make_erl_pid("remote@host");
-
-        let msg = Box::new(DistMessage::UnlinkId {
-            id: 42,
-            from: remote.clone(),
-            to: pid.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        match outcome {
-            RouteOutcome::SignalPushedWithReply { to, reply } => {
-                assert_eq!(to, pid);
-                match *reply {
-                    DistMessage::UnlinkIdAck { id, from, to } => {
-                        assert_eq!(id, 42, "ack must echo the unlink id");
-                        assert_eq!(from, pid, "ack from must be the local pid");
-                        assert_eq!(to, remote, "ack to must be the remote unlinker");
-                    }
-                    other => panic!("expected UnlinkIdAck reply; got {other:?}"),
-                }
-            }
-            other => panic!("expected SignalPushedWithReply; got {other:?}"),
-        }
-
-        // The pushed signal is a Signal::Unlink from the remote pid.
-        let sig = table.get_mut(&pid).unwrap().next_signal().unwrap();
-        assert!(matches!(sig, Signal::Unlink { .. }));
-    }
-
-    /// UNLINK_ID with id == 0 means the peer expects no ack (OTP skips it).
-    #[test]
-    fn unlink_id_zero_id_no_ack() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let remote = make_erl_pid("remote@host");
-
-        let msg = Box::new(DistMessage::UnlinkId {
-            id: 0,
-            from: remote,
-            to: pid.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::SignalPushed { .. }),
-            "id==0 must push the unlink but produce no ack"
-        );
-    }
-
-    /// UNLINK_ID to a dead pid is dropped, with no ack.
-    #[test]
-    fn unlink_id_to_dead_pid_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let dead = make_erl_pid("nonode@nohost");
-        let remote = make_erl_pid("remote@host");
-
-        let msg = Box::new(DistMessage::UnlinkId {
-            id: 7,
-            from: remote,
-            to: dead,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Dropped));
-    }
-
-    /// UNLINK_ID_ACK is a no-op at v0.4 (no pending unlink state to clear).
-    #[test]
-    fn unlink_id_ack_is_noop() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let a = make_erl_pid("a@host");
-        let b = make_erl_pid("b@host");
-
-        let msg = Box::new(DistMessage::UnlinkIdAck {
-            id: 1,
-            from: a,
-            to: b,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Skipped { .. }));
-    }
-
-    #[test]
-    fn payload_exit_pushes_signal() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("remote@host");
-
-        let msg = Box::new(DistMessage::PayloadExit {
-            from: from.clone(),
-            to: pid.clone(),
-            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"crash").unwrap()),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::SignalPushed { .. }));
-    }
 
     // -----------------------------------------------------------------------
     // collect_dist_events tests (task #5 chunk 2)
@@ -4589,7 +2763,6 @@ mod tests {
         use std::sync::Arc;
 
         use dreamvm_atom_table::AtomTable;
-        use dreamvm_resources::DistInbox;
         use erly_etf::Term as EtfTerm;
         use erly_symbols::Atom as ErlAtom;
 
@@ -4608,8 +2781,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let result = collect_dist_events(&msg, &at, &tx, None, 0);
+        let (tx, rx) = local_inbox();
+        let result = collect_dist_events(&msg, &at, &tx);
         drop(tx);
         drop(rx);
 
@@ -4621,22 +2794,14 @@ mod tests {
 
     /// `SEND` on the wire pushes exactly one `DistEvent::Send` onto the inbox.
     ///
-    /// Verifies the basic collect path: ETF conversion + strip_creation happen
-    /// inside `collect_dist_events`, not in the caller. The inbox sender/receiver
-    /// pair confirms the event arrives and carries the correct target pid (with
-    /// creation stripped) and the decoded message term.
+    /// Verifies the basic collect path: ETF conversion and exact identity
+    /// classification happen inside `collect_dist_events`, not in the caller.
+    /// The event retains the receiving VM's local provenance and projects its
+    /// live wire identity.
     #[test]
     fn collect_dist_events_pushes_send() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
-        let pid = {
-            let mut table = process_table(&at);
-            // Spawn to get a valid local pid, then give it an EPMD creation so
-            // we can verify strip_creation zeroes it back on collection.
-            let raw = spawn_pid(&mut table);
-            ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 7)
-        };
+        let pid = ErlPid::new("collect-send@host".parse().unwrap(), 1, 0, 7);
 
         let msg = DistMessage::Send {
             to: pid.clone(),
@@ -4644,8 +2809,9 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = distributed_inbox("collect-send@host", 7);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "SEND must push a DistEvent");
@@ -4654,13 +2820,9 @@ mod tests {
         assert_eq!(drained.len(), 1);
         match &drained[0] {
             dreamvm_resources::DistEvent::Send { to, msg: m, .. } => {
-                // creation must be stripped to 0.
-                assert_eq!(
-                    to.inner().creation(),
-                    0,
-                    "strip_creation must zero creation"
-                );
-                assert_eq!(to.inner().id(), pid.id(), "pid id preserved");
+                assert_eq!(to.local_parts(&identity_domain), Some((1, 0)));
+                assert_eq!(to.to_erly().creation(), 7, "live creation is retained");
+                assert_eq!(to.to_erly().id(), pid.id(), "pid id preserved");
                 assert!(
                     matches!(m.view(), ReprView::Int(42)),
                     "message term must be Int(42)"
@@ -4680,7 +2842,6 @@ mod tests {
     #[test]
     fn collect_dist_events_pushes_exit_with_term_reason() {
         use dreamvm_resources::DistEvent;
-        use dreamvm_resources::DistInbox;
 
         let at = atom_table();
         let to_pid = make_erl_pid("nonode@nohost");
@@ -4693,8 +2854,8 @@ mod tests {
             reason: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
             trace_token: None,
         };
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg_link, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg_link, &at, &tx).unwrap();
         drop(tx);
         assert!(pushed);
         let events = rx.drain();
@@ -4720,8 +2881,8 @@ mod tests {
             reason: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
             trace_token: None,
         };
-        let (tx2, rx2) = DistInbox::new();
-        let _ = collect_dist_events(&msg_direct, &at, &tx2, None, 0);
+        let (tx2, rx2) = local_inbox();
+        let _ = collect_dist_events(&msg_direct, &at, &tx2);
         drop(tx2);
         let events2 = rx2.drain();
         assert!(
@@ -4737,40 +2898,24 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // S3 audit: no double strip_creation in apply_events_to_table
+    // Exact-classification boundary in apply_events_to_table
     // -----------------------------------------------------------------------
 
-    /// `apply_events_to_table` must NOT re-strip creation on pids that were
-    /// already stripped by `collect_dist_events`.
+    /// `apply_events_to_table` consumes a retained local wrapper directly.
     ///
-    /// Invariant: `collect_dist_events` zeroes creation on all pid-bearing
-    /// `DistEvent` fields at collect time. `apply_events_to_table` receives
-    /// pre-stripped pids and must call `.into_inner()` directly, never
-    /// `strip_creation(...)`.
-    ///
-    /// This test constructs a `DistEvent::Send` with a pre-stripped pid
-    /// (creation = 0), delivers it via `apply_events_to_table`, and confirms
-    /// the message lands in the process's mailbox -- proving the apply side
-    /// looks up by the already-correct key without a re-strip that would
-    /// corrupt a creation != 0 pid (local pids always have creation = 0, so
-    /// a re-strip is a no-op on valid data; the test verifies the path works
-    /// correctly, and the S3 fix ensures the strip contract is single-point).
+    /// The apply side must not infer authority from the wrapper's visible node
+    /// or creation. This test mints the event target from the same domain as the
+    /// process table and confirms delivery through the exact local capability.
     #[test]
     fn apply_events_to_table_does_not_double_strip() {
         use dreamvm_resources::DistEvent;
-        use dreamvm_term::Pid as DreamPid;
 
         let at = atom_table();
         let mut table = process_table(&at);
-        let raw_pid = spawn_pid(&mut table);
-
-        // Simulate what collect_dist_events produces: a pid with creation=0
-        // (already stripped). Wrap it as a DreamPid for the DistEvent field.
-        let stripped_pid = ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 0);
-        let dream_pid = DreamPid::new(stripped_pid.clone());
+        let dream_pid = spawn_pid(&mut table);
 
         let event = DistEvent::Send {
-            to: dream_pid,
+            to: dream_pid.clone(),
             msg: off(dreamvm_term::Term::int(77)),
             trace_token: None,
         };
@@ -4782,7 +2927,7 @@ mod tests {
             "live-pid Send must count toward delivered"
         );
 
-        let proc = table.get(&raw_pid).unwrap();
+        let proc = table.get(&dream_pid).unwrap();
         assert_eq!(
             proc.inbox.message_len(),
             1,
@@ -4804,8 +2949,6 @@ mod tests {
     /// event is dropped before any atom interning occurs.
     #[test]
     fn reg_send_to_nonexistent_name_does_not_intern_payload_atoms() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
         let from = make_erl_pid("sender@host");
 
@@ -4831,8 +2974,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         // The event must be dropped (name not in atom table -> can't resolve).
@@ -4858,8 +3001,7 @@ mod tests {
 
     /// `Send` to a dead pid does NOT count toward `delivered`.
     ///
-    /// Mirrors legacy `RouteOutcome::Dropped` accounting in `route_message`:
-    /// a silent drop must not inflate the `routed` metric in `route_events`.
+    /// A silent drop must not inflate the `routed` metric in `route_events`.
     #[test]
     fn apply_send_to_dead_pid_does_not_count_as_delivered() {
         use dreamvm_resources::DistEvent;
@@ -4870,7 +3012,7 @@ mod tests {
         let dead = make_erl_pid("nonode@nohost");
 
         let event = DistEvent::Send {
-            to: DreamPid::new(dead),
+            to: DreamPid::external(dead),
             msg: off(dreamvm_term::Term::int(99)),
             trace_token: None,
         };
@@ -4907,12 +3049,12 @@ mod tests {
         );
     }
 
-    /// `MonitorP` against a dead pid synthesises a `noproc` reply AND counts
-    /// the reply as delivered (mirrors legacy `RouteOutcome::ReplyOnly`).
+    /// `MonitorP` against a dead pid synthesises a `noproc` reply and counts
+    /// the reply as a routed effect.
     #[test]
     fn apply_monitor_p_noproc_reply_counts_as_delivered() {
         use dreamvm_resources::DistEvent;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+        use dreamvm_term::Pid as DreamPid;
 
         let at = atom_table();
         let mut table = process_table(&at);
@@ -4921,9 +3063,10 @@ mod tests {
         let ref_ = make_erl_ref(99);
 
         let event = DistEvent::MonitorP {
-            to: DreamPid::new(dead),
-            ref_: DreamRef::new(ref_),
-            by: DreamPid::new(watcher),
+            peer_node: erly_symbols::NodeName::parse("remote@host").unwrap(),
+            to: DreamPid::external(dead),
+            ref_: DreamRef::external(ref_),
+            by: DreamPid::external(watcher),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -4951,7 +3094,7 @@ mod tests {
     #[test]
     fn apply_monitor_p_name_noproc_reply_uses_name_as_watched() {
         use dreamvm_resources::DistEvent;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+        use dreamvm_term::Pid as DreamPid;
 
         let at = atom_table();
         let mut table = process_table(&at);
@@ -4959,9 +3102,10 @@ mod tests {
         let ref_ = make_erl_ref(123);
 
         let event = DistEvent::MonitorPName {
+            peer_node: erly_symbols::NodeName::parse("remote@host").unwrap(),
             name: "absent_name".to_string(),
-            ref_: DreamRef::new(ref_),
-            by: DreamPid::new(watcher.clone()),
+            ref_: DreamRef::external(ref_),
+            by: DreamPid::external(watcher.clone()),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -4979,8 +3123,8 @@ mod tests {
         }
     }
 
-    /// `DemonitorP` against a live local pid removes the monitor AND counts as
-    /// delivered (mirrors legacy `RouteOutcome::MonitorRemoved`).
+    /// `DemonitorP` against a live local pid removes the monitor and counts as
+    /// delivered.
     #[test]
     fn apply_demonitor_p_removes_and_counts() {
         use dreamvm_resources::DistEvent;
@@ -4998,11 +3142,14 @@ mod tests {
             .unwrap()
             .rare_mut()
             .monitors_in
-            .insert(ref_.clone(), watcher);
+            .insert(
+                DreamRef::external(ref_.clone()),
+                DreamPid::external(watcher),
+            );
 
         let event = DistEvent::DemonitorP {
-            to: DreamPid::new(watched.clone()),
-            ref_: DreamRef::new(ref_.clone()),
+            to: watched.clone(),
+            ref_: DreamRef::external(ref_.clone()),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -5012,64 +3159,98 @@ mod tests {
                 .get(&watched)
                 .unwrap()
                 .rare_opt()
-                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
+                .is_some_and(|r| r.monitors_in.contains_key(&DreamRef::external(ref_))),
             "monitor entry must be removed"
         );
     }
 
-    /// End-to-end: a cross-node DEMONITOR_P whose ref was minted creation-0
-    /// locally, stamped with the EPMD creation on the way out, and bounced back
-    /// by the peer, removes the local `monitors_in` entry once collect +
-    /// apply run. This is the cross-node demonitor-via-bounced-ref path the
-    /// chunk targets: before normalization the wire ref (creation N) missed the
-    /// creation-0 key and the monitor leaked.
     #[test]
-    fn collect_then_apply_demonitor_p_removes_via_wire_round_tripped_ref() {
-        use dreamvm_resources::DistInbox;
+    fn external_equal_visible_demonitor_cannot_remove_internal_monitor() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let mut table = process_table(&at);
         let watched = spawn_pid(&mut table);
         let watcher = make_erl_pid("watcher@host");
+        let internal_ref = table
+            .identity_domain()
+            .mint_ref([777, 0, 0])
+            .expect("test local ref");
+        let external_collision = DreamRef::external(internal_ref.to_erly());
+        assert!(internal_ref.is_internal());
+        assert!(!external_collision.is_internal());
+        assert_eq!(
+            internal_ref, external_collision,
+            "BEAM term equality is visible; authority checks must retain provenance"
+        );
 
-        // The monitor was recorded keyed on the creation-0 mint shape (what
-        // `fresh_ref` produces and `monitors_in` stores).
-        let minted_ref = ErlRef::new(watched.node().clone(), 0, &[321]).unwrap();
         table
             .get_mut(&watched)
             .unwrap()
             .rare_mut()
             .monitors_in
-            .insert(minted_ref.clone(), watcher);
+            .insert(internal_ref.clone(), DreamPid::external(watcher));
 
-        // The peer bounces back the ref it received -- node stamped to the live
-        // identity, creation stamped to the EPMD value 7, watched pid likewise
-        // carrying the live creation.
-        let watched_wire = ErlPid::new(watched.node().clone(), watched.id(), watched.serial(), 7);
-        let wire_ref = ErlRef::new(watched.node().clone(), 7, &[321]).unwrap();
+        let event = DistEvent::DemonitorP {
+            to: table.resident_pid(&watched).expect("live local pid"),
+            ref_: external_collision,
+        };
+        apply_events_to_table(vec![event], &mut table, &at);
+
+        assert!(
+            table
+                .get(&watched)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.monitors_in.contains_key(&internal_ref)),
+            "visible equality must not grant an External ref authority over an Internal monitor"
+        );
+    }
+
+    /// End-to-end: MONITOR_P followed by DEMONITOR_P preserves the peer-minted
+    /// reference as External and removes that same external key.
+    #[test]
+    fn collect_then_apply_demonitor_p_removes_same_external_ref() {
+        let at = atom_table();
+        let identity_domain = distributed_domain("demonitor-apply@host", 7);
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&at), identity_domain.clone());
+        let watched = spawn_pid(&mut table);
+        let watcher = make_erl_pid("watcher@host");
+
+        let peer_ref = ErlRef::new("watcher@host".parse().unwrap(), 7, &[321]).unwrap();
+        table
+            .get_mut(&watched)
+            .unwrap()
+            .rare_mut()
+            .monitors_in
+            .insert(
+                DreamRef::external(peer_ref.clone()),
+                DreamPid::external(watcher),
+            );
+
+        let watched_wire = ErlPid::new(watched.node_atom(), watched.id(), watched.serial(), 7);
 
         let msg = DistMessage::DemonitorP {
             from: make_erl_pid("watcher@host"),
             to: MonitorTarget::Pid(watched_wire),
-            ref_: wire_ref,
+            ref_: peer_ref.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&msg, &at, &tx, None, 7).unwrap());
+        let (tx, rx) = dreamvm_resources::DistInbox::new_in_domain(identity_domain);
+        assert!(collect_dist_events(&msg, &at, &tx).unwrap());
         drop(tx);
 
         let outcome = apply_events_to_table(rx.drain(), &mut table, &at);
         assert_eq!(
             outcome.delivered, 1,
-            "the bounced-ref demonitor must resolve and remove the monitor"
+            "the matching external-ref demonitor must remove the monitor"
         );
         assert!(
             !table
                 .get(&watched)
                 .unwrap()
                 .rare_opt()
-                .is_some_and(|r| r.monitors_in.contains_key(&minted_ref)),
-            "the creation-0 monitor entry must be removed by the wire-ref demonitor"
+                .is_some_and(|r| r.monitors_in.contains_key(&DreamRef::external(peer_ref))),
+            "the peer's external monitor entry must be removed"
         );
     }
 
@@ -5079,18 +3260,21 @@ mod tests {
     /// `alias_table` key and the message was silently dropped.
     #[test]
     fn collect_then_apply_alias_send_delivers_via_wire_round_tripped_ref() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
-        let mut table = process_table(&at);
+        let identity_domain = distributed_domain("alias-apply@host", 7);
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&at), identity_domain.clone());
         let owner = spawn_pid(&mut table);
 
         // The alias was registered keyed on the creation-0 mint shape.
-        let minted_alias = ErlRef::new(owner.node().clone(), 0, &[654]).unwrap();
-        table.insert_alias(minted_alias.clone(), owner.clone());
+        let minted_alias = table
+            .identity_domain()
+            .mint_ref([654, 0, 0])
+            .expect("test local alias");
+        let exact_owner = table.resident_pid(&owner).expect("live local owner");
+        assert!(table.insert_alias(minted_alias.clone(), exact_owner));
 
         // The peer bounces back the alias ref stamped with the EPMD creation.
-        let wire_alias = ErlRef::new(owner.node().clone(), 7, &[654]).unwrap();
+        let wire_alias = ErlRef::new(owner.node_atom(), 7, minted_alias.ids()).unwrap();
 
         let msg = DistMessage::AliasSend {
             from: make_erl_pid("sender@host"),
@@ -5099,8 +3283,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&msg, &at, &tx, None, 7).unwrap());
+        let (tx, rx) = dreamvm_resources::DistInbox::new_in_domain(identity_domain);
+        assert!(collect_dist_events(&msg, &at, &tx).unwrap());
         drop(tx);
 
         let outcome = apply_events_to_table(rx.drain(), &mut table, &at);
@@ -5122,8 +3306,8 @@ mod tests {
         let ref_ = make_erl_ref(7);
 
         let event = DistEvent::DemonitorP {
-            to: DreamPid::new(dead),
-            ref_: DreamRef::new(ref_),
+            to: DreamPid::external(dead),
+            ref_: DreamRef::external(ref_),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -5133,58 +3317,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // S2 audit: term_to_exit_reason / etf_term_to_exit_reason parity
     // -----------------------------------------------------------------------
-
-    /// Verifies the two exit-reason converters agree on the representative
-    /// shapes that flow through DREAM at runtime. The chunk-2 split kept the
-    /// legacy `etf_term_to_exit_reason` (used by `route_message`) while
-    /// introducing `term_to_exit_reason` for the `DistEvent::Exit` apply
-    /// path. They should produce the SAME `ExitReason` for the same input;
-    /// drift between them is a silent BEAM-compat hazard.
-    ///
-    /// The mapping rule is identical: atom `kill` -> `ExitReason::Kill`,
-    /// atom `normal` -> `ExitReason::Normal`, anything else ->
-    /// `ExitReason::Abnormal(term)`.
-    #[test]
-    fn exit_reason_converters_agree_on_shapes() {
-        use dreamvm_etf::etf_to_dream;
-
-        let at = atom_table();
-
-        // Representative cases. `kill` and `normal` are the only two atoms with
-        // dedicated variants; everything else maps to `Abnormal`.
-        let cases = vec![
-            EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
-            EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap()),
-            EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
-            EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap()),
-            EtfTerm::Integer(42),
-        ];
-
-        let peer = make_erl_pid("nonode@nohost");
-        for case in cases {
-            let etf_reason = etf_term_to_exit_reason(&case, &at, &peer);
-            let dream_term = etf_to_dream(&case, &at).expect("representative shapes decode");
-            let term_reason = term_to_exit_reason(dream_term);
-            // The Kill / Normal arms have no payload; Abnormal carries the
-            // decoded term. Compare discriminants and (for Abnormal) the term
-            // structure via debug formatting (Term is not PartialEq).
-            match (&etf_reason, &term_reason) {
-                (ExitReason::Kill, ExitReason::Kill) => {}
-                (ExitReason::Normal, ExitReason::Normal) => {}
-                (ExitReason::Abnormal(a), ExitReason::Abnormal(b)) => {
-                    assert_eq!(
-                        format!("{a:?}"),
-                        format!("{b:?}"),
-                        "Abnormal payloads must match for input {case:?}"
-                    );
-                }
-                _ => panic!(
-                    "exit-reason converter parity violated for {case:?}: \
-                     etf={etf_reason:?} dream={term_reason:?}"
-                ),
-            }
-        }
-    }
 
     // -----------------------------------------------------------------------
     // collect_dist_events per-arm coverage (task #5 chunk 2 audit T2)
@@ -5206,7 +3338,7 @@ mod tests {
     /// that is resolved by the apply path.
     #[test]
     fn collect_reg_send_known_name_pushes_reg_send_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         // Intern the name so `by_name` succeeds (no need to register a pid).
@@ -5220,8 +3352,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "REG_SEND with known name must push a DistEvent");
@@ -5238,24 +3370,18 @@ mod tests {
         }
     }
 
-    /// `LINK` on the wire pushes a `DistEvent::Link` with creation stripped
-    /// from the `to` pid.
+    /// `LINK` on the wire classifies an exact-current local target into the
+    /// receiving VM's identity domain.
     ///
     /// OTP: `dist.c case DOP_LINK` -- `erts_proc_sig_send_link`.
-    /// The local pid (`to`) carries the EPMD creation; `strip_creation`
-    /// zeroes it at collect time so the scheduler's process-table lookup
-    /// uses the canonical key.
+    /// The local pid (`to`) retains its wire incarnation while the wrapper
+    /// carries the capability needed by the scheduler's process-table lookup.
     #[test]
-    fn collect_link_pushes_link_event_with_stripped_creation() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_link_classifies_exact_current_local_target() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
-        let mut table = process_table(&at);
-        let raw_pid = spawn_pid(&mut table);
-
-        // Give `to` an EPMD creation != 0 to verify strip_creation fires.
-        let to_with_creation =
-            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 7);
+        let to_with_creation = ErlPid::new("link-target@host".parse().unwrap(), 41, 3, 7);
         let from = make_erl_pid("remote@host");
 
         let msg = DistMessage::Link {
@@ -5263,8 +3389,9 @@ mod tests {
             to: to_with_creation.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = distributed_inbox("link-target@host", 7);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "LINK must push a DistEvent");
@@ -5273,42 +3400,39 @@ mod tests {
         match &events[0] {
             DistEvent::Link { to, from: f } => {
                 assert_eq!(
-                    to.inner().creation(),
-                    0,
-                    "strip_creation must zero creation"
+                    to.local_parts(&identity_domain),
+                    Some((41, 3)),
+                    "exact-current target must carry local authority"
                 );
-                assert_eq!(to.inner().id(), raw_pid.id(), "pid id preserved");
-                assert_eq!(f.inner(), &from, "from pid preserved");
+                assert_eq!(to.to_erly(), to_with_creation, "wire pid preserved");
+                assert_eq!(f.to_erly(), from, "from pid preserved");
             }
             other => panic!("expected DistEvent::Link; got {other:?}"),
         }
     }
 
     /// `UNLINK_ID` on the wire pushes a `DistEvent::Unlink` with the correct
-    /// `id`, and `to` pid creation stripped.
+    /// `id` and an exact-current local target capability.
     ///
     /// OTP `dist.c:2283-2311`: `UNLINK_ID` carries a correlation `id` used
     /// by the ack protocol.
     #[test]
-    fn collect_unlink_id_pushes_unlink_event_with_id() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_unlink_id_classifies_exact_current_local_target() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
-        let mut table = process_table(&at);
-        let raw_pid = spawn_pid(&mut table);
-
-        let to_with_creation =
-            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 5);
+        let to_with_creation = ErlPid::new("unlink-target@host".parse().unwrap(), 42, 4, 5);
         let from = make_erl_pid("remote@host");
 
         let msg = DistMessage::UnlinkId {
             id: 42,
             from: from.clone(),
-            to: to_with_creation,
+            to: to_with_creation.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = distributed_inbox("unlink-target@host", 5);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "UNLINK_ID must push a DistEvent");
@@ -5318,57 +3442,56 @@ mod tests {
             DistEvent::Unlink { to, from: f, id } => {
                 assert_eq!(*id, 42, "correlation id must be preserved");
                 assert_eq!(
-                    to.inner().creation(),
-                    0,
-                    "strip_creation must zero creation"
+                    to.local_parts(&identity_domain),
+                    Some((42, 4)),
+                    "exact-current target must carry local authority"
                 );
-                assert_eq!(f.inner(), &from, "from pid preserved");
+                assert_eq!(to.to_erly(), to_with_creation, "wire pid preserved");
+                assert_eq!(f.to_erly(), from, "from pid preserved");
             }
             other => panic!("expected DistEvent::Unlink; got {other:?}"),
         }
     }
 
-    /// `MONITOR_P` with a pid target pushes a `DistEvent::MonitorP` with
-    /// creation stripped from the target `to` pid.
+    /// `MONITOR_P` with a pid target pushes a `DistEvent::MonitorP` whose
+    /// exact-current local target retains VM authority.
     ///
     /// OTP `dist.c case DOP_MONITOR_P` (line 2340).
     #[test]
-    fn collect_monitor_p_pid_target_pushes_monitor_p_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_monitor_p_pid_target_classifies_local_target() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
-        let mut table = process_table(&at);
-        let raw_pid = spawn_pid(&mut table);
-
-        // EPMD creation != 0 on the target pid to verify strip.
-        let target_with_creation =
-            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 3);
+        let target_with_creation = ErlPid::new("monitor-target@host".parse().unwrap(), 43, 5, 3);
         let watcher = make_erl_pid("watcher@host");
         let ref_ = make_erl_ref(55);
 
         let msg = DistMessage::MonitorP {
             from: watcher.clone(),
-            to: MonitorTarget::Pid(target_with_creation),
+            to: MonitorTarget::Pid(target_with_creation.clone()),
             ref_: ref_.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = distributed_inbox("monitor-target@host", 3);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P with pid target must push a DistEvent");
         let events = rx.drain();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            DistEvent::MonitorP { to, ref_: r, by } => {
+            DistEvent::MonitorP {
+                to, ref_: r, by, ..
+            } => {
                 assert_eq!(
-                    to.inner().creation(),
-                    0,
-                    "strip_creation must zero creation"
+                    to.local_parts(&identity_domain),
+                    Some((43, 5)),
+                    "exact-current target must carry local authority"
                 );
-                assert_eq!(to.inner().id(), raw_pid.id(), "pid id preserved");
-                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
-                assert_eq!(by.inner(), &watcher, "watcher pid preserved");
+                assert_eq!(to.to_erly(), target_with_creation, "wire pid preserved");
+                assert_eq!(r.to_erly(), ref_, "monitor ref preserved");
+                assert_eq!(by.to_erly(), watcher, "watcher pid preserved");
             }
             other => panic!("expected DistEvent::MonitorP; got {other:?}"),
         }
@@ -5382,11 +3505,11 @@ mod tests {
     /// OTP `dist.c:2375-2378`: `is_atom(watched)` branch.
     #[test]
     fn collect_monitor_p_name_target_pushes_monitor_p_name_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let watcher = make_erl_pid("watcher@host");
-        let ref_ = make_erl_ref(56);
+        let ref_ = make_peer_ref("watcher@host", 56);
 
         let msg = DistMessage::MonitorP {
             from: watcher.clone(),
@@ -5394,48 +3517,47 @@ mod tests {
             ref_: ref_.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P with name target must push a DistEvent");
         let events = rx.drain();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            DistEvent::MonitorPName { name, ref_: r, by } => {
+            DistEvent::MonitorPName {
+                name, ref_: r, by, ..
+            } => {
                 assert_eq!(name, "some_name", "name string preserved");
-                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
-                assert_eq!(by.inner(), &watcher, "watcher pid preserved");
+                assert_eq!(r.to_erly(), ref_, "monitor ref preserved");
+                assert_eq!(by.to_erly(), watcher, "watcher pid preserved");
             }
             other => panic!("expected DistEvent::MonitorPName; got {other:?}"),
         }
     }
 
-    /// `DEMONITOR_P` with a pid target pushes a `DistEvent::DemonitorP` with
-    /// creation stripped from the `to` pid.
+    /// `DEMONITOR_P` with a pid target pushes a `DistEvent::DemonitorP` whose
+    /// exact-current local target retains VM authority.
     ///
     /// OTP `dist.c:2433-2434` (case DOP_DEMONITOR_P).
     #[test]
-    fn collect_demonitor_p_pid_target_pushes_demonitor_p_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_demonitor_p_pid_target_classifies_local_target() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
-        let mut table = process_table(&at);
-        let raw_pid = spawn_pid(&mut table);
-
-        let watched_with_creation =
-            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 9);
+        let watched_with_creation = ErlPid::new("demonitor-target@host".parse().unwrap(), 44, 6, 9);
         let watcher = make_erl_pid("watcher@host");
         let ref_ = make_erl_ref(64);
 
         let msg = DistMessage::DemonitorP {
             from: watcher,
-            to: MonitorTarget::Pid(watched_with_creation),
+            to: MonitorTarget::Pid(watched_with_creation.clone()),
             ref_: ref_.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = distributed_inbox("demonitor-target@host", 9);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P with pid target must push a DistEvent");
@@ -5444,12 +3566,12 @@ mod tests {
         match &events[0] {
             DistEvent::DemonitorP { to, ref_: r } => {
                 assert_eq!(
-                    to.inner().creation(),
-                    0,
-                    "strip_creation must zero creation"
+                    to.local_parts(&identity_domain),
+                    Some((44, 6)),
+                    "exact-current target must carry local authority"
                 );
-                assert_eq!(to.inner().id(), raw_pid.id(), "pid id preserved");
-                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+                assert_eq!(to.to_erly(), watched_with_creation, "wire pid preserved");
+                assert_eq!(r.to_erly(), ref_, "monitor ref preserved");
             }
             other => panic!("expected DistEvent::DemonitorP; got {other:?}"),
         }
@@ -5463,11 +3585,11 @@ mod tests {
     /// monitor by ref and deletes it.
     #[test]
     fn collect_demonitor_p_name_target_pushes_demonitor_p_name_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let watcher = make_erl_pid("watcher@host");
-        let ref_ = make_erl_ref(65);
+        let ref_ = make_peer_ref("watcher@host", 65);
 
         let msg = DistMessage::DemonitorP {
             from: watcher,
@@ -5475,17 +3597,17 @@ mod tests {
             ref_: ref_.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P with name target must push a DistEvent");
         let events = rx.drain();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            DistEvent::DemonitorPName { name, ref_: r } => {
+            DistEvent::DemonitorPName { name, ref_: r, .. } => {
                 assert_eq!(name, "some_name", "name string preserved");
-                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+                assert_eq!(r.to_erly(), ref_, "monitor ref preserved");
             }
             other => panic!("expected DistEvent::DemonitorPName; got {other:?}"),
         }
@@ -5499,7 +3621,7 @@ mod tests {
     /// erts_proc_sig_send_dist_exit).
     #[test]
     fn collect_altact_name_exit_pushes_reg_exit_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let sender = make_erl_pid("sender@host");
@@ -5513,8 +3635,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "ALTACT name-exit must push a DistEvent");
@@ -5523,7 +3645,7 @@ mod tests {
         match &events[0] {
             DistEvent::RegExit { name, from, reason } => {
                 assert_eq!(name, "myserver", "name preserved");
-                assert_eq!(from.inner(), &sender, "sender pid preserved");
+                assert_eq!(from.to_erly(), sender, "sender pid preserved");
                 assert!(
                     matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown"),
                     "reason term preserved as the shutdown atom"
@@ -5540,7 +3662,7 @@ mod tests {
     /// erts_proc_sig_send_dist_exit resolves the alias owner).
     #[test]
     fn collect_altact_alias_exit_pushes_alias_exit_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let sender = make_erl_pid("sender@host");
@@ -5555,8 +3677,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "ALTACT alias-exit must push a DistEvent");
@@ -5569,8 +3691,8 @@ mod tests {
                 reason,
                 priority,
             } => {
-                assert_eq!(alias.inner(), &alias_ref, "alias ref preserved");
-                assert_eq!(from.inner(), &sender, "sender pid preserved");
+                assert_eq!(alias.to_erly(), alias_ref, "alias ref preserved");
+                assert_eq!(from.to_erly(), sender, "sender pid preserved");
                 assert!(
                     matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "kill"),
                     "reason term preserved as the kill atom"
@@ -5585,47 +3707,30 @@ mod tests {
     // Cross-node demonitor / alias ref-creation round-trip (this chunk)
     // -----------------------------------------------------------------------
     //
-    // DREAM mints monitor/alias/make_ref refs creation-0 via `fresh_ref`, and
-    // `monitors_in` / `alias_table` key on that exact (node, creation=0, ids)
-    // shape. On the wire-send path `LocalNodeIdentity::resolve` stamps the EPMD
-    // creation onto a local ref; when a peer bounces that ref back in a
-    // DOP_DEMONITOR_P, DOP_ALIAS_SEND, or an ALTACT alias-exit, the inbound ref
-    // carries the EPMD creation (e.g. 9), so a lookup keyed on the wire ref
-    // MISSES the creation-0 entry -- exactly the timer-ref bug.
-    //
-    // OTP harmonises this at decode: `dec_is_this_node` (`external.c:3107`)
-    // accepts an inbound ref as *internal* iff `sysname == this_node &&
-    // creation == this_node->creation` (or the INTERNAL_LOCAL_SYSNAME sentinel),
-    // and `make_internal_ref` then drops the creation so the internal
-    // monitor/alias tree (`erts_monitor_tree_lookup`, `dist.c:2444`) keys on the
-    // ids alone. DREAM performs the equivalent normalization at the collect
-    // boundary -- the same place inbound pids are stripped -- via
-    // `normalize_inbound_ref`. These tests drive the boundary directly with a
-    // wire-round-tripped ref and assert the pushed `DistEvent` carries the
-    // canonical creation-0 key shape.
+    // OTP classifies a decoded ref as internal only when its node and creation
+    // exactly match the current VM incarnation (`dec_is_this_node`,
+    // `external.c:3107`). DREAM makes that classification at this inbox-bound
+    // collect seam. Exact-current alias rights retain the receiving VM domain;
+    // stale and foreign refs remain external.
 
-    /// A ref minted creation-0 locally, then stamped with the EPMD creation by
-    /// `LocalNodeIdentity::resolve` on the way out -- the shape a peer bounces
-    /// back. Node atom is the live node (matching `LocalNodeIdentity`'s stamp).
+    /// Build the source-erased ref shape a peer sends over distribution.
     fn wire_round_tripped_ref(local_node: &str, creation: u32, id: u32) -> ErlRef {
         let node = local_node.parse::<ErlAtom>().unwrap();
         ErlRef::new(node, creation, &[id]).expect("valid ref")
     }
 
-    /// `DEMONITOR_P` (pid target) carrying a wire-round-tripped ref normalizes
-    /// the ref to its creation-0 key shape so the downstream `monitors_in`
-    /// removal hits. Before the fix the ref kept the EPMD creation and the
-    /// removal missed -- a leaked monitor that fires a spurious DOWN on exit.
+    /// `DEMONITOR_P` carries the remote monitor initiator's ref. It remains
+    /// External even when its visible node/creation equals this VM.
     #[test]
-    fn collect_demonitor_p_normalizes_wire_round_tripped_ref() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_demonitor_p_preserves_remote_ref_as_external() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let watched = make_erl_pid("nonode@nohost");
         let watcher = make_erl_pid("watcher@host");
         // local_creation = 7 (the current EPMD incarnation); the inbound ref was
         // stamped with creation 7 on the way out and bounced back.
-        let wire_ref = wire_round_tripped_ref("dream@host", 7, 64);
+        let wire_ref = wire_round_tripped_ref("demonitor-p@host", 7, 64);
 
         let msg = DistMessage::DemonitorP {
             from: watcher,
@@ -5633,8 +3738,8 @@ mod tests {
             ref_: wire_ref.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
+        let (tx, rx) = distributed_inbox("demonitor-p@host", 7);
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P must push a DistEvent");
@@ -5642,27 +3747,22 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             DistEvent::DemonitorP { ref_: r, .. } => {
-                assert_eq!(
-                    r.inner().creation(),
-                    0,
-                    "wire ref creation must be normalized to the creation-0 key shape"
-                );
-                assert_eq!(r.inner().ids(), &[64], "ref id words preserved");
+                assert!(!r.is_internal());
+                assert_eq!(r.to_erly().creation(), 7);
+                assert_eq!(r.to_erly().ids(), &[64], "ref id words preserved");
             }
             other => panic!("expected DistEvent::DemonitorP; got {other:?}"),
         }
     }
 
-    /// `DEMONITOR_P` (name target) carrying a wire-round-tripped ref normalizes
-    /// the ref before pushing `DemonitorPName`, so the scheduler drain's
-    /// `monitors_in.remove` hits the creation-0 entry.
+    /// The name-target form preserves the same remote authority rule.
     #[test]
-    fn collect_demonitor_p_name_normalizes_wire_round_tripped_ref() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_demonitor_p_name_preserves_remote_ref_as_external() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let watcher = make_erl_pid("watcher@host");
-        let wire_ref = wire_round_tripped_ref("dream@host", 7, 65);
+        let wire_ref = wire_round_tripped_ref("demonitor-name@host", 7, 65);
 
         let msg = DistMessage::DemonitorP {
             from: watcher,
@@ -5670,8 +3770,8 @@ mod tests {
             ref_: wire_ref.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
+        let (tx, rx) = distributed_inbox("demonitor-name@host", 7);
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P name target must push a DistEvent");
@@ -5679,12 +3779,9 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             DistEvent::DemonitorPName { ref_: r, .. } => {
-                assert_eq!(
-                    r.inner().creation(),
-                    0,
-                    "wire ref creation must be normalized to the creation-0 key shape"
-                );
-                assert_eq!(r.inner().ids(), &[65], "ref id words preserved");
+                assert!(!r.is_internal());
+                assert_eq!(r.to_erly().creation(), 7);
+                assert_eq!(r.to_erly().ids(), &[65], "ref id words preserved");
             }
             other => panic!("expected DistEvent::DemonitorPName; got {other:?}"),
         }
@@ -5695,38 +3792,36 @@ mod tests {
     /// scoped by node name; stripping on the number alone aliases incarnations.
     #[test]
     fn collect_demonitor_preserves_foreign_ref_with_equal_creation() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let watcher = make_erl_pid("origin@host");
         let wire_ref = wire_round_tripped_ref("origin@host", 7, 66);
-        let local_node = ErlAtom::from_utf8(b"receiver@host").unwrap();
         let msg = DistMessage::DemonitorP {
             from: watcher,
             to: MonitorTarget::Name(ErlAtom::from_utf8(b"named_server").unwrap()),
             ref_: wire_ref.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&msg, &at, &tx, Some(&local_node), 7).unwrap());
+        let (tx, rx) = distributed_inbox("receiver@host", 7);
+        assert!(collect_dist_events(&msg, &at, &tx).unwrap());
         drop(tx);
 
         assert!(matches!(
             rx.drain().as_slice(),
-            [DistEvent::DemonitorPName { ref_, .. }] if ref_.inner() == &wire_ref
+            [DistEvent::DemonitorPName { ref_, .. }] if ref_.to_erly() == wire_ref
         ));
     }
 
-    /// `DOP_ALIAS_SEND` carrying a wire-round-tripped alias ref normalizes the
-    /// ref before pushing `AliasSend`, so the `alias_table` lookup hits the
-    /// creation-0 key the alias was registered under.
+    /// `DOP_ALIAS_SEND` classifies an exact-current local alias into the
+    /// receiving VM's identity domain before pushing `AliasSend`.
     #[test]
-    fn collect_alias_send_normalizes_wire_round_tripped_ref() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_alias_send_classifies_exact_current_local_ref() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let sender = make_erl_pid("sender@host");
-        let wire_ref = wire_round_tripped_ref("dream@host", 7, 88);
+        let wire_ref = wire_round_tripped_ref("alias-send@host", 7, 88);
 
         let msg = DistMessage::AliasSend {
             from: sender,
@@ -5735,8 +3830,9 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
+        let (tx, rx) = distributed_inbox("alias-send@host", 7);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "ALIAS_SEND must push a DistEvent");
@@ -5744,12 +3840,8 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             DistEvent::AliasSend { alias, .. } => {
-                assert_eq!(
-                    alias.inner().creation(),
-                    0,
-                    "wire alias ref creation must be normalized to the creation-0 key shape"
-                );
-                assert_eq!(alias.inner().ids(), &[88], "alias ref id words preserved");
+                assert_eq!(alias.local_parts(&identity_domain), Some(&[88, 0, 0][..]));
+                assert_eq!(alias.to_erly().creation(), 7, "live wire identity projects");
             }
             other => panic!("expected DistEvent::AliasSend; got {other:?}"),
         }
@@ -5763,11 +3855,11 @@ mod tests {
     /// form -- decode to `priority: false`.
     #[test]
     fn collect_altact_alias_message_carries_priority_flag() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let sender = make_erl_pid("sender@host");
-        let wire_ref = wire_round_tripped_ref("dream@host", 7, 88);
+        let wire_ref = wire_round_tripped_ref("altact-msg@host", 7, 88);
 
         // op 37, alias target, PRIO flag set.
         let prio_msg = DistMessage::AltactSigSend {
@@ -5778,9 +3870,9 @@ mod tests {
             payload: EtfTerm::Integer(42),
             trace_token: None,
         };
-        let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&prio_msg, &at, &tx, None, 7).unwrap());
-        drop(tx);
+        let (tx, rx) = distributed_inbox("altact-msg@host", 7);
+        let identity_domain = tx.identity_domain().clone();
+        assert!(collect_dist_events(&prio_msg, &at, &tx).unwrap());
         let events = rx.drain();
         assert_eq!(events.len(), 1);
         match &events[0] {
@@ -5788,8 +3880,8 @@ mod tests {
                 alias, priority, ..
             } => {
                 assert!(*priority, "PRIO flag must plumb through to DistEvent");
-                assert_eq!(alias.inner().creation(), 0, "ref normalized to key shape");
-                assert_eq!(alias.inner().ids(), &[88], "alias ref id words preserved");
+                assert_eq!(alias.local_parts(&identity_domain), Some(&[88, 0, 0][..]));
+                assert_eq!(alias.to_erly().creation(), 7, "live wire identity projects");
             }
             other => panic!("expected DistEvent::AliasSend; got {other:?}"),
         }
@@ -5803,8 +3895,7 @@ mod tests {
             payload: EtfTerm::Integer(42),
             trace_token: None,
         };
-        let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&plain, &at, &tx, None, 7).unwrap());
+        assert!(collect_dist_events(&plain, &at, &tx).unwrap());
         drop(tx);
         let events = rx.drain();
         match &events[0] {
@@ -5815,16 +3906,15 @@ mod tests {
         }
     }
 
-    /// ALTACT alias-targeted EXIT carrying a wire-round-tripped alias ref
-    /// normalizes the ref before pushing `AliasExit`, so the drain's
-    /// `alias_table` lookup resolves the owner.
+    /// ALTACT alias-targeted EXIT classifies an exact-current local alias
+    /// before pushing `AliasExit`, so the drain can resolve VM-owned rights.
     #[test]
-    fn collect_altact_alias_exit_normalizes_wire_round_tripped_ref() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_altact_alias_exit_classifies_exact_current_local_ref() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let sender = make_erl_pid("sender@host");
-        let wire_ref = wire_round_tripped_ref("dream@host", 7, 99);
+        let wire_ref = wire_round_tripped_ref("altact-exit@host", 7, 99);
 
         let msg = DistMessage::AltactSigSend {
             from: sender,
@@ -5835,8 +3925,9 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
+        let (tx, rx) = distributed_inbox("altact-exit@host", 7);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "ALTACT alias-exit must push a DistEvent");
@@ -5844,33 +3935,24 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             DistEvent::AliasExit { alias, .. } => {
-                assert_eq!(
-                    alias.inner().creation(),
-                    0,
-                    "wire alias ref creation must be normalized to the creation-0 key shape"
-                );
-                assert_eq!(alias.inner().ids(), &[99], "alias ref id words preserved");
+                assert_eq!(alias.local_parts(&identity_domain), Some(&[99, 0, 0][..]));
+                assert_eq!(alias.to_erly().creation(), 7, "live wire identity projects");
             }
             other => panic!("expected DistEvent::AliasExit; got {other:?}"),
         }
     }
 
-    /// A wire-round-tripped ref carrying a creation that does NOT match the
-    /// current incarnation (a previous/future restart) is left unchanged -- it
-    /// must NOT be force-normalized into the live creation-0 key shape, because
-    /// it does not name a live local monitor/alias. OTP keeps such a ref
-    /// *external* (`dec_is_this_node` rejects the mismatched creation), so the
-    /// lookup misses, which is correct. This mirrors the timer-ref fix's
-    /// stale-incarnation rejection.
+    /// A ref carrying a creation that does not match the current incarnation
+    /// remains external and cannot acquire live local monitor/alias rights.
     #[test]
-    fn collect_demonitor_p_leaves_stale_incarnation_ref_unnormalized() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+    fn collect_demonitor_p_leaves_stale_incarnation_ref_external() {
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let watched = make_erl_pid("nonode@nohost");
         let watcher = make_erl_pid("watcher@host");
         // Inbound creation 3 while the current incarnation is 7: stale.
-        let stale_ref = wire_round_tripped_ref("dream@host", 3, 64);
+        let stale_ref = wire_round_tripped_ref("stale-ref@host", 3, 64);
 
         let msg = DistMessage::DemonitorP {
             from: watcher,
@@ -5878,8 +3960,8 @@ mod tests {
             ref_: stale_ref.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
+        let (tx, rx) = distributed_inbox("stale-ref@host", 7);
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P still pushes (lookup miss is a no-op)");
@@ -5888,9 +3970,9 @@ mod tests {
         match &events[0] {
             DistEvent::DemonitorP { ref_: r, .. } => {
                 assert_eq!(
-                    r.inner().creation(),
+                    r.to_erly().creation(),
                     3,
-                    "stale-incarnation ref must NOT be normalized to creation 0"
+                    "stale-incarnation ref must preserve its wire creation"
                 );
             }
             other => panic!("expected DistEvent::DemonitorP; got {other:?}"),
@@ -5904,24 +3986,26 @@ mod tests {
     /// `Term`s for exit reasons; the scheduler convert at the apply site.
     #[test]
     fn collect_monitor_p_exit_pushes_monitor_p_exit_event_with_raw_term_reason() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
         use dreamvm_term::ReprView;
 
         let at = atom_table();
-        let mut table = process_table(&at);
-        let local_watcher = spawn_pid(&mut table);
+        let (tx, rx) = local_inbox();
+        let local_watcher = tx
+            .identity_domain()
+            .mint_pid(45, 0)
+            .expect("valid local watcher");
         let remote_watched = make_erl_pid("remote@host");
         let ref_ = make_erl_ref(77);
 
         let msg = DistMessage::MonitorPExit {
             from: MonitorTarget::Pid(remote_watched.clone()),
-            to: local_watcher.clone(),
+            to: local_watcher.to_erly(),
             ref_: ref_.clone(),
             reason: EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap()),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P_EXIT must push a DistEvent");
@@ -5936,13 +4020,13 @@ mod tests {
             } => {
                 assert_eq!(
                     recipient,
-                    &DistMonitorRecipient::Process(DreamPid::new(local_watcher.clone())),
-                    "standalone collection keeps ordinary process delivery"
+                    &DistMonitorRecipient::Process(local_watcher),
+                    "exact-current watcher keeps ordinary process delivery"
                 );
-                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+                assert_eq!(r.to_erly(), ref_, "monitor ref preserved");
                 assert_eq!(
                     from,
-                    &DistMonitorObject::Pid(DreamPid::new(remote_watched)),
+                    &DistMonitorObject::Pid(DreamPid::external(remote_watched)),
                     "watched pid preserved"
                 );
                 // The reason must be a detached DREAM term (an atom here).
@@ -5957,31 +4041,39 @@ mod tests {
 
     #[test]
     fn collect_monitor_p_exit_preserves_name_for_plain_and_payload_variants() {
-        use dreamvm_resources::{DistEvent, DistInbox, DistMonitorObject};
+        use dreamvm_resources::{DistEvent, DistMonitorObject};
 
         let at = atom_table();
-        let watcher = make_erl_pid("dream@host");
-        let ref_ = make_erl_ref(78);
         let name: ErlAtom = "worker".parse().unwrap();
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        let messages = [
-            DistMessage::MonitorPExit {
-                from: MonitorTarget::Name(name.clone()),
-                to: watcher.clone(),
-                ref_: ref_.clone(),
-                reason: reason.clone(),
-            },
-            DistMessage::PayloadMonitorPExit {
-                from: MonitorTarget::Name(name.clone()),
-                to: watcher,
-                ref_,
-                reason,
-            },
-        ];
-
-        for message in messages {
-            let (tx, rx) = DistInbox::new();
-            assert!(collect_dist_events(&message, &at, &tx, None, 0).unwrap());
+        for payload_variant in [false, true] {
+            let (tx, rx) = local_inbox();
+            let watcher = tx
+                .identity_domain()
+                .mint_pid(46, 0)
+                .expect("valid local watcher")
+                .to_erly();
+            let ref_ = tx
+                .identity_domain()
+                .mint_ref([78, 0, 0])
+                .expect("valid local monitor ref")
+                .to_erly();
+            let message = if payload_variant {
+                DistMessage::PayloadMonitorPExit {
+                    from: MonitorTarget::Name(name.clone()),
+                    to: watcher,
+                    ref_,
+                    reason: reason.clone(),
+                }
+            } else {
+                DistMessage::MonitorPExit {
+                    from: MonitorTarget::Name(name.clone()),
+                    to: watcher,
+                    ref_,
+                    reason: reason.clone(),
+                }
+            };
+            assert!(collect_dist_events(&message, &at, &tx).unwrap());
             drop(tx);
             let events = rx.drain();
             let [DistEvent::MonitorPExit { from, .. }] = events.as_slice() else {
@@ -5993,42 +4085,41 @@ mod tests {
 
     #[test]
     fn collect_monitor_p_exit_preserves_channel_recipient_for_both_variants() {
-        use dreamvm_resources::{DistEvent, DistInbox, DistMonitorRecipient};
+        use dreamvm_resources::{DistEvent, DistMonitorRecipient};
 
         let at = atom_table();
-        let watcher = make_erl_pid("dream@host");
         let target = make_erl_pid("remote@host");
-        let ref_ = make_erl_ref(80);
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        let messages = [
-            DistMessage::MonitorPExit {
-                from: MonitorTarget::Pid(target.clone()),
-                to: watcher.clone(),
-                ref_: ref_.clone(),
-                reason: reason.clone(),
-            },
-            DistMessage::PayloadMonitorPExit {
-                from: MonitorTarget::Pid(target),
-                to: watcher,
-                ref_,
-                reason,
-            },
-        ];
-
-        for message in messages {
-            let canonical_ref = match &message {
-                DistMessage::MonitorPExit { ref_, .. }
-                | DistMessage::PayloadMonitorPExit { ref_, .. } => ref_.clone(),
-                _ => unreachable!(),
+        for payload_variant in [false, true] {
+            let (tx, rx) = local_inbox();
+            let watcher = tx
+                .identity_domain()
+                .mint_pid(47, 0)
+                .expect("valid local watcher");
+            let canonical_ref = tx
+                .identity_domain()
+                .mint_ref([80, 0, 0])
+                .expect("valid local monitor reference");
+            let message = if payload_variant {
+                DistMessage::PayloadMonitorPExit {
+                    from: MonitorTarget::Pid(target.clone()),
+                    to: watcher.to_erly(),
+                    ref_: canonical_ref.to_erly(),
+                    reason: reason.clone(),
+                }
+            } else {
+                DistMessage::MonitorPExit {
+                    from: MonitorTarget::Pid(target.clone()),
+                    to: watcher.to_erly(),
+                    ref_: canonical_ref.to_erly(),
+                    reason: reason.clone(),
+                }
             };
-            let (tx, rx) = DistInbox::new();
             assert!(
                 collect_dist_events_for_recipient(
                     &message,
                     &at,
                     &tx,
-                    None,
-                    0,
                     Some((canonical_ref, DistMonitorRecipient::ChannelAlias)),
                 )
                 .unwrap()
@@ -6045,96 +4136,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_router_delivers_name_monitor_exit_object_for_plain_and_payload() {
-        use dreamvm_process::MonitorObject;
-
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let watcher = spawn_pid(&mut table);
-        let ref_ = make_erl_ref(79);
-        let placeholder = make_erl_pid("remote@host");
-        let name_idx = at.intern("worker").unwrap();
-        let node_idx = at.intern("remote@host").unwrap();
-        let watcher_proc = table.get_mut(&watcher).unwrap();
-        let rare = watcher_proc.rare_mut();
-        rare.monitors_out.insert(ref_.clone(), placeholder);
-        rare.name_monitors_out
-            .insert(ref_.clone(), (name_idx.clone(), node_idx.clone()));
-
-        let name: ErlAtom = "worker".parse().unwrap();
-        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        for message in [
-            DistMessage::MonitorPExit {
-                from: MonitorTarget::Name(name.clone()),
-                to: watcher.clone(),
-                ref_: ref_.clone(),
-                reason: reason.clone(),
-            },
-            DistMessage::PayloadMonitorPExit {
-                from: MonitorTarget::Name(name.clone()),
-                to: watcher.clone(),
-                ref_: ref_.clone(),
-                reason: reason.clone(),
-            },
-        ] {
-            assert!(matches!(
-                route_message(Box::new(message), &mut table, &at),
-                RouteOutcome::SignalPushed { .. }
-            ));
-            let signal = table.get_mut(&watcher).unwrap().next_signal().unwrap();
-            assert!(matches!(
-                signal,
-                Signal::Down {
-                    object: MonitorObject::Name { name, node },
-                    ..
-                } if name == name_idx && node == node_idx
-            ));
-        }
-    }
-
     // -----------------------------------------------------------------------
     // GROUP_LEADER tests
     // -----------------------------------------------------------------------
-
-    /// `route_message` with `DOP_GROUP_LEADER` pushes `Signal::SetGroupLeader`
-    /// onto the member's signal queue.
-    ///
-    /// OTP `dist.c:2871-2882`: the leader (`from`) and member (`to`) are both
-    /// valid pids; `erts_proc_sig_send_group_leader(NULL, to, from, NIL)` is called.
-    #[test]
-    fn group_leader_pushes_set_group_leader_signal() {
-        use dreamvm_process::signal_queue::Signal;
-
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let member = spawn_pid(&mut table);
-        let leader = make_erl_pid("leader@host");
-
-        let msg = Box::new(DistMessage::GroupLeader {
-            from: leader.clone(),
-            to: member.clone(),
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::SignalPushed { .. }),
-            "GROUP_LEADER to a live local pid must push a signal; got {outcome:?}"
-        );
-        let proc = table.get_mut(&member).unwrap();
-        match proc.next_signal() {
-            Some(Signal::SetGroupLeader { new_leader }) => {
-                assert_eq!(new_leader.inner(), &leader, "leader pid preserved");
-            }
-            other => panic!("expected Signal::SetGroupLeader; got {other:?}"),
-        }
-    }
 
     /// `collect_dist_events` pushes `DistEvent::SetGroupLeader` for a
     /// `DOP_GROUP_LEADER` message.
     #[test]
     fn collect_group_leader_pushes_set_group_leader_event() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let mut table = process_table(&at);
@@ -6143,11 +4153,11 @@ mod tests {
 
         let msg = DistMessage::GroupLeader {
             from: leader.clone(),
-            to: member.clone(),
+            to: member.to_erly(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
+        let (tx, rx) = dreamvm_resources::DistInbox::new_in_domain(table.identity_domain().clone());
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "GROUP_LEADER must push a DistEvent");
@@ -6155,105 +4165,16 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             DistEvent::SetGroupLeader { to, leader: l } => {
-                assert_eq!(to.inner().id(), member.id(), "member pid preserved");
-                assert_eq!(l.inner(), &leader, "leader pid preserved");
+                assert_eq!(to.to_erly().id(), member.id(), "member pid preserved");
+                assert_eq!(l.to_erly(), leader, "leader pid preserved");
             }
             other => panic!("expected DistEvent::SetGroupLeader; got {other:?}"),
         }
     }
 
-    /// `route_message` with `DOP_GROUP_LEADER` to a dead pid is a silent drop.
-    #[test]
-    fn group_leader_to_dead_pid_is_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let dead_member = make_erl_pid("nonode@nohost");
-        let leader = make_erl_pid("leader@host");
-
-        let msg = Box::new(DistMessage::GroupLeader {
-            from: leader,
-            to: dead_member,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Dropped),
-            "GROUP_LEADER to dead pid must be Dropped; got {outcome:?}"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Task #92: normalize_inbound_pid / stale-pid detection
     // -----------------------------------------------------------------------
-
-    /// `normalize_inbound_pid` with `creation = 0` always accepts (pre-EPMD
-    /// or already-stripped pid). The returned pid has creation = 0.
-    #[test]
-    fn normalize_inbound_pid_creation_zero_always_accepts() {
-        let pid = ErlPid::new("dream@host".parse().unwrap(), 5, 0, 0);
-        let result = normalize_inbound_pid(pid.clone(), 4);
-        assert!(result.is_some(), "creation=0 must always be accepted");
-        assert_eq!(
-            result.unwrap().creation(),
-            0,
-            "already creation=0, unchanged"
-        );
-    }
-
-    /// `normalize_inbound_pid` with `local_creation = 0` (unregistered VM)
-    /// accepts any non-zero creation and strips it to 0.
-    #[test]
-    fn normalize_inbound_pid_local_creation_zero_accepts_any() {
-        let pid = ErlPid::new("dream@host".parse().unwrap(), 5, 0, 7);
-        let result = normalize_inbound_pid(pid.clone(), 0);
-        assert!(
-            result.is_some(),
-            "unregistered VM (local_creation=0) must accept any incoming creation"
-        );
-        assert_eq!(
-            result.unwrap().creation(),
-            0,
-            "accepted pid must have creation stripped to 0"
-        );
-    }
-
-    /// `normalize_inbound_pid` accepts a pid whose creation matches the
-    /// current local creation, stripping it to 0.
-    ///
-    /// This is the normal live case: the remote peer received a pid with
-    /// the EPMD-assigned creation and is sending it back.
-    #[test]
-    fn normalize_inbound_pid_matching_creation_accepted_and_stripped() {
-        let pid = ErlPid::new("dream@host".parse().unwrap(), 3, 1, 4);
-        let result = normalize_inbound_pid(pid.clone(), 4);
-        assert!(
-            result.is_some(),
-            "pid with creation matching local_creation must be accepted"
-        );
-        let stripped = result.unwrap();
-        assert_eq!(stripped.creation(), 0, "accepted pid must be stripped to 0");
-        assert_eq!(stripped.id(), pid.id(), "id preserved");
-        assert_eq!(stripped.serial(), pid.serial(), "serial preserved");
-    }
-
-    /// `normalize_inbound_pid` rejects a pid whose creation differs from the
-    /// current local creation. This is the stale-incarnation case: the peer
-    /// holds a pid from before the last node restart.
-    ///
-    /// OTP analogue: `dec_is_this_node` in `external.c` treats a pid with the
-    /// local sysname but a different creation as an *external* pid, never
-    /// routing it to an internal process slot.
-    #[test]
-    fn normalize_inbound_pid_stale_creation_rejected() {
-        // Current incarnation is creation=4; peer sends a pid with creation=3
-        // (from the previous node incarnation).
-        let stale_pid = ErlPid::new("dream@host".parse().unwrap(), 1, 0, 3);
-        let result = normalize_inbound_pid(stale_pid, 4);
-        assert!(
-            result.is_none(),
-            "pid with creation != local_creation must be rejected (stale incarnation)"
-        );
-    }
 
     /// A `SEND` for a stale pid is silently dropped at collect time.
     ///
@@ -6263,15 +4184,8 @@ mod tests {
     /// same id+serial as the pre-restart process.
     #[test]
     fn collect_send_to_stale_pid_is_dropped() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
-        let mut table = process_table(&at);
-        let raw = spawn_pid(&mut table);
-
-        // Build a pid for this node with creation=1 (stale incarnation).
-        // The VM's current incarnation is local_creation=2.
-        let stale_pid = ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 1);
+        let stale_pid = ErlPid::new(ErlAtom::known("restart@host"), 1, 0, 1);
 
         let msg = DistMessage::Send {
             to: stale_pid,
@@ -6279,8 +4193,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 2).unwrap(); // local_creation=2
+        let (tx, rx) = distributed_inbox("restart@host", 2);
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(
@@ -6299,14 +4213,8 @@ mod tests {
     /// the same id+serial with the CORRECT creation must be accepted.
     #[test]
     fn collect_send_to_live_pid_matching_creation_is_accepted() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
-        let mut table = process_table(&at);
-        let raw = spawn_pid(&mut table);
-
-        // Build a pid stamped with the current EPMD creation (=2).
-        let live_pid = ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 2);
+        let live_pid = ErlPid::new(ErlAtom::known("live@host"), 1, 0, 2);
 
         let msg = DistMessage::Send {
             to: live_pid.clone(),
@@ -6314,8 +4222,9 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 2).unwrap(); // local_creation=2
+        let (tx, rx) = distributed_inbox("live@host", 2);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
 
         assert!(pushed, "SEND with matching creation must push a DistEvent");
@@ -6323,29 +4232,17 @@ mod tests {
         assert_eq!(events.len(), 1, "one event expected");
         match &events[0] {
             dreamvm_resources::DistEvent::Send { to, .. } => {
-                assert_eq!(
-                    to.inner().creation(),
-                    0,
-                    "accepted pid must have creation stripped to 0"
-                );
-                assert_eq!(to.inner().id(), raw.id(), "pid id preserved");
+                assert_eq!(to.local_parts(&identity_domain), Some((1, 0)));
+                assert_eq!(to.to_erly().creation(), 2, "live wire identity projects");
             }
             other => panic!("expected DistEvent::Send; got {other:?}"),
         }
     }
 
-    /// A `SPAWN_REQUEST` whose arg list nests a THIS-NODE pid bearing the live
-    /// EPMD creation -- the shape `erpc:call(N, M, F, [SelfPidThatCameFromN])`
-    /// produces -- must have that pid's creation stripped back to `0` at the
-    /// decode boundary, the same normalization SEND / REG_SEND payloads get.
-    /// Without it the spawned worker's later `Pid ! Msg` / link / monitor
-    /// against the arg pid would miss the creation-0 process-table key and
-    /// silently drop (the erpc/SpawnRequest sibling of the RegSend/rex
-    /// local-send creation-mismatch gap).
+    /// A `SPAWN_REQUEST` arg containing this VM's exact live wire pid decodes
+    /// to an Internal wrapper in the receiving domain.
     #[test]
     fn collect_spawn_request_strips_nested_this_node_pid_creation() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
         let local_node = "n2@127.0.0.1".parse::<ErlAtom>().unwrap();
         let remote_from = ErlPid::new("n1@127.0.0.1".parse::<ErlAtom>().unwrap(), 3, 0, 9);
@@ -6370,8 +4267,9 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, Some(&local_node), 7).unwrap();
+        let (tx, rx) = distributed_inbox("n2@127.0.0.1", 7);
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
         assert!(pushed, "SPAWN_REQUEST must push a DistEvent");
 
@@ -6385,26 +4283,19 @@ mod tests {
                 let ReprView::Pid(p) = head.view() else {
                     panic!("first spawn arg must be a pid, got {head:?}");
                 };
-                assert_eq!(
-                    p.inner().creation(),
-                    0,
-                    "nested this-node pid must have creation stripped to 0"
-                );
-                assert_eq!(p.inner().id(), 5, "pid id preserved");
+                assert_eq!(p.local_parts(&identity_domain), Some((5, 0)));
+                assert_eq!(p.to_erly().creation(), 7, "live wire identity projects");
             }
             other => panic!("expected DistEvent::SpawnRequest; got {other:?}"),
         }
     }
 
     /// A genuinely-REMOTE pid nested in a `SPAWN_REQUEST` arg list keeps its
-    /// creation -- only THIS-NODE pids are canonicalized; a foreign pid's
-    /// creation is real dist identity and must never be rewritten.
+    /// creation -- only exact-current THIS-NODE pids gain local authority; a
+    /// foreign pid's creation is real dist identity and must never be rewritten.
     #[test]
     fn collect_spawn_request_preserves_remote_pid_creation() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
-        let local_node = "n2@127.0.0.1".parse::<ErlAtom>().unwrap();
         let remote_from = ErlPid::new("n1@127.0.0.1".parse::<ErlAtom>().unwrap(), 3, 0, 9);
 
         // A pid owned by a DIFFERENT node, creation 9 -- foreign identity.
@@ -6415,7 +4306,7 @@ mod tests {
         };
 
         let msg = DistMessage::SpawnRequest {
-            request_id: make_erl_ref(2),
+            request_id: make_peer_ref("n1@127.0.0.1", 2),
             from: remote_from.clone(),
             group_leader: remote_from,
             module: "m".parse::<ErlAtom>().unwrap(),
@@ -6426,8 +4317,8 @@ mod tests {
             trace_token: None,
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, Some(&local_node), 7).unwrap();
+        let (tx, rx) = local_inbox();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
         drop(tx);
         assert!(pushed, "SPAWN_REQUEST must push a DistEvent");
 
@@ -6441,7 +4332,7 @@ mod tests {
                     panic!("first spawn arg must be a pid, got {head:?}");
                 };
                 assert_eq!(
-                    p.inner().creation(),
+                    p.to_erly().creation(),
                     9,
                     "foreign-node pid creation must be preserved (real dist identity)"
                 );
@@ -6457,20 +4348,11 @@ mod tests {
     /// This is the core stale-pid invariant the task requires.
     #[test]
     fn collect_rejects_pre_restart_pids_and_accepts_post_restart_pids() {
-        use dreamvm_resources::DistInbox;
-
         let at = atom_table();
-        let mut table = process_table(&at);
-        let raw = spawn_pid(&mut table);
-
-        let node = raw.node().clone();
-
-        // Pre-restart pid (creation=1) -- stale after the VM restarted with creation=2.
-        let pre_restart = ErlPid::new(node.clone(), raw.id(), raw.serial(), 1);
-        // Post-restart pid (creation=2) -- the live incarnation.
-        let post_restart = ErlPid::new(node.clone(), raw.id(), raw.serial(), 2);
-
-        let local_creation = 2u32;
+        let node = ErlAtom::known("restarted@host");
+        let pre_restart = ErlPid::new(node.clone(), 1, 0, 1);
+        let post_restart = ErlPid::new(node, 1, 0, 2);
+        let (tx, rx) = distributed_inbox("restarted@host", 2);
 
         // Pre-restart: must be dropped.
         {
@@ -6479,9 +4361,7 @@ mod tests {
                 message: EtfTerm::Integer(99),
                 trace_token: None,
             };
-            let (tx, rx) = DistInbox::new();
-            let pushed = collect_dist_events(&msg, &at, &tx, None, local_creation).unwrap();
-            drop(tx);
+            let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
             assert!(
                 !pushed,
                 "pre-restart pid (creation=1) must be dropped on a creation=2 VM"
@@ -6496,9 +4376,7 @@ mod tests {
                 message: EtfTerm::Integer(99),
                 trace_token: None,
             };
-            let (tx, rx) = DistInbox::new();
-            let pushed = collect_dist_events(&msg, &at, &tx, None, local_creation).unwrap();
-            drop(tx);
+            let pushed = collect_dist_events(&msg, &at, &tx).unwrap();
             assert!(
                 pushed,
                 "post-restart pid (creation=2) must be accepted on a creation=2 VM"
@@ -6509,72 +4387,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Q2 bookkeeping stale-detection (dist_links / dist_monitors inserts).
+    // Exact-current bookkeeping (dist_links / dist_monitors inserts).
     //
-    // The Q2 code in `client.rs` now calls `normalize_inbound_pid` for LINK
-    // and MONITOR_P inserts, skipping stale pids.  These tests verify the
-    // three canonical creation scenarios that drive that decision.
+    // The connection classifies LINK and MONITOR_P identities before
+    // retaining them. These tests verify the creation scenarios that drive
+    // that decision.
     //
     // OTP source: `dist.c DOP_LINK` treats a pid with a non-matching creation
     // as external and replies `noproc` rather than inserting into the link
     // table.  `external.c::dec_is_this_node` -- accepts when creation matches
-    // `erts_this_node->creation` or when creation == 0 (INTERNAL_LOCAL_SYSNAME
-    // sentinel for pre-EPMD / already-stripped terms).
+    // `erts_this_node->creation`.
     // -----------------------------------------------------------------------
-
-    /// Q2 bookkeeping: a LINK with a matching creation (live pid) is accepted
-    /// by `normalize_inbound_pid` and therefore recorded in dist_links.
-    #[test]
-    fn q2_link_live_pid_accepted_for_dist_links() {
-        let pid = ErlPid::new("dream@host".parse().unwrap(), 7, 0, 4);
-        let local_creation = 4u32; // VM incarnation = 4
-        let result = normalize_inbound_pid(pid.clone(), local_creation);
-        assert!(
-            result.is_some(),
-            "live pid (creation=4, local=4) must be accepted by Q2 for dist_links insert"
-        );
-        assert_eq!(
-            result.unwrap().creation(),
-            0,
-            "accepted pid must be stripped to creation=0 for the table key"
-        );
-    }
-
-    /// Q2 bookkeeping: a LINK with a mismatched non-zero creation (stale pid)
-    /// is rejected by `normalize_inbound_pid`; the Q2 code skips the
-    /// dist_links insert.
-    ///
-    /// OTP analogue: `dist.c DOP_LINK` with an external pid (wrong creation)
-    /// replies `noproc` and does NOT insert into the link table.
-    #[test]
-    fn q2_link_stale_pid_rejected_skips_dist_links() {
-        let pid = ErlPid::new("dream@host".parse().unwrap(), 7, 0, 3);
-        let local_creation = 4u32; // VM incarnation = 4; pid is from incarnation 3
-        let result = normalize_inbound_pid(pid, local_creation);
-        assert!(
-            result.is_none(),
-            "stale pid (creation=3, local=4) must be rejected by Q2; dist_links insert skipped"
-        );
-    }
-
-    /// Q2 bookkeeping: a LINK with creation=0 (pre-EPMD sentinel) is always
-    /// accepted by `normalize_inbound_pid`, matching OTP's
-    /// `INTERNAL_LOCAL_SYSNAME` sentinel behaviour.
-    #[test]
-    fn q2_link_creation_zero_always_accepted_for_dist_links() {
-        let pid = ErlPid::new("dream@host".parse().unwrap(), 7, 0, 0);
-        let local_creation = 4u32;
-        let result = normalize_inbound_pid(pid.clone(), local_creation);
-        assert!(
-            result.is_some(),
-            "pid with creation=0 (pre-EPMD sentinel) must always be accepted by Q2"
-        );
-        assert_eq!(
-            result.unwrap().creation(),
-            0,
-            "already-zero creation must remain 0"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // SPAWN_REQUEST with the link option from a REMOTE parent.
@@ -6606,12 +4429,13 @@ mod tests {
 
         // A remote requester (different node) -- never in the local table.
         let remote_parent = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
-        let req_ref = DreamRef::new(make_erl_ref(7));
+        let req_ref = DreamRef::external(make_erl_ref(7));
 
         let event = DistEvent::SpawnRequest {
+            peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             request_id: req_ref,
-            from: DreamPid::new(remote_parent.clone()),
-            group_leader: DreamPid::new(remote_parent.clone()),
+            from: DreamPid::external(remote_parent.clone()),
+            group_leader: DreamPid::external(remote_parent.clone()),
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
@@ -6632,6 +4456,11 @@ mod tests {
             } => (child.clone(), *flags),
             other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
         };
+        let child_identity = table
+            .identity_domain()
+            .classify_pid(child.clone(), None)
+            .expect("spawn reply child is exact-current local");
+        let remote_parent_identity = DreamPid::external(remote_parent.clone());
         assert!(
             flags.link_setup,
             "reply flags bit 0 (ERTS_DIST_SPAWN_FLAG_LINK) must be set"
@@ -6642,10 +4471,12 @@ mod tests {
         );
 
         // The child carries the remote parent in its local link set.
-        let proc = table.get(&child).expect("child must be in the table");
+        let proc = table
+            .get(&child_identity)
+            .expect("child must be in the table");
         assert!(
             proc.rare_opt()
-                .is_some_and(|r| r.links.contains(&remote_parent)),
+                .is_some_and(|r| r.links.contains(&remote_parent_identity)),
             "child's link set must contain the remote parent pid"
         );
 
@@ -6653,7 +4484,7 @@ mod tests {
         // in `dist_links` (drives the reverse DOP_EXIT on the child's death).
         assert_eq!(
             outcome.spawn_links,
-            vec![(child.clone(), remote_parent.clone())],
+            vec![(child_identity, remote_parent.clone())],
             "spawn_links must carry (child, remote_parent) for dist_links insert"
         );
     }
@@ -6685,12 +4516,13 @@ mod tests {
         let mut table = process_table(&at);
 
         let remote_watcher = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
-        let req_ref = DreamRef::new(make_erl_ref(11));
+        let req_ref = DreamRef::external(make_erl_ref(11));
 
         let event = DistEvent::SpawnRequest {
+            peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             request_id: req_ref.clone(),
-            from: DreamPid::new(remote_watcher.clone()),
-            group_leader: DreamPid::new(remote_watcher.clone()),
+            from: DreamPid::external(remote_watcher.clone()),
+            group_leader: DreamPid::external(remote_watcher.clone()),
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
@@ -6711,6 +4543,11 @@ mod tests {
             } => (child.clone(), *flags),
             other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
         };
+        let child_identity = table
+            .identity_domain()
+            .classify_pid(child.clone(), None)
+            .expect("spawn reply child is exact-current local");
+        let remote_watcher_identity = DreamPid::external(remote_watcher.clone());
         assert!(
             flags.monitor_setup,
             "reply flags bit 1 (ERTS_DIST_SPAWN_FLAG_MONITOR) must be set"
@@ -6719,11 +4556,12 @@ mod tests {
 
         // The child records the remote requester as a watcher keyed on the
         // spawn ref; the child's exit walk over monitors_in emits the DOWN.
-        let proc = table.get(&child).expect("child must be in the table");
+        let proc = table
+            .get(&child_identity)
+            .expect("child must be in the table");
         assert_eq!(
-            proc.rare_opt()
-                .and_then(|r| r.monitors_in.get(req_ref.inner())),
-            Some(&remote_watcher),
+            proc.rare_opt().and_then(|r| r.monitors_in.get(&req_ref)),
+            Some(&remote_watcher_identity),
             "child's monitors_in must map the spawn ref to the remote watcher"
         );
         assert!(
@@ -6735,7 +4573,7 @@ mod tests {
         // record in `dist_monitors` (drives DOP_MONITOR_P_EXIT on child death).
         assert_eq!(
             outcome.spawn_monitors,
-            vec![(req_ref.into_inner(), child.clone(), remote_watcher.clone())],
+            vec![(req_ref.to_erly(), child_identity, remote_watcher.clone())],
             "spawn_monitors must carry (spawn_ref, child, remote_watcher)"
         );
         assert!(
@@ -6757,12 +4595,13 @@ mod tests {
         let mut table = process_table(&at);
 
         let remote = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
-        let req_ref = DreamRef::new(make_erl_ref(12));
+        let req_ref = DreamRef::external(make_erl_ref(12));
 
         let event = DistEvent::SpawnRequest {
+            peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             request_id: req_ref.clone(),
-            from: DreamPid::new(remote.clone()),
-            group_leader: DreamPid::new(remote.clone()),
+            from: DreamPid::external(remote.clone()),
+            group_leader: DreamPid::external(remote.clone()),
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
@@ -6781,31 +4620,36 @@ mod tests {
             } => (child.clone(), *flags),
             other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
         };
+        let child_identity = table
+            .identity_domain()
+            .classify_pid(child.clone(), None)
+            .expect("spawn reply child is exact-current local");
+        let remote_identity = DreamPid::external(remote.clone());
         assert!(
             flags.link_setup && flags.monitor_setup,
             "both reply flag bits (LINK | MONITOR) must be set"
         );
 
-        let proc = table.get(&child).expect("child present");
+        let proc = table.get(&child_identity).expect("child present");
         assert!(
-            proc.rare_opt().is_some_and(|r| r.links.contains(&remote)),
+            proc.rare_opt()
+                .is_some_and(|r| r.links.contains(&remote_identity)),
             "child's link set must contain the remote parent"
         );
         assert_eq!(
-            proc.rare_opt()
-                .and_then(|r| r.monitors_in.get(req_ref.inner())),
-            Some(&remote),
+            proc.rare_opt().and_then(|r| r.monitors_in.get(&req_ref)),
+            Some(&remote_identity),
             "child's monitors_in must map the spawn ref to the remote watcher"
         );
 
         assert_eq!(
             outcome.spawn_links,
-            vec![(child.clone(), remote.clone())],
+            vec![(child_identity.clone(), remote.clone())],
             "spawn_links must carry the (child, remote_parent) pair"
         );
         assert_eq!(
             outcome.spawn_monitors,
-            vec![(req_ref.into_inner(), child.clone(), remote.clone())],
+            vec![(req_ref.to_erly(), child_identity, remote.clone())],
             "spawn_monitors must carry the (spawn_ref, child, remote_watcher) triple"
         );
     }
@@ -6822,9 +4666,10 @@ mod tests {
         let remote_parent = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
 
         let event = DistEvent::SpawnRequest {
-            request_id: DreamRef::new(make_erl_ref(8)),
-            from: DreamPid::new(remote_parent.clone()),
-            group_leader: DreamPid::new(remote_parent.clone()),
+            peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
+            request_id: DreamRef::external(make_erl_ref(8)),
+            from: DreamPid::external(remote_parent.clone()),
+            group_leader: DreamPid::external(remote_parent.clone()),
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
@@ -6843,6 +4688,10 @@ mod tests {
             } => (child.clone(), *flags),
             other => panic!("expected a Spawned SPAWN_REPLY, got {other:?}"),
         };
+        let child_identity = table
+            .identity_domain()
+            .classify_pid(child, None)
+            .expect("spawn reply child is exact-current local");
         assert!(
             !flags.link_setup,
             "no-link request: flag bit 0 must be clear"
@@ -6851,7 +4700,7 @@ mod tests {
             !flags.monitor_setup,
             "no-monitor request: flag bit 1 must be clear"
         );
-        let proc = table.get(&child).expect("child present");
+        let proc = table.get(&child_identity).expect("child present");
         assert!(
             proc.rare_opt().is_none_or(|r| r.links.is_empty()),
             "no-link spawn must leave the child's link set empty"
@@ -6889,12 +4738,14 @@ mod tests {
     fn spawn_reply_error_only_suppresses_the_success_message() {
         use dreamvm_process::DistSpawnReplyState;
         use dreamvm_resources::DistEvent;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let at = atom_table();
         let mut table = process_table(&at);
         let initiator = spawn_pid(&mut table);
-        let spawn_ref = make_erl_ref(21);
+        let spawn_ref = table
+            .identity_domain()
+            .classify_ref(make_erl_ref(21), None)
+            .expect("source-erased test ref belongs to this domain");
 
         // The BIF would have recorded: error_only -> no_smsg, default tag.
         table.record_dist_spawn_reply_state(
@@ -6915,10 +4766,10 @@ mod tests {
 
         let child = ErlPid::new("peer@host".parse().unwrap(), 5, 0, 0);
         let event = DistEvent::SpawnReply {
-            to: DreamPid::new(initiator.clone()),
-            request_id: DreamRef::new(spawn_ref.clone()),
+            to: initiator.clone(),
+            request_id: spawn_ref.clone(),
             ok: true,
-            pid: DreamPid::new(child),
+            pid: DreamPid::external(child),
             error_reason: String::new(),
             link: false,
             monitor: true,
@@ -6948,12 +4799,15 @@ mod tests {
     fn spawn_reply_custom_monitor_tag_is_recorded_for_the_down() {
         use dreamvm_process::DistSpawnReplyState;
         use dreamvm_resources::DistEvent;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+        use dreamvm_term::Pid as DreamPid;
 
         let at = atom_table();
         let mut table = process_table(&at);
         let initiator = spawn_pid(&mut table);
-        let spawn_ref = make_erl_ref(22);
+        let spawn_ref = table
+            .identity_domain()
+            .classify_ref(make_erl_ref(22), None)
+            .expect("source-erased test ref belongs to this domain");
         let mytag = dreamvm_term::Term::atom_indexed(at.intern("mytag").unwrap());
 
         table.record_dist_spawn_reply_state(
@@ -6971,11 +4825,12 @@ mod tests {
         );
 
         let child = ErlPid::new("peer@host".parse().unwrap(), 6, 0, 0);
+        let child_identity = DreamPid::external(child);
         let event = DistEvent::SpawnReply {
-            to: DreamPid::new(initiator.clone()),
-            request_id: DreamRef::new(spawn_ref.clone()),
+            to: initiator.clone(),
+            request_id: spawn_ref.clone(),
             ok: true,
-            pid: DreamPid::new(child.clone()),
+            pid: child_identity.clone(),
             error_reason: String::new(),
             link: false,
             monitor: true,
@@ -6993,7 +4848,7 @@ mod tests {
         );
         assert_eq!(
             proc.rare_opt().and_then(|r| r.monitors_out.get(&spawn_ref)),
-            Some(&child),
+            Some(&child_identity),
             "the origin monitor must point at the child, keyed by the spawn ref"
         );
         let recorded = table
@@ -7013,12 +4868,15 @@ mod tests {
     fn spawn_reply_cannot_add_unrequested_link_or_monitor() {
         use dreamvm_process::DistSpawnReplyState;
         use dreamvm_resources::DistEvent;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+        use dreamvm_term::Pid as DreamPid;
 
         let at = atom_table();
         let mut table = process_table(&at);
         let initiator = spawn_pid(&mut table);
-        let spawn_ref = make_erl_ref(28);
+        let spawn_ref = table
+            .identity_domain()
+            .classify_ref(make_erl_ref(28), None)
+            .expect("source-erased test ref belongs to this domain");
         table.record_dist_spawn_reply_state(
             &initiator,
             spawn_ref.clone(),
@@ -7034,12 +4892,13 @@ mod tests {
         );
 
         let child = make_erl_pid("peer@host");
+        let child_identity = DreamPid::external(child);
         let outcome = apply_events_to_table(
             vec![DistEvent::SpawnReply {
-                to: DreamPid::new(initiator.clone()),
-                request_id: DreamRef::new(spawn_ref.clone()),
+                to: initiator.clone(),
+                request_id: spawn_ref.clone(),
                 ok: true,
-                pid: DreamPid::new(child.clone()),
+                pid: child_identity.clone(),
                 error_reason: String::new(),
                 link: true,
                 monitor: true,
@@ -7053,7 +4912,7 @@ mod tests {
         assert!(
             process
                 .rare_opt()
-                .is_none_or(|rare| !rare.links.contains(&child))
+                .is_none_or(|rare| !rare.links.contains(&child_identity))
         );
         assert!(
             process
@@ -7067,19 +4926,21 @@ mod tests {
     #[test]
     fn spawn_reply_without_state_is_dropped() {
         use dreamvm_resources::DistEvent;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let at = atom_table();
         let mut table = process_table(&at);
         let initiator = spawn_pid(&mut table);
-        let spawn_ref = make_erl_ref(23);
+        let spawn_ref = table
+            .identity_domain()
+            .classify_ref(make_erl_ref(23), None)
+            .expect("source-erased test ref belongs to this domain");
         let child = ErlPid::new("peer@host".parse().unwrap(), 7, 0, 0);
 
         let event = DistEvent::SpawnReply {
-            to: DreamPid::new(initiator.clone()),
-            request_id: DreamRef::new(spawn_ref),
+            to: initiator.clone(),
+            request_id: spawn_ref,
             ok: true,
-            pid: DreamPid::new(child.clone()),
+            pid: DreamPid::external(child.clone()),
             error_reason: String::new(),
             link: false,
             monitor: false,
@@ -7099,12 +4960,21 @@ mod tests {
 
     #[test]
     fn collect_spawn_reply_preserves_link_and_monitor_flags() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
-        let to = make_erl_pid("dream@host");
+        let (tx, rx) = local_inbox();
+        let to = tx
+            .identity_domain()
+            .mint_pid(48, 0)
+            .expect("valid local requester")
+            .to_erly();
         let child = make_erl_pid("peer@host");
-        let request_id = make_erl_ref(24);
+        let request_id = tx
+            .identity_domain()
+            .mint_ref([24, 0, 0])
+            .expect("valid local request ref")
+            .to_erly();
         let message = DistMessage::SpawnReply {
             request_id,
             to,
@@ -7112,8 +4982,7 @@ mod tests {
             result: SpawnResult::Spawned(child),
             trace_token: None,
         };
-        let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&message, &at, &tx, None, 0).unwrap());
+        assert!(collect_dist_events(&message, &at, &tx).unwrap());
         assert!(matches!(
             rx.drain().as_slice(),
             [DistEvent::SpawnReply {
@@ -7131,7 +5000,10 @@ mod tests {
         let at = atom_table();
         let mut table = process_table(&at);
         let requester = spawn_pid(&mut table);
-        let request_ref = make_erl_ref(25);
+        let request_ref = table
+            .identity_domain()
+            .classify_ref(make_erl_ref(25), None)
+            .expect("source-erased test ref belongs to this domain");
         let reply_tag = Term::atom_indexed(at.intern("spawn_reply").unwrap());
         table.record_dist_spawn_reply_state(
             &requester,
@@ -7153,12 +5025,13 @@ mod tests {
         assert!(table.has_dist_spawn_cleanup(&requester, &request_ref));
 
         let child = make_erl_pid("peer@host");
+        let child_identity = DreamPid::external(child);
         let outcome = apply_events_to_table(
             vec![DistEvent::SpawnReply {
-                to: DreamPid::new(requester.clone()),
-                request_id: DreamRef::new(request_ref.clone()),
+                to: requester.clone(),
+                request_id: request_ref.clone(),
                 ok: true,
-                pid: DreamPid::new(child.clone()),
+                pid: child_identity.clone(),
                 error_reason: String::new(),
                 link: false,
                 monitor: true,
@@ -7171,7 +5044,8 @@ mod tests {
         assert!(matches!(
             outcome.spawn_reply_actions.as_slice(),
             [DistSpawnReplyAction::Demonitor(entry)]
-                if entry.target == child && entry.ref_ == request_ref
+                if entry.target == dreamvm_process::DistMonitorTarget::Pid(child_identity)
+                    && entry.ref_ == request_ref
         ));
     }
 
@@ -7180,7 +5054,10 @@ mod tests {
         let at = atom_table();
         let mut table = process_table(&at);
         let requester = spawn_pid(&mut table);
-        let request_ref = make_erl_ref(27);
+        let request_ref = table
+            .identity_domain()
+            .classify_ref(make_erl_ref(27), None)
+            .expect("source-erased test ref belongs to this domain");
         table.record_dist_spawn_cleanup(
             requester.clone(),
             request_ref.clone(),
@@ -7193,12 +5070,13 @@ mod tests {
             },
         );
         let child = make_erl_pid("peer@host");
+        let child_identity = DreamPid::external(child);
         let outcome = apply_events_to_table(
             vec![DistEvent::SpawnReply {
-                to: DreamPid::new(requester.clone()),
-                request_id: DreamRef::new(request_ref.clone()),
+                to: requester.clone(),
+                request_id: request_ref.clone(),
                 ok: true,
-                pid: DreamPid::new(child.clone()),
+                pid: child_identity.clone(),
                 error_reason: String::new(),
                 link: false,
                 monitor: true,
@@ -7211,7 +5089,8 @@ mod tests {
         assert!(matches!(
             outcome.spawn_reply_actions.as_slice(),
             [DistSpawnReplyAction::Demonitor(entry)]
-                if entry.target == child && entry.ref_ == request_ref
+                if entry.target == dreamvm_process::DistMonitorTarget::Pid(child_identity)
+                    && entry.ref_ == request_ref
         ));
     }
 
@@ -7222,7 +5101,10 @@ mod tests {
         let at = atom_table();
         let mut table = process_table(&at);
         let requester = spawn_pid(&mut table);
-        let request_ref = make_erl_ref(26);
+        let request_ref = table
+            .identity_domain()
+            .classify_ref(make_erl_ref(26), None)
+            .expect("source-erased test ref belongs to this domain");
         table.record_dist_spawn_reply_state(
             &requester,
             request_ref.clone(),
@@ -7240,10 +5122,10 @@ mod tests {
         apply_events_to_table(
             vec![
                 DistEvent::SpawnReply {
-                    to: DreamPid::new(requester.clone()),
-                    request_id: DreamRef::new(request_ref),
+                    to: requester.clone(),
+                    request_id: request_ref,
                     ok: true,
-                    pid: DreamPid::new(child.clone()),
+                    pid: DreamPid::external(child.clone()),
                     error_reason: String::new(),
                     link: true,
                     monitor: false,
@@ -7267,7 +5149,7 @@ mod tests {
             .expect("nodedown link exit");
         assert!(matches!(
             signal,
-            Signal::Exit { from, link_exit: true, .. } if from.inner() == &child
+            Signal::Exit { from, link_exit: true, .. } if from.to_erly() == child
         ));
     }
 
@@ -7278,14 +5160,14 @@ mod tests {
     /// call hanging indefinitely, which is worse than `noproc`.
     #[test]
     fn collect_monitor_p_stale_pid_is_forwarded_for_noproc() {
-        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_resources::DistEvent;
 
         let at = atom_table();
         let mut table = process_table(&at);
         let raw = spawn_pid(&mut table);
 
         // Stale pid: creation=1, VM is creation=2.
-        let stale_target = ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 1);
+        let stale_target = ErlPid::new(raw.node_atom(), raw.id(), raw.serial(), 1);
         let watcher = make_erl_pid("watcher@host");
         let ref_ = make_erl_ref(42);
 
@@ -7295,8 +5177,9 @@ mod tests {
             ref_: ref_.clone(),
         };
 
-        let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, None, 2).unwrap(); // local_creation=2
+        let (tx, rx) = local_inbox();
+        let identity_domain = tx.identity_domain().clone();
+        let pushed = collect_dist_events(&msg, &at, &tx).unwrap(); // local_creation=2
         drop(tx);
 
         assert!(
@@ -7307,471 +5190,32 @@ mod tests {
         let events = rx.drain();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            DistEvent::MonitorP { to, ref_: r, by } => {
-                // The stale pid was normalised to creation=0 so the apply path
-                // can do the table lookup (which will miss, producing noproc).
+            DistEvent::MonitorP {
+                to, ref_: r, by, ..
+            } => {
                 assert_eq!(
-                    to.inner().creation(),
-                    0,
-                    "stale MonitorP target must be normalised to creation=0 for apply lookup"
+                    to.to_erly().creation(),
+                    stale_target.creation(),
+                    "stale MonitorP target must retain its exact wire incarnation"
                 );
-                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
-                assert_eq!(by.inner(), &watcher, "watcher preserved");
+                assert!(to.local_parts(&identity_domain).is_none());
+                assert_eq!(r.to_erly(), ref_, "monitor ref preserved");
+                assert_eq!(by.to_erly(), watcher, "watcher preserved");
             }
             other => panic!("expected DistEvent::MonitorP; got {other:?}"),
         }
     }
 
     // -----------------------------------------------------------------------
-    // ALTACT_SIG_SEND (op 37, OTP 28+) routing -- route_message path
+    // ALTACT_SIG_SEND (op 37, OTP 28+) retained routing
     //
     // OTP 28+ peers advertise DFLAG_ALTACT_SIG and deliver alias-targeted
     // signals and priority messages via DOP_ALTACT_SIG_SEND (op 37) rather
-    // than DOP_ALIAS_SEND (op 33).  These tests verify the routing matrix
-    // for the route_message shim path (used as the legacy fallback when
-    // collect_dist_events returns false).
+    // than DOP_ALIAS_SEND (op 33). These tests verify the retained
+    // collect/apply routing matrix.
     //
     // OTP reference: dist.h:182 (DOP_ALTACT_SIG_SEND = 37),
     // dist.h:69 (DFLAG_ALTACT_SIG = 0x20 << 32),
     // dist.c:1646 (encode), dist.c:2579 (decode).
     // -----------------------------------------------------------------------
-
-    /// ALTACT_SIG_SEND with is_exit=false, Pid target delivers the payload to
-    /// the target process's mailbox (DOP_SEND semantics).
-    ///
-    /// OTP 28+ gen_server:call replies arrive via this op when DFLAG_ALTACT_SIG
-    /// is negotiated and the reply is targeted at a pid (not an alias).
-    #[test]
-    fn altact_sig_send_pid_message_delivers_to_mailbox() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let target = spawn_pid(&mut table);
-        let sender = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: sender,
-            to: AltactTarget::Pid(target.clone()),
-            is_exit: false,
-            prio: false,
-            payload: EtfTerm::Integer(99),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Delivered { .. }),
-            "ALTACT_SIG_SEND pid-message must deliver to the mailbox; got {outcome:?}"
-        );
-        let proc = table.get(&target).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1, "one message in the mailbox");
-    }
-
-    /// ALTACT_SIG_SEND with is_exit=false, Pid target, dead process is dropped.
-    ///
-    /// The dead-pid path mirrors DOP_SEND: silently dropped (no error to sender).
-    #[test]
-    fn altact_sig_send_pid_message_to_dead_process_is_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let dead_pid = make_erl_pid("ghost@host");
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: make_erl_pid("sender@host"),
-            to: AltactTarget::Pid(dead_pid),
-            is_exit: false,
-            prio: false,
-            payload: EtfTerm::Integer(1),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Dropped),
-            "ALTACT_SIG_SEND to a dead pid must be dropped; got {outcome:?}"
-        );
-    }
-
-    /// ALTACT_SIG_SEND with is_exit=false, Name target delivers to a
-    /// registered process (DOP_REG_SEND semantics).
-    ///
-    /// OTP 28+ can deliver priority messages to a registered name via op 37.
-    #[test]
-    fn altact_sig_send_name_message_delivers_to_registered_process() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let target = spawn_pid(&mut table);
-        let name_idx = at.intern("myserver").unwrap();
-        table
-            .register_name(name_idx, target.clone())
-            .expect("register should succeed");
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: make_erl_pid("sender@host"),
-            to: AltactTarget::Name(ErlAtom::from_utf8(b"myserver").unwrap()),
-            is_exit: false,
-            prio: false,
-            payload: EtfTerm::Integer(7),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Delivered { .. }),
-            "ALTACT_SIG_SEND name-message must deliver to the registered process; got {outcome:?}"
-        );
-        let proc = table.get(&target).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1, "one message in the mailbox");
-    }
-
-    /// ALTACT_SIG_SEND with is_exit=false, Name target, unknown name is dropped.
-    #[test]
-    fn altact_sig_send_name_message_unknown_name_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: make_erl_pid("sender@host"),
-            to: AltactTarget::Name(ErlAtom::from_utf8(b"nobody").unwrap()),
-            is_exit: false,
-            prio: false,
-            payload: EtfTerm::Integer(1),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Dropped),
-            "ALTACT_SIG_SEND to an unknown name must be dropped; got {outcome:?}"
-        );
-    }
-
-    /// ALTACT_SIG_SEND with is_exit=false, Alias target delivers to the alias
-    /// owner (DOP_ALIAS_SEND semantics).
-    ///
-    /// This is the primary path for OTP 28+ gen_server:call / rpc:call replies:
-    /// the reply is addressed to an alias (monitor alias ref) and arrives via
-    /// op 37 when DFLAG_ALTACT_SIG is negotiated.
-    #[test]
-    fn altact_sig_send_alias_message_delivers_to_alias_owner() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let owner = spawn_pid(&mut table);
-        let alias_ref = make_erl_ref(77);
-
-        // Register the alias in the process table's alias_table.
-        table.insert_alias(alias_ref.clone(), owner.clone());
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: make_erl_pid("sender@host"),
-            to: AltactTarget::Alias(alias_ref),
-            is_exit: false,
-            prio: false,
-            payload: EtfTerm::Integer(42),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Delivered { .. }),
-            "ALTACT_SIG_SEND alias-message must deliver to the alias owner; got {outcome:?}"
-        );
-        let proc = table.get(&owner).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1, "one message in the mailbox");
-    }
-
-    /// ALTACT_SIG_SEND with is_exit=false, Alias target, absent alias is dropped.
-    ///
-    /// Mirrors DOP_ALIAS_SEND: a deregistered alias is silently dropped.
-    /// OTP: `erts_proc_sig_send_alias_msg` -- absent alias = no-op.
-    #[test]
-    fn altact_sig_send_alias_message_absent_alias_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let alias_ref = make_erl_ref(999);
-        // No alias registered.
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: make_erl_pid("sender@host"),
-            to: AltactTarget::Alias(alias_ref),
-            is_exit: false,
-            prio: false,
-            payload: EtfTerm::Integer(1),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Dropped),
-            "ALTACT_SIG_SEND to an absent alias must be dropped; got {outcome:?}"
-        );
-    }
-
-    /// ALTACT_SIG_SEND with is_exit=true, Pid target pushes an exit signal
-    /// with EXIT2 semantics (direct exit/2, not link-propagated).
-    ///
-    /// OTP: dist.c:2628 -- `erts_proc_sig_send_dist_exit` (not linked).
-    #[test]
-    fn altact_sig_send_pid_exit_pushes_signal_not_link_propagated() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let target = spawn_pid(&mut table);
-        let sender = make_erl_pid("sender@host");
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: sender,
-            to: AltactTarget::Pid(target.clone()),
-            is_exit: true,
-            prio: false,
-            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::SignalPushed { .. }),
-            "ALTACT_SIG_SEND exit-to-pid must push an exit signal; got {outcome:?}"
-        );
-        let proc = table.get_mut(&target).unwrap();
-        assert_eq!(proc.inbox.signal_len(), 1, "one signal queued");
-        match proc.inbox.next_signal().unwrap() {
-            Signal::Exit { link_exit, .. } => {
-                assert!(
-                    !link_exit,
-                    "ALTACT_SIG exit must NOT be link-propagated (EXIT2 semantics)"
-                );
-            }
-            other => panic!("expected Signal::Exit; got {other:?}"),
-        }
-    }
-
-    /// ALTACT_SIG_SEND with is_exit=true, Alias target resolves the alias ref
-    /// to its owning pid and delivers a (non-link-propagated) exit signal.
-    ///
-    /// OTP passes the alias ref straight to `erts_proc_sig_send_dist_exit`,
-    /// which resolves it to the owning process at delivery time
-    /// (`dist.c:2649-2683`). A BEAM process that handed out an alias and
-    /// expects a remote peer to `exit(Alias, Reason)` must see the exit.
-    #[test]
-    fn altact_sig_send_alias_exit_delivers_to_owner() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let owner = spawn_pid(&mut table);
-        let alias_ref = make_erl_ref(55);
-        table.insert_alias(alias_ref.clone(), owner.clone());
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: make_erl_pid("sender@host"),
-            to: AltactTarget::Alias(alias_ref),
-            is_exit: true,
-            prio: false,
-            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::SignalPushed { .. }),
-            "ALTACT_SIG_SEND alias-targeted exit must push an exit to the owner; \
-             got {outcome:?}"
-        );
-        let proc = table.get_mut(&owner).unwrap();
-        assert_eq!(
-            proc.inbox.signal_len(),
-            1,
-            "one exit signal queued for owner"
-        );
-        match proc.inbox.next_signal().unwrap() {
-            Signal::Exit { link_exit, .. } => {
-                assert!(
-                    !link_exit,
-                    "ALTACT_SIG alias exit must NOT be link-propagated (EXIT2 semantics)"
-                );
-            }
-            other => panic!("expected Signal::Exit; got {other:?}"),
-        }
-    }
-
-    /// ALTACT_SIG_SEND alias-targeted exit to a deregistered/unknown alias ref
-    /// is a no-op (OTP drops it; the owner is gone or the alias was cleared).
-    #[test]
-    fn altact_sig_send_alias_exit_unknown_alias_is_dropped() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let unknown_alias = make_erl_ref(77);
-
-        let msg = Box::new(DistMessage::AltactSigSend {
-            from: make_erl_pid("sender@host"),
-            to: AltactTarget::Alias(unknown_alias),
-            is_exit: true,
-            prio: false,
-            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
-            trace_token: None,
-        });
-
-        let outcome = route_message(msg, &mut table, &at);
-        assert!(
-            matches!(outcome, RouteOutcome::Dropped),
-            "exit to an unknown alias ref must be dropped; got {outcome:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Exit-reason depth + size cap
-    //
-    // OTP wire spec: dist.c case DOP_EXIT (line 2747).
-    // DREAM extension: depth/size caps guard against OOM from a misbehaving
-    // peer; the exit signal is still delivered with a sanitised reason atom.
-    // -----------------------------------------------------------------------
-
-    /// A normal-sized exit reason (a plain atom) is preserved unmodified.
-    ///
-    /// Verifies that the cap check does not interfere with legitimate reasons.
-    #[test]
-    fn exit_reason_normal_size_preserved() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("peer@host");
-
-        // A simple atom reason: "shutdown".  Well within depth and size limits.
-        let msg = Box::new(DistMessage::Exit {
-            from: from.clone(),
-            to: pid.clone(),
-            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        let proc = table.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        match sig {
-            Signal::Exit {
-                reason: ExitReason::Abnormal(t),
-                ..
-            } => {
-                // Must be the interned `shutdown` atom, not the substitution.
-                let ReprView::Atom(idx) = t.view() else {
-                    panic!("expected Atom repr for shutdown reason; got {t:?}");
-                };
-                let name = idx.atom().as_str();
-                assert_eq!(
-                    name, "shutdown",
-                    "normal-size reason must pass through unchanged"
-                );
-            }
-            other => panic!("expected Signal::Exit with Abnormal reason; got {other:?}"),
-        }
-    }
-
-    /// An exit reason that exceeds `MAX_EXIT_REASON_SIZE_BYTES` is replaced by
-    /// the atom `oversized_exit_reason`.
-    ///
-    /// The exit signal is still delivered (signal semantics preserved); only
-    /// the reason term is sanitised.
-    #[test]
-    fn exit_reason_oversized_binary_substituted() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("hostile@peer");
-
-        // A binary blob well over MAX_EXIT_REASON_SIZE_BYTES (4096).
-        let big_bytes = vec![0xFFu8; MAX_EXIT_REASON_SIZE_BYTES + 1];
-        let msg = Box::new(DistMessage::Exit {
-            from: from.clone(),
-            to: pid.clone(),
-            reason: EtfTerm::Binary(big_bytes),
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        let proc = table.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        match sig {
-            Signal::Exit {
-                reason: ExitReason::Abnormal(t),
-                ..
-            } => {
-                let ReprView::Atom(idx) = t.view() else {
-                    panic!("expected Atom repr for substituted reason; got {t:?}");
-                };
-                let name = idx.atom().as_str();
-                assert_eq!(
-                    name, "oversized_exit_reason",
-                    "oversized binary reason must be replaced by oversized_exit_reason atom"
-                );
-            }
-            other => panic!("expected Signal::Exit with Abnormal reason; got {other:?}"),
-        }
-    }
-
-    /// An exit reason with nesting depth exceeding `MAX_EXIT_REASON_DEPTH` is
-    /// replaced by the atom `oversized_exit_reason`.
-    ///
-    /// Constructs a chain of single-element tuples deep enough to exceed the
-    /// cap and verifies the substitution fires via EXIT2 (DOP_EXIT2 path).
-    #[test]
-    fn exit_reason_deep_tuple_substituted() {
-        let at = atom_table();
-        let mut table = process_table(&at);
-        let pid = spawn_pid(&mut table);
-        let from = make_erl_pid("hostile@peer");
-
-        // Build a term nested MAX_EXIT_REASON_DEPTH + 2 levels deep.
-        let mut deep: EtfTerm = EtfTerm::Atom(ErlAtom::from_utf8(b"leaf").unwrap());
-        for _ in 0..(MAX_EXIT_REASON_DEPTH + 2) {
-            deep = EtfTerm::Tuple(vec![deep]);
-        }
-
-        let msg = Box::new(DistMessage::Exit2 {
-            from: from.clone(),
-            to: pid.clone(),
-            reason: deep,
-            trace_token: None,
-        });
-
-        route_message(msg, &mut table, &at);
-
-        let proc = table.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        match sig {
-            Signal::Exit {
-                reason: ExitReason::Abnormal(t),
-                ..
-            } => {
-                let ReprView::Atom(idx) = t.view() else {
-                    panic!("expected Atom repr for substituted reason; got {t:?}");
-                };
-                let name = idx.atom().as_str();
-                assert_eq!(
-                    name, "oversized_exit_reason",
-                    "deeply-nested reason must be replaced by oversized_exit_reason atom"
-                );
-            }
-            other => panic!("expected Signal::Exit with Abnormal reason; got {other:?}"),
-        }
-    }
-
-    /// `etf_term_depth_and_size` correctly measures a flat atom term.
-    #[test]
-    fn depth_and_size_atom() {
-        let t = EtfTerm::Atom(ErlAtom::from_utf8(b"hello").unwrap());
-        let (depth, size) = etf_term_depth_and_size(&t);
-        assert_eq!(depth, 1, "atom has depth 1");
-        assert_eq!(size, 5, "atom 'hello' has 5 bytes");
-    }
-
-    /// `etf_term_depth_and_size` tracks nesting depth through a tuple chain.
-    #[test]
-    fn depth_and_size_nested_tuple() {
-        // {{{ok}}} -- 4 levels of tuple, innermost is atom `ok` (2 bytes).
-        let inner = EtfTerm::Atom(ErlAtom::from_utf8(b"ok").unwrap());
-        let mid = EtfTerm::Tuple(vec![inner]);
-        let outer = EtfTerm::Tuple(vec![EtfTerm::Tuple(vec![mid])]);
-        let (depth, size) = etf_term_depth_and_size(&outer);
-        assert_eq!(depth, 4, "{{{{ok}}}} must have depth 4");
-        assert_eq!(size, 2, "size is the leaf atom 'ok' (2 bytes)");
-    }
 }

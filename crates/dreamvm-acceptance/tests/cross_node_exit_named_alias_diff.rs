@@ -37,9 +37,9 @@
 //! # The divergences it caught (now fixed)
 //!
 //! The NAMED legs round-trip a this-node pid (the exit signal's `From`) through
-//! a real C BEAM peer, the same creation-stamp concern the sibling
-//! `cross_node_alias_demonitor_diff` surfaced -- covered by
-//! `router::normalize_inbound_payload`.
+//! a real C BEAM peer. The exact-current wire value must be classified back
+//! into the source VM's Internal wrapper before local routing, the same
+//! provenance boundary covered by `cross_node_alias_demonitor_diff`.
 //!
 //! The ALIAS leg surfaced a BIF bug: DREAM's `erlang:exit/2` raised `badarg` on
 //! a remote process-alias (ref) target. OTP 24+ accepts a process alias as an
@@ -214,10 +214,10 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
 /// siblings).
 ///
 /// Asserts the CORRECT expectation: DREAM must match the C BEAM oracle exactly
-/// in every direction. GREEN once the NAMED path's identity round-trip
-/// (`router::normalize_inbound_payload`) and the ALIASED path's `exit/2`
-/// ref-target acceptance (route `exit(Alias, Reason)` via the alias, including
-/// the remote `DOP_ALTACT_SIG_SEND` exit form) both landed.
+/// in every direction. GREEN once the NAMED path's provenance-aware identity
+/// round-trip and the ALIASED path's `exit/2` ref-target acceptance (route
+/// `exit(Alias, Reason)` via the alias, including the remote
+/// `DOP_ALTACT_SIG_SEND` exit form) both landed.
 #[test]
 #[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn cross_node_exit_named_alias_matches_cbeam() {

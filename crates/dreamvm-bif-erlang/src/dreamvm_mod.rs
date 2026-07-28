@@ -97,27 +97,32 @@ fn get_state(
     let target_pid = target
         .as_pid()
         .ok_or_else(Exception::badarg_no_interner)?
-        .inner()
         .clone();
     let monitor =
         crate::process::monitor_setup(caller, atom("process"), target.clone(), None, table)?;
     let ReprView::Ref(monitor) = monitor.view() else {
         unreachable!("a process monitor always returns a reference")
     };
-    let monitor = monitor.inner().clone();
+    let monitor = monitor.clone();
     let counter = dreamvm_term::next_ref_counter();
     let words = dreamvm_term::ref_counter_words(counter);
-    let alias = erly_symbols::Ref::new(table.local_node().clone(), 0, &words)
+    let alias = table
+        .identity_domain()
+        .mint_ref(words)
         .expect("a three-word alias ref is valid");
-    table.insert_alias(alias.clone(), caller.inner().clone());
-
-    let tag = Term::cons(
-        atom("alias"),
-        Term::reference(dreamvm_term::Ref::new(alias.clone())),
+    caller
+        .local_parts(table.identity_domain())
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let caller_key = caller.clone();
+    assert!(
+        table.insert_alias(alias.clone(), caller.clone()),
+        "fresh local alias and caller must share the process table identity domain"
     );
+
+    let tag = Term::cons(atom("alias"), Term::reference(alias.clone()));
     let from = Term::tuple2(Term::pid(caller.clone()), tag);
     let envelope = Term::tuple(vec![atom("system"), from, atom("get_state")]);
-    let _ = table.deliver_send(caller.inner(), &target, &envelope, true);
+    let _ = table.deliver_send(&caller_key, &target, &envelope, true);
 
     Ok(NativeOutcome::AwaitMailbox(MailboxAwait::get_state(
         alias, monitor, target_pid, timeout,
@@ -434,7 +439,7 @@ fn spawn_native(
     if let Some(existing) = env.whereis(&name) {
         return Ok(NativeOutcome::Return(error_tuple(Term::tuple2(
             atom("already_started"),
-            Term::pid(Pid::new(existing)),
+            Term::pid(existing),
         ))));
     }
 
@@ -474,7 +479,7 @@ async fn await_native_spawn(
     // Tokio's cooperative budget for the receiver while preserving its normal
     // wake behavior for off-slot callers that await it directly.
     Ok(match tokio::task::unconstrained(rx).await {
-        Ok(Ok(pid)) => Term::tuple2(atom("ok"), Term::pid(Pid::new(pid))),
+        Ok(Ok(pid)) => Term::tuple2(atom("ok"), Term::pid(pid)),
         Ok(Err(reason)) => error_tuple(reason.into_term()),
         // The scheduler dropped the reply half: it is shutting down.
         Err(_) => error_tuple(atom("shutdown")),
@@ -563,7 +568,10 @@ mod tests {
 
         crate::set_current_vm(Arc::new(crate::VmRegistries::new()));
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller = Pid::new(table.spawn(SpawnOpts::default()));
+        let caller_key = table.spawn(SpawnOpts::default());
+        let caller = table
+            .resident_pid(&caller_key)
+            .expect("spawned caller is resident");
 
         let info = bif_dreamvm_blocking_pool_info_0_inner(&caller, &mut table)
             .expect("blocking_pool_info/0 never raises");
@@ -587,7 +595,10 @@ mod tests {
         use std::sync::Arc;
 
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller = Pid::new(table.spawn(SpawnOpts::default()));
+        let caller_key = table.spawn(SpawnOpts::default());
+        let caller = table
+            .resident_pid(&caller_key)
+            .expect("spawned caller is resident");
         let socket_waiter = table.spawn(SpawnOpts::default());
         let future: dreamvm_process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
         assert!(table.install_pending_trap(&socket_waiter, future));
@@ -620,8 +631,14 @@ mod tests {
 
         let mut known_table = ProcessTable::new(Arc::new(AtomTable::default()));
         let mut unknown_table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let known_caller = Pid::new(known_table.spawn(SpawnOpts::default()));
-        let unknown_caller = Pid::new(unknown_table.spawn(SpawnOpts::default()));
+        let known_key = known_table.spawn(SpawnOpts::default());
+        let known_caller = known_table
+            .resident_pid(&known_key)
+            .expect("known caller is resident");
+        let unknown_key = unknown_table.spawn(SpawnOpts::default());
+        let unknown_caller = unknown_table
+            .resident_pid(&unknown_key)
+            .expect("unknown caller is resident");
         assert_eq!(
             known_caller, unknown_caller,
             "fresh nonode VMs deliberately collide on their first local pid"

@@ -57,7 +57,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use dreamvm_resources::{
     NifResource, OnOwnerDown, Resource, ResourceOwner, ResourceOwnerRegistry, resource_registry,
 };
-use dreamvm_term::Pid;
+use dreamvm_term::{Pid, VmIdentityDomain};
 
 struct Bench;
 impl NifResource for Bench {
@@ -68,14 +68,18 @@ impl NifResource for Bench {
     }
 }
 impl OnOwnerDown for Bench {
-    fn on_owner_down(&self, _owner: &erly_symbols::Pid) {
+    fn on_owner_down(&self, _owner: &Pid) {
         black_box(());
     }
 }
 
 fn pid(n: u32) -> Pid {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-    Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    test_domain().mint_pid(n, 0).expect("benchmark pid")
+}
+
+fn test_domain() -> &'static VmIdentityDomain {
+    static DOMAIN: std::sync::OnceLock<VmIdentityDomain> = std::sync::OnceLock::new();
+    DOMAIN.get_or_init(VmIdentityDomain::new)
 }
 
 fn owner(registry: &Arc<ResourceOwnerRegistry>, pid: Pid) -> ResourceOwner {
@@ -121,7 +125,7 @@ fn bench_resource(c: &mut Criterion) {
     for threads in [1usize, 2, 4, 8] {
         group.bench_function(format!("{threads}t"), |b| {
             b.iter(|| {
-                let reg = Arc::new(ResourceOwnerRegistry::new());
+                let reg = Arc::new(ResourceOwnerRegistry::new(test_domain().clone()));
                 thread::scope(|s| {
                     for t in 0..threads {
                         let reg = Arc::clone(&reg);
@@ -148,7 +152,7 @@ fn bench_resource(c: &mut Criterion) {
     c.bench_function("owner_fire", |b| {
         b.iter_batched(
             || {
-                let reg = Arc::new(ResourceOwnerRegistry::new());
+                let reg = Arc::new(ResourceOwnerRegistry::new(test_domain().clone()));
                 let owner = owner(&reg, pid(1));
                 let batch: Vec<_> = (0..256)
                     .map(|_| {

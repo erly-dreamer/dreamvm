@@ -190,7 +190,7 @@ fn make_listener(bif_table: &BifTable) -> (Term, u16) {
 /// Drive `run_one` for up to `slots` slots; returns `Some(val)` if `pid` exited
 /// with that value, else `None`. Sleeps briefly on `Drained` so an in-flight
 /// trap driver task has time to complete.
-fn drive_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, slots: usize) -> Option<Term> {
+fn drive_until_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid, slots: usize) -> Option<Term> {
     for _ in 0..slots {
         match sched.run_one() {
             RunResult::Exited(p, _, val) if &p == pid => return Some(val),
@@ -222,7 +222,7 @@ fn assert_ok_bytes(result: &Term, expect: &[u8]) {
 /// live connected socket. Returns the scheduler, the parked receiver pid, and
 /// the client end (so the test can send data / close to drive the resume).
 /// Asserts the receiver is `TrapWaiting` before returning.
-fn setup_recv_parked() -> (Scheduler, erly_symbols::Pid, StdTcpStream) {
+fn setup_recv_parked() -> (Scheduler, dreamvm_term::Pid, StdTcpStream) {
     let bif_table = bif_table_with_inet();
     let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
     dreamvm_bif_inet::set_current_tcp_registry(sched.tcp_registry());
@@ -374,8 +374,10 @@ fn monitor_down_does_not_wake_trap_parked_process() {
     // Spawn a victim and have the receiver monitor it (set up the monitor
     // directly via the table -- the receiver is already parked).
     let victim = sched.process_table_mut().spawn(SpawnOpts::default());
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-    let mref = erly_symbols::Ref::new(node, 0, &[42]).expect("valid ref");
+    let mref = sched
+        .vm_identity_domain()
+        .mint_ref([42, 0, 0])
+        .expect("the synthetic monitor reference fits the VM domain");
     sched
         .process_table_mut()
         .monitor(&receiver, &victim, mref)
@@ -625,13 +627,11 @@ fn exit_while_trap_parked_cancels_trap() {
 /// `trap_exit = true` on the target this is an OBSERVABLE, SURVIVABLE exit --
 /// the shape that routes a `TrapWaiting` process through
 /// `interrupt_trap_with_exit_signal` (the A2 seam under test below).
-fn push_abnormal_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid) {
-    let from = {
-        let node = "nonode@nohost"
-            .parse::<erly_symbols::Atom>()
-            .expect("valid atom");
-        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 4242, 0, 0))
-    };
+fn push_abnormal_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid) {
+    let from = sched
+        .vm_identity_domain()
+        .mint_pid(4242, 0)
+        .expect("the synthetic exit sender fits the VM domain");
     let reason = dreamvm_process::ExitReason::Abnormal(Term::atom(
         erly_symbols::Atom::from_utf8(b"shutdown").expect("atom"),
     ));
@@ -963,7 +963,7 @@ fn tail_cross_process_info_resumes_into_caller_frame() {
     // The introspector: outer(Target) -> helper(Target) -> process_info(Target,
     // dictionary), the helper's call being a TAIL call.
     let i_atoms = AtomTable::default();
-    let target_term = Term::pid(dreamvm_term::Pid::new(target.clone()));
+    let target_term = Term::pid(target.clone());
     let (i_mod, i_fun, i_args) = tail_cross_process_info_module(&i_atoms, target_term);
     let introspector = sched.spawn(
         i_mod,
@@ -1385,7 +1385,7 @@ fn process_info_on_trap_parked_target_does_not_wedge() {
     // the connection (and thus the recv block) stays alive for the whole test;
     // we never send data, so the target never resumes -- the exact wedge shape.
     let (mut sched, receiver, _client) = setup_recv_parked();
-    let target_term = Term::pid(dreamvm_term::Pid::new(receiver.clone()));
+    let target_term = Term::pid(receiver.clone());
 
     // Each snapshot key, probed by its own short-lived introspector. Before the
     // fix EVERY one of these `drive_until_exit` calls returned `None` (hung).
@@ -1461,7 +1461,7 @@ fn process_info_list_form_on_trap_parked_target_does_not_wedge() {
     let _enter = rt.enter();
 
     let (mut sched, receiver, _client) = setup_recv_parked();
-    let target_term = Term::pid(dreamvm_term::Pid::new(receiver.clone()));
+    let target_term = Term::pid(receiver.clone());
 
     // The list form `process_info(Pid, [current_function, status,
     // message_queue_len])` -- the shape `etop` / `observer_backend:procs_info`

@@ -378,6 +378,10 @@ Resources are VM-local handles. They may move between processes in one DREAM
 VM, but encoding one into another DREAM VM is rejected. They also do not have a
 portable payload representation. Ordinary ETF can carry their reference
 identity, but the in-memory Rust value remains local to the VM that owns it.
+DREAM mints that reference from the exact VM identity domain, so matching node
+text alone never grants same-VM resource authority. Crossing an ETF or
+distribution boundary preserves the reference value but not the opaque Rust
+payload or its local ownership rights.
 
 ## Current limits
 

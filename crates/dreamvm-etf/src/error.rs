@@ -21,6 +21,21 @@ pub enum EtfError {
     #[error("malformed external-format bytes: {0}")]
     Decode(#[from] erly_etf::DecodeError),
 
+    /// A source-erased identity exactly matched this VM but could not be
+    /// represented as an OTP internal identity.
+    #[doc(hidden)]
+    #[error("invalid exact-current identity: {0}")]
+    IdentityClassification(#[from] dreamvm_term::IdentityClassificationError),
+
+    /// A legacy `REFERENCE_EXT` or `NEW_REFERENCE_EXT` carried a first id word
+    /// wider than OTP's 18-bit legacy field.
+    ///
+    /// This is tag-specific validation: `NEWER_REFERENCE_EXT` admits the wider
+    /// external representation and VM-bound classification applies the
+    /// internal bound only to an exact-current value.
+    #[error("legacy ETF reference first word exceeds OTP's 18-bit field")]
+    LegacyReferenceNumberOutOfRange,
+
     /// A count or byte length does not fit the ETF field that carries it.
     #[error("ETF field {field} value {value} exceeds its limit of {max}")]
     WireLimitExceeded {

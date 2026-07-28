@@ -15,7 +15,8 @@
 //! without any allocation or sort. Callers match on the variant and use the
 //! right access pattern:
 //!
-//! - `MapRepr::Small` -- binary_search on sorted slice, O(log n).
+//! - `MapRepr::Small` -- bounded equality scan on a slice of at most 32
+//!   entries, O(n).
 //! - `MapRepr::Large` -- `HashMap::get` / `contains_key`, O(log n) HAMT.
 //!
 //! Use this for single-key read BIFs (`get/2`, `find/2`, `is_key/2`, etc.) --
@@ -48,7 +49,7 @@ use dreamvm_term::{ReprView, Term};
 /// - `Small` wraps a sorted `&[(Term, Term)]` slice from `SortedMap`.
 /// - `Large` wraps a `&imbl::HashMap<Term, Term>` from `HamtMap`.
 pub enum MapRepr<'a> {
-    /// Small map (<=32 entries): sorted key-value slice. Binary-search is O(log n).
+    /// Small map (<=32 entries): key-value slice. Equality scan is O(n).
     Small(&'a [(Term, Term)]),
     /// Large map (>32 entries): persistent HAMT. `.get()` / `.contains_key()` are O(log n).
     Large(&'a imbl::HashMap<Term, Term>),
@@ -71,7 +72,7 @@ pub fn map_repr(t: &Term) -> Option<MapRepr<'_>> {
 
 /// Convenience: look up a key using the zero-cost `MapRepr`.
 ///
-/// O(log n) for both small (binary_search) and large (HAMT get) maps.
+/// O(n), bounded at 32 entries, for a small map and O(log n) for a HAMT.
 /// Returns `Some(&value)` if found.
 #[inline]
 pub fn map_repr_get<'a>(repr: &'a MapRepr<'_>, key: &Term) -> Option<&'a Term> {
@@ -83,7 +84,7 @@ pub fn map_repr_get<'a>(repr: &'a MapRepr<'_>, key: &Term) -> Option<&'a Term> {
 
 /// Convenience: test key presence using the zero-cost `MapRepr`.
 ///
-/// O(log n) for both representations; no allocation.
+/// O(n), bounded at 32 entries, for a small map and O(log n) for a HAMT.
 #[inline]
 pub fn map_repr_contains(repr: &MapRepr<'_>, key: &Term) -> bool {
     match repr {
@@ -113,8 +114,11 @@ pub fn map_repr_len(repr: &MapRepr<'_>) -> usize {
 /// avoid the O(n log n) sort on large maps. `merge/2` uses persistent HAMT
 /// updates and does not pass through this helper.
 ///
-/// The returned pairs are always in strictly-ascending BEAM term order.
-/// Callers that need an owned `Vec` for mutation call `.into_owned()`.
+/// A large map is returned in current BEAM term order. A flat map preserves
+/// its stored enumeration order, which can be lifecycle-stale after an
+/// internal identity's visible node incarnation changes. Callers that need an
+/// owned `Vec` for mutation call `.into_owned()` and must not assume a borrowed
+/// flat-map slice is currently sorted.
 #[inline]
 pub fn as_map(t: &Term) -> Option<Cow<'_, [(Term, Term)]>> {
     match t.view() {
@@ -143,6 +147,13 @@ pub fn make_map_sorted(pairs: Vec<(Term, Term)>) -> Term {
     Term::map_from_sorted_unchecked(pairs)
 }
 
+/// Rebuild a flat map after equality-preserving mutation without changing the
+/// relative order of entries that were already present.
+#[inline]
+pub fn make_map_preserved(pairs: Vec<(Term, Term)>) -> Term {
+    Term::map_from_preserved_pairs(pairs)
+}
+
 /// Construct a `Term::Map` from an unsorted key-value vec.
 ///
 /// Delegates to [`Term::map_from_pairs`], which stably sorts by BEAM term
@@ -158,34 +169,55 @@ pub fn make_map_from_unsorted(pairs: Vec<(Term, Term)>) -> Term {
 
 /// Look up a key in a sorted map Vec.
 ///
-/// Binary search on BEAM term order. Returns `Some(&value)` if found.
+/// Bounded linear equality scan. Returns `Some(&value)` if found.
 ///
-/// OTP source: `erl_map.c` `erts_maps_get` (line 185): linear scan for
-/// flatmap (sorted by key); binary search is an optimisation DREAM makes.
+/// A flat map's stored order can become stale when an internal identity key's
+/// visible node incarnation changes. OTP preserves that order and still finds
+/// the key, so lookup must use equality rather than assuming current ordering.
+/// Flat maps contain at most 32 entries.
 pub fn map_get<'a>(pairs: &'a [(Term, Term)], key: &Term) -> Option<&'a Term> {
-    match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
-        Ok(idx) => Some(&pairs[idx].1),
-        Err(_) => None,
-    }
+    flat_map_position(pairs, key).map(|index| &pairs[index].1)
 }
 
 /// Returns `true` if `key` exists in the sorted map Vec.
 #[inline]
 pub fn map_contains_key(pairs: &[(Term, Term)], key: &Term) -> bool {
-    pairs.binary_search_by(|(k, _)| k.cmp(key)).is_ok()
+    flat_map_position(pairs, key).is_some()
 }
 
-/// Insert or replace a key in a sorted map Vec, returning the new Vec.
+/// Find one flat-map key without assuming its stored order is current.
 ///
-/// Maintains sorted-key order.
+/// Ordinarily the map remains sorted and binary search wins. Distribution
+/// lifecycle can change an internal identity's visible incarnation, so a miss
+/// (or an ordering-equal but identity-distinct candidate) falls back to OTP's
+/// exact-equality scan. The fallback is bounded by the 32-entry flat-map cap.
+#[inline]
+fn flat_map_position(pairs: &[(Term, Term)], key: &Term) -> Option<usize> {
+    if let Ok(index) = pairs.binary_search_by(|(candidate, _)| candidate.cmp(key))
+        && &pairs[index].0 == key
+    {
+        return Some(index);
+    }
+    pairs.iter().position(|(candidate, _)| candidate == key)
+}
+
+/// Insert or replace a key in a flat-map Vec, returning the new Vec.
+///
+/// Replacing a key preserves its stored position. A new key is inserted at
+/// the first entry greater under the current term order without reordering
+/// existing entries whose lifecycle-stale order is BEAM-observable.
 /// OTP source: `erl_map.c` `maps_put_3` (line 1898): put always succeeds
 /// (no badkey); replaces if present, inserts if absent.
 pub fn map_put(mut pairs: Vec<(Term, Term)>, key: Term, value: Term) -> Vec<(Term, Term)> {
-    match pairs.binary_search_by(|(k, _)| k.cmp(&key)) {
-        Ok(idx) => {
+    match flat_map_position(&pairs, &key) {
+        Some(idx) => {
             pairs[idx].1 = value;
         }
-        Err(idx) => {
+        None => {
+            let idx = pairs
+                .iter()
+                .position(|(candidate, _)| candidate > &key)
+                .unwrap_or(pairs.len());
             pairs.insert(idx, (key, value));
         }
     }
@@ -198,7 +230,7 @@ pub fn map_put(mut pairs: Vec<(Term, Term)>, key: Term, value: Term) -> Vec<(Ter
 /// OTP source: `erl_map.c` `maps_remove_2` (line ~1920): remove is
 /// idempotent; removing a missing key returns the map unchanged.
 pub fn map_remove(mut pairs: Vec<(Term, Term)>, key: &Term) -> Vec<(Term, Term)> {
-    if let Ok(idx) = pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+    if let Some(idx) = flat_map_position(&pairs, key) {
         pairs.remove(idx);
     }
     pairs
@@ -245,11 +277,10 @@ fn off_heap(t: Term) -> dreamvm_term::OffHeapTerm {
 pub fn map_put_persistent(map: &Term, key: Term, value: Term) -> Term {
     match map.view() {
         ReprView::Map(sm) => {
-            // Small map (<=32): cloning the sorted Vec + binary_search insert is
-            // bounded-cost. SAFETY: binary_search_by + insert preserves strict
-            // ascending key order with no duplicate keys.
+            // Small map (<=32): clone, bounded equality scan, and preserve the
+            // existing enumeration order. It may be lifecycle-stale.
             let merged = map_put(sm.as_slice().to_vec(), key, value);
-            make_map_sorted(merged)
+            make_map_preserved(merged)
         }
         ReprView::HamtMap(_) => map
             .hamt_map_with_updates([(off_heap(key), off_heap(value))])
@@ -268,7 +299,7 @@ pub fn map_update_persistent(map: &Term, key: &Term, value: Term) -> Option<Term
     match map.view() {
         ReprView::Map(sm) => {
             let updated = map_update(sm.as_slice().to_vec(), key, value)?;
-            Some(make_map_sorted(updated))
+            Some(make_map_preserved(updated))
         }
         ReprView::HamtMap(hamt) => {
             if !hamt.contains_key(key) {
@@ -289,7 +320,7 @@ pub fn map_update_persistent(map: &Term, key: &Term, value: Term) -> Option<Term
 /// OTP source: `erl_map.c` `maps_remove_2` (line ~1960).
 pub fn map_remove_persistent(map: &Term, key: &Term) -> Term {
     match map.view() {
-        ReprView::Map(sm) => make_map_sorted(map_remove(sm.as_slice().to_vec(), key)),
+        ReprView::Map(sm) => make_map_preserved(map_remove(sm.as_slice().to_vec(), key)),
         ReprView::HamtMap(_) => {
             // `without` shares the surviving interiors (already off-heap); no new
             // interior is introduced.
@@ -315,12 +346,12 @@ pub fn map_update(
     key: &Term,
     value: Term,
 ) -> Option<Vec<(Term, Term)>> {
-    match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
-        Ok(idx) => {
+    match flat_map_position(&pairs, key) {
+        Some(idx) => {
             pairs[idx].1 = value;
             Some(pairs)
         }
-        Err(_) => None,
+        None => None,
     }
 }
 

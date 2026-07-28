@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use dreamvm_messaging::{ReplyScope, Sig};
 use dreamvm_nif::ExceptionClass;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
-use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName};
 
 /// One scheduler-side result from a fiber multi-call.
 ///
@@ -188,37 +188,37 @@ pub enum Desire {
     /// Establish a bidirectional link to a pid.
     Link {
         /// The peer pid.
-        target: ErlPid,
+        target: Pid,
     },
     /// Remove a link to a pid. This is idempotent when the link or peer
     /// no longer exists.
     Unlink {
         /// The peer pid.
-        target: ErlPid,
+        target: Pid,
     },
     /// Send a direct `exit/2` signal to a pid.
     Exit {
         /// The process receiving the signal.
-        target: ErlPid,
+        target: Pid,
         /// The already-encoded exit reason.
         reason: Term,
     },
     /// Establish a process monitor under an already-minted ref.
     Monitor {
         /// The target pid.
-        target: ErlPid,
+        target: Pid,
         /// The monitor ref minted by the fiber.
-        ref_: ErlRef,
+        ref_: Ref,
     },
     /// Remove a process monitor.
     Demonitor {
         /// The monitor ref to remove.
-        ref_: ErlRef,
+        ref_: Ref,
     },
     /// Arm a one-shot timer under an already-minted ref.
     ArmTimer {
         /// Timer identity returned to the fiber body.
-        ref_: ErlRef,
+        ref_: Ref,
         /// Local pid or registered-name destination.
         dest: Term,
         /// Relative delay in milliseconds.
@@ -231,7 +231,7 @@ pub enum Desire {
     /// Read or cancel a one-shot timer.
     AccessTimer {
         /// Timer identity to inspect.
-        ref_: ErlRef,
+        ref_: Ref,
         /// `true` cancels; `false` only reads.
         cancel: bool,
     },

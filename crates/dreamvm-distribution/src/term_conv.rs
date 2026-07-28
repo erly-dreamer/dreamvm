@@ -22,7 +22,7 @@
 //! atom table silently.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::Term;
+use dreamvm_term::{Term, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 
 use crate::error::DistError;
@@ -53,9 +53,15 @@ impl From<dreamvm_etf::EtfError> for DistError {
             dreamvm_etf::EtfError::SafeAtomRejected { .. }
             | dreamvm_etf::EtfError::DepthLimitExceeded { .. }
             | dreamvm_etf::EtfError::SizeLimitExceeded { .. }
-            | dreamvm_etf::EtfError::WireLimitExceeded { .. } => DistError::UnsupportedTermShape {
-                reason: "codec-only error surfaced during term conversion",
-            },
+            | dreamvm_etf::EtfError::WireLimitExceeded { .. }
+            | dreamvm_etf::EtfError::LegacyReferenceNumberOutOfRange => {
+                DistError::UnsupportedTermShape {
+                    reason: "codec-only error surfaced during term conversion",
+                }
+            }
+            dreamvm_etf::EtfError::IdentityClassification(error) => {
+                DistError::IdentityClassification(error)
+            }
         }
     }
 }
@@ -72,6 +78,21 @@ impl From<dreamvm_etf::EtfError> for DistError {
 /// [`DistError::UnsupportedTermShape`] for ETF shapes DREAM does not model.
 pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistError> {
     Ok(dreamvm_etf::etf_to_dream(etf, atom_table)?)
+}
+
+/// Decode a peer term under the receiving VM's exact identity policy.
+///
+/// Current local identities become Internal capabilities; stale and foreign
+/// identities remain External.
+#[doc(hidden)]
+pub fn etf_to_dream_in_domain(
+    etf: &EtfTerm,
+    atom_table: &AtomTable,
+    domain: &VmIdentityDomain,
+) -> Result<Term, DistError> {
+    Ok(dreamvm_etf::etf_to_dream_in_domain(
+        etf, atom_table, domain, None,
+    )?)
 }
 
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for outbound encoding.

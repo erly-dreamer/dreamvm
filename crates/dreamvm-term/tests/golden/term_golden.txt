@@ -98,23 +98,23 @@ hash=0839c907b4f1fd0e
 [entry ref_one_id]
 debug=Ref(Ref(Ref { node: Atom { inner: "nonode@nohost" }, creation: 0, ids: [1] }))
 display=#Ref<0.1>
-hash=6449a7d714a7dc67
+hash=61d049b1b3ddba12
 [entry ref_three_ids]
 debug=Ref(Ref(Ref { node: Atom { inner: "nonode@nohost" }, creation: 0, ids: [10, 20, 30] }))
 display=#Ref<0.30.20.10>
-hash=84a7cb215dbacef4
+hash=803210b2cfb6f201
 [entry ref_trailing_zero]
 debug=Ref(Ref(Ref { node: Atom { inner: "nonode@nohost" }, creation: 0, ids: [5, 0] }))
 display=#Ref<0.0.5>
-hash=e45ef7b5bbd0ea23
+hash=e1baf9d30cb4ac56
 [entry port_local]
 debug=Port(Port(Port { node: Atom { inner: "nonode@nohost" }, id: 1234, creation: 0 }))
 display=#Port<0.1234>
-hash=09c24d3c8de297e0
+hash=bc1863128817ff4d
 [entry port_remote]
 debug=Port(Port(Port { node: Atom { inner: "other@host" }, id: 99, creation: 5 }))
 display=#Port<5.99>
-hash=c43ddff78b7221de
+hash=d9757b0ccb123f70
 [entry resource_single]
 debug=Resource(golden::Resource)
 display=#Resource<golden::Resource>
@@ -122,11 +122,11 @@ hash=<identity-hashed:not-frozen>
 [entry pid_local]
 debug=Pid(Pid(Pid { node: Atom { inner: "nonode@nohost" }, id: 7, serial: 2, creation: 0 }))
 display=<0.7.2>
-hash=447ff8e24665192c
+hash=22d6699156092555
 [entry pid_remote]
 debug=Pid(Pid(Pid { node: Atom { inner: "other@host" }, id: 7, serial: 2, creation: 9 }))
 display=<9.7.2>
-hash=bdab4a9aba0abbdb
+hash=22d6699156092555
 [entry tuple_empty]
 debug=Tuple([])
 display={}

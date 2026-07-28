@@ -324,13 +324,20 @@ impl<'call> Term<'call> {
         self.env
     }
 
-    /// Return this term associated with the same call environment.
+    /// Return this term associated with `env`.
     ///
-    /// Unlike upstream Rustler's broader method, this first increment accepts
-    /// only the same invariant call lifetime. Copying terms between distinct
-    /// environments is not supported.
+    /// The public lifetime shape matches Rustler and can rebrand a term for the
+    /// destination environment. The environments must still belong to the same
+    /// NIF call arena; using a term with a distinct call or callback is
+    /// rejected at runtime rather than creating an invalid handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `env` belongs to a different NIF call arena. This operation
+    /// only rebrands the lifetime of a handle already owned by the same call;
+    /// it does not copy terms between calls or callbacks.
     #[inline]
-    pub fn in_env(&self, env: Env<'call>) -> Term<'call> {
+    pub fn in_env<'to>(&self, env: Env<'to>) -> Term<'to> {
         self.in_call_env(env)
     }
 
@@ -545,7 +552,7 @@ impl<'call> Env<'call> {
     }
 
     #[inline]
-    fn mint_reference(self) -> erly_symbols::Ref {
+    fn mint_reference(self) -> dreamvm_term::Ref {
         if let Some(reference) = self.reference {
             reference.make_ref()
         } else if let Some(vm) = self.vm {
@@ -560,12 +567,12 @@ impl<'call> Env<'call> {
     }
 
     #[inline]
-    fn canonical_local_pid(self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+    fn canonical_local_pid(self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
         self.process_capability().canonical_local_pid(pid)
     }
 
     #[inline]
-    fn is_local_process_alive(self, pid: &erly_symbols::Pid) -> bool {
+    fn is_local_process_alive(self, pid: &dreamvm_term::Pid) -> bool {
         self.process_capability().is_process_alive(pid)
     }
 
@@ -611,10 +618,7 @@ impl<'call> Env<'call> {
     #[inline]
     pub fn make_ref(self) -> Reference<'call> {
         let reference = self.mint_reference();
-        Reference(Term::from_raw(
-            self,
-            RawTerm::reference(dreamvm_term::Ref::new(reference)),
-        ))
+        Reference(Term::from_raw(self, RawTerm::reference(reference)))
     }
 
     /// Decode the first external-format term in `data` without admitting new
@@ -791,23 +795,23 @@ trait TimesliceCapability {
 }
 
 trait ReferenceCapability {
-    fn make_ref(&self) -> erly_symbols::Ref;
+    fn make_ref(&self) -> dreamvm_term::Ref;
 }
 
 trait ProcessCapability: ReferenceCapability {
-    fn pid(&self) -> erly_symbols::Pid;
+    fn pid(&self) -> dreamvm_term::Pid;
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
-    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid>;
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid>;
     fn intern_atom(&self, name: &str) -> Result<RawTerm, ()>;
     fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
     fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
-    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid>;
-    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool;
+    fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid>;
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool;
 }
 
 trait SendCapability {
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
-    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool;
+    fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool;
 }
 
 struct ProcessTimeslice<'ops> {
@@ -834,14 +838,14 @@ impl TimesliceCapability for ProcessTimeslice<'_> {
 
 impl ReferenceCapability for ProcessTimeslice<'_> {
     #[inline]
-    fn make_ref(&self) -> erly_symbols::Ref {
+    fn make_ref(&self) -> dreamvm_term::Ref {
         self.ops.borrow_mut().make_ref()
     }
 }
 
 impl ProcessCapability for ProcessTimeslice<'_> {
     #[inline]
-    fn pid(&self) -> erly_symbols::Pid {
+    fn pid(&self) -> dreamvm_term::Pid {
         self.ops.borrow().self_pid()
     }
 
@@ -851,7 +855,7 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     }
 
     #[inline]
-    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
         self.ops.borrow_mut().whereis(name)
     }
 
@@ -874,12 +878,12 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     }
 
     #[inline]
-    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+    fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
         self.ops.borrow_mut().canonical_local_pid(pid)
     }
 
     #[inline]
-    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
         self.ops.borrow_mut().is_process_alive(pid)
     }
 }
@@ -891,7 +895,7 @@ impl SendCapability for ProcessTimeslice<'_> {
     }
 
     #[inline]
-    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+    fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
         self.ops.borrow_mut().nif_send(target, msg)
     }
 }
@@ -917,7 +921,7 @@ impl TimesliceCapability for DirtyTimeslice<'_> {
 
 impl ReferenceCapability for DirtyTimeslice<'_> {
     #[inline]
-    fn make_ref(&self) -> erly_symbols::Ref {
+    fn make_ref(&self) -> dreamvm_term::Ref {
         self.vm
             .expect("Rustler dirty reference creation requires an admitted exact VM")
             .make_ref()
@@ -926,7 +930,7 @@ impl ReferenceCapability for DirtyTimeslice<'_> {
 
 impl ProcessCapability for DirtyTimeslice<'_> {
     #[inline]
-    fn pid(&self) -> erly_symbols::Pid {
+    fn pid(&self) -> dreamvm_term::Pid {
         self.vm
             .expect("Rustler dirty caller pid requires an admitted process call")
             .caller_pid()
@@ -940,7 +944,7 @@ impl ProcessCapability for DirtyTimeslice<'_> {
     }
 
     #[inline]
-    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
         self.vm
             .expect("Rustler dirty whereis requires an admitted process call")
             .whereis_pid(name)
@@ -970,14 +974,14 @@ impl ProcessCapability for DirtyTimeslice<'_> {
     }
 
     #[inline]
-    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+    fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
         self.vm
             .expect("Rustler dirty local-pid decode requires an admitted process call")
             .canonical_local_pid(pid)
     }
 
     #[inline]
-    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
         self.vm
             .expect("Rustler dirty liveness requires an admitted process call")
             .is_process_alive(pid)
@@ -993,7 +997,7 @@ impl SendCapability for DirtyTimeslice<'_> {
     }
 
     #[inline]
-    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+    fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
         self.vm
             .expect("Rustler dirty NIF send requires an admitted process call")
             .nif_send(target, msg)
@@ -1022,13 +1026,13 @@ impl TimesliceCapability for ResourceCallbackCapabilities<'_> {
 }
 
 impl ReferenceCapability for ResourceCallbackCapabilities<'_> {
-    fn make_ref(&self) -> erly_symbols::Ref {
+    fn make_ref(&self) -> dreamvm_term::Ref {
         self.capability.borrow_mut().make_ref()
     }
 }
 
 impl ProcessCapability for ResourceCallbackCapabilities<'_> {
-    fn pid(&self) -> erly_symbols::Pid {
+    fn pid(&self) -> dreamvm_term::Pid {
         panic!("Rustler resource callback environments have no caller pid")
     }
 
@@ -1036,7 +1040,7 @@ impl ProcessCapability for ResourceCallbackCapabilities<'_> {
         self.capability.borrow_mut().local_pid_domain()
     }
 
-    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
         self.capability.borrow_mut().whereis(name)
     }
 
@@ -1058,11 +1062,11 @@ impl ProcessCapability for ResourceCallbackCapabilities<'_> {
         self.capability.borrow_mut().existing_atom_latin1(bytes)
     }
 
-    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+    fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
         self.capability.borrow_mut().canonical_local_pid(pid)
     }
 
-    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
         self.capability.borrow_mut().is_process_alive(pid)
     }
 }
@@ -1072,7 +1076,7 @@ impl SendCapability for ResourceCallbackCapabilities<'_> {
         self.capability.borrow_mut().local_pid_domain()
     }
 
-    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+    fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
         self.capability.borrow_mut().nif_send(target, msg)
     }
 }
@@ -1093,14 +1097,14 @@ impl TimesliceCapability for InitTimeslice<'_> {
 
 impl ReferenceCapability for InitTimeslice<'_> {
     #[inline]
-    fn make_ref(&self) -> erly_symbols::Ref {
+    fn make_ref(&self) -> dreamvm_term::Ref {
         self.process.borrow_mut().make_ref()
     }
 }
 
 impl ProcessCapability for InitTimeslice<'_> {
     #[inline]
-    fn pid(&self) -> erly_symbols::Pid {
+    fn pid(&self) -> dreamvm_term::Pid {
         self.process.borrow().self_pid()
     }
 
@@ -1110,7 +1114,7 @@ impl ProcessCapability for InitTimeslice<'_> {
     }
 
     #[inline]
-    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
         self.process.borrow_mut().whereis(name)
     }
 
@@ -1133,12 +1137,12 @@ impl ProcessCapability for InitTimeslice<'_> {
     }
 
     #[inline]
-    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+    fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
         self.process.borrow_mut().canonical_local_pid(pid)
     }
 
     #[inline]
-    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
         self.process.borrow_mut().is_process_alive(pid)
     }
 }
@@ -1150,7 +1154,7 @@ impl SendCapability for InitTimeslice<'_> {
     }
 
     #[inline]
-    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+    fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
         self.process.borrow_mut().nif_send(target, msg)
     }
 }
@@ -1316,18 +1320,17 @@ pub use num_bigint::BigInt;
 
 /// A local process identifier (Rustler's `LocalPid`).
 ///
-/// Wraps the canonical `erly_symbols::Pid` (which `dreamvm-nif` gives
-/// `Encode`/`Decode`), so a pid argument or return flows through `#[bif]`.
-/// Rustler decoding accepts only a pid owned by the current VM; remote pids
-/// are `BadArg`.
+/// Retains DREAM's local-pid provenance together with an opaque same-VM
+/// membership proof, so a pid argument or return flows through `#[bif]`
+/// without reducing local authority to visible node/id fields. Rustler
+/// decoding accepts only a pid owned by the current VM; remote pids are
+/// `BadArg`.
 ///
-/// Upstream Rustler's raw pid handle is `Copy`. DREAM owns the canonical node
-/// atom and a lightweight VM-domain identity, so this type is `Clone`, not
-/// `Copy`. The identity lets retained values reject accidental reuse by
-/// another in-process DREAM VM without retaining its process table or
-/// registries.
+/// Upstream Rustler's raw pid handle is `Copy`. DREAM's provenance-bearing
+/// identity is `Clone`, not `Copy`; retained values therefore cannot be reused
+/// accidentally by another in-process DREAM VM.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct LocalPid(erly_symbols::Pid, dreamvm_bif_traits::LocalPidDomain);
+pub struct LocalPid(dreamvm_term::Pid, dreamvm_bif_traits::LocalPidDomain);
 
 impl PartialOrd for LocalPid {
     #[inline]
@@ -1338,35 +1341,22 @@ impl PartialOrd for LocalPid {
 
 impl Ord for LocalPid {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Different in-process VMs are distinct identity domains even when
-        // both expose the same `nonode@nohost` pid bits. Within a VM,
-        // `enif_compare_pids` is `enif_compare(pid1, pid2)`. OTP's
-        // `utils.c::pid_common` orders serial, then number, then node atom and
-        // creation. `erly_symbols::Pid` derives a representation-oriented
-        // node/id/serial order, so delegating to it would be observably wrong
-        // when serials differ. Normal decoding canonicalizes local pids (same
-        // node/creation), while the full suffix keeps Ord consistent with Eq
-        // even for an internally obtained noncanonical value.
-        self.1.cmp(&other.1).then_with(|| {
-            self.0
-                .serial()
-                .cmp(&other.0.serial())
-                .then_with(|| self.0.id().cmp(&other.0.id()))
-                .then_with(|| self.0.node().cmp(other.0.node()))
-                .then_with(|| self.0.creation().cmp(&other.0.creation()))
-        })
+        // The wrapper implements BEAM PID ordering directly and the retained
+        // domain keeps equal visible bits from distinct in-process VMs
+        // separate in Rust collections.
+        self.1.cmp(&other.1).then_with(|| self.0.cmp(&other.0))
     }
 }
 
 impl LocalPid {
     #[inline]
-    fn bound(pid: erly_symbols::Pid, domain: dreamvm_bif_traits::LocalPidDomain) -> Self {
+    fn bound(pid: dreamvm_term::Pid, domain: dreamvm_bif_traits::LocalPidDomain) -> Self {
         Self(pid, domain)
     }
 
     #[inline]
     fn belongs_to(&self, domain: &dreamvm_bif_traits::LocalPidDomain) -> bool {
-        self.1.same_vm(domain)
+        self.1.same_vm(domain) && domain.contains(&self.0)
     }
 
     /// Whether this local pid is alive as observed by the ordinary NIF call.
@@ -2318,7 +2308,7 @@ pub mod __private {
         value: &dyn std::any::Any,
         callback: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
         lease: dreamvm_resources::NativeResourceTypeLease,
-        pid: erly_symbols::Pid,
+        pid: dreamvm_term::Pid,
         pid_domain: dreamvm_bif_traits::LocalPidDomain,
         monitor: dreamvm_resources::NativeResourceMonitor,
     ) {
@@ -2327,11 +2317,11 @@ pub mod __private {
             .expect("registered Rustler down callback received the wrong resource type");
         let pid = super::LocalPid::bound(pid, pid_domain);
         let monitor = super::Monitor::from_native(monitor);
-        let local_node = callback.local_node();
+        let identity_domain = callback.resource_identity_domain();
         let allocation = dreamvm_resources::LoadedResourceCallCapability::for_resource_callback(
             lease.module(),
             std::sync::Arc::clone(lease.resource_set()),
-            local_node,
+            identity_domain,
             lease,
         );
         let callback_capabilities = super::ResourceCallbackCapabilities {
@@ -2371,11 +2361,11 @@ pub mod __private {
         lease: dreamvm_resources::NativeResourceTypeLease,
         body: impl for<'call> FnOnce(super::Env<'call>),
     ) {
-        let local_node = callback.local_node();
+        let identity_domain = callback.resource_identity_domain();
         let allocation = dreamvm_resources::LoadedResourceCallCapability::for_resource_callback(
             lease.module(),
             std::sync::Arc::clone(lease.resource_set()),
-            local_node,
+            identity_domain,
             lease,
         );
         let callback_capabilities = super::ResourceCallbackCapabilities {
@@ -2680,6 +2670,39 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn term_in_env_keeps_distinct_call_arenas_separate_at_runtime() {
+        let returned = with_term_call(&TestTimeslice, |outer_env| {
+            let term = __private::root_term(outer_env, RawTerm::int(42));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = call_arena::with_call_scope_and::<_, RawTerm, _>(
+                    &TestTimeslice,
+                    |timeslice, scope, _completion| {
+                        let inner_env = Env {
+                            timeslice,
+                            registration: None,
+                            reference: None,
+                            vm: None,
+                            process: None,
+                            send: None,
+                            resource_binary_domain: None,
+                            scope: Some(scope),
+                            call_id: PhantomData,
+                        };
+                        let _ = term.in_env(inner_env);
+                    },
+                );
+            }));
+            assert!(
+                outcome.is_err(),
+                "a distinct NIF call arena must be rejected"
+            );
+            term
+        });
+
+        assert_eq!(returned.as_int(), Some(42));
     }
 
     #[test]
@@ -3001,13 +3024,13 @@ mod tests {
     }
 
     impl ReferenceCapability for AdmissionProcess {
-        fn make_ref(&self) -> erly_symbols::Ref {
+        fn make_ref(&self) -> dreamvm_term::Ref {
             panic!("atom-admission test does not mint references")
         }
     }
 
     impl ProcessCapability for AdmissionProcess {
-        fn pid(&self) -> erly_symbols::Pid {
+        fn pid(&self) -> dreamvm_term::Pid {
             panic!("atom-admission test has no caller pid")
         }
 
@@ -3015,7 +3038,7 @@ mod tests {
             self.domain.clone()
         }
 
-        fn whereis(&self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        fn whereis(&self, _name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
             panic!("atom-admission test has no registry")
         }
 
@@ -3040,11 +3063,11 @@ mod tests {
             self.contains(atom.as_str()).then_some(atom)
         }
 
-        fn canonical_local_pid(&self, _pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        fn canonical_local_pid(&self, _pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
             panic!("atom-admission test has no process table")
         }
 
-        fn is_process_alive(&self, _pid: &erly_symbols::Pid) -> bool {
+        fn is_process_alive(&self, _pid: &dreamvm_term::Pid) -> bool {
             panic!("atom-admission test has no process table")
         }
     }
@@ -3054,7 +3077,7 @@ mod tests {
             self.domain.clone()
         }
 
-        fn nif_send(&self, _target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
+        fn nif_send(&self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
             panic!("atom-admission test does not send")
         }
     }
@@ -3538,14 +3561,16 @@ mod tests {
 
     #[test]
     fn local_pid_order_matches_enif_serial_then_number_order() {
-        let node = erly_symbols::Atom::known("nonode@nohost");
-        let domain = dreamvm_bif_traits::LocalPidDomain::new();
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let domain = dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone());
         let lower_serial_higher_number = LocalPid::bound(
-            erly_symbols::Pid::new(node.clone(), 10, 0, 0),
+            identity_domain.mint_pid(10, 0).expect("local test pid"),
             domain.clone(),
         );
-        let higher_serial_lower_number =
-            LocalPid::bound(erly_symbols::Pid::new(node, 1, 1, 0), domain);
+        let higher_serial_lower_number = LocalPid::bound(
+            identity_domain.mint_pid(1, 1).expect("local test pid"),
+            domain,
+        );
 
         assert!(lower_serial_higher_number < higher_serial_lower_number);
     }
@@ -3590,53 +3615,46 @@ mod tests {
 
     struct TestReferenceMint {
         next: u32,
-    }
-
-    impl Default for TestReferenceMint {
-        fn default() -> Self {
-            Self { next: 1 }
-        }
+        identity_domain: dreamvm_term::VmIdentityDomain,
     }
 
     impl dreamvm_bif_traits::NifReferenceMint for TestReferenceMint {
-        fn make_ref(&mut self) -> erly_symbols::Ref {
+        fn make_ref(&mut self) -> dreamvm_term::Ref {
             let id = self.next;
             self.next += 1;
-            erly_symbols::Ref::new(
-                erly_symbols::Atom::known("init-ref-test@localhost"),
-                0,
-                &[id, 0, 0],
-            )
-            .expect("test initialization reference")
+            self.identity_domain
+                .mint_ref([id, 0, 0])
+                .expect("test initialization reference")
         }
     }
 
     struct TestInitProcess<'decoder> {
         references: TestReferenceMint,
         external_term: &'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
-        caller: erly_symbols::Pid,
+        identity_domain: dreamvm_term::VmIdentityDomain,
+        caller: dreamvm_term::Pid,
         domain: dreamvm_bif_traits::LocalPidDomain,
         admitted: std::collections::HashSet<String>,
-        live: std::collections::HashSet<erly_symbols::Pid>,
-        names: std::collections::HashMap<erly_symbols::Atom, erly_symbols::Pid>,
-        sent: Vec<(erly_symbols::Pid, RawTerm)>,
+        live: std::collections::HashSet<dreamvm_term::Pid>,
+        names: std::collections::HashMap<erly_symbols::Atom, dreamvm_term::Pid>,
+        sent: Vec<(dreamvm_term::Pid, RawTerm)>,
     }
 
     impl<'decoder> TestInitProcess<'decoder> {
         fn new(
             external_term: &'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
         ) -> Self {
-            let caller = erly_symbols::Pid::new(
-                erly_symbols::Atom::known("init-ref-test@localhost"),
-                1,
-                0,
-                0,
-            );
+            let identity_domain = dreamvm_term::VmIdentityDomain::new();
+            let caller = identity_domain.mint_pid(1, 0).expect("test caller pid");
             Self {
-                references: TestReferenceMint::default(),
+                references: TestReferenceMint {
+                    next: 1,
+                    identity_domain: identity_domain.clone(),
+                },
                 external_term,
                 caller: caller.clone(),
-                domain: dreamvm_bif_traits::LocalPidDomain::new(),
+                domain: dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone()),
+                identity_domain,
                 admitted: std::collections::HashSet::new(),
                 live: std::collections::HashSet::from([caller]),
                 names: std::collections::HashMap::new(),
@@ -3644,10 +3662,13 @@ mod tests {
             }
         }
 
-        fn add_named_process(&mut self, name: &str, id: u32) -> erly_symbols::Pid {
+        fn add_named_process(&mut self, name: &str, id: u32) -> dreamvm_term::Pid {
             let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom");
             self.admitted.insert(name.to_owned());
-            let pid = erly_symbols::Pid::new(self.caller.node().clone(), id, 0, 0);
+            let pid = self
+                .identity_domain
+                .mint_pid(id, 0)
+                .expect("named test process pid");
             self.live.insert(pid.clone());
             self.names.insert(atom, pid.clone());
             pid
@@ -3655,7 +3676,7 @@ mod tests {
     }
 
     impl dreamvm_bif_traits::NifReferenceMint for TestInitProcess<'_> {
-        fn make_ref(&mut self) -> erly_symbols::Ref {
+        fn make_ref(&mut self) -> dreamvm_term::Ref {
             self.references.make_ref()
         }
     }
@@ -3671,7 +3692,7 @@ mod tests {
     }
 
     impl dreamvm_bif_traits::NifLoadProcessEnv for TestInitProcess<'_> {
-        fn self_pid(&self) -> erly_symbols::Pid {
+        fn self_pid(&self) -> dreamvm_term::Pid {
             self.caller.clone()
         }
 
@@ -3701,19 +3722,19 @@ mod tests {
             self.admitted.contains(atom.as_str()).then_some(atom)
         }
 
-        fn canonical_local_pid(&mut self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
-            (pid.node() == self.caller.node()).then(|| pid.clone())
+        fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+            self.domain.contains(pid).then(|| pid.clone())
         }
 
-        fn is_process_alive(&mut self, pid: &erly_symbols::Pid) -> bool {
+        fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
             self.live.contains(pid)
         }
 
-        fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
             self.names.get(name).cloned()
         }
 
-        fn nif_send(&mut self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+        fn nif_send(&mut self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
             if !self.live.contains(&self.caller) || !self.live.contains(target) {
                 return false;
             }
@@ -3738,9 +3759,18 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct RealExternalTermDecoder {
         atoms: dreamvm_atom_table::AtomTable,
+        identity_domain: dreamvm_term::VmIdentityDomain,
+    }
+
+    impl Default for RealExternalTermDecoder {
+        fn default() -> Self {
+            Self {
+                atoms: dreamvm_atom_table::AtomTable::default(),
+                identity_domain: dreamvm_term::VmIdentityDomain::new(),
+            }
+        }
     }
 
     impl dreamvm_bif_traits::NifExternalTermDecoder for RealExternalTermDecoder {
@@ -3749,7 +3779,13 @@ mod tests {
             data: &[u8],
             safe: bool,
         ) -> Option<(RawTerm, usize)> {
-            dreamvm_bif_erlang::decode_nif_external_term(data, safe, &self.atoms, None)
+            dreamvm_bif_erlang::decode_nif_external_term(
+                data,
+                safe,
+                &self.atoms,
+                None,
+                &self.identity_domain,
+            )
         }
     }
 
@@ -3993,7 +4029,7 @@ mod tests {
         let outer_capability = LoadedResourceCallCapability::new(
             "mod",
             std::sync::Arc::clone(&outer_set),
-            erly_symbols::Atom::known("load-allocation-test@localhost"),
+            dreamvm_term::VmIdentityDomain::new(),
         );
 
         let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4107,7 +4143,7 @@ mod tests {
         let outer_capability = LoadedResourceCallCapability::new(
             "mod",
             std::sync::Arc::clone(&outer_set),
-            erly_symbols::Atom::known("load-binary-test@localhost"),
+            dreamvm_term::VmIdentityDomain::new(),
         );
         let resource = with_loaded_resource_call(Some(outer_capability.clone()), || {
             ResourceArc::new(InitBinaryProbe {
@@ -4132,7 +4168,7 @@ mod tests {
         let foreign_capability = LoadedResourceCallCapability::new(
             "mod",
             foreign_set,
-            erly_symbols::Atom::known("foreign-load-binary-test@localhost"),
+            dreamvm_term::VmIdentityDomain::new(),
         );
         let foreign_resource = with_loaded_resource_call(Some(foreign_capability), || {
             ResourceArc::new(InitBinaryProbe {
@@ -4410,9 +4446,10 @@ mod tests {
             }
         }
 
+        let foreign_identity = dreamvm_term::VmIdentityDomain::new();
         let foreign_pid = LocalPid::bound(
-            erly_symbols::Pid::new(erly_symbols::Atom::known("nonode@nohost"), 1, 0, 0),
-            dreamvm_bif_traits::LocalPidDomain::new(),
+            foreign_identity.mint_pid(1, 0).expect("foreign test pid"),
+            dreamvm_bif_traits::LocalPidDomain::from_vm_domain(foreign_identity),
         );
         let dirty_encoded = Arc::new(AtomicBool::new(false));
         let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {

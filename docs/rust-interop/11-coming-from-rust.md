@@ -133,7 +133,8 @@ The host-facing API has four main pieces:
   VM, so clones compare equal and independent VMs remain distinct even when
   their BEAM node names match.
 - `ProcessHandle` identifies a process together with the VM that created it.
-  Its `pid()` is the canonical pid used in encoded terms and diagnostics.
+  Its `pid()` retains exact VM provenance; `erly_pid()` is the explicit
+  canonical projection for protocols and diagnostics.
 
 One OS process may host several `Vm` instances. Their process tables,
 registered names, code state, and lifecycle are separate. They still share the
@@ -142,9 +143,10 @@ they are not security sandboxes or independent crash domains.
 
 Independent VMs can produce equal pid values. Prefer a `ProcessHandle` for
 host-side calls and sends because it keeps the VM association. Use
-`Node::assume_pid_scope` only when a trusted protocol gives you a raw pid that
-should be routed through that node. The assertion does not check locality,
-liveness, or reachability.
+`Node::try_assume_pid_scope` only when a trusted protocol gives you a raw pid that
+should be routed through that node. The checked import does not look up
+liveness or reachability; invalid values claiming the current local identity
+return an identity-classification error.
 
 Use `Atom::known("name")` for fixed names written in the program. For a name
 chosen at runtime, call `node.intern_atom(name)` so it is admitted through that

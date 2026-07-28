@@ -9,6 +9,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode};
+#[cfg(not(feature = "beam"))]
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
@@ -65,7 +66,7 @@ fn typed_gen_server_reply_wakes_an_idle_scheduler() {
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     #[cfg(feature = "beam")]
-    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_typed_gen_server(
@@ -133,7 +134,7 @@ fn fiber_reply_continuation_does_not_wait_for_the_idle_backstop() {
         .build()
         .expect("runtime builds");
     #[cfg(feature = "beam")]
-    let scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
     let (park_tx, park_rx) = std::sync::mpsc::channel();

@@ -153,7 +153,7 @@ pid, or timeslice authority.
 `NativeResourceDomain` also owns per-allocation process monitors. One active
 monitor reserves one slot in the same bounded scheduler auxiliary queue as
 finalizers. It carries an opaque operational token, a weak allocation handle,
-the exact target pid and canonical VM identity domain, and its retained callback
+the exact VM-bound target pid and identity domain, and its retained callback
 registration. The process
 crate's shared live-pid set is the one liveness/exit seam: successful
 registration observes that set while holding the resource-domain state, and
@@ -191,8 +191,11 @@ panic.
 
 `loaded_resource_call` is the internal call bridge into that substrate. The
 interpreter resolves one immutable capability containing the exact
-generation's module, `Arc<NativeResourceSet>`, and that VM's cloned local-node
-identity. A normal process-BIF installs it around its body; a marked dirty
+generation's module, `Arc<NativeResourceSet>`, and that VM's exact
+`VmIdentityDomain`. The capability exposes a narrow magic-reference mint rather
+than a local-node atom: a wire projection cannot reconstruct same-VM ownership,
+especially across distribution identity transitions. A normal process-BIF
+installs it around its body; a marked dirty
 companion moves it into the admitted worker and installs it through
 decode/body/encode/detach. One nested
 thread-local stack holds `Option<capability>` frames: a matching call pushes
@@ -255,10 +258,10 @@ already-closed resource is a no-op. Hook dispatch catches panics. `Drop` may run
 on any thread; owner-visible scheduler work belongs in `OnOwnerDown`, and both
 paths must tolerate being followed by the other.
 
-`OnOwnerDown` receives the canonical `erly_symbols::Pid` exposed by the native
-SDK, not DREAM's packed in-VM wrapper. Native resource authors therefore use
-the same pid type as messaging and process handles without depending on
-`dreamvm-term`.
+`OnOwnerDown` receives the VM-bound `dreamvm_term::Pid` used by DREAM's native
+SDK. Keeping that wrapper intact preserves which VM granted the authority;
+code that only needs a wire/storage value can project the canonical pid
+explicitly with `Pid::to_erly`.
 
 `ResourceOwner::current` succeeds only while a BEAM process is running with its
 VM context installed. Missing process context, a process that exits after
@@ -349,6 +352,15 @@ lower layer:
   and
 - `alias_trace` and `fault_inject` provide explicitly gated diagnostics for
   narrow concurrency investigations.
+
+`DistInbox`, `SocketDeliveryRegistry`, and `OsSignalInbox` are constructed with
+the same `VmIdentityDomain` as their VM's process tables. Distribution events,
+socket controlling-process updates, and native signal subscriptions retain or
+validate that exact provenance before touching VM-owned state. A pid imported
+as external, or minted by another VM, cannot gain authority merely because its
+current BEAM projection looks equal. Retained local wrappers and stable numeric
+keys continue to identify the same process when distribution activation changes
+the VM's wire node and creation.
 
 Distribution monitor completions carry a `DistMonitorRecipient` selected by
 the owning connection. `Process(Pid)` follows the ordinary `DOWN` path;

@@ -157,7 +157,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// exit or the exception description on failure. Uses a slot budget large
 /// enough to cover the full gen_server round-trip (file_server_2 +
 /// file_io_server spawning + receive loops + probe process).
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     // 500_000 slots: generous for the full file_server_2 + file_io_server
     // spawn chain. The probe itself is short; the budget is sized for the
     // worst-case OTP interleaving (gen_server receive + monitor handshake).

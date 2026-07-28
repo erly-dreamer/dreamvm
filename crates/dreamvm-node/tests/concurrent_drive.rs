@@ -39,6 +39,7 @@ use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
+use dreamvm_term::VmIdentityDomain;
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
 };
@@ -58,16 +59,19 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = VmIdentityDomain::new();
+    let mut proc_table =
+        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
     let local_target = proc_table.spawn(SpawnOpts::default());
 
     // DREAM hub: listening + EPMD-registered. Literal IPv4 host so initiator
     // `@host` resolution matches the 127.0.0.1 bind.
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         erly_symbols::NodeName::parse("dream_c4@127.0.0.1").unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
+        identity_domain.clone(),
     )
     .expect("valid node name");
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -91,7 +95,7 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     // The active peer sends ONE message; the quiet peer stays silent.
     active_conn
         .send(DistMessage::Send {
-            to: local_target.clone(),
+            to: local_target.to_erly(),
             message: EtfTerm::Integer(123),
             trace_token: None,
         })
@@ -106,7 +110,7 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     // wall time well under a tick.
     //
     // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(identity_domain);
     let start = Instant::now();
     let deadline = Duration::from_secs(3);
     let mut delivered = false;

@@ -69,7 +69,7 @@ use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 
 /// The mise-pinned OTP 29.0.1 `erlc` -- skip if absent.
 fn erlc_path() -> Option<PathBuf> {
@@ -156,7 +156,7 @@ fn int_list(n: i64) -> Term {
 /// module, place `d1c_stub.beam` on the code path (NOT preloaded so the
 /// auto-load hook fires), spawn `caller:run(Args...)`, return the
 /// scheduler + entry pid.
-fn setup(dir: &Path, caller_name: &str, args: Vec<Term>) -> (Scheduler, erly_symbols::Pid) {
+fn setup(dir: &Path, caller_name: &str, args: Vec<Term>) -> (Scheduler, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
@@ -201,7 +201,7 @@ enum Outcome {
     Drained,
 }
 
-fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Outcome {
+fn drive(sched: &mut Scheduler, entry: &Pid) -> Outcome {
     for _ in 0..200 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return Outcome::Exited(value),

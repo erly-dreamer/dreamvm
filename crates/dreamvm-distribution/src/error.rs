@@ -121,4 +121,49 @@ pub enum DistError {
         /// The atom table capacity that was hit.
         cap: usize,
     },
+
+    /// A source-erased wire identity had an invalid exact-current shape.
+    ///
+    /// This is a protocol failure, not an unsupported payload to skip: keeping
+    /// the connection open would let later frames reuse ambiguous authority.
+    #[error("invalid identity in distribution frame: {0}")]
+    IdentityClassification(#[from] dreamvm_term::IdentityClassificationError),
+
+    /// A control-field identity expected to target this VM classified as
+    /// external (foreign or stale) instead.
+    #[error("distribution control field {kind} is not an exact-current local identity: {value}")]
+    NonLocalControlIdentity {
+        /// Control-field kind.
+        kind: &'static str,
+        /// Canonical wire value for diagnostics.
+        value: String,
+    },
+
+    /// A control-field identity that OTP requires to be external named this
+    /// VM's exact current incarnation instead.
+    #[error("distribution control field {kind} must be external: {value}")]
+    UnexpectedLocalControlIdentity {
+        /// Control-field role.
+        kind: &'static str,
+        /// Canonical wire value for diagnostics.
+        value: String,
+    },
+
+    /// A relationship or exit control claimed a source owned by a different
+    /// distribution peer.
+    ///
+    /// OTP binds these opcode-specific source fields to the connection's
+    /// distribution entry. Other semantic sender fields are intentionally not
+    /// subject to this check.
+    #[error(
+        "distribution {opcode} source belongs to '{actual}', but frame arrived from '{expected}'"
+    )]
+    PeerSourceMismatch {
+        /// Distribution operation whose source is connection-bound.
+        opcode: &'static str,
+        /// Peer negotiated by the connection handshake.
+        expected: NodeName,
+        /// Node named by the control-message source pid.
+        actual: String,
+    },
 }

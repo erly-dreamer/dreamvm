@@ -64,9 +64,12 @@ the hot path lock-free. `TimerWheel` is `Send + Sync`: it can move to its owner
 and immutable inspection can be shared, but DREAM does not concurrently mutate
 one wheel.
 
-Fresh timer refs use the process-wide reference counter from `dreamvm-term`,
-shared with other reference-producing runtime operations and VM instances. In
-a multi-scheduler VM,
+Fresh timer refs use the VM domain supplied at wheel construction and the
+process-wide reference counter from `dreamvm-term`, shared with other
+reference-producing runtime operations and VM instances. The wheel cannot mint
+an independent identity domain through `new` or `Default`; its scheduler-owned
+`ProcessTable` injects the same domain used by the rest of that VM. In a
+multi-scheduler VM,
 `set_arming_home` stores the owning scheduler as a one-based value in the low
 16-bit thread-id field of the ref's second id word, matching OTP's
 `erts_set_ref_numbers`. `arming_home_of_ref` recovers the zero-based scheduler
@@ -79,12 +82,12 @@ ever raised past the field, startup must reject the topology or redesign the
 routing stamp rather than truncate it; that future policy is not part of the
 reference-packing correction.
 
-The wheel's node atom is fixed at construction. `TimerWheel::new` uses
-`nonode@nohost`; `TimerWheel::with_node` accepts a node identity already known
-at VM construction. Starting distribution later does not restamp local timer
-refs. The distribution layer applies the live node name and creation when a
-local ref is encoded for the wire, and the BIF layer normalizes a valid
-round-tripped ref for local lookup.
+The wheel observes the wire identity published through its VM domain. It starts
+at `nonode@nohost` and follows a real distribution activation without replacing
+the wheel or restamping existing timer refs. The distribution layer applies
+the live node name and creation when a local ref is encoded for the wire.
+VM-bound ingress classifies an exact-current round-tripped ref as Internal, and
+the BIF layer validates that retained provenance before local lookup.
 
 ## Storage and complexity
 

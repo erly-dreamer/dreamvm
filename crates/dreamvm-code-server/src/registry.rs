@@ -1802,22 +1802,25 @@ impl Default for CodeServer {
 ///
 /// This mirrors OTP's `erts_code_purger` hard-purge path: after the per-process
 /// scan flags the holders, it sends each an exit signal.
-pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[ErlPid]) {
+pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_term::Pid]) {
     use dreamvm_resources::cross_sched::CrossSchedSignal;
     use dreamvm_term::{OffHeapTerm, Pid, Term};
 
     // Hard purge originates from the code server rather than a user process.
     let from_atom = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom is valid");
-    let from_pid = Pid::new(ErlPid::new(from_atom, 0, 0, 0));
+    let from_pid = Pid::external(ErlPid::new(from_atom, 0, 0, 0));
     let kill_term = Term::atom(Atom::known("kill"));
 
     for pid in pids_in_old {
+        let Some(target) = processes.get(pid).map(|process| process.pid.clone()) else {
+            continue;
+        };
         // The old-frame holder may live on another scheduler (or have migrated
         // since its CPC verdict). Route the exit through the same
         // directory-first delivery seam as linked exits before trying the
         // resident table.
         let routed = CrossSchedSignal::Exit {
-            target: Pid::new(pid.clone()),
+            target,
             from: from_pid.clone(),
             reason: OffHeapTerm::detach(&kill_term),
             link_exit: false,

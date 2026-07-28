@@ -37,7 +37,7 @@ use dreamvm_process::{
 };
 use dreamvm_rust_process::{DriveRustProcess, spawn_rust_process, take_native_message};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -147,7 +147,7 @@ impl SupervisedFileHost {
     /// but a `file:open/2` -> device-pid caller hangs.
     #[must_use]
     pub fn start(
-        supervisor_pid: ErlPid,
+        supervisor_pid: DreamPid,
         inbound: FileHostInbound,
         wiring: SubstrateWiring,
         process_admission: dreamvm_process::ProcessAdmissionHandle,
@@ -179,7 +179,7 @@ impl SupervisedFileHost {
         // tokio channel the drive task selects on alongside the envelopes.
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, device_msg_rx) =
-            tokio_unbounded_channel::<(ErlPid, dreamvm_term::OffHeapTerm)>();
+            tokio_unbounded_channel::<(DreamPid, dreamvm_term::OffHeapTerm)>();
 
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally on panic. Clone the pid and host-operation sender before both are
@@ -250,7 +250,7 @@ pub fn install_file_server_2(
     root: FileRoot,
     config: FileHostConfig,
     runtime: &Handle,
-) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
+) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedFileHost::new();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
@@ -321,11 +321,11 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
 enum DeviceLifecycle {
     /// A device pid was just `spawn_local`'d by `open_device`.
     Spawned {
-        pid: ErlPid,
+        pid: DreamPid,
         admission: dreamvm_process::ProcessAdmissionPermit,
     },
     /// A device pid was just `terminate_local`'d (close / owner-DOWN).
-    Terminated(ErlPid),
+    Terminated(DreamPid),
 }
 
 /// The per-slot driver for `file_io_server` streaming devices.
@@ -355,22 +355,22 @@ enum DeviceLifecycle {
 pub struct FileDeviceDriver {
     /// The supervisor pid, reported as this driver's identity (informational;
     /// the scheduler never reads it).
-    supervisor_pid: ErlPid,
+    supervisor_pid: DreamPid,
     /// Device births/deaths from the tokio drive task's [`DeviceObservingTx`].
     lifecycle_rx: StdReceiver<DeviceLifecycle>,
     /// The tokio-bound channel device mailbox messages are shipped on.
-    device_msg_tx: UnboundedSender<(ErlPid, dreamvm_term::OffHeapTerm)>,
+    device_msg_tx: UnboundedSender<(DreamPid, dreamvm_term::OffHeapTerm)>,
     /// The device pids with a live mailbox slot this driver drains each slot.
-    devices: Vec<ErlPid>,
+    devices: Vec<DreamPid>,
     /// Set once the lifecycle channel disconnects (the drive task ended).
     closed: bool,
 }
 
 impl FileDeviceDriver {
     fn new(
-        supervisor_pid: ErlPid,
+        supervisor_pid: DreamPid,
         lifecycle_rx: StdReceiver<DeviceLifecycle>,
-        device_msg_tx: UnboundedSender<(ErlPid, dreamvm_term::OffHeapTerm)>,
+        device_msg_tx: UnboundedSender<(DreamPid, dreamvm_term::OffHeapTerm)>,
     ) -> Self {
         Self {
             supervisor_pid,
@@ -396,11 +396,12 @@ impl FileDeviceDriver {
                     if !table.owns(&pid) {
                         let defaults = table.spawn_defaults().get();
                         let process = Process::new_with_defaults(
-                            dreamvm_term::Pid::new(pid.clone()),
+                            table.identity_domain().clone(),
+                            pid.clone(),
                             SpawnOpts::default(),
                             &defaults,
                         );
-                        table.install_reserved_process(pid.clone(), process, admission);
+                        table.install_reserved_process(process, admission);
                     } else {
                         debug_assert!(false, "a reserved file-device pid was already resident");
                         drop(admission);
@@ -426,7 +427,7 @@ impl FileDeviceDriver {
 }
 
 impl DriveRustProcess for FileDeviceDriver {
-    fn pid(&self) -> &ErlPid {
+    fn pid(&self) -> &DreamPid {
         &self.supervisor_pid
     }
 
@@ -529,11 +530,16 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
             .try_reserve()
             .ok_or(dreamvm_node_substrate::SubstrateError::ProcessLimitReached)?;
         let (pid, mailbox) = self.inner.spawn_local(options)?;
+        let retained_pid = self
+            .inner
+            .identity_domain()
+            .classify_pid(pid.clone(), None)
+            .expect("file device pid belongs to the substrate VM");
         // A bare `spawn_local` is a device pid (the host's self-pid uses
         // `spawn_local_named`). Announce the birth so the driver gives it a slot.
         self.lifecycle_tx
             .send(DeviceLifecycle::Spawned {
-                pid: pid.clone(),
+                pid: retained_pid,
                 admission,
             })
             .map_err(|_| dreamvm_node_substrate::SubstrateError::ChannelClosed)?;
@@ -552,9 +558,9 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
     fn terminate_local(&mut self, pid: &ErlPid) {
         // A device teardown: tell the driver to stop tracking it. The inner Tx
         // queues the `HostOp::TerminateLocal` that reclaims the slot.
-        let _ = self
-            .lifecycle_tx
-            .send(DeviceLifecycle::Terminated(pid.clone()));
+        if let Ok(pid) = self.inner.identity_domain().classify_pid(pid.clone(), None) {
+            let _ = self.lifecycle_tx.send(DeviceLifecycle::Terminated(pid));
+        }
         self.inner.terminate_local(pid);
     }
 
@@ -656,7 +662,7 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
-    mut device_msg_rx: UnboundedReceiver<(ErlPid, dreamvm_term::OffHeapTerm)>,
+    mut device_msg_rx: UnboundedReceiver<(DreamPid, dreamvm_term::OffHeapTerm)>,
     lifecycle_tx: StdSender<DeviceLifecycle>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
@@ -773,7 +779,7 @@ fn serve_device_message(
     lifecycle_tx: &StdSender<DeviceLifecycle>,
     process_admission: &dreamvm_process::ProcessAdmissionHandle,
     _atom_table: &AtomTable,
-    device_pid: &ErlPid,
+    device_pid: &DreamPid,
     dream_term: &DreamTerm,
 ) {
     // The message is a raw mailbox term a caller sent to the device pid
@@ -793,5 +799,9 @@ fn serve_device_message(
     // to the request's From (a HostOp::Send the scheduler delivers + unparks),
     // and on close/owner-DOWN `terminate_local`s the device (captured here as a
     // Terminated lifecycle event).
-    let _ = host.handle_device_event(&mut obs, device_pid, SubstrateEvent::Message(etf_term));
+    let _ = host.handle_device_event(
+        &mut obs,
+        &device_pid.to_erly(),
+        SubstrateEvent::Message(etf_term),
+    );
 }

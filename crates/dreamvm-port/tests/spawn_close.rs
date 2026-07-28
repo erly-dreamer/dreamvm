@@ -88,9 +88,9 @@ fn otp_close_status(marker: &Marker) -> String {
 fn dream_close_status(marker: &Marker) -> String {
     let runtime = tokio::runtime::Runtime::new().expect("test tokio runtime");
     let handle = runtime.handle().clone();
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static node atom");
-    let id = erly_symbols::Port::new(node.clone(), 1, 0);
-    let owner = erly_symbols::Pid::new(node, 1, 0, 0);
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let id = domain.mint_port(1).expect("valid test port");
+    let owner = domain.mint_pid(1, 0).expect("valid test pid");
     let config = PortConfig {
         program: "/bin/sh".to_owned(),
         args: vec!["-c".to_owned(), CHILD_SCRIPT.to_owned()],

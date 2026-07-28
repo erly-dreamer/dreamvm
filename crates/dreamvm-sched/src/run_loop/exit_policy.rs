@@ -1,8 +1,7 @@
 //! Application-exit policy: process exit cleanup and node teardown.
 
 use dreamvm_process::{ExitReason, ProcessStatus, RegName};
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 use crate::{CrossSchedSignal, Scheduler};
 
@@ -36,7 +35,7 @@ impl Scheduler {
     /// pure-Erlang unit tests with no ports/sockets), the process owns none, so
     /// the no-op path is correct. Called from the same exit cleanup path for all
     /// exit sub-branches.
-    pub(super) fn close_owned_ports(&mut self, pid: &ErlPid) {
+    pub(super) fn close_owned_ports(&mut self, pid: &DreamPid) {
         let normal = Term::atom_indexed(
             self.env
                 .atom_table
@@ -48,7 +47,7 @@ impl Scheduler {
 
     /// Release owned resources while preserving the process's exit reason for
     /// classic-inet socket monitors.
-    pub(super) fn close_owned_ports_with_reason(&mut self, pid: &ErlPid, reason: &Term) {
+    pub(super) fn close_owned_ports_with_reason(&mut self, pid: &DreamPid, reason: &Term) {
         // Scrub any post-migration override entry for the dying pid
         // (multi-scheduler M1). The override directory maps a migrated pid to its
         // current home; on exit that mapping must go so the entry does not leak
@@ -57,17 +56,19 @@ impl Scheduler {
         // the single scrub point, alongside the port/socket/ETS cleanup. A no-op
         // for a never-migrated pid (the `is_empty` guard returns immediately), so
         // it is byte-identical at N=1.
-        self.env.migration_override.remove(pid);
-
-        let term_pid = dreamvm_term::Pid::new(pid.clone());
+        let Some(term_pid) = self.kernel.table.resident_pid(pid) else {
+            return;
+        };
+        self.env.migration_override.remove(&term_pid);
         // The exiting watcher cannot observe future DOWN messages. Purge its
         // records before closing resources so self-monitors are not stranded in
         // the VM delivery inbox.
         self.env.inet_monitor_registry.remove_watcher(&term_pid);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let closed_ports = self.io.port_table.close_ports_for_owner(pid, &handle);
-            for (port, _) in closed_ports {
-                self.kernel.table.unregister_port(&port);
+            if let Ok(closed_ports) = self.io.port_table.close_ports_for_owner(&term_pid, &handle) {
+                for (port, _) in closed_ports {
+                    self.kernel.table.unregister_port(&port);
+                }
             }
             // Release every socket owned by the dying process.
             dreamvm_bif_inet::close_owned_sockets_for_owner_with_reason(
@@ -106,15 +107,25 @@ impl Scheduler {
     /// `init/1` and later dies (e.g. max_restarts exceeded) leaves the table
     /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
     /// then raises `:badarg` and the cascade repeats.
-    pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &ErlPid) {
+    pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &DreamPid) {
+        let Some(owner) = self.kernel.table.resident_pid(pid) else {
+            return;
+        };
+        let hook = dreamvm_ets::EtsOwnerExitHook::new(owner);
         // handle_owner_exit mutates the directory: write lock.
         let transfers = self
             .env
             .ets_registry
             .write()
             .expect("ets registry lock poisoned")
-            .handle_owner_exit(pid);
+            .handle_owner_exit(&hook.owner);
         for (heir_pid, msg) in transfers {
+            if heir_pid
+                .local_parts(self.kernel.table.identity_domain())
+                .is_none()
+            {
+                continue;
+            }
             self.deliver_to_mailbox(&heir_pid, msg);
         }
     }
@@ -131,15 +142,12 @@ impl Scheduler {
     /// alive is simply skipped; draining the entry makes the fire idempotent
     /// per pid. A no-op (empty entry) for a process that created no owner-down
     /// resource, so it is cheap on every exit branch.
-    pub(super) fn cleanup_owned_resources(&mut self, pid: &ErlPid) {
+    pub(super) fn cleanup_owned_resources(&mut self, pid: &DreamPid) {
         self.env.autoload.lock().unwrap().discard_waiter(pid);
-        self.env
-            .code_operations
-            .lock()
-            .unwrap()
-            .cancel_caller(pid);
-        let owner = dreamvm_term::Pid::new(pid.clone());
-        self.env.resource_owner_registry.fire_owner_down(&owner);
+        self.env.code_operations.lock().unwrap().cancel_caller(pid);
+        if let Some(owner) = self.kernel.table.resident_pid(pid) {
+            self.env.resource_owner_registry.fire_owner_down(&owner);
+        }
     }
 
     /// Terminate a process from scheduler auxiliary work rather than from its
@@ -150,23 +158,24 @@ impl Scheduler {
     /// epilogue. Keep their teardown in the same order as that epilogue and
     /// publish an application-controller node-down result for `run_one` to
     /// surface at the next dispatch boundary.
-    pub(crate) fn terminate_process_immediately(&mut self, pid: &ErlPid, reason: ExitReason) {
-        if self.kernel.table.get(pid).is_none() {
-            return;
-        }
+    pub(crate) fn terminate_process_immediately(&mut self, pid: &DreamPid, reason: ExitReason) {
         let reason_term = reason.term_clone(&self.env.atom_table);
-        self.io.apply_result_routes.remove(pid);
+        let Some(resident_pid) = self.kernel.table.resident_pid(pid) else {
+            return;
+        };
+        if let Some(key) = self.apply_result_route_key(pid) {
+            self.io.apply_result_routes.remove(&key);
+        }
         self.io.eval_runners.retain(|_, runner| runner != pid);
-        self.pool.remove_task(pid);
+        self.pool.remove_task(&resident_pid);
         self.kernel.terminate_native_home(pid, reason_term.clone());
         self.close_owned_ports_with_reason(pid, &reason_term);
         self.cleanup_owned_ets_tables(pid);
         self.cleanup_owned_resources(pid);
         if self.io.pending_node_termination.is_none() {
             let node_down = self.apply_application_controller_exit_policy(pid, &reason_term);
-            self.io.pending_node_termination = node_down
-                .as_ref()
-                .map(dreamvm_term::OffHeapTerm::detach);
+            self.io.pending_node_termination =
+                node_down.as_ref().map(dreamvm_term::OffHeapTerm::detach);
         }
         self.emit_exit_trace(pid, reason_term);
         self.kernel.exit_process(pid, reason);
@@ -176,7 +185,7 @@ impl Scheduler {
     /// termination.
     pub(super) fn apply_application_controller_exit_policy(
         &mut self,
-        exited_pid: &ErlPid,
+        exited_pid: &DreamPid,
         reason_term: &Term,
     ) -> Option<Term> {
         let reason_atom = match reason_term.view() {
@@ -201,7 +210,8 @@ impl Scheduler {
         // with a flattened-string reason (`to_string/1`), so any non-atom or
         // non-`normal`/`shutdown` atom reason is abnormal.
         if self
-            .kernel.table
+            .kernel
+            .table
             .registered_name(exited_pid)
             .is_some_and(|name| name.as_str() == "application_controller")
         {
@@ -243,12 +253,11 @@ impl Scheduler {
         // state and waits for each master before the next. The parent pid
         // remains a valid identity after that process has exited.
         if let Some(parent) = self.boot_parent_pid.clone()
-            && let Some(RegName::Pid(controller)) =
-                self.kernel.table.whereis_name(&controller_name)
+            && let Some(RegName::Pid(controller)) = self.kernel.table.whereis_name(&controller_name)
         {
             if let Some(controller_process) = self.kernel.table.get_mut(&controller) {
                 controller_process.push_signal(dreamvm_process::Signal::Exit {
-                    from: dreamvm_term::Pid::new(parent),
+                    from: parent,
                     reason: ExitReason::Abnormal(shutdown),
                     link_exit: false,
                     normal_kills: false,
@@ -270,8 +279,14 @@ impl Scheduler {
             Some(RegName::Pid(pid)) => pid,
             _ => self.runtime_helper_pid.clone(),
         };
-        let from = dreamvm_term::Pid::new(controller);
+        let from = controller;
         for master in masters {
+            if master
+                .local_parts(self.kernel.table.identity_domain())
+                .is_none()
+            {
+                continue;
+            }
             // Exit-to trace: node teardown delivers `shutdown` to each
             // remaining application master. Match on the master's registered
             // name so the delivery is observable. Enable with:
@@ -281,13 +296,14 @@ impl Scheduler {
                 && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
             {
                 let to_label = self
-                    .kernel.table
+                    .kernel
+                    .table
                     .registered_name(&master)
                     .map(|atom| atom.as_str().to_string());
                 if to_label.as_deref() == Some(target_name.as_str()) {
                     tracing::trace!(
                         target: "dreamvm_sched::exit_to",
-                        from = ?from.inner(),
+                        from = ?from,
                         to = ?master,
                         to_name = %target_name,
                         reason = "Abnormal(shutdown)",
@@ -298,7 +314,7 @@ impl Scheduler {
             }
 
             let routed_exit = CrossSchedSignal::Exit {
-                target: dreamvm_term::Pid::new(master.clone()),
+                target: master.clone(),
                 from: from.clone(),
                 reason: dreamvm_term::OffHeapTerm::detach(&shutdown),
                 link_exit: false,
@@ -328,7 +344,7 @@ impl Scheduler {
                 // drains the shutdown signal and tears its tree down.
                 if master_proc.wake_eligible() {
                     master_proc.status = ProcessStatus::Runnable;
-                    self.pool.wake(master.clone());
+                    self.pool.wake(master);
                 }
             }
         }

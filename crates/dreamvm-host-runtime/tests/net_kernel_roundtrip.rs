@@ -27,6 +27,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,8 +40,8 @@ use dreamvm_resources::DistEvent;
 use dreamvm_resources::connect_queue::ConnectReq;
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -66,8 +68,8 @@ fn runtime() -> Runtime {
 
 #[test]
 fn schedulers_isolate_connect_state_and_waiters() {
-    let sched_a = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let sched_b = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched_a = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched_b = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let state_a = sched_a.connect_state();
     let state_b = sched_b.connect_state();
     assert!(!Arc::ptr_eq(&state_a, &state_b));
@@ -100,16 +102,16 @@ fn schedulers_isolate_connect_state_and_waiters() {
 /// Build `{'$gen_call', {CallerPid, Mref}, Request}` and send it to net_kernel.
 fn send_gen_call(
     sched: &mut Scheduler,
-    server: &ErlPid,
-    caller: &ErlPid,
+    server: &Pid,
+    caller: &Pid,
     mref: &ErlRef,
     request: DreamTerm,
 ) {
     let envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
-            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
-            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+            DreamTerm::pid(caller.clone()),
+            DreamTerm::reference(common::local_ref(sched, mref.clone())),
         ]),
         request,
     ]);
@@ -121,12 +123,7 @@ fn send_gen_call(
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning the
 /// `{Mref, Reply}` reply's `Reply` element.
-fn poll_for_reply(
-    sched: &mut Scheduler,
-    caller: &ErlPid,
-    mref: &ErlRef,
-    tries: usize,
-) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched
@@ -143,7 +140,7 @@ fn poll_for_reply(
                 // Only consume the {Mref, Reply} reply tuple, not a later
                 // {nodeup,_} fan-out message (the subscriber is the same pid).
                 matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                    && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == mref))
+                    && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == *mref))
             }) {
                 let ReprView::Tuple(pair) = msg.view() else {
                     panic!("reply must be a 2-tuple {{Mref, Reply}}, got {msg:?}");
@@ -162,7 +159,7 @@ fn poll_for_reply(
 fn poll_for_node_message(
     sched: &mut Scheduler,
     host: &mut dyn FnMut(&mut Scheduler),
-    subscriber: &ErlPid,
+    subscriber: &Pid,
     expect_tag: &str,
     tries: usize,
 ) -> String {
@@ -193,7 +190,7 @@ fn poll_for_node_message(
 #[test]
 fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // Spawn the supervisor RustProcess to get the pid net_kernel resolves to.
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
@@ -292,7 +289,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
 #[test]
 fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, mut host) =

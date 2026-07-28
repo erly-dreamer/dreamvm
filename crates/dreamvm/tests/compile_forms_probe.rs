@@ -118,7 +118,7 @@ impl AtomLowerer for TableLowerer<'_> {
 // ---------------------------------------------------------------------------
 
 /// Spin the scheduler until the entry process exits; return its exit value.
-fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Term {
+fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
     let mut idle_parks = 0;
     for _ in 0..30_000 {
         match sched.run_one() {
@@ -552,7 +552,7 @@ fn compile_file_produces_beam_file() {
 /// before concluding a deadlock.
 fn drive_with_drains(
     sched: &mut Scheduler,
-    entry: &erly_symbols::Pid,
+    entry: &dreamvm_term::Pid,
     max_slots: u64,
     max_drains: u64,
 ) -> Term {

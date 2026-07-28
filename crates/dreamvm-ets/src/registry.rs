@@ -16,9 +16,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dreamvm_term::{Ref as DreamRef, ReprView, Term, next_ref_counter, ref_counter_words};
-use erly_symbols::Pid as ErlPid;
-use erly_symbols::Ref as ErlRef;
+use dreamvm_term::{
+    Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain, next_ref_counter,
+    ref_counter_words,
+};
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, EtsFoldKind, NativeOutcome};
@@ -134,17 +135,18 @@ impl TableId {
 ///
 /// Used for the ETS tid (`ets:new/2`) and the compiled match-spec handle
 /// (`ets:match_spec_compile/1`), both of which OTP represents as references.
-/// The node slot is the `nonode@nohost` boot sentinel: an ETS tid or
-/// compiled-MS ref is a node-local identity that never legitimately crosses the
-/// wire as a usable handle, and a creation-0 local ref renders its channel slot
-/// as `0` (local) regardless of the node atom, the same convention `make_ref/0`
-/// uses.
-fn mint_local_ref() -> ErlRef {
+/// The returned wrapper retains `domain` provenance. Its visible node and
+/// creation therefore follow this VM through distribution activation, stop,
+/// and restart exactly like a reference from `make_ref/0`; no fixed
+/// `nonode@nohost` or creation-zero identity is reconstructed here. ETS tids
+/// and compiled match-spec references remain node-local handles and are not
+/// usable when imported from another VM.
+fn mint_local_ref(domain: &VmIdentityDomain) -> DreamRef {
     let counter = next_ref_counter();
     let words = ref_counter_words(counter);
-    let node =
-        erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom");
-    ErlRef::new(node, 0, &words).expect("mint_local_ref: valid ref inputs")
+    domain
+        .mint_ref(words)
+        .expect("mint_local_ref: valid ref inputs")
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +160,8 @@ fn mint_local_ref() -> ErlRef {
 /// operations resolve an `Arc<Table>` through shared access and then use the
 /// table's interior locks.
 pub struct EtsRegistry {
+    /// VM identity authority for table handles and process ownership.
+    identity_domain: VmIdentityDomain,
     /// All live tables, keyed by `TableId`.
     tables: HashMap<TableId, Arc<Table>>,
     /// Named table index: atom name -> TableId.
@@ -170,21 +174,20 @@ pub struct EtsRegistry {
     /// hands it back to BIF shims and the `ets:all/0` / `whereis` / ETS-TRANSFER
     /// surfaces.
     tid_refs: HashMap<TableId, dreamvm_term::OffHeapTerm>,
-    /// Reverse index: the minted tid ref -> `TableId`, keyed on the canonical
-    /// `erly_symbols::Ref` (creation-free local identity). `resolve` consults
-    /// this so every `ets:*` BIF accepts the reference tid. The integer-tid
-    /// form (`TableId::to_term`) remains accepted as an internal round-trip
-    /// shim for in-VM controllers that hold a `TableId` directly.
-    ref_to_id: HashMap<ErlRef, TableId>,
+    /// Reverse index: the minted, domain-bearing tid ref -> `TableId`.
+    /// `resolve` validates the reference against this registry's VM identity
+    /// domain before consulting the index, so an equal-looking external or
+    /// foreign-domain reference cannot acquire table authority. The
+    /// integer-tid form (`TableId::to_term`) remains accepted as an internal
+    /// round-trip shim for in-VM controllers that hold a `TableId` directly.
+    ref_to_id: HashMap<DreamRef, TableId>,
     /// Compiled match-spec store: a minted reference
     /// (`ets:match_spec_compile/1`) -> the source spec it was compiled from.
     /// The reference is opaque and `is_reference`-true like OTP's magic ref;
     /// `match_spec_run/2` and `is_compiled_ms/1` resolve it here.
-    compiled_ms: HashMap<ErlRef, dreamvm_term::OffHeapTerm>,
+    compiled_ms: HashMap<DreamRef, dreamvm_term::OffHeapTerm>,
     /// Monotonically increasing ID counter.
     next_id: u64,
-    /// Maximum number of simultaneously existing tables (`+e`).
-    ///
     /// Maximum number of simultaneously existing tables (`+e`).
     ///
     /// OTP defaults to 8 192 and clamps a smaller `+e` value back to that
@@ -197,9 +200,11 @@ impl EtsRegistry {
     /// The pinned OTP default `+e` limit.
     pub const DEFAULT_MAX_TABLES: u32 = 8_192;
 
-    /// Create an empty registry with the default table limit.
-    pub fn new() -> Self {
+    /// Create an empty registry bound to one VM identity domain.
+    #[must_use]
+    pub fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
+            identity_domain,
             tables: HashMap::new(),
             named: HashMap::new(),
             tid_refs: HashMap::new(),
@@ -208,6 +213,19 @@ impl EtsRegistry {
             next_id: 1,
             max_tables: Self::DEFAULT_MAX_TABLES,
         }
+    }
+
+    /// Borrow this registry's VM identity authority.
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
+    }
+
+    fn local_pid(&self, pid: &DreamPid) -> Result<DreamPid, EtsError> {
+        pid.local_parts(&self.identity_domain)
+            .is_some()
+            .then(|| pid.clone())
+            .ok_or(EtsError::BadArg)
     }
 
     /// Set the maximum table count from `+e` / runtime configuration.
@@ -252,8 +270,17 @@ impl EtsRegistry {
         &mut self,
         name: Term,
         opts: TableOptions,
-        owner: ErlPid,
+        owner: DreamPid,
     ) -> Result<TableId, EtsError> {
+        if owner.local_parts(&self.identity_domain).is_none()
+            || matches!(
+                &opts.heir,
+                HeirConfig::Pid { pid, .. }
+                    if pid.local_parts(&self.identity_domain).is_none()
+            )
+        {
+            return Err(EtsError::BadArg);
+        }
         // Check the +e cap before doing anything else.
         // OTP source: `erl_db.c::ets_new_2` raises EXC_SYSTEM_LIMIT when
         // `erts_no_of_ets_tables >= db_max_tabs`.
@@ -280,7 +307,13 @@ impl EtsRegistry {
         // ONLY for `named_table` tables below: an unnamed table records `myname`
         // for `ets:info` but is NOT reachable as `ets:lookup(myname, K)`.
         // Verified live against OTP 29.0.1.
-        let table = Table::new(id.0, Some(name.clone()), owner, opts.clone());
+        let table = Table::new_in_domain(
+            id.0,
+            Some(name.clone()),
+            owner,
+            opts.clone(),
+            self.identity_domain.clone(),
+        );
         let arc = Arc::new(table);
 
         if opts.named_table {
@@ -306,9 +339,9 @@ impl EtsRegistry {
         // (`Arc`) and its complete closure is heap-independent. The detached
         // wrapper is the public boundary for this invariant; a caller cannot
         // merely make an outer box atomic around process-local children.
-        let er = mint_local_ref();
+        let er = mint_local_ref(&self.identity_domain);
         self.ref_to_id.insert(er.clone(), id);
-        let tid_term = dreamvm_term::OffHeapTerm::detach(&Term::reference(DreamRef::new(er)));
+        let tid_term = dreamvm_term::OffHeapTerm::detach(&Term::reference(er));
         self.tid_refs.insert(id, tid_term.clone());
 
         // Store the tid reference inside the table so `ets:info(T, id)` can
@@ -353,9 +386,12 @@ impl EtsRegistry {
     pub fn resolve(&self, tid_term: &Term) -> Result<Arc<Table>, EtsError> {
         // Try the reference tid first (the OTP-faithful external form).
         if let ReprView::Ref(r) = tid_term.view() {
+            if r.local_parts(&self.identity_domain).is_none() {
+                return Err(EtsError::NoSuchTable);
+            }
             return self
                 .ref_to_id
-                .get(r.inner())
+                .get(r)
                 .and_then(|id| self.get_by_id(*id))
                 .ok_or(EtsError::NoSuchTable);
         }
@@ -412,8 +448,9 @@ impl EtsRegistry {
         // Drop the tid ref both ways so a stale ref no longer resolves.
         if let Some(tid_term) = self.tid_refs.remove(&id)
             && let ReprView::Ref(r) = tid_term.view()
+            && r.local_parts(&self.identity_domain).is_some()
         {
-            self.ref_to_id.remove(r.inner());
+            self.ref_to_id.remove(r);
         }
         Ok(())
     }
@@ -439,7 +476,7 @@ impl EtsRegistry {
     /// `db_get_table_aux` -> `handle_lacking_permission` (`!(status & what)`
     /// yields `EXI_ACCESS` for a non-owner; `DB_WRITE == DB_PUBLIC` in
     /// `erl_db_util.h:450`).
-    pub fn delete(&mut self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn delete(&mut self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         {
             // Write-access check (DB_WRITE == DB_PUBLIC): a public table is
@@ -473,7 +510,10 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::db_proc_dead`
     /// (lines 1550-1650), called from the process exit path.
-    pub fn handle_owner_exit(&mut self, owner: &ErlPid) -> Vec<(ErlPid, Term)> {
+    pub fn handle_owner_exit(&mut self, owner: &DreamPid) -> Vec<(DreamPid, Term)> {
+        if owner.local_parts(&self.identity_domain).is_none() {
+            return Vec::new();
+        }
         // A `safe_fixtable/2` fix may be held by ANY process, not just the
         // owner, and OTP clears a process's fixes when it dies. This hook fires
         // on every process exit, so drop the exiting pid's fixes from every
@@ -485,7 +525,7 @@ impl EtsRegistry {
         let owned_ids: Vec<TableId> = self
             .tables
             .iter()
-            .filter(|(_, arc)| &*arc.owner.read().unwrap() == owner)
+            .filter(|(_, arc)| arc.owner.read().unwrap().eq(owner))
             .map(|(id, _)| *id)
             .collect();
 
@@ -538,8 +578,8 @@ impl EtsRegistry {
     pub fn give_away(
         &self,
         tid: &Term,
-        caller: &ErlPid,
-        new_owner: ErlPid,
+        caller: &DreamPid,
+        new_owner: DreamPid,
         gift_data: Term,
     ) -> Result<Term, EtsError> {
         self.give_away_with_transfer(tid, caller, new_owner, gift_data)
@@ -566,10 +606,12 @@ impl EtsRegistry {
     pub fn give_away_with_transfer(
         &self,
         tid: &Term,
-        caller: &ErlPid,
-        new_owner: ErlPid,
+        caller: &DreamPid,
+        new_owner: DreamPid,
         gift_data: Term,
-    ) -> Result<(ErlPid, Term), EtsError> {
+    ) -> Result<(DreamPid, Term), EtsError> {
+        let caller = self.local_pid(caller)?;
+        let new_owner = self.local_pid(&new_owner)?;
         let arc = self.resolve(tid)?;
         let id = {
             // Take the owner write lock once and do both the not-owner /
@@ -579,7 +621,7 @@ impl EtsRegistry {
             // OTP `ets_give_away_3` order: first reject a non-owner caller with
             // cause `not_owner` (`EXI_NOT_OWNER`), then reject giving the table
             // to its current owner with cause `owner` (`EXI_OWNER`).
-            if *owner != *caller {
+            if *owner != caller {
                 return Err(EtsError::NotOwner);
             }
             if *owner == new_owner {
@@ -590,7 +632,7 @@ impl EtsRegistry {
         };
         // Embed the reference tid (N5) the table was minted with.
         let tid_term = self.tid_term_for(id).unwrap_or_else(|| id.to_term());
-        let msg = ets_transfer_msg(tid_term, caller.clone(), gift_data);
+        let msg = ets_transfer_msg(tid_term, caller, gift_data);
         Ok((new_owner, msg))
     }
 
@@ -679,7 +721,7 @@ impl EtsRegistry {
     /// `objects` may be a single tuple or a list of tuples.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_insert_2`.
-    pub fn insert(&self, tid: &Term, caller: &ErlPid, objects: Term) -> Result<(), EtsError> {
+    pub fn insert(&self, tid: &Term, caller: &DreamPid, objects: Term) -> Result<(), EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
@@ -705,7 +747,12 @@ impl EtsRegistry {
     /// atomically").
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_insert_new_2`.
-    pub fn insert_new(&self, tid: &Term, caller: &ErlPid, objects: Term) -> Result<bool, EtsError> {
+    pub fn insert_new(
+        &self,
+        tid: &Term,
+        caller: &DreamPid,
+        objects: Term,
+    ) -> Result<bool, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
@@ -728,7 +775,7 @@ impl EtsRegistry {
     /// Returns a BEAM list of objects.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_lookup_2`.
-    pub fn lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -746,7 +793,7 @@ impl EtsRegistry {
     pub fn lookup_element(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         key: Term,
         pos: usize,
     ) -> Result<Term, EtsError> {
@@ -763,7 +810,7 @@ impl EtsRegistry {
     /// Return the atom `true` or `false` for key membership.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_member_2`.
-    pub fn member(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn member(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -781,7 +828,7 @@ impl EtsRegistry {
     /// Returns atom `true`.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_2`.
-    pub fn delete_key(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn delete_key(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
@@ -798,7 +845,12 @@ impl EtsRegistry {
     /// Returns atom `true`.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_object_2`.
-    pub fn delete_object(&self, tid: &Term, caller: &ErlPid, obj: Term) -> Result<Term, EtsError> {
+    pub fn delete_object(
+        &self,
+        tid: &Term,
+        caller: &DreamPid,
+        obj: Term,
+    ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
@@ -813,7 +865,7 @@ impl EtsRegistry {
     /// Return the first key or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_first_1`.
-    pub fn first(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn first(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -823,7 +875,7 @@ impl EtsRegistry {
     /// Return the next key after `key`, or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_next_2`.
-    pub fn next(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn next(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -833,7 +885,7 @@ impl EtsRegistry {
     /// Return the last key or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_last_1`.
-    pub fn last(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn last(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -843,7 +895,7 @@ impl EtsRegistry {
     /// Return the previous key before `key`, or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_prev_2`.
-    pub fn prev(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn prev(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -871,7 +923,7 @@ impl EtsRegistry {
     /// Return `{Key, [Object]}` for the first key, or `'$end_of_table'`.
     ///
     /// OTP source: `ets.erl::first_lookup/1`.
-    pub fn first_lookup(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn first_lookup(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -881,7 +933,7 @@ impl EtsRegistry {
     /// Return `{Key, [Object]}` for the last key, or `'$end_of_table'`.
     ///
     /// OTP source: `ets.erl::last_lookup/1`.
-    pub fn last_lookup(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn last_lookup(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -896,7 +948,7 @@ impl EtsRegistry {
     /// ordered tables).
     ///
     /// OTP source: `ets.erl::next_lookup/2`.
-    pub fn next_lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn next_lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -907,7 +959,7 @@ impl EtsRegistry {
     /// `'$end_of_table'`.
     ///
     /// OTP source: `ets.erl::prev_lookup/2`.
-    pub fn prev_lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn prev_lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -927,7 +979,7 @@ impl EtsRegistry {
     ///
     /// OTP source: `ets.erl::delete_all_objects/1` (line 387) -> the
     /// `ets:internal_delete_all/2` BIF -> `erl_db.c::ets_internal_delete_all_2`.
-    pub fn delete_all_objects(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn delete_all_objects(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
@@ -942,7 +994,7 @@ impl EtsRegistry {
     /// Return all objects as a BEAM list.
     ///
     /// OTP source: `erl_db.c::ets_tab2list_1`.
-    pub fn tab2list(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn tab2list(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -965,7 +1017,7 @@ impl EtsRegistry {
     pub fn tab2file_meta(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
     ) -> Result<(Tab2FileMeta, Vec<Term>), EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -997,7 +1049,7 @@ impl EtsRegistry {
     /// Return a keyword list of table info.
     ///
     /// OTP source: `erl_db.c::ets_info_1`.
-    pub fn info_all(&self, tid: &Term, _caller: &ErlPid) -> Result<Term, EtsError> {
+    pub fn info_all(&self, tid: &Term, _caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         let items = t.info_items();
@@ -1020,7 +1072,7 @@ impl EtsRegistry {
     ///
     /// Verified on OTP 29.0.1:
     ///   T = ets:new(t,[]), catch ets:info(T, no_such_key) -> {'EXIT',{badarg,...}}
-    pub fn info_item(&self, tid: &Term, _caller: &ErlPid, key: &str) -> Result<Term, EtsError> {
+    pub fn info_item(&self, tid: &Term, _caller: &DreamPid, key: &str) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.info_item(key).ok_or(EtsError::BadArg)
@@ -1038,12 +1090,17 @@ impl EtsRegistry {
     ///
     /// OTP source: `erl_db.c::ets_select_2`; per-backend
     /// `db_select_hash` / `db_select_tree`.
-    pub fn select(&self, tid: &Term, caller: &ErlPid, spec_term: &Term) -> Result<Term, EtsError> {
+    pub fn select(
+        &self,
+        tid: &Term,
+        caller: &DreamPid,
+        spec_term: &Term,
+    ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths, narrowest first (all behavior-identical -- each
         // yields a SUPERSET of matching candidates that the spec then filters):
         //   1. ordered_set key RANGE: guards bound the key var -> BTree range
@@ -1095,7 +1152,7 @@ impl EtsRegistry {
     pub fn select3(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         spec_term: &Term,
         limit: i64,
     ) -> Result<Term, EtsError> {
@@ -1109,7 +1166,7 @@ impl EtsRegistry {
         if limit < 1 {
             return Err(EtsError::BadArg);
         }
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths, narrowest first (identical to `select/2`): the
         // candidate set is a superset the spec re-filters, and both keyed paths
         // preserve the ascending key order `batch_results` paginates over
@@ -1179,14 +1236,14 @@ impl EtsRegistry {
     pub fn select_reverse(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let is_ordered = t.options.table_type.is_ordered();
         // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
         // then full scan. range_objects yields ascending order; the
@@ -1234,7 +1291,7 @@ impl EtsRegistry {
     pub fn select_reverse3(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         spec_term: &Term,
         limit: i64,
     ) -> Result<Term, EtsError> {
@@ -1249,7 +1306,7 @@ impl EtsRegistry {
         let t = &*arc;
         t.check_read(caller)?;
         let is_ordered = t.options.table_type.is_ordered();
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths, narrowest first (identical to `select/2`). The
         // candidate set is a superset the spec re-filters; range_objects yields
         // ascending key order, which the `is_ordered` reverse below turns into
@@ -1322,7 +1379,7 @@ impl EtsRegistry {
     ///   key order; `slot == NITEMS` -> `am_EOT`; else badarg.
     ///
     /// OTP doc: `lib/stdlib/src/ets.erl:2027-2054`.
-    pub fn slot(&self, tid: &Term, caller: &ErlPid, slot_term: &Term) -> Result<Term, EtsError> {
+    pub fn slot(&self, tid: &Term, caller: &DreamPid, slot_term: &Term) -> Result<Term, EtsError> {
         // OTP: non-integer or negative slot raises badarg immediately.
         let slot_idx = match slot_term.view() {
             ReprView::Int(n) if n >= 0 => n as u64,
@@ -1350,14 +1407,14 @@ impl EtsRegistry {
     pub fn select_delete(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let deleted = t.select_delete(&ms, &env);
         Ok(Term::int(deleted))
     }
@@ -1374,7 +1431,7 @@ impl EtsRegistry {
     pub fn match_delete(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         pattern: &Term,
     ) -> Result<Term, EtsError> {
         // match_delete(Tab, Pattern) == select_delete(Tab, [{Pattern,[],[true]}]).
@@ -1383,7 +1440,7 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let _ = t.match_delete(&ms, &env);
         Ok(atom_term("true"))
     }
@@ -1401,7 +1458,7 @@ impl EtsRegistry {
     pub fn match_pattern(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         pattern: &Term,
     ) -> Result<Term, EtsError> {
         // Build a match spec: [{pattern, [], '$$'}]
@@ -1422,7 +1479,7 @@ impl EtsRegistry {
     pub fn match_object(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         pattern: &Term,
     ) -> Result<Term, EtsError> {
         // Build a match spec: [{pattern, [], '$_'}]
@@ -1451,7 +1508,7 @@ impl EtsRegistry {
     pub fn match3(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         pattern: &Term,
         limit: i64,
     ) -> Result<Term, EtsError> {
@@ -1488,7 +1545,7 @@ impl EtsRegistry {
     pub fn match_object3(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         pattern: &Term,
         limit: i64,
     ) -> Result<Term, EtsError> {
@@ -1523,7 +1580,7 @@ impl EtsRegistry {
     pub fn lookup_element_default(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         key: Term,
         pos: usize,
         default: Term,
@@ -1563,7 +1620,7 @@ impl EtsRegistry {
     pub fn update_element(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         key: Term,
         pos_val: &Term,
     ) -> Result<Term, EtsError> {
@@ -1594,7 +1651,7 @@ impl EtsRegistry {
     pub fn update_element_default(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         key: Term,
         pos_val: &Term,
         default: Term,
@@ -1640,7 +1697,7 @@ impl EtsRegistry {
     pub fn update_counter(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         key: Term,
         upop: &Term,
         default_obj: Option<Term>,
@@ -1714,7 +1771,7 @@ impl EtsRegistry {
         proc: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         fun_term: &Term,
         initial_acc: Term,
     ) -> Result<NativeOutcome, EtsError> {
@@ -1741,7 +1798,7 @@ impl EtsRegistry {
         proc: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         fun_term: &Term,
         initial_acc: Term,
     ) -> Result<NativeOutcome, EtsError> {
@@ -1762,7 +1819,7 @@ impl EtsRegistry {
     /// owned `Vec<Term>` and releases the table borrow. Separated from the
     /// fold loop so the caller can drop the `&EtsRegistry` borrow before
     /// invoking the fold fun (which may re-enter and touch ETS again).
-    pub fn snapshot_foldl(&self, tid: &Term, caller: &ErlPid) -> Result<Vec<Term>, EtsError> {
+    pub fn snapshot_foldl(&self, tid: &Term, caller: &DreamPid) -> Result<Vec<Term>, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -1772,7 +1829,7 @@ impl EtsRegistry {
     /// Snapshot the table's objects in `foldr` (reverse) iteration order.
     ///
     /// See [`EtsRegistry::snapshot_foldl`].
-    pub fn snapshot_foldr(&self, tid: &Term, caller: &ErlPid) -> Result<Vec<Term>, EtsError> {
+    pub fn snapshot_foldr(&self, tid: &Term, caller: &DreamPid) -> Result<Vec<Term>, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
@@ -1802,14 +1859,14 @@ impl EtsRegistry {
     pub fn select_count(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
         // then full scan -- count over the narrowed candidate set.
         let candidates = match ms
@@ -1864,7 +1921,7 @@ impl EtsRegistry {
     pub fn select_replace(
         &self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
@@ -1883,7 +1940,7 @@ impl EtsRegistry {
             return Err(EtsError::BadArg);
         }
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let replaced = t.select_replace(&ms, &env, keypos)?;
         Ok(Term::int(replaced))
     }
@@ -1912,16 +1969,17 @@ impl EtsRegistry {
     pub fn rename(
         &mut self,
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         new_name: Term,
     ) -> Result<Term, EtsError> {
+        let caller = self.local_pid(caller)?;
         // OTP: non-atom NewName -> badarg regardless of table validity.
         let new_name_str = atom_name_str(&new_name).ok_or(EtsError::BadArg)?;
 
         let arc = self.resolve(tid)?;
 
         // Only the owner may rename (write access required).
-        if &*arc.owner.read().unwrap() != caller {
+        if *arc.owner.read().unwrap() != caller {
             return Err(EtsError::AccessDenied);
         }
 
@@ -1982,7 +2040,7 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_take_2` (line 1355);
     /// per-backend `db_take` in `erl_db_hash.c` / `erl_db_tree.c`.
-    pub fn take(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+    pub fn take(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
@@ -2009,11 +2067,17 @@ impl EtsRegistry {
     /// `Fix` must be the atom `true` or `false`; any other value raises
     /// `error:badarg` matching OTP (`ets_safe_fixtable_2` line 1162:
     /// `BIF_ERROR(BIF_P, BADARG)` on the non-boolean branch).
-    pub fn safe_fixtable(&self, tid: &Term, caller: &ErlPid, fix: &Term) -> Result<Term, EtsError> {
+    pub fn safe_fixtable(
+        &self,
+        tid: &Term,
+        caller: &DreamPid,
+        fix: &Term,
+    ) -> Result<Term, EtsError> {
+        let caller = self.local_pid(caller)?;
         // Validate: table must exist and be accessible.
         let arc = self.resolve(tid)?;
         let t = &*arc;
-        t.check_read(caller)?;
+        t.check_read(&caller)?;
 
         // Validate: Fix must be true or false.
         let do_fix = match atom_name_str(fix).as_deref() {
@@ -2029,9 +2093,9 @@ impl EtsRegistry {
         // is tracked here to keep the introspection contract OTP-identical.
         let mut fixation = t.fixation.lock().unwrap();
         if do_fix {
-            fixation.fix(caller);
+            fixation.fix(&caller);
         } else {
-            fixation.unfix(caller);
+            fixation.unfix(&caller);
         }
         Ok(atom_term("true"))
     }
@@ -2061,16 +2125,17 @@ impl EtsRegistry {
     pub fn setopts(
         &self, // does not modify the directory (tables/named/next_id); only per-table fields
         tid: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         opts_term: &Term,
     ) -> Result<Term, EtsError> {
+        let caller = self.local_pid(caller)?;
         let arc = self.resolve(tid)?;
         // Only the owner may call setopts. The read guard is held for the
         // whole call so a concurrent `give_away` (owner.write()) cannot
         // transfer ownership between this check and the apply below (a
         // former owner would otherwise mutate the new owner's table).
         let owner_guard = arc.owner.read().unwrap();
-        if &*owner_guard != caller {
+        if *owner_guard != caller {
             return Err(EtsError::AccessDenied);
         }
 
@@ -2093,7 +2158,7 @@ impl EtsRegistry {
         #[derive(Clone)]
         enum SetOpt {
             HeirNone,
-            HeirPid { pid: ErlPid, data: Stored },
+            HeirPid { pid: DreamPid, data: Stored },
             Protection(AccessMode),
         }
 
@@ -2115,8 +2180,11 @@ impl EtsRegistry {
                                     // `heir_data = THE_NON_VALUE` => set_heir uses
                                     // undefined when heir_data is THE_NON_VALUE).
                                     if let ReprView::Pid(p) = elems[1].view() {
+                                        if p.local_parts(&self.identity_domain).is_none() {
+                                            return Err(EtsError::BadArg);
+                                        }
                                         changes.push(SetOpt::HeirPid {
-                                            pid: p.inner().clone(),
+                                            pid: p.clone(),
                                             data: Stored::detach(&atom_term("undefined")),
                                         });
                                     }
@@ -2140,6 +2208,9 @@ impl EtsRegistry {
                     let key = atom_name_str(&elems[0]).ok_or(EtsError::BadArg)?;
                     if key == "heir" {
                         if let ReprView::Pid(p) = elems[1].view() {
+                            if p.local_parts(&self.identity_domain).is_none() {
+                                return Err(EtsError::BadArg);
+                            }
                             // Detach off-heap: the heir data is retained in the
                             // table config (independent of every process's GC) and
                             // read into the `{'ETS-TRANSFER', ...}` message on owner
@@ -2149,7 +2220,7 @@ impl EtsRegistry {
                             // UAF as the ETS object writers).
                             let data = Stored::detach(&elems[2]);
                             changes.push(SetOpt::HeirPid {
-                                pid: p.inner().clone(),
+                                pid: p.clone(),
                                 data,
                             });
                         } else {
@@ -2212,10 +2283,10 @@ impl EtsRegistry {
         // Validate: attempt to compile; reject malformed specs with badarg.
         compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
         // Mint an opaque reference handle and remember its source spec.
-        let er = mint_local_ref();
+        let er = mint_local_ref(&self.identity_domain);
         self.compiled_ms
             .insert(er.clone(), dreamvm_term::OffHeapTerm::detach(spec_term));
-        Ok(Term::reference(DreamRef::new(er)))
+        Ok(Term::reference(er))
     }
 
     // -----------------------------------------------------------------------
@@ -2252,7 +2323,8 @@ impl EtsRegistry {
         let ReprView::Ref(r) = term.view() else {
             return None;
         };
-        self.compiled_ms.get(r.inner()).map(|term| term.as_term())
+        r.local_parts(&self.identity_domain)?;
+        self.compiled_ms.get(r).map(|term| term.as_term())
     }
 
     // -----------------------------------------------------------------------
@@ -2276,7 +2348,7 @@ impl EtsRegistry {
     pub fn match_spec_run(
         &self,
         list_term: &Term,
-        caller: &ErlPid,
+        caller: &DreamPid,
         compiled_ms: &Term,
     ) -> Result<Term, EtsError> {
         let spec_source = self
@@ -2284,7 +2356,7 @@ impl EtsRegistry {
             .ok_or(EtsError::BadArg)?;
         let ms = compile_match_spec(spec_source).map_err(|_| EtsError::BadArg)?;
         let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
-        let env = MatchEnv::for_caller(pid_term(caller.clone()));
+        let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         let results: Vec<Term> = items
             .iter()
             .filter_map(|item| ms.run_with_env(item, &env))
@@ -2357,14 +2429,10 @@ impl EtsRegistry {
     ///
     /// The hook is passed to the process scheduler and called when `owner`
     /// exits.
-    pub fn make_owner_exit_hook(&self, owner: ErlPid) -> EtsOwnerExitHook {
-        EtsOwnerExitHook { owner }
-    }
-}
-
-impl Default for EtsRegistry {
-    fn default() -> Self {
-        Self::new()
+    pub fn make_owner_exit_hook(&self, owner: DreamPid) -> Result<EtsOwnerExitHook, EtsError> {
+        Ok(EtsOwnerExitHook {
+            owner: self.local_pid(&owner)?,
+        })
     }
 }
 
@@ -2537,7 +2605,7 @@ fn atom_name_str(t: &Term) -> Option<String> {
 ///
 /// OTP source: `erl_db.c::send_ets_transfer` -- builds a 4-tuple message
 /// and sends it to the heir process.
-fn ets_transfer_msg(tid_term: Term, from: ErlPid, data: Term) -> Term {
+fn ets_transfer_msg(tid_term: Term, from: DreamPid, data: Term) -> Term {
     let tag = atom_term("ETS-TRANSFER");
     let from_term = pid_term(from);
     Term::tuple(vec![tag, tid_term, from_term, data])
@@ -3077,7 +3145,7 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                         // dangle after the creating process GCs.
                         let data = Stored::detach(&elems[2]);
                         opts.heir = HeirConfig::Pid {
-                            pid: p.inner().clone(),
+                            pid: p.clone(),
                             data,
                         };
                     } else {
@@ -3185,9 +3253,23 @@ mod tests {
     use super::*;
     use dreamvm_term::ReprView;
 
-    fn make_pid(id: u32) -> ErlPid {
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        ErlPid::new(node, id, 0, 0)
+    fn test_domain() -> &'static VmIdentityDomain {
+        static DOMAIN: std::sync::OnceLock<VmIdentityDomain> = std::sync::OnceLock::new();
+        DOMAIN.get_or_init(VmIdentityDomain::new)
+    }
+
+    fn new_registry() -> EtsRegistry {
+        EtsRegistry::new(test_domain().clone())
+    }
+
+    fn make_pid(id: u32) -> DreamPid {
+        test_domain().mint_pid(id, 0).expect("test pid")
+    }
+
+    fn authority_registry(owner_id: u32) -> (EtsRegistry, DreamPid) {
+        let domain = VmIdentityDomain::new();
+        let owner = domain.mint_pid(owner_id, 0).expect("test owner");
+        (EtsRegistry::new(domain), owner)
     }
 
     fn atom(s: &str) -> Term {
@@ -3217,7 +3299,7 @@ mod tests {
 
     #[test]
     fn new_table_assigns_increasing_ids() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id1 = reg
             .new_table(atom("t1"), default_opts(), owner.clone())
@@ -3228,7 +3310,7 @@ mod tests {
 
     #[test]
     fn get_by_id_returns_table() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg.new_table(atom("t"), default_opts(), owner).unwrap();
         assert!(reg.get_by_id(id).is_some());
@@ -3236,13 +3318,13 @@ mod tests {
 
     #[test]
     fn get_by_id_missing_returns_none() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         assert!(reg.get_by_id(TableId(999)).is_none());
     }
 
     #[test]
     fn named_table_can_be_looked_up_by_name() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.named_table = true;
@@ -3252,7 +3334,7 @@ mod tests {
 
     #[test]
     fn named_table_conflict_returns_error() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.named_table = true;
@@ -3262,13 +3344,96 @@ mod tests {
         assert_eq!(result, Err(EtsError::AlreadyExists));
     }
 
+    #[test]
+    fn equal_looking_external_tid_cannot_resolve_local_table() {
+        let (mut reg, owner) = authority_registry(1);
+        let id = reg.new_table(atom("t"), default_opts(), owner).unwrap();
+        let tid = reg.tid_term_for(id).unwrap();
+        let ReprView::Ref(reference) = tid.view() else {
+            panic!("ETS tid must be a reference");
+        };
+        let external = Term::reference(DreamRef::external(reference.to_erly()));
+
+        assert!(matches!(reg.resolve(&external), Err(EtsError::NoSuchTable)));
+        assert!(reg.resolve(&tid).is_ok());
+    }
+
+    #[test]
+    fn equal_looking_foreign_domain_tid_cannot_resolve_local_table() {
+        let (mut reg, owner) = authority_registry(1);
+        let id = reg.new_table(atom("t"), default_opts(), owner).unwrap();
+        let tid = reg.tid_term_for(id).unwrap();
+        let ReprView::Ref(reference) = tid.view() else {
+            panic!("ETS tid must be a reference");
+        };
+        let foreign_domain = VmIdentityDomain::new();
+        let words = reference.ids();
+        let foreign = Term::reference(
+            foreign_domain
+                .mint_ref([words[0], words[1], words[2]])
+                .expect("ordinary ETS reference words"),
+        );
+
+        assert!(matches!(reg.resolve(&foreign), Err(EtsError::NoSuchTable)));
+        assert!(reg.resolve(&tid).is_ok());
+    }
+
+    #[test]
+    fn equal_looking_external_heir_cannot_receive_table_authority() {
+        let (mut reg, owner) = authority_registry(1);
+        let local_heir = reg.identity_domain().mint_pid(2, 0).expect("local heir");
+        let mut opts = default_opts();
+        opts.heir = HeirConfig::Pid {
+            pid: DreamPid::external(local_heir.to_erly()),
+            data: Stored::detach(&atom("gift")),
+        };
+
+        assert_eq!(reg.new_table(atom("t"), opts, owner), Err(EtsError::BadArg));
+    }
+
+    #[test]
+    fn same_visible_foreign_and_external_callers_cannot_access_public_table() {
+        let (mut reg, owner) = authority_registry(1);
+        let opts = TableOptions {
+            access: AccessMode::Public,
+            ..default_opts()
+        };
+        let id = reg
+            .new_table(atom("public_table"), opts, owner.clone())
+            .expect("local owner creates table");
+        let tid = reg.tid_term_for(id).expect("table tid");
+        let foreign_domain = VmIdentityDomain::new();
+        let foreign = foreign_domain
+            .mint_pid(owner.id(), owner.serial())
+            .expect("same-number foreign caller");
+        let external = DreamPid::external(owner.to_erly());
+
+        assert_eq!(
+            reg.lookup(&tid, &foreign, int(1)),
+            Err(EtsError::AccessDenied)
+        );
+        assert_eq!(
+            reg.lookup(&tid, &external, int(1)),
+            Err(EtsError::AccessDenied)
+        );
+        assert_eq!(
+            reg.insert(&tid, &foreign, Term::tuple(vec![int(1), int(2)])),
+            Err(EtsError::AccessDenied)
+        );
+        assert_eq!(
+            reg.insert(&tid, &external, Term::tuple(vec![int(1), int(2)])),
+            Err(EtsError::AccessDenied)
+        );
+        assert!(reg.lookup(&tid, &owner, int(1)).is_ok());
+    }
+
     // -----------------------------------------------------------------------
     // delete_table
     // -----------------------------------------------------------------------
 
     #[test]
     fn delete_table_removes_it_from_registry() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg.new_table(atom("t"), default_opts(), owner).unwrap();
         reg.delete_table(id).unwrap();
@@ -3277,7 +3442,7 @@ mod tests {
 
     #[test]
     fn delete_nonexistent_table_returns_error() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let result = reg.delete_table(TableId(999));
         assert_eq!(result, Err(EtsError::NoSuchTable));
     }
@@ -3289,7 +3454,7 @@ mod tests {
     #[test]
     fn delete_by_owner_destroys_table_and_returns_true() {
         // OTP: ets:delete(T) returns true; table is gone after.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3308,7 +3473,7 @@ mod tests {
         // caller and frees it. This is the mnesia transient-index path
         // (`mnesia_index:delete_transient_index/3` runs in the dumper,
         // not the index owner).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let mut opts = default_opts();
@@ -3326,7 +3491,7 @@ mod tests {
         // OTP 29.0.1: a `protected` (or `private`) table lacks DB_PUBLIC, so
         // a non-owner `ets:delete/1` raises badarg (EXI_ACCESS). The owner
         // may still destroy it.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let mut opts = default_opts();
@@ -3346,7 +3511,7 @@ mod tests {
     fn delete_private_table_by_non_owner_returns_access_denied() {
         // OTP 29.0.1: `private` tables also lack DB_PUBLIC -> non-owner
         // delete is badarg.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let mut opts = default_opts();
@@ -3361,7 +3526,7 @@ mod tests {
     #[test]
     fn delete_no_such_table_returns_no_such_table() {
         // OTP: ets:delete on a non-existent Tid raises badarg.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let bad_tid = Term::int(9999);
         let result = reg.delete(&bad_tid, &owner);
@@ -3371,7 +3536,7 @@ mod tests {
     #[test]
     fn delete_removes_named_table_from_name_index() {
         // Named tables must also be removed from the name index.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.named_table = true;
@@ -3387,7 +3552,7 @@ mod tests {
 
     #[test]
     fn insert_and_lookup_roundtrip() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3414,7 +3579,7 @@ mod tests {
     // committed rows.
     #[test]
     fn named_protected_table_lookup_select_tab2list_match_all_see_the_row() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let reader = make_pid(2); // a NON-owner reader
         let mut opts = default_opts();
@@ -3486,7 +3651,7 @@ mod tests {
     // WITHOUT a GC: under sharing the captured read mutates with the table.
     #[test]
     fn ets_reads_are_independent_copies_not_shares_of_table_storage() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3544,7 +3709,7 @@ mod tests {
 
     #[test]
     fn member_returns_true_after_insert() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3558,7 +3723,7 @@ mod tests {
 
     #[test]
     fn member_returns_false_for_missing_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3574,7 +3739,7 @@ mod tests {
 
     #[test]
     fn delete_key_removes_entry() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3589,7 +3754,7 @@ mod tests {
 
     #[test]
     fn delete_object_removes_specific_entry() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = TableType::Bag;
@@ -3611,7 +3776,7 @@ mod tests {
 
     #[test]
     fn first_on_ordered_set_returns_smallest_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = TableType::OrderedSet;
@@ -3629,7 +3794,7 @@ mod tests {
 
     #[test]
     fn first_on_empty_returns_end_of_table() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3654,7 +3819,7 @@ mod tests {
     //     insert still works (table survives)
     // -----------------------------------------------------------------------
 
-    fn ordered_set_table(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
+    fn ordered_set_table(reg: &mut EtsRegistry, owner: &DreamPid) -> Term {
         let mut opts = default_opts();
         opts.table_type = TableType::OrderedSet;
         let id = reg.new_table(atom("os"), opts, owner.clone()).unwrap();
@@ -3663,7 +3828,7 @@ mod tests {
 
     #[test]
     fn first_lookup_returns_key_and_object_list_ordered_set() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         reg.insert(&tid, &owner, tuple(vec![atom("b"), int(2)]))
@@ -3700,7 +3865,7 @@ mod tests {
 
     #[test]
     fn last_lookup_and_prev_lookup_reverse_walk_ordered_set() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
@@ -3735,7 +3900,7 @@ mod tests {
 
     #[test]
     fn first_lookup_on_empty_returns_end_of_table() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         assert_eq!(
@@ -3750,7 +3915,7 @@ mod tests {
 
     #[test]
     fn first_lookup_on_set_returns_key_and_single_object_list() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         // default_opts() is a `set` table.
         let id = reg
@@ -3773,7 +3938,7 @@ mod tests {
 
     #[test]
     fn first_lookup_on_bag_returns_all_objects_for_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = TableType::Bag;
@@ -3800,7 +3965,7 @@ mod tests {
 
     #[test]
     fn first_lookup_missing_table_is_badarg() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         let owner = make_pid(1);
         let bogus = TableId(999).to_term();
         assert!(reg.first_lookup(&bogus, &owner).is_err());
@@ -3811,7 +3976,7 @@ mod tests {
 
     #[test]
     fn delete_all_objects_clears_table_but_keeps_it() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         for (k, v) in [("a", 1), ("b", 2), ("c", 3)] {
@@ -3847,7 +4012,7 @@ mod tests {
 
     #[test]
     fn delete_all_objects_missing_table_is_badarg() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         let owner = make_pid(1);
         let bogus = TableId(999).to_term();
         assert!(reg.delete_all_objects(&bogus, &owner).is_err());
@@ -3859,7 +4024,7 @@ mod tests {
 
     #[test]
     fn tab2list_returns_all_inserted_objects() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3880,7 +4045,7 @@ mod tests {
 
     #[test]
     fn select_with_match_all_returns_all_objects() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -3901,7 +4066,7 @@ mod tests {
 
     #[test]
     fn select_with_key_guard_filters_correctly() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4014,7 +4179,7 @@ mod tests {
     /// On an ordered_set, a range select returns exactly the in-range matches.
     #[test]
     fn select_key_range_ordered_set() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), ordered_opts(), owner.clone())
@@ -4056,7 +4221,7 @@ mod tests {
     /// (range_objects returns None) and still returns the correct rows.
     #[test]
     fn select_key_range_hash_table_falls_back() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4083,7 +4248,7 @@ mod tests {
     /// only the work done to reach it. Drains every page and compares.
     #[test]
     fn select3_keyed_fast_path_matches_full_scan() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), ordered_opts(), owner.clone())
@@ -4145,7 +4310,7 @@ mod tests {
     /// key replaces nothing.
     #[test]
     fn select_replace_bound_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4190,7 +4355,7 @@ mod tests {
     /// scan -- and an absent key returns the empty list.
     #[test]
     fn select_bound_key_set_matches_full_scan() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4221,7 +4386,7 @@ mod tests {
     /// bucket is the complete candidate set).
     #[test]
     fn select_bound_key_bag_returns_all_for_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = TableType::Bag;
@@ -4249,7 +4414,7 @@ mod tests {
     /// only narrows the candidate SET, it does not skip the guard/body.
     #[test]
     fn select_bound_key_guard_still_applies() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4274,7 +4439,7 @@ mod tests {
     /// matching bucket.
     #[test]
     fn select_count_bound_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4298,7 +4463,7 @@ mod tests {
     /// a set yields exactly that object.
     #[test]
     fn select_reverse_bound_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4321,7 +4486,7 @@ mod tests {
     /// matching bucket, leaves other keys intact, and prunes the emptied key.
     #[test]
     fn select_delete_bound_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4364,7 +4529,7 @@ mod tests {
     /// `select`, so a literal-key pattern rides the bound-key fast path.
     #[test]
     fn match_object_bound_key_via_select() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4388,7 +4553,7 @@ mod tests {
 
     #[test]
     fn give_away_transfers_ownership() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let new_owner = make_pid(2);
         let id = reg
@@ -4411,7 +4576,7 @@ mod tests {
 
     #[test]
     fn give_away_by_non_owner_returns_not_owner() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let id = reg
@@ -4430,7 +4595,7 @@ mod tests {
 
     #[test]
     fn handle_owner_exit_destroys_table_when_no_heir() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4446,12 +4611,12 @@ mod tests {
 
     #[test]
     fn handle_owner_exit_transfers_to_heir() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let heir_pid = make_pid(2);
         let mut opts = default_opts();
         opts.heir = HeirConfig::Pid {
-            pid: heir_pid.clone(),
+            pid: reg.local_pid(&heir_pid).unwrap(),
             data: Stored::detach(&atom("my_data")),
         };
         let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
@@ -4499,7 +4664,7 @@ mod tests {
 
     #[test]
     fn lookup_element_via_registry() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4519,7 +4684,7 @@ mod tests {
     fn lookup_element_default_returns_default_on_missing_key() {
         // OTP: ets:lookup_element/4 returns Default when Key is absent.
         // Source: erts/emulator/beam/erl_db.c::ets_lookup_element_4 (line 2972).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4534,7 +4699,7 @@ mod tests {
     #[test]
     fn lookup_element_default_returns_element_when_key_found() {
         // OTP: when key exists, lookup_element/4 returns the element like /3.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4553,7 +4718,7 @@ mod tests {
         // OTP: ets:lookup_element/4 raises badarg when Pos > tuple_size(Obj).
         // Source: erts/emulator/beam/erl_db.c::ets_lookup_element_4; the
         // out-of-range case still raises badarg (different from missing-key).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4574,7 +4739,7 @@ mod tests {
         // OTP: ets:update_element(T, Key, {Pos, Value}) atomically updates
         // the element at Pos in the stored tuple. Returns true.
         // Source: erts/emulator/beam/erl_db.c::ets_update_element_3 (line 1464).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4595,7 +4760,7 @@ mod tests {
     fn update_element_list_of_updates_applied_atomically() {
         // OTP: [{Pos,Val}, ...] form applies all updates in one operation.
         // Source: erl_db.c::do_update_element two-pass loop (lines ~1420-1450).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4618,7 +4783,7 @@ mod tests {
     fn update_element_missing_key_returns_false() {
         // OTP: ets:update_element/3 returns false when key not found.
         // Source: erl_db.c::do_update_element DB_ERROR_BADKEY -> BIF_RET(am_false).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4633,7 +4798,7 @@ mod tests {
     fn update_element_keypos_raises_keypos() {
         // OTP: updating the key position is not allowed -> cause `keypos`.
         // Source: erl_db.c::do_update_element "position == keypos" check (line ~1415).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4651,7 +4816,7 @@ mod tests {
     fn update_element_bag_table_raises_badarg() {
         // OTP: update_element is not supported for bag/duplicate_bag tables.
         // Source: erl_db.c::do_update_element "!(DB_SET | DB_ORDERED_SET)" check.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = TableType::Bag;
@@ -4670,7 +4835,7 @@ mod tests {
     fn update_counter_plain_incr_increments_keypos_plus_one_field() {
         // OTP: ets:update_counter(T, Key, Incr) increments field at keypos+1.
         // Source: erl_db.c::do_update_counter plain integer branch (line ~1526).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4692,7 +4857,7 @@ mod tests {
     fn update_counter_tuple_op_increments_specified_field() {
         // OTP: ets:update_counter(T, Key, {Pos, Incr}).
         // Source: erl_db.c::do_update_counter tuple-op branch.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4709,7 +4874,7 @@ mod tests {
     fn update_counter_warp_op_wraps_when_threshold_exceeded() {
         // OTP: ets:update_counter(T, Key, {Pos, Incr, Threshold, WarpTo}).
         // Source: erl_db.c::do_update_counter threshold/warp logic (line ~1630).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4739,7 +4904,7 @@ mod tests {
     /// Run `ets:update_counter(T, key, Op)` against a freshly-created `set`
     /// table seeded with `seed` (a tuple object), returning the BIF result.
     fn run_update_counter(seed: Term, key: Term, op: Term) -> Result<Term, EtsError> {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4866,7 +5031,7 @@ mod tests {
     //   ets:update_counter(T,k,{2,10},{other,0}) -> 10, table holds {k,10}.
     #[test]
     fn update_counter_default_object_key_is_overridden_by_lookup_key() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4895,7 +5060,7 @@ mod tests {
     fn update_counter_list_of_ops_returns_list() {
         // OTP: when a list of ops is supplied, returns a list of new values.
         // Source: erl_db.c::do_update_counter ret_list_prevp branch.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4919,7 +5084,7 @@ mod tests {
         // OTP: ets:update_counter/3 raises badarg with cause `badkey` when the
         // key is not found.
         // Source: erl_db.c::do_update_counter `EXI_BAD_KEY` on missing key.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4933,7 +5098,7 @@ mod tests {
     fn update_counter_with_default_inserts_on_missing_key() {
         // OTP: ets:update_counter/4 inserts default if key absent, then increments.
         // Source: ets_update_counter_4 (line 1715).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -4995,7 +5160,7 @@ mod tests {
     fn foldl_sums_all_values() {
         // OTP: ets:foldl(Fun, Acc0, Tab) folds left over table objects.
         // Source: lib/stdlib/src/ets.erl::foldl/3 (line 2487).
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -5052,7 +5217,7 @@ mod tests {
             }
         }
 
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -5083,7 +5248,7 @@ mod tests {
     #[test]
     fn foldl_empty_table_returns_initial_acc() {
         // OTP: ets:foldl on an empty table returns Acc0.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("t"), default_opts(), owner.clone())
@@ -5107,7 +5272,7 @@ mod tests {
         // Source: lib/stdlib/src/ets.erl::foldr/3 (line 2529).
         // For a sum the order does not affect the result; we verify the call
         // count and final accumulator.
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = TableType::OrderedSet;
@@ -5155,7 +5320,7 @@ mod tests {
             }
         }
 
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = TableType::OrderedSet;
@@ -5184,7 +5349,7 @@ mod tests {
     /// `erts_no_of_ets_tables >= db_max_tabs`.
     #[test]
     fn new_table_enforces_max_tables_limit() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         // Use a deliberately tiny internal cap to exercise the boundary;
         // public `+e` configuration follows OTP's 8,192 minimum.
         reg.max_tables = 2;
@@ -5206,7 +5371,7 @@ mod tests {
     /// Creating one table below the limit (limit=1, create 1) must succeed.
     #[test]
     fn new_table_just_below_limit_succeeds() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         reg.max_tables = 3;
         let owner = make_pid(1);
 
@@ -5244,7 +5409,7 @@ mod tests {
     /// `set_max_tables` / `max_tables` follow OTP's 8,192 minimum.
     #[test]
     fn max_tables_default_and_setter() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         assert_eq!(
             reg.max_tables(),
             EtsRegistry::DEFAULT_MAX_TABLES,
@@ -5267,7 +5432,7 @@ mod tests {
     /// OTP source: `erl_db.c::ets_info_2` case for `am_read_concurrency`.
     #[test]
     fn read_concurrency_flag_stored_and_read_back() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let opts_term = list_term(vec![
             atom("set"),
@@ -5287,7 +5452,7 @@ mod tests {
     /// `{write_concurrency, true}` is stored and reflected by `ets:info/2`.
     #[test]
     fn write_concurrency_flag_stored_and_read_back() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let opts_term = list_term(vec![
             atom("set"),
@@ -5320,7 +5485,7 @@ mod tests {
     /// `am_false` when the table is not fixated).
     #[test]
     fn fresh_table_reports_false_for_fixed_items() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let opts = parse_table_options(&list_term(vec![atom("set")])).unwrap();
         let id = reg.new_table(atom("fix_tab"), opts, owner.clone()).unwrap();
@@ -5404,7 +5569,7 @@ mod tests {
     /// OTP 29.0.1: `ets:setopts(T, {read_concurrency, true})` raises badarg.
     #[test]
     fn setopts_read_concurrency_is_rejected() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("rc2"), default_opts(), owner.clone())
@@ -5420,7 +5585,7 @@ mod tests {
     /// `read_concurrency`. Verified live on OTP 29.0.1.
     #[test]
     fn setopts_write_concurrency_is_rejected() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("wc2"), default_opts(), owner.clone())
@@ -5440,7 +5605,7 @@ mod tests {
     /// OTP source: `erl_db.c::ets_info_2` case for `am_decentralized_counters`.
     #[test]
     fn decentralized_counters_stored_and_read_back() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let opts_term = list_term(vec![
             atom("set"),
@@ -5462,7 +5627,7 @@ mod tests {
     /// `{decentralized_counters, false}` is the default; `ets:info` returns false.
     #[test]
     fn decentralized_counters_default_is_false() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("dc_def"), default_opts(), owner.clone())
@@ -5482,7 +5647,7 @@ mod tests {
     /// `ets:setopts(T, {decentralized_counters, true})` raises badarg.
     #[test]
     fn setopts_decentralized_counters_is_rejected() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("dc_so"), default_opts(), owner.clone())
@@ -5504,7 +5669,7 @@ mod tests {
     /// `select_count/2` returns 0 for an empty table.
     #[test]
     fn select_count_empty_table_returns_zero() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("sc_empty"), default_opts(), owner.clone())
@@ -5527,7 +5692,7 @@ mod tests {
     /// `select_count/2` counts all objects when the spec matches everything.
     #[test]
     fn select_count_all_objects() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("sc_all"), default_opts(), owner.clone())
@@ -5553,7 +5718,7 @@ mod tests {
     /// `select_count/2` only counts objects whose guard passes.
     #[test]
     fn select_count_with_guard_filters() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("sc_guard"), default_opts(), owner.clone())
@@ -5586,7 +5751,7 @@ mod tests {
     /// `rename/2` on a named table returns the new name and updates the index.
     #[test]
     fn rename_named_table_returns_new_name_and_updates_index() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.named_table = true;
@@ -5622,7 +5787,7 @@ mod tests {
     /// returns `newname`.
     #[test]
     fn rename_unnamed_table_does_not_leak_into_all() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         // Unnamed table (default_opts has named_table = false).
         let id = reg
@@ -5667,7 +5832,7 @@ mod tests {
     /// the name in the index.
     #[test]
     fn rename_unnamed_table_twice_stays_unnamed() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("orig"), default_opts(), owner.clone())
@@ -5685,7 +5850,7 @@ mod tests {
     /// `rename/2` rejects a non-atom new name with badarg.
     #[test]
     fn rename_non_atom_new_name_raises_badarg() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("r_tab"), default_opts(), owner.clone())
@@ -5698,7 +5863,7 @@ mod tests {
     /// `rename/2` rejects a non-owner caller with access denied.
     #[test]
     fn rename_by_non_owner_returns_access_denied() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let id = reg
@@ -5719,7 +5884,7 @@ mod tests {
     /// `take/2` removes and returns the object; subsequent lookup is empty.
     #[test]
     fn take_removes_and_returns_object() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("take_tab"), default_opts(), owner.clone())
@@ -5741,7 +5906,7 @@ mod tests {
     /// `take/2` on a missing key returns an empty list (not an error).
     #[test]
     fn take_missing_key_returns_empty_list() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("take_empty"), default_opts(), owner.clone())
@@ -5765,7 +5930,7 @@ mod tests {
     /// `safe_fixtable/2` with `true` returns `true`.
     #[test]
     fn safe_fixtable_fix_true_returns_true() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("sft_tab"), default_opts(), owner.clone())
@@ -5781,7 +5946,7 @@ mod tests {
     /// `safe_fixtable/2` with `false` returns `true` (unfix is also a no-op).
     #[test]
     fn safe_fixtable_unfix_false_returns_true() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("sft_tab2"), default_opts(), owner.clone())
@@ -5799,7 +5964,7 @@ mod tests {
     /// OTP: `ets_safe_fixtable_2` line 1162 raises `BADARG` for non-boolean.
     #[test]
     fn safe_fixtable_non_boolean_fix_raises_badarg() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("sft_bad"), default_opts(), owner.clone())
@@ -5819,7 +5984,7 @@ mod tests {
     /// `setopts/2` can change the protection mode to `private`.
     #[test]
     fn setopts_protection_private_round_trip() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("so_prot"), default_opts(), owner.clone())
@@ -5837,7 +6002,7 @@ mod tests {
     /// `setopts/2` by a non-owner returns `AccessDenied`.
     #[test]
     fn setopts_by_non_owner_returns_access_denied() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let other = make_pid(2);
         let id = reg
@@ -5868,7 +6033,7 @@ mod tests {
     /// recognises it. OTP 29.0.1 returns a magic ref the same way.
     #[test]
     fn match_spec_compile_valid_spec_returns_reference() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let head = tuple(vec![atom("$1"), atom("_")]);
         let spec = list_term(vec![tuple(vec![
             head,
@@ -5889,7 +6054,7 @@ mod tests {
     /// `match_spec_compile/1` rejects a malformed spec with badarg.
     #[test]
     fn match_spec_compile_malformed_spec_raises_badarg() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         // A non-list is not a valid spec.
         let result = reg.match_spec_compile(&atom("not_a_list"));
         assert_eq!(result, Err(EtsError::BadArg));
@@ -5901,7 +6066,7 @@ mod tests {
     /// return the body value.
     #[test]
     fn match_spec_run_filters_and_returns_body_values() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let caller = make_pid(1);
         // Spec: [{{'$1', _}, [], ['$1']}] -- extract first element of 2-tuples.
         let head = tuple(vec![atom("$1"), atom("_")]);
@@ -5933,10 +6098,10 @@ mod tests {
 
     #[test]
     fn match_spec_run_self_guard_sees_caller_pid() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let caller = make_pid(7);
         let other = make_pid(8);
-        let caller_term = pid_term(caller.clone());
+        let caller_term = Term::pid(caller.clone());
 
         // OTP 29.0.1:
         //   P = self(),
@@ -5950,7 +6115,7 @@ mod tests {
         let body = list_term(vec![atom("$1")]);
         let spec = list_term(vec![tuple(vec![head, list_term(vec![guard]), body])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
-        let input = list_term(vec![caller_term.clone(), pid_term(other)]);
+        let input = list_term(vec![caller_term.clone(), Term::pid(other)]);
 
         let result = reg.match_spec_run(&input, &caller, &compiled).unwrap();
 
@@ -5959,7 +6124,7 @@ mod tests {
 
     #[test]
     fn match_spec_run_node_body_sees_caller_node() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let caller = make_pid(7);
 
         // OTP 29.0.1:
@@ -5980,7 +6145,7 @@ mod tests {
     /// `match_spec_run/2` on an empty list returns an empty list.
     #[test]
     fn match_spec_run_empty_list_returns_empty() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let caller = make_pid(1);
         let head = tuple(vec![atom("_")]);
         let spec = list_term(vec![tuple(vec![
@@ -6001,7 +6166,7 @@ mod tests {
     /// `match_spec_run/2` with a non-compiled-ms raises badarg.
     #[test]
     fn match_spec_run_invalid_compiled_ms_raises_badarg() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         let caller = make_pid(1);
         let result = reg.match_spec_run(&Term::nil(), &caller, &atom("not_a_compiled_ms"));
         assert_eq!(result, Err(EtsError::BadArg));
@@ -6020,7 +6185,7 @@ mod tests {
     /// A valid DREAM continuation passes through `repair_continuation` unchanged.
     #[test]
     fn repair_continuation_passes_through_valid_continuation() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("rc_tab"), default_opts(), owner.clone())
@@ -6056,7 +6221,7 @@ mod tests {
     /// `'$end_of_table'` passes through `repair_continuation` unchanged.
     #[test]
     fn repair_continuation_end_of_table_passthrough() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         let head = tuple(vec![atom("_")]);
         let spec = list_term(vec![tuple(vec![
             head,
@@ -6074,7 +6239,7 @@ mod tests {
     /// `repair_continuation/2` raises badarg for a malformed continuation.
     #[test]
     fn repair_continuation_malformed_cont_raises_badarg() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         let head = tuple(vec![atom("_")]);
         let spec = list_term(vec![tuple(vec![
             head,
@@ -6089,7 +6254,7 @@ mod tests {
     /// `repair_continuation/2` raises badarg for a malformed match-spec.
     #[test]
     fn repair_continuation_bad_ms_raises_badarg() {
-        let reg = EtsRegistry::new();
+        let reg = new_registry();
         // A well-formed DREAM continuation is a 3-tuple
         // {'$dream_ets_cont', RemainingList, Limit}.
         let cont = tuple(vec![atom("$dream_ets_cont"), Term::nil(), int(2)]);
@@ -6107,7 +6272,7 @@ mod tests {
     /// succeeds and `ets:select/1` on the result yields the next batch).
     #[test]
     fn repair_continuation_accepts_compiled_ms_ref() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("rc_cms_tab"), default_opts(), owner.clone())
@@ -6163,7 +6328,7 @@ mod tests {
     /// table stored `name = None`, so `ets:info(T, name)` reported `undefined`.
     #[test]
     fn unnamed_table_info_name_returns_creation_name() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("myname"), default_opts(), owner.clone())
@@ -6183,7 +6348,7 @@ mod tests {
     /// in the global by-name index.
     #[test]
     fn unnamed_table_is_not_by_name_accessible() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         reg.new_table(atom("myname"), default_opts(), owner.clone())
             .unwrap();
@@ -6207,7 +6372,7 @@ mod tests {
     /// several sharing a first-arg name with a real named table.
     #[test]
     fn unnamed_tables_sharing_name_do_not_corrupt_named_index() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         // A genuinely-named table claims `shared` in the by-name index.
         let mut named_opts = default_opts();
@@ -6272,7 +6437,7 @@ mod tests {
     ///   `ets:select_reverse(T, MS)` = `[{5,e},{4,d},{3,c},{2,b},{1,a}]`
     #[test]
     fn select_reverse_ordered_set_descending_key_order() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         for i in 1i64..=5 {
@@ -6303,7 +6468,7 @@ mod tests {
     /// that of `select/2`." (lib/stdlib/src/ets.erl:1941-1944)
     #[test]
     fn select_reverse_set_same_objects_as_select() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("sr_set"), default_opts(), owner.clone())
@@ -6333,7 +6498,7 @@ mod tests {
     /// OTP returns an empty list, not `'$end_of_table'` (which is only for /3).
     #[test]
     fn select_reverse_empty_ordered_set_returns_nil() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         let spec = match_all_spec_2();
@@ -6351,7 +6516,7 @@ mod tests {
     /// then `{[{1,a}], '$end_of_table'}`.
     #[test]
     fn select_reverse3_ordered_set_paginates_descending() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         for i in 1i64..=5 {
@@ -6420,7 +6585,7 @@ mod tests {
     ///   `ets:select_reverse(T, MS, 100)` = `{[{5,e},...,{1,a}], '$end_of_table'}`
     #[test]
     fn select_reverse3_limit_covers_all_returns_eot_continuation() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         for i in 1i64..=5 {
@@ -6447,7 +6612,7 @@ mod tests {
     /// when nothing matches (not `{[], continuation}`).
     #[test]
     fn select_reverse3_empty_table_returns_eot() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         let spec = match_all_spec_2();
@@ -6461,7 +6626,7 @@ mod tests {
     /// `select_reverse/3` with a non-positive limit raises badarg.
     #[test]
     fn select_reverse3_nonpositive_limit_raises_badarg() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         let spec = match_all_spec_2();
@@ -6498,7 +6663,7 @@ mod tests {
     ///   ordered_set [{1,a},{2,b},{3,c}] -> slot 0=[{1,a}], 1=[{2,b}], 2=[{3,c}]
     #[test]
     fn slot_ordered_set_returns_ith_object_in_key_order() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         reg.insert(&tid, &owner, tuple(vec![int(1), atom("a")]))
@@ -6544,7 +6709,7 @@ mod tests {
     ///   ordered_set [{1,a},{2,b},{3,c}] -> slot(T, 3) = '$end_of_table'
     #[test]
     fn slot_ordered_set_at_size_returns_end_of_table() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         reg.insert(&tid, &owner, tuple(vec![int(1), atom("a")]))
@@ -6567,7 +6732,7 @@ mod tests {
     /// `slot > NITEMS_CENTRALIZED(tbl)` -> `DB_ERROR_BADPARAM`.
     #[test]
     fn slot_ordered_set_past_sentinel_raises_badarg() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         reg.insert(&tid, &owner, tuple(vec![int(1), atom("a")]))
@@ -6585,7 +6750,7 @@ mod tests {
     /// OTP: empty table has 0 items; slot(T, 0) = `'$end_of_table'`.
     #[test]
     fn slot_ordered_set_empty_slot_zero_returns_eot() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let tid = ordered_set_table(&mut reg, &owner);
         let result = reg.slot(&tid, &owner, &int(0)).unwrap();
@@ -6602,7 +6767,7 @@ mod tests {
     /// returns `'$end_of_table'`. All objects must be present in some slot.
     #[test]
     fn slot_set_traversal_covers_all_objects() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("slot_set"), default_opts(), owner.clone())
@@ -6643,7 +6808,7 @@ mod tests {
     /// returns both objects.
     #[test]
     fn slot_bag_multi_object_key_in_single_slot() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let mut opts = default_opts();
         opts.table_type = crate::table::TableType::Bag;
@@ -6686,7 +6851,7 @@ mod tests {
     /// (line 1741): `is_not_small(slot_term)` -> `DB_ERROR_BADPARAM`.
     #[test]
     fn slot_non_integer_slot_raises_badarg() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("slot_badarg"), default_opts(), owner.clone())
@@ -6704,7 +6869,7 @@ mod tests {
     /// `DB_ERROR_BADPARAM`.
     #[test]
     fn slot_negative_slot_raises_badarg() {
-        let mut reg = EtsRegistry::new();
+        let mut reg = new_registry();
         let owner = make_pid(1);
         let id = reg
             .new_table(atom("slot_neg"), default_opts(), owner.clone())

@@ -6,25 +6,14 @@
 //! fresh node-local ref and wraps it as a magic ref (see
 //! [`dreamvm_term::Term::magic_reference`]).
 //!
-//! The ref uses the same convention as `erlang:make_ref/0` and ETS's
-//! `mint_local_ref`: the `nonode@nohost` sentinel node atom, creation 0, and a
-//! 3-word id from the node-wide [`dreamvm_term::next_ref_counter`] (so a magic
-//! ref can never collide with a live `make_ref/0` / monitor / timer ref). A
-//! creation-0 ref renders its channel slot as `0` (local), matching OTP's
-//! `#Ref<0....>` for these node-local magic refs; they never legitimately cross
-//! the wire as usable handles.
+//! The reference is minted by the active VM identity domain through the BIF
+//! environment. It therefore shares the VM's node-wide reference allocator
+//! with ordinary references while retaining its local provenance.
 
-use dreamvm_term::{MagicPayload, Ref, Term, magic_ref_counter_words, next_ref_counter};
+use dreamvm_bif_traits::EnvOps;
+use dreamvm_term::{MagicPayload, Term};
 
 /// Mint a fresh node-local MAGIC reference carrying `program`.
-pub(crate) fn mint_magic_ref(program: MagicPayload) -> Term {
-    let counter = next_ref_counter();
-    let words = magic_ref_counter_words(counter);
-    let node =
-        erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom");
-    // OTP magic refs use the ordinary three counter words plus the magic
-    // marker in word one. Five words remain reserved for alias-pid-refs.
-    let inner =
-        erly_symbols::Ref::new(node, 0, &words).expect("3-element ids array is a valid magic ref");
-    Term::magic_reference(Ref::new(inner), program)
+pub(crate) fn mint_magic_ref(env: &mut dyn EnvOps, program: MagicPayload) -> Term {
+    Term::magic_reference(env.make_magic_ref(), program)
 }

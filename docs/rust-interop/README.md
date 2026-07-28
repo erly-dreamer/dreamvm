@@ -65,7 +65,8 @@ and chooses which applications to start. See
   where its Rust body executes: Tokio, a bounded OS thread, or a scheduler
   fiber. The home does not change its BEAM-visible identity.
 - `ProcessHandle` keeps host-side routing attached to the VM that created the
-  process. Use `handle.pid()` when a protocol needs the canonical pid value.
+  process. `handle.pid()` retains that exact identity; use
+  `handle.erly_pid()` only when a protocol explicitly needs a canonical pid.
 
 The [process homes guide](01-tiers.md) explains the execution tradeoffs.
 [Coming from Rust](11-coming-from-rust.md) walks through the SDK from startup

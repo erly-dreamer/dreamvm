@@ -17,11 +17,16 @@ use dreamvm_ir::{
 };
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
 
 const PURGER_HOME: usize = 0;
 const HOLDER_HOME: usize = 1;
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement and baseline directories only track pids owned by this VM")
+}
 
 struct TableLowerer<'a>(&'a AtomTable);
 
@@ -73,11 +78,11 @@ fn version_module(atoms: &AtomTable, version: i64) -> (DreamModule, AtomIndex) {
 
 struct Scenario {
     schedulers: Vec<Scheduler>,
-    placement: Arc<Mutex<HashMap<ErlPid, usize>>>,
+    placement: Arc<Mutex<HashMap<LocalPidKey, usize>>>,
     module_v1: DreamModule,
     module_name: AtomIndex,
-    holder: ErlPid,
-    holders: Vec<ErlPid>,
+    holder: DreamPid,
+    holders: Vec<DreamPid>,
 }
 
 fn stage_old_frame_on_sibling() -> Scenario {
@@ -97,8 +102,9 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
         .code_server()
         .load_module(Arc::clone(&arc_v1), repr_v1.loaded_info());
 
-    let placement = Arc::new(Mutex::new(HashMap::new()));
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         3,
@@ -106,7 +112,7 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 // BEAM-spawned children are born on the holder scheduler. The
                 // harness records them explicitly as soon as their pid is known.
                 .unwrap_or(&HOLDER_HOME)
@@ -120,14 +126,16 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
         let mut homes = placement.lock().expect("placement poisoned");
         for (home, scheduler) in schedulers.iter().enumerate() {
             for pid in scheduler.process_table().iter_pids() {
-                homes.insert(pid, home);
+                homes.insert(local_pid_key(&pid, scheduler.vm_identity_domain()), home);
             }
         }
     }
 
+    let identity_domain = schedulers[HOLDER_HOME].vm_identity_domain();
     let baseline: HashSet<_> = schedulers[HOLDER_HOME]
         .process_table()
         .iter_pids()
+        .map(|pid| local_pid_key(&pid, identity_domain))
         .collect();
     let bootstrap_fn = schedulers[HOLDER_HOME]
         .atom_table()
@@ -141,10 +149,10 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
         },
         SpawnOpts::default(),
     );
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(bootstrap, HOLDER_HOME);
+    placement.lock().expect("placement poisoned").insert(
+        local_pid_key(&bootstrap, schedulers[HOLDER_HOME].vm_identity_domain()),
+        HOLDER_HOME,
+    );
 
     let worker_name = schedulers[HOLDER_HOME]
         .atom_table()
@@ -155,7 +163,12 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
             let parked: Vec<_> = schedulers[HOLDER_HOME]
                 .process_table()
                 .iter_pids()
-                .filter(|pid| !baseline.contains(pid))
+                .filter(|pid| {
+                    !baseline.contains(&local_pid_key(
+                        pid,
+                        schedulers[HOLDER_HOME].vm_identity_domain(),
+                    ))
+                })
                 .filter(|pid| {
                     schedulers[HOLDER_HOME]
                         .process_table()
@@ -181,7 +194,10 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     {
         let mut homes = placement.lock().expect("placement poisoned");
         for parked in &holders {
-            homes.insert(parked.clone(), HOLDER_HOME);
+            homes.insert(
+                local_pid_key(parked, schedulers[HOLDER_HOME].vm_identity_domain()),
+                HOLDER_HOME,
+            );
         }
     }
     assert!(
@@ -225,7 +241,7 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     }
 }
 
-fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> ErlPid {
+fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> DreamPid {
     let function = scenario.schedulers[PURGER_HOME]
         .atom_table()
         .intern(function)
@@ -239,7 +255,13 @@ fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Erl
         .placement
         .lock()
         .expect("placement poisoned")
-        .insert(driver.clone(), PURGER_HOME);
+        .insert(
+            local_pid_key(
+                &driver,
+                scenario.schedulers[PURGER_HOME].vm_identity_domain(),
+            ),
+            PURGER_HOME,
+        );
     driver
 }
 
@@ -297,7 +319,7 @@ fn soft_purge_refuses_an_old_frame_owned_by_a_sibling_scheduler() {
 #[test]
 fn check_process_code_detects_an_old_frame_on_a_sibling_scheduler() {
     let mut scenario = stage_old_frame_on_sibling();
-    let holder = Term::pid(dreamvm_term::Pid::new(scenario.holder.clone()));
+    let holder = Term::pid(scenario.holder.clone());
     let module = Term::atom_indexed(scenario.module_name.clone());
 
     let verdict = run_driver(&mut scenario, "check_cpc", vec![holder, module]);
@@ -319,7 +341,7 @@ fn hard_purge_follows_a_holder_that_migrated_to_another_sibling() {
     scenario.schedulers[HOLDER_HOME]
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::MigrateRequest {
-            pid: dreamvm_term::Pid::new(scenario.holder.clone()),
+            pid: scenario.holder.clone(),
             requester_home: MIGRATED_HOME,
         });
     let _ = scenario.schedulers[HOLDER_HOME].run_one();

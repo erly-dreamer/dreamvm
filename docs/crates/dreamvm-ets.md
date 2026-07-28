@@ -40,6 +40,10 @@ behind an `RwLock`:
 - an `Arc<Table>` keeps the resolved table alive while the operation uses the
   table's interior locks.
 
+Construction requires the same `VmIdentityDomain` used by the VM's process
+table. There is no zero-argument registry constructor: an independently minted
+domain would make local process ownership ambiguous at assembly time.
+
 There is no outer `Arc<RwLock<Table>>`. A `Table` keeps access, ownership,
 identity, heir state, and storage independently synchronized. This matters for
 read scaling: keyed operations on a sharded table do not contend on a single
@@ -52,9 +56,9 @@ are not returned through `ets:new/2`.
 
 ## Table storage
 
-Hash-backed tables use `HashMap`; `ordered_set` uses `BTreeMap`. Values use a
-uniform object-vector representation so the table type can apply its own
-uniqueness rule:
+Hash-backed tables use `HashMap`; `ordered_set` uses a private AVL tree shaped
+like OTP's tree backend. Values use a uniform object-vector representation so
+the table type can apply its own uniqueness rule:
 
 - `set` and `ordered_set` keep one object per key;
 - `bag` keeps distinct objects for a key; and
@@ -68,6 +72,14 @@ DREAM table deterministic across VM starts.
 `ordered_set` uses ETS comparison for key identity. Numerically equivalent
 keys such as `1` and `1.0` occupy the same slot even though the BEAM total term
 order can distinguish their representations.
+
+VM-local pids, ports, and references follow the VM's visible node identity
+through distribution activation, stop, and restart. As in OTP, an
+`ordered_set` retains its existing physical tree topology when that visible
+identity changes; keyed operations search the retained topology with the
+current term comparison. This can make a retained row temporarily unreachable
+by key even though traversal still reports it. DREAM preserves that pinned OTP
+behavior rather than silently rebuilding the table.
 
 ## Term ownership
 
@@ -129,7 +141,12 @@ Every table has one owner. When the owner exits, the scheduler calls
 - the table is removed.
 
 `give_away` performs the same ownership transfer explicitly. Access checks use
-the calling process and the current access mode. A table resolved before a
+the calling process and the current access mode. Public Rust entry points retain
+the caller's `dreamvm_term::Pid` provenance through the check; presenting an
+equal-looking canonical PID or a PID imported from another VM cannot acquire
+owner or access rights. This validation applies even to `public` tables:
+`public` permits another process in the same VM to read and write; it does not
+turn a foreign or external pid into a valid caller. A table resolved before a
 concurrent deletion stays memory-safe through its `Arc`, while the directory no
 longer exposes it to new operations.
 

@@ -67,7 +67,7 @@ fn build_sched_with_trace_events() -> (Scheduler, DreamModule) {
 /// We use a synthetic DreamModule with:
 ///   LoopRec -> RemoveMessage -> Return
 /// so it accepts any message once and exits.
-fn spawn_tracer_process(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn spawn_tracer_process(sched: &mut Scheduler) -> dreamvm_term::Pid {
     use dreamvm_ir::{FunctionIr, Instruction, Label, Register};
 
     let atom_table = sched.atom_table();
@@ -126,8 +126,8 @@ fn spawn_tracer_process(sched: &mut Scheduler) -> erly_symbols::Pid {
 /// in the tracer's mailbox, which was the tracer's X[0] at exit).
 fn drive_until_both_exit(
     sched: &mut Scheduler,
-    target_pid: &erly_symbols::Pid,
-    tracer_pid: &erly_symbols::Pid,
+    target_pid: &dreamvm_term::Pid,
+    tracer_pid: &dreamvm_term::Pid,
     max_slots: usize,
 ) -> Option<Term> {
     let mut target_done = false;
@@ -186,7 +186,7 @@ fn send_trace_event_emitted() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     let tracer_pid = spawn_tracer_process(&mut sched);
-    let tracer_term = Term::pid(dreamvm_term::Pid::new(tracer_pid.clone()));
+    let tracer_term = Term::pid(tracer_pid.clone());
 
     // Spawn the tracee and set TRACE_SEND before its first slot.
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
@@ -267,7 +267,7 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
         spawn_rust_process(Echo, SpawnOpts::default(), sched.process_table_mut())
             .expect("test process capacity");
     sched.install_rust_host(Box::new(native_host), "test");
-    let native_term = Term::pid(dreamvm_term::Pid::new(native_pid.clone()));
+    let native_term = Term::pid(native_pid.clone());
 
     // A raw tracer: never scheduled, so its mailbox accumulates the send event.
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
@@ -329,7 +329,7 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
         elems[3]
     );
     assert!(
-        matches!(elems[4].view(), ReprView::Pid(p) if p.inner() == &native_pid),
+        matches!(elems[4].view(), ReprView::Pid(p) if p == &native_pid),
         "the send-trace `To` element must be the native pid; got {:?}",
         elems[4]
     );

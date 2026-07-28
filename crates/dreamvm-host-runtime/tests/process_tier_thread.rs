@@ -5,6 +5,8 @@
 //! saturation backpressure (P6). Real seams throughout: a `SchedulerRuntime`, the C1
 //! spawn seam, a real OS thread per process, and the alias-form gen_call reply.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,7 +20,9 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_messaging::{Delivery, Request, Sig};
 use dreamvm_nif::{Bytes, Decode, Encode, OwnedTerm};
+#[cfg(not(feature = "beam"))]
 use dreamvm_sched::Scheduler;
+use dreamvm_term::Pid as DreamPid;
 use erly_symbols::{Atom, NodeName};
 
 #[cfg(feature = "beam")]
@@ -32,7 +36,7 @@ fn atom(s: &str) -> Atom {
 
 fn vm_with_ceiling(ceiling: usize) -> SchedulerRuntime {
     #[cfg(feature = "beam")]
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
     SchedulerRuntime::spawn_with_thread_ceiling(sched, ceiling).expect("scheduler runtime starts")
@@ -144,7 +148,11 @@ fn thread_context_exit_delivers_exact_reason_and_ignores_absent_pid() {
         )
         .expect("spawn trapping target");
     let target_pid = target.pid().clone();
-    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 20, 0, 0);
+    let absent = node
+        .try_assume_pid_scope(erly_symbols::Pid::new(atom(NODE), (1 << 28) - 1 - 20, 0, 0))
+        .expect("the absent PID is valid in this VM's local identity range")
+        .pid()
+        .clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
 
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
@@ -176,7 +184,7 @@ fn thread_context_exit_delivers_exact_reason_and_ignores_absent_pid() {
 fn thread_context_reports_remote_exit_capability() {
     let vm = vm_with_ceiling(1);
     let node = vm.node().clone();
-    let remote = erly_symbols::Pid::new(atom("peer@127.0.0.1"), 42, 0, 1);
+    let remote = DreamPid::external(erly_symbols::Pid::new(atom("peer@127.0.0.1"), 42, 0, 1));
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
 
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
@@ -551,7 +559,11 @@ fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
         .expect("spawn unlink target");
 
     let target_pid = target.pid().clone();
-    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 12, 0, 0);
+    let absent = node
+        .try_assume_pid_scope(erly_symbols::Pid::new(atom(NODE), (1 << 28) - 1 - 12, 0, 0))
+        .expect("the absent PID is valid in this VM's local identity range")
+        .pid()
+        .clone();
     let (armed_tx, armed_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let observer = ProcessSpec::thread(move |mut ctx| {

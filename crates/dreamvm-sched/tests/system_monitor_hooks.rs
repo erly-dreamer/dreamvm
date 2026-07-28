@@ -243,7 +243,7 @@ fn busy_port_options_round_trip_without_badarg() {
     use erly_symbols::Pid as ErlPid;
 
     let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-    let mon_pid = ErlPid::new(node, 7, 0, 0);
+    let mon_pid = dreamvm_term::Pid::external(ErlPid::new(node, 7, 0, 0));
     // [busy_port, busy_dist_port, {long_message_queue, {2, 5}}]
     let opts = Term::cons(
         Term::atom_indexed(atom("busy_port")),
@@ -313,8 +313,8 @@ fn busy_port_monitor_message_shape_matches_otp() {
 
     let atom_table = AtomTable::default();
     let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-    let sus_pid = ErlPid::new(node.clone(), 11, 0, 0);
-    let port = Term::port(dreamvm_term::Port::new(ErlPort::new(node, 3, 0)));
+    let sus_pid = dreamvm_term::Pid::external(ErlPid::new(node.clone(), 11, 0, 0));
+    let port = Term::port(dreamvm_term::Port::external(ErlPort::new(node, 3, 0)));
 
     for (dist, expected_tag) in [(false, "busy_port"), (true, "busy_dist_port")] {
         let msg = build_busy_port_monitor_msg_for_test(&sus_pid, port.clone(), dist, &atom_table);

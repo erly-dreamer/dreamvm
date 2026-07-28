@@ -138,7 +138,7 @@ explicit.
 Admitted dirty Rustler workers follow that rule for process reads and the
 single supported process effect. Their
 call-scoped capability carries the caller pid and opaque VM domain directly,
-then submits canonical-pid, liveness, and registered-name queries through the
+then submits VM-domain pid, liveness, and registered-name queries through the
 primary scheduler's authoritative query lane. Pid-scoped liveness follows the
 residency router to a sibling owner; name and canonical-local reads remain
 node-scoped. Every successful submission wakes the primary, forwarding wakes a
@@ -217,11 +217,13 @@ fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend
 to provide BEAM code, distribution, ports, or OTP services.
 
-The process kernel also owns a synchronized public node-name cell shared by
-its off-VM eval handles and every sibling scheduler. It starts from the process
-table's local identity. A distribution runtime may publish the VM's final name
-without rewriting process identities; the process table's wire alias remains
-the authority for routing pre-distribution pids.
+The process kernel, its off-VM eval handles, and every sibling scheduler share
+one `VmIdentityDomain`. It starts non-distributed. The distribution owner
+atomically publishes the complete node-and-creation snapshot, so existing and
+future internal identities observe the same VM lifecycle without being
+rewritten. Runtime routing uses provenance-bearing wrappers and domain-local
+keys; canonical Erlang identities are projected only at wire, public-data,
+display, and observability boundaries.
 
 ## Scheduler slots and run queues
 
@@ -330,8 +332,10 @@ change a process to `Runnable` without arranging one of those enqueue paths.
 `Scheduler::run_one` exposes process-local outcomes as `Yielded`, `Exited`,
 `Exception`, or `Waiting`, and VM-level outcomes as `Drained`,
 `NodeTerminated`, or `HaltRequested`. `Exited` also carries the top-level return
-term for Rust callers. That return value is an additive host surface; pure BEAM
-code does not observe it.
+term for Rust callers. Process-local outcomes carry the VM-domain pid rather
+than a projected wire identity, so a retained result remains valid across
+distribution activation. That return value is an additive host surface; pure
+BEAM code does not observe it.
 
 An MFA spawn whose target is native still enters through the interpreter. The
 scheduler gives the child a one-frame `CallExt` + `Return` trampoline instead
@@ -492,13 +496,12 @@ than written from the scheduler.
 A completed dynamic-distribution incarnation has one narrower system drain.
 After the owner has fenced ingress and emitted peer node-down events, each
 scheduler applies final host, distribution, and cross-scheduler effects, folds
-the resulting wakeups, discards any now-undeliverable outbound distribution
-work and wire replies, and clears its wire alias without dispatching an
-ordinary BEAM process. This keeps old-incarnation relationship cleanup ahead
-of the identity reset and later worker reactivation. A wake addressed through
-the temporary wire alias is normalized to the resident task's internal pid
-before run-queue insertion, so clearing that alias cannot strand an
-old-incarnation pid token in a later slot.
+the resulting wakeups, and discards any now-undeliverable outbound
+distribution work and wire replies without dispatching an ordinary BEAM
+process. Only after old-incarnation relationship cleanup is complete does the
+owner reset the shared identity domain. Run-queue and wake routing carry
+Internal pids or validated local keys, so no projected wire identity can be
+stranded in a later slot.
 
 `HostOp` applies the same rule to trusted in-process hosts. The first-party
 lane is unbounded because those compiled-in hosts have bounded behavior. The
@@ -534,14 +537,15 @@ the server's exact exit reason without waiting out its deadline. Reply,
 cancellation, and exit each consume the same route, so a reply/exit race cannot
 complete twice. The scheduler performs the application under the target
 process's ownership; the caller waits off-thread. Authoritative process queries
-use the same request/reply shape and route to the pid's resident scheduler. Node
-names use the shared registry, and memory queries gather one contribution from
-every scheduler. Break-menu process info and the process-killer list use the same
-fan-out and merge records in OTP process-table order. System info gathers only
-the process-owned totals while snapshotting shared atom, code, module, and ETS
-state once. ETS and port break views still need an ownership-aware node-wide
-strategy. A host must not take a lock around the process table or invent a
-second name, pid, or mailbox registry.
+use the same request/reply shape and retain the VM-domain pid through routing.
+The owner validates that identity against its domain before projecting the
+table key used for the lookup. Node names use the shared registry, and memory
+queries gather one contribution from every scheduler. Break-menu process info
+and the process-killer list use the same fan-out and merge records in OTP
+process-table order. System info gathers only the process-owned totals while
+snapshotting shared atom, code, module, and ETS state once. ETS and port break
+views still need an ownership-aware node-wide strategy. A host must not take a
+lock around the process table or invent a second name, pid, or mailbox registry.
 
 Crashdump capture follows the same ownership rule through a dedicated
 diagnostic lane. A thread-safe handle asks each scheduler to snapshot its own
@@ -656,6 +660,12 @@ Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
 and the unclassified `other` remainder. Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.
+
+A custom `erl_tracer` module runs `enabled/3` and `trace/5` in separate
+transient processes. The scheduler detaches the pending `trace/5` arguments
+once into heap-independent DREAM terms while `enabled/3` runs. That cross-slot
+owner preserves exact local identity provenance and opaque in-VM resources; it
+does not serialize a same-VM callback payload through ETF.
 
 Current accounting limitations must stay visible:
 

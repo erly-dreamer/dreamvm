@@ -27,7 +27,7 @@ fn atom_index(name: &str) -> AtomIndex {
 }
 
 fn creator() -> DreamPid {
-    DreamPid::new(Pid::new(atom("nonode@nohost"), 7, 0, 0))
+    DreamPid::external(Pid::new(atom("nonode@nohost"), 7, 0, 0))
 }
 
 fn local_fun(env: Vec<Term>) -> Term {
@@ -736,5 +736,5 @@ fn local_fun_creator_identity_is_preserved_while_its_node_is_admitted() {
         dreamvm_term::ReprView::Fun(fun) => fun.creator.as_ref().expect("creator"),
         other => panic!("expected fun, got {other:?}"),
     };
-    assert_eq!(dream_creator, &DreamPid::new(creator));
+    assert_eq!(dream_creator, &DreamPid::external(creator));
 }

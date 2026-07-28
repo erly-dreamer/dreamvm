@@ -94,7 +94,7 @@ fn config_fetch(
         Err(GenCallError::SendFailed) => return Err(Exception::badarg_no_interner()),
     };
 
-    let monitor = call_ref.reference().inner().clone();
+    let monitor = call_ref.reference().clone();
     let await_reply = MailboxAwait::resume(call_ref.watch(), deadline_ms, resume_config_reply)
         .with_monitor_cleanup(monitor, server, None);
     Ok(NativeOutcome::AwaitMailbox(await_reply))

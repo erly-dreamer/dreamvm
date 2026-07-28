@@ -32,7 +32,7 @@
 
 use crossbeam_deque::{Stealer, Worker};
 
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::Pid;
 
 /// Reschedule count for a low-priority process sharing the normal queue.
 ///
@@ -93,12 +93,12 @@ impl Priority {
 #[derive(Clone)]
 pub struct StealHandles {
     /// Steal end of the `Max` lane.
-    pub max: Stealer<ErlPid>,
+    pub max: Stealer<Pid>,
     /// Steal end of the `High` lane.
-    pub high: Stealer<ErlPid>,
+    pub high: Stealer<Pid>,
     /// Steal end of the merged `Normal`/`Low` lane. The stolen item carries
     /// its `schedule_count` while it is being selected for migration.
-    pub normal: Stealer<(ErlPid, u8)>,
+    pub normal: Stealer<(Pid, u8)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,11 +131,11 @@ pub struct StealHandles {
 /// The per-level `Stealer` handles are held alongside the `Worker`s and
 /// exposed via [`stealers`](PriorityQueue::stealers) to sibling schedulers.
 pub struct PriorityQueue {
-    max: Worker<ErlPid>,
-    high: Worker<ErlPid>,
+    max: Worker<Pid>,
+    high: Worker<Pid>,
     /// Merged normal/low queue: `(pid, schedule_count)`. Normal processes
     /// enter with count 1, low processes with `RESCHEDULE_LOW`.
-    normal: Worker<(ErlPid, u8)>,
+    normal: Worker<(Pid, u8)>,
     /// The steal ends of the three lanes, cloned by sibling schedulers.
     stealers: StealHandles,
 }
@@ -173,7 +173,7 @@ impl PriorityQueue {
     /// Normal- and low-priority processes share the `normal` queue; the
     /// low process carries `schedule_count = RESCHEDULE_LOW` so the
     /// fairness rotation in `dequeue` runs it roughly every 8th turn.
-    pub fn enqueue(&mut self, pid: ErlPid, priority: Priority) {
+    pub fn enqueue(&mut self, pid: Pid, priority: Priority) {
         match priority {
             Priority::Max => self.max.push(pid),
             Priority::High => self.high.push(pid),
@@ -199,7 +199,7 @@ impl PriorityQueue {
     /// The Low-priority case uses `schedule_count = 1` (not `RESCHEDULE_LOW`)
     /// so the newly spawned low process is not immediately rotated away; it
     /// runs on its next turn at the front of the queue.
-    pub fn enqueue_front(&mut self, pid: ErlPid, priority: Priority) {
+    pub fn enqueue_front(&mut self, pid: Pid, priority: Priority) {
         match priority {
             Priority::Max => push_front(&self.max, pid),
             Priority::High => push_front(&self.high, pid),
@@ -223,7 +223,7 @@ impl PriorityQueue {
     /// low process is never stuck.
     ///
     /// Returns `None` if all queues are empty.
-    pub fn dequeue(&mut self) -> Option<ErlPid> {
+    pub fn dequeue(&mut self) -> Option<Pid> {
         if let Some(pid) = self.max.pop() {
             return Some(pid);
         }
@@ -273,7 +273,7 @@ impl PriorityQueue {
     /// here because `remove_task` is called at process exit, not on the hot
     /// scheduling path, and ghost entries are uncommon (they arise only from
     /// multi-signal races at the boundary of concurrent exit + wakeup).
-    pub fn remove_by_pid(&mut self, pid: &ErlPid) -> bool {
+    pub fn remove_by_pid(&mut self, pid: &Pid) -> bool {
         let before = self.max.len() + self.high.len() + self.normal.len();
         retain(&self.max, |p| p != pid);
         retain(&self.high, |p| p != pid);
@@ -351,13 +351,14 @@ impl Default for PriorityQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_symbols::Atom;
+    use dreamvm_term::VmIdentityDomain;
 
-    fn make_pid(id: u32) -> ErlPid {
-        let node = "nonode@nohost"
-            .parse::<Atom>()
-            .expect("static node name is valid");
-        ErlPid::new(node, id, 0, 0)
+    thread_local! {
+        static DOMAIN: VmIdentityDomain = VmIdentityDomain::new();
+    }
+
+    fn make_pid(id: u32) -> Pid {
+        DOMAIN.with(|domain| domain.mint_pid(id, 0).expect("test pid must fit"))
     }
 
     #[test]

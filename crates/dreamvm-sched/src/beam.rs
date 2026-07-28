@@ -7,8 +7,8 @@ pub mod affinity;
 mod autoload;
 mod break_info;
 mod code_service;
-mod crashdump;
 pub mod controllers;
+mod crashdump;
 pub mod drive_ledger;
 mod environment;
 pub mod fiber;
@@ -93,13 +93,14 @@ use dreamvm_ets::EtsRegistry;
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
-use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable, RegName};
+use dreamvm_process::{DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
-use dreamvm_term::{AtomIndex, ReprView, Term};
 #[cfg(test)]
 use dreamvm_term::VmWireIdentity;
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+#[cfg(test)]
+use erly_symbols::Pid as ErlPid;
 
 const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
 
@@ -109,10 +110,12 @@ struct SchedulerResourceCallbackEnv<'a> {
 }
 
 impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_> {
-    fn make_ref(&mut self) -> erly_symbols::Ref {
+    fn make_ref(&mut self) -> dreamvm_term::Ref {
         let counter = dreamvm_term::next_ref_counter();
         let words = dreamvm_term::ref_counter_words(counter);
-        erly_symbols::Ref::new(self.table.local_node().clone(), 0, &words)
+        self.table
+            .identity_domain()
+            .mint_ref(words)
             .expect("fresh resource callback ref has valid words")
     }
 }
@@ -124,6 +127,7 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for SchedulerResourceCallbackEnv
             safe,
             self.atom_table,
             self.table.export_lookup().map(Arc::as_ref),
+            self.table.identity_domain(),
         )
     }
 }
@@ -135,6 +139,10 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
         self.table.local_pid_domain()
+    }
+
+    fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
+        self.table.identity_domain().clone()
     }
 
     fn intern_atom(&mut self, name: &str) -> Result<Term, dreamvm_error::Exception> {
@@ -160,17 +168,19 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
             .map(|atom| atom.atom().clone())
     }
 
-    fn canonical_local_pid(&mut self, pid: &ErlPid) -> Option<ErlPid> {
-        self.table
-            .canonical_local_pid(pid)
-            .map(std::borrow::Cow::into_owned)
+    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+        pid.local_parts(self.table.identity_domain())?;
+        Some(pid.clone())
     }
 
-    fn is_process_alive(&mut self, pid: &ErlPid) -> bool {
+    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
+        if pid.local_parts(self.table.identity_domain()).is_none() {
+            return false;
+        }
         self.table.is_alive_observed(pid)
     }
 
-    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<ErlPid> {
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
         let name = self.atom_table.existing(name.as_str())?;
         match self.table.whereis_name(&name) {
             Some(RegName::Pid(pid)) => Some(pid),
@@ -178,7 +188,7 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         }
     }
 
-    fn nif_send(&mut self, target: &ErlPid, msg: Term) -> bool {
+    fn nif_send(&mut self, target: &dreamvm_term::Pid, msg: Term) -> bool {
         let Some(prepared) = self.table.prepare_nif_callback_send(target) else {
             return false;
         };
@@ -190,6 +200,7 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
 struct SchedulerRustlerDirtyProcessQueries {
     tx: std::sync::mpsc::Sender<SubstrateQuery>,
     wake: Arc<tokio::sync::Notify>,
+    identity_domain: dreamvm_term::VmIdentityDomain,
 }
 
 impl SchedulerRustlerDirtyProcessQueries {
@@ -217,35 +228,45 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries
 {
     fn canonical_local_pid(
         &self,
-        pid: &ErlPid,
-    ) -> Result<Option<ErlPid>, RustlerDirtyProcessQueryError> {
+        pid: &dreamvm_term::Pid,
+    ) -> Result<Option<dreamvm_term::Pid>, RustlerDirtyProcessQueryError> {
+        if pid.local_parts(&self.identity_domain).is_none() {
+            return Ok(None);
+        }
         self.submit_and_wait(|reply| SubstrateQuery::CanonicalLocalPid {
-                pid: pid.clone(),
-                reply,
-            })
+            pid: pid.clone(),
+            reply,
+        })
     }
 
-    fn is_process_alive(&self, pid: &ErlPid) -> Result<bool, RustlerDirtyProcessQueryError> {
+    fn is_process_alive(
+        &self,
+        pid: &dreamvm_term::Pid,
+    ) -> Result<bool, RustlerDirtyProcessQueryError> {
+        if pid.local_parts(&self.identity_domain).is_none() {
+            return Ok(false);
+        }
         self.submit_and_wait(|reply| SubstrateQuery::IsProcessAlive {
-                pid: pid.clone(),
-                reply,
-            })
+            pid: pid.clone(),
+            reply,
+        })
     }
 
     fn whereis_pid(
         &self,
         name: &erly_symbols::Atom,
-    ) -> Result<Option<ErlPid>, RustlerDirtyProcessQueryError> {
+    ) -> Result<Option<dreamvm_term::Pid>, RustlerDirtyProcessQueryError> {
         self.submit_and_wait(|reply| SubstrateQuery::Whereis {
-                name: name.clone(),
-                reply,
-            })
+            name: name.clone(),
+            reply,
+        })
     }
 }
 
 struct SchedulerRustlerDirtyProcessEffects {
     tx: std::sync::mpsc::Sender<SubstrateQuery>,
     wake: Arc<tokio::sync::Notify>,
+    identity_domain: dreamvm_term::VmIdentityDomain,
 }
 
 impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects
@@ -253,10 +274,15 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects
 {
     fn nif_send(
         &self,
-        caller: &ErlPid,
-        target: &ErlPid,
+        caller: &dreamvm_term::Pid,
+        target: &dreamvm_term::Pid,
         msg: Term,
     ) -> Result<bool, RustlerDirtyProcessEffectError> {
+        if caller.local_parts(&self.identity_domain).is_none()
+            || target.local_parts(&self.identity_domain).is_none()
+        {
+            return Ok(false);
+        }
         let (reply, reply_rx) = std::sync::mpsc::channel();
         self.tx
             .send(SubstrateQuery::RustlerNifSend {
@@ -415,7 +441,7 @@ pub use dreamvm_interp::LatencyPolicy;
 
 /// Re-export `InterpError` so callers can match on `RunResult::Exception`'s
 /// payload without a direct `dreamvm-interp` dependency. The variant is part
-/// of the scheduler's public API surface (`RunResult::Exception(ErlPid,
+/// of the scheduler's public API surface (`RunResult::Exception(Pid,
 /// InterpError)`), so the type must be nameable.
 pub use dreamvm_interp::InterpError;
 
@@ -484,20 +510,20 @@ pub enum RunResult {
     ///
     /// The scheduler returned control to the caller; the process will run
     /// again when `run_one()` or `run()` is called again.
-    Yielded(ErlPid),
+    Yielded(dreamvm_term::Pid),
     /// The given process exited normally (its top-level function returned).
     ///
     /// The third field is the process's return value (`X[0]` at the moment
     /// of normal return). For the entry process this is the call result;
     /// for worker processes spawned by `spawn/3` it is typically `ok` or
     /// a sentinel, but callers should not rely on that.
-    Exited(ErlPid, ExitReason, Term),
+    Exited(dreamvm_term::Pid, ExitReason, Term),
     /// The given process raised an uncaught exception.
-    Exception(ErlPid, InterpError),
+    Exception(dreamvm_term::Pid, InterpError),
     /// The given process blocked on a `receive` with no matching message.
     ///
     /// The process is parked; it will be re-enqueued when a message arrives.
-    Waiting(ErlPid),
+    Waiting(dreamvm_term::Pid),
     /// An application controller or tracked application master exited in a way
     /// that takes the node down. The term carries the controller's exit reason
     /// or the OTP `{application_terminated, App, Reason}` shape from the
@@ -541,25 +567,17 @@ pub enum RunResult {
 /// `from = watched` (the non-existent local pid), `to = watcher` (the remote).
 #[derive(Debug, Clone)]
 pub struct NoprocReply {
-    /// The node name to route the reply to (extracted from `watcher.node()`).
+    /// The node name to route the reply to.
     pub peer_node: erly_symbols::NodeName,
     /// The remote watcher pid (the `to` in `DOP_MONITOR_P_EXIT`).
-    pub watcher: ErlPid,
-    /// The non-existent local target pid (the `from` in `DOP_MONITOR_P_EXIT`)
-    /// for a *pid-target* monitor. Ignored when `watched_name` is set.
-    pub to: ErlPid,
-    /// The monitor reference.
-    pub ref_: ErlRef,
-    /// For a *registered-name* monitor (`DOP_MONITOR_P` with an atom target),
-    /// the watched name. When `Some(name)`, the wire reply's `Watched` slot
-    /// (`from` in `DOP_MONITOR_P_EXIT`) must be the *name atom*, not a pid, so
-    /// the remote watcher delivers the immediate `DOWN` as `{Name, Node}`.
-    /// `None` for a pid-target monitor (the `to` pid is the watched slot).
+    pub watcher: DreamPid,
+    /// The absent pid or registered name placed in the watched slot.
     ///
-    /// OTP citation: `dist.c:2407` -- `erts_dsig_send_m_exit(&ctx, watcher,
-    /// watched, ref, am_noproc)` where `watched` is the original target (the
-    /// name atom for the `is_atom(watched)` branch, lines 2367-2371).
-    pub watched_name: Option<String>,
+    /// Keeping the wire alternatives typed avoids fabricating a pid for a
+    /// name-targeted monitor.
+    pub watched: DistMonitorTarget,
+    /// The monitor reference.
+    pub ref_: dreamvm_term::Ref,
 }
 
 // ---------------------------------------------------------------------------
@@ -671,14 +689,14 @@ pub struct Scheduler {
     ///
     /// It is not registered and has no application-controller role. OTP's
     /// interpreted application controller owns application state.
-    runtime_helper_pid: ErlPid,
+    runtime_helper_pid: dreamvm_term::Pid,
     /// The boot driver pid used as the parent identity of OTP kernel processes.
     ///
     /// The process has normally exited by runtime shutdown, but
     /// `application_controller` still recognizes its identity in the special
     /// `{'EXIT', Parent, shutdown}` message that invokes the controller's
     /// sequential terminate callback.
-    boot_parent_pid: Option<ErlPid>,
+    boot_parent_pid: Option<dreamvm_term::Pid>,
     /// Per-scheduler BEAM I/O state: ports, distribution ingress, wake signals,
     /// pending wire replies, and halt state.
     io: SchedulerIo,
@@ -732,7 +750,7 @@ pub struct Scheduler {
     /// wakeup classes never cross-contaminate (a pid drained into the message
     /// buffer must not be mis-processed by the signal-wakeup loop, and vice
     /// versa). Empty in slots with no signal traffic (e.g. plain pingpong).
-    signal_wakeups_scratch: Vec<ErlPid>,
+    signal_wakeups_scratch: Vec<DreamPid>,
 
     /// Per-scheduler scratch backing `ProcessBifCtx.loaded_modules`.
     /// Code-loading BIFs populate it only on rare load paths; ordinary slots
@@ -864,11 +882,11 @@ pub struct Scheduler {
     /// Empty at N=1 (no outbox, nothing migrates) and on any scheduler with no
     /// in-flight inbound migration, so the no-migration path pays one
     /// `HashMap::is_empty` check per drained forwardable signal and never allocates.
-    pending_migration_arrivals: HashMap<ErlPid, Vec<CrossSchedSignal>>,
+    pending_migration_arrivals: HashMap<(u32, u32), Vec<CrossSchedSignal>>,
 
     /// Process-scoped host queries that reached their announced destination
     /// before an in-flight migration installed the process records.
-    pending_migration_queries: HashMap<ErlPid, Vec<dreamvm_node_substrate::SubstrateQuery>>,
+    pending_migration_queries: HashMap<(u32, u32), Vec<dreamvm_node_substrate::SubstrateQuery>>,
 
     /// Per-scheduler async-BIF attribution slot.
     ///
@@ -916,7 +934,7 @@ pub struct Scheduler {
     /// exit path an explicit owner that can remove and drop that future on the
     /// scheduler thread. Once `dreamvm_fiber:boot_trap/1` hands the future to
     /// `Process::pending_trap`, the run loop removes this entry.
-    pending_fiber_bootstraps: HashMap<ErlPid, u64>,
+    pending_fiber_bootstraps: HashMap<(u32, u32), u64>,
 
     /// Per-scheduler native-drive ledger: timing and attribution for the
     /// [`Self::drive_rust_hosts`] pass, keyed by
@@ -985,7 +1003,7 @@ pub struct ResumeFrameSnapshot {
     /// The reference held in `Y(0)`, if any -- the selective-receive discriminator
     /// (the awaited `Mref`). Extracted so it can be compared across a migration
     /// without relying on `Term` heap-identity.
-    pub y0_ref: Option<erly_symbols::Ref>,
+    pub y0_ref: Option<dreamvm_term::Ref>,
 }
 
 impl Scheduler {
@@ -1010,54 +1028,11 @@ impl Scheduler {
     /// compare correctly. This closes the atom-index disjoint-table bug that
     /// would arise if the two subsystems had separate tables.
     ///
-    /// The PID generator is initialised with the canonical non-distributed
-    /// node atom `nonode@nohost`. For a distributed node, use
-    /// [`Scheduler::with_node`] to mint PIDs that carry the live node
-    /// identity (so `erlang:node/0` returns it, pid-locality dispatch
-    /// classifies local pids correctly, and the dist wire encode does not
-    /// silently rewrite every local pid).
+    /// The scheduler owns one VM identity domain. Distribution activation
+    /// installs the node's wire alias separately; it does not replace the
+    /// scheduler's resident identity authority.
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
-        Self::build(Arc::new(atom_table), bif_table, None, None, None)
-    }
-
-    /// Create a scheduler whose PID generator stamps `node_name` onto every
-    /// minted pid.
-    ///
-    /// Daemons with a configured node identity (`config.node = Some(...)`)
-    /// call this instead of [`Scheduler::new`] so:
-    ///
-    /// 1. `erlang:node/0` answers the live name (pg's `Node =:= node()`
-    ///    guard, `global` / `global_group` self-checks, every
-    ///    `{Mod, node()}` shape works correctly).
-    /// 2. Every minted pid carries the live node atom; `bif_send`'s
-    ///    pid-locality classification (`target.node() == local_node()`)
-    ///    routes local-spawned pids as local even though the
-    ///    `LocalNodeIdentity` rewrite on the dist wire would otherwise
-    ///    paper over the wrong stamping.
-    /// 3. `ProcessTable::local_node()` (the source of truth for `bif_send`
-    ///    and `bif_send_3` classification) is the live name, not the
-    ///    sentinel.
-    ///
-    /// Reverts to the [`Scheduler::new`] default if `node_name` is `None`.
-    pub fn with_node(atom_table: AtomTable, bif_table: BifTable, node_name: Option<&str>) -> Self {
-        Self::build(Arc::new(atom_table), bif_table, node_name, None, None)
-    }
-
-    /// Create a named scheduler with an explicitly supplied VM environment.
-    #[doc(hidden)]
-    pub fn with_node_and_environment(
-        atom_table: AtomTable,
-        bif_table: BifTable,
-        node_name: Option<&str>,
-        environment: Arc<dreamvm_resources::env_store::EnvStore>,
-    ) -> Self {
-        Self::build(
-            Arc::new(atom_table),
-            bif_table,
-            node_name,
-            None,
-            Some(environment),
-        )
+        Self::build(Arc::new(atom_table), bif_table, None, None)
     }
 
     /// Construct a scheduler using a backend already owned by its VM facade.
@@ -1067,13 +1042,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
-        Self::build(
-            Arc::new(atom_table),
-            bif_table,
-            None,
-            Some(logging_backend),
-            None,
-        )
+        Self::build(Arc::new(atom_table), bif_table, Some(logging_backend), None)
     }
 
     /// Construct a scheduler with VM-owned logging and environment state.
@@ -1087,7 +1056,6 @@ impl Scheduler {
         Self::build(
             Arc::new(atom_table),
             bif_table,
-            None,
             Some(logging_backend),
             Some(environment),
         )
@@ -1103,13 +1071,7 @@ impl Scheduler {
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> Self {
-        Self::build(
-            Arc::new(atom_table),
-            bif_table,
-            None,
-            None,
-            Some(environment),
-        )
+        Self::build(Arc::new(atom_table), bif_table, None, Some(environment))
     }
 
     /// Construct a scheduler around an atom table already owned by a low-level
@@ -1120,7 +1082,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
-        Self::build(atom_table, bif_table, None, Some(logging_backend), None)
+        Self::build(atom_table, bif_table, Some(logging_backend), None)
     }
 
     /// Construct a scheduler with shared atom, logging, and environment state.
@@ -1134,7 +1096,6 @@ impl Scheduler {
         Self::build(
             atom_table,
             bif_table,
-            None,
             Some(logging_backend),
             Some(environment),
         )
@@ -1143,7 +1104,6 @@ impl Scheduler {
     fn build(
         atom_table: Arc<AtomTable>,
         mut bif_table: BifTable,
-        node_name: Option<&str>,
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
     ) -> Self {
@@ -1154,22 +1114,10 @@ impl Scheduler {
         // module registry exist.
         crate::fiber::register_fiber_bif(&mut bif_table);
         let export_registry = Arc::new(ExportRegistry::new());
-        let mut table = match node_name {
-            Some(name) => {
-                let node = name
-                    .parse::<erly_symbols::Atom>()
-                    .expect("node name is a valid atom");
-                ProcessTable::with_arc_pid_gen_and_spawn_defaults(
-                    Arc::new(dreamvm_process::PidGenerator::new(node)),
-                    Arc::clone(&atom_table),
-                    Arc::clone(&spawn_defaults),
-                )
-            }
-            None => ProcessTable::new_with_spawn_defaults(
-                Arc::clone(&atom_table),
-                Arc::clone(&spawn_defaults),
-            ),
-        };
+        let mut table = ProcessTable::new_with_spawn_defaults(
+            Arc::clone(&atom_table),
+            Arc::clone(&spawn_defaults),
+        );
         // Hook the registry up so `erlang:function_exported/3` answers
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).
@@ -1181,11 +1129,15 @@ impl Scheduler {
         bif_table.bind_rustler_dirty_vm(
             Arc::clone(&atom_table),
             Arc::clone(&export_registry),
-            table.local_node().clone(),
+            table.identity_domain().clone(),
         );
 
         // Spawn a task-less local pid for runtime-owned ETS operations.
-        let runtime_helper_pid = table.spawn(SpawnOpts::default());
+        let runtime_helper_key = table.spawn(SpawnOpts::default());
+        let runtime_helper_pid = table
+            .get(&runtime_helper_key)
+            .map(|process| process.pid.clone())
+            .expect("runtime helper must be resident");
         let mut kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
 
         // Pre-register the DREAM-shipped support modules:
@@ -1223,9 +1175,10 @@ impl Scheduler {
         // in its ModuleRegistry.
         let environment = environment
             .unwrap_or_else(|| Arc::new(dreamvm_resources::env_store::EnvStore::from_host()));
-        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults_and_environment(
+        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults_environment_and_identity(
             spawn_defaults,
             environment,
+            kernel.table.identity_domain().clone(),
         ));
         kernel
             .table
@@ -1233,7 +1186,7 @@ impl Scheduler {
         let io = SchedulerIo::new(
             Arc::clone(&vm_registries.io_accounting),
             Arc::clone(&vm_registries.environment),
-            dreamvm_port::PortIdGenerator::new(kernel.table.local_node().clone()),
+            dreamvm_port::PortIdGenerator::new(),
             kernel.table.identity_domain().clone(),
         );
         // Dirty workers submit read-only process queries through the scheduler
@@ -1243,17 +1196,18 @@ impl Scheduler {
         // safety-net timeout. Dropping the scheduler receiver closes either
         // channel and turns shutdown into a loud NIF failure instead of a
         // stranded worker.
-        bif_table.bind_rustler_dirty_process_queries(
-            Arc::new(SchedulerRustlerDirtyProcessQueries {
+        bif_table.bind_rustler_dirty_process_queries(Arc::new(
+            SchedulerRustlerDirtyProcessQueries {
                 tx: kernel.substrate_query_sender(),
                 wake: Arc::clone(&io.sched_inbox_notify),
-            }),
-            kernel.table.local_pid_domain(),
-        );
+                identity_domain: kernel.table.identity_domain().clone(),
+            },
+        ));
         bif_table.bind_rustler_dirty_process_effects(Arc::new(
             SchedulerRustlerDirtyProcessEffects {
                 tx: kernel.substrate_query_sender(),
                 wake: Arc::clone(&io.sched_inbox_notify),
+                identity_domain: kernel.table.identity_domain().clone(),
             },
         ));
         let env = Arc::new(Environment::new(
@@ -1261,14 +1215,15 @@ impl Scheduler {
             bif_table,
             dispatch_table,
             export_registry,
-            EtsRegistry::new(),
+            EtsRegistry::new(kernel.table.identity_domain().clone()),
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
+            kernel.table.identity_domain().clone(),
         ));
         let slot_context_cache = SlotContextCache::new(&env);
         let native_resource_domain = env.code_server.lock().unwrap().native_resource_domain();
         native_resource_domain.bind_process_liveness(
-            kernel.table.identity_domain().clone(),
+            kernel.table.local_pid_domain(),
             kernel.table.live_set_handle(),
         );
         let native_resource_scheduler =
@@ -1351,7 +1306,7 @@ impl Scheduler {
     /// supplied [`SchedulerId`].
     ///
     /// This is the cardinality constructor: the *primary* scheduler is built the
-    /// usual way ([`Scheduler::new`] / [`Scheduler::with_node`]) and preloads the boot
+    /// usual way ([`Scheduler::new`]) and preloads the boot
     /// fixtures + the application controller into a fresh `Environment`; each
     /// additional scheduler thread is built here, sharing that one `Environment`
     /// (atoms, frozen BIF tables, ETS, code server, persistent terms, VM
@@ -1388,9 +1343,6 @@ impl Scheduler {
         if let Some(lookup) = self.kernel.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
-        if let Some(alias) = self.kernel.table.wire_node_alias() {
-            table.set_wire_node_alias(alias.clone());
-        }
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         // Join the primary's node-global registered-name registry. BEAM's
         // registered-name namespace is one node-global table; a name
@@ -1420,7 +1372,11 @@ impl Scheduler {
         table.set_live_set(self.kernel.table.live_set_handle());
         // A task-less local pid for runtime-owned operations. Spawn from the
         // shared generator so it is unique across the scheduler set.
-        let runtime_helper_pid = table.spawn(SpawnOpts::default());
+        let runtime_helper_key = table.spawn(SpawnOpts::default());
+        let runtime_helper_pid = table
+            .get(&runtime_helper_key)
+            .map(|process| process.pid.clone())
+            .expect("runtime helper must be resident");
         let mut kernel = ProcessKernel::from_table(atom_table, table);
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
@@ -1742,10 +1698,10 @@ impl Scheduler {
         } else {
             Some(dreamvm_process::PendingWorkLimit::new(cap)?)
         };
-        self.kernel.table.pending_work_defaults().set_limit(
-            dreamvm_process::PendingWorkKind::PendingMessages,
-            limit,
-        );
+        self.kernel
+            .table
+            .pending_work_defaults()
+            .set_limit(dreamvm_process::PendingWorkKind::PendingMessages, limit);
         Ok(())
     }
 
@@ -1781,10 +1737,10 @@ impl Scheduler {
         } else {
             Some(dreamvm_process::PendingWorkLimit::new(cap)?)
         };
-        self.kernel.table.pending_work_defaults().set_limit(
-            dreamvm_process::PendingWorkKind::PendingSignals,
-            limit,
-        );
+        self.kernel
+            .table
+            .pending_work_defaults()
+            .set_limit(dreamvm_process::PendingWorkKind::PendingSignals, limit);
         Ok(())
     }
 
@@ -1801,8 +1757,9 @@ impl Scheduler {
 
     /// Set the code-loading mode for this scheduler.
     ///
-    /// The daemon calls this from `run_node` after `Scheduler::with_node`,
-    /// before any BEAM code runs, reflecting `VmConfig::boot.boot_mode`.
+    /// The daemon calls this from `run_node` after activating the VM identity
+    /// domain and before any BEAM code runs, reflecting
+    /// `VmConfig::boot.boot_mode`.
     ///
     /// - `Interactive` (the default): on-demand loading via `ensure_module_loaded`.
     /// - `Embedded`: autoload is skipped; `ModuleNotLoaded` arms `failed_autoload`
@@ -1945,10 +1902,7 @@ impl Scheduler {
     /// `erlang:function_exported/3` must observe them before their first call.
     /// DREAM still lowers executable Erlang wrapper bytecode lazily; this
     /// startup method does not add the module to the dispatch table.
-    pub fn register_preloaded_module_metadata(
-        &mut self,
-        module: &dreamvm_loader::ModuleRepr,
-    ) {
+    pub fn register_preloaded_module_metadata(&mut self, module: &dreamvm_loader::ModuleRepr) {
         self.env
             .code_server
             .lock()
@@ -2222,27 +2176,37 @@ impl Scheduler {
     pub fn render_process_snapshot(&self) -> String {
         use std::fmt::Write;
         let mut out = String::from("live processes:\n");
-        let mut pids: Vec<ErlPid> = self.kernel.table.iter_pids().collect();
+        let mut pids: Vec<DreamPid> = self.kernel.table.iter_pids().collect();
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
         pids.sort_by_key(|p| p.id());
         let runtime_helper_pid = self.runtime_helper_pid.clone();
         for pid in pids {
+            let resident_pid = self
+                .kernel
+                .table
+                .get(&pid)
+                .map(|process| process.pid.clone());
             let status_str = self
-                .kernel.table
+                .kernel
+                .table
                 .get(&pid)
                 .map(|p| format!("{:?}", p.status))
                 .unwrap_or_else(|| "<gone>".to_string());
-            let name = self
-                .kernel.table
-                .name_of_pid(&pid)
+            let name = resident_pid
+                .as_ref()
+                .and_then(|pid| self.kernel.table.name_of_pid(pid))
                 .map(|n| n.atom().as_str().to_owned());
             let mailbox_len = self
-                .kernel.table
+                .kernel
+                .table
                 .get(&pid)
                 .map(|p| p.inbox.message_len())
                 .unwrap_or(0);
-            let (module_name, ip, kind) = match self.pool.get_task(&pid) {
+            let (module_name, ip, kind) = match resident_pid
+                .as_ref()
+                .and_then(|pid| self.pool.get_task(pid))
+            {
                 Some(task) => {
                     // dispatch_module is the actually-executing module (set
                     // on every cross-module CallExt + on redirect); the
@@ -2321,7 +2285,8 @@ impl Scheduler {
     /// process slot.
     pub fn has_pending_traps(&self) -> bool {
         self.kernel.table.iter_pids().any(|pid| {
-            self.kernel.table
+            self.kernel
+                .table
                 .get(&pid)
                 .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
                 .unwrap_or(false)
@@ -2369,7 +2334,7 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn capture_resource_owner(
         &self,
-        pid: &ErlPid,
+        pid: &DreamPid,
     ) -> Option<dreamvm_resources::ResourceOwner> {
         self.kernel.capture_resource_owner(pid)
     }
@@ -2377,7 +2342,7 @@ impl Scheduler {
     /// Roll back a process home whose off-scheduler body could not be
     /// launched after its pid was installed.
     #[doc(hidden)]
-    pub fn reap_failed_process_home_spawn(&mut self, pid: &ErlPid) {
+    pub fn reap_failed_process_home_spawn(&mut self, pid: &DreamPid) {
         self.kernel.reap_failed_process_home_spawn(pid);
     }
 
@@ -2387,7 +2352,13 @@ impl Scheduler {
     /// through [`Self::process_table_mut`], which would skip native routing,
     /// ports, ETS, resources, application policy, and exit tracing.
     #[doc(hidden)]
-    pub fn terminate_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+    pub fn terminate_process(&mut self, pid: &DreamPid, reason: ExitReason) {
+        if pid
+            .local_parts(self.kernel.table.identity_domain())
+            .is_none()
+        {
+            return;
+        }
         if !reason.is_kill() && self.kernel.begin_hosted_exit(pid, &reason) {
             return;
         }
@@ -2396,7 +2367,13 @@ impl Scheduler {
 
     /// Reap a hosted-service reservation whose drive task never started.
     #[doc(hidden)]
-    pub fn reap_failed_hosted_service_start(&mut self, pid: &ErlPid) {
+    pub fn reap_failed_hosted_service_start(&mut self, pid: &DreamPid) {
+        if pid
+            .local_parts(self.kernel.table.identity_domain())
+            .is_none()
+        {
+            return;
+        }
         self.terminate_process_immediately(pid, ExitReason::Normal);
     }
 
@@ -2410,10 +2387,12 @@ impl Scheduler {
     /// scheduler (exited, or resident on a sibling after a migration). Not a
     /// stable API -- see [`ResumeFrameSnapshot`].
     #[doc(hidden)]
-    pub fn debug_resume_frame(&self, pid: &ErlPid) -> Option<ResumeFrameSnapshot> {
-        let interp = &self.pool.get_task(pid)?.interp;
+    pub fn debug_resume_frame(&self, pid: &DreamPid) -> Option<ResumeFrameSnapshot> {
+        pid.local_parts(self.kernel.table.identity_domain())?;
+        let resident_pid = self.kernel.table.resident_pid(pid)?;
+        let interp = &self.pool.get_task(&resident_pid)?.interp;
         let y0_ref = interp.y_stack.first().and_then(|t| match t.view() {
-            ReprView::Ref(r) => Some(r.inner().clone()),
+            ReprView::Ref(r) => Some(r.clone()),
             _ => None,
         });
         Some(ResumeFrameSnapshot {
@@ -2466,10 +2445,7 @@ impl Scheduler {
     }
 
     /// Install the complete distribution-inbox shard set.
-    pub(crate) fn install_dist_inbox_routes(
-        &mut self,
-        routes: crate::io::DistInboxRoutes,
-    ) {
+    pub(crate) fn install_dist_inbox_routes(&mut self, routes: crate::io::DistInboxRoutes) {
         self.io.dist_inbox_routes = Some(routes);
     }
 
@@ -2558,7 +2534,7 @@ impl Scheduler {
         home: usize,
         senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
-        home_of: Arc<dyn Fn(&erly_symbols::Pid) -> usize + Send + Sync>,
+        home_of: Arc<dyn Fn(&dreamvm_term::Pid) -> usize + Send + Sync>,
         activity_generation: Arc<std::sync::atomic::AtomicU64>,
         quiescence_wakes: Vec<Arc<std::sync::atomic::AtomicBool>>,
     ) {
@@ -2900,9 +2876,10 @@ impl Scheduler {
                 dreamvm_resources::cross_sched::CrossSchedSignal,
             >,
         >,
-        home_of: Box<dyn Fn(&erly_symbols::Pid) -> usize + Send + Sync>,
+        home_of: Box<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     ) {
-        self.kernel.table
+        self.kernel
+            .table
             .install_cross_sched_outbox(home, senders, home_of);
     }
 
@@ -3058,11 +3035,7 @@ impl Scheduler {
         let atoms = &self.env.atom_table;
         let table = Term::atom_indexed(atoms.intern("ac_tab").expect("atom table cap"));
         let key = Term::tuple2(
-            Term::atom_indexed(
-                atoms
-                    .intern("application_master")
-                    .expect("atom table cap"),
-            ),
+            Term::atom_indexed(atoms.intern("application_master").expect("atom table cap")),
             Term::atom_indexed(atoms.intern(app).expect("atom table cap")),
         );
         self.env
@@ -3100,7 +3073,7 @@ impl Scheduler {
 
     /// Remember the process identity OTP kernel processes recorded as their
     /// parent during boot.
-    pub(crate) fn record_boot_parent(&mut self, pid: ErlPid) {
+    pub(crate) fn record_boot_parent(&mut self, pid: dreamvm_term::Pid) {
         self.boot_parent_pid = Some(pid);
     }
 
@@ -3125,17 +3098,19 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn graceful_shutdown_pending(&self) -> bool {
         self.has_application_controller_shutdown_path()
-            || self
-                .running_application_masters()
-                .iter()
-                .any(|pid| {
-                    self.kernel.table.contains(pid)
-                        || self.kernel.table.is_alive_observed(pid)
-                })
+            || self.running_application_masters().iter().any(|pid| {
+                if pid
+                    .local_parts(self.kernel.table.identity_domain())
+                    .is_none()
+                {
+                    return false;
+                }
+                self.kernel.table.contains(pid) || self.kernel.table.is_alive_observed(pid)
+            })
     }
 
     /// Snapshot application master pids from OTP's live `ac_tab`.
-    fn running_application_masters(&self) -> Vec<ErlPid> {
+    fn running_application_masters(&self) -> Vec<dreamvm_term::Pid> {
         let atoms = &self.env.atom_table;
         let Ok(application_master) = atoms.intern("application_master") else {
             return Vec::new();
@@ -3174,7 +3149,7 @@ impl Scheduler {
                 && let Some(master) = fields.get(1)
                 && let ReprView::Pid(pid) = master.view()
             {
-                masters.push(pid.inner().clone());
+                masters.push(pid.clone());
             }
             rows = tail;
         }
@@ -3198,7 +3173,6 @@ impl Scheduler {
     pub fn init_otp_logger_ets(&mut self) {
         use dreamvm_ets::{TableOptions, TableType, WriteConcurrency};
         use dreamvm_term::Term;
-        use erly_symbols::Pid as ErlPid;
 
         // Check if the `logger` named table already exists (read lock).
         if self
@@ -3219,13 +3193,9 @@ impl Scheduler {
             .expect("atom table cap exceeded for 'logger'");
         let logger_term = Term::atom_indexed(logger_atom);
 
-        // Owner: synthesise a pid stamped with the live node atom (the table
-        // is named + global; the owner just prevents immediate GC and is not
-        // used for access checks on named tables in DREAM's implementation).
-        // Read the live node from the process table rather than hardcoding
-        // `nonode@nohost` so a `-name` daemon sees its own node atom in
-        // `ets:info(logger, owner)` rather than the boot sentinel.
-        let owner = ErlPid::new(self.process_table().local_node().clone(), 0, 0, 0);
+        // The task-less runtime helper owns synthetic runtime tables until OTP
+        // replaces them with its real services.
+        let owner = self.runtime_helper_pid.clone();
 
         let opts = TableOptions {
             table_type: TableType::Set,
@@ -3303,7 +3273,6 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn remove_synthetic_otp_logger_ets(&mut self) {
         use dreamvm_term::Term;
-        use erly_symbols::Pid as ErlPid;
 
         let logger = Term::atom_indexed(
             self.env
@@ -3311,7 +3280,7 @@ impl Scheduler {
                 .intern("logger")
                 .expect("atom table cap exceeded for 'logger'"),
         );
-        let owner = ErlPid::new(self.process_table().local_node().clone(), 0, 0, 0);
+        let owner = self.runtime_helper_pid.clone();
         let _ = self
             .env
             .ets_registry
@@ -3347,7 +3316,6 @@ impl Scheduler {
     pub fn init_otp_ac_tab_ets(&mut self) {
         use dreamvm_ets::{AccessMode, TableOptions, TableType};
         use dreamvm_term::Term;
-        use erly_symbols::Pid as ErlPid;
 
         // No-op if ac_tab already exists (full OTP boot created it).
         // get_by_name is &self: read lock.
@@ -3368,7 +3336,7 @@ impl Scheduler {
         };
 
         let ac_tab_term = mk_atom(self, "ac_tab");
-        let owner = ErlPid::new(self.process_table().local_node().clone(), 0, 0, 0);
+        let owner = self.runtime_helper_pid.clone();
 
         let opts = TableOptions {
             table_type: TableType::Set,
@@ -3430,8 +3398,17 @@ impl Scheduler {
     ///
     /// The task may be runnable or parked. Task-less runtime helpers, native
     /// processes, and tasks resident on another scheduler return `false`.
-    pub fn has_task(&self, pid: &erly_symbols::Pid) -> bool {
-        self.pool.has_task(pid)
+    pub fn has_task(&self, pid: &DreamPid) -> bool {
+        if pid
+            .local_parts(self.kernel.table.identity_domain())
+            .is_none()
+        {
+            return false;
+        }
+        self.kernel
+            .table
+            .resident_pid(pid)
+            .is_some_and(|pid| self.pool.has_task(&pid))
     }
 
     // -----------------------------------------------------------------------
@@ -3485,7 +3462,8 @@ impl Scheduler {
         // which walks the code index to map a pc to `{Module, Function, Arity}`.
         let current_functions = self.crashdump_current_functions();
         dump.processes = self
-            .kernel.table
+            .kernel
+            .table
             .process_snapshot()
             .into_iter()
             .map(|s| {
@@ -3667,17 +3645,30 @@ impl Scheduler {
     /// OTP: the proc-timer callback writes `c_p->def_arg_reg[0]` (the
     /// instruction after `wait_timeout`) into `c_p->i` on expiry
     /// (`emu/msg_instrs.tab` `wait.src`/`wait.int`).
-    pub(crate) fn resume_after_timeout(&mut self, pid: &ErlPid) {
+    pub(crate) fn resume_after_timeout(&mut self, pid: &DreamPid) {
         if let Some(timeout_ip) = self.kernel.table.take_receive_timeout_resume_ip(pid)
-            && let Some(task) = self.pool.get_task_mut(pid)
+            && let Some(resident_pid) = self
+                .kernel
+                .table
+                .get(pid)
+                .map(|process| process.pid.clone())
+            && let Some(task) = self.pool.get_task_mut(&resident_pid)
         {
             task.interp.ip = timeout_ip;
         }
     }
 
-    pub(crate) fn sync_task_priority(&mut self, pid: &ErlPid) {
+    pub(crate) fn sync_task_priority(&mut self, pid: &DreamPid) {
         let flag_prio = self.kernel.table.get(pid).map(|p| p.flags.priority);
-        if let (Some(prio), Some(task)) = (flag_prio, self.pool.get_task_mut(pid)) {
+        let resident_pid = self
+            .kernel
+            .table
+            .get(pid)
+            .map(|process| process.pid.clone());
+        let task = resident_pid
+            .as_ref()
+            .and_then(|pid| self.pool.get_task_mut(pid));
+        if let (Some(prio), Some(task)) = (flag_prio, task) {
             task.priority = Priority::from_process_priority(prio);
         }
     }
@@ -3689,7 +3680,13 @@ impl Scheduler {
     /// level. This is the wiring point for `process_flag(priority, P)`.
     ///
     /// OTP: `erts_set_process_priority` (`erl_process.c:9456-9470`).
-    pub fn set_process_priority(&mut self, pid: &ErlPid, prio: dreamvm_process::ProcessPriority) {
+    pub fn set_process_priority(&mut self, pid: &DreamPid, prio: dreamvm_process::ProcessPriority) {
+        if pid
+            .local_parts(self.kernel.table.identity_domain())
+            .is_none()
+        {
+            return;
+        }
         if let Some(proc) = self.kernel.table.get_mut(pid) {
             proc.flags.priority = prio;
         }
@@ -3716,7 +3713,11 @@ impl Scheduler {
     /// OTP: mirrors `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`,
     /// which transitions the receiving process `Waiting -> Runnable` whenever
     /// a non-message signal is enqueued in the outer queue.
-    pub fn wake_for_signal(&mut self, pid: ErlPid) {
+    pub fn wake_for_signal(&mut self, pid: dreamvm_term::Pid) {
+        let Some(_) = pid.local_parts(self.kernel.table.identity_domain()) else {
+            return;
+        };
+        let pid_key = pid.clone();
         if self.pool.get_task(&pid).is_none() {
             self.drain_taskless_process_work(&pid);
             // A fiber may have converted a lifecycle signal into a mailbox
@@ -3726,15 +3727,16 @@ impl Scheduler {
             return;
         }
         if self
-            .kernel.table
-            .get(&pid)
+            .kernel
+            .table
+            .get(&pid_key)
             .map(|p| p.wake_eligible())
             .unwrap_or(false)
         {
-            if let Some(proc) = self.kernel.table.get_mut(&pid) {
+            if let Some(proc) = self.kernel.table.get_mut(&pid_key) {
                 proc.status = ProcessStatus::Runnable;
             }
-            self.sync_task_priority(&pid);
+            self.sync_task_priority(&pid_key);
             self.pool.wake(pid);
             return;
         }
@@ -3742,8 +3744,9 @@ impl Scheduler {
         // fatal exits and direct exit/2 interrupt. A trapped linked exit waits
         // for the I/O result, preserving OTP's signal ordering.
         let interrupt = self
-            .kernel.table
-            .get(&pid)
+            .kernel
+            .table
+            .get(&pid_key)
             .map(|p| {
                 matches!(p.status, ProcessStatus::TrapWaiting)
                     && p.has_pending_trap_interrupt_exit()
@@ -4013,7 +4016,7 @@ mod tests {
     use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
     use dreamvm_process::{OffVmRemoteAction, ProcessPriority, SpawnOpts};
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
-    use dreamvm_term::{AtomIndex, Term};
+    use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
 
     static LIVE_PORT_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
 
@@ -4043,14 +4046,14 @@ mod tests {
 
     struct SchedulerDownProbe {
         callbacks: Arc<AtomicUsize>,
-        targets: Arc<Mutex<Vec<erly_symbols::Pid>>>,
+        targets: Arc<Mutex<Vec<DreamPid>>>,
     }
 
     fn scheduler_down_probe(
         value: &dyn std::any::Any,
         _env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv,
         _lease: dreamvm_resources::NativeResourceTypeLease,
-        pid: erly_symbols::Pid,
+        pid: DreamPid,
         _pid_domain: dreamvm_bif_traits::LocalPidDomain,
         _monitor: dreamvm_resources::NativeResourceMonitor,
     ) {
@@ -4091,19 +4094,16 @@ mod tests {
                 targets: Arc::clone(&targets),
             },
             set.lease_for::<SchedulerDownProbe>().unwrap(),
-            dreamvm_term::Ref::new(
-                erly_symbols::Ref::new(
-                    erly_symbols::Atom::known("nonode@nohost"),
-                    0,
-                    &[2, 0, 0],
-                )
-                .unwrap(),
-            ),
+            primary
+                .process_table()
+                .identity_domain()
+                .mint_ref([2, 0, 0])
+                .expect("active scheduler identity domain"),
         )
         .unwrap();
         let _monitor = resource
-            .monitor_process(target.clone(), primary.process_table().identity_domain())
-            .unwrap();
+            .monitor_process(&target)
+            .expect("the sibling process is live");
 
         sibling.terminate_process(&target, dreamvm_process::ExitReason::Normal);
         assert!(domain.has_pending_finalizers());
@@ -4135,19 +4135,17 @@ mod tests {
 
         let callbacks = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        let reference = erly_symbols::Ref::new(
-            erly_symbols::Atom::known("nonode@nohost"),
-            0,
-            &[1, 0, 0],
-        )
-        .unwrap();
         let resource = dreamvm_resources::NativeResourceArc::new(
             SchedulerFinalizerProbe {
                 callbacks: Arc::clone(&callbacks),
                 drops: Arc::clone(&drops),
             },
             set.lease_for::<SchedulerFinalizerProbe>().unwrap(),
-            dreamvm_term::Ref::new(reference),
+            scheduler
+                .process_table()
+                .identity_domain()
+                .mint_ref([1, 0, 0])
+                .expect("active scheduler identity domain"),
         )
         .unwrap();
 
@@ -4164,12 +4162,10 @@ mod tests {
     async fn dirty_process_queries_wake_for_every_synchronous_query() {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries;
 
-        let pid = ErlPid::new(
-            erly_symbols::Atom::known("nonode@nohost"),
-            17,
-            0,
-            0,
-        );
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = identity_domain
+            .mint_pid(17, 0)
+            .expect("valid local test pid");
         let name = erly_symbols::Atom::known("dirty_query_name");
 
         let (tx, rx) = mpsc::channel();
@@ -4177,6 +4173,7 @@ mod tests {
         let queries = Arc::new(SchedulerRustlerDirtyProcessQueries {
             tx,
             wake: Arc::clone(&wake),
+            identity_domain,
         });
         let canonical_worker = {
             let queries = Arc::clone(&queries);
@@ -4244,9 +4241,11 @@ mod tests {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries;
 
         let (tx, rx) = mpsc::channel();
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
         let queries = Arc::new(SchedulerRustlerDirtyProcessQueries {
             tx,
             wake: Arc::new(tokio::sync::Notify::new()),
+            identity_domain: identity_domain.clone(),
         });
         let worker = {
             let queries = Arc::clone(&queries);
@@ -4264,12 +4263,11 @@ mod tests {
         drop(rx);
         assert!(
             queries
-                .is_process_alive(&ErlPid::new(
-                    erly_symbols::Atom::known("nonode@nohost"),
-                    1,
-                    0,
-                    0,
-                ))
+                .is_process_alive(
+                    &identity_domain
+                        .mint_pid(1, 0)
+                        .expect("valid local test pid"),
+                )
                 .is_err(),
             "a stopped scheduler must reject new synchronous queries"
         );
@@ -4279,14 +4277,19 @@ mod tests {
     async fn dirty_process_effect_wakes_and_preserves_typed_send() {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects;
 
-        let node = erly_symbols::Atom::known("nonode@nohost");
-        let caller = ErlPid::new(node.clone(), 17, 0, 0);
-        let target = ErlPid::new(node, 18, 0, 0);
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let caller = identity_domain
+            .mint_pid(17, 0)
+            .expect("valid local caller pid");
+        let target = identity_domain
+            .mint_pid(18, 0)
+            .expect("valid local target pid");
         let (tx, rx) = mpsc::channel();
         let wake = Arc::new(tokio::sync::Notify::new());
         let effects = Arc::new(SchedulerRustlerDirtyProcessEffects {
             tx,
             wake: Arc::clone(&wake),
+            identity_domain,
         });
         let worker = {
             let effects = Arc::clone(&effects);
@@ -4320,13 +4323,18 @@ mod tests {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects;
 
         let (tx, rx) = mpsc::channel();
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
         let effects = Arc::new(SchedulerRustlerDirtyProcessEffects {
             tx,
             wake: Arc::new(tokio::sync::Notify::new()),
+            identity_domain: identity_domain.clone(),
         });
-        let node = erly_symbols::Atom::known("nonode@nohost");
-        let caller = ErlPid::new(node.clone(), 17, 0, 0);
-        let target = ErlPid::new(node, 18, 0, 0);
+        let caller = identity_domain
+            .mint_pid(17, 0)
+            .expect("valid local caller pid");
+        let target = identity_domain
+            .mint_pid(18, 0)
+            .expect("valid local target pid");
         let worker = {
             let effects = Arc::clone(&effects);
             let caller = caller.clone();
@@ -4347,7 +4355,7 @@ mod tests {
         );
     }
 
-    struct PortOwnerProbe(mpsc::Sender<ErlPid>);
+    struct PortOwnerProbe(mpsc::Sender<DreamPid>);
 
     impl NifResource for PortOwnerProbe {
         const RESOURCE_NAME: &'static str = "abnormal_port_owner_probe";
@@ -4358,7 +4366,7 @@ mod tests {
     }
 
     impl OnOwnerDown for PortOwnerProbe {
-        fn on_owner_down(&self, owner: &ErlPid) {
+        fn on_owner_down(&self, owner: &DreamPid) {
             self.0
                 .send(owner.clone())
                 .expect("owner-down observer remains live");
@@ -4559,9 +4567,12 @@ mod tests {
             .capture_resource_owner(&pid)
             .expect("new process has an owner capability");
         let (down_tx, down_rx) = mpsc::channel();
-        let resource = Resource::new_owned(PortOwnerProbe(down_tx), &owner)
-            .expect("track the port owner");
-        let port = erly_symbols::Port::new(pid.node().clone(), 7, 0);
+        let resource =
+            Resource::new_owned(PortOwnerProbe(down_tx), &owner).expect("track the port owner");
+        let port = sched
+            .vm_identity_domain()
+            .mint_port(7)
+            .expect("the test port fits this scheduler VM");
         let reason = ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("port_failure")));
 
         sched.deliver_port_exit_signal(&port, &pid, reason);
@@ -4607,8 +4618,8 @@ mod tests {
             .capture_resource_owner(&pid)
             .expect("native host has an owner capability");
         let (down_tx, down_rx) = mpsc::channel();
-        let resource = Resource::new_owned(PortOwnerProbe(down_tx), &owner)
-            .expect("track native host owner");
+        let resource =
+            Resource::new_owned(PortOwnerProbe(down_tx), &owner).expect("track native host owner");
         sched.process_table_mut().send(&pid, Term::from(1_i64));
 
         let _ = sched.run_one();
@@ -4764,7 +4775,7 @@ mod tests {
     #[test]
     fn timer_fires_and_delivers_timeout_tuple_with_concurrent_activity() {
         use dreamvm_process::{ProcessStatus, SpawnOpts};
-        use dreamvm_term::{Pid, ReprView, Term};
+        use dreamvm_term::{ReprView, Term};
 
         let atom_table = AtomTable::default();
         let (worker_module, worker_fn) = trivial_module(&atom_table, "worker", 1);
@@ -4782,10 +4793,14 @@ mod tests {
         // Register a due-now timer targeting the parked process. Delay 0 means
         // `now_ms()` (any value) is already >= the deadline.
         let now = dreamvm_timer::now_ms();
+        let target = sched
+            .process_table()
+            .resident_pid(&target_pid)
+            .expect("timer target remains resident");
         let timer_ref = sched.process_table_mut().timers_mut().start(
             now,
             0,
-            dreamvm_term::OffHeapTerm::detach(&Term::pid(Pid::new(target_pid.clone()))),
+            dreamvm_term::OffHeapTerm::detach(&Term::pid(target)),
             dreamvm_term::OffHeapTerm::detach(&Term::from(99i64)),
             dreamvm_timer::DeliveryKind::Wrapped,
         );
@@ -4817,8 +4832,7 @@ mod tests {
                 );
                 match elems[1].view() {
                     ReprView::Ref(r) => assert_eq!(
-                        *r.inner(),
-                        timer_ref,
+                        r, &timer_ref,
                         "element 1 must be the timer ref returned by start"
                     ),
                     other => panic!("element 1 must be the timer ref, got {other:?}"),
@@ -4866,7 +4880,7 @@ mod tests {
         );
 
         // Drive both to completion via run_one(), collecting exit order.
-        let mut exited: Vec<ErlPid> = vec![];
+        let mut exited: Vec<DreamPid> = vec![];
         loop {
             match sched.run_one() {
                 RunResult::Drained => break,
@@ -5474,7 +5488,7 @@ mod tests {
     /// Drive one slot and return the PID that yielded (the spinners only
     /// ever yield). Panics on any other outcome.
     #[cfg(test)]
-    fn yielder(sched: &mut Scheduler) -> ErlPid {
+    fn yielder(sched: &mut Scheduler) -> DreamPid {
         match sched.run_one() {
             RunResult::Yielded(p) => p,
             other => panic!("expected a yield, got {other:?}"),
@@ -5484,18 +5498,14 @@ mod tests {
     #[test]
     fn park_blocks_process_wake_unblocks_it() {
         use dreamvm_interp::{LatencyPolicy, ProcessImpl};
-        use dreamvm_term::Pid;
-        use erly_symbols::Atom;
-
         let atom_table = AtomTable::default();
         let mut pool: crate::pool::Pool<LatencyPolicy> = crate::pool::Pool::new();
 
-        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        let erl_pid = ErlPid::new(node, 42, 0, 0);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(42, 0).expect("active test VM domain");
 
         // Build a minimal task and enqueue it at Normal priority.
-        let term_pid = Pid::new(erl_pid.clone());
-        let interp = ProcessImpl::<LatencyPolicy>::new(term_pid.clone());
+        let interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
         let module = Arc::new({
             let name = atom_table.intern("smoke").unwrap();
             DreamModule::with_defaults(
@@ -5505,15 +5515,15 @@ mod tests {
                 dreamvm_ir::LabelOffsets::from_iter([(Label(1), 0)]),
             )
         });
-        let task = Task::new(term_pid, interp, module, Priority::Normal);
-        pool.enqueue(erl_pid.clone(), task, Priority::Normal);
+        let task = Task::new(pid.clone(), interp, module, Priority::Normal);
+        pool.enqueue(pid.clone(), task, Priority::Normal);
 
         // Dequeue to simulate the scheduler picking the process.
         let dequeued = pool.dequeue();
-        assert_eq!(dequeued, Some(erl_pid.clone()), "process must be dequeued");
+        assert_eq!(dequeued, Some(pid.clone()), "process must be dequeued");
 
         // Park it (it's been dequeued; task stays in map but not in run queue).
-        pool.park(&erl_pid);
+        pool.park(&pid);
 
         // Another dequeue must return None (nothing runnable).
         assert!(
@@ -5522,12 +5532,12 @@ mod tests {
         );
 
         // Wake it: re-enqueues at stored priority.
-        pool.wake(erl_pid.clone());
+        pool.wake(pid.clone());
 
         // Now it's runnable again.
         assert_eq!(
             pool.dequeue(),
-            Some(erl_pid),
+            Some(pid),
             "woken process must be dequeued again"
         );
     }
@@ -5546,18 +5556,20 @@ mod tests {
     }
 
     /// Construct an `erly_symbols::Ref` suitable for use as a monitor ref.
-    fn make_erl_ref_sched(n: u32) -> erly_symbols::Ref {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
-        erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
+    fn make_local_ref(sched: &Scheduler, n: u32) -> DreamRef {
+        sched
+            .vm_identity_domain()
+            .mint_ref([n, 0, 0])
+            .expect("valid reference in the scheduler VM")
     }
 
     /// Spawn a process into the scheduler's process table and set its status to
     /// `Waiting` so that `deliver_external` will flip it to `Runnable` and
-    /// record a wakeup entry.  Returns the spawned `ErlPid`.
+    /// record a wakeup entry. Returns the spawned exact DREAM pid.
     ///
     /// Using `process_table_mut().spawn()` (not `Scheduler::spawn`) avoids
     /// needing a full `DreamModule` just to get a pid into the table.
-    fn spawn_waiting_pid(sched: &mut Scheduler) -> ErlPid {
+    fn spawn_waiting_pid(sched: &mut Scheduler) -> DreamPid {
         use dreamvm_process::{ProcessStatus, SpawnOpts};
         let pid = sched.process_table_mut().spawn(SpawnOpts::default());
         sched
@@ -5568,17 +5580,40 @@ mod tests {
         pid
     }
 
+    /// Recover the authority-bearing identity for a process known to be
+    /// resident in this scheduler's table.
+    fn resident_pid(_sched: &Scheduler, pid: &DreamPid) -> DreamPid {
+        pid.clone()
+    }
+
+    /// Mint an intentionally absent PID in this scheduler's identity domain.
+    ///
+    /// Tests use this for dead-local routing. The numeric fields are fixture
+    /// data; VM authority comes from the scheduler domain, not from inspecting
+    /// the canonical node/creation fields.
+    fn absent_local_pid(sched: &Scheduler, pid: &ErlPid) -> DreamPid {
+        sched
+            .process_table()
+            .identity_domain()
+            .mint_pid(pid.id(), pid.serial())
+            .expect("active scheduler identity domain")
+    }
+
+    /// Mint a local reference from fixture words whose VM provenance is known
+    /// by construction (aliases and local monitor state).
+    fn local_fixture_ref(_sched: &Scheduler, reference: &DreamRef) -> DreamRef {
+        reference.clone()
+    }
+
     /// `apply_dist_events` with `DistEvent::Send` to a live pid delivers the
     /// message to the process mailbox and records a wakeup entry.
     #[test]
     fn apply_send_live_target_delivers_message() {
-        use dreamvm_term::Pid as DreamPid;
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let pid = spawn_waiting_pid(&mut sched);
-        let dream_pid = DreamPid::new(pid.clone());
+        let dream_pid = resident_pid(&sched, &pid);
 
         sched.apply_dist_events(vec![DistEvent::Send {
             to: dream_pid,
@@ -5598,8 +5633,6 @@ mod tests {
     /// no-op: the message is dropped and no wakeup is recorded.
     #[test]
     fn apply_send_dead_target_is_noop() {
-        use dreamvm_term::Pid as DreamPid;
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
@@ -5608,7 +5641,7 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::Send {
-            to: DreamPid::new(dead),
+            to: absent_local_pid(&sched, &dead),
             msg: off(Term::int(1)),
             trace_token: None,
         }]);
@@ -5628,9 +5661,10 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let pid = spawn_waiting_pid(&mut sched);
+        let registered_pid = resident_pid(&sched, &pid);
         sched
             .process_table_mut()
-            .register_name(name_idx, pid.clone())
+            .register_name(name_idx, registered_pid)
             .unwrap();
 
         sched.apply_dist_events(vec![DistEvent::RegSend {
@@ -5679,13 +5713,13 @@ mod tests {
 
         let pid = spawn_waiting_pid(&mut sched);
         let from = make_erl_pid_remote("remote@host");
-        let from_dream = DreamPid::new(from);
+        let from_dream = DreamPid::external(from);
 
         // kill atom -> ExitReason::Kill to verify the conversion path fires.
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 
         sched.apply_dist_events(vec![DistEvent::Exit {
-            to: DreamPid::new(pid.clone()),
+            to: resident_pid(&sched, &pid),
             from: from_dream,
             reason: off(reason_term),
             link_exit: true,
@@ -5725,8 +5759,8 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::Exit {
-            to: DreamPid::new(dead),
-            from: DreamPid::new(from),
+            to: absent_local_pid(&sched, &dead),
+            from: DreamPid::external(from),
             reason: off(reason_term),
             link_exit: false,
             trace_token: None,
@@ -5752,8 +5786,8 @@ mod tests {
         let from = make_erl_pid_remote("remote@host");
 
         sched.apply_dist_events(vec![DistEvent::Link {
-            to: DreamPid::new(pid.clone()),
-            from: DreamPid::new(from),
+            to: resident_pid(&sched, &pid),
+            from: DreamPid::external(from),
         }]);
 
         let proc = sched.process_table_mut().get_mut(&pid).unwrap();
@@ -5785,8 +5819,8 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::Link {
-            to: DreamPid::new(dead.clone()),
-            from: DreamPid::new(from.clone()),
+            to: absent_local_pid(&sched, &dead),
+            from: DreamPid::external(from.clone()),
         }]);
 
         assert!(
@@ -5798,8 +5832,8 @@ mod tests {
                 .process_table_mut()
                 .take_pending_dist_relationship_noprocs(),
             vec![PendingDistRelationshipNoproc::Link {
-                local: dead,
-                remote: from,
+                local: absent_local_pid(&sched, &dead),
+                remote: DreamPid::external(from),
             }]
         );
     }
@@ -5809,19 +5843,18 @@ mod tests {
     #[test]
     fn apply_monitor_p_live_target_pushes_signal() {
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let pid = spawn_waiting_pid(&mut sched);
         let watcher = make_erl_pid_remote("watcher@host");
-        let ref_ = make_erl_ref_sched(55);
+        let ref_ = make_local_ref(&sched, 55);
 
         sched.apply_dist_events(vec![DistEvent::MonitorP {
-            to: DreamPid::new(pid.clone()),
-            ref_: DreamRef::new(ref_),
-            by: DreamPid::new(watcher),
+            to: resident_pid(&sched, &pid),
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            ref_,
+            by: DreamPid::external(watcher),
         }]);
 
         let proc = sched.process_table_mut().get_mut(&pid).unwrap();
@@ -5845,22 +5878,21 @@ mod tests {
     /// flush.
     #[test]
     fn apply_monitor_p_dead_target_pushes_noproc_reply() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let dead = make_erl_pid_remote("nonode@nohost");
         let watcher = make_erl_pid_remote("watcher@host");
-        let ref_ = make_erl_ref_sched(91);
+        let ref_ = make_local_ref(&sched, 91);
 
         // Drain any init-time wakeups before the test event.
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::MonitorP {
-            to: DreamPid::new(dead.clone()),
-            ref_: DreamRef::new(ref_.clone()),
-            by: DreamPid::new(watcher.clone()),
+            to: absent_local_pid(&sched, &dead),
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            ref_: ref_.clone(),
+            by: DreamPid::external(watcher.clone()),
         }]);
 
         // No wakeup (the dead pid has no process entry).
@@ -5883,33 +5915,29 @@ mod tests {
             "NoprocReply::peer_node must be extracted from the watcher pid's node"
         );
         assert_eq!(
-            reply.watcher, watcher,
+            reply.watcher,
+            DreamPid::external(watcher.clone()),
             "NoprocReply::watcher must be the remote monitoring pid"
         );
         assert_eq!(
-            reply.to, dead,
-            "NoprocReply::to must be the non-existent local target pid"
+            reply.watched,
+            DistMonitorTarget::Pid(absent_local_pid(&sched, &dead)),
+            "NoprocReply::watched must be the non-existent local target pid"
         );
         assert_eq!(
             reply.ref_, ref_,
             "NoprocReply::ref_ must match the monitor reference"
         );
-        assert_eq!(
-            reply.watched_name, None,
-            "a pid-target monitor's noproc reply must carry no watched name \
-             (the watched slot is the pid)"
-        );
     }
 
     #[test]
     fn distribution_incarnation_reset_discards_pending_wire_replies() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         sched.apply_dist_events(vec![DistEvent::MonitorP {
-            to: DreamPid::new(make_erl_pid_remote("nonode@nohost")),
-            ref_: DreamRef::new(make_erl_ref_sched(92)),
-            by: DreamPid::new(make_erl_pid_remote("watcher@host")),
+            to: absent_local_pid(&sched, &make_erl_pid_remote("nonode@nohost")),
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            ref_: make_local_ref(&sched, 92),
+            by: DreamPid::external(make_erl_pid_remote("watcher@host")),
         }]);
         assert_eq!(sched.io.pending_dist_replies.len(), 1);
 
@@ -5931,20 +5959,19 @@ mod tests {
     /// `is_atom(watched)` branch (`dist.c:2367-2371`).
     #[test]
     fn apply_monitor_p_name_unregistered_noproc_reply_names_the_name() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let watcher = make_erl_pid_remote("watcher@host");
-        let ref_ = make_erl_ref_sched(71);
+        let ref_ = make_local_ref(&sched, 71);
 
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::MonitorPName {
             name: "no_such_name".to_string(),
-            ref_: DreamRef::new(ref_.clone()),
-            by: DreamPid::new(watcher.clone()),
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            ref_: ref_.clone(),
+            by: DreamPid::external(watcher.clone()),
         }]);
 
         let replies = sched.take_pending_dist_replies();
@@ -5953,13 +5980,18 @@ mod tests {
             1,
             "unregistered name must push one NoprocReply"
         );
-        assert_eq!(
-            replies[0].watched_name.as_deref(),
-            Some("no_such_name"),
+        assert!(
+            matches!(
+                &replies[0].watched,
+                DistMonitorTarget::Name { node, name }
+                    if node.as_str() == "watcher@host"
+                        && name.as_str() == "no_such_name"
+            ),
             "name-target noproc reply must carry the watched name, not a pid"
         );
         assert_eq!(
-            replies[0].watcher, watcher,
+            replies[0].watcher,
+            DreamPid::external(watcher),
             "reply watcher must be the remote monitoring pid"
         );
     }
@@ -5970,26 +6002,26 @@ mod tests {
     #[test]
     fn apply_monitor_p_name_live_name_delivers_monitor_signal() {
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let name_idx = atom_table.intern("live_server").unwrap();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let target = spawn_waiting_pid(&mut sched);
+        let registered_target = resident_pid(&sched, &target);
         sched
             .process_table_mut()
-            .register_name(name_idx, target.clone())
+            .register_name(name_idx, registered_target)
             .unwrap();
         let watcher = make_erl_pid_remote("watcher@host");
-        let ref_ = make_erl_ref_sched(72);
+        let ref_ = make_local_ref(&sched, 72);
 
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::MonitorPName {
             name: "live_server".to_string(),
-            ref_: DreamRef::new(ref_),
-            by: DreamPid::new(watcher),
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            ref_,
+            by: DreamPid::external(watcher),
         }]);
 
         assert!(
@@ -6020,9 +6052,10 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let target = spawn_waiting_pid(&mut sched);
+        let registered_target = resident_pid(&sched, &target);
         sched
             .process_table_mut()
-            .register_name(name_idx, target.clone())
+            .register_name(name_idx, registered_target)
             .unwrap();
         let from = make_erl_pid_remote("remote@host");
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
@@ -6031,7 +6064,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::RegExit {
             name: "exit_target".to_string(),
-            from: DreamPid::new(from),
+            from: DreamPid::external(from),
             reason: off(reason_term),
         }]);
 
@@ -6073,7 +6106,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::RegExit {
             name: "nobody".to_string(),
-            from: DreamPid::new(from),
+            from: DreamPid::external(from),
             reason: off(reason_term),
         }]);
 
@@ -6096,13 +6129,11 @@ mod tests {
     #[test]
     fn apply_alias_exit_live_alias_pushes_direct_exit_to_owner() {
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let owner = spawn_waiting_pid(&mut sched);
-        let alias_ref = make_erl_ref_sched(81);
+        let alias_ref = make_local_ref(&sched, 81);
         sched
             .process_table_mut()
             .insert_alias(alias_ref.clone(), owner.clone());
@@ -6112,8 +6143,8 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::AliasExit {
-            alias: DreamRef::new(alias_ref),
-            from: DreamPid::new(from),
+            alias: local_fixture_ref(&sched, &alias_ref),
+            from: DreamPid::external(from),
             reason: off(reason_term),
             priority: false,
         }]);
@@ -6136,20 +6167,18 @@ mod tests {
     /// is a silent no-op.
     #[test]
     fn apply_alias_exit_absent_alias_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let from = make_erl_pid_remote("remote@host");
-        let alias_ref = make_erl_ref_sched(82); // never inserted into alias_table
+        let alias_ref = make_local_ref(&sched, 82); // never inserted into alias_table
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::AliasExit {
-            alias: DreamRef::new(alias_ref),
-            from: DreamPid::new(from),
+            alias: local_fixture_ref(&sched, &alias_ref),
+            from: DreamPid::external(from),
             reason: off(reason_term),
             priority: false,
         }]);
@@ -6163,23 +6192,18 @@ mod tests {
     #[test]
     fn inbound_alias_send_routes_to_sibling_owner() {
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::Ref as DreamRef;
-
-        let set = SchedulerSet::build(
-            make_scheduler_with_atom_table(AtomTable::default()),
-            2,
-        );
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
         let mut primary = schedulers.remove(0);
         let mut sibling = schedulers.remove(0);
         let owner = spawn_waiting_pid(&mut sibling);
-        let alias_ref = make_erl_ref_sched(85);
+        let alias_ref = make_local_ref(&sibling, 85);
         sibling
             .process_table_mut()
             .insert_alias(alias_ref.clone(), owner.clone());
 
         primary.apply_dist_events(vec![DistEvent::AliasSend {
-            alias: DreamRef::new(alias_ref),
+            alias: local_fixture_ref(&primary, &alias_ref),
             msg: off(Term::int(42)),
             priority: false,
         }]);
@@ -6198,25 +6222,19 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use dreamvm_process::{
-            CompletionSender, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
-            PendingOffVmRemoteChannelDemonitor,
+            CompletionSender, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelDemonitor,
+            PendingOffVmRemoteChannelMonitor,
         };
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let alias = make_erl_ref_sched(83);
-        let local = "nonode@nohost"
-            .parse::<erly_symbols::Atom>()
-            .expect("atom");
-        let peer = "remote@host"
-            .parse::<erly_symbols::Atom>()
-            .expect("atom");
+        let alias = make_local_ref(&sched, 83);
+        let local = "nonode@nohost".parse::<erly_symbols::Atom>().expect("atom");
+        let peer = "remote@host".parse::<erly_symbols::Atom>().expect("atom");
         let target = ErlPid::new(peer, 8, 0, 0);
         let call = PendingOffVmRemoteChannelMonitor {
             ref_: alias.clone(),
-            wire_watcher: ErlPid::new(local, 0, 83, 0),
-            target: OffVmRemoteChannelTarget::Pid(target.clone()),
+            wire_watcher: DreamPid::external(ErlPid::new(local, 0, 83, 0)),
+            target: OffVmRemoteChannelTarget::Pid(DreamPid::external(target.clone())),
             action: OffVmRemoteAction::Call(off(Term::from(1i64))),
         };
         let outcomes = Arc::new(Mutex::new(Vec::new()));
@@ -6237,18 +6255,18 @@ mod tests {
         // The reply wins by wire order; the later exit finds a spent alias.
         sched.apply_dist_events(vec![
             DistEvent::AliasSend {
-                alias: DreamRef::new(alias.clone()),
+                alias: local_fixture_ref(&sched, &alias),
                 msg: off(reply.clone()),
                 priority: true,
             },
             DistEvent::MonitorPExit {
                 recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
-                ref_: DreamRef::new(alias.clone()),
-                from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(target)),
+                ref_: local_fixture_ref(&sched, &alias),
+                from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(target)),
                 reason: off(Term::atom(erly_symbols::Atom::known("normal"))),
             },
             DistEvent::AliasSend {
-                alias: DreamRef::new(alias.clone()),
+                alias: local_fixture_ref(&sched, &alias),
                 msg: off(late),
                 priority: true,
             },
@@ -6278,20 +6296,19 @@ mod tests {
     /// monitor by ref).
     #[test]
     fn apply_demonitor_p_name_uses_original_ref_binding_after_rename() {
-        use dreamvm_term::Ref as DreamRef;
-
         let atom_table = AtomTable::default();
         let name_idx = atom_table.intern("mon_target").unwrap();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let target = spawn_waiting_pid(&mut sched);
         let replacement = spawn_waiting_pid(&mut sched);
+        let registered_target = resident_pid(&sched, &target);
         sched
             .process_table_mut()
-            .register_name(name_idx.clone(), target.clone())
+            .register_name(name_idx.clone(), registered_target)
             .unwrap();
         let watcher = make_erl_pid_remote("watcher@host");
-        let ref_ = make_erl_ref_sched(83);
+        let ref_ = make_local_ref(&sched, 83);
 
         sched.process_table_mut().bind_inbound_dist_name_monitor(
             erly_symbols::NodeName::parse("watcher@host").unwrap(),
@@ -6304,16 +6321,18 @@ mod tests {
             .unwrap()
             .rare_mut()
             .monitors_in
-            .insert(ref_.clone(), watcher);
+            .insert(ref_.clone(), DreamPid::external(watcher));
         assert!(sched.process_table_mut().unregister_name(&name_idx));
+        let registered_replacement = resident_pid(&sched, &replacement);
         sched
             .process_table_mut()
-            .register_name(name_idx, replacement.clone())
+            .register_name(name_idx, registered_replacement)
             .unwrap();
 
         sched.apply_dist_events(vec![DistEvent::DemonitorPName {
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             name: "mon_target".to_string(),
-            ref_: DreamRef::new(ref_.clone()),
+            ref_: ref_.clone(),
         }]);
 
         let signal = sched
@@ -6342,16 +6361,15 @@ mod tests {
     /// name is a silent no-op (nothing to resolve, nothing to remove).
     #[test]
     fn apply_demonitor_p_name_unknown_name_is_noop() {
-        use dreamvm_term::Ref as DreamRef;
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let ref_ = make_erl_ref_sched(84);
+        let ref_ = make_local_ref(&sched, 84);
         // Must not panic, must not touch any table state.
         sched.apply_dist_events(vec![DistEvent::DemonitorPName {
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             name: "ghost_name".to_string(),
-            ref_: DreamRef::new(ref_),
+            ref_,
         }]);
     }
 
@@ -6360,14 +6378,12 @@ mod tests {
     #[test]
     fn apply_demonitor_p_live_target_removes_entry() {
         use dreamvm_process::SpawnOpts;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let watched = sched.process_table_mut().spawn(SpawnOpts::default());
         let watcher = make_erl_pid_remote("watcher@host");
-        let ref_ = make_erl_ref_sched(64);
+        let ref_ = make_local_ref(&sched, 64);
 
         // Pre-populate monitors_in as the MonitorP drain path would.
         sched
@@ -6376,11 +6392,11 @@ mod tests {
             .unwrap()
             .rare_mut()
             .monitors_in
-            .insert(ref_.clone(), watcher.clone());
+            .insert(ref_.clone(), DreamPid::external(watcher));
 
         sched.apply_dist_events(vec![DistEvent::DemonitorP {
-            to: DreamPid::new(watched.clone()),
-            ref_: DreamRef::new(ref_.clone()),
+            to: resident_pid(&sched, &watched),
+            ref_: ref_.clone(),
         }]);
         assert!(
             sched.kernel.drain_native_process_signals(&watched),
@@ -6402,18 +6418,16 @@ mod tests {
     /// silent no-op (nothing to remove, no panic).
     #[test]
     fn apply_demonitor_p_dead_target_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let dead = make_erl_pid_remote("nonode@nohost");
-        let ref_ = make_erl_ref_sched(7);
+        let ref_ = make_local_ref(&sched, 7);
 
         // Must not panic.
         sched.apply_dist_events(vec![DistEvent::DemonitorP {
-            to: DreamPid::new(dead),
-            ref_: DreamRef::new(ref_),
+            to: absent_local_pid(&sched, &dead),
+            ref_,
         }]);
     }
 
@@ -6422,22 +6436,21 @@ mod tests {
     #[test]
     fn apply_monitor_p_exit_live_target_pushes_down_signal() {
         use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let watcher_pid = spawn_waiting_pid(&mut sched);
         let watched = make_erl_pid_remote("remote@host");
-        let ref_ = make_erl_ref_sched(77);
+        let ref_ = make_local_ref(&sched, 77);
         let reason = Term::atom_indexed(sched.env.atom_table().intern("normal").unwrap());
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
-            recipient: dreamvm_resources::DistMonitorRecipient::Process(DreamPid::new(
-                watcher_pid.clone(),
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(resident_pid(
+                &sched,
+                &watcher_pid,
             )),
-            ref_: DreamRef::new(ref_),
-            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
+            ref_: local_fixture_ref(&sched, &ref_),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(watched)),
             reason: off(reason),
         }]);
 
@@ -6457,23 +6470,23 @@ mod tests {
     /// is a silent no-op.
     #[test]
     fn apply_monitor_p_exit_dead_target_is_noop() {
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let dead = make_erl_pid_remote("nonode@nohost");
         let watched = make_erl_pid_remote("remote@host");
-        let ref_ = make_erl_ref_sched(88);
+        let ref_ = make_local_ref(&sched, 88);
         let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
 
         // Drain any init-time wakeups before the test event.
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
-            recipient: dreamvm_resources::DistMonitorRecipient::Process(DreamPid::new(dead)),
-            ref_: DreamRef::new(ref_),
-            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(absent_local_pid(
+                &sched, &dead,
+            )),
+            ref_: local_fixture_ref(&sched, &ref_),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(watched)),
             reason: off(reason),
         }]);
 
@@ -6488,11 +6501,9 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use dreamvm_process::CompletionSender;
-        use dreamvm_term::Ref as DreamRef;
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let ref_ = make_erl_ref_sched(89);
+        let ref_ = make_local_ref(&sched, 89);
         let watched = make_erl_pid_remote("remote@host");
         let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
         let outcomes = Arc::new(Mutex::new(Vec::new()));
@@ -6506,8 +6517,8 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
             recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
-            ref_: DreamRef::new(ref_.clone()),
-            from: dreamvm_resources::DistMonitorObject::Pid(dreamvm_term::Pid::new(watched)),
+            ref_: local_fixture_ref(&sched, &ref_),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(watched)),
             reason: off(reason.clone()),
         }]);
 
@@ -6535,13 +6546,9 @@ mod tests {
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let ref_ = make_erl_ref_sched(90);
-        let local = "nonode@nohost"
-            .parse::<erly_symbols::Atom>()
-            .expect("atom");
-        let peer = "remote@host"
-            .parse::<erly_symbols::Atom>()
-            .expect("atom");
+        let ref_ = make_local_ref(&sched, 90);
+        let local = "nonode@nohost".parse::<erly_symbols::Atom>().expect("atom");
+        let peer = "remote@host".parse::<erly_symbols::Atom>().expect("atom");
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
         sched.process_table_mut().insert_channel_alias(
@@ -6554,8 +6561,10 @@ mod tests {
             .process_table_mut()
             .queue_off_vm_remote_channel_monitor(PendingOffVmRemoteChannelMonitor {
                 ref_: ref_.clone(),
-                wire_watcher: ErlPid::new(local, 0, 90, 0),
-                target: OffVmRemoteChannelTarget::Pid(ErlPid::new(peer, 9, 0, 0)),
+                wire_watcher: DreamPid::external(ErlPid::new(local, 0, 90, 0)),
+                target: OffVmRemoteChannelTarget::Pid(DreamPid::external(ErlPid::new(
+                    peer, 9, 0, 0,
+                ))),
                 action: OffVmRemoteAction::Call(off(Term::from(90i64))),
             });
 
@@ -6568,18 +6577,18 @@ mod tests {
             local_monitors: vec![],
         }]);
 
-        let noconnection = Term::atom_indexed(
-            sched
-                .env
-                .atom_table()
-                .intern("noconnection")
-                .expect("atom"),
-        );
+        let noconnection =
+            Term::atom_indexed(sched.env.atom_table().intern("noconnection").expect("atom"));
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
             vec![Err(off(noconnection))]
         );
-        assert!(sched.process_table().pending_off_vm_remote_channel_monitors.is_empty());
+        assert!(
+            sched
+                .process_table()
+                .pending_off_vm_remote_channel_monitors
+                .is_empty()
+        );
     }
 
     /// A cross-scheduler `Monitor` whose target is already DEAD delivers an
@@ -6600,8 +6609,6 @@ mod tests {
     fn cross_sched_monitor_dead_target_delivers_noproc_down() {
         use dreamvm_process::signal_queue::Signal;
         use dreamvm_resources::cross_sched::CrossSchedSignal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
@@ -6609,14 +6616,14 @@ mod tests {
         // local-node pid absent from the table (already dead).
         let watcher = spawn_waiting_pid(&mut sched);
         let dead = make_erl_pid_remote("nonode@nohost");
-        let ref_ = make_erl_ref_sched(91);
+        let ref_ = make_local_ref(&sched, 91);
 
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
-            target: DreamPid::new(dead.clone()),
-            from: DreamPid::new(watcher.clone()),
-            mref: DreamRef::new(ref_.clone()),
+            target: absent_local_pid(&sched, &dead),
+            from: resident_pid(&sched, &watcher),
+            mref: local_fixture_ref(&sched, &ref_),
         });
 
         let proc = sched.process_table_mut().get_mut(&watcher).unwrap();
@@ -6646,20 +6653,24 @@ mod tests {
     fn cross_sched_monitor_dead_target_queues_remote_noproc_reply() {
         use dreamvm_process::PendingDistRelationshipNoproc;
         use dreamvm_resources::cross_sched::CrossSchedSignal;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
-
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let dead = make_erl_pid_remote("nonode@nohost");
         let watcher = make_erl_pid_remote("watcher@host");
-        let ref_ = make_erl_ref_sched(92);
+        let ref_ = make_local_ref(&sched, 92);
+        let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
+        let dead_local = absent_local_pid(&sched, &dead);
         sched
             .process_table_mut()
-            .remember_inbound_dist_name_monitor(ref_.clone(), dead.clone());
+            .remember_inbound_dist_name_monitor(
+                peer_node.clone(),
+                ref_.clone(),
+                dead_local.clone(),
+            );
 
         sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
-            target: DreamPid::new(dead.clone()),
-            from: DreamPid::new(watcher.clone()),
-            mref: DreamRef::new(ref_.clone()),
+            target: dead_local.clone(),
+            from: DreamPid::external(watcher.clone()),
+            mref: ref_.clone(),
         });
 
         assert_eq!(
@@ -6667,15 +6678,15 @@ mod tests {
                 .process_table_mut()
                 .take_pending_dist_relationship_noprocs(),
             vec![PendingDistRelationshipNoproc::Monitor {
-                local: dead,
-                watcher,
+                local: dead_local,
+                watcher: DreamPid::external(watcher),
                 ref_: ref_.clone(),
             }]
         );
         assert_eq!(
             sched
                 .process_table_mut()
-                .cancel_inbound_dist_name_monitor(&ref_),
+                .cancel_inbound_dist_name_monitor(&peer_node, &ref_),
             None,
             "the noproc reply retires a registered-name selection immediately"
         );
@@ -6698,8 +6709,8 @@ mod tests {
         let from = make_erl_pid_remote("remote@host");
 
         sched.apply_dist_events(vec![DistEvent::Unlink {
-            to: DreamPid::new(pid.clone()),
-            from: DreamPid::new(from),
+            to: resident_pid(&sched, &pid),
+            from: DreamPid::external(from),
             id: 42,
         }]);
 
@@ -6731,8 +6742,8 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::Unlink {
-            to: DreamPid::new(dead),
-            from: DreamPid::new(from),
+            to: absent_local_pid(&sched, &dead),
+            from: DreamPid::external(from),
             id: 7,
         }]);
 
@@ -6859,7 +6870,7 @@ mod tests {
     fn signal_delivery_isolated_across_alternating_and_recreated_vms() {
         use dreamvm_process::SpawnOpts;
 
-        fn subscribe(scheduler: &mut Scheduler) -> erly_symbols::Pid {
+        fn subscribe(scheduler: &mut Scheduler) -> DreamPid {
             let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
             scheduler
                 .process_table_mut()
@@ -6867,7 +6878,7 @@ mod tests {
             pid
         }
 
-        fn message_count(scheduler: &Scheduler, pid: &erly_symbols::Pid) -> usize {
+        fn message_count(scheduler: &Scheduler, pid: &DreamPid) -> usize {
             scheduler
                 .process_table()
                 .get(pid)
@@ -6906,7 +6917,7 @@ mod tests {
     fn signal_server_delivery_mode_is_owned_per_vm() {
         use dreamvm_process::SpawnOpts;
 
-        fn install_server(scheduler: &mut Scheduler) -> erly_symbols::Pid {
+        fn install_server(scheduler: &mut Scheduler) -> DreamPid {
             let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
             let name = scheduler
                 .env
@@ -6965,20 +6976,6 @@ mod tests {
     }
 
     #[test]
-    fn sibling_schedulers_inherit_the_wire_node_alias() {
-        let mut primary = make_scheduler_with_atom_table(AtomTable::default());
-        let alias = erly_symbols::Atom::known("embedded@host");
-        primary
-            .process_table_mut()
-            .set_wire_node_alias(alias.clone());
-
-        let sibling = primary.new_sibling(SchedulerId(2));
-
-        assert!(sibling.process_table().is_local_node(&alias));
-        assert_eq!(sibling.process_table().wire_node_alias(), Some(&alias));
-    }
-
-    #[test]
     fn scheduler_components_receive_one_vm_identity_at_construction() {
         let primary = make_scheduler_with_atom_table(AtomTable::default());
         let sibling = primary.new_sibling(SchedulerId(2));
@@ -6986,11 +6983,11 @@ mod tests {
 
         let domain = primary.process_table().identity_domain();
         assert!(domain.same_vm(primary.io.port_table.identity_domain()));
-        assert!(domain.same_vm(primary.kernel.reply_scope().domain()));
+        assert!(primary.kernel.reply_scope().belongs_to(domain));
         assert!(domain.same_vm(primary.eval_handle().vm_identity_domain()));
         assert!(domain.same_vm(sibling.process_table().identity_domain()));
         assert!(domain.same_vm(sibling.io.port_table.identity_domain()));
-        assert!(domain.same_vm(sibling.kernel.reply_scope().domain()));
+        assert!(sibling.kernel.reply_scope().belongs_to(domain));
         assert!(domain.same_vm(sibling.eval_handle().vm_identity_domain()));
         assert!(
             !domain.same_vm(independent.process_table().identity_domain()),
@@ -7010,10 +7007,6 @@ mod tests {
         let sibling_port_domain = sibling.io.port_table.identity_domain();
         let primary_reply_scope = primary.kernel.reply_scope();
         let sibling_reply_scope = sibling.kernel.reply_scope();
-        let primary_reply_domain = primary_reply_scope.domain();
-        let sibling_reply_domain = sibling_reply_scope.domain();
-        let pid_node = primary.process_table().arc_pid_gen().node().clone();
-        let pid_creation = primary.process_table().arc_pid_gen().creation();
         let existing_pid = primary.runtime_helper_pid.clone();
         let wire = VmWireIdentity::new(
             erly_symbols::NodeName::parse("activated@host").expect("valid node name"),
@@ -7024,25 +7017,27 @@ mod tests {
             .vm_identity_domain()
             .begin_distribution_incarnation()
             .unwrap();
-        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
-            wire.node().clone(),
-            wire.creation(),
-        )
-        .unwrap();
+        let mut reservation =
+            dreamvm_term::NodeIdentityReservation::exact(wire.node().clone(), wire.creation())
+                .unwrap();
         primary
             .vm_identity_domain()
             .activate_distribution(&incarnation, &mut reservation)
             .unwrap();
 
         for (label, domain) in [
-            ("primary retained handle", primary_handle.vm_identity_domain()),
-            ("sibling retained handle", sibling_handle.vm_identity_domain()),
+            (
+                "primary retained handle",
+                primary_handle.vm_identity_domain(),
+            ),
+            (
+                "sibling retained handle",
+                sibling_handle.vm_identity_domain(),
+            ),
             ("primary process table", primary_domain),
             ("sibling process table", sibling_domain),
             ("primary port table", primary_port_domain),
             ("sibling port table", sibling_port_domain),
-            ("primary reply scope", primary_reply_domain),
-            ("sibling reply scope", sibling_reply_domain),
         ] {
             assert!(
                 primary_domain.same_vm(domain),
@@ -7055,19 +7050,17 @@ mod tests {
             );
         }
 
-        assert_eq!(primary.process_table().arc_pid_gen().node(), &pid_node);
+        assert!(primary_reply_scope.belongs_to(primary_domain));
+        assert!(sibling_reply_scope.belongs_to(primary_domain));
         assert_eq!(
-            primary.process_table().arc_pid_gen().creation(),
-            pid_creation
+            primary.process_table().local_node().as_str(),
+            wire.node().as_str()
         );
-        assert_eq!(primary.process_table().local_node(), &pid_node);
-        assert_eq!(sibling.process_table().local_node(), &pid_node);
+        assert_eq!(
+            sibling.process_table().local_node().as_str(),
+            wire.node().as_str()
+        );
         assert!(primary.process_table().is_alive(&existing_pid));
-        assert!(
-            primary.process_table().wire_node_alias().is_none()
-                && sibling.process_table().wire_node_alias().is_none(),
-            "domain publication does not mutate per-table routing aliases"
-        );
     }
 
     #[test]
@@ -7085,11 +7078,9 @@ mod tests {
         );
 
         let first_incarnation = retained.begin_distribution_incarnation().unwrap();
-        let mut first_reservation = dreamvm_term::NodeIdentityReservation::exact(
-            first.node().clone(),
-            first.creation(),
-        )
-        .unwrap();
+        let mut first_reservation =
+            dreamvm_term::NodeIdentityReservation::exact(first.node().clone(), first.creation())
+                .unwrap();
         retained
             .activate_distribution(&first_incarnation, &mut first_reservation)
             .unwrap();
@@ -7098,11 +7089,9 @@ mod tests {
             .finish_distribution_stop(first_incarnation)
             .unwrap();
         let second_incarnation = retained.begin_distribution_incarnation().unwrap();
-        let mut second_reservation = dreamvm_term::NodeIdentityReservation::exact(
-            second.node().clone(),
-            second.creation(),
-        )
-        .unwrap();
+        let mut second_reservation =
+            dreamvm_term::NodeIdentityReservation::exact(second.node().clone(), second.creation())
+                .unwrap();
         retained
             .activate_distribution(&second_incarnation, &mut second_reservation)
             .unwrap();
@@ -7232,7 +7221,7 @@ mod tests {
         let visible_idx = sched.env.atom_table().intern("visible").unwrap();
 
         // Read a subscriber's single nodeup Info map as a Vec of (key,value).
-        let read_map_info = |sched: &Scheduler, pid: &ErlPid| -> Vec<(Term, Term)> {
+        let read_map_info = |sched: &Scheduler, pid: &DreamPid| -> Vec<(Term, Term)> {
             let proc = sched.process_table().get(pid).unwrap();
             assert_eq!(
                 proc.inbox.message_len(),
@@ -7439,7 +7428,7 @@ mod tests {
 
         // Helper: read the single message's node_type Info value (a 3-tuple with
         // a flat-map Info).
-        let read_node_type = |sched: &Scheduler, pid: &ErlPid| -> Term {
+        let read_node_type = |sched: &Scheduler, pid: &DreamPid| -> Term {
             let proc = sched.process_table().get(pid).unwrap();
             assert_eq!(
                 proc.inbox.message_len(),
@@ -7604,7 +7593,7 @@ mod tests {
 
         // Pull the `nodedown_reason` value out of the nth `{nodedown, Node, Info}`
         // message's flat-map Info.
-        let read_reason = |sched: &Scheduler, pid: &ErlPid, n: usize| -> Term {
+        let read_reason = |sched: &Scheduler, pid: &DreamPid, n: usize| -> Term {
             let proc = sched.process_table().get(pid).unwrap();
             assert_eq!(
                 proc.inbox.message_len(),
@@ -7773,7 +7762,7 @@ mod tests {
         use dreamvm_process::signal_queue::Signal;
         use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
         use dreamvm_resources::DistInboxNodeDownCause;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView};
+        use dreamvm_term::{Pid as DreamPid, ReprView};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -7794,7 +7783,7 @@ mod tests {
             .push(MonitorNodesOpts::BARE);
 
         let remote = make_erl_pid_remote("gone@host");
-        let monitor_ref = make_erl_ref_sched(202);
+        let monitor_ref = make_local_ref(&sched, 202);
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -7805,11 +7794,14 @@ mod tests {
             node: erly_symbols::NodeName::parse("gone@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             notify_node_observers: true,
-            link_pairs: vec![(DreamPid::new(linker.clone()), DreamPid::new(remote.clone()))],
+            link_pairs: vec![(
+                resident_pid(&sched, &linker),
+                DreamPid::external(remote.clone()),
+            )],
             local_monitors: vec![(
-                dreamvm_resources::DistMonitorRecipient::Process(DreamPid::new(watcher.clone())),
-                DreamRef::new(monitor_ref.clone()),
-                dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(remote.clone())),
+                dreamvm_resources::DistMonitorRecipient::Process(resident_pid(&sched, &watcher)),
+                local_fixture_ref(&sched, &monitor_ref),
+                dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(remote.clone())),
             )],
         }]);
 
@@ -7887,11 +7879,11 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use dreamvm_process::{
-            CompletionSender, MonitorNodesOpts, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
-            SpawnOpts, signal_queue::Signal,
+            CompletionSender, MonitorNodesOpts, OffVmRemoteChannelTarget,
+            PendingOffVmRemoteChannelMonitor, SpawnOpts, signal_queue::Signal,
         };
         use dreamvm_resources::{DistInboxNodeDownCause, DistMonitorRecipient};
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView};
+        use dreamvm_term::{Pid as DreamPid, ReprView};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -7906,11 +7898,9 @@ mod tests {
             .push(MonitorNodesOpts::BARE);
 
         let remote = make_erl_pid_remote("peer@host");
-        let process_ref = make_erl_ref_sched(203);
-        let channel_ref = make_erl_ref_sched(204);
-        let local = "nonode@nohost"
-            .parse::<erly_symbols::Atom>()
-            .expect("atom");
+        let process_ref = make_local_ref(&sched, 203);
+        let channel_ref = make_local_ref(&sched, 204);
+        let local = "nonode@nohost".parse::<erly_symbols::Atom>().expect("atom");
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
         sched.process_table_mut().insert_channel_alias(
@@ -7923,8 +7913,8 @@ mod tests {
             .process_table_mut()
             .establish_off_vm_remote_channel_monitor(&PendingOffVmRemoteChannelMonitor {
                 ref_: channel_ref.clone(),
-                wire_watcher: ErlPid::new(local, 0, 204, 0),
-                target: OffVmRemoteChannelTarget::Pid(remote.clone()),
+                wire_watcher: DreamPid::external(ErlPid::new(local, 0, 204, 0)),
+                target: OffVmRemoteChannelTarget::Pid(DreamPid::external(remote.clone())),
                 action: OffVmRemoteAction::Call(off(Term::from(1i64))),
             });
 
@@ -7936,14 +7926,14 @@ mod tests {
             link_pairs: vec![],
             local_monitors: vec![
                 (
-                    DistMonitorRecipient::Process(DreamPid::new(watcher.clone())),
-                    DreamRef::new(process_ref),
-                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(remote.clone())),
+                    DistMonitorRecipient::Process(resident_pid(&sched, &watcher)),
+                    local_fixture_ref(&sched, &process_ref),
+                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(remote.clone())),
                 ),
                 (
                     DistMonitorRecipient::ChannelAlias,
-                    DreamRef::new(channel_ref),
-                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(remote)),
+                    local_fixture_ref(&sched, &channel_ref),
+                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(remote)),
                 ),
             ],
         }]);
@@ -8001,14 +7991,12 @@ mod tests {
     /// only that the drain ran, not that the process was scheduled.
     #[test]
     fn dist_inbox_drain_delivers_send_via_run_one() {
-        use dreamvm_term::Pid as DreamPid;
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         // Spawn a process directly in the ProcessTable and park it Waiting.
         let pid = spawn_waiting_pid(&mut sched);
-        let dream_pid = DreamPid::new(pid.clone());
+        let dream_pid = resident_pid(&sched, &pid);
 
         // Obtain the inbox sender without touching process_table_mut().
         let tx = sched.dist_inbox_sender();
@@ -8092,6 +8080,7 @@ mod tests {
     fn taskless_drain_checks_signal_limits_before_fold_and_message_limits_after() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let sender = sched.process_table_mut().spawn(SpawnOpts::default());
+        let sender_pid = resident_pid(&sched, &sender);
         let signal_limited = sched
             .process_table_mut()
             .try_spawn(SpawnOpts {
@@ -8108,7 +8097,7 @@ mod tests {
             .get_mut(&signal_limited)
             .unwrap()
             .push_signal(dreamvm_process::Signal::Exit {
-                from: dreamvm_term::Pid::new(sender.clone()),
+                from: sender_pid.clone(),
                 reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
                 link_exit: false,
                 normal_kills: false,
@@ -8130,13 +8119,10 @@ mod tests {
                 ..SpawnOpts::default()
             })
             .unwrap();
-        let process = sched
-            .process_table_mut()
-            .get_mut(&message_limited)
-            .unwrap();
+        let process = sched.process_table_mut().get_mut(&message_limited).unwrap();
         process.flags.trap_exit = true;
         process.push_signal(dreamvm_process::Signal::Exit {
-            from: dreamvm_term::Pid::new(sender),
+            from: sender_pid,
             reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
             link_exit: false,
             normal_kills: false,
@@ -8214,10 +8200,10 @@ mod tests {
             events.iter().any(|event| {
                 matches!(event.view(), ReprView::Tuple(fields)
                     if fields.len() == 5
-                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid.inner() == &sender)
+                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &sender)
                         && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
                         && matches!(fields[3].view(), ReprView::Int(42))
-                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid.inner() == &target))
+                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid == &target))
             }),
             "the traced native sender must emit the ordinary send event; got {events:?}"
         );
@@ -8262,10 +8248,10 @@ mod tests {
             events.iter().any(|event| {
                 matches!(event.view(), ReprView::Tuple(fields)
                     if fields.len() == 5
-                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid.inner() == &sender)
+                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &sender)
                         && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
                         && fields[3] == reply
-                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid.inner() == &caller))
+                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid == &caller))
             }),
             "a traced native gen_server reply must emit a send event; got {events:?}"
         );
@@ -8327,7 +8313,7 @@ mod tests {
             true,
         );
         sched.process_table_mut().link(&host, &linked);
-        let mref = make_erl_ref_sched(4242);
+        let mref = make_local_ref(&sched, 4242);
         sched
             .process_table_mut()
             .monitor(&monitor, &host, mref.clone())
@@ -8382,7 +8368,7 @@ mod tests {
             "linked EXIT tag"
         );
         assert!(
-            matches!(parts[1].view(), ReprView::Pid(pid) if pid.inner() == &host),
+            matches!(parts[1].view(), ReprView::Pid(pid) if pid == &host),
             "linked EXIT sender"
         );
         assert_rust_panic_reason(parts[2].view(), "linked EXIT reason");
@@ -8402,7 +8388,7 @@ mod tests {
             "monitor DOWN tag"
         );
         assert!(
-            matches!(parts[1].view(), ReprView::Ref(ref_) if ref_.inner() == &mref),
+            matches!(parts[1].view(), ReprView::Ref(ref_) if ref_ == &mref),
             "monitor DOWN reference"
         );
         assert!(
@@ -8410,7 +8396,7 @@ mod tests {
             "monitor DOWN type"
         );
         assert!(
-            matches!(parts[3].view(), ReprView::Pid(pid) if pid.inner() == &host),
+            matches!(parts[3].view(), ReprView::Pid(pid) if pid == &host),
             "monitor DOWN object"
         );
         assert_rust_panic_reason(parts[4].view(), "monitor DOWN reason");
@@ -8741,11 +8727,7 @@ mod tests {
             "drive_rust_hosts must flush all queued mailbox messages through handle_message"
         );
         assert_eq!(
-            observed_pid
-                .lock()
-                .expect("pid observation lock")
-                .as_ref()
-                .map(dreamvm_term::Pid::inner),
+            observed_pid.lock().expect("pid observation lock").as_ref(),
             Some(&host_pid),
             "native work must carry its own pid through VM-scoped host services"
         );
@@ -8925,7 +8907,6 @@ mod tests {
     /// unblocks immediately rather than waiting for the safety-net timeout.
     #[tokio::test]
     async fn dist_inbox_notify_wakes_idle_select_on_push() {
-        use dreamvm_term::Pid as DreamPid;
         use std::time::{Duration, Instant};
 
         let atom_table = AtomTable::default();
@@ -8942,9 +8923,13 @@ mod tests {
         // Give the waiter a moment to arm, then push + notify.
         tokio::task::yield_now().await;
 
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+        let target = sched
+            .process_table()
+            .identity_domain()
+            .mint_pid(1, 0)
+            .expect("active scheduler identity domain");
         tx.push(DistEvent::Send {
-            to: DreamPid::new(erly_symbols::Pid::new(node, 1, 0, 0)),
+            to: target,
             msg: off(dreamvm_term::Term::int(42)),
             trace_token: None,
         });
@@ -8978,17 +8963,15 @@ mod tests {
         use dreamvm_port::{PortConfig, PortTable};
         use std::time::{Duration, Instant};
 
-        let mut table = PortTable::new();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let mut table = PortTable::new(domain.clone());
         let config = PortConfig {
             program: "/bin/echo".to_string(),
             args: vec!["hello".to_string()],
             binary_mode: true,
             ..Default::default()
         };
-        let owner = {
-            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-            erly_symbols::Pid::new(node, 1, 0, 0)
-        };
+        let owner = domain.mint_pid(1, 0).expect("test owner PID");
         let handle = tokio::runtime::Handle::current();
         table
             .open_port(&config, owner, &handle)
@@ -9049,10 +9032,10 @@ mod tests {
             binary_mode: true,
             ..Default::default()
         };
-        let owner = {
-            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-            erly_symbols::Pid::new(node, 1, 0, 0)
-        };
+        let owner = sched
+            .vm_identity_domain()
+            .mint_pid(1, 0)
+            .expect("the synthetic owner fits this scheduler VM");
         let handle = tokio::runtime::Handle::current();
         sched
             .port_table_mut()
@@ -9109,10 +9092,10 @@ mod tests {
             binary_mode: true,
             ..Default::default()
         };
-        let owner = {
-            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-            erly_symbols::Pid::new(node, 1, 0, 0)
-        };
+        let owner = sched
+            .vm_identity_domain()
+            .mint_pid(1, 0)
+            .expect("the synthetic owner fits this scheduler VM");
         let handle = tokio::runtime::Handle::current();
         sched
             .port_table_mut()
@@ -9174,14 +9157,17 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let registry = sched.socket_delivery_registry();
-        let owner = {
-            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-            dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 7, 0, 0))
-        };
+        let owner = sched
+            .process_table()
+            .identity_domain()
+            .mint_pid(7, 0)
+            .expect("active scheduler identity domain");
         let socket_term =
             dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
         let (_tx, rx) = std::sync::mpsc::channel();
-        let id = registry.register(owner.clone(), socket_term, SocketKind::Tcp);
+        let id = registry
+            .register(owner.clone(), socket_term, SocketKind::Tcp)
+            .expect("the socket registration fits the VM-local id space");
         registry.arm(id, ActiveMode::Once, owner, Some(rx));
 
         let waker = registry.waker();
@@ -9209,8 +9195,11 @@ mod tests {
         use dreamvm_resources::socket_delivery::SocketKind;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-        let owner = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 8, 0, 0));
+        let owner = sched
+            .process_table()
+            .identity_domain()
+            .mint_pid(8, 0)
+            .expect("active scheduler identity domain");
         let socket_term =
             dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
         sched
@@ -9270,11 +9259,13 @@ mod tests {
         // notify-select path (its gate requires an armed registration for a
         // pure-socket client with an empty port table).
         let registry = sched.socket_delivery_registry();
-        let owner = dreamvm_term::Pid::new(pid.clone());
+        let owner = resident_pid(&sched, &pid);
         let socket_term =
             dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
         let (_tx, rx) = std::sync::mpsc::channel();
-        let id = registry.register(owner.clone(), socket_term, SocketKind::Tcp);
+        let id = registry
+            .register(owner.clone(), socket_term, SocketKind::Tcp)
+            .expect("the socket registration fits the VM-local id space");
         registry.arm(id, ActiveMode::Once, owner, Some(rx));
 
         let waker = registry.waker();
@@ -9406,19 +9397,17 @@ mod tests {
             .unwrap();
         let callbacks = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        let reference = erly_symbols::Ref::new(
-            erly_symbols::Atom::known("nonode@nohost"),
-            0,
-            &[2, 0, 0],
-        )
-        .unwrap();
         let resource = dreamvm_resources::NativeResourceArc::new(
             SchedulerFinalizerProbe {
                 callbacks: Arc::clone(&callbacks),
                 drops: Arc::clone(&drops),
             },
             set.lease_for::<SchedulerFinalizerProbe>().unwrap(),
-            dreamvm_term::Ref::new(reference),
+            sched
+                .process_table()
+                .identity_domain()
+                .mint_ref([2, 0, 0])
+                .expect("active scheduler identity domain"),
         )
         .unwrap();
 
@@ -9475,10 +9464,10 @@ mod tests {
         // Synthetic owner pid -- not a real scheduler process, so
         // `close_ports_for_owner` is never called and the port stays alive
         // for the duration of this test.
-        let synthetic_owner = {
-            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
-            erly_symbols::Pid::new(node, 999, 0, 0)
-        };
+        let synthetic_owner = sched
+            .vm_identity_domain()
+            .mint_pid(999, 0)
+            .expect("the synthetic owner fits this scheduler VM");
 
         // Open an /bin/echo port.  The reader task fires notify_one() and
         // sends a Data message into the channel within a few ms.
@@ -9846,7 +9835,7 @@ mod tests {
         );
 
         // Create C1..C10 with spawn_intents (not yet in the task pool).
-        let mut child_pids: Vec<ErlPid> = Vec::with_capacity(10);
+        let mut child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
             let pid = sched.process_table_mut().spawn(SpawnOpts::default());
             sched.process_table_mut().set_spawn_intent(
@@ -9857,7 +9846,12 @@ mod tests {
                     args: vec![],
                 },
             );
-            child_pids.push(pid);
+            child_pids.push(
+                sched
+                    .process_table()
+                    .resident_pid(&pid)
+                    .expect("spawned child remains resident"),
+            );
         }
 
         // ---- Round 1 -------------------------------------------------------
@@ -9872,7 +9866,8 @@ mod tests {
         );
 
         // Slots 2-11: all 10 children must run before B.
-        let mut seen_children: std::collections::HashSet<ErlPid> = std::collections::HashSet::new();
+        let mut seen_children: std::collections::HashSet<(u32, u32)> =
+            std::collections::HashSet::new();
         for slot_n in 2..=11 {
             let result = sched.run_one();
             let ran_pid = match &result {
@@ -9885,7 +9880,11 @@ mod tests {
                  but got {ran_pid:?} -- if B ran here the batch is not fully \
                  draining before B, which would indicate a starvation risk"
             );
-            seen_children.insert(ran_pid);
+            seen_children.insert(
+                ran_pid
+                    .local_parts(sched.process_table().identity_domain())
+                    .expect("a completed child belongs to this VM"),
+            );
         }
         assert_eq!(
             seen_children.len(),
@@ -9901,7 +9900,7 @@ mod tests {
         let d_mod_name_idx = sched.env.atom_table.intern(d_mod_name).unwrap();
         sched.register_module(std::sync::Arc::new(d_child_module));
 
-        let mut d_child_pids: Vec<ErlPid> = Vec::with_capacity(10);
+        let mut d_child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
             let pid = sched.process_table_mut().spawn(SpawnOpts::default());
             sched.process_table_mut().set_spawn_intent(
@@ -9912,7 +9911,12 @@ mod tests {
                     args: vec![],
                 },
             );
-            d_child_pids.push(pid);
+            d_child_pids.push(
+                sched
+                    .process_table()
+                    .resident_pid(&pid)
+                    .expect("spawned child remains resident"),
+            );
         }
 
         // driver2 is enqueued AFTER B; it will be pushed back by the D batch.
@@ -9936,7 +9940,7 @@ mod tests {
         // ---- Round 2 -------------------------------------------------------
 
         // Slots 13-22: all 10 D children must run before driver2.
-        let mut seen_d: std::collections::HashSet<ErlPid> = std::collections::HashSet::new();
+        let mut seen_d: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
         for slot_n in 13..=22 {
             let result = sched.run_one();
             let ran_pid = match &result {
@@ -9948,7 +9952,11 @@ mod tests {
                 "slot {slot_n}: expected one of the 10 D children to run before driver2, \
                  but got {ran_pid:?}"
             );
-            seen_d.insert(ran_pid);
+            seen_d.insert(
+                ran_pid
+                    .local_parts(sched.process_table().identity_domain())
+                    .expect("a completed child belongs to this VM"),
+            );
         }
         assert_eq!(
             seen_d.len(),

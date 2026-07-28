@@ -35,7 +35,12 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::Pid as DreamPid;
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> (u32, u32) {
+    pid.local_parts(domain)
+        .expect("steal oracle only tracks pids owned by this VM")
+}
 
 /// A tight infinite CPU loop: `Label(1); Jump Label(1)`. Stays runnable forever
 /// (yields each slot on reduction-budget exhaustion, re-enqueues), so it is always
@@ -66,7 +71,7 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 
 /// Spawn `count` CPU-bound loops on `sched`, returning their pids. They are not
 /// driven here (the threads drive them); they enter the run queue Runnable.
-fn spawn_busy_loops(sched: &mut Scheduler, count: usize) -> Vec<ErlPid> {
+fn spawn_busy_loops(sched: &mut Scheduler, count: usize) -> Vec<DreamPid> {
     let mut pids = Vec::with_capacity(count);
     for i in 0..count {
         let (module, func) = busy_loop_module(sched.atom_table(), &format!("p{i}"));
@@ -99,20 +104,21 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
     // After a migration the override -- not this map -- is authoritative for the
     // moved pid (the override wrapper checks it first), so a stale entry here is
     // harmless: forward-on-miss + the override carry delivery.
-    let placement: Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>> =
+    let placement: Arc<std::sync::Mutex<std::collections::HashMap<(u32, u32), usize>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let placement_for_resolver = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let resolver_domain = primary.vm_identity_domain().clone();
     // The steal state is wired onto every scheduler.
     let set = SchedulerSet::build_with_home_of(
         primary,
         N,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *placement_for_resolver
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &resolver_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -127,13 +133,17 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
 
     // Seed ALL M CPU-bound processes onto scheduler 0 -- the imbalance.
     let seeded = spawn_busy_loops(&mut schedulers[0], M);
+    let domain = schedulers[0].vm_identity_domain().clone();
     {
         let mut map = placement.lock().expect("placement poisoned");
         for p in &seeded {
-            map.insert(p.clone(), 0);
+            map.insert(local_pid_key(p, &domain), 0);
         }
     }
-    let seeded_set: std::collections::HashSet<ErlPid> = seeded.iter().cloned().collect();
+    let seeded_set: std::collections::HashSet<(u32, u32)> = seeded
+        .iter()
+        .map(|pid| local_pid_key(pid, &domain))
+        .collect();
 
     // Run the N schedulers on N real threads. Each loops run_one + park-on-idle
     // until `stop` is set. The primary (scheduler 0) is the victim; siblings 1..N
@@ -254,7 +264,7 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
             const TURN_CAP: usize = 10_000;
             for _ in 0..TURN_CAP {
                 let all_ran = sched.process_table().iter_pids().all(|pid| {
-                    !seeded_set.contains(&pid)
+                    !seeded_set.contains(&local_pid_key(&pid, &domain))
                         || sched
                             .process_table()
                             .get(&pid)
@@ -272,13 +282,15 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
     // ---- Assertion 1: redistribution (liveness). The M seeded processes are no
     // longer all on scheduler 0 -- at least one sibling now owns some of them.
     // Locate every seeded pid across all N tables and tally per-owner counts.
-    let mut owner_of: std::collections::HashMap<ErlPid, usize> = std::collections::HashMap::new();
+    let mut owner_of: std::collections::HashMap<(u32, u32), usize> =
+        std::collections::HashMap::new();
     for (k, sched) in final_scheds.iter().enumerate() {
         for pid in sched.process_table().iter_pids() {
-            if seeded_set.contains(&pid) {
+            let key = local_pid_key(&pid, &domain);
+            if seeded_set.contains(&key) {
                 // No-dup guard: a seeded pid must not appear in two tables.
                 assert!(
-                    owner_of.insert(pid.clone(), k).is_none(),
+                    owner_of.insert(key, k).is_none(),
                     "seeded pid {pid:?} appears in more than one table (duplication \
                      across migration)"
                 );
@@ -316,7 +328,7 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
     // process stuck un-run while others advance would fail this.
     for (k, sched) in final_scheds.iter().enumerate() {
         for pid in sched.process_table().iter_pids() {
-            if seeded_set.contains(&pid) {
+            if seeded_set.contains(&local_pid_key(&pid, &domain)) {
                 let reductions = sched
                     .process_table()
                     .get(&pid)

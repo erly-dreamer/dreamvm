@@ -43,15 +43,15 @@ struct Pong {
 
 struct MockProc {
     sends: Vec<(Term, Term)>,
-    monitor_ref: Option<ErlRef>,
-    whereis: Option<ErlPid>,
+    monitor_ref: Option<TermRef>,
+    whereis: Option<TermPid>,
 }
 
 impl MockProc {
     fn new() -> Self {
         Self {
             sends: Vec::new(),
-            monitor_ref: Some(erl_ref(999)),
+            monitor_ref: Some(dream_ref(999)),
             whereis: None,
         }
     }
@@ -76,11 +76,11 @@ impl BifProcess for MockProc {
         Ok(())
     }
 
-    fn monitor(&mut self, _ctx: &mut (), _target: &ErlPid) -> Option<ErlRef> {
+    fn monitor(&mut self, _ctx: &mut (), _target: &TermPid) -> Option<TermRef> {
         self.monitor_ref.clone()
     }
 
-    fn whereis_name(&mut self, _ctx: &mut (), _name: &Atom) -> Option<ErlPid> {
+    fn whereis_name(&mut self, _ctx: &mut (), _name: &Atom) -> Option<TermPid> {
         self.whereis.clone()
     }
 }
@@ -98,11 +98,17 @@ fn erl_pid(id: u32) -> ErlPid {
 fn erl_ref(n: u32) -> ErlRef {
     ErlRef::new(node(), 0, &[n]).expect("ref")
 }
+fn dream_pid(id: u32) -> TermPid {
+    TermPid::external(erl_pid(id))
+}
+fn dream_ref(n: u32) -> TermRef {
+    TermRef::external(erl_ref(n))
+}
 fn pid_term(id: u32) -> Term {
-    Term::pid(TermPid::new(erl_pid(id)))
+    Term::pid(dream_pid(id))
 }
 fn ref_term(n: u32) -> Term {
-    Term::reference(TermRef::new(erl_ref(n)))
+    Term::reference(dream_ref(n))
 }
 fn atom_term(s: &str) -> Term {
     Term::atom(Atom::known(s))
@@ -189,8 +195,8 @@ fn classify_down_carries_ref_pid_reason() {
     ]);
     match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Down { mref, pid, reason } => {
-            assert_eq!(mref, erl_ref(11));
-            assert_eq!(pid, erl_pid(9));
+            assert_eq!(mref, dream_ref(11));
+            assert_eq!(pid, dream_pid(9));
             assert!(
                 matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "boom")
             );
@@ -205,7 +211,7 @@ fn classify_exit_carries_pid_reason() {
     let term = Term::tuple3(atom_term("EXIT"), pid_term(3), atom_term("shutdown"));
     match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Exit { pid, reason } => {
-            assert_eq!(pid, erl_pid(3));
+            assert_eq!(pid, dream_pid(3));
             assert!(
                 matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
             );
@@ -291,19 +297,19 @@ fn reply_plain_form_sends_ref_reply_tuple_to_the_caller_pid() {
     let mut ctx = ();
     let from = reply_to(false);
     {
-        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        let mut env = Env::new_bif(&mut mock, &mut ctx, dream_pid(1));
         from.reply_in_env(&mut env, &Pong { seq: 1 })
             .expect("reply sends");
     }
     assert_eq!(mock.sends.len(), 1, "exactly one reply send");
     let (to, msg) = &mock.sends[0];
     // Plain form: send to the caller pid.
-    assert_eq!(to.as_pid().map(|p| p.inner()), Some(&erl_pid(5)));
+    assert_eq!(to.as_pid(), Some(&dream_pid(5)));
     // Message is `{Ref, Reply}` -- ref at element 0.
     let ReprView::Tuple(elems) = msg.view() else {
         panic!("reply msg is a 2-tuple");
     };
-    assert!(matches!(elems[0].view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+    assert!(matches!(elems[0].view(), ReprView::Ref(r) if r == &dream_ref(7)));
     assert_eq!(
         Pong::decode(dreamvm_nif::TermRef::new(&elems[1])).unwrap(),
         Pong { seq: 1 }
@@ -316,13 +322,13 @@ fn reply_alias_form_sends_alias_tagged_tuple_to_the_alias_ref() {
     let mut ctx = ();
     let from = reply_to(true);
     {
-        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        let mut env = Env::new_bif(&mut mock, &mut ctx, dream_pid(1));
         from.reply_in_env(&mut env, &Pong { seq: 2 })
             .expect("reply sends");
     }
     let (to, msg) = &mock.sends[0];
     // Alias form: send to the alias ref, which routes to its owner.
-    assert!(matches!(to.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+    assert!(matches!(to.view(), ReprView::Ref(r) if r == &dream_ref(7)));
     // Message is `{[alias|Ref], Reply}`.
     let ReprView::Tuple(elems) = msg.view() else {
         panic!("reply msg is a 2-tuple");
@@ -331,7 +337,7 @@ fn reply_alias_form_sends_alias_tagged_tuple_to_the_alias_ref() {
         panic!("alias tag is an improper list");
     };
     assert!(matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == "alias"));
-    assert!(matches!(tail.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+    assert!(matches!(tail.view(), ReprView::Ref(r) if r == &dream_ref(7)));
 }
 
 #[test]
@@ -349,12 +355,12 @@ fn reply_multi_call_form_preserves_the_complete_tag() {
     let mut mock = MockProc::new();
     let mut ctx = ();
     {
-        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        let mut env = Env::new_bif(&mut mock, &mut ctx, dream_pid(1));
         from.reply_in_env(&mut env, &Pong { seq: 2 })
             .expect("reply sends");
     }
     let (to, msg) = &mock.sends[0];
-    assert!(matches!(to.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+    assert!(matches!(to.view(), ReprView::Ref(r) if r == &dream_ref(7)));
     let ReprView::Tuple(elems) = msg.view() else {
         panic!("reply msg is a 2-tuple");
     };
@@ -363,8 +369,8 @@ fn reply_multi_call_form_preserves_the_complete_tag() {
 
 #[test]
 fn process_home_reply_scope_rejects_unbound_and_foreign_capabilities() {
-    let own = crate::ReplyScope::new();
-    let foreign = crate::ReplyScope::new();
+    let own = crate::ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new());
+    let foreign = crate::ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new());
 
     assert_eq!(
         reply_to(false).check_scope(&own),
@@ -392,7 +398,7 @@ fn process_home_reply_scope_rejects_unbound_and_foreign_capabilities() {
 
 #[test]
 fn scoped_classifier_binds_calls_without_exposing_runtime_storage() {
-    let scope = crate::ReplyScope::new();
+    let scope = crate::ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new());
     let call = gen_call_term(5, 7, 1, false);
     let Delivery::Call { from, .. } =
         classify_scoped::<Ping>(OwnedTerm::from_raw(&call), KernelMask::EMPTY, &scope)
@@ -404,14 +410,14 @@ fn scoped_classifier_binds_calls_without_exposing_runtime_storage() {
 
 #[test]
 fn runtime_reply_target_seam_has_only_pid_and_alias_forms() {
-    let scope = crate::ReplyScope::new();
+    let scope = crate::ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new());
     let (plain, _) = crate::runtime::into_scoped_reply_parts(
         reply_to(false).bind_scope(&scope),
         &scope,
         Pong { seq: 1 },
     )
     .expect("plain reply target");
-    assert!(matches!(plain, crate::runtime::ReplyTarget::Pid(pid) if pid == erl_pid(5)));
+    assert!(matches!(plain, crate::runtime::ReplyTarget::Pid(pid) if pid == dream_pid(5)));
 
     let (alias, _) = crate::runtime::into_scoped_reply_parts(
         reply_to(true).bind_scope(&scope),
@@ -420,7 +426,7 @@ fn runtime_reply_target_seam_has_only_pid_and_alias_forms() {
     )
     .expect("alias reply target");
     assert!(
-        matches!(alias, crate::runtime::ReplyTarget::Alias(reference) if reference == erl_ref(7))
+        matches!(alias, crate::runtime::ReplyTarget::Alias(reference) if reference == dream_ref(7))
     );
 }
 
@@ -432,18 +438,18 @@ fn runtime_reply_target_seam_has_only_pid_and_alias_forms() {
 fn gen_call_send_emits_the_plain_ref_envelope_and_returns_the_ref() {
     let mut mock = MockProc::new();
     let mut ctx = ();
-    let server = erl_pid(20);
+    let server = dream_pid(20);
     let call_ref = {
-        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        let mut env = Env::new_bif(&mut mock, &mut ctx, dream_pid(1));
         gen_call_send(&mut env, &server, Ping { seq: 77 }).expect("call issued")
     };
     // Local-infinity: one minted ref identifies both reply and monitor DOWN.
-    assert_eq!(call_ref.reference().inner(), &erl_ref(999));
-    assert_eq!(call_ref.watch(), vec![TermRef::new(erl_ref(999))]);
+    assert_eq!(call_ref.reference(), &dream_ref(999));
+    assert_eq!(call_ref.watch(), vec![dream_ref(999)]);
 
     // The envelope: {'$gen_call', {self, Ref}, {ping, 77}} sent to the server.
     let (to, msg) = &mock.sends[0];
-    assert_eq!(to.as_pid().map(|p| p.inner()), Some(&erl_pid(20)));
+    assert_eq!(to.as_pid(), Some(&dream_pid(20)));
     let ReprView::Tuple(elems) = msg.view() else {
         panic!("envelope is a 3-tuple");
     };
@@ -451,12 +457,8 @@ fn gen_call_send_emits_the_plain_ref_envelope_and_returns_the_ref() {
     let ReprView::Tuple(from) = elems[1].view() else {
         panic!("From is a 2-tuple");
     };
-    assert_eq!(
-        from[0].as_pid().map(|p| p.inner()),
-        Some(&erl_pid(1)),
-        "From pid is self"
-    );
-    assert!(matches!(from[1].view(), ReprView::Ref(r) if r.inner() == &erl_ref(999)));
+    assert_eq!(from[0].as_pid(), Some(&dream_pid(1)), "From pid is self");
+    assert!(matches!(from[1].view(), ReprView::Ref(r) if r == &dream_ref(999)));
     assert_eq!(
         Ping::decode(dreamvm_nif::TermRef::new(&elems[2])).unwrap(),
         Ping { seq: 77 }
@@ -468,9 +470,9 @@ fn gen_call_send_reports_no_proc_when_the_server_cannot_be_monitored() {
     let mut mock = MockProc::new();
     mock.monitor_ref = None; // a dead / non-local server
     let mut ctx = ();
-    let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+    let mut env = Env::new_bif(&mut mock, &mut ctx, dream_pid(1));
     assert!(matches!(
-        gen_call_send(&mut env, &erl_pid(20), Ping { seq: 1 }),
+        gen_call_send(&mut env, &dream_pid(20), Ping { seq: 1 }),
         Err(GenCallError::NoProc),
     ));
 }
@@ -481,8 +483,8 @@ fn gen_call_send_reports_no_proc_when_the_server_cannot_be_monitored() {
 
 #[test]
 fn into_dest_covers_the_unambiguous_shapes() {
-    assert!(matches!(erl_pid(1).into_dest(), Dest::Pid(_)));
-    assert!(matches!((&erl_pid(1)).into_dest(), Dest::Pid(_)));
+    assert!(matches!(dream_pid(1).into_dest(), Dest::Pid(_)));
+    assert!(matches!((&dream_pid(1)).into_dest(), Dest::Pid(_)));
     assert!(matches!(Atom::known("srv").into_dest(), Dest::Name(_)));
     let name = Atom::known("borrowed_srv");
     assert!(matches!((&name).into_dest(), Dest::Name(_)));
@@ -503,22 +505,22 @@ fn into_dest_covers_the_unambiguous_shapes() {
 #[test]
 fn resolve_pid_is_itself_and_name_goes_through_whereis() {
     let mut mock = MockProc::new();
-    mock.whereis = Some(erl_pid(42));
+    mock.whereis = Some(dream_pid(42));
     let mut ctx = ();
-    let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+    let mut env = Env::new_bif(&mut mock, &mut ctx, dream_pid(1));
 
-    let by_pid = Dest::Pid(erl_pid(7)).resolve(&mut env).unwrap();
-    assert_eq!(by_pid, erl_pid(7));
+    let by_pid = Dest::Pid(dream_pid(7)).resolve(&mut env).unwrap();
+    assert_eq!(by_pid, dream_pid(7));
 
     let by_name = Dest::Name(Atom::known("srv")).resolve(&mut env).unwrap();
-    assert_eq!(by_name, erl_pid(42), "Name resolves via whereis");
+    assert_eq!(by_name, dream_pid(42), "Name resolves via whereis");
 }
 
 #[test]
 fn resolve_unregistered_name_and_resolver_backed_dests_report_typed_errors() {
     let mut mock = MockProc::new(); // whereis = None
     let mut ctx = ();
-    let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+    let mut env = Env::new_bif(&mut mock, &mut ctx, dream_pid(1));
 
     assert_eq!(
         Dest::Name(Atom::known("gone")).resolve(&mut env),
@@ -747,7 +749,7 @@ fn pg_join_and_leave_classify_when_armed() {
             group,
             pids,
         } => {
-            assert_eq!(subscription, erl_ref(5));
+            assert_eq!(subscription, dream_ref(5));
             assert_eq!(
                 group.borrow().raw().as_atom().unwrap().atom().as_str(),
                 "workers"
@@ -767,7 +769,7 @@ fn pg_join_and_leave_classify_when_armed() {
         Delivery::PgLeave {
             subscription, pids, ..
         } => {
-            assert_eq!(subscription, erl_ref(5));
+            assert_eq!(subscription, dream_ref(5));
             assert_eq!(pids.len(), 1);
         }
         _ => panic!("expected PgLeave"),

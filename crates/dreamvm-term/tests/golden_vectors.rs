@@ -135,7 +135,7 @@ fn atom_indexed(s: &str, index: u32, generation: u16) -> Term {
 }
 
 fn pid(node: &str, id: u32, serial: u32, creation: u32) -> Term {
-    Term::from(Pid::new(erly_symbols::Pid::new(
+    Term::from(Pid::external(erly_symbols::Pid::new(
         node.parse().expect("valid node atom"),
         id,
         serial,
@@ -144,7 +144,7 @@ fn pid(node: &str, id: u32, serial: u32, creation: u32) -> Term {
 }
 
 fn port(node: &str, id: u64, creation: u32) -> Term {
-    Term::from(Port::new(erly_symbols::Port::new(
+    Term::from(Port::external(erly_symbols::Port::new(
         node.parse().expect("valid node atom"),
         id,
         creation,
@@ -152,7 +152,7 @@ fn port(node: &str, id: u64, creation: u32) -> Term {
 }
 
 fn reference(node: &str, creation: u32, ids: &[u32]) -> Term {
-    Term::from(Ref::new(
+    Term::from(Ref::external(
         erly_symbols::Ref::new(node.parse().expect("valid node atom"), creation, ids)
             .expect("valid ref"),
     ))

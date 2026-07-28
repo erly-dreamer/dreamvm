@@ -24,7 +24,9 @@
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as std_channel};
 
 use dreamvm_process::{PendingMessage, PendingMessageTracker};
-use dreamvm_term::Term;
+use dreamvm_term::{
+    Pid as DreamPid, Ref as DreamRef, Term, VmActiveIdentityError, VmIdentityDomain, VmWireIdentity,
+};
 use erly_etf::Term as EtfTerm;
 use erly_node_tokio::{MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
 use erly_pg_host_tokio::PgHost;
@@ -55,7 +57,12 @@ pub struct PgHostHandle {
     command_tx: UnboundedSender<HostCommand>,
     /// Runtime handle used to `block_on` query replies.
     runtime: Handle,
-    /// The default scope (the atom passed to [`Self::spawn`], conventionally
+    /// The VM authority which owns every identity the host creates.
+    identity_domain: VmIdentityDomain,
+    /// Exact distributed incarnation captured when the host was created.
+    bound_identity: VmWireIdentity,
+    /// The default scope (the atom passed to [`Self::spawn_in_domain`],
+    /// conventionally
     /// `pg`). The scope-free convenience methods (`join` / `get_members` / ...)
     /// target this scope; the scope-explicit `*_in` methods take their own. The
     /// default scope is pre-created in the host task so single-scope consumers
@@ -67,7 +74,8 @@ impl PgHostHandle {
     /// Spawn the host task on `runtime` and return the driving handle plus the
     /// event receiver the scheduler drains.
     ///
-    /// Builds a Mode-A erly [`Node`] under `node_name` (no listener, no EPMD --
+    /// Builds a Mode-A erly [`Node`] under the identity domain's exact active
+    /// node name and creation (no listener, no EPMD --
     /// the host's pg-scope bookkeeping needs a `Node` for member monitoring and
     /// notification delivery, but the *wire* transport is the DREAM
     /// coordinator's job), creates the *default*-scope [`PgHost`] for `scope`,
@@ -81,10 +89,9 @@ impl PgHostHandle {
     /// registry per scope name, exactly as OTP `pg`'s multiple
     /// `pg:start_link(Scope)` servers are independent.
     ///
-    /// `node_name` MUST be the DREAM node's own name (e.g. `"dream@host"`): the
-    /// host's `Node::name` is what `PgHost::join` checks local member pids
-    /// against (`pid.node() == node.name()`), and DREAM pids carry the DREAM
-    /// node name.
+    /// The identity domain must already have an active, nonzero distribution
+    /// incarnation. A host cannot be rebound after distribution restarts:
+    /// shut it down and create a fresh host for the new incarnation.
     ///
     /// # Returns
     ///
@@ -96,19 +103,16 @@ impl PgHostHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`HostRuntimeError::InvalidNodeName`] if `node_name` is not a
-    /// valid node name, or [`HostRuntimeError::NodeBuild`] if the erly node
-    /// fails to build.
-    pub fn spawn(
-        node_name: &str,
+    /// Returns [`HostRuntimeError::IdentityDormant`] or
+    /// [`HostRuntimeError::IdentityTerminal`] when the domain is not active,
+    /// or [`HostRuntimeError::NodeBuild`] if the erly node fails to build.
+    pub fn spawn_in_domain(
+        identity_domain: VmIdentityDomain,
         cookie: &str,
         scope: Atom,
         runtime: Handle,
     ) -> Result<(Self, PgHostEvents, PgOutboundEvents), HostRuntimeError> {
-        let name = NodeName::parse(node_name).map_err(|e| HostRuntimeError::InvalidNodeName {
-            name: node_name.to_owned(),
-            reason: e.to_string(),
-        })?;
+        let bound_identity = active_identity(&identity_domain)?;
 
         let (command_tx, command_rx) = unbounded_channel::<HostCommand>();
         let (event_tx, event_rx): (StdSender<HostEvent>, StdReceiver<HostEvent>) = std_channel();
@@ -118,14 +122,19 @@ impl PgHostHandle {
         // Build the node + host on the runtime. PgHost::with_substrate is sync
         // but requires a substrate guard, which must be acquired inside the
         // executor (node.substrate() is async). block_on is safe here because
-        // spawn() is called from the synchronous setup path, not from within
-        // an async task.
+        // spawn_in_domain() is called from the synchronous setup path, not
+        // from within an async task.
         //
         // with_substrate replaces with_node (erly-pg-host-core/src/host.rs:195).
         let cookie = cookie.to_owned();
         let default_scope = scope.clone();
+        let host_identity = bound_identity.clone();
         let (node, pg) = runtime.block_on(async move {
-            let config = host_node_config(name, cookie);
+            let config = host_node_config(
+                host_identity.node().clone(),
+                host_identity.creation(),
+                cookie,
+            );
             let node = Node::new(config).map_err(|e| HostRuntimeError::NodeBuild {
                 reason: e.to_string(),
             })?;
@@ -144,7 +153,7 @@ impl PgHostHandle {
         // global/net_kernel/erpc), the pg host's BEAM-visible ProcessTable pid
         // is NOT minted here -- it is minted caller-side by wrapping this handle
         // in a `SupervisedPgHost` and calling `spawn_rust_process` AFTER
-        // `spawn()` returns and this task has already started. So there is no
+        // `spawn_in_domain()` returns and this task has already started. So there is no
         // pid to hand the watcher at task-start, and pg stays log-only on a
         // panic for now. Closing this needs a mint-pid-first restructure of the
         // pg spawn path (see the A1 report); `None` keeps today's behaviour.
@@ -166,6 +175,8 @@ impl PgHostHandle {
             Self {
                 command_tx,
                 runtime,
+                identity_domain,
+                bound_identity,
                 default_scope,
             },
             PgHostEvents { rx: event_rx },
@@ -174,9 +185,28 @@ impl PgHostHandle {
     }
 
     /// The default scope this handle's scope-free methods target (the atom
-    /// passed to [`Self::spawn`], conventionally `pg`).
+    /// passed to [`Self::spawn_in_domain`], conventionally `pg`).
     pub fn default_scope(&self) -> &Atom {
         &self.default_scope
+    }
+
+    /// The VM identity authority to which this host is bound.
+    #[doc(hidden)]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
+    }
+
+    /// Validate that this host belongs to `identity_domain` and still matches
+    /// its active distribution incarnation.
+    #[doc(hidden)]
+    pub fn validate_identity_domain(
+        &self,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<(), HostRuntimeError> {
+        if !self.identity_domain.same_vm(identity_domain) {
+            return Err(HostRuntimeError::ForeignIdentityDomain);
+        }
+        self.ensure_current_binding()
     }
 
     /// `pg:join(Scope, Group, PidOrPids)` -- add `pids` to `group` in `scope`
@@ -192,20 +222,20 @@ impl PgHostHandle {
         &self,
         scope: Atom,
         group: EtfTerm,
-        pids: Vec<ErlPid>,
+        pids: Vec<DreamPid>,
     ) -> Result<(), HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
         self.send(HostCommand::Join {
             scope,
             group,
-            pids,
+            pids: pids.into_iter().map(|pid| pid.to_erly()).collect(),
             reply,
         })?;
         self.recv(rx)?
     }
 
     /// `pg:join/3` against the default scope. See [`Self::join_in`].
-    pub fn join(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<(), HostRuntimeError> {
+    pub fn join(&self, group: EtfTerm, pids: Vec<DreamPid>) -> Result<(), HostRuntimeError> {
         self.join_in(self.default_scope.clone(), group, pids)
     }
 
@@ -220,20 +250,20 @@ impl PgHostHandle {
         &self,
         scope: Atom,
         group: EtfTerm,
-        pids: Vec<ErlPid>,
+        pids: Vec<DreamPid>,
     ) -> Result<bool, HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
         self.send(HostCommand::Leave {
             scope,
             group,
-            pids,
+            pids: pids.into_iter().map(|pid| pid.to_erly()).collect(),
             reply,
         })?;
         self.recv(rx)?
     }
 
     /// `pg:leave/3` against the default scope. See [`Self::leave_in`].
-    pub fn leave(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<bool, HostRuntimeError> {
+    pub fn leave(&self, group: EtfTerm, pids: Vec<DreamPid>) -> Result<bool, HostRuntimeError> {
         self.leave_in(self.default_scope.clone(), group, pids)
     }
 
@@ -298,14 +328,18 @@ impl PgHostHandle {
     /// `pg:demonitor(Scope, Ref)` -- stop the subscription `ref_` in `scope`.
     ///
     /// Returns `true` if a subscription was removed, `false` for an unknown ref.
-    pub fn demonitor_in(&self, scope: Atom, ref_: ErlRef) -> Result<bool, HostRuntimeError> {
+    pub fn demonitor_in(&self, scope: Atom, ref_: DreamRef) -> Result<bool, HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Demonitor { scope, ref_, reply })?;
+        self.send(HostCommand::Demonitor {
+            scope,
+            ref_: ref_.to_erly(),
+            reply,
+        })?;
         self.recv(rx)
     }
 
     /// `pg:demonitor/2` against the default scope. See [`Self::demonitor_in`].
-    pub fn demonitor(&self, ref_: ErlRef) -> Result<bool, HostRuntimeError> {
+    pub fn demonitor(&self, ref_: DreamRef) -> Result<bool, HostRuntimeError> {
         self.demonitor_in(self.default_scope.clone(), ref_)
     }
 
@@ -414,8 +448,8 @@ impl PgHostHandle {
     /// scheduler is the authority. Maps to `PgHost::leave` per group, which
     /// removes the local occurrences and notifies subscribers, mirroring OTP's
     /// `handle_info({'DOWN', ...})` for a member process.
-    pub fn member_down(&self, pid: ErlPid) -> Result<(), HostRuntimeError> {
-        self.send(HostCommand::MemberDown { pid })
+    pub fn member_down(&self, pid: DreamPid) -> Result<(), HostRuntimeError> {
+        self.send(HostCommand::MemberDown { pid: pid.to_erly() })
     }
 
     /// Tell the host a cluster peer connected: probe it so the overlay syncs.
@@ -447,9 +481,23 @@ impl PgHostHandle {
 
     /// Push a command, mapping a closed channel to [`HostRuntimeError::HostGone`].
     fn send(&self, cmd: HostCommand) -> Result<(), HostRuntimeError> {
+        self.ensure_current_binding()?;
         self.command_tx
             .send(cmd)
             .map_err(|_| HostRuntimeError::HostGone)
+    }
+
+    fn ensure_current_binding(&self) -> Result<(), HostRuntimeError> {
+        let current = active_identity(&self.identity_domain)?;
+        if current != self.bound_identity {
+            return Err(HostRuntimeError::IdentityIncarnationMismatch {
+                bound_node: self.bound_identity.node().clone(),
+                bound_creation: self.bound_identity.creation(),
+                current_node: current.node().clone(),
+                current_creation: current.creation(),
+            });
+        }
+        Ok(())
     }
 
     /// Block on a reply oneshot, mapping a dropped sender to
@@ -459,6 +507,17 @@ impl PgHostHandle {
             .block_on(rx)
             .map_err(|_| HostRuntimeError::HostGone)
     }
+}
+
+fn active_identity(domain: &VmIdentityDomain) -> Result<VmWireIdentity, HostRuntimeError> {
+    let identity = domain.active_wire_identity().map_err(|error| match error {
+        VmActiveIdentityError::Dormant => HostRuntimeError::IdentityDormant,
+        VmActiveIdentityError::Terminal => HostRuntimeError::IdentityTerminal,
+    })?;
+    if identity.creation() == 0 {
+        return Err(HostRuntimeError::IdentityDormant);
+    }
+    Ok(identity)
 }
 
 /// The scheduler-side receiver for membership notifications.
@@ -601,23 +660,17 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
 /// registers nowhere (`Node::new` ignores them beyond validation), so the host
 /// task never opens a socket. The DREAM coordinator owns the real transport.
 ///
-/// `creation: 1` (not 0): the host's `self_pid` and every pid it allocates
-/// carry the DREAM node's *name* plus creation 1, never the `nonode@nohost` /
-/// creation 0 boot sentinel. So when these pids ride the wire in a captured
-/// outbound send, the coordinator's encode-time resolver leaves them untouched;
-/// it only rewrites the sentinel. This works because the same node name is
-/// used for the host node, the coordinator, and the member pids the BIFs hand
-/// in, and pg routing is name-based. The latent footgun (a host minted under a
-/// name that later diverges from the coordinator's registered identity) is the
-/// same one the coordinator's pid-identity resolution owns.
-fn host_node_config(name: NodeName, cookie: String) -> NodeConfig {
+/// `creation` is the exact active creation captured from the VM identity
+/// domain. The host's self pid, mailboxes, monitors, and scope state are
+/// incarnation-bound and are never rewritten or rebound after construction.
+fn host_node_config(name: NodeName, creation: u32, cookie: String) -> NodeConfig {
     // spawn_handler was removed from NodeConfig (erly-node-tokio/src/config.rs).
     NodeConfig {
         name,
         cookie,
         mode: NodeMode::Hidden,
         bind: "127.0.0.1:0".parse().expect("static placeholder addr"),
-        creation: 1,
+        creation,
         epmd_address: "127.0.0.1:4369".parse().expect("static placeholder addr"),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: std::time::Duration::from_secs(60),

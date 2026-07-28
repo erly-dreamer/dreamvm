@@ -47,6 +47,7 @@ use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
+use dreamvm_term::VmIdentityDomain;
 use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistMessage, connect_at};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
@@ -151,13 +152,14 @@ async fn two_dream_nodes_connect_without_epmd() {
 
     // Poll once from each side to confirm the connection is alive and no
     // errors surface (the net-tick machinery fires here on a quiet link).
-    let (tx, _rx) = DistInbox::new();
+    let (tx_a, _rx_a) = DistInbox::new_in_domain(node_a.identity_domain().clone());
+    let (tx_b, _rx_b) = DistInbox::new_in_domain(node_b.identity_domain().clone());
     node_a
-        .poll_all(&tx)
+        .poll_all(&tx_a)
         .await
         .expect("node A poll_all must not error after ERL_DIST_PORT connection");
     node_b
-        .poll_all(&tx)
+        .poll_all(&tx_b)
         .await
         .expect("node B poll_all must not error after ERL_DIST_PORT connection");
 }
@@ -257,16 +259,19 @@ async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
     let fixed_port = reserve_free_port();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = VmIdentityDomain::new();
+    let mut proc_table =
+        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
     let local_target = proc_table.spawn(SpawnOpts::default());
 
     // DREAM hub in ERL_DIST_PORT mode: bind the fixed port, no EPMD registration.
     // The epmd_addr is a placeholder -- the no-EPMD path never contacts it.
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         nn("dream_hub@127.0.0.1"),
         COOKIE,
         Arc::clone(&atom_table),
         "127.0.0.1:4369".parse().unwrap(),
+        identity_domain.clone(),
     )
     .expect("valid node name")
     .with_visibility(true)
@@ -292,7 +297,7 @@ async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
             .await
             .expect("initiator must handshake directly at the fixed port, no EPMD");
         conn.send(DistMessage::Send {
-            to: target_pid,
+            to: target_pid.to_erly(),
             message: EtfTerm::Integer(4242),
             trace_token: None,
         })
@@ -323,7 +328,7 @@ async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
     assert_eq!(node.connection_count(), 1, "hub must hold one inbound peer");
 
     // Route the inbound SEND into the local target's mailbox.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(identity_domain);
     let start = Instant::now();
     let mut delivered = false;
     while start.elapsed() < Duration::from_secs(5) {

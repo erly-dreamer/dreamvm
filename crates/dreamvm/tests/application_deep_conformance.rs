@@ -149,7 +149,7 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// that use this driver contain no pattern matches that could raise an
 /// exit-class exception of their own, so any exit-class exception is node-down.
 /// A non-exit (error/throw) exception is a genuine probe failure.
-fn drive_entry_node_aware(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> (Term, bool) {
+fn drive_entry_node_aware(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> (Term, bool) {
     match sched.run_entry(entry) {
         Ok(value) => (value, false),
         Err(InterpError::Exception(exc)) => {

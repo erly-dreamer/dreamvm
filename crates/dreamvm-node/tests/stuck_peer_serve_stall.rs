@@ -43,7 +43,7 @@ use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
-use dreamvm_term::Term;
+use dreamvm_term::{Pid as DreamPid, Term, VmIdentityDomain};
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
 };
@@ -64,15 +64,18 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     let epmd_addr = daemon.addr();
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let identity_domain = VmIdentityDomain::new();
+    let mut proc_table =
+        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
     let local_target = proc_table.spawn(SpawnOpts::default());
 
     // DREAM hub: listening + EPMD-registered.
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         erly_symbols::NodeName::parse("dream_stall@127.0.0.1").unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
+        identity_domain.clone(),
     )
     .expect("valid node name");
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -98,12 +101,12 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     // NON-BLOCKING try_flushes; a never-reading peer fills the socket and leaves
     // the bulk queued. 1 MiB frames; stop once residual is comfortably queued or
     // a send is rejected (the 16 MiB write-buffer cap).
-    let stuck_pid = ErlPid::new(
+    let stuck_pid = DreamPid::external(ErlPid::new(
         "stuck_peer@127.0.0.1".parse().expect("valid node atom"),
         100,
         0,
         0,
-    );
+    ));
     let big = Term::binary(vec![0x5Au8; 1024 * 1024]);
     let big = dreamvm_term::OffHeapTerm::detach(&big);
     let mut queued = 0u64;
@@ -138,7 +141,7 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
         for _ in 0..300 {
             if healthy_conn
                 .send(DistMessage::Send {
-                    to: target_for_send.clone(),
+                    to: target_for_send.to_erly(),
                     message: EtfTerm::Integer(4242),
                     trace_token: None,
                 })
@@ -158,7 +161,7 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     // this timeout fires (the healthy message is never routed). Under the
     // non-blocking flush the stuck peer yields its empty slice promptly and the
     // healthy message is routed.
-    let (tx, rx) = DistInbox::new();
+    let (tx, rx) = DistInbox::new_in_domain(identity_domain);
     let start = Instant::now();
     let deadline = Duration::from_secs(4);
     let mut delivered = false;

@@ -10,7 +10,7 @@
 //! - `duplicate_bag` -- multiple entries per key; no deduplication.
 //!   Backed by `HashMap<Term, Vec<Term>>`.
 //! - `ordered_set` -- like `set` but iteration order is key-ordered.
-//!   Backed by `BTreeMap<Term, Term>`.
+//!   Backed by a private OTP-shaped AVL tree.
 //!
 //! # Access control
 //!
@@ -23,8 +23,8 @@
 //! The current backends are:
 //! - `HashMap<Term, Vec<Term>>` for `set` (Vec always has 0 or 1 entries),
 //!   `bag`, and `duplicate_bag`.
-//! - `BTreeMap<Term, Vec<Term>>` for `ordered_set` (Vec always has 0 or 1
-//!   entries; `BTreeMap` provides sorted-by-key iteration).
+//! - a private AVL tree for `ordered_set` (the value Vec always has 0 or 1
+//!   entries; physical in-order traversal follows OTP's retained topology).
 //!
 //! The `Vec<Term>` for set/ordered_set is bounded to 1 element by the insert
 //! logic. Using the same `Vec<Term>` container across table types simplifies
@@ -39,7 +39,7 @@
 //! `decentralized_counters` are retained for compatibility and introspection
 //! but do not select different implementations.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -49,10 +49,12 @@ use rustc_hash::FxHasher;
 
 use num_bigint::BigInt as NumBigInt;
 
-use dreamvm_term::{Arena, OffHeapTerm, Pid, ReprView, Term};
+use dreamvm_term::{Arena, OffHeapTerm, Pid, ReprView, Term, VmIdentityDomain};
+#[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 
 use crate::error::EtsError;
+use crate::ordered_tree::OrderedTree;
 
 // ---------------------------------------------------------------------------
 // CounterOp
@@ -148,7 +150,7 @@ fn counter_term_is_negative(t: &Term) -> bool {
 ///
 /// Controls uniqueness and deduplication semantics for objects stored in the
 /// table. The backend is selected by type: `set` and `bag`/`duplicate_bag`
-/// use `HashMap`; `ordered_set` uses `BTreeMap`.
+/// use `HashMap`; `ordered_set` uses a private topology-preserving AVL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
     /// Unique key; one entry per key. Unordered.
@@ -343,7 +345,7 @@ pub enum HeirConfig {
     /// `{'ETS-TRANSFER', TableId, FromPid, HeirData}`.
     Pid {
         /// The PID of the heir process.
-        pid: ErlPid,
+        pid: Pid,
         /// The data term passed to the heir in the transfer message. A [`Stored`]
         /// so it is guaranteed off-heap: the heir config is retained in the table
         /// independent of the setting process's garbage collection and read into the
@@ -439,7 +441,7 @@ impl Default for TableOptions {
 /// does not change during the table's lifetime.
 ///
 /// OTP source: `erl_db_hash.c` (Hash backend) and `erl_db_tree.c`
-/// (AVL/BTreeMap backend for `ordered_set`).
+/// (AVL backend for `ordered_set`).
 ///
 /// A table-owned stored object: a [`Term`] guaranteed to live off-heap
 /// (table-owned storage, not any process's collectable heap).
@@ -580,14 +582,15 @@ pub(crate) enum TableBackend {
     /// identically-built tables is preserved (same insertion sequence -> same
     /// shard assignment -> same order).
     ShardedHash(Shards),
-    /// `ordered_set` backed by a single `BTreeMap` under one `RwLock`. Selected
+    /// `ordered_set` backed by a private AVL tree under one `RwLock`. Selected
     /// when `ordered_set` is created WITHOUT `{read_concurrency, true}`.
     ///
-    /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). DREAM
-    /// uses `BTreeMap` (Rust's B-tree) instead of a custom AVL tree because
-    /// the correctness semantics are identical (both provide O(log n) lookup
-    /// and sorted-key iteration). A contention-adapting tree remains a
-    /// benchmark-driven optimization rather than part of the semantic contract.
+    /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). DREAM retains the
+    /// physical AVL topology while comparing live terms on each operation.
+    /// This matters when a VM-local identity changes its visible node across
+    /// distribution activation or restart: OTP does not silently rebuild the
+    /// tree, and a standard `BTreeMap` cannot safely contain lifecycle-mutable
+    /// `Ord` keys.
     ///
     /// The single table-wide read lock serialises concurrent keyed readers on
     /// its reader-count word (profiled ~5.6x wall rise from 1 to 32 readers in
@@ -599,9 +602,9 @@ pub(crate) enum TableBackend {
     /// ETS term comparison (`==`), not `Term`'s deterministic total order:
     /// numerically equal keys like `1` and `1.0` must alias to the same tree
     /// slot, matching OTP's `erl_db_tree.c::cmp_key_eq`.
-    BTree(RwLock<BTreeMap<OrderedKey, Vec<Stored>>>),
+    BTree(RwLock<OrderedTree>),
     /// `ordered_set` backed by a fixed array of hash-routed shards, each its
-    /// own `RwLock<BTreeMap>`. Selected at `ets:new/2` time ONLY when the
+    /// own `RwLock<OrderedTree>`. Selected at `ets:new/2` time ONLY when the
     /// table is `ordered_set` AND `{read_concurrency, true}` is set. The
     /// direct analogue of [`TableBackend::ShardedHash`] for the ordered
     /// backend.
@@ -713,13 +716,10 @@ impl Shards {
     }
 }
 
-/// The per-shard `BTreeMap` value type for the `ShardedBTree` backend (kept
-/// short for readability). Identical to the single-`BTree` map type, so the
-/// ordered-set ops run unchanged on either once the right `BTreeMap` is in
-/// hand.
-type BTreeShardMap = BTreeMap<OrderedKey, Vec<Stored>>;
+/// The per-shard AVL value type for the `ShardedBTree` backend.
+type BTreeShardMap = OrderedTree;
 
-/// The fixed array of per-shard `RwLock<BTreeMap>` for a `read_concurrency`
+/// The fixed array of per-shard `RwLock<OrderedTree>` for a `read_concurrency`
 /// `ordered_set` table. The direct analogue of [`Shards`] for the ordered
 /// backend: a keyed op routes to one shard and locks ONLY it, so concurrent
 /// keyed reads on different keys take different locks and scale across
@@ -734,7 +734,7 @@ type BTreeShardMap = BTreeMap<OrderedKey, Vec<Stored>>;
 /// reports 1). [`BTreeShards::idx`] routes via [`route_hash`], which
 /// canonicalizes every number to its integer form before hashing, so
 /// `cmp_equiv_eq` keys hash the same and route together. The shard's
-/// `BTreeMap` keys on `OrderedKey`, so two distinct keys landing in one shard
+/// The AVL keys on `OrderedKey`, so two distinct keys landing in one shard
 /// (a hash collision) stay distinct.
 ///
 /// # Ordered iteration across shards
@@ -779,7 +779,7 @@ impl BTreeShards {
 
 /// Canonicalizing hash for [`BTreeShards`] shard routing. See
 /// [`BTreeShards`] for the numeric-tie hazard. Hash *collisions* between
-/// distinct keys are harmless (the shard `BTreeMap` keys on [`OrderedKey`]);
+/// distinct keys are harmless (the shard AVL keys on [`OrderedKey`]);
 /// only `cmp_equiv_eq`-equal keys MUST hash the same, and this helper
 /// guarantees that by canonicalising every number to its integer form.
 fn route_hash(key: &Term) -> u64 {
@@ -904,15 +904,11 @@ impl TableBackend {
         }
     }
 
-    /// Lock the `BTreeMap` that owns `key` for reading (the single map for
+    /// Lock the ordered tree that owns `key` for reading (the single tree for
     /// [`TableBackend::BTree`], the routed shard for
     /// [`TableBackend::ShardedBTree`]) and run `f` on it. Unreachable for hash
     /// backends.
-    fn with_keyed_btree_read<R>(
-        &self,
-        key: &Term,
-        f: impl FnOnce(&BTreeMap<OrderedKey, Vec<Stored>>) -> R,
-    ) -> R {
+    fn with_keyed_btree_read<R>(&self, key: &Term, f: impl FnOnce(&OrderedTree) -> R) -> R {
         match self {
             TableBackend::BTree(l) => f(&l.read().unwrap()),
             TableBackend::ShardedBTree(s) => f(&s.read_shard(key)),
@@ -920,13 +916,9 @@ impl TableBackend {
         }
     }
 
-    /// Lock the `BTreeMap` that owns `key` for writing and run `f` on it.
+    /// Lock the ordered tree that owns `key` for writing and run `f` on it.
     /// Unreachable for hash backends.
-    fn with_keyed_btree_write<R>(
-        &self,
-        key: &Term,
-        f: impl FnOnce(&mut BTreeMap<OrderedKey, Vec<Stored>>) -> R,
-    ) -> R {
+    fn with_keyed_btree_write<R>(&self, key: &Term, f: impl FnOnce(&mut OrderedTree) -> R) -> R {
         match self {
             TableBackend::BTree(l) => f(&mut l.write().unwrap()),
             TableBackend::ShardedBTree(s) => f(&mut s.write_shard(key)),
@@ -934,7 +926,7 @@ impl TableBackend {
         }
     }
 
-    /// Lock EVERY `BTreeMap` (the single map for [`TableBackend::BTree`], every
+    /// Lock EVERY ordered tree (the single tree for [`TableBackend::BTree`], every
     /// shard for [`TableBackend::ShardedBTree`]) for reading and run `f` with a
     /// view of the locked maps. Ordered-iteration ops (first/last/next/prev,
     /// range `select`, `tab2list`, `slot`) use this to get a consistent
@@ -967,12 +959,12 @@ impl TableBackend {
         }
     }
 
-    /// Walk every `BTreeMap` under a WRITE lock each, applying `f`. Used by
+    /// Walk every ordered tree under a WRITE lock each, applying `f`. Used by
     /// full-table ordered mutations (clear, full-scan select-delete /
     /// select-replace). No ordering guarantee across the maps (these ops return
     /// a count or mutate in place, never an ordered result). Unreachable for
     /// hash backends.
-    fn for_each_btree_write(&self, mut f: impl FnMut(&mut BTreeMap<OrderedKey, Vec<Stored>>)) {
+    fn for_each_btree_write(&self, mut f: impl FnMut(&mut OrderedTree)) {
         match self {
             TableBackend::BTree(l) => f(&mut l.write().unwrap()),
             TableBackend::ShardedBTree(s) => {
@@ -1017,19 +1009,14 @@ fn insert_hash_object(map: &mut ShardMap, table_type: TableType, prepared: Prepa
             map.entry(owned_key).or_default().push(stored);
             1
         }
-        TableType::OrderedSet => unreachable!("BTreeMap backend"),
+        TableType::OrderedSet => unreachable!("ordered-tree backend"),
     }
 }
 
-fn insert_btree_object(
-    map: &mut BTreeMap<OrderedKey, Vec<Stored>>,
-    prepared: PreparedInsert,
-) -> u64 {
+fn insert_btree_object(map: &mut OrderedTree, prepared: PreparedInsert) -> u64 {
     let PreparedInsert { key, stored } = prepared;
     let key = OrderedKey::detach(&key);
-    let existed = map.remove(&key).is_some();
-    map.insert(key, vec![stored]);
-    u64::from(!existed)
+    u64::from(map.insert(key, vec![stored]).is_none())
 }
 
 fn submitted_shards(indices: impl Iterator<Item = usize>, shard_count: usize) -> Vec<usize> {
@@ -1044,22 +1031,22 @@ fn submitted_shards(indices: impl Iterator<Item = usize>, shard_count: usize) ->
         .collect()
 }
 
-/// A read-locked view of every `BTreeMap` in an ordered backend (one map for
+/// A read-locked view of every tree in an ordered backend (one tree for
 /// [`TableBackend::BTree`], every shard for [`TableBackend::ShardedBTree`]).
 /// Passed to the closure of [`TableBackend::with_all_btree_read`] so ordered
 /// ops merge across shards with one uniform code path. The maps are borrowed
 /// for the duration of the closure; the read guards live in the helper's frame.
 pub(crate) struct BTreeMapsView<'a> {
-    maps: Vec<&'a BTreeMap<OrderedKey, Vec<Stored>>>,
+    maps: Vec<&'a OrderedTree>,
 }
 
 impl<'a> BTreeMapsView<'a> {
-    fn from_single(m: &'a BTreeMap<OrderedKey, Vec<Stored>>) -> Self {
+    fn from_single(m: &'a OrderedTree) -> Self {
         Self { maps: vec![m] }
     }
 
     fn from_guards(guards: &'a [std::sync::RwLockReadGuard<'_, BTreeShardMap>]) -> Self {
-        // `RwLockReadGuard: Deref<Target = BTreeMap>`, so `&**g` is `&BTreeMap`.
+        // `RwLockReadGuard: Deref<Target = OrderedTree>`.
         use std::ops::Deref;
         Self {
             maps: guards.iter().map(|g| g.deref()).collect(),
@@ -1067,7 +1054,7 @@ impl<'a> BTreeMapsView<'a> {
     }
 
     /// The slice of locked maps. Ordered ops iterate / merge across these.
-    pub(crate) fn maps(&self) -> &[&'a BTreeMap<OrderedKey, Vec<Stored>>] {
+    pub(crate) fn maps(&self) -> &[&'a OrderedTree] {
         &self.maps
     }
 }
@@ -1079,7 +1066,7 @@ impl<'a> BTreeMapsView<'a> {
 /// equal (`1 == 1.0`), so they alias to one tree node. `Term`'s `Ord`, by
 /// contrast, breaks the `Int`/`Float` numeric tie deterministically
 /// (`Int < Float`) to satisfy Rust's total-order contract -- correct for
-/// general term ordering, but wrong as a `BTreeMap` key identity because it
+/// general term ordering, but wrong as an ordered-tree key identity because it
 /// would split `1` and `1.0` into distinct keys.
 ///
 /// `OrderedKey` restores the ETS relation by collapsing the numeric tie to
@@ -1145,13 +1132,15 @@ impl Ord for OrderedKey {
 ///
 /// - `access`: `AtomicU8`, read lock-free on every permission check (the hot
 ///   read path). `setopts` stores.
-/// - `owner`: `RwLock<ErlPid>`, read briefly only for `private` checks +
+/// - `owner`: `RwLock<Pid>`, read briefly only for `private` checks +
 ///   `info`; `give_away` / owner-exit transfer write.
 /// - `name` / `heir` / `tid_ref`: `RwLock`, written by the rare `rename` /
 ///   `setopts` / one-shot registry-mint paths.
 /// - `storage`: the private table backend, with each variant carrying its own
 ///   locks.
 pub struct Table {
+    /// VM identity authority used to classify source-erased process callers.
+    identity_domain: VmIdentityDomain,
     /// Opaque numeric table identifier.
     ///
     /// Assigned by `EtsRegistry` at creation; never reused within a VM
@@ -1183,14 +1172,14 @@ pub struct Table {
     /// registry's own unit-test tables that build a `Table` directly.
     pub(crate) name: RwLock<Option<OffHeapTerm>>,
 
-    /// The owning process's canonical PID.
+    /// The owning process's provenance-bearing local PID.
     ///
     /// Mutable: changes on `give_away`. Protected by its own `RwLock` (brief
     /// holds; the hot read path does not touch it for `public`/`protected`
     /// tables).
     ///
     /// OTP source: `DbTableCommon.owner` in `erl_db.h`.
-    pub(crate) owner: RwLock<ErlPid>,
+    pub(crate) owner: RwLock<Pid>,
 
     /// Table creation options (immutable after creation, except that `access`
     /// and `heir` are mirrored into the live [`Table::access`] /
@@ -1241,7 +1230,7 @@ pub struct Table {
 pub(crate) struct Fixation {
     /// `(Pid, Count)` pairs for every process that currently holds a fix, in
     /// first-fix order (OTP keeps insertion order in `fixing_procs`).
-    procs: Vec<(ErlPid, u64)>,
+    procs: Vec<(Pid, u64)>,
     /// Monotonic time (nanoseconds) of the transition from unfixed to fixed,
     /// reported by `safe_fixed_monotonic_time`. `None` while unfixed.
     fixed_at_mono_ns: Option<i64>,
@@ -1253,7 +1242,7 @@ pub(crate) struct Fixation {
 impl Fixation {
     /// Record a `safe_fixtable(Tab, true)` by `pid`. On the first fix of a
     /// previously-unfixed table, capture the fixation timestamps.
-    pub(crate) fn fix(&mut self, pid: &ErlPid) {
+    pub(crate) fn fix(&mut self, pid: &Pid) {
         if self.procs.is_empty() {
             self.fixed_at_mono_ns = Some(mono_now_ns());
             self.fixed_at_now_us = Some(now_micros());
@@ -1268,7 +1257,7 @@ impl Fixation {
     /// fix count, dropping it at zero; clears the timestamps when the last fix
     /// is released. A `false` from a process that never fixed is a no-op
     /// (matching OTP, which silently ignores an unbalanced unfix).
-    pub(crate) fn unfix(&mut self, pid: &ErlPid) {
+    pub(crate) fn unfix(&mut self, pid: &Pid) {
         if let Some(idx) = self.procs.iter().position(|(p, _)| p == pid) {
             self.procs[idx].1 -= 1;
             if self.procs[idx].1 == 0 {
@@ -1283,7 +1272,7 @@ impl Fixation {
 
     /// Drop all fixes held by `pid` (called when the process exits). OTP clears
     /// a process's `fixing_procs` entry on its death.
-    pub(crate) fn drop_proc(&mut self, pid: &ErlPid) {
+    pub(crate) fn drop_proc(&mut self, pid: &Pid) {
         self.procs.retain(|(p, _)| p != pid);
         if self.procs.is_empty() {
             self.fixed_at_mono_ns = None;
@@ -1332,7 +1321,27 @@ impl Table {
     /// reference. Unit tests that do not go through the registry leave it
     /// `None` (the fallback in `info_items` reports the integer id instead,
     /// which is acceptable for unit-level tests that never call `ets:info`).
+    #[cfg(test)]
     pub(crate) fn new(id: u64, name: Option<Term>, owner: ErlPid, opts: TableOptions) -> Self {
+        let identity_domain = VmIdentityDomain::new();
+        let owner = identity_domain
+            .classify_pid(owner, None)
+            .expect("unit-test table owner must be a valid local pid");
+        Self::new_in_domain(id, name, owner, opts, identity_domain)
+    }
+
+    /// Create a table whose owner has already been validated by its registry.
+    pub(crate) fn new_in_domain(
+        id: u64,
+        name: Option<Term>,
+        owner: Pid,
+        opts: TableOptions,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
+        assert!(
+            owner.local_parts(&identity_domain).is_some(),
+            "ETS table owner must belong to the registry VM"
+        );
         // Backend choice (mirrors the hash backend's read_concurrency split):
         //  - set/bag/duplicate_bag -> ShardedHash when `{read_concurrency,
         //    true}` (per-shard locks let keyed reads scale), else Hash.
@@ -1351,7 +1360,7 @@ impl Table {
                 if opts.read_concurrency {
                     TableBackend::ShardedBTree(BTreeShards::new())
                 } else {
-                    TableBackend::BTree(RwLock::new(BTreeMap::new()))
+                    TableBackend::BTree(RwLock::new(OrderedTree::new()))
                 }
             }
         };
@@ -1360,6 +1369,7 @@ impl Table {
         let access = AtomicU8::new(opts.access.to_u8());
         let heir = RwLock::new(opts.heir.clone());
         Self {
+            identity_domain,
             id,
             tid_ref: RwLock::new(None),
             name: RwLock::new(name.as_ref().map(OffHeapTerm::detach)),
@@ -1406,11 +1416,14 @@ impl Table {
     /// Reads `access` via a lock-free atomic load (the hot read path) so
     /// concurrent readers never contend on a lock just to test permission;
     /// `owner` is read (briefly) only for the `private` branch.
-    pub(crate) fn check_read(&self, pid: &ErlPid) -> Result<(), EtsError> {
+    pub(crate) fn check_read(&self, pid: &Pid) -> Result<(), EtsError> {
+        if pid.local_parts(&self.identity_domain).is_none() {
+            return Err(EtsError::AccessDenied);
+        }
         match AccessMode::from_u8(self.access.load(Ordering::Acquire)) {
             AccessMode::Public | AccessMode::Protected => Ok(()),
             AccessMode::Private => {
-                if &*self.owner.read().unwrap() == pid {
+                if self.caller_is_owner(pid) {
                     Ok(())
                 } else {
                     Err(EtsError::AccessDenied)
@@ -1424,17 +1437,31 @@ impl Table {
     /// OTP: `is_tab_prot_lock_allowed` in `erl_db.c`. Only Public tables
     /// allow writes from non-owner processes; Protected and Private restrict
     /// writes to the owner.
-    pub(crate) fn check_write(&self, pid: &ErlPid) -> Result<(), EtsError> {
+    pub(crate) fn check_write(&self, pid: &Pid) -> Result<(), EtsError> {
+        if pid.local_parts(&self.identity_domain).is_none() {
+            return Err(EtsError::AccessDenied);
+        }
         match AccessMode::from_u8(self.access.load(Ordering::Acquire)) {
             AccessMode::Public => Ok(()),
             AccessMode::Protected | AccessMode::Private => {
-                if &*self.owner.read().unwrap() == pid {
+                if self.caller_is_owner(pid) {
                     Ok(())
                 } else {
                     Err(EtsError::AccessDenied)
                 }
             }
         }
+    }
+
+    fn caller_is_owner(&self, pid: &Pid) -> bool {
+        let Some(parts) = pid.local_parts(&self.identity_domain) else {
+            return false;
+        };
+        self.owner
+            .read()
+            .unwrap()
+            .local_parts(&self.identity_domain)
+            == Some(parts)
     }
 
     // -----------------------------------------------------------------------
@@ -1511,10 +1538,9 @@ impl Table {
         } else {
             // ordered_set semantics: unique key under ETS comparison.
             // `OrderedKey` collapses numerically equal keys (`1`/`1.0`).
-            // BTreeMap::insert keeps the OLD key on an equal-key collision,
-            // but OTP replaces the whole row -- the stored key follows the
-            // most recent insert (`{1,_}` then `{1.0,_}` stores `1.0`). So
-            // remove first to drop the stale key representation, then insert.
+            // The private AVL replacement keeps the topology but replaces the
+            // whole row and key representation, as OTP does (`{1,_}` followed
+            // by `{1.0,_}` stores `1.0` in the same node).
             //
             // ShardedBTree routes by `route_hash(key)`; `route_key` is a cheap
             // Arc-bump clone used for routing while `key` moves into the closure.
@@ -1751,7 +1777,7 @@ impl Table {
             let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> = view
                 .maps()
                 .iter()
-                .flat_map(|m| m.range::<OrderedKey, _>((lo.clone(), hi.clone())))
+                .flat_map(|m| m.range((lo.clone(), hi.clone())))
                 .collect();
             entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
             let mut out = Vec::new();
@@ -1945,7 +1971,7 @@ impl Table {
             _ => self.storage.with_all_btree_read(|view| {
                 view.maps()
                     .iter()
-                    .filter_map(|m| m.keys().next())
+                    .filter_map(|m| m.first_key())
                     .min()
                     .map(|k| k.as_term().clone())
             }),
@@ -1978,7 +2004,7 @@ impl Table {
             _ => self.storage.with_all_btree_read(|view| {
                 view.maps()
                     .iter()
-                    .filter_map(|m| m.keys().next_back())
+                    .filter_map(|m| m.last_key())
                     .max()
                     .map(|k| k.as_term().clone())
             }),
@@ -2004,19 +2030,15 @@ impl Table {
             }
             TableBackend::ShardedHash(s) => s.next_key(key),
             // ordered_set (BTree + ShardedBTree): the global successor of `key`
-            // is the min (under ETS comparison) of each map's successor. For
-            // ShardedBTree that scans every shard's `range(Excluded(key), ..)`.
+            // is the min (under ETS comparison) of each map's physical-tree
+            // successor reached through current-comparator search.
             // `1` and `1.0` are one slot, never adjacent (OrderedKey cmp).
             _ => {
-                use std::ops::Bound;
+                let ordered_key = OrderedKey::detach(key);
                 self.storage.with_all_btree_read(|view| {
                     view.maps()
                         .iter()
-                        .filter_map(|m| {
-                            m.range((Bound::Excluded(OrderedKey::detach(key)), Bound::Unbounded))
-                                .next()
-                                .map(|(k, _)| k)
-                        })
+                        .filter_map(|m| m.next_key(&ordered_key))
                         .min()
                         .map(|k| k.as_term().clone())
                 })
@@ -2046,18 +2068,13 @@ impl Table {
             TableBackend::ShardedHash(s) => s.next_key(key),
             // ordered_set (BTree + ShardedBTree): the global predecessor of
             // `key` is the max (under ETS comparison) of each map's
-            // predecessor. For ShardedBTree that scans every shard's reverse
-            // range up to `key`.
+            // predecessor. Each shard retains and searches its physical tree.
             _ => {
-                use std::ops::Bound;
+                let ordered_key = OrderedKey::detach(key);
                 self.storage.with_all_btree_read(|view| {
                     view.maps()
                         .iter()
-                        .filter_map(|m| {
-                            m.range((Bound::Unbounded, Bound::Excluded(OrderedKey::detach(key))))
-                                .next_back()
-                                .map(|(k, _)| k)
-                        })
+                        .filter_map(|m| m.prev_key(&ordered_key))
                         .max()
                         .map(|k| k.as_term().clone())
                 })
@@ -2100,7 +2117,7 @@ impl Table {
             // w.r.t. each shard's lock).
             TableBackend::BTree(l) => {
                 let mut map = l.write().unwrap();
-                let removed = map.values().map(|v| v.len() as u64).sum();
+                let removed = map.len() as u64;
                 map.clear();
                 removed
             }
@@ -2108,7 +2125,7 @@ impl Table {
                 let mut removed = 0;
                 for shard in s.shards.iter() {
                     let mut map = shard.write().unwrap();
-                    removed += map.values().map(|v| v.len() as u64).sum::<u64>();
+                    removed += map.len() as u64;
                     map.clear();
                 }
                 removed
@@ -2162,7 +2179,7 @@ impl Table {
                 }
             }
             // ordered_set (BTree + ShardedBTree): return objects in ascending
-            // key order. For ShardedBTree the shards' BTreeMaps are each
+            // key order. For ShardedBTree the shards' AVL trees are each
             // key-sorted but the shards are hash-partitioned, so concatenate +
             // sort by OrderedKey for the global order (see `range_objects`).
             // The copy-out runs INSIDE `with_all_btree_read` so the borrows into
@@ -2371,12 +2388,14 @@ impl Table {
                 if err.is_some() {
                     return;
                 }
-                for entries in map.values_mut() {
+                map.for_each_value_mut(|entries| {
+                    if err.is_some() {
+                        return;
+                    }
                     if let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced) {
                         err = Some(e);
-                        break;
                     }
-                }
+                });
             });
         }
         err.map_or(Ok(replaced), Err)
@@ -2629,8 +2648,8 @@ impl Table {
                     return Ok(None); // '$end_of_table'
                 }
                 // ordered_set: slot I is the I-th object in ascending key order.
-                // BTreeMap::values() iterates in key order.
-                map.values().nth(slot_idx as usize).cloned()
+                // Physical in-order values follow the retained AVL topology.
+                map.nth_value(slot_idx as usize).cloned()
             }
             TableBackend::ShardedBTree(s) => {
                 // Lock every shard up front so the bound check and the nth pick
@@ -2747,7 +2766,7 @@ impl Table {
             .map(|tid| tid.as_term().clone())
             .unwrap_or_else(|| Term::int(self.id as i64));
         // `ets:info(T, node)` -- the node the table lives on.
-        let node_term = Term::atom(self.owner.read().unwrap().node().clone());
+        let node_term = Term::atom(self.owner.read().unwrap().node_atom());
         // `ets:info(T, memory)` -- the table's memory footprint in *words*.
         // OTP returns the actual heap-word count, which is intrinsically
         // implementation-specific (the OTP docs flag `memory` as such). DREAM's
@@ -2885,8 +2904,8 @@ pub(crate) fn atom_term(s: &'static str) -> Term {
 }
 
 // Helper to construct a Pid Term from an ErlPid.
-pub(crate) fn pid_term(p: ErlPid) -> Term {
-    Term::pid(Pid::new(p))
+pub(crate) fn pid_term(p: Pid) -> Term {
+    Term::pid(p)
 }
 
 /// Return `true` if `t` is the atom `true`.
@@ -3562,6 +3581,176 @@ mod tests {
         );
     }
 
+    fn identity_row(pid: &Pid, value: i64) -> Term {
+        Term::tuple(vec![Term::pid(pid.clone()), Term::int(value)])
+    }
+
+    fn identity_ordered_set(internal: &Pid, external: &Pid) -> Table {
+        let table = make_table(TableType::OrderedSet);
+        table.insert_one(identity_row(internal, 1)).unwrap();
+        table.insert_one(identity_row(external, 2)).unwrap();
+        table
+    }
+
+    fn assert_ordered_shape(table: &Table) {
+        match &table.storage {
+            TableBackend::BTree(tree) => tree.read().unwrap().assert_shape_invariants(),
+            TableBackend::ShardedBTree(shards) => {
+                for shard in &shards.shards {
+                    shard.read().unwrap().assert_shape_invariants();
+                }
+            }
+            _ => panic!("expected ordered backend"),
+        }
+    }
+
+    /// Pinned OTP 29.0.1 keeps its physical ETS AVL topology when an internal
+    /// identity's visible node changes, then searches that topology using the
+    /// current comparison. The reusable traversal stack is observable across
+    /// consecutive `prev/2` calls. This pins every ETS field in the committed
+    /// `identity_order_lifecycle.escript` capture without relying on mutable
+    /// `Ord` inside a standard Rust collection.
+    #[test]
+    fn ordered_set_preserves_otp_identity_ordering_across_distribution_restart() {
+        use dreamvm_term::{NodeIdentityReservation, NodeName};
+
+        let domain = VmIdentityDomain::new();
+        let internal = domain.mint_pid(41, 0).unwrap();
+
+        let first_token = domain.begin_distribution_incarnation().unwrap();
+        let first_node = NodeName::parse("mnode@identity-order.test").unwrap();
+        let mut first_reservation = NodeIdentityReservation::exact(first_node, 17).unwrap();
+        domain
+            .activate_distribution(&first_token, &mut first_reservation)
+            .unwrap();
+        let external = Pid::external(internal.to_erly());
+        domain.finish_distribution_stop(first_token).unwrap();
+
+        let internal_key = Term::pid(internal.clone());
+        let external_key = Term::pid(external.clone());
+        assert_eq!(internal_key.cmp(&external_key), std::cmp::Ordering::Greater);
+
+        let main = identity_ordered_set(&internal, &external);
+        let update_internal = identity_ordered_set(&internal, &external);
+        let update_external = identity_ordered_set(&internal, &external);
+        let delete_internal = identity_ordered_set(&internal, &external);
+        let delete_external = identity_ordered_set(&internal, &external);
+        let isolated_prev = identity_ordered_set(&internal, &external);
+        let first_next = identity_ordered_set(&internal, &external);
+        let last_prev = identity_ordered_set(&internal, &external);
+        let update_cursor = identity_ordered_set(&internal, &external);
+        let delete_cursor = identity_ordered_set(&internal, &external);
+        let physical_rows = vec![identity_row(&external, 2), identity_row(&internal, 1)];
+        assert_eq!(main.tab2list(), physical_rows);
+
+        let active_token = domain.begin_distribution_incarnation().unwrap();
+        let active_node = NodeName::parse("anode@identity-order.test").unwrap();
+        let mut active_reservation = NodeIdentityReservation::exact(active_node, 18).unwrap();
+        domain
+            .activate_distribution(&active_token, &mut active_reservation)
+            .unwrap();
+        assert_eq!(internal_key.cmp(&external_key), std::cmp::Ordering::Less);
+
+        // Physical traversal is unchanged. Current-comparator search still
+        // reaches the internal root but takes the wrong branch for External.
+        assert_eq!(main.tab2list(), physical_rows);
+        assert_eq!(main.lookup(&internal_key), vec![identity_row(&internal, 1)]);
+        assert!(main.lookup(&external_key).is_empty());
+        assert_eq!(main.first(), Some(external_key.clone()));
+        assert_eq!(main.last(), Some(internal_key.clone()));
+        assert_eq!(main.next(&internal_key), None);
+        assert_eq!(main.next(&external_key), None);
+        assert_eq!(main.prev(&internal_key), Some(external_key.clone()));
+        assert_eq!(main.prev(&external_key), None);
+
+        // With no reusable cursor, a fresh stale-topology search for External
+        // returns the internal root. OTP's static stack only changes the second
+        // call in the sequence above.
+        assert_eq!(
+            isolated_prev.prev(&external_key),
+            Some(internal_key.clone())
+        );
+        assert_eq!(first_next.first(), Some(external_key.clone()));
+        assert_eq!(first_next.next(&external_key), Some(internal_key.clone()));
+        assert_eq!(first_next.next(&internal_key), None);
+        assert_eq!(first_next.next(&external_key), None);
+        assert_eq!(last_prev.last(), Some(internal_key.clone()));
+        assert_eq!(last_prev.prev(&internal_key), Some(external_key.clone()));
+        assert_eq!(last_prev.prev(&external_key), None);
+
+        assert!(
+            update_internal
+                .update_element(&internal_key, &[(2, Term::int(11))])
+                .unwrap()
+        );
+        assert_eq!(
+            update_internal.tab2list(),
+            vec![identity_row(&external, 2), identity_row(&internal, 11)]
+        );
+        assert!(
+            !update_external
+                .update_element(&external_key, &[(2, Term::int(22))])
+                .unwrap()
+        );
+        assert_eq!(update_external.tab2list(), physical_rows);
+        assert_eq!(delete_internal.delete_key(&internal_key), 1);
+        assert_eq!(delete_internal.tab2list(), vec![identity_row(&external, 2)]);
+        assert_eq!(delete_external.delete_key(&external_key), 0);
+        assert_eq!(delete_external.tab2list(), physical_rows);
+
+        // OTP resets DbTreeStack before update/delete attempts. A successful
+        // update and an unsuccessful delete therefore both force the next
+        // traversal call to rebuild from the stale topology.
+        assert_eq!(update_cursor.last(), Some(internal_key.clone()));
+        assert!(
+            update_cursor
+                .update_element(&internal_key, &[(2, Term::int(33))])
+                .unwrap()
+        );
+        assert_eq!(
+            update_cursor.prev(&external_key),
+            Some(internal_key.clone())
+        );
+        assert_eq!(delete_cursor.last(), Some(internal_key.clone()));
+        assert_eq!(delete_cursor.delete_key(&external_key), 0);
+        assert_eq!(
+            delete_cursor.prev(&external_key),
+            Some(internal_key.clone())
+        );
+
+        for table in [
+            &main,
+            &update_internal,
+            &update_external,
+            &delete_internal,
+            &delete_external,
+            &isolated_prev,
+            &first_next,
+            &last_prev,
+            &update_cursor,
+            &delete_cursor,
+        ] {
+            assert_ordered_shape(table);
+        }
+
+        domain.finish_distribution_stop(active_token).unwrap();
+        assert_eq!(internal_key.cmp(&external_key), std::cmp::Ordering::Greater);
+        assert_eq!(main.lookup(&internal_key), vec![identity_row(&internal, 1)]);
+        assert_eq!(main.lookup(&external_key), vec![identity_row(&external, 2)]);
+        assert_eq!(main.tab2list(), physical_rows);
+
+        let restart_token = domain.begin_distribution_incarnation().unwrap();
+        let restart_node = NodeName::parse("anode@identity-order.test").unwrap();
+        let mut restart_reservation = NodeIdentityReservation::exact(restart_node, 19).unwrap();
+        domain
+            .activate_distribution(&restart_token, &mut restart_reservation)
+            .unwrap();
+        assert_eq!(internal_key.cmp(&external_key), std::cmp::Ordering::Less);
+        assert_eq!(main.tab2list(), physical_rows);
+        assert_eq!(main.lookup(&internal_key), vec![identity_row(&internal, 1)]);
+        assert!(main.lookup(&external_key).is_empty());
+    }
+
     // -----------------------------------------------------------------------
     // lookup_element
     // -----------------------------------------------------------------------
@@ -3660,7 +3849,10 @@ mod tests {
             ..TableOptions::default()
         };
         let t = Table::new(1, None, make_owner(), opts);
-        let other = ErlPid::new("nonode@nohost".parse().unwrap(), 99, 0, 0);
+        let other = t
+            .identity_domain
+            .mint_pid(99, 0)
+            .expect("valid non-owner pid in the table domain");
         assert!(t.check_read(&other).is_ok());
         assert!(t.check_write(&other).is_err());
     }
@@ -3672,7 +3864,10 @@ mod tests {
             ..TableOptions::default()
         };
         let t = Table::new(1, None, make_owner(), opts);
-        let other = ErlPid::new("nonode@nohost".parse().unwrap(), 99, 0, 0);
+        let other = t
+            .identity_domain
+            .mint_pid(99, 0)
+            .expect("valid non-owner pid in the table domain");
         assert!(t.check_read(&other).is_err());
     }
 
@@ -3683,7 +3878,10 @@ mod tests {
             ..TableOptions::default()
         };
         let t = Table::new(1, None, make_owner(), opts);
-        let other = ErlPid::new("nonode@nohost".parse().unwrap(), 99, 0, 0);
+        let other = t
+            .identity_domain
+            .mint_pid(99, 0)
+            .expect("valid non-owner pid in the table domain");
         assert!(t.check_write(&other).is_ok());
     }
 

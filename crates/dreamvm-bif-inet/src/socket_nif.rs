@@ -74,6 +74,13 @@ use dreamvm_resources::native_message_inbox::{self, NativeMessageInbox};
 use dreamvm_resources::socket_delivery;
 use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 use erly_symbols::Atom;
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test-thread proof that a rejected contextless open never reaches
+    /// the host descriptor allocation boundary.
+    static HOST_SOCKET_OPEN_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::AbortHandle;
@@ -224,19 +231,29 @@ type RefKey = [u32; 3];
 /// Uses the same global counter as `erlang:make_ref/0`
 /// (`dreamvm_term::next_ref_counter`), so a socket handle can never collide
 /// with a live `make_ref/0` / monitor / timer reference.
-fn mint_ref() -> (Term, RefKey) {
+fn mint_ref_in(registry: &PrimSocketRegistry) -> (Term, RefKey) {
     let counter = dreamvm_term::next_ref_counter();
     let words = dreamvm_term::ref_counter_words(counter);
-    let node: Atom = "nonode@nohost".parse().expect("valid atom");
-    let erl_ref = erly_symbols::Ref::new(node, 0, &words).expect("3-word ref is always valid");
-    (Term::reference(dreamvm_term::Ref::new(erl_ref)), words)
+    let reference = registry
+        .identity_domain
+        .mint_ref(words)
+        .expect("socket reference words satisfy OTP bounds");
+    (Term::reference(reference), words)
+}
+
+#[cfg(test)]
+fn mint_ref() -> (Term, RefKey) {
+    let registry = current_prim_socket_registry()
+        .expect("socket tests must install an explicit PrimSocketRegistry");
+    mint_ref_in(&registry)
 }
 
 /// Recover the table key from a socket reference term.
-fn ref_key(t: &Term) -> Option<RefKey> {
+fn ref_key_in(registry: &PrimSocketRegistry, t: &Term) -> Option<RefKey> {
     match t.view() {
         ReprView::Ref(r) => {
-            let ids = r.inner().ids();
+            r.local_parts(&registry.identity_domain)?;
+            let ids = r.ids();
             if ids.len() >= 3 {
                 Some([ids[0], ids[1], ids[2]])
             } else {
@@ -245,6 +262,11 @@ fn ref_key(t: &Term) -> Option<RefKey> {
         }
         _ => None,
     }
+}
+
+fn ref_key(t: &Term) -> Option<RefKey> {
+    let registry = current_prim_socket_registry()?;
+    ref_key_in(&registry, t)
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +480,7 @@ struct ClosedInfo {
 
 /// Live modern `socket` resources owned by one VM.
 pub struct PrimSocketRegistry {
+    identity_domain: dreamvm_term::VmIdentityDomain,
     slots: Mutex<HashMap<RefKey, Arc<Slot>>>,
     /// Closed-socket snapshots retained for `socket:info/1` after `close`, keyed
     /// by the same ref. Held out of `slots` so no other operation or count sees
@@ -479,10 +502,14 @@ struct GlobalSocketCounters {
 }
 
 impl PrimSocketRegistry {
-    /// Create an empty registry for one VM.
+    /// Create an empty registry in an established VM identity domain.
+    ///
+    /// Use the same domain as the VM's process table. Requiring it here keeps
+    /// socket ownership and handle lookup scoped to that exact VM.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
         Self {
+            identity_domain,
             slots: Mutex::new(HashMap::new()),
             closed: Mutex::new(HashMap::new()),
             default_use_registry: AtomicBool::new(true),
@@ -555,6 +582,9 @@ impl PrimSocketRegistry {
 
     /// Close every socket initially owned or accepted by `owner`.
     pub fn close_owned_by(&self, owner: &Pid) -> usize {
+        if owner.local_parts(&self.identity_domain).is_none() {
+            return 0;
+        }
         let victims: Vec<RefKey> = self
             .slots
             .lock()
@@ -616,15 +646,8 @@ impl PrimSocketRegistry {
     }
 }
 
-impl Default for PrimSocketRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 thread_local! {
     static CURRENT_PRIM_SOCKET_REGISTRY: RefCell<Option<Arc<PrimSocketRegistry>>> = const { RefCell::new(None) };
-    static STANDALONE_PRIM_SOCKET_REGISTRY: Arc<PrimSocketRegistry> = Arc::new(PrimSocketRegistry::new());
 }
 
 /// Install the modern socket registry for this scheduler thread.
@@ -637,18 +660,14 @@ pub fn clear_current_prim_socket_registry() {
     CURRENT_PRIM_SOCKET_REGISTRY.with(|current| *current.borrow_mut() = None);
 }
 
-fn current_or_standalone_registry() -> Arc<PrimSocketRegistry> {
-    CURRENT_PRIM_SOCKET_REGISTRY.with(|current| {
-        current
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| STANDALONE_PRIM_SOCKET_REGISTRY.with(Arc::clone))
-    })
+fn current_prim_socket_registry() -> Option<Arc<PrimSocketRegistry>> {
+    CURRENT_PRIM_SOCKET_REGISTRY.with(|current| current.borrow().clone())
 }
 
 fn get_slot(t: &Term) -> Option<Arc<Slot>> {
-    let key = ref_key(t)?;
-    current_or_standalone_registry().get(&key)
+    let registry = current_prim_socket_registry()?;
+    let key = ref_key_in(&registry, t)?;
+    registry.get(&key)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1498,6 +1517,11 @@ fn ps_open_4(
     opts: Term,
 ) -> Result<(Term, bool), Exception> {
     let returned = |term| Ok((term, false));
+    // A contextless call has no VM authority to own either the handle or the
+    // descriptor. Fail before performing `socket(2)` instead of creating an
+    // ownerless process-global capability.
+    let registry =
+        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
     if !matches!(opts.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
         return Err(Exception::function_clause_no_interner());
     }
@@ -1522,13 +1546,16 @@ fn ps_open_4(
     };
     let s2_protocol = (protocol != 0).then(|| socket2::Protocol::from(protocol));
 
+    #[cfg(test)]
+    HOST_SOCKET_OPEN_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
     let sock = match socket2::Socket::new(s2_domain(domain), s2_type, s2_protocol) {
         Ok(s) => s,
         Err(e) => return returned(io_err(&e)),
     };
 
-    let (ref_term, key) = mint_ref();
-    let owner = async_bif::owning_pid_attribution();
+    let (ref_term, key) = mint_ref_in(&registry);
+    let owner = async_bif::owning_pid_attribution()
+        .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
     let effective_protocol = if protocol == 0 {
         match typ {
             SockType::Stream => libc::IPPROTO_TCP,
@@ -1537,7 +1564,6 @@ fn ps_open_4(
     } else {
         protocol
     };
-    let registry = current_or_standalone_registry();
     let registry_inbox = native_message_inbox::current_or_fallback();
     let use_registry = match map_get(&opts, "use_registry").as_ref().and_then(atom_name) {
         Some("true") => true,
@@ -1733,7 +1759,8 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     let registry_inbox = Arc::clone(&slot.registry.registry_inbox);
     let owner = async_bif::owning_pid_attribution();
     retire_owner_select(&slot.pending_accept, owner.as_ref());
-    let registry = current_or_standalone_registry();
+    let registry =
+        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
     slot.counters
         .lock()
         .expect("socket counters poisoned")
@@ -1794,7 +1821,8 @@ fn register_accepted(
     owner: Option<Pid>,
     use_registry: bool,
 ) -> Term {
-    let (ref_term, key) = mint_ref();
+    let (ref_term, key) = mint_ref_in(registry);
+    let owner = owner.filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
     let new_slot = Arc::new(Slot::new(
         SocketRegistryEntry::new(&ref_term, Arc::clone(registry_inbox), use_registry),
         domain,
@@ -3324,9 +3352,11 @@ pub fn bif_ps_recvmmsg_6(
 /// OTP: `prim_socket.erl` `close/1` -> `nif_close/1`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "close", arity = 1, cost = 5)]
 pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
+    let registry =
+        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
     let mut notified = false;
-    if let Some(key) = ref_key(&sref)
-        && let Some(slot) = current_or_standalone_registry().remove(&key)
+    if let Some(key) = ref_key_in(&registry, &sref)
+        && let Some(slot) = registry.remove(&key)
     {
         stop_all_select(&slot.pending_accept, &sref, true);
         stop_all_select(&slot.pending_connect, &sref, true);
@@ -3338,7 +3368,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         // map instead of `badarg`, until the owner exits (`close_owned_by`
         // reclaims it). Only retained when an owner exists, so every snapshot has
         // a reclaim path and cannot orphan-leak past its owner's death.
-        if let Some(key) = ref_key(&sref)
+        if let Some(key) = ref_key_in(&registry, &sref)
             && let Some(owner) = slot.owner.clone()
         {
             let bound = slot.bound.load(Ordering::Acquire);
@@ -3347,7 +3377,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
                 .lock()
                 .expect("socket counters poisoned")
                 .clone();
-            current_or_standalone_registry().insert_closed(
+            registry.insert_closed(
                 key,
                 ClosedInfo {
                     domain: slot.domain,
@@ -3688,7 +3718,8 @@ pub fn bif_ps_use_registry_1(value: Term) -> Result<Term, Exception> {
         Some("false") => false,
         _ => return Err(Exception::function_clause_no_interner()),
     };
-    current_or_standalone_registry()
+    current_prim_socket_registry()
+        .ok_or_else(Exception::system_limit_no_interner)?
         .default_use_registry
         .store(enabled, Ordering::Release);
     Ok(ok())
@@ -3733,7 +3764,8 @@ fn host_iov_max() -> i64 {
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_global_info`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 0, cost = 5)]
 pub fn bif_ps_info_0() -> Result<Term, Exception> {
-    let registry = current_or_standalone_registry();
+    let registry =
+        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
     let counters = registry.global_counters();
     let use_registry = registry.default_use_registry.load(Ordering::Acquire);
     Ok(Term::map_from_pairs(vec![
@@ -3847,11 +3879,13 @@ fn closed_info_map(info: &ClosedInfo) -> Term {
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_socket_info`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 1, cost = 5)]
 pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
+    let registry =
+        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
     let Some(slot) = get_slot(&sref) else {
         // A closed handle whose snapshot is still retained reports OTP's
         // closed-state map; any other unknown ref is `badarg`.
-        if let Some(key) = ref_key(&sref)
-            && let Some(info) = current_or_standalone_registry().closed_info(&key)
+        if let Some(key) = ref_key_in(&registry, &sref)
+            && let Some(info) = registry.closed_info(&key)
         {
             return Ok(closed_info_map(&info));
         }
@@ -4903,6 +4937,13 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    fn test_pid(registry: &PrimSocketRegistry, id: u32) -> Pid {
+        registry
+            .identity_domain
+            .mint_pid(id, 0)
+            .expect("valid test pid")
+    }
+
     fn opened_ref(result: &Term) -> Term {
         match result.view() {
             ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
@@ -5211,24 +5252,90 @@ mod tests {
 
     #[test]
     fn ref_key_roundtrips_through_mint() {
-        let (t, key) = mint_ref();
-        assert_eq!(ref_key(&t), Some(key));
+        let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let (t, key) = mint_ref_in(&registry);
+        assert_eq!(ref_key_in(&registry, &t), Some(key));
+    }
+
+    #[test]
+    fn contextless_open_fails_before_host_or_registry_allocation() {
+        clear_current_prim_socket_registry();
+        let uninstalled = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let before_attempts = HOST_SOCKET_OPEN_ATTEMPTS.with(std::cell::Cell::get);
+
+        let error = ps_open_4(
+            atom("inet"),
+            atom("stream"),
+            atom("tcp"),
+            Term::map_from_pairs(Vec::new()),
+        )
+        .expect_err("contextless prim_socket open must fail closed");
+
+        assert!(
+            matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "system_limit")
+        );
+        assert_eq!(
+            HOST_SOCKET_OPEN_ATTEMPTS.with(std::cell::Cell::get),
+            before_attempts,
+            "contextless open reached socket(2)"
+        );
+        assert_eq!(uninstalled.global_counters().num_sockets, 0);
+        assert!(current_prim_socket_registry().is_none());
+    }
+
+    #[test]
+    fn contextless_lookup_and_info_fail_closed() {
+        clear_current_prim_socket_registry();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let handle = Term::reference(domain.mint_ref([71, 0, 0]).expect("valid test ref"));
+        let is_system_limit = |error: &Exception| matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "system_limit");
+
+        assert!(get_slot(&handle).is_none());
+        assert!(is_system_limit(&bif_ps_info_0_inner().unwrap_err()));
+        assert!(is_system_limit(
+            &bif_ps_info_1_inner(handle.clone()).unwrap_err()
+        ));
+        assert!(is_system_limit(&bif_ps_close_1_inner(handle).unwrap_err()));
+        assert!(is_system_limit(
+            &bif_ps_use_registry_1_inner(atom("true")).unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn exact_visible_external_ref_is_not_a_local_socket_handle() {
+        let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let (local, key) = mint_ref_in(&registry);
+        let ReprView::Ref(reference) = local.view() else {
+            panic!("socket handle must be a reference");
+        };
+        let external = Term::reference(dreamvm_term::Ref::external(reference.to_erly()));
+
+        assert_eq!(external, local, "the BEAM-visible reference is exact");
+        assert_eq!(ref_key_in(&registry, &local), Some(key));
+        assert_eq!(ref_key_in(&registry, &external), None);
     }
 
     #[test]
     fn ref_key_keeps_the_counter_high_word() {
-        let node = Atom::known("nonode@nohost");
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        set_current_prim_socket_registry(Arc::clone(&registry));
         let term_for = |counter| {
             let words = dreamvm_term::ref_counter_words(counter);
-            let reference =
-                erly_symbols::Ref::new(node.clone(), 0, &words).expect("valid socket ref");
-            Term::reference(dreamvm_term::Ref::new(reference))
+            Term::reference(
+                registry
+                    .identity_domain
+                    .mint_ref(words)
+                    .expect("valid socket ref"),
+            )
         };
 
         let low = term_for(0);
         let high = term_for(1_u64 << 32);
         assert_ne!(ref_key(&low), ref_key(&high));
         assert_eq!(ref_key(&high), Some([0, 0, 1]));
+        clear_current_prim_socket_registry();
     }
 
     /// `recv_terminal` mirrors `socket.erl` `recv_error/2`: the bare
@@ -5321,10 +5428,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 57, 0, 0));
+        let owner = test_pid(&registry, 57);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
@@ -5377,10 +5485,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 58, 0, 0));
+        let owner = test_pid(&registry, 58);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
@@ -5448,10 +5557,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 59, 0, 0));
+        let owner = test_pid(&registry, 59);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -5489,10 +5599,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 60, 0, 0));
+        let owner = test_pid(&registry, 60);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -5528,10 +5639,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 53, 0, 0));
+        let owner = test_pid(&registry, 53);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
@@ -5574,10 +5686,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 54, 0, 0));
+        let owner = test_pid(&registry, 54);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
@@ -5635,10 +5748,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 55, 0, 0));
+        let owner = test_pid(&registry, 55);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -5675,10 +5789,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 56, 0, 0));
+        let owner = test_pid(&registry, 56);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -5706,10 +5821,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 61, 0, 0));
+        let owner = test_pid(&registry, 61);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(inbox);
         async_bif::set_current_pid(owner);
@@ -5772,10 +5888,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 62, 0, 0));
+        let owner = test_pid(&registry, 62);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -5812,10 +5929,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 63, 0, 0));
+        let owner = test_pid(&registry, 63);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -5867,10 +5985,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 64, 0, 0));
+        let owner = test_pid(&registry, 64);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -5911,10 +6030,11 @@ mod tests {
     fn recvfrom_cancel_stops_armed_readiness_without_consuming_datagram() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 41, 0, 0));
+        let owner = test_pid(&registry, 41);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
@@ -5964,10 +6084,11 @@ mod tests {
     fn recvfrom_cancel_removes_select_already_queued_in_native_ingress() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 42, 0, 0));
+        let owner = test_pid(&registry, 42);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
@@ -6029,10 +6150,11 @@ mod tests {
     fn closing_socket_aborts_pending_recvfrom_and_stops_readiness() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 43, 0, 0));
+        let owner = test_pid(&registry, 43);
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6065,10 +6187,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 48, 0, 0));
+        let owner = test_pid(&registry, 48);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6110,10 +6233,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 49, 0, 0));
+        let owner = test_pid(&registry, 49);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6170,10 +6294,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 50, 0, 0));
+        let owner = test_pid(&registry, 50);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6206,10 +6331,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 51, 0, 0));
+        let owner = test_pid(&registry, 51);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6239,10 +6365,13 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(inbox);
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 52, 0, 0));
+        let owner = test_pid(&registry, 52);
         let (handle, _) = mint_ref();
         let registration = new_select_registration(&handle, owner);
         let task = runtime.spawn(std::future::pending::<()>());
@@ -6262,6 +6391,7 @@ mod tests {
         });
 
         native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
     }
 
     #[test]
@@ -6271,10 +6401,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 44, 0, 0));
+        let owner = test_pid(&registry, 44);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6314,10 +6445,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 45, 0, 0));
+        let owner = test_pid(&registry, 45);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6372,10 +6504,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 46, 0, 0));
+        let owner = test_pid(&registry, 46);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6406,10 +6539,11 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 47, 0, 0));
+        let owner = test_pid(&registry, 47);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
@@ -6453,7 +6587,9 @@ mod tests {
     /// `true` and immediately read back as `{ok,true}`.
     #[test]
     fn modern_socket_boolean_options_reach_the_host_descriptor() {
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(registry);
 
         let tcp = opened_ref(
@@ -6530,7 +6666,9 @@ mod tests {
 
     #[test]
     fn modern_socket_listener_topology_options_reach_the_host_descriptor() {
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(registry);
 
         let ipv6 = opened_ref(
@@ -6622,10 +6760,11 @@ mod tests {
         // A closed handle still answers socket:info/1 with a map (OTP keeps the
         // NIF resource until GC); the retained snapshot is reclaimed when the
         // owning process exits, so it cannot orphan-leak past its owner.
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(Arc::clone(&registry));
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 71, 0, 0));
+        let owner = test_pid(&registry, 71);
         async_bif::set_current_pid(owner.clone());
 
         let socket = opened_ref(
@@ -6663,7 +6802,9 @@ mod tests {
 
     #[test]
     fn modern_socket_buffer_and_linger_options_reach_the_host_descriptor() {
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(registry);
         let socket = opened_ref(
             &open_for_test(
@@ -6771,7 +6912,9 @@ mod tests {
 
     #[test]
     fn modern_socket_packet_lifetime_options_reach_the_host_descriptor() {
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(registry);
 
         let ipv4 = opened_ref(
@@ -6886,7 +7029,9 @@ mod tests {
         );
         assert_eq!(socket_option_ip_tos(&atom("bad")), None);
 
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(registry);
         let socket = opened_ref(
             &open_for_test(
@@ -6942,8 +7087,12 @@ mod tests {
 
     #[test]
     fn modern_socket_options_stay_in_their_vm_registry() {
-        let first = Arc::new(PrimSocketRegistry::new());
-        let second = Arc::new(PrimSocketRegistry::new());
+        let first = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        let second = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(Arc::clone(&first));
         let socket = opened_ref(
             &open_for_test(
@@ -6983,7 +7132,9 @@ mod tests {
     /// an atom-pair is not sufficient reason for `setopt` to report `ok`.
     #[test]
     fn modern_socket_setopt_rejects_read_only_unknown_and_bad_values() {
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(registry);
         let socket = opened_ref(
             &open_for_test(
@@ -7028,7 +7179,9 @@ mod tests {
     fn use_registry_activation_is_idempotent_and_emits_one_lifecycle_pair() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new());
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox = Arc::new(NativeMessageInbox::new());
         set_current_prim_socket_registry(registry);
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
@@ -7155,13 +7308,17 @@ mod tests {
 
     #[test]
     fn two_vm_prim_socket_registries_isolate_handles_and_recreation() {
-        let vm_a = Arc::new(PrimSocketRegistry::new());
-        let vm_b = Arc::new(PrimSocketRegistry::new());
+        let vm_a = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        let vm_b = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let inbox_a = Arc::new(NativeMessageInbox::new());
         let inbox_b = Arc::new(NativeMessageInbox::new());
-        let node: Atom = "nonode@nohost".parse().expect("node atom");
-        let owner = Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
-        async_bif::set_current_pid(owner.clone());
+        let owner_a = test_pid(&vm_a, 1);
+        let owner_b = test_pid(&vm_b, 1);
+        async_bif::set_current_pid(owner_a.clone());
 
         set_current_prim_socket_registry(Arc::clone(&vm_a));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox_a));
@@ -7181,6 +7338,7 @@ mod tests {
 
         set_current_prim_socket_registry(Arc::clone(&vm_b));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox_b));
+        async_bif::set_current_pid(owner_b.clone());
         assert!(get_slot(&socket_a).is_none());
         let closed = bif_ps_sockname_1_inner(socket_a.clone()).expect("cross-VM sockname");
         assert!(
@@ -7212,7 +7370,8 @@ mod tests {
         set_current_prim_socket_registry(Arc::clone(&vm_a));
         assert!(get_slot(&socket_a).is_some());
         assert!(get_slot(&socket_b).is_none());
-        assert_eq!(vm_a.close_owned_by(&owner), 1);
+        assert_eq!(vm_a.close_owned_by(&owner_b), 0);
+        assert_eq!(vm_a.close_owned_by(&owner_a), 1);
         assert_eq!(
             inbox_a.len(),
             2,
@@ -7228,12 +7387,15 @@ mod tests {
 
         clear_current_prim_socket_registry();
         drop(vm_a);
-        let recreated_a = Arc::new(PrimSocketRegistry::new());
+        let recreated_a = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         set_current_prim_socket_registry(recreated_a);
         assert!(get_slot(&socket_a).is_none());
         assert!(get_slot(&socket_b).is_none());
 
-        assert_eq!(vm_b.close_owned_by(&owner), 1);
+        assert_eq!(vm_b.close_owned_by(&owner_a), 0);
+        assert_eq!(vm_b.close_owned_by(&owner_b), 1);
         assert_eq!(inbox_b.len(), 2);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -7244,8 +7406,12 @@ mod tests {
     fn accepted_socket_registration_uses_captured_registry_after_context_clear() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
-        let vm_a = Arc::new(PrimSocketRegistry::new());
-        let vm_b = Arc::new(PrimSocketRegistry::new());
+        let vm_a = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        let vm_b = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
         let port = listener.local_addr().expect("listener address").port();
         let accept = std::thread::spawn(move || listener.accept().expect("accept").0);

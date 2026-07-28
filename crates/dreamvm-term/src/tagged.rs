@@ -86,8 +86,8 @@ use smallvec::SmallVec;
 /// inner-`Vec` heap allocation on the per-message tuple deep-copy -- the top
 /// `Vec::from_iter` on the message-passing hot path once the scheduler per-slot
 /// drains were fixed). Tuples of arity <= 4 store elements inline in the `Boxed`;
-/// larger tuples spill to the heap. `SmallVec<[Term; 4]>` is 40 bytes -- under the
-/// 56-byte `Boxed` `Ref` bound, so NO enum-size regression. The hot
+/// larger tuples spill to the heap. `SmallVec<[Term; 4]>` is 40 bytes and fits
+/// at the 48-byte `Boxed` floor, so there is no enum-size regression. The hot
 /// `deep_copy_boxed` path `.collect()`s into this inline storage; the owned
 /// (`ReprOwned::Tuple`) boundary stays `Vec<Term>` and converts at the edge.
 pub type TupleElems = SmallVec<[Term; 4]>;
@@ -291,7 +291,7 @@ pub(crate) enum Boxed {
     /// BOXED: `(Ref, MagicPayload)` is ~64 bytes and magic refs are RARE (ETS
     /// match-spec / compiled regex / binary pattern only). After `Fun` is boxed
     /// this is the next variant inflating every common boxed alloc; boxing it
-    /// drops `Boxed` to the `Ref`-bound floor (~56 bytes). `Ref` itself stays
+    /// drops `Boxed` to the `Ref`-bound floor (48 bytes). `Ref` itself stays
     /// inline -- it is hot (every monitor / spawn / `make_ref`).
     MagicRef(Box<(Ref, crate::MagicPayload)>),
     /// A closure (fun term). BOXED: `FunClosure` is ~136 bytes (env `Vec` +
@@ -331,6 +331,11 @@ pub(crate) enum Boxed {
     /// `deep_copy_boxed`).
     NativeRecord(Box<crate::term::NativeRecord>),
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Boxed>() == 48);
+    assert!(std::mem::align_of::<Boxed>() == 8);
+};
 
 /// A list cons cell: head (CAR) and tail (CDR). 16 bytes, 8-aligned.
 #[derive(Debug)]
@@ -2151,7 +2156,7 @@ mod tests {
 
     fn test_reference() -> crate::Ref {
         let node = "copy@dreamvm".parse().expect("valid node atom");
-        crate::Ref::new(erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref"))
+        crate::Ref::external(erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref"))
     }
 
     #[test]
@@ -2560,16 +2565,16 @@ mod tests {
     /// the max over all variants, so a
     /// single fat COLD variant taxes every common term. `Fun` (~136 B) and the
     /// magic-ref payload (~64 B) are boxed away to keep `Boxed` at the `Ref`
-    /// floor (~48 B + the enum discriminant). This guard fails loudly if a new
+    /// floor (48 B including the enum discriminant). This guard fails loudly if a new
     /// or grown variant re-inflates it: box the giant, do not let `Boxed` creep.
     /// `Ref` (every monitor / spawn / `make_ref`) is the largest HOT variant and
     /// intentionally stays inline -- it sets the floor.
     #[test]
     fn boxed_stays_at_the_ref_floor_so_common_terms_alloc_cheap() {
         let size = std::mem::size_of::<Boxed>();
-        assert!(
-            size <= 56,
-            "size_of::<Boxed>() = {size} > 56: a variant re-inflated the \
+        assert_eq!(
+            size, 48,
+            "size_of::<Boxed>() = {size}, expected 48: a variant re-inflated the \
              per-term alloc. Box the new giant (cf. Fun / MagicRef) rather than \
              taxing every boxed term."
         );

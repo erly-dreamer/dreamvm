@@ -306,7 +306,7 @@ println!("process heap words: {}", memory.total_heap_words);
 These async methods ask the owning scheduler for a point-in-time value.
 `ProcessHandle::summary_blocking` and `Node::memory_stats_blocking` follow the
 same blocking-context contract as the rest of the Rust SDK. A process handle
-always queries the VM that created it; use `Node::assume_pid_scope` when all you
+always queries the VM that created it; use `Node::try_assume_pid_scope` when all you
 have is a raw pid. The memory totals cover VM-managed process heaps and
 mailboxes, not Rust allocations, ETS storage, or binary carriers.
 

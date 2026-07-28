@@ -151,11 +151,9 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
     match map.view() {
         ReprView::Map(sm) => {
             let pairs = sm.as_slice();
-            if let Ok(idx) = pairs.binary_search_by(|(k, _)| k.cmp(&key)) {
-                let value = pairs[idx].1.clone();
-                let mut new_pairs = pairs.to_vec();
-                new_pairs.remove(idx);
-                let new_map = make_map_sorted(new_pairs);
+            if let Some(value) = crate::helpers::map_get(pairs, &key).cloned() {
+                let new_pairs = crate::helpers::map_remove(pairs.to_vec(), &key);
+                let new_map = crate::helpers::make_map_preserved(new_pairs);
                 Ok(Term::tuple(vec![value, new_map]))
             } else {
                 Ok(atom_term("error"))

@@ -23,9 +23,9 @@ use std::sync::Arc;
 
 use dreamvm_bif_traits::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 use tokio::runtime::Handle;
 
 /// The spawn action a registered native child type carries: run once, on the
@@ -82,14 +82,14 @@ impl std::error::Error for NativeChildStartError {}
 /// the off-scheduler spawn bridge waits on it while the scheduler keeps running.
 #[doc(hidden)]
 pub struct NativeChildStart {
-    pid: ErlPid,
+    pid: DreamPid,
     init_ack: Option<std::sync::mpsc::Receiver<crate::process_tier::InitAck>>,
 }
 
 impl NativeChildStart {
     /// A child whose init completed inside its spawn factory.
     #[doc(hidden)]
-    pub fn ready(pid: ErlPid) -> Self {
+    pub fn ready(pid: DreamPid) -> Self {
         Self {
             pid,
             init_ack: None,
@@ -97,7 +97,7 @@ impl NativeChildStart {
     }
 
     fn pending(
-        pid: ErlPid,
+        pid: DreamPid,
         init_ack: std::sync::mpsc::Receiver<crate::process_tier::InitAck>,
     ) -> Self {
         Self {
@@ -130,13 +130,13 @@ pub fn raw_native_gen_server_init<G: crate::raw_gen_server::GenServer>(
     name: Atom,
     init_args: OffHeapTerm,
     runtime: &Handle,
-) -> Result<ErlPid, NativeChildStartError> {
+) -> Result<DreamPid, NativeChildStartError> {
     let init_args = dreamvm_etf::dream_to_etf(init_args.as_term()).map_err(|error| {
         text_start_error(format!(
             "gen_server init argument cannot be represented as ETF: {error}"
         ))
     })?;
-    crate::gen_server_host::spawn_raw_gen_server_with_limits::<G>(
+    let pid = crate::gen_server_host::spawn_raw_gen_server_with_limits::<G>(
         sched,
         Some(name),
         init_args,
@@ -161,7 +161,8 @@ pub fn raw_native_gen_server_init<G: crate::raw_gen_server::GenServer>(
         erly_genserver_core::GenServerError::Substrate(error) => {
             text_start_error(format!("gen_server substrate error: {error}"))
         }
-    })
+    })?;
+    Ok(pid)
 }
 
 /// Let BEAM code start a raw [`GenServer`](crate::raw_gen_server::GenServer).
@@ -398,7 +399,7 @@ impl NativeSpawner for SchedulerNativeSpawner {
         ty: &str,
         init_args: OffHeapTerm,
         name: Option<Atom>,
-        link_to: ErlPid,
+        link_to: DreamPid,
     ) -> Result<tokio::sync::oneshot::Receiver<NativeSpawnReply>, NativeSpawnError> {
         let child = Self::lookup(ty).ok_or_else(|| NativeSpawnError::UnknownType {
             requested: ty.to_owned(),
@@ -412,7 +413,6 @@ impl NativeSpawner for SchedulerNativeSpawner {
         let factory = child.factory;
         let runtime = self.runtime.clone();
         let blocking_pool = Arc::clone(&self.blocking_pool);
-
         let (init_ack_tx, init_ack_rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = tokio::sync::oneshot::channel();
         let initial_link_to = link_to.clone();
@@ -458,7 +458,7 @@ impl NativeSpawner for SchedulerNativeSpawner {
                                     let link_factory: dreamvm_sched::SpawnChildFactory =
                                         Box::new(move |sched: &mut Scheduler| {
                                             if sched.process_table_mut().link(&parent, &child) {
-                                                Ok(child)
+                                                Ok(child.clone())
                                             } else {
                                                 if sched.process_table().is_alive(&child) {
                                                     sched.terminate_process(
@@ -478,7 +478,10 @@ impl NativeSpawner for SchedulerNativeSpawner {
                                         ))
                                     } else {
                                         match link_rx.recv() {
-                                            Ok(Ok(linked)) => Ok(linked.claim()),
+                                            Ok(Ok(linked)) => {
+                                                let linked = linked.claim();
+                                                Ok(linked)
+                                            }
                                             Ok(Err(error)) => Err(text_reason(error.to_string())),
                                             Err(_) => Err(text_reason(
                                                 "scheduler shut down before linking the child",

@@ -18,9 +18,12 @@ use dreamvm_node_substrate::{
     DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SendDest, SubstrateError,
 };
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
+use dreamvm_term::{
+    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, next_ref_counter,
+    ref_counter_words,
+};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Pid, Pid as ErlPid, Ref};
+use erly_symbols::{Pid, Pid as ErlPid};
 
 pub use erly_genserver_core::{
     CastReply, ContinueReply, InfoReply, SysReply, SystemMessage, Timeout,
@@ -65,7 +68,7 @@ pub use erly_genserver_core::{
 pub struct Context<'a> {
     host_op_tx: &'a HostOpSender,
     atom_table: &'a AtomTable,
-    service_pid: &'a ErlPid,
+    service_pid: &'a DreamPid,
     #[cfg(feature = "beam")]
     os_monitor: &'a dreamvm_resources::os_monitor::OsMonitorState,
     _callback_scope: PhantomData<Rc<()>>,
@@ -95,8 +98,8 @@ impl<'a> Context<'a> {
     }
 
     /// This service's BEAM pid.
-    pub fn self_pid(&self) -> &Pid {
-        self.service_pid
+    pub fn self_pid(&self) -> Pid {
+        self.service_pid.to_erly()
     }
 
     #[cfg(feature = "beam")]
@@ -117,10 +120,19 @@ impl<'a> Context<'a> {
     /// the message cannot be represented by DREAM, or
     /// [`EffectError::VmStopped`] after the VM closes its effect lane.
     pub fn send(&mut self, destination: EtfTerm, message: EtfTerm) -> Result<(), EffectError> {
-        let dest = send_destination(&destination, &self.host_op_tx.live_node())
-            .ok_or_else(|| EffectError::InvalidDestination(destination.clone()))?;
-        let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
-            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        let dest = send_destination(
+            &destination,
+            self.host_op_tx.identity_domain(),
+            &self.host_op_tx.live_node(),
+        )
+        .ok_or_else(|| EffectError::InvalidDestination(destination.clone()))?;
+        let message = dreamvm_etf::etf_to_dream_in_domain(
+            &message,
+            self.atom_table,
+            self.host_op_tx.identity_domain(),
+            None,
+        )
+        .map_err(|error| EffectError::TermConversion(error.into()))?;
         self.queue(HostOp::Send {
             from: self.service_pid.clone(),
             dest,
@@ -132,8 +144,13 @@ impl<'a> Context<'a> {
     ///
     /// This is shorthand for [`send`](Self::send) with [`self_pid`](Self::self_pid).
     pub fn send_self(&mut self, message: EtfTerm) -> Result<(), EffectError> {
-        let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
-            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        let message = dreamvm_etf::etf_to_dream_in_domain(
+            &message,
+            self.atom_table,
+            self.host_op_tx.identity_domain(),
+            None,
+        )
+        .map_err(|error| EffectError::TermConversion(error.into()))?;
         self.queue(HostOp::Send {
             from: self.service_pid.clone(),
             dest: SendDest::LocalPid(self.service_pid.clone()),
@@ -152,7 +169,7 @@ impl<'a> Context<'a> {
         destination: EtfTerm,
         after_ms: u64,
         message: EtfTerm,
-    ) -> Result<Ref, EffectError> {
+    ) -> Result<DreamRef, EffectError> {
         self.arm_timer(destination, after_ms, message, true)
     }
 
@@ -162,7 +179,7 @@ impl<'a> Context<'a> {
         destination: EtfTerm,
         after_ms: u64,
         message: EtfTerm,
-    ) -> Result<Ref, EffectError> {
+    ) -> Result<DreamRef, EffectError> {
         self.arm_timer(destination, after_ms, message, false)
     }
 
@@ -173,10 +190,13 @@ impl<'a> Context<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`EffectError::ForeignTimer`] when the reference belongs to a
-    /// different node, or [`EffectError::VmStopped`] when the VM has stopped.
-    pub fn cancel_timer(&mut self, timer: &Ref) -> Result<(), EffectError> {
-        if timer.node() != self.service_pid.node() {
+    /// Returns [`EffectError::ForeignTimer`] when the handle belongs to a
+    /// different VM, or [`EffectError::VmStopped`] when the VM has stopped.
+    pub fn cancel_timer(&mut self, timer: &DreamRef) -> Result<(), EffectError> {
+        if timer
+            .local_parts(self.host_op_tx.identity_domain())
+            .is_none()
+        {
             return Err(EffectError::ForeignTimer(timer.clone()));
         }
         self.queue(HostOp::CancelNativeTimer {
@@ -196,8 +216,13 @@ impl<'a> Context<'a> {
         &mut self,
         tag: EtfTerm,
     ) -> Result<(), EffectError> {
-        let tag = dreamvm_etf::etf_to_dream(&tag, self.atom_table)
-            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        let tag = dreamvm_etf::etf_to_dream_in_domain(
+            &tag,
+            self.atom_table,
+            self.host_op_tx.identity_domain(),
+            None,
+        )
+        .map_err(|error| EffectError::TermConversion(error.into()))?;
         self.queue(HostOp::LargestProcessMemory {
             requester: self.service_pid.clone(),
             tag: OffHeapTerm::detach(&tag),
@@ -215,7 +240,12 @@ impl<'a> Context<'a> {
     /// Returns [`EffectError::RemoteUnsupported`] when an unnamed VM has no
     /// distribution carrier, or [`EffectError::VmStopped`] when the VM closes
     /// its effect lane.
-    pub fn monitor(&mut self, target: Pid) -> Result<Ref, EffectError> {
+    pub fn monitor(&mut self, target: Pid) -> Result<DreamRef, EffectError> {
+        let target = self
+            .host_op_tx
+            .identity_domain()
+            .classify_pid(target, None)
+            .map_err(|_| EffectError::RemoteUnsupported)?;
         if !crate::gen_server_host::callback_can_route_pid(
             self.host_op_tx,
             self.service_pid,
@@ -223,8 +253,10 @@ impl<'a> Context<'a> {
         ) {
             return Err(EffectError::RemoteUnsupported);
         }
-        let words = ref_counter_words(next_ref_counter());
-        let reference = Ref::new(self.service_pid.node().clone(), 0, &words)
+        let reference = self
+            .host_op_tx
+            .identity_domain()
+            .mint_ref(ref_counter_words(next_ref_counter()))
             .expect("fresh callback monitor ref uses valid words");
         self.queue(HostOp::Monitor {
             from: self.service_pid.clone(),
@@ -243,7 +275,7 @@ impl<'a> Context<'a> {
     /// mailbox. Ownership is decided by this service's monitor set; a
     /// reference created by another process or VM is not present there and is
     /// therefore a no-op.
-    pub fn demonitor(&mut self, monitor: &Ref) -> Result<(), EffectError> {
+    pub fn demonitor(&mut self, monitor: &DreamRef) -> Result<(), EffectError> {
         self.queue(HostOp::Demonitor {
             from: self.service_pid.clone(),
             ref_: monitor.clone(),
@@ -257,13 +289,20 @@ impl<'a> Context<'a> {
         after_ms: u64,
         message: EtfTerm,
         wrapped: bool,
-    ) -> Result<Ref, EffectError> {
-        let dest = timer_destination(&destination, &self.host_op_tx.live_node())
+    ) -> Result<DreamRef, EffectError> {
+        let dest = timer_destination(&destination, self.host_op_tx.identity_domain())
             .ok_or_else(|| EffectError::InvalidTimerDestination(destination.clone()))?;
-        let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
-            .map_err(|error| EffectError::TermConversion(error.into()))?;
-        let words = ref_counter_words(next_ref_counter());
-        let reference = Ref::new(self.service_pid.node().clone(), 0, &words)
+        let message = dreamvm_etf::etf_to_dream_in_domain(
+            &message,
+            self.atom_table,
+            self.host_op_tx.identity_domain(),
+            None,
+        )
+        .map_err(|error| EffectError::TermConversion(error.into()))?;
+        let reference = self
+            .host_op_tx
+            .identity_domain()
+            .mint_ref(ref_counter_words(next_ref_counter()))
             .expect("fresh callback timer ref uses valid words");
         self.queue(HostOp::ArmNativeTimer {
             ref_: reference.clone(),
@@ -296,9 +335,9 @@ pub enum EffectError {
     /// A timer destination was not a local pid or registered-name atom.
     #[error("timer destination must be a local pid or registered name: {0:?}")]
     InvalidTimerDestination(EtfTerm),
-    /// A timer reference belongs to a different node.
-    #[error("timer reference belongs to a different node: {0:?}")]
-    ForeignTimer(Ref),
+    /// A timer handle belongs to a different VM identity domain.
+    #[error("timer handle belongs to a different VM: {0:?}")]
+    ForeignTimer(DreamRef),
     /// This VM has no distribution carrier for the remote monitor.
     #[error("this VM cannot monitor a remote process")]
     RemoteUnsupported,
@@ -309,13 +348,18 @@ pub enum EffectError {
 
 fn send_destination(
     destination: &EtfTerm,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
     local_node: &erly_symbols::NodeName,
 ) -> Option<SendDest> {
     match destination {
-        EtfTerm::Pid(pid) if pid.node().as_str() == local_node.as_str() => {
-            Some(SendDest::LocalPid(pid.clone()))
+        EtfTerm::Pid(pid) => {
+            let pid = identity_domain.classify_pid(pid.clone(), None).ok()?;
+            if pid.local_parts(identity_domain).is_some() {
+                Some(SendDest::LocalPid(pid))
+            } else {
+                Some(SendDest::RemotePid(pid))
+            }
         }
-        EtfTerm::Pid(pid) => Some(SendDest::RemotePid(pid.clone())),
         EtfTerm::Atom(name) => Some(SendDest::LocalName(name.clone())),
         EtfTerm::Tuple(elements) if elements.len() == 2 => {
             let (EtfTerm::Atom(name), EtfTerm::Atom(node)) = (&elements[0], &elements[1]) else {
@@ -337,11 +381,14 @@ fn send_destination(
 
 fn timer_destination(
     destination: &EtfTerm,
-    local_node: &erly_symbols::NodeName,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
 ) -> Option<DreamTerm> {
     match destination {
-        EtfTerm::Pid(pid) if pid.node().as_str() == local_node.as_str() => {
-            Some(DreamTerm::pid(dreamvm_term::Pid::new(pid.clone())))
+        EtfTerm::Pid(pid) => {
+            let pid = identity_domain.classify_pid(pid.clone(), None).ok()?;
+            pid.local_parts(identity_domain)
+                .is_some()
+                .then(|| DreamTerm::pid(pid))
         }
         EtfTerm::Atom(name) => Some(DreamTerm::atom(name.clone())),
         _ => None,
@@ -443,7 +490,7 @@ pub struct ReplyTo {
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    service_pid: ErlPid,
+    service_pid: DreamPid,
     inner: dreamvm_messaging::ReplyTo,
 }
 
@@ -462,13 +509,18 @@ impl ReplyTo {
     /// [`ReplyError::VmStopped`] if the VM no longer accepts effects, and a
     /// conversion error if the ETF value cannot be admitted by that VM.
     pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
-        let value = dreamvm_etf::etf_to_dream(&value, &self.atom_table)
-            .map_err(|error| ReplyError::TermConversion(error.into()))?;
+        let value = dreamvm_etf::etf_to_dream_in_domain(
+            &value,
+            &self.atom_table,
+            self.host_op_tx.identity_domain(),
+            None,
+        )
+        .map_err(|error| ReplyError::TermConversion(error.into()))?;
         let mut tx = DreamSubstrateTx::with_self_pid(
             self.host_op_tx,
             self.pid_gen,
             self.atom_table,
-            self.service_pid,
+            self.service_pid.to_erly(),
         );
         match tx.reply_term(self.inner, value) {
             Ok(()) => Ok(()),
@@ -686,7 +738,7 @@ pub(crate) struct ReplyRouter {
     atom_table: Arc<AtomTable>,
     #[cfg(feature = "beam")]
     os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
-    service_pid: Option<ErlPid>,
+    service_pid: Option<DreamPid>,
 }
 
 impl ReplyRouter {
@@ -702,7 +754,12 @@ impl ReplyRouter {
     }
 
     pub(crate) fn bind_pid(&mut self, pid: &ErlPid) {
-        self.service_pid = Some(pid.clone());
+        self.service_pid = Some(
+            self.host_op_tx
+                .identity_domain()
+                .classify_pid(pid.clone(), None)
+                .expect("raw callback pid belongs to its VM identity"),
+        );
     }
 }
 
@@ -718,18 +775,37 @@ mod context_tests {
         Atom::from_utf8(name.as_bytes()).expect("valid atom")
     }
 
+    fn local_pid(router: &ReplyRouter, id: u32) -> Pid {
+        router
+            .host_op_tx
+            .identity_domain()
+            .mint_pid(id, 0)
+            .expect("valid local callback test pid")
+            .to_erly()
+    }
+
     fn router_on(node: &str) -> (ReplyRouter, mpsc::Receiver<HostOp>) {
         let (tx, rx) = mpsc::channel();
         let live_node = erly_symbols::NodeName::parse(node).expect("valid node name");
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let incarnation = identity_domain
+            .begin_distribution_incarnation()
+            .expect("begin callback test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::select(live_node, 0);
+        identity_domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate callback test identity");
+        drop(incarnation);
         let mut router = ReplyRouter {
-            host_op_tx: HostOpSender::without_wake_on_node(tx, live_node),
-            pid_gen: Arc::new(PidGenerator::new(atom(node))),
+            host_op_tx: HostOpSender::without_wake_in_domain(tx, identity_domain),
+            pid_gen: Arc::new(PidGenerator::new()),
             atom_table: Arc::new(AtomTable::new(1_024)),
             #[cfg(feature = "beam")]
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             service_pid: None,
         };
-        router.bind_pid(&Pid::new(atom(node), 7, 0, 0));
+        let service_pid = local_pid(&router, 7);
+        router.bind_pid(&service_pid);
         (router, rx)
     }
 
@@ -747,7 +823,7 @@ mod context_tests {
             .send_self(EtfTerm::Atom(atom("first")))
             .expect("send queues");
         let monitor = context
-            .monitor(Pid::new(atom(NODE), 9, 0, 0))
+            .monitor(local_pid(&router, 9))
             .expect("monitor queues");
         context.demonitor(&monitor).expect("demonitor queues");
         let timer = context
@@ -786,6 +862,50 @@ mod context_tests {
     }
 
     #[test]
+    fn callback_etf_payloads_recover_nested_exact_current_identity() {
+        let (router, rx) = router();
+        let domain = router.host_op_tx.identity_domain().clone();
+        let mut context = Context::new(&router);
+        let exact = local_pid(&router, 41);
+        let wire = domain.wire_identity();
+        let stale = Pid::new(wire.atom().clone(), 42, 0, wire.creation().wrapping_add(1));
+        let message = EtfTerm::Tuple(vec![EtfTerm::Pid(exact), EtfTerm::Pid(stale)]);
+
+        context
+            .send_self(message.clone())
+            .expect("self send queues");
+        let destination = EtfTerm::Pid(context.self_pid());
+        context
+            .send_after(destination, 5, message)
+            .expect("timer queues");
+
+        for operation in [rx.recv().expect("send"), rx.recv().expect("timer")] {
+            let payload = match operation {
+                HostOp::Send { msg, .. } => msg,
+                HostOp::ArmNativeTimer { msg, .. } => msg,
+                other => panic!("expected a payload-bearing callback effect, got {other:?}"),
+            };
+            let dreamvm_term::ReprView::Tuple(elements) = payload.as_term().view() else {
+                panic!("expected tuple payload");
+            };
+            let dreamvm_term::ReprView::Pid(exact) = elements[0].view() else {
+                panic!("expected exact pid");
+            };
+            let dreamvm_term::ReprView::Pid(stale) = elements[1].view() else {
+                panic!("expected stale pid");
+            };
+            assert!(
+                exact.local_parts(&domain).is_some(),
+                "exact-current nested payload identity must recover local provenance"
+            );
+            assert!(
+                !stale.is_internal(),
+                "stale same-name nested payload identity must remain external"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_values_and_closed_vm_return_typed_errors_without_queueing() {
         let (router, rx) = router();
         let mut context = Context::new(&router);
@@ -804,6 +924,17 @@ mod context_tests {
             Err(EffectError::InvalidTimerDestination(_))
         ));
         assert!(rx.try_recv().is_err(), "rejected effects must not queue");
+
+        let wire = router.host_op_tx.identity_domain().wire_identity();
+        let out_of_range_local_pid = Pid::new(wire.atom().clone(), 1 << 28, 0, wire.creation());
+        assert!(matches!(
+            context.send_self(EtfTerm::Pid(out_of_range_local_pid)),
+            Err(EffectError::TermConversion(_))
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "identity classification failure must not queue a partial effect"
+        );
 
         drop(rx);
         assert!(matches!(
@@ -828,7 +959,9 @@ mod context_tests {
     fn demonitor_queues_a_foreign_ref_for_idempotent_local_cleanup() {
         let (router, rx) = router_on("nonode@nohost");
         let mut context = Context::new(&router);
-        let foreign = Ref::new(atom("other@host"), 0, &[1, 0, 0]).expect("valid foreign ref");
+        let foreign = DreamRef::external(
+            erly_symbols::Ref::new(atom("other@host"), 0, &[1, 0, 0]).expect("valid foreign ref"),
+        );
 
         context.demonitor(&foreign).expect("demonitor queues");
         assert!(matches!(

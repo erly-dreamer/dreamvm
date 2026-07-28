@@ -21,11 +21,15 @@
 //! are fabricated under the host node's name, which is exactly what real DREAM
 //! pids carry (the host node is created under the DREAM node's identity).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_term::{
+    NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain,
+    VmIdentityRuntimeOwner,
+};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 use tokio::runtime::Runtime;
@@ -45,8 +49,40 @@ fn group(s: &str) -> EtfTerm {
 
 /// A local member pid: carries the host node's name so `PgHost::ensure_local`
 /// accepts it, exactly as a real DREAM pid on this node would.
-fn local_pid(id: u32) -> ErlPid {
-    ErlPid::new(atom(HOST_NODE), id, 0, 1)
+fn local_pid(id: u32) -> DreamPid {
+    host_domain()
+        .mint_pid(id, 0)
+        .expect("active test identity mints a local pid")
+}
+
+fn local_ref(ref_: &erly_symbols::Ref) -> DreamRef {
+    host_domain()
+        .classify_ref(ref_.clone(), None)
+        .expect("the pg host returned a ref in the exact test identity")
+}
+
+/// One active identity shared by this test module's independently-spawned host
+/// tasks. Sharing the authority avoids claiming the same external
+/// node/creation pair once per parallel test while still exercising a real,
+/// non-default creation.
+fn host_domain() -> VmIdentityDomain {
+    static DOMAIN: OnceLock<VmIdentityDomain> = OnceLock::new();
+    DOMAIN
+        .get_or_init(|| {
+            let domain = VmIdentityDomain::new();
+            let token = domain
+                .begin_distribution_incarnation()
+                .expect("reserve test identity incarnation");
+            let mut identity = NodeIdentityReservation::select(
+                NodeName::parse(HOST_NODE).expect("valid test node"),
+                37,
+            );
+            domain
+                .activate_distribution(&token, &mut identity)
+                .expect("activate test identity");
+            domain
+        })
+        .clone()
 }
 
 /// A multi-thread runtime so the synchronous `block_on` inside the handle's
@@ -61,9 +97,70 @@ fn runtime() -> Runtime {
 
 fn spawn_host(rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
     let (handle, events, _outbound) =
-        PgHostHandle::spawn(HOST_NODE, COOKIE, atom("pg"), rt.handle().clone())
+        PgHostHandle::spawn_in_domain(host_domain(), COOKIE, atom("pg"), rt.handle().clone())
             .expect("host task spawns");
     (handle, events)
+}
+
+#[test]
+fn host_requires_an_active_identity_incarnation() {
+    let rt = runtime();
+    let dormant = VmIdentityDomain::new();
+    let Err(error) =
+        PgHostHandle::spawn_in_domain(dormant, COOKIE, atom("pg"), rt.handle().clone())
+    else {
+        panic!("a dormant domain cannot own a pg host");
+    };
+    assert!(matches!(error, HostRuntimeError::IdentityDormant));
+
+    // An exact dynamic-name reservation can represent an invalid peer proposal
+    // with creation zero. Even though the lifecycle is Distributed, pg must
+    // never bind its internal pids and monitors to the boot sentinel.
+    let zero_creation = VmIdentityDomain::new();
+    let token = zero_creation
+        .begin_distribution_incarnation()
+        .expect("reserve zero-creation regression identity");
+    let mut reservation = NodeIdentityReservation::exact(
+        NodeName::parse("pg-zero@127.0.0.1").expect("valid test node"),
+        0,
+    )
+    .expect("reserve the otherwise collision-free exact pair");
+    zero_creation
+        .activate_distribution(&token, &mut reservation)
+        .expect("activate the exact zero-creation regression identity");
+    let Err(error) =
+        PgHostHandle::spawn_in_domain(zero_creation, COOKIE, atom("pg"), rt.handle().clone())
+    else {
+        panic!("a zero-creation identity cannot own a pg host");
+    };
+    assert!(matches!(error, HostRuntimeError::IdentityDormant));
+
+    let terminal = VmIdentityDomain::new();
+    drop(VmIdentityRuntimeOwner::new(terminal.clone()));
+    let Err(error) =
+        PgHostHandle::spawn_in_domain(terminal, COOKIE, atom("pg"), rt.handle().clone())
+    else {
+        panic!("a terminal domain cannot own a pg host");
+    };
+    assert!(matches!(error, HostRuntimeError::IdentityTerminal));
+}
+
+#[test]
+fn host_uses_the_domain_exact_non_default_creation() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+    let identity = handle.identity_domain().wire_identity();
+    assert_ne!(identity.creation(), 1);
+
+    let member = local_pid(912);
+    handle
+        .join(group("exact-incarnation"), vec![member.clone()])
+        .expect("the host accepts a member from the exact bound incarnation");
+    assert_eq!(
+        handle.get_members(group("exact-incarnation")).unwrap(),
+        vec![member.to_erly()]
+    );
+    handle.shutdown();
 }
 
 /// Poll the event receiver until it yields at least one event or `tries`
@@ -149,11 +246,11 @@ fn join_is_observable_via_get_members() {
 
     assert_eq!(
         handle.get_members(group("workers")).unwrap(),
-        vec![pid.clone()]
+        vec![pid.to_erly()]
     );
     assert_eq!(
         handle.get_local_members(group("workers")).unwrap(),
-        vec![pid]
+        vec![pid.to_erly()]
     );
     assert_eq!(handle.which_groups().unwrap(), vec![group("workers")]);
 
@@ -191,12 +288,12 @@ fn scopes_are_independent_registries() {
     // Each scope sees ONLY its own member -- the registries do not bleed.
     assert_eq!(
         handle.get_members_in(s1.clone(), group("g")).unwrap(),
-        vec![p1.clone()],
+        vec![p1.to_erly()],
         "s1's group g holds only p1"
     );
     assert_eq!(
         handle.get_members_in(s2.clone(), group("g")).unwrap(),
-        vec![p2.clone()],
+        vec![p2.to_erly()],
         "s2's group g holds only p2"
     );
 
@@ -231,7 +328,7 @@ fn scopes_are_independent_registries() {
     );
     assert_eq!(
         handle.get_members_in(s2, group("g")).unwrap(),
-        vec![p2],
+        vec![p2.to_erly()],
         "s2 is unaffected by the leave in s1"
     );
 
@@ -269,7 +366,7 @@ fn join_of_non_local_pid_surfaces_typed_pid_not_local() {
     // error:{nolocal, Pid} reason without string-matching.
     let foreign = ErlPid::new(atom("other@127.0.0.1"), 7, 0, 1);
     let err = handle
-        .join(group("workers"), vec![foreign.clone()])
+        .join(group("workers"), vec![DreamPid::external(foreign.clone())])
         .unwrap_err();
     assert!(
         matches!(&err, HostRuntimeError::PidNotLocal { pid } if *pid == foreign),
@@ -290,7 +387,7 @@ fn monitor_scope_subscriber_receives_join_notification() {
 
     let subscriber = local_pid(100);
     let (ref_, snapshot) = handle
-        .monitor_scope(subscriber.clone())
+        .monitor_scope(subscriber.to_erly())
         .expect("monitor_scope");
     assert!(snapshot.is_empty(), "fresh scope snapshot is empty");
 
@@ -303,13 +400,14 @@ fn monitor_scope_subscriber_receives_join_notification() {
     assert_eq!(drained.len(), 1, "exactly one notification: {drained:?}");
     let event = &drained[0];
     assert_eq!(
-        event.subscriber, subscriber,
+        event.subscriber,
+        subscriber.to_erly(),
         "routed to the DREAM subscriber"
     );
     let (action, g, pids) = decode(&event.notification);
     assert_eq!(action, "join");
     assert_eq!(g, group("workers"));
-    assert_eq!(pids, vec![member]);
+    assert_eq!(pids, vec![member.to_erly()]);
     // The notification's Ref matches the subscription's.
     let EtfTerm::Tuple(elems) = &event.notification else {
         unreachable!()
@@ -326,7 +424,7 @@ fn monitor_group_only_sees_its_own_group() {
 
     let subscriber = local_pid(200);
     let (_ref, members) = handle
-        .monitor(group("alpha"), subscriber.clone())
+        .monitor(group("alpha"), subscriber.to_erly())
         .expect("monitor");
     assert!(members.is_empty());
 
@@ -349,7 +447,7 @@ fn monitor_group_only_sees_its_own_group() {
     let (action, g, pids) = decode(&drained[0].notification);
     assert_eq!(action, "join");
     assert_eq!(g, group("alpha"));
-    assert_eq!(pids, vec![watched]);
+    assert_eq!(pids, vec![watched.to_erly()]);
 
     handle.shutdown();
 }
@@ -360,7 +458,10 @@ fn demonitor_stops_notifications() {
     let (handle, events) = spawn_host(&rt);
 
     let subscriber = local_pid(300);
-    let (ref_, _snap) = handle.monitor_scope(subscriber).expect("monitor_scope");
+    let (ref_, _snap) = handle
+        .monitor_scope(subscriber.to_erly())
+        .expect("monitor_scope");
+    let ref_ = local_ref(&ref_);
 
     assert!(handle.demonitor(ref_.clone()).unwrap(), "known ref removed");
     assert!(
@@ -400,7 +501,7 @@ fn duplicate_join_is_observed_with_multiplicity() {
 
     assert_eq!(
         handle.get_members(group("g")).unwrap(),
-        vec![pid.clone(), pid.clone()],
+        vec![pid.to_erly(), pid.to_erly()],
         "two joins list the pid twice"
     );
 
@@ -408,7 +509,7 @@ fn duplicate_join_is_observed_with_multiplicity() {
     assert!(handle.leave(group("g"), vec![pid.clone()]).expect("leave"));
     assert_eq!(
         handle.get_members(group("g")).unwrap(),
-        vec![pid],
+        vec![pid.to_erly()],
         "one leave removes exactly one occurrence"
     );
 
@@ -458,7 +559,7 @@ fn dead_member_is_removed_from_all_its_groups() {
     // The bystander survives in the shared group; only the dead pid left.
     assert_eq!(
         handle.get_members(group("gc")).unwrap(),
-        vec![bystander],
+        vec![bystander.to_erly()],
         "gc keeps the live bystander, drops the dead member"
     );
     // which_groups reflects the now-empty groups being pruned.
@@ -484,7 +585,7 @@ fn dead_member_fires_leave_notifications_to_subscribers() {
 
     let subscriber = local_pid(100);
     let (ref_, _snap) = handle
-        .monitor_scope(subscriber.clone())
+        .monitor_scope(subscriber.to_erly())
         .expect("monitor_scope");
 
     let member = local_pid(101);
@@ -511,10 +612,14 @@ fn dead_member_fires_leave_notifications_to_subscribers() {
         "two leave notifications (one per group): {drained:?}"
     );
     for ev in &drained {
-        assert_eq!(ev.subscriber, subscriber, "routed to the subscriber");
+        assert_eq!(
+            ev.subscriber,
+            subscriber.to_erly(),
+            "routed to the subscriber"
+        );
         let (action, _g, pids) = decode(&ev.notification);
         assert_eq!(action, "leave", "death fires a leave");
-        assert_eq!(pids, vec![member.clone()], "the dead pid left");
+        assert_eq!(pids, vec![member.to_erly()], "the dead pid left");
         let EtfTerm::Tuple(elems) = &ev.notification else {
             unreachable!()
         };
@@ -594,7 +699,7 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
     handle
         .join(group("g"), vec![pid.clone()])
         .expect("join after peer events");
-    assert_eq!(handle.get_members(group("g")).unwrap(), vec![pid]);
+    assert_eq!(handle.get_members(group("g")).unwrap(), vec![pid.to_erly()]);
 
     handle.shutdown();
 }
@@ -781,7 +886,7 @@ fn supervised_host_lifecycle_owns_the_task() {
         .expect("join while alive");
     assert_eq!(
         bif_handle.get_members(group("workers")).unwrap(),
-        vec![member]
+        vec![member.to_erly()]
     );
 
     // Exit the process: removes it from the table and force-closes the
@@ -942,10 +1047,13 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
         supervise::spawn_supervised(
             &handle,
             "exit_route_service",
-            Some(HostExitRoute {
-                pid: host_pid.clone(),
-                host_op_tx: dreamvm_node_substrate::HostOpSender::without_wake(host_op_tx),
-            }),
+            Some(HostExitRoute::new(
+                host_pid.clone(),
+                dreamvm_node_substrate::HostOpSender::without_wake_in_domain(
+                    host_op_tx,
+                    host_domain(),
+                ),
+            )),
             async {
                 panic!("boom with a route");
             },
@@ -959,7 +1067,11 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
 
     match op {
         HostOp::TerminateLocal { pid, reason } => {
-            assert_eq!(pid, host_pid, "the exit targets the backing host pid");
+            assert_eq!(
+                pid.to_erly(),
+                host_pid.to_erly(),
+                "the exit targets the backing host pid"
+            );
             let reason = reason.expect("a panic exits abnormally -> Some(reason)");
             // {rust_panic, <<"boom with a route">>}
             match reason.view() {
@@ -1012,10 +1124,13 @@ fn supervised_task_clean_exit_with_route_pushes_nothing() {
         supervise::spawn_supervised(
             &handle,
             "clean_service",
-            Some(HostExitRoute {
-                pid: host_pid,
-                host_op_tx: dreamvm_node_substrate::HostOpSender::without_wake(host_op_tx),
-            }),
+            Some(HostExitRoute::new(
+                host_pid,
+                dreamvm_node_substrate::HostOpSender::without_wake_in_domain(
+                    host_op_tx,
+                    host_domain(),
+                ),
+            )),
             async { /* returns cleanly */ },
         );
         // Give the watcher a beat to observe the clean completion.

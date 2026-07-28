@@ -22,8 +22,10 @@
 
 use dreamvm_error::Exception;
 use dreamvm_process::{Process, ProcessStatus};
+#[cfg(test)]
+use dreamvm_term::Pid;
 use dreamvm_term::{ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 use crate::ProcessBifCtx;
 
@@ -186,18 +188,19 @@ fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> (Term, u32) {
 
 /// Collect the native pids in a stable (pid-sorted) order, paired with their
 /// type name. This scans the process table; the caller pages the result.
-fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(ErlPid, String)>, u32) {
+fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(dreamvm_term::Pid, String)>, u32) {
     let mut visited = 0u32;
-    let mut natives: Vec<(ErlPid, String)> = ctx
+    let mut natives: Vec<(dreamvm_term::Pid, String)> = ctx
         .table
         .iter_pids()
         .filter_map(|pid| {
             visited = visited.saturating_add(1);
-            let ty = ctx.table.get(&pid).and_then(native_type_of)?;
-            Some((pid, ty))
+            let process = ctx.table.get(&pid)?;
+            let ty = native_type_of(process)?;
+            Some((process.pid.clone(), ty))
         })
         .collect();
-    natives.sort_by(|a, b| a.0.cmp(&b.0));
+    natives.sort_by(|a, b| a.0.to_erly().cmp(&b.0.to_erly()));
     (natives, visited)
 }
 
@@ -217,10 +220,7 @@ fn page_from(ctx: &ProcessBifCtx<'_>, offset: usize) -> NativePage {
 
     let mut page = Term::nil();
     for (pid, ty) in slice.iter().rev() {
-        let entry = Term::tuple(vec![
-            Term::pid(dreamvm_term::Pid::new(pid.clone())),
-            atom(ty),
-        ]);
+        let entry = Term::tuple(vec![Term::pid(pid.clone()), atom(ty)]);
         page = Term::cons(entry, page);
     }
 
@@ -250,7 +250,7 @@ pub(crate) struct NativeInfoDispatch {
 /// if `pid` is not a native process (or is not live). A non-native but live pid
 /// answers `undefined` -- a legitimate query, not an error -- exactly as
 /// `dreamvm:resource_info/1` answers `undefined` for an unregistered type.
-fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &ErlPid) -> (Term, u32) {
+fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &dreamvm_term::Pid) -> (Term, u32) {
     let ty = match ctx.table.get(pid).and_then(native_type_of) {
         Some(ty) => ty,
         None => return (atom("undefined"), 0),
@@ -318,7 +318,12 @@ pub(crate) fn dispatch(
 fn native_info_1(arg: &Term, ctx: &ProcessBifCtx<'_>) -> NativeInfoDispatch {
     match arg.view() {
         ReprView::Pid(pid) => {
-            let (term, extra_reductions) = pid_lens(ctx, pid.inner());
+            let (term, extra_reductions) = if pid.local_parts(ctx.table.identity_domain()).is_some()
+            {
+                pid_lens(ctx, pid)
+            } else {
+                (atom("undefined"), 0)
+            };
             NativeInfoDispatch {
                 result: Ok(term),
                 extra_reductions,
@@ -356,7 +361,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::ProcessBifTable;
     use dreamvm_process::{FiberPark, ProcessTable, SpawnOpts};
-    use dreamvm_term::{AtomIndex, Pid, ReprView};
+    use dreamvm_term::{AtomIndex, ReprView};
     use std::sync::Arc;
 
     inventory::submit! {
@@ -370,7 +375,7 @@ mod tests {
 
     /// Stamp `pid`'s `initial_call` to `{dreamvm_native, TypeName, 0}` -- the
     /// same shape `Scheduler::install_rust_host` writes for a host tier.
-    fn stamp_native(table: &mut ProcessTable, pid: &ErlPid, type_name: &str) {
+    fn stamp_native(table: &mut ProcessTable, pid: &Pid, type_name: &str) {
         let m = AtomIndex::pack(Atom::from_utf8(b"dreamvm_native").unwrap(), 0, 0);
         let f = AtomIndex::pack(Atom::from_utf8(type_name.as_bytes()).unwrap(), 0, 0);
         table.get_mut(pid).unwrap().initial_call = Some((m, f, 0));
@@ -461,11 +466,17 @@ mod tests {
         let plain = table.spawn(SpawnOpts::default());
         stamp_native(&mut table, &host, "gen_server");
         table.get_mut(&fiber).unwrap().flags.is_fiber = true;
+        let host_term = Term::pid(table.resident_pid(&host).expect("host is resident"));
+        let fiber_term = Term::pid(table.resident_pid(&fiber).expect("fiber is resident"));
+        let plain_term = Term::pid(
+            table
+                .resident_pid(&plain)
+                .expect("plain process is resident"),
+        );
 
         let bt = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
 
-        let host_term = Term::pid(Pid::new(host.clone()));
         let lens = result(dispatch("native_info", 1, &[host_term], &ctx)).unwrap();
         assert_eq!(map_get(&lens, "type"), atom("gen_server"));
         assert_eq!(map_get(&lens, "home"), atom("host_runtime"));
@@ -480,7 +491,6 @@ mod tests {
             Term::binary(b"dreamvm-host-runtime".to_vec())
         );
 
-        let fiber_term = Term::pid(Pid::new(fiber.clone()));
         let flens = result(dispatch("native_info", 1, &[fiber_term], &ctx)).unwrap();
         assert_eq!(map_get(&flens, "type"), atom("fiber"));
         assert_eq!(map_get(&flens, "home"), atom("scheduler"));
@@ -490,7 +500,6 @@ mod tests {
         );
 
         // A live but non-native pid answers `undefined`, not an error.
-        let plain_term = Term::pid(Pid::new(plain.clone()));
         let ans = result(dispatch("native_info", 1, &[plain_term], &ctx)).unwrap();
         assert_eq!(ans, atom("undefined"));
     }
@@ -510,26 +519,18 @@ mod tests {
         fiber_proc.flags.is_fiber = true;
         fiber_proc.set_fiber_park(FiberPark::Sleep { deadline_ms: 10 });
         stamp_native(&mut table, &trapped, "async");
+        let fiber_term = Term::pid(table.resident_pid(&fiber).expect("fiber is resident"));
+        let trapped_term = Term::pid(table.resident_pid(&trapped).expect("trap is resident"));
 
         let bt = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
 
-        let fiber_lens = result(dispatch(
-            "native_info",
-            1,
-            &[Term::pid(Pid::new(fiber))],
-            &ctx,
-        ))
-        .expect("fiber lens succeeds");
+        let fiber_lens =
+            result(dispatch("native_info", 1, &[fiber_term], &ctx)).expect("fiber lens succeeds");
         assert_eq!(map_get(&fiber_lens, "pending"), atom("await"));
 
-        let trap_lens = result(dispatch(
-            "native_info",
-            1,
-            &[Term::pid(Pid::new(trapped))],
-            &ctx,
-        ))
-        .expect("trap lens succeeds");
+        let trap_lens =
+            result(dispatch("native_info", 1, &[trapped_term], &ctx)).expect("trap lens succeeds");
         assert_eq!(map_get(&trap_lens, "pending"), atom("trap"));
     }
 

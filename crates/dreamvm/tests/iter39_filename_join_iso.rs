@@ -74,7 +74,7 @@ fn charlist(s: &str) -> Term {
 }
 
 /// Drive a scheduler until the entry process exits or the run queue drains.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Option<Term> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Option<Term> {
     let mut idle_parks = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {

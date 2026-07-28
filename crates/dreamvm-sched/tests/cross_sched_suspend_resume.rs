@@ -53,7 +53,14 @@ use dreamvm_ir::{
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
+use erly_symbols::Atom;
 
 const SCHED_A: usize = 0;
 const SCHED_B: usize = 1;
@@ -202,18 +209,19 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
     (module, func_name)
 }
 
-fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>>) {
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| {
+        Arc::new(move |pid: &dreamvm_term::Pid| {
             *resolver_placement
                 .lock()
                 .expect("placement poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&0)
         }),
     );
@@ -224,10 +232,10 @@ fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
 /// a live, running target with a non-zero reduction count.
 fn spawn_spin_on(
     scheds: &mut [Scheduler],
-    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    placement: &Arc<Mutex<HashMap<LocalPidKey, usize>>>,
     sched: usize,
     suffix: &str,
-) -> ErlPid {
+) -> DreamPid {
     let (module, func) = spin_module(scheds[sched].atom_table(), suffix);
     let b = scheds[sched].spawn(
         module,
@@ -237,7 +245,11 @@ fn spawn_spin_on(
         },
         SpawnOpts::default(),
     );
-    placement.lock().unwrap().insert(b.clone(), sched);
+    let b = b;
+    placement
+        .lock()
+        .unwrap()
+        .insert(local_pid_key(&b, scheds[sched].vm_identity_domain()), sched);
     for _ in 0..3 {
         let _ = scheds[sched].run_one();
     }
@@ -247,21 +259,26 @@ fn spawn_spin_on(
 /// Spawn the `seq/1` caller on scheduler 0 with target B and the op sequence.
 fn spawn_seq_probe(
     scheds: &mut [Scheduler],
-    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    placement: &Arc<Mutex<HashMap<LocalPidKey, usize>>>,
     suffix: &str,
-    target: &ErlPid,
+    target: &DreamPid,
     bifs: &[&str],
-) -> ErlPid {
+) -> DreamPid {
     let (module, func) = seq_probe(scheds[SCHED_A].atom_table(), suffix, bifs);
+    let target = target.clone();
     let a = scheds[SCHED_A].spawn(
         module,
         EntryPoint {
             function: func,
-            args: vec![Term::pid(DreamPid::new(target.clone()))],
+            args: vec![Term::pid(target)],
         },
         SpawnOpts::default(),
     );
-    placement.lock().unwrap().insert(a.clone(), SCHED_A);
+    let a = a;
+    placement.lock().unwrap().insert(
+        local_pid_key(&a, scheds[SCHED_A].vm_identity_domain()),
+        SCHED_A,
+    );
     a
 }
 
@@ -276,13 +293,15 @@ enum Step {
 
 /// Drive both schedulers until caller A either exits or parks in `receive`.
 /// A generous bounded slot count settles any pending cross-scheduler round-trip.
-fn drive_step(scheds: &mut [Scheduler], a: &ErlPid) -> Step {
+fn drive_step(scheds: &mut [Scheduler], a: &DreamPid) -> Step {
     // Give the round-trip room, then require A to be observably parked
     // (Waiting) or gone. Poll each slot; return the moment A exits.
     for _ in 0..400 {
         match scheds[SCHED_A].run_one() {
-            RunResult::Exited(pid, _, value) if &pid == a => return Step::Exited(value),
-            RunResult::Exception(pid, _) if &pid == a => return Step::Crashed,
+            RunResult::Exited(pid, _, value) if pid == *a => {
+                return Step::Exited(value);
+            }
+            RunResult::Exception(pid, _) if pid == *a => return Step::Crashed,
             _ => {}
         }
         for sched in scheds.iter_mut().skip(1) {
@@ -300,7 +319,7 @@ fn drive_step(scheds: &mut [Scheduler], a: &ErlPid) -> Step {
 
 /// Wake caller A (send it a `go` message) so it advances past its current
 /// `receive` checkpoint.
-fn send_go(scheds: &mut [Scheduler], a: &ErlPid) {
+fn send_go(scheds: &mut [Scheduler], a: &DreamPid) {
     let go = Term::atom(Atom::from_utf8(b"go").expect("ascii atom"));
     scheds[SCHED_A].process_table_mut().deliver_external(a, go);
 }
@@ -309,7 +328,7 @@ fn is_atom_named(t: &Term, name: &str) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
 }
 
-fn status_of(sched: &Scheduler, pid: &ErlPid) -> ProcessStatus {
+fn status_of(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
     sched
         .process_table()
         .get(pid)
@@ -318,7 +337,7 @@ fn status_of(sched: &Scheduler, pid: &ErlPid) -> ProcessStatus {
         .clone()
 }
 
-fn reductions_of(sched: &Scheduler, pid: &ErlPid) -> u64 {
+fn reductions_of(sched: &Scheduler, pid: &DreamPid) -> u64 {
     sched
         .process_table()
         .get(pid)

@@ -179,7 +179,6 @@ impl TargetNode {
         epmd_addr: SocketAddr,
     ) -> Result<(Self, DistConnection), String> {
         let atoms = Arc::new(AtomTable::default());
-        let proc_table = ProcessTable::new(Arc::clone(&atoms));
 
         let mut node = DreamNode::with_epmd(
             NodeName::parse(node_name).expect("valid node name"),
@@ -189,6 +188,8 @@ impl TargetNode {
         )
         .expect("valid node name")
         .with_visibility(true);
+        let identity_domain = node.identity_domain().clone();
+        let proc_table = ProcessTable::new_in_domain(Arc::clone(&atoms), identity_domain.clone());
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .map_err(|e| format!("listen / EPMD register failed: {e:?}"))?;
@@ -237,7 +238,7 @@ impl TargetNode {
             .await
             .map_err(|e| format!("register_inbound_peer failed: {e:?}"))?;
 
-        let (dist_tx, dist_rx) = DistInbox::new();
+        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
         Ok((
             Self {
                 node,
@@ -261,14 +262,14 @@ impl TargetNode {
     /// `Scheduler` -- the inbound `DistEvent::SpawnRequest` carries the
     /// wire-decoded `link` / `monitor` Opts, and `send_spawn_reply` is the same
     /// node method the daemon calls.
-    async fn drain_one_spawn_request_and_reply(&mut self) -> ErlPid {
+    async fn drain_one_spawn_request_and_reply(&mut self) -> dreamvm_term::Pid {
         for _ in 0..200 {
             let _ = self.node.poll_all(&self.dist_tx).await;
             let events = self.dist_rx.drain();
 
             // Non-spawn events (e.g. nothing yet) just get re-applied so the
             // table stays consistent; the spawn request is the one we act on.
-            let mut child: Option<ErlPid> = None;
+            let mut child: Option<dreamvm_term::Pid> = None;
             let mut other: Vec<DistEvent> = Vec::new();
             for event in events {
                 match event {
@@ -324,10 +325,8 @@ impl TargetNode {
         args: dreamvm_term::Term,
         link: bool,
         monitor: bool,
-    ) -> ErlPid {
-        let from_inner = from.inner().clone();
-        let request_ref = request_id.inner().clone();
-        let peer_node = NodeName::parse(from_inner.node().as_str()).expect("valid peer node");
+    ) -> dreamvm_term::Pid {
+        let peer_node = NodeName::parse(from.node_atom().as_str()).expect("valid peer node");
 
         let module_idx = self.atoms.intern(module).expect("intern module");
         let func_idx = self.atoms.intern(function).expect("intern function");
@@ -336,9 +335,9 @@ impl TargetNode {
         let spawn_args = collect_list_terms(&args);
 
         let reply = match self.proc_table.apply_dist_spawn_request(
-            &from_inner,
-            &request_ref,
-            group_leader.into_inner(),
+            &from,
+            &request_id,
+            group_leader,
             module_idx,
             func_idx,
             spawn_args,
@@ -351,8 +350,8 @@ impl TargetNode {
                 monitor_setup,
             } => PendingDistSpawnReply {
                 peer_node,
-                to: from_inner,
-                request_id: request_ref.clone(),
+                to: from,
+                request_id: request_id.clone(),
                 result: Some(child),
                 error_reason: String::new(),
                 link_setup,

@@ -1,7 +1,7 @@
 //! Build the in-scheduler side of an OTP gen_call.
 
 use dreamvm_bif_traits::EnvOps;
-use dreamvm_term::{Pid as TermPid, Ref as TermRef, Term};
+use dreamvm_term::{Pid, Ref as TermRef, Term};
 
 use crate::request::Request;
 
@@ -64,7 +64,7 @@ impl std::error::Error for GenCallError {}
 /// [`GenCallError::SendFailed`] when the request cannot be sent.
 pub fn gen_call_send<E: EnvOps + ?Sized, R: Request>(
     env: &mut E,
-    server: &erly_symbols::Pid,
+    server: &Pid,
     req: R,
 ) -> Result<GenCallRef, GenCallError> {
     // Monitoring the server both mints the correlation ref and gives the caller
@@ -75,15 +75,15 @@ pub fn gen_call_send<E: EnvOps + ?Sized, R: Request>(
     let self_pid = env.self_pid();
 
     // {'$gen_call', {self(), Mref}, Req}
-    let tag = Term::reference(TermRef::new(mref.clone()));
-    let from = Term::tuple2(Term::pid(TermPid::new(self_pid)), tag);
+    let tag = Term::reference(mref.clone());
+    let from = Term::tuple2(Term::pid(self_pid), tag);
     let req_term = dreamvm_nif::encode_owned_to_term(req);
     let envelope = Term::tuple3(gen_call_atom(), from, req_term);
 
-    env.send(&Term::pid(TermPid::new(server.clone())), envelope)
+    env.send(&Term::pid(server.clone()), envelope)
         .map_err(|_| GenCallError::SendFailed)?;
 
-    Ok(GenCallRef(TermRef::new(mref)))
+    Ok(GenCallRef(mref))
 }
 
 /// The `'$gen_call'` atom used by OTP's request envelope.

@@ -71,8 +71,8 @@
 //! implementations are out of scope here by design.
 
 use dreamvm_error::{AppEnvLookupError, Exception};
-use dreamvm_term::Term;
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use dreamvm_term::{Pid, Ref, Term};
+use erly_symbols::{Atom, NodeName};
 
 mod env;
 mod env_bif;
@@ -93,12 +93,43 @@ pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
 pub use native_spawn::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
 
-/// Compatibility name for the VM identity retained by Rustler `LocalPid`.
+/// Opaque VM-membership proof retained by Rustler `LocalPid`.
 ///
-/// ADR 0040 gives the allocation to `dreamvm-term`; this re-export keeps the
-/// Rustler-facing trait vocabulary without minting a second VM token.
+/// This deliberately does not expose [`dreamvm_term::VmIdentityDomain`]:
+/// ordinary native and NIF authors can validate a PID's membership but cannot
+/// recover minting, classification, or node-lifecycle authority from one
+/// genuine local handle.
 #[doc(hidden)]
-pub use dreamvm_term::VmIdentityDomain as LocalPidDomain;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LocalPidDomain(dreamvm_term::VmIdentityDomain);
+
+impl LocalPidDomain {
+    /// Create an independent membership scope for a constructed runtime.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self(dreamvm_term::VmIdentityDomain::new())
+    }
+
+    /// Narrow a runtime-owned VM domain to local-PID membership authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_vm_domain(domain: dreamvm_term::VmIdentityDomain) -> Self {
+        Self(domain)
+    }
+
+    /// Whether two membership proofs name the same VM.
+    #[must_use]
+    pub fn same_vm(&self, other: &Self) -> bool {
+        self.0.same_vm(&other.0)
+    }
+
+    /// Whether `pid` is an internal PID minted by this exact VM.
+    #[must_use]
+    pub fn contains(&self, pid: &dreamvm_term::Pid) -> bool {
+        pid.local_parts(&self.0).is_some()
+    }
+}
 
 /// A per-Scheduler view of the loaded-module export table that
 /// `erlang:function_exported/3` queries.
@@ -288,6 +319,14 @@ pub trait NifResourceCallbackEnv: NifReferenceMint + NifExternalTermDecoder {
     fn local_node(&self) -> Atom;
     /// Return the VM identity that binds retained Rustler local pids.
     fn local_pid_domain(&mut self) -> LocalPidDomain;
+    /// Return the VM identity authority used for callback resource allocation.
+    ///
+    /// This full domain is deliberately separate from [`LocalPidDomain`],
+    /// whose public-compatible role is membership validation only. The Rustler
+    /// shim borrows this callback-scoped capability solely while constructing
+    /// an exact-generation resource allocation capability.
+    #[doc(hidden)]
+    fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain;
     /// Admit one UTF-8 atom name into this VM.
     fn intern_atom(&mut self, name: &str) -> Result<Term, Exception>;
     /// Admit one Latin-1 atom name into this VM.
@@ -418,6 +457,16 @@ pub trait BifProcess {
     /// The default panics on a stub that has no VM reference allocator.
     fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> Ref {
         unimplemented!("BifProcess::make_ref has no VM reference allocator on a stub process")
+    }
+
+    /// Mint a fresh magic-marked reference in the current VM.
+    ///
+    /// This narrow hook is for VM-owned opaque compiled objects whose public
+    /// BEAM identity is a reference. Native application code should use
+    /// [`Self::make_ref`] unless it owns such a runtime object.
+    #[doc(hidden)]
+    fn make_magic_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> Ref {
+        unimplemented!("BifProcess::make_magic_ref has no VM reference allocator on a stub process")
     }
 
     /// Decode one external term through this VM's atom and active-code state.
@@ -923,11 +972,11 @@ mod tests {
     /// constructs, not the reserved suspendable scaffold.
     #[test]
     fn env_defaults_to_the_bif_context() {
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let domain = dreamvm_term::VmIdentityDomain::new();
         let mut mock = MockProcess::new();
         let mut ctx = ();
-        let env: Env<'_, '_, MockProcess> =
-            Env::new_bif(&mut mock, &mut ctx, Pid::new(node, 0, 0, 0));
+        let self_pid = domain.mint_pid(0, 0).expect("valid local test pid");
+        let env: Env<'_, '_, MockProcess> = Env::new_bif(&mut mock, &mut ctx, self_pid);
         let _bif_env: BifEnv<'_, '_, MockProcess> = env;
     }
 
@@ -938,10 +987,11 @@ mod tests {
     /// `dreamvm-process`.
     #[test]
     fn env_timer_verbs_forward_to_the_bif_process_ops() {
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let domain = dreamvm_term::VmIdentityDomain::new();
         let mut mock = MockProcess::new();
         let mut ctx = ();
-        let mut env = Env::new_bif(&mut mock, &mut ctx, Pid::new(node.clone(), 0, 0, 0));
+        let self_pid = domain.mint_pid(0, 0).expect("valid local test pid");
+        let mut env = Env::new_bif(&mut mock, &mut ctx, self_pid);
 
         let dest = Term::int(0);
         assert!(
@@ -953,7 +1003,7 @@ mod tests {
             "send_after routes through the same defaulted arm op"
         );
 
-        let r = Ref::new(node, 0, &[1]).unwrap();
+        let r = domain.mint_ref([1, 0, 0]).expect("valid local test ref");
         assert_eq!(
             env.cancel_timer(&r),
             None,
@@ -970,10 +1020,11 @@ mod tests {
     /// `dreamvm-interp`.
     #[test]
     fn env_coverage_wrap_verbs_forward_to_the_bif_process_ops() {
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let domain = dreamvm_term::VmIdentityDomain::new();
         let mut mock = MockProcess::new();
         let mut ctx = ();
-        let mut env = Env::new_bif(&mut mock, &mut ctx, Pid::new(node.clone(), 0, 0, 0));
+        let self_pid = domain.mint_pid(0, 0).expect("valid local test pid");
+        let mut env = Env::new_bif(&mut mock, &mut ctx, self_pid);
 
         // persistent_term read: the stub has no table -> None.
         assert_eq!(
@@ -984,7 +1035,7 @@ mod tests {
 
         // Name registry: register defaults Ok, whereis None, unregister false.
         let name = Atom::from_utf8(b"my_server").unwrap();
-        let pid = Pid::new(node.clone(), 7, 0, 0);
+        let pid = domain.mint_pid(7, 0).expect("valid local registered pid");
         assert_eq!(
             env.register(&name, &pid),
             Ok(()),
@@ -1014,11 +1065,12 @@ mod tests {
 
     #[test]
     fn env_ops_reads_application_environment_through_the_call_context() {
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let domain = dreamvm_term::VmIdentityDomain::new();
         let mut mock = MockProcess::new();
         mock.application_env = Some(Term::int(12));
         let mut ctx = ();
-        let mut env = Env::new_bif(&mut mock, &mut ctx, Pid::new(node, 0, 0, 0));
+        let self_pid = domain.mint_pid(0, 0).expect("valid local test pid");
+        let mut env = Env::new_bif(&mut mock, &mut ctx, self_pid);
         let ops: &mut dyn EnvOps = &mut env;
 
         assert!(matches!(

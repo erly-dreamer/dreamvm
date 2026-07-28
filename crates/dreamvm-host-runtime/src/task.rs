@@ -14,7 +14,7 @@
 //! per scope in `scopes` and dispatches each scope-bearing command to the
 //! registry it names, creating the registry lazily on first use. The default
 //! scope (`default_scope`, the atom passed to
-//! [`crate::PgHostHandle::spawn`], conventionally `pg`) is pre-created so the
+//! [`crate::PgHostHandle::spawn_in_domain`], conventionally `pg`) is pre-created so the
 //! existing single-scope consumers (Phoenix.PubSub uses the default `pg` scope)
 //! are unchanged.
 //!

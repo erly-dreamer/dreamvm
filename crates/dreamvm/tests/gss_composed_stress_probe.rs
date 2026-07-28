@@ -85,7 +85,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModul
 /// the `receive ... after` timers backing the call-timeout / suspend legs
 /// actually advance, and bail after sustained no-progress to turn a hang into a
 /// failure rather than a wedge.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..5_000_000 {
         match sched.run_one() {

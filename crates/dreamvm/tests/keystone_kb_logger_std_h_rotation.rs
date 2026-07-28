@@ -282,7 +282,7 @@ fn list_dir(dir: &Path) -> Vec<String> {
 /// drain counter would falsely declare deadlock before the worker thread
 /// finishes, so this drives against a wall-clock deadline and pauses briefly on each
 /// drain (the scheduler's own `park_for_io(10)` idle-poll idiom).
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     use std::time::{Duration, Instant};
 
     let deadline = Instant::now() + Duration::from_secs(30);

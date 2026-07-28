@@ -133,8 +133,9 @@ struct BridgeState {
 /// This is an internal assembly seam for a VM which may acquire distribution
 /// after its scheduler workers have started. It carries no node or peer owner:
 /// [`DistributionRuntime`] remains the sole `DreamNode` and connection owner.
-/// The bridge only installs the existing worker operation capability and the
-/// matching wire alias on scheduler-owned process tables.
+/// Every scheduler already shares the VM's `VmIdentityDomain`; the bridge only
+/// installs the existing worker-operation capability and confirms that the
+/// endpoint observed the activation generation.
 ///
 /// Transitions run on an owned coordinator thread. Dropping the returned
 /// [`DistributionWorkerTransition`] therefore abandons only the caller's wait;
@@ -200,11 +201,12 @@ impl DistributionWorkerBridge {
         )
     }
 
-    /// Install `runtime`'s worker capability and wire alias on every endpoint.
+    /// Install `runtime`'s worker capability on every endpoint.
     ///
     /// The returned transition completes only after every live endpoint has
-    /// installed both pieces. A closed or partial transition is rolled back
-    /// through a newer quiescence generation before the failure is reported.
+    /// observed the shared identity generation and installed that capability.
+    /// A closed or partial transition is rolled back through a newer
+    /// quiescence generation before the failure is reported.
     pub fn activate(
         &self,
         runtime: &DistributionRuntime,
@@ -671,8 +673,9 @@ impl DistributionWorkerEndpoint {
                 capability, ack, ..
             } => {
                 let mut runtime = capability.runtime();
-                // `publish_ops` installs the VM-shared public identity and this
-                // scheduler's wire alias before it considers any operation.
+                // `publish_ops` confirms the endpoint observes the VM-shared
+                // identity generation and installs its operation capability
+                // before it considers any operation.
                 match runtime.publish_ops(scheduler) {
                     Ok(DynamicWorkerPublishOutcome::Ready) => {
                         self.active = Some(runtime);
@@ -782,11 +785,11 @@ pub enum DistributionWorkerEndpointError {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DistributionWorkerTransitionOutcome {
-    /// Every worker installed the generation's capability and wire alias.
+    /// Every worker observed the generation and installed its capability.
     Activated(DistributionWorkerGeneration),
     /// Every worker published final operations and removed its capability.
     Quiesced(DistributionWorkerGeneration),
-    /// Every worker settled old node-down effects and cleared its wire alias.
+    /// Every worker settled old-incarnation distribution effects.
     IncarnationReset(DistributionWorkerGeneration),
 }
 
@@ -931,7 +934,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::PendingDistRelationshipNoproc;
     use dreamvm_sched::{Scheduler, SchedulerSet};
-    use erly_symbols::{Atom, NodeName, Pid, Ref};
+    use erly_symbols::{Atom, NodeName};
 
     use super::*;
     use crate::driver::WorkerDistOp;
@@ -939,6 +942,26 @@ mod tests {
 
     fn scheduler() -> Scheduler {
         Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+    }
+
+    fn test_pid(scheduler: &Scheduler, node: &str, id: u32, creation: u32) -> dreamvm_term::Pid {
+        scheduler
+            .vm_identity_domain()
+            .classify_pid(
+                erly_symbols::Pid::new(node.parse().unwrap(), id, 0, creation),
+                None,
+            )
+            .expect("valid worker-bridge test pid")
+    }
+
+    fn test_ref(scheduler: &Scheduler, node: &str, creation: u32, id: u32) -> dreamvm_term::Ref {
+        scheduler
+            .vm_identity_domain()
+            .classify_ref(
+                erly_symbols::Ref::new(node.parse().unwrap(), creation, &[id]).unwrap(),
+                None,
+            )
+            .expect("valid worker-bridge test reference")
     }
 
     fn runtime(primary: &Scheduler) -> DistributionRuntime {
@@ -1005,8 +1028,13 @@ mod tests {
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
         ));
         assert_eq!(
-            worker.process_table().wire_node_alias().map(Atom::as_str),
-            Some("dynamic@host")
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            "dynamic@host"
         );
 
         let quiescence = bridge.quiesce().unwrap();
@@ -1019,7 +1047,15 @@ mod tests {
             drive_transition(&mut primary, &mut worker, &mut endpoint, &reset),
             Ok(DistributionWorkerTransitionOutcome::IncarnationReset(_))
         ));
-        assert!(worker.process_table().wire_node_alias().is_none());
+        assert_eq!(
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            "nonode@nohost"
+        );
 
         let second_activation = bridge.activate(&runtime, &primary).unwrap();
         assert!(matches!(
@@ -1031,10 +1067,10 @@ mod tests {
     #[test]
     fn full_fifo_delays_activation_ack_until_retained_batch_is_admitted() {
         let (primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
-        let local = Pid::new("dynamic@host".parse().unwrap(), 18, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 6, 0, 1);
+        let local = test_pid(&worker, "dynamic@host", 18, 0);
+        let watcher = test_pid(&worker, "peer@host", 6, 1);
         let expected = (0..65)
-            .map(|value| Ref::new("peer@host".parse().unwrap(), 1, &[value]).unwrap())
+            .map(|value| test_ref(&worker, "peer@host", 1, value))
             .collect::<Vec<_>>();
 
         for ref_ in &expected[..64] {
@@ -1120,8 +1156,12 @@ mod tests {
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
         ));
         assert_eq!(
-            worker.process_table().wire_node_alias(),
-            Some(&Atom::known("dynamic@host"))
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .atom(),
+            &Atom::known("dynamic@host")
         );
     }
 
@@ -1142,17 +1182,21 @@ mod tests {
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
         ));
         assert_eq!(
-            worker.process_table().wire_node_alias(),
-            Some(&Atom::known("dynamic@host"))
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .atom(),
+            &Atom::known("dynamic@host")
         );
         let expected_node = NodeName::parse("dynamic@host").unwrap();
         assert_eq!(primary.eval_handle().live_node(), expected_node);
         assert_eq!(worker.eval_handle().live_node(), expected_node);
 
-        let local = Pid::new("dynamic@host".parse().unwrap(), 19, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
+        let local = test_pid(&worker, "dynamic@host", 19, 0);
+        let watcher = test_pid(&worker, "peer@host", 7, 1);
         let expected = (0..129)
-            .map(|value| Ref::new("peer@host".parse().unwrap(), 1, &[value]).unwrap())
+            .map(|value| test_ref(&worker, "peer@host", 1, value))
             .collect::<Vec<_>>();
         for ref_ in &expected[..65] {
             worker
@@ -1240,9 +1284,9 @@ mod tests {
         }
         let command = command.expect("quiescence command did not arrive");
 
-        let local = Pid::new("dynamic@host".parse().unwrap(), 20, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 8, 0, 1);
-        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[73]).unwrap();
+        let local = test_pid(&worker, "dynamic@host", 20, 0);
+        let watcher = test_pid(&worker, "peer@host", 8, 1);
+        let ref_ = test_ref(&worker, "peer@host", 1, 73);
         worker
             .process_table_mut()
             .pending_dist_relationship_noprocs
@@ -1270,16 +1314,17 @@ mod tests {
         let activate = bridge.activate(&runtime, &primary).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
 
-        let local = Pid::new("dynamic@host".parse().unwrap(), 20, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 8, 0, 1);
+        let local = test_pid(&worker, "dynamic@host", 20, 0);
+        let watcher = test_pid(&worker, "peer@host", 8, 1);
         for value in 0..64 {
+            let ref_ = test_ref(&worker, "peer@host", 1, value);
             worker
                 .process_table_mut()
                 .pending_dist_relationship_noprocs
                 .push(PendingDistRelationshipNoproc::Monitor {
                     local: local.clone(),
                     watcher: watcher.clone(),
-                    ref_: Ref::new("peer@host".parse().unwrap(), 1, &[value]).unwrap(),
+                    ref_,
                 });
             assert_eq!(
                 endpoint.drive(&mut worker).unwrap(),
@@ -1288,13 +1333,14 @@ mod tests {
         }
         assert_eq!(runtime.dynamic_worker_queue_high_water_for_test(), 64);
 
+        let ref_ = test_ref(&worker, "peer@host", 1, 64);
         worker
             .process_table_mut()
             .pending_dist_relationship_noprocs
             .push(PendingDistRelationshipNoproc::Monitor {
                 local,
                 watcher,
-                ref_: Ref::new("peer@host".parse().unwrap(), 1, &[64]).unwrap(),
+                ref_,
             });
 
         let quiesce = bridge.quiesce().unwrap();
@@ -1412,7 +1458,15 @@ mod tests {
         endpoint.drive(&mut worker).unwrap();
         assert!(endpoint.active.is_none());
         assert_eq!(endpoint.last_generation, 0);
-        assert!(worker.process_table().wire_node_alias().is_none());
+        assert_eq!(
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            "nonode@nohost"
+        );
         assert!(
             !primary.dynamic_distribution_external_ingress_is_active(),
             "a never-activated bridge remains inert"
@@ -1466,7 +1520,15 @@ mod tests {
         endpoint.drive(&mut worker).unwrap();
         assert_eq!(endpoint.last_generation, 0);
         assert!(endpoint.active.is_none());
-        assert!(worker.process_table().wire_node_alias().is_none());
+        assert_eq!(
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            "nonode@nohost"
+        );
     }
 
     #[test]
@@ -1492,9 +1554,9 @@ mod tests {
         let activate = bridge.activate(&runtime, &primary).unwrap();
         drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
 
-        let local = Pid::new("dynamic@host".parse().unwrap(), 31, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 11, 0, 1);
-        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[75]).unwrap();
+        let local = test_pid(&worker, "dynamic@host", 31, 0);
+        let watcher = test_pid(&worker, "peer@host", 11, 1);
+        let ref_ = test_ref(&worker, "peer@host", 1, 75);
         worker
             .process_table_mut()
             .pending_dist_relationship_noprocs
@@ -1527,9 +1589,9 @@ mod tests {
         ));
 
         drop(bridge);
-        let local = Pid::new("dynamic@host".parse().unwrap(), 21, 0, 0);
-        let watcher = Pid::new("peer@host".parse().unwrap(), 9, 0, 1);
-        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[74]).unwrap();
+        let local = test_pid(&worker, "dynamic@host", 21, 0);
+        let watcher = test_pid(&worker, "peer@host", 9, 1);
+        let ref_ = test_ref(&worker, "peer@host", 1, 74);
         worker
             .process_table_mut()
             .pending_dist_relationship_noprocs
@@ -1580,7 +1642,15 @@ mod tests {
                 actual: SchedulerId(2),
             })
         ));
-        assert!(foreign_worker.process_table().wire_node_alias().is_none());
+        assert_eq!(
+            foreign_worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            "nonode@nohost"
+        );
         assert!(matches!(
             drive_transition(&mut primary, &mut worker, &mut endpoint, &transition),
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
@@ -1692,7 +1762,15 @@ mod tests {
         ));
         endpoint.drive(&mut worker).unwrap();
         assert!(endpoint.active.is_none());
-        assert!(worker.process_table().wire_node_alias().is_none());
+        assert_eq!(
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .node()
+                .as_str(),
+            "nonode@nohost"
+        );
         assert_eq!(
             bridge
                 .state
@@ -1744,9 +1822,13 @@ mod tests {
             "the newer rollback generation removes the live capability"
         );
         assert_eq!(
-            worker.process_table().wire_node_alias(),
-            Some(&Atom::known("dynamic@host")),
-            "rollback cannot retract a wire alias already published to a process table"
+            worker
+                .process_table()
+                .identity_domain()
+                .wire_identity()
+                .atom(),
+            &Atom::known("dynamic@host"),
+            "rollback cannot retract a shared identity already published to a process table"
         );
         assert_eq!(
             worker.eval_handle().live_node(),

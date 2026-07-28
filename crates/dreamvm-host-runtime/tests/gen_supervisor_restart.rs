@@ -21,6 +21,8 @@
 
 #![cfg(feature = "beam")]
 
+mod common;
+
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use std::sync::Arc;
@@ -35,12 +37,12 @@ use dreamvm_host_runtime::{
 use dreamvm_process::{ExitReason, RegName};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
 };
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -94,7 +96,7 @@ impl RustProcess for MonitorProbe {
     }
 }
 
-fn down_pid_and_reason(term: &OffHeapTerm) -> Option<(ErlPid, String)> {
+fn down_pid_and_reason(term: &OffHeapTerm) -> Option<(Pid, String)> {
     let ReprView::Tuple(fields) = term.as_term().view() else {
         return None;
     };
@@ -109,11 +111,11 @@ fn down_pid_and_reason(term: &OffHeapTerm) -> Option<(ErlPid, String)> {
     let ReprView::Atom(reason) = fields[4].view() else {
         return None;
     };
-    Some((pid.inner().clone(), reason.atom().as_str().to_owned()))
+    Some((pid.clone(), reason.atom().as_str().to_owned()))
 }
 
 /// Resolve `name` to its pid, or `None`.
-fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
+fn whereis(sched: &Scheduler, name: &str) -> Option<Pid> {
     match sched
         .process_table()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
@@ -127,10 +129,10 @@ fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
 fn poll_until_pid(
     sched: &mut Scheduler,
     name: &str,
-    accept: impl Fn(&ErlPid) -> bool,
+    accept: impl Fn(&Pid) -> bool,
     tries: usize,
     what: &str,
-) -> ErlPid {
+) -> Pid {
     for _ in 0..tries {
         let _ = sched.run_one();
         if let Some(pid) = whereis(sched, name)
@@ -146,7 +148,7 @@ fn poll_until_pid(
 #[test]
 fn one_for_one_supervisor_restarts_a_crashed_child() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // The child factory: spawn a `Worker` gen_server registered as `worker`.
     // Called once per (re)start, on the scheduler thread, via the spawn seam.
@@ -228,7 +230,7 @@ fn supervisor_restarts_the_child_more_than_once() {
     // Two successive crashes both restart (within the intensity window), proving
     // the monitor is re-installed on each restart (not just once).
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let rt_handle = rt.handle().clone();
     let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
@@ -373,7 +375,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let rt_handle = rt.handle().clone();
     let stable_factory: ChildFactory = {
@@ -480,7 +482,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
 #[test]
 fn auto_shutdown_terminates_surviving_children() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let stable_factory: ChildFactory = {
         let rt_handle = rt.handle().clone();
@@ -591,6 +593,7 @@ fn auto_shutdown_terminates_surviving_children() {
         (104, &sup_pid),
     ] {
         let mref = ErlRef::new(atom(NODE), 0, &[n, 0, 0]).expect("monitor ref");
+        let mref = common::local_ref(&sched, mref);
         assert!(
             sched
                 .process_table_mut()
@@ -666,7 +669,7 @@ fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let rt_handle = rt.handle().clone();
     let attempts = Arc::new(AtomicUsize::new(0));

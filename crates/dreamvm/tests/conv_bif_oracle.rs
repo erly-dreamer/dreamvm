@@ -24,10 +24,10 @@
 //! (`bif.c` `list_to_pid_1` -> `erts_channel_no_to_dist_entry` returns NULL),
 //! so a self-contained `.beam` cannot construct or parse a remote-channel
 //! term without a live peer. The remote dense-index discipline is proven by
-//! the constructed-term unit tests in `dreamvm-bif-erlang/src/process.rs`
-//! (`ref_to_list_remote_uses_atom_table_index`,
-//! `pid_to_list_remote_uses_atom_table_index`), which stamp a remote node
-//! atom directly and assert the printed channel equals the atom-table index.
+//! the process-BIF unit tests in `dreamvm-bif-erlang/src/process.rs`. Those
+//! tests cover forward formatting and prove that inverse parsing rejects an
+//! interned-but-disconnected node while retaining a live peer's exact
+//! handshake creation.
 //!
 //! This oracle locks in the LOCAL contract (channel == 0) plus the
 //! `list_to_X(X_to_list(T)) == T` round-trip, both of which are fully
@@ -127,15 +127,17 @@ fn pid_canonical_roundtrips_to_otp_form() {
     );
 }
 
-/// `ref_to_list(list_to_ref("#Ref<0.1.2.3>"))` round-trips byte-for-byte.
+/// `ref_to_list(list_to_ref("#Ref<0.1.0.3>"))` round-trips byte-for-byte.
 ///
-/// OTP 29.0.1: `#Ref<0.1.2.3>`.
+/// The middle printed word is the internal word-one scheduler field; zero
+/// keeps this real fixture valid under the runner's fixed one-scheduler total.
+/// OTP 29.0.1: `#Ref<0.1.0.3>`.
 #[test]
 fn ref_canonical_roundtrips_to_otp_form() {
     let mut vm = build_vm();
     assert_eq!(
         charlist_to_string(&run(&mut vm, "ref_roundtrip_canonical")),
-        "#Ref<0.1.2.3>",
+        "#Ref<0.1.0.3>",
         "list_to_ref -> ref_to_list must round-trip the canonical local form"
     );
 }
@@ -178,5 +180,31 @@ fn pid_self_roundtrips_to_equal_term() {
         as_atom(&run(&mut vm, "pid_roundtrip_self")),
         "true",
         "list_to_pid(pid_to_list(self())) must equal the original pid"
+    );
+}
+
+/// The parser boundary is the same bounded proper byte-list boundary OTP's
+/// `intlist_to_buf` enforces; binaries and permissive Unicode strings are not
+/// alternate inputs to these BIFs.
+#[test]
+fn identity_text_parsers_match_otp_strict_input_contract() {
+    let mut vm = build_vm();
+    assert_eq!(
+        as_atom(&run(&mut vm, "strict_identity_inputs")),
+        "true",
+        "all strict input-boundary cases must agree with OTP"
+    );
+}
+
+/// Exercise local reference word counts, scheduler bounds, marker precedence,
+/// five-word truncation, and bad-pid-reference rejection through real BEAM
+/// bytecode rather than only constructed Rust terms.
+#[test]
+fn list_to_ref_matches_otp_local_shape_and_marker_semantics() {
+    let mut vm = build_vm();
+    assert_eq!(
+        as_atom(&run(&mut vm, "strict_local_ref_semantics")),
+        "true",
+        "local list_to_ref semantics must agree with OTP"
     );
 }

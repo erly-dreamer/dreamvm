@@ -383,7 +383,7 @@ Pure sans-io state machine: no async, no I/O, no sockets. The driver (which owns
   by the driver. They are fire-and-forget gossip with explicit reply messages
   (`prepared`), not synchronous `gen_server:call`s. So the initial protocol does
   not require a `GenCall` mailbox event; the existing REG_SEND inbound path
-  (`router::route_message`) suffices. If a future chunk wants the cluster-server
+  (the retained distribution collect/apply path) suffices. If a future chunk wants the cluster-server
   reachable by synchronous `gen_server:call` from BEAM code (e.g. a
   `code:load_file_cluster/1` BIF that blocks for the cluster result), THAT would
   motivate ERLY-3, but the protocol and the cluster-server driver's acceptance

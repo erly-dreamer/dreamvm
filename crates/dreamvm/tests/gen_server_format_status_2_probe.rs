@@ -70,7 +70,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModul
 /// `{system, From, Msg}` round-trip park the driver in selective receives, so
 /// tolerate transient `Drained` (sleeping so any backing timers advance) and
 /// turn sustained no-progress into a failure rather than a wedge.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..5_000_000 {
         match sched.run_one() {

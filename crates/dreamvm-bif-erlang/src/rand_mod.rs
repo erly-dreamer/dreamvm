@@ -1628,9 +1628,18 @@ fn default_seed_for(pid: &Pid) -> u64 {
     nanos ^ pid_hash_u64(pid).wrapping_mul(0x9E3779B97F4A7C15)
 }
 
+fn caller_key(caller: &Pid, table: &ProcessTable) -> Pid {
+    caller
+        .local_parts(table.identity_domain())
+        .expect("rand: caller must belong to the active VM");
+    caller.clone()
+}
+
 fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
+    let default_seed = default_seed_for(caller);
+    let caller = caller_key(caller, table);
     let proc = table
-        .get_mut(caller.inner())
+        .get_mut(&caller)
         .expect("rand: caller process must exist");
     if let Some(state) = proc
         .rare_opt()
@@ -1639,7 +1648,7 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
     {
         state
     } else {
-        let words = exsss_seed_int(default_seed_for(caller));
+        let words = exsss_seed_int(default_seed);
         proc.rare_mut().rand_state = Some(pack_small(words, Alg::Exsss));
         RandState::Small {
             words,
@@ -1650,7 +1659,8 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
 
 /// Persist a `RandState` to `Process::rand_state`.
 fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) {
-    if let Some(proc) = table.get_mut(caller.inner()) {
+    let caller = caller_key(caller, table);
+    if let Some(proc) = table.get_mut(&caller) {
         proc.rare_mut().rand_state = Some(repack(s));
     }
 }
@@ -1664,7 +1674,8 @@ fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) {
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed_put/1` line ~2113.
 fn queue_pdict_rand_seed(caller: &Pid, table: &mut ProcessTable, state_tuple: Term) {
-    if let Some(proc) = table.get_mut(caller.inner()) {
+    let caller = caller_key(caller, table);
+    if let Some(proc) = table.get_mut(&caller) {
         let key = atom_named("rand_seed");
         proc.pending_pdict_writes_mut().push((key, state_tuple));
     }
@@ -2362,8 +2373,9 @@ pub fn bif_rand_uniform_1(
     wants_process = true
 )]
 pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let caller = caller_key(caller, table);
     let proc = table
-        .get_mut(caller.inner())
+        .get_mut(&caller)
         .expect("rand: caller process must exist");
     match proc.rare_opt().and_then(|r| r.rand_state.as_deref()) {
         None => Ok(atom_named("undefined")),
@@ -2778,7 +2790,9 @@ mod tests {
 
     fn spawn_pid(table: &mut ProcessTable) -> Pid {
         let pid = table.spawn(SpawnOpts::default());
-        Pid::new(pid)
+        table
+            .resident_pid(&pid)
+            .expect("spawned pid belongs to this process table")
     }
 
     // -----------------------------------------------------------------------
@@ -3694,15 +3708,9 @@ mod tests {
         let caller = spawn_pid(&mut table);
         bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
         // Drain the seed write first.
-        table
-            .get_mut(caller.inner())
-            .unwrap()
-            .clear_pending_pdict_writes();
+        table.get_mut(&caller).unwrap().clear_pending_pdict_writes();
         bif_rand_normal_0_inner(&caller, &mut table).unwrap();
-        let writes = table
-            .get_mut(caller.inner())
-            .unwrap()
-            .pending_pdict_writes();
+        let writes = table.get_mut(&caller).unwrap().pending_pdict_writes();
         assert_eq!(writes.len(), 1, "normal/0 must queue one pdict write");
         let key = atom_named("rand_seed");
         assert!(
@@ -3720,7 +3728,7 @@ mod tests {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
-        let proc = table.get_mut(caller.inner()).unwrap();
+        let proc = table.get_mut(&caller).unwrap();
         assert_eq!(
             proc.pending_pdict_writes().len(),
             1,
@@ -3744,12 +3752,9 @@ mod tests {
         let caller = spawn_pid(&mut table);
         bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
         // Clear the seed write; then draw.
-        table
-            .get_mut(caller.inner())
-            .unwrap()
-            .clear_pending_pdict_writes();
+        table.get_mut(&caller).unwrap().clear_pending_pdict_writes();
         bif_rand_uniform_0_inner(&caller, &mut table).unwrap();
-        let proc = table.get_mut(caller.inner()).unwrap();
+        let proc = table.get_mut(&caller).unwrap();
         assert_eq!(
             proc.pending_pdict_writes().len(),
             1,
@@ -3771,7 +3776,7 @@ mod tests {
         };
         assert_eq!(parts.len(), 2);
         // And the process table should be unaffected.
-        let proc = table.get_mut(caller.inner()).unwrap();
+        let proc = table.get_mut(&caller).unwrap();
         assert!(
             proc.pending_pdict_writes().is_empty(),
             "uniform_s/1 must NOT queue pdict writes"

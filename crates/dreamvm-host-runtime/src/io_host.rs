@@ -18,10 +18,10 @@ use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_io_host_core::{IoHost, IoRequest, IoSink};
 use erly_node_substrate::SubstrateEvent;
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -120,7 +120,7 @@ impl SupervisedIoHost {
     /// a capturing buffer in tests). `runtime` is the tokio handle the drive
     /// task is spawned onto.
     pub fn start(
-        supervisor_pid: ErlPid,
+        supervisor_pid: DreamPid,
         inbound: IoHostInbound,
         wiring: SubstrateWiring,
         sink: Box<dyn IoSink>,
@@ -210,7 +210,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
 pub fn install_io_host(
     sched: &mut Scheduler,
     runtime: &Handle,
-) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
+) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedIoHost::new();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;

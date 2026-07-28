@@ -16,8 +16,9 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_messaging::{ProcessEffectError, ProcessMonitor, Request};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -65,9 +66,9 @@ impl HandleCall<StopTarget> for Target {
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[term(tag = "DOWN")]
 struct DownNotice {
-    reference: Ref,
+    reference: ErlRef,
     kind: Atom,
-    object: Pid,
+    object: ErlPid,
     reason: OwnedTerm,
 }
 
@@ -86,7 +87,7 @@ enum MonitorInfo {
 #[term(tag = "monitor_snapshot")]
 struct MonitorSnapshot {
     ready: bool,
-    monitor: Option<Ref>,
+    monitor: Option<ErlRef>,
     down: Option<DownNotice>,
     error: Option<Atom>,
 }
@@ -97,7 +98,7 @@ struct MonitorSnapshot {
 struct GetMonitorSnapshot;
 
 struct TypedMonitorService {
-    target: Pid,
+    target: DreamPid,
     mode: MonitorMode,
     monitor: Option<ProcessMonitor>,
     down: Option<DownNotice>,
@@ -106,7 +107,7 @@ struct TypedMonitorService {
 }
 
 impl TypedMonitorService {
-    fn new(target: Pid, mode: MonitorMode) -> Self {
+    fn new(target: DreamPid, mode: MonitorMode) -> Self {
         Self {
             target,
             mode,
@@ -168,7 +169,7 @@ impl HandleCall<GetMonitorSnapshot> for TypedMonitorService {
             monitor: self
                 .monitor
                 .as_ref()
-                .map(|monitor| monitor.reference().clone()),
+                .map(|monitor| monitor.reference().to_erly()),
             down: self.down.clone(),
             error: self.error.clone(),
         })
@@ -178,9 +179,9 @@ impl HandleCall<GetMonitorSnapshot> for TypedMonitorService {
 struct RawMonitorService;
 
 struct RawMonitorState {
-    target: Pid,
+    target: ErlPid,
     mode: MonitorMode,
-    monitor: Option<Ref>,
+    monitor: Option<DreamRef>,
     down: Option<EtfTerm>,
     ready: bool,
     error: Option<Atom>,
@@ -258,7 +259,7 @@ impl GenServer for RawMonitorService {
             state
                 .monitor
                 .clone()
-                .map(EtfTerm::Reference)
+                .map(|monitor| EtfTerm::Reference(monitor.to_erly()))
                 .unwrap_or_else(|| EtfTerm::Atom(atom("nil"))),
             state
                 .down
@@ -300,13 +301,13 @@ impl GenServer for RawMonitorService {
     }
 }
 
-fn raw_monitor_spec(target: Pid, mode: MonitorMode) -> ServiceSpec {
+fn raw_monitor_spec(target: DreamPid, mode: MonitorMode) -> ServiceSpec {
     let mode = match mode {
         MonitorMode::Keep => "keep",
         MonitorMode::Demonitor => "demonitor",
     };
     ServiceSpec::gen_server::<RawMonitorService>(EtfTerm::Tuple(vec![
-        EtfTerm::Pid(target),
+        EtfTerm::Pid(target.to_erly()),
         EtfTerm::Atom(atom(mode)),
     ]))
 }
@@ -353,12 +354,12 @@ where
     .expect("callback effects settle before the test deadline")
 }
 
-fn assert_noproc(snapshot: &MonitorSnapshot, target: &Pid) {
+fn assert_noproc(snapshot: &MonitorSnapshot, target: &DreamPid) {
     let monitor = snapshot.monitor.as_ref().expect("monitor ref is returned");
     let down = snapshot.down.as_ref().expect("dead target sends DOWN");
     assert_eq!(&down.reference, monitor);
     assert_eq!(down.kind.as_str(), "process");
-    assert_eq!(&down.object, target);
+    assert_eq!(down.object, target.to_erly());
     assert_eq!(
         down.reason
             .decode::<Atom>()
@@ -388,12 +389,12 @@ async fn stop_target(target: &ProcessHandle, reason: CallbackExit) {
     );
 }
 
-fn assert_exact_down(snapshot: &MonitorSnapshot, target: &Pid, reason: &CallbackExit) {
+fn assert_exact_down(snapshot: &MonitorSnapshot, target: &DreamPid, reason: &CallbackExit) {
     let monitor = snapshot.monitor.as_ref().expect("monitor ref is returned");
     let down = snapshot.down.as_ref().expect("target exit sends DOWN");
     assert_eq!(&down.reference, monitor);
     assert_eq!(down.kind.as_str(), "process");
-    assert_eq!(&down.object, target);
+    assert_eq!(down.object, target.to_erly());
     assert_eq!(
         down.reason
             .decode::<CallbackExit>()
@@ -414,7 +415,11 @@ fn typed_and_raw_callbacks_monitor_on_a_borrowed_current_thread_runtime() {
                 .await
                 .expect("DREAM borrows the current-thread runtime");
             let node = vm.node().clone();
-            let dead = Pid::new(atom("nonode@nohost"), 999_999, 0, 0);
+            let dead = node
+                .try_assume_pid_scope(ErlPid::new(atom("nonode@nohost"), 999_999, 0, 0))
+                .expect("the absent PID is valid in this VM's local identity range")
+                .pid()
+                .clone();
 
             let typed_dead = node
                 .spawn_service(ServiceSpec::typed({
@@ -548,7 +553,7 @@ fn native_only_callbacks_reject_remote_monitors_synchronously() {
                 .await
                 .expect("native-only DREAM borrows the current-thread runtime");
             let node = vm.node().clone();
-            let remote = Pid::new(atom("peer@host"), 7, 0, 0);
+            let remote = DreamPid::external(ErlPid::new(atom("peer@host"), 7, 0, 0));
 
             let typed = node
                 .spawn_service(ServiceSpec::typed({

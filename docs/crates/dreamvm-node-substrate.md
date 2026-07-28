@@ -46,6 +46,12 @@ applies ordinary process-table, signal, send, timer, and distribution rules.
 Local deliveries use the same mailbox and wake paths as BEAM sends, including
 cross-scheduler delivery.
 
+ETF is a source-erased protocol boundary. Conversion classifies pid, port, and
+reference values against the transmitter's VM throughout the complete nested
+term: an exact-current identity recovers local provenance, while stale and
+foreign incarnations remain external. Invalid exact-current identity fields
+fail conversion before any `HostOp` becomes visible.
+
 The `NodeSubstrate::Mailbox` associated type is `HostMailbox`, an opaque marker.
 Actual mailboxes and process slots live in `ProcessTable`; the host runtime
 installs native process drivers and forwards their messages. Hosts that create
@@ -82,9 +88,11 @@ The `HostOp` surface covers:
 - off-VM eval and direct `gen_call` requests; and
 - applied-quiescence fences used by runtime synchronization.
 
-Effects carry canonical `erly-symbols` identities and detached DREAM terms.
-Send, reply, and exit effects retain the native process's real pid as their
-origin. Alias-tagged `gen_call` replies go through alias resolution instead of
+Effects carry provenance-preserving DREAM pid, ref, and port identities plus
+detached DREAM terms. Canonical `erly-symbols` values appear only where the
+substrate is explicitly adapting an erly protocol or wire boundary. Send,
+reply, and exit effects retain the native process's exact pid as their origin.
+Alias-tagged `gen_call` replies go through alias resolution instead of
 shortcutting to a local mailbox; this preserves OTP's late-reply cleanup.
 
 Async monitor and link creation use deferred host effects. The first operation
@@ -187,18 +195,23 @@ process and returns its ETF-encoded `catch` result. Callers await that result on
 their own task. A slot-scoped thread-local makes the correct VM's handle
 available to native BIF code and is cleared at the end of the slot.
 
-`EvalHandle` clones also share the VM's live public node identity. An embedded
-runtime creates its host handle while the process table still uses
-`nonode@nohost`; named distribution publishes the final canonical atom through
-that shared cell before startup returns. It changes host diagnostics without
-rewriting existing pids or channel aliases, leaving the process table's wire
-alias as the routing boundary.
+`EvalHandle` clones retain the VM's shared `VmIdentityDomain`. An embedded
+runtime creates its host handle while the VM is non-distributed; named
+distribution atomically publishes the complete node-and-creation snapshot
+before startup returns. Provenance-bearing internal pids, references, and
+ports follow that lifecycle without recursive rewriting. Host-operation and
+query routing use the wrappers' domain-local keys. Raw canonical identities
+are projected only for Erlang-facing traits, ETF and wire data, diagnostics,
+and observability.
 
 ## Failure and ordering contracts
 
 - A closed trusted-effect channel is reported as `SubstrateError::ChannelClosed`
   or `HostOpSendError`; infallible trait teardown becomes a no-op during VM
   shutdown.
+- A distributed spawn reply consumes the admitted request's retained carrying
+  peer exactly once. Unknown, duplicate, and connection-pruned request
+  references are infallible no-ops because no transport authority remains.
 - Native host admission reports `SubstrateError::ProcessLimitReached`. This is
   distinct from a callback returning an ordinary `system_limit` term.
 - ETF conversion fails before an effect is queued, so the scheduler never sees
@@ -223,7 +236,7 @@ alias as the routing boundary.
   forwarding then wakes the resident sibling immediately.
 - The scheduler's dirty-Rustler adapter wraps that same query sender with its
   primary wake handle because a dirty worker waits synchronously for the
-  one-shot answer. Canonical-pid, liveness, and registered-name submissions all
+  one-shot answer. Exact-pid, liveness, and registered-name submissions all
   use the common wake-and-wait path. A separate effect capability uses that
   typed request/reply lane only for dirty Rustler NIF send, routed by caller
   home and carrying an `OffHeapTerm`; it does not expose the ordinary host
@@ -231,8 +244,9 @@ alias as the routing boundary.
   dropped during shutdown closes its reply, so neither case strands the worker.
 - No callback or query may block a scheduler thread. Genuine asynchronous work
   returns to a native task or a scheduled BEAM process.
-- Pids, references, atoms, and node names use the canonical `erly-symbols`
-  identity types. Pid locality compares both node name and creation.
+- Pids, references, and ports retain DREAM's exact local-or-external
+  provenance. Atoms and node names use canonical `erly-symbols` identities;
+  wire adapters project the other identities there explicitly.
 
 ## Layering and boundaries
 

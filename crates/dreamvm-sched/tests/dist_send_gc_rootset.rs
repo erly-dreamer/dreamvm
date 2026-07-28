@@ -128,7 +128,7 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
 /// to it routes to `pending_dist_sends` instead of a local mailbox.
 fn remote_pid() -> Pid {
     let node = erly_symbols::Atom::from_utf8(b"other@host").expect("valid node atom");
-    Pid::new(erly_symbols::Pid::new(node, 7, 0, 1))
+    Pid::external(erly_symbols::Pid::new(node, 7, 0, 1))
 }
 
 #[test]

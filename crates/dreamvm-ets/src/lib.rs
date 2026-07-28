@@ -21,11 +21,11 @@
 //! use std::sync::{Arc, RwLock};
 //!
 //! use dreamvm_ets::{EtsRegistry, TableOptions};
-//! use dreamvm_term::Term;
-//! use erly_symbols::Pid as ErlPid;
+//! use dreamvm_term::{Term, VmIdentityDomain};
 //!
-//! let registry = Arc::new(RwLock::new(EtsRegistry::new()));
-//! let caller = ErlPid::new("nonode@nohost".parse().unwrap(), 1, 0, 0);
+//! let identity_domain = VmIdentityDomain::new();
+//! let caller = identity_domain.mint_pid(1, 0)?;
+//! let registry = Arc::new(RwLock::new(EtsRegistry::new(identity_domain)));
 //! let name: erly_symbols::Atom = "scores".parse().unwrap();
 //!
 //! // A named table is reachable by its atom name from any process.
@@ -45,7 +45,7 @@
 //! // Each object-returning read copies terms into the caller's arena, so a
 //! // later mutation cannot change what was read here.
 //! let rows = registry.read().unwrap().lookup(&tid, &caller, Term::int(1))?;
-//! # Ok::<(), dreamvm_ets::EtsError>(())
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! # Background: ETS for Rust readers
@@ -103,6 +103,7 @@
 mod error;
 mod ets_bif_table;
 mod match_spec;
+mod ordered_tree;
 mod owner_exit;
 mod registry;
 mod table;

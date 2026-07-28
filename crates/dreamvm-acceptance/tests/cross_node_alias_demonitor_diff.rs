@@ -26,12 +26,12 @@
 //!   (inbound alias send from C BEAM) and cross-node `monitor`/`demonitor(Ref,
 //!   [flush, info])` both directions. This surfaced two real BEAM-compat
 //!   divergences, both now fixed (see the function doc for the full root cause):
-//!   the ALIAS legs needed the inbound creation-normalization
-//!   (`router::normalize_inbound_payload`), and the MONITOR legs needed DREAM to
-//!   advertise `DFLAG_DIST_MONITOR` / `DFLAG_DIST_MONITOR_NAME` in the handshake
-//!   (without them a real C peer skips `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT`
-//!   entirely). Now GREEN in all four directions; gated, like the green
-//!   `alias_send` sibling.
+//!   the ALIAS legs needed exact-current wire identities classified back into
+//!   provenance-bearing Internal wrappers, and the MONITOR legs needed DREAM
+//!   to advertise `DFLAG_DIST_MONITOR` / `DFLAG_DIST_MONITOR_NAME` in the
+//!   handshake (without them a real C peer skips `DOP_MONITOR_P` /
+//!   `DOP_MONITOR_P_EXIT` entirely). Now GREEN in all four directions; gated,
+//!   like the green `alias_send` sibling.
 //!
 //! # Gating (headless-safe)
 //!
@@ -249,17 +249,13 @@ fn cross_node_alias_send_dream_to_cbeam_matches_otp() {
 ///
 /// Two independent bugs:
 ///
-/// 1. ALIAS legs -- DREAM mints local identity pids/refs with creation 0; the
-///    outbound encoder (`dreamvm-distribution::local_identity::resolve`) stamps
-///    the live EPMD-assigned creation onto every local term during the
-///    `dream->etf` walk, but there was NO symmetric inbound inverse for terms
-///    nested in a message PAYLOAD (e.g. `{kill_child, ChildPid}`). A real C BEAM
-///    peer echoes the live creation back, so an inbound this-node pid/ref came
-///    back bearing creation `N` and missed DREAM's creation-0-keyed tables.
-///    Fixed by `router::normalize_inbound_payload`, the inbound counterpart of
-///    `resolve`: it strips a this-node pid/ref/port's creation back to 0 before
-///    any scheduler / process-table / alias / monitor lookup (remote-node
-///    creations preserved as real identity).
+/// 1. ALIAS legs -- a local pid/ref projects the VM domain's live node and
+///    creation on the wire. A real C BEAM peer may echo that value inside a
+///    message payload such as `{kill_child, ChildPid}`. VM-bound inbound decode
+///    must classify an exact-current value back into an Internal wrapper before
+///    scheduler, process-table, alias, or monitor lookup. Stale and foreign
+///    incarnations remain External. This replaced the earlier asymmetric
+///    node-text rewrite/normalization scheme that caused the original miss.
 ///
 /// 2. MONITOR legs -- DREAM's handshake `default_dflags` omitted
 ///    `DFLAG_DIST_MONITOR` (0x08) and `DFLAG_DIST_MONITOR_NAME` (0x20). A real C

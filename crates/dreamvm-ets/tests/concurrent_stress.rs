@@ -9,16 +9,23 @@
 use std::sync::{Arc, Barrier};
 
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType, WriteConcurrency};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{OffHeapTerm, Pid as ErlPid, ReprView, Term, VmIdentityDomain};
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn make_pid(id: u32) -> ErlPid {
-    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-    ErlPid::new(node, id, 0, 0)
+    test_domain().mint_pid(id, 0).expect("test pid")
+}
+
+fn test_domain() -> &'static VmIdentityDomain {
+    static DOMAIN: std::sync::OnceLock<VmIdentityDomain> = std::sync::OnceLock::new();
+    DOMAIN.get_or_init(VmIdentityDomain::new)
+}
+
+fn new_registry() -> EtsRegistry {
+    EtsRegistry::new(test_domain().clone())
 }
 
 fn atom_term(s: &str) -> Term {
@@ -47,7 +54,7 @@ fn concurrent_insert_new_has_exactly_one_winner_for_every_backend() {
     ] {
         for read_concurrency in [false, true] {
             let owner = make_pid(0);
-            let mut registry = EtsRegistry::new();
+            let mut registry = new_registry();
             let id = registry
                 .new_table(
                     atom_term("insert_new_race"),
@@ -105,7 +112,7 @@ fn concurrent_insert_batches_never_leave_a_torn_set() {
     for table_type in [TableType::Set, TableType::OrderedSet] {
         for read_concurrency in [false, true] {
             let owner = make_pid(0);
-            let mut registry = EtsRegistry::new();
+            let mut registry = new_registry();
             let id = registry
                 .new_table(
                     atom_term("insert_batch_race"),
@@ -188,7 +195,7 @@ fn stress_concurrent_writers_set() {
 
     let owner = make_pid(0);
 
-    let mut registry = EtsRegistry::new();
+    let mut registry = new_registry();
     let opts = TableOptions {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
@@ -295,7 +302,7 @@ fn stress_concurrent_readers_and_writers_set() {
 
     let owner = make_pid(0);
 
-    let mut registry = EtsRegistry::new();
+    let mut registry = new_registry();
     let opts = TableOptions {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
@@ -393,7 +400,7 @@ fn stress_update_counter_atomic() {
 
     let owner = make_pid(0);
 
-    let mut registry = EtsRegistry::new();
+    let mut registry = new_registry();
     let opts = TableOptions {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
@@ -460,7 +467,7 @@ fn stress_concurrent_writers_ordered_set() {
 
     let owner = make_pid(0);
 
-    let mut registry = EtsRegistry::new();
+    let mut registry = new_registry();
     let opts = TableOptions {
         table_type: TableType::OrderedSet,
         access: dreamvm_ets::AccessMode::Public,
@@ -560,7 +567,7 @@ fn stress_interleaved_read_modify_write() {
 
     let owner = make_pid(0);
 
-    let mut registry = EtsRegistry::new();
+    let mut registry = new_registry();
     let opts = TableOptions {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
@@ -655,7 +662,7 @@ fn stress_single_scheduler_interleaved_ops() {
     const OPS_PER_PROCESS: usize = 100;
 
     let owner = make_pid(0);
-    let mut registry = EtsRegistry::new();
+    let mut registry = new_registry();
     let opts = TableOptions {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
@@ -758,7 +765,7 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
     const WRITES_PER_WRITER: i64 = 2_000;
 
     let owner = make_pid(0);
-    let mut registry = EtsRegistry::new();
+    let mut registry = new_registry();
     let opts = TableOptions {
         table_type: TableType::OrderedSet,
         access: dreamvm_ets::AccessMode::Public,

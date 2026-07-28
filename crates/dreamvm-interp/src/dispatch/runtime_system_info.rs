@@ -1305,7 +1305,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `erts_get_system_seq_tracer` (`erl_trace.c:476`).
         "sequential_tracer" => {
             let val = match dreamvm_bif_erlang::seq_trace::get_system_seq_tracer() {
-                Some(pid) => Term::pid(dreamvm_term::Pid::new(pid)),
+                Some(pid) => Term::pid(pid),
                 None => atom("false"),
             };
             Some(tuple(vec![atom("sequential_tracer"), val]))
@@ -2213,9 +2213,9 @@ mod tests {
 
         let atom_table = Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let _pid = process_table.spawn(SpawnOpts::default());
+        let owner = process_table.spawn(SpawnOpts::default());
         let process_bif_table = ProcessBifTable::new();
-        let mut port_table = PortTable::new();
+        let mut port_table = PortTable::new(process_table.identity_domain().clone());
 
         // No ports open yet -> count is 0 (read from the live table).
         {
@@ -2230,12 +2230,6 @@ mod tests {
         }
 
         // Open one real port; the count must now be 1.
-        let owner = erly_symbols::Pid::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom"),
-            1,
-            0,
-            0,
-        );
         let cfg = PortConfig {
             program: "/bin/cat".to_string(),
             binary_mode: true,
@@ -2427,7 +2421,7 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let _pid = process_table.spawn(SpawnOpts::default());
         let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
-        let mut port_table = PortTable::new();
+        let mut port_table = PortTable::new(process_table.identity_domain().clone());
         port_table.set_max_ports(32_768);
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);

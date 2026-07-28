@@ -26,7 +26,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::Exception;
-use dreamvm_term::{Ref as TermRef, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 
 /// The message an armed reap timer delivers: the bare atom `reap`, decoded by
 /// the pool manager as [`crate::pool_manager::PoolInfo::Reap`].
@@ -66,5 +66,5 @@ fn arm_reap(env: &mut dyn EnvOps, dest: Term, delay_ms: Term) -> Result<Term, Ex
         _ => return Err(Exception::badarg_no_interner()),
     };
     let timer_ref = env.send_after(&dest, ms, reap_message())?;
-    Ok(Term::reference(TermRef::new(timer_ref)))
+    Ok(Term::reference(timer_ref))
 }

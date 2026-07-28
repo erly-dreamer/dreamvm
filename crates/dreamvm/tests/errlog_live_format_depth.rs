@@ -107,7 +107,7 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation failed for {name}");
 }
 
-fn drive_entry(sched: &mut Scheduler, entry: &erly_symbols::Pid, max_slots: usize) -> Term {
+fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> Term {
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {

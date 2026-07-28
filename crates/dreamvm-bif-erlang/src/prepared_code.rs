@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use erly_symbols::{Atom, Ref};
+use dreamvm_term::Ref;
+use erly_symbols::Atom;
 
 /// A prepared, validated module image awaiting `finish_loading/1`.
 pub type Prepared = (Atom, Vec<u8>);
@@ -81,7 +82,9 @@ mod tests {
     }
 
     fn handle(id: u32) -> Ref {
-        Ref::new(atom("nonode@nohost"), 0, &[id, 0, 0]).unwrap()
+        dreamvm_term::VmIdentityDomain::new()
+            .mint_ref([id, 0, 0])
+            .unwrap()
     }
 
     #[test]
@@ -128,7 +131,9 @@ mod tests {
         let module = Term::atom(atom("factorial"));
         let beam = Term::binary(dreamvm_test_fixtures::fixture_bytes("factorial").to_vec());
         let prepared = in_vm(Arc::clone(&vm_a), || {
-            crate::stdlib::prepare_loading_impl(&module, &beam).unwrap()
+            crate::stdlib::with_test_reference_env(|env| {
+                crate::stdlib::prepare_loading_impl(env, &module, &beam).unwrap()
+            })
         });
 
         assert!(in_vm(Arc::clone(&vm_b), || {

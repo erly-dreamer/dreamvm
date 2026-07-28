@@ -575,7 +575,7 @@ impl Encoder for LocalPid {
             self.belongs_to(&env.local_pid_domain()),
             "cannot encode a LocalPid in a different DREAM VM"
         );
-        root(env, RawTerm::pid(dreamvm_term::Pid::new(self.0.clone())))
+        root(env, RawTerm::pid(self.0.clone()))
     }
 }
 
@@ -584,7 +584,7 @@ impl<'a> Decoder<'a> for LocalPid {
         match term.raw().view() {
             ReprView::Pid(pid) => term
                 .get_env()
-                .canonical_local_pid(pid.inner())
+                .canonical_local_pid(pid)
                 .map(|pid| LocalPid::bound(pid, term.get_env().local_pid_domain()))
                 .ok_or(Error::BadArg),
             _ => Err(Error::BadArg),
@@ -663,26 +663,31 @@ mod tests {
     }
 
     struct TestProcess {
+        identity_domain: dreamvm_term::VmIdentityDomain,
         domain: dreamvm_bif_traits::LocalPidDomain,
     }
 
-    static TEST_PROCESS: std::sync::LazyLock<TestProcess> =
-        std::sync::LazyLock::new(|| TestProcess {
-            domain: dreamvm_bif_traits::LocalPidDomain::new(),
-        });
+    static TEST_PROCESS: std::sync::LazyLock<TestProcess> = std::sync::LazyLock::new(|| {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        TestProcess {
+            domain: dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone()),
+            identity_domain,
+        }
+    });
 
     impl crate::ReferenceCapability for TestProcess {
-        fn make_ref(&self) -> erly_symbols::Ref {
+        fn make_ref(&self) -> dreamvm_term::Ref {
             static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let words = dreamvm_term::ref_counter_words(counter);
-            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &words)
+            self.identity_domain
+                .mint_ref(words)
                 .expect("test reference")
         }
     }
 
     impl crate::ProcessCapability for TestProcess {
-        fn pid(&self) -> erly_symbols::Pid {
+        fn pid(&self) -> dreamvm_term::Pid {
             panic!("the codec test process does not expose a caller pid")
         }
 
@@ -690,18 +695,13 @@ mod tests {
             self.domain.clone()
         }
 
-        fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        fn whereis(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
             let id = match name.as_str() {
                 "registered" => 70,
                 "dead_registered" => 71,
                 _ => return None,
             };
-            Some(erly_symbols::Pid::new(
-                erly_symbols::Atom::known("dream@localhost"),
-                id,
-                0,
-                0,
-            ))
+            self.identity_domain.mint_pid(id, 0).ok()
         }
 
         fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
@@ -718,11 +718,11 @@ mod tests {
             panic!("the codec test process does not expose atom lookup")
         }
 
-        fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
-            (pid.node().as_str() != "remote@invalid").then(|| pid.clone())
+        fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+            self.domain.contains(pid).then(|| pid.clone())
         }
 
-        fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+        fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
             pid.id() != 71
         }
     }
@@ -732,7 +732,7 @@ mod tests {
             self.domain.clone()
         }
 
-        fn nif_send(&self, target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
+        fn nif_send(&self, target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
             target.id() != 71
         }
     }
@@ -952,14 +952,17 @@ mod tests {
 
             let node = erly_symbols::Atom::from_utf8(b"dream@localhost").unwrap();
             let pid = LocalPid::bound(
-                erly_symbols::Pid::new(node.clone(), 7, 8, 9),
+                TEST_PROCESS
+                    .identity_domain
+                    .mint_pid(7, 8)
+                    .expect("local codec pid"),
                 env.local_pid_domain(),
             );
             assert_eq!(pid.encode(env).decode::<LocalPid>().expect_ok(), pid);
 
             let reference_term = root(
                 env,
-                RawTerm::reference(dreamvm_term::Ref::new(
+                RawTerm::reference(dreamvm_term::Ref::external(
                     erly_symbols::Ref::new(node, 9, &[1, 2, 3]).unwrap(),
                 )),
             );
@@ -981,11 +984,17 @@ mod tests {
             let node = erly_symbols::Atom::known("dream@localhost");
             let domain = env.local_pid_domain();
             let live = LocalPid::bound(
-                erly_symbols::Pid::new(node.clone(), 70, 0, 0),
+                TEST_PROCESS
+                    .identity_domain
+                    .mint_pid(70, 0)
+                    .expect("live local pid"),
                 domain.clone(),
             );
             let dead = LocalPid::bound(
-                erly_symbols::Pid::new(node.clone(), 71, 0, 0),
+                TEST_PROCESS
+                    .identity_domain
+                    .mint_pid(71, 0)
+                    .expect("dead local pid"),
                 domain.clone(),
             );
 
@@ -994,7 +1003,10 @@ mod tests {
             assert_eq!(
                 env.whereis_pid(Atom::from_name("registered").unwrap()),
                 Some(LocalPid::bound(
-                    erly_symbols::Pid::new(node.clone(), 70, 0, 0),
+                    TEST_PROCESS
+                        .identity_domain
+                        .mint_pid(70, 0)
+                        .expect("registered local pid"),
                     domain,
                 ))
             );
@@ -1010,7 +1022,7 @@ mod tests {
 
             let port = root(
                 env,
-                RawTerm::port(dreamvm_term::Port::new(erly_symbols::Port::new(
+                RawTerm::port(dreamvm_term::Port::external(erly_symbols::Port::new(
                     node.clone(),
                     9,
                     0,
@@ -1020,7 +1032,7 @@ mod tests {
 
             let remote = root(
                 env,
-                RawTerm::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+                RawTerm::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
                     erly_symbols::Atom::known("remote@invalid"),
                     0,
                     0,
@@ -1037,13 +1049,18 @@ mod tests {
         assert_send_error_traits::<crate::env::SendError>();
 
         with_process_env(|env| {
-            let node = erly_symbols::Atom::known("dream@localhost");
             let live = LocalPid::bound(
-                erly_symbols::Pid::new(node.clone(), 70, 0, 0),
+                TEST_PROCESS
+                    .identity_domain
+                    .mint_pid(70, 0)
+                    .expect("live local pid"),
                 env.local_pid_domain(),
             );
             let dead = LocalPid::bound(
-                erly_symbols::Pid::new(node.clone(), 71, 0, 0),
+                TEST_PROCESS
+                    .identity_domain
+                    .mint_pid(71, 0)
+                    .expect("dead local pid"),
                 env.local_pid_domain(),
             );
             assert!(
@@ -1053,7 +1070,9 @@ mod tests {
             assert!(env.send(&dead, 42_i64).is_err());
 
             let foreign = LocalPid::bound(
-                erly_symbols::Pid::new(node, 70, 0, 0),
+                dreamvm_term::VmIdentityDomain::new()
+                    .mint_pid(70, 0)
+                    .expect("foreign local pid"),
                 dreamvm_bif_traits::LocalPidDomain::new(),
             );
             assert_ne!(foreign, live);

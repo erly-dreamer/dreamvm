@@ -26,21 +26,10 @@
 //! exit lifecycle and the `DistClient` pool; it walks these tables on local
 //! process exit and sends the resulting messages.
 
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
-
-/// Compare the VM-owned part of two local process identities.
-///
-/// A local pid can appear here under either the process table's internal node
-/// name or the node name exposed to distribution. The node and creation fields
-/// are encoding context for a local pid; `(id, serial)` is the stable process
-/// identity across that boundary. These tables are already scoped to one local
-/// VM and one peer connection, so ignoring the wire identity cannot conflate a
-/// remote process with a local one.
-fn same_local_pid(left: &ErlPid, right: &ErlPid) -> bool {
-    left.id() == right.id() && left.serial() == right.serial()
-}
 
 /// Build a link-death / spawn-link-reject exit control message, selecting the
 /// `DFLAG_EXIT_PAYLOAD` wire variant.
@@ -111,12 +100,12 @@ pub(crate) fn monitor_exit_signal(
 /// Stores `(local_pid, remote_pid)` pairs for every link established across
 /// this connection.  When a local process exits, the node walks this table to
 /// find the remote peers that linked to it and sends each a `DOP_EXIT`. Local
-/// pids are matched by `(id, serial)`: the same process may be recorded under
-/// its internal node name and later presented under its registered wire name.
+/// Local pids retain their VM provenance. Node/creation projection is deferred
+/// until a control message is built for the wire.
 #[derive(Debug, Default)]
 pub struct DistLinkTable {
     /// Each entry is `(local_pid, remote_pid)`.
-    links: Vec<(ErlPid, ErlPid)>,
+    links: Vec<(DreamPid, ErlPid)>,
 }
 
 impl DistLinkTable {
@@ -129,34 +118,33 @@ impl DistLinkTable {
     ///
     /// Idempotent: a duplicate `(local, remote)` pair is not stored twice
     /// (OTP keeps a single link per process pair).
-    pub fn insert(&mut self, local_pid: ErlPid, remote_pid: ErlPid) {
+    pub fn insert(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
         if !self
             .links
             .iter()
-            .any(|(local, remote)| same_local_pid(local, &local_pid) && remote == &remote_pid)
+            .any(|(local, remote)| local == &local_pid && remote == &remote_pid)
         {
             self.links.push((local_pid, remote_pid));
         }
     }
 
     /// Remove a link between a local and a remote process (e.g. on unlink).
-    pub fn remove(&mut self, local_pid: &ErlPid, remote_pid: &ErlPid) {
+    pub fn remove(&mut self, local_pid: &DreamPid, remote_pid: &ErlPid) {
         self.links
-            .retain(|(local, remote)| !(same_local_pid(local, local_pid) && remote == remote_pid));
+            .retain(|(local, remote)| !(local == local_pid && remote == remote_pid));
     }
 
     /// Remove every link entry for `local_pid` (used after the reverse
     /// `DOP_EXIT` flush when the local process has exited).
-    pub fn remove_local(&mut self, local_pid: &ErlPid) {
-        self.links
-            .retain(|(local, _)| !same_local_pid(local, local_pid));
+    pub fn remove_local(&mut self, local_pid: &DreamPid) {
+        self.links.retain(|(local, _)| local != local_pid);
     }
 
     /// Whether the table holds the given `(local, remote)` link.
-    pub fn contains(&self, local_pid: &ErlPid, remote_pid: &ErlPid) -> bool {
+    pub fn contains(&self, local_pid: &DreamPid, remote_pid: &ErlPid) -> bool {
         self.links
             .iter()
-            .any(|(local, remote)| same_local_pid(local, local_pid) && remote == remote_pid)
+            .any(|(local, remote)| local == local_pid && remote == remote_pid)
     }
 
     /// The `DOP_EXIT` messages to send when `local_pid` exits with `reason`.
@@ -171,14 +159,14 @@ impl DistLinkTable {
     /// `DOP_EXIT` (see the private `exit_signal` helper).
     pub fn links_to_notify(
         &self,
-        local_pid: &ErlPid,
+        local_pid: &DreamPid,
         reason: EtfTerm,
         exit_payload: bool,
     ) -> Vec<DistMessage> {
         self.links
             .iter()
-            .filter(|(local, _)| same_local_pid(local, local_pid))
-            .map(|(l, r)| exit_signal(exit_payload, l.clone(), r.clone(), reason.clone(), None))
+            .filter(|(local, _)| local == local_pid)
+            .map(|(l, r)| exit_signal(exit_payload, l.to_erly(), r.clone(), reason.clone(), None))
             .collect()
     }
 
@@ -194,7 +182,7 @@ impl DistLinkTable {
     /// the private `exit_signal` helper).
     pub fn take_exit(
         &mut self,
-        local_pid: &ErlPid,
+        local_pid: &DreamPid,
         remote_pid: &ErlPid,
         reason: EtfTerm,
         exit_payload: bool,
@@ -202,9 +190,15 @@ impl DistLinkTable {
         let index = self
             .links
             .iter()
-            .position(|(local, remote)| same_local_pid(local, local_pid) && remote == remote_pid)?;
+            .position(|(local, remote)| local == local_pid && remote == remote_pid)?;
         let (local, remote) = self.links.swap_remove(index);
-        Some(exit_signal(exit_payload, local, remote, reason, None))
+        Some(exit_signal(
+            exit_payload,
+            local.to_erly(),
+            remote,
+            reason,
+            None,
+        ))
     }
 
     /// The local-side exit notifications to deliver when this connection drops.
@@ -215,7 +209,7 @@ impl DistLinkTable {
     /// `noconnection` / `net_tick_timeout`. Returns `(local_pid, remote_pid)`
     /// pairs; the node coordinator turns each into a `Signal::Exit { from:
     /// remote, reason }` for the local pid.
-    pub fn links_on_nodedown(&self) -> Vec<(ErlPid, ErlPid)> {
+    pub fn links_on_nodedown(&self) -> Vec<(DreamPid, ErlPid)> {
         self.links.clone()
     }
 
@@ -235,8 +229,7 @@ impl DistLinkTable {
 /// Stores `(ref, local_pid, remote_watcher_pid)` for every monitor a remote
 /// process placed on a local process across this connection.  When the local
 /// process exits, the node walks this table and sends each remote watcher a
-/// `DOP_MONITOR_P_EXIT`. As with [`DistLinkTable`], local targets are matched
-/// by `(id, serial)` across internal and wire node identities.
+/// `DOP_MONITOR_P_EXIT`. Local targets retain their VM provenance.
 #[derive(Debug, Default)]
 pub struct DistMonitorTable {
     monitors: Vec<RemoteMonitorEntry>,
@@ -248,7 +241,7 @@ struct RemoteMonitorEntry {
     /// The process selected when MONITOR_P arrived. Name monitors start
     /// unresolved and are bound by the scheduler after its authoritative name
     /// lookup.
-    local_target: Option<ErlPid>,
+    local_target: Option<DreamPid>,
     /// The exact pid-or-name value from the wire. A target exit must echo this
     /// value in MONITOR_P_EXIT.
     wire_target: MonitorTarget,
@@ -262,11 +255,11 @@ impl DistMonitorTable {
     }
 
     /// Record a monitor placed by `watcher_pid` on `local_pid` under `ref_`.
-    pub fn insert(&mut self, ref_: ErlRef, local_pid: ErlPid, watcher_pid: ErlPid) {
+    pub fn insert(&mut self, ref_: ErlRef, local_pid: DreamPid, watcher_pid: ErlPid) {
         self.monitors.push(RemoteMonitorEntry {
             ref_,
             local_target: Some(local_pid.clone()),
-            wire_target: MonitorTarget::Pid(local_pid),
+            wire_target: MonitorTarget::Pid(local_pid.to_erly()),
             remote_watcher: watcher_pid,
         });
     }
@@ -285,7 +278,7 @@ impl DistMonitorTable {
 
     /// Bind an unresolved name monitor to the process selected when MONITOR_P
     /// was applied. Returns false when the ref was already demonitored.
-    pub fn bind_named(&mut self, ref_: &ErlRef, local_pid: ErlPid) -> bool {
+    pub fn bind_named(&mut self, ref_: &ErlRef, local_pid: DreamPid) -> bool {
         let Some(entry) = self.monitors.iter_mut().find(|entry| &entry.ref_ == ref_) else {
             return false;
         };
@@ -303,12 +296,12 @@ impl DistMonitorTable {
 
     /// Remove every monitor entry whose monitored process is `local_pid`
     /// (used after the reverse `DOP_MONITOR_P_EXIT` flush on local exit).
-    pub fn remove_local(&mut self, local_pid: &ErlPid) {
+    pub fn remove_local(&mut self, local_pid: &DreamPid) {
         self.monitors.retain(|entry| {
-            !entry
+            entry
                 .local_target
                 .as_ref()
-                .is_some_and(|target| same_local_pid(target, local_pid))
+                .is_none_or(|target| target != local_pid)
         });
     }
 
@@ -328,7 +321,7 @@ impl DistMonitorTable {
     /// `DFLAG_EXIT_PAYLOAD` (see the private `monitor_exit_signal` helper).
     pub fn monitors_to_notify(
         &self,
-        local_pid: &ErlPid,
+        local_pid: &DreamPid,
         reason: EtfTerm,
         exit_payload: bool,
     ) -> Vec<DistMessage> {
@@ -338,7 +331,7 @@ impl DistMonitorTable {
                 entry
                     .local_target
                     .as_ref()
-                    .is_some_and(|target| same_local_pid(target, local_pid))
+                    .is_some_and(|target| target == local_pid)
             })
             .map(|entry| {
                 monitor_exit_signal(
@@ -386,7 +379,7 @@ impl DistMonitorTable {
     /// connection is gone, but the watched local processes must still forget
     /// those watchers. Otherwise `process_info(Pid, monitored_by)` remains
     /// stale and a later local exit tries to notify a dead connection.
-    pub fn local_cleanup_on_nodedown(&self) -> Vec<(ErlPid, ErlRef)> {
+    pub fn local_cleanup_on_nodedown(&self) -> Vec<(DreamPid, ErlRef)> {
         self.monitors
             .iter()
             .filter_map(|entry| {
@@ -438,23 +431,23 @@ pub struct DistLocalMonitorTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistLocalMonitorRecipient {
     /// An ordinary BEAM process receives the `DOWN` signal.
-    Process(ErlPid),
+    Process(DreamPid),
     /// An off-VM channel alias receives completion under the monitor ref.
     ///
     /// The synthetic pid remains the wire watcher for `MONITOR_P` and
     /// `DEMONITOR_P`; it is not expected to have a local process-table slot.
     ChannelAlias {
         /// Synthetic pid placed in distribution monitor control messages.
-        wire_watcher: ErlPid,
+        wire_watcher: DreamPid,
     },
 }
 
 impl DistLocalMonitorRecipient {
     /// The pid placed in distribution monitor control messages.
-    pub fn wire_watcher(&self) -> &ErlPid {
+    pub fn wire_watcher(&self) -> ErlPid {
         match self {
-            Self::Process(watcher) => watcher,
-            Self::ChannelAlias { wire_watcher } => wire_watcher,
+            Self::Process(watcher) => watcher.to_erly(),
+            Self::ChannelAlias { wire_watcher } => wire_watcher.to_erly(),
         }
     }
 }
@@ -463,7 +456,7 @@ impl DistLocalMonitorRecipient {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistLocalMonitorEntry {
     /// Monitor reference echoed by `MONITOR_P_EXIT` and `DEMONITOR_P`.
-    pub ref_: ErlRef,
+    pub ref_: DreamRef,
     /// Local recipient selected when the monitor was established.
     pub recipient: DistLocalMonitorRecipient,
     /// The exact pid-or-name target used by MONITOR_P and DEMONITOR_P.
@@ -479,19 +472,29 @@ impl DistLocalMonitorTable {
     }
 
     /// Record that local `watcher_pid` monitors remote `target_pid` under `ref_`.
-    pub fn insert(&mut self, ref_: ErlRef, watcher_pid: ErlPid, target_pid: ErlPid) {
+    pub fn insert(&mut self, ref_: DreamRef, watcher_pid: DreamPid, target_pid: DreamPid) {
+        self.insert_target(ref_, watcher_pid, MonitorTarget::Pid(target_pid.to_erly()));
+    }
+
+    /// Record a process-owned monitor with its exact pid-or-name wire target.
+    pub fn insert_target(
+        &mut self,
+        ref_: DreamRef,
+        watcher_pid: DreamPid,
+        wire_target: MonitorTarget,
+    ) {
         self.insert_entry(LocalMonitorEntry {
             ref_,
             recipient: DistLocalMonitorRecipient::Process(watcher_pid),
-            wire_target: MonitorTarget::Pid(target_pid),
+            wire_target,
         });
     }
 
     /// Record a remote registered-name monitor without losing its wire target.
     pub fn insert_named(
         &mut self,
-        ref_: ErlRef,
-        watcher_pid: ErlPid,
+        ref_: DreamRef,
+        watcher_pid: DreamPid,
         watched_name: erly_symbols::Atom,
     ) {
         self.insert_entry(LocalMonitorEntry {
@@ -502,19 +505,29 @@ impl DistLocalMonitorTable {
     }
 
     /// Record a remote-pid monitor whose local completion is a channel alias.
-    pub fn insert_channel(&mut self, ref_: ErlRef, wire_watcher: ErlPid, target: ErlPid) {
+    pub fn insert_channel(&mut self, ref_: DreamRef, wire_watcher: DreamPid, target: DreamPid) {
+        self.insert_channel_target(ref_, wire_watcher, MonitorTarget::Pid(target.to_erly()));
+    }
+
+    /// Record a channel-owned monitor with its exact pid-or-name wire target.
+    pub fn insert_channel_target(
+        &mut self,
+        ref_: DreamRef,
+        wire_watcher: DreamPid,
+        wire_target: MonitorTarget,
+    ) {
         self.insert_entry(LocalMonitorEntry {
             ref_,
             recipient: DistLocalMonitorRecipient::ChannelAlias { wire_watcher },
-            wire_target: MonitorTarget::Pid(target),
+            wire_target,
         });
     }
 
     /// Record a remote-name monitor whose local completion is a channel alias.
     pub fn insert_channel_named(
         &mut self,
-        ref_: ErlRef,
-        wire_watcher: ErlPid,
+        ref_: DreamRef,
+        wire_watcher: DreamPid,
         watched_name: erly_symbols::Atom,
     ) {
         self.insert_entry(LocalMonitorEntry {
@@ -530,7 +543,7 @@ impl DistLocalMonitorTable {
     }
 
     /// Remove a monitor by reference (e.g. on local `demonitor/1`).
-    pub fn remove(&mut self, ref_: &ErlRef) {
+    pub fn remove(&mut self, ref_: &DreamRef) {
         let _ = self.remove_entry(ref_);
     }
 
@@ -538,23 +551,18 @@ impl DistLocalMonitorTable {
     ///
     /// Inbound `MONITOR_P_EXIT` uses the returned recipient to distinguish a
     /// process `DOWN` from an off-VM channel completion.
-    pub fn remove_entry(&mut self, ref_: &ErlRef) -> Option<DistLocalMonitorEntry> {
+    pub fn remove_entry(&mut self, ref_: &DreamRef) -> Option<DistLocalMonitorEntry> {
         let index = self.monitors.iter().position(|entry| &entry.ref_ == ref_)?;
         Some(self.monitors.remove(index))
     }
 
     /// Borrow the exact connection-owned monitor under `ref_`.
-    pub fn entry(&self, ref_: &ErlRef) -> Option<&DistLocalMonitorEntry> {
+    pub fn entry(&self, ref_: &DreamRef) -> Option<&DistLocalMonitorEntry> {
         self.monitors.iter().find(|entry| &entry.ref_ == ref_)
     }
 
-    /// Iterate the canonical references owned by this connection.
-    pub(crate) fn refs(&self) -> impl Iterator<Item = &ErlRef> {
-        self.monitors.iter().map(|entry| &entry.ref_)
-    }
-
     /// Retire a channel-owned monitor, leaving process monitors untouched.
-    pub fn remove_channel_entry(&mut self, ref_: &ErlRef) -> Option<DistLocalMonitorEntry> {
+    pub fn remove_channel_entry(&mut self, ref_: &DreamRef) -> Option<DistLocalMonitorEntry> {
         let index = self.monitors.iter().position(|entry| {
             &entry.ref_ == ref_
                 && matches!(
@@ -566,7 +574,7 @@ impl DistLocalMonitorTable {
     }
 
     /// Whether the table holds a monitor under `ref_`.
-    pub fn contains(&self, ref_: &ErlRef) -> bool {
+    pub fn contains(&self, ref_: &DreamRef) -> bool {
         self.monitors.iter().any(|entry| &entry.ref_ == ref_)
     }
 
@@ -575,7 +583,7 @@ impl DistLocalMonitorTable {
     /// One per process-owned monitor placed across this connection. Channel
     /// monitors are available through [`Self::entries_on_nodedown`] and must not
     /// be projected to their synthetic wire pid as process signals.
-    pub fn downs_on_nodedown(&self) -> Vec<(ErlPid, ErlRef, MonitorTarget)> {
+    pub fn downs_on_nodedown(&self) -> Vec<(DreamPid, DreamRef, MonitorTarget)> {
         self.monitors
             .iter()
             .filter_map(|entry| {
@@ -607,7 +615,7 @@ impl DistLocalMonitorTable {
     /// watcher exits: DREAM must send `DOP_DEMONITOR_P` to the remote peer for
     /// each outstanding monitor, so the peer can clean up the monitored process's
     /// `monitors_in` entry rather than holding a stale monitor forever.
-    pub fn drain_by_watcher(&mut self, watcher_pid: &ErlPid) -> Vec<(ErlRef, MonitorTarget)> {
+    pub fn drain_by_watcher(&mut self, watcher_pid: &DreamPid) -> Vec<(DreamRef, MonitorTarget)> {
         let mut drained = Vec::new();
         self.monitors.retain(|entry| {
             let matches_process = matches!(
@@ -638,6 +646,7 @@ impl DistLocalMonitorTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
     use erly_symbols::Atom as ErlAtom;
 
     fn pid(node: &str, num: u32) -> ErlPid {
@@ -648,10 +657,39 @@ mod tests {
         ErlRef::new("nonode@nohost".parse::<ErlAtom>().unwrap(), 0, &[n]).unwrap()
     }
 
+    fn external_pid(node: &str, num: u32) -> DreamPid {
+        DreamPid::external(pid(node, num))
+    }
+
+    fn local_ref(domain: &VmIdentityDomain, n: u32) -> DreamRef {
+        domain.mint_ref([n, 0, 0]).expect("valid local test ref")
+    }
+
+    fn local_pid(domain: &VmIdentityDomain, num: u32) -> DreamPid {
+        domain.mint_pid(num, 0).expect("valid local test pid")
+    }
+
+    fn distributed_domain(node: &str, creation: u32) -> VmIdentityDomain {
+        let domain = VmIdentityDomain::new();
+        let owner = domain
+            .begin_distribution_incarnation()
+            .expect("fresh test domain");
+        let mut reservation = NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse(node).expect("valid test node"),
+            creation,
+        )
+        .expect("unique test identity");
+        domain
+            .activate_distribution(&owner, &mut reservation)
+            .expect("activate test identity");
+        domain
+    }
+
     #[test]
     fn link_table_insert_is_idempotent() {
         let mut t = DistLinkTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let remote = pid("otp@host", 2);
         t.insert(local.clone(), remote.clone());
         t.insert(local.clone(), remote.clone());
@@ -662,28 +700,43 @@ mod tests {
     #[test]
     fn link_table_matches_internal_pid_through_its_wire_alias() {
         let mut table = DistLinkTable::new();
-        let internal = ErlPid::new("nonode@nohost".parse().unwrap(), 7, 3, 0);
-        let wire = ErlPid::new("dream@host".parse().unwrap(), 7, 3, 41);
+        let domain = distributed_domain("dream-link-alias@host", 41);
+        let internal = domain.mint_pid(7, 3).expect("valid local pid");
+        let wire = ErlPid::new("dream-link-alias@host".parse().unwrap(), 7, 3, 41);
+        let wire_local = domain
+            .classify_pid(wire, None)
+            .expect("exact-current wire alias is local");
         let remote = pid("otp@host", 2);
         table.insert(internal.clone(), remote.clone());
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        assert_eq!(table.links_to_notify(&wire, reason.clone(), false).len(), 1);
-        let recycled = ErlPid::new("dream@host".parse().unwrap(), 7, 4, 41);
+        assert_eq!(
+            table
+                .links_to_notify(&wire_local, reason.clone(), false)
+                .len(),
+            1
+        );
+        let recycled = domain
+            .classify_pid(
+                ErlPid::new("dream-link-alias@host".parse().unwrap(), 7, 4, 41),
+                None,
+            )
+            .expect("exact-current recycled pid retains local provenance");
         assert!(
             table.links_to_notify(&recycled, reason, false).is_empty(),
             "a recycled pid with a new serial is a different process"
         );
-        assert!(table.contains(&wire, &remote));
+        assert!(table.contains(&wire_local, &remote));
 
-        table.remove_local(&wire);
+        table.remove_local(&wire_local);
         assert!(table.is_empty());
     }
 
     #[test]
     fn link_table_remove() {
         let mut t = DistLinkTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let remote = pid("otp@host", 2);
         t.insert(local.clone(), remote.clone());
         t.remove(&local, &remote);
@@ -693,10 +746,11 @@ mod tests {
     #[test]
     fn link_table_remove_local_drops_all_entries_for_pid() {
         let mut t = DistLinkTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let r1 = pid("otp1@host", 2);
         let r2 = pid("otp2@host", 3);
-        let other = pid("dream@host", 9);
+        let other = local_pid(&domain, 9);
         t.insert(local.clone(), r1.clone());
         t.insert(local.clone(), r2);
         t.insert(other.clone(), r1.clone());
@@ -711,10 +765,11 @@ mod tests {
     #[test]
     fn monitor_table_remove_local_drops_all_entries_for_pid() {
         let mut t = DistMonitorTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let w1 = pid("otp1@host", 2);
         let w2 = pid("otp2@host", 3);
-        let other = pid("dream@host", 9);
+        let other = local_pid(&domain, 9);
         t.insert(mref(1), local.clone(), w1);
         t.insert(mref(2), local.clone(), w2);
         let keep = mref(3);
@@ -729,10 +784,11 @@ mod tests {
     #[test]
     fn link_table_notify_emits_dop_exit_per_peer() {
         let mut t = DistLinkTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let r1 = pid("otp1@host", 2);
         let r2 = pid("otp2@host", 3);
-        let other = pid("dream@host", 9);
+        let other = local_pid(&domain, 9);
         t.insert(local.clone(), r1.clone());
         t.insert(local.clone(), r2.clone());
         t.insert(other, r1.clone()); // unrelated local pid
@@ -743,7 +799,7 @@ mod tests {
         for m in &msgs {
             match m {
                 DistMessage::Exit { from, to, .. } => {
-                    assert_eq!(from, &local);
+                    assert_eq!(from, &local.to_erly());
                     assert!(to == &r1 || to == &r2);
                 }
                 other => panic!("expected DOP_EXIT; got {other:?}"),
@@ -754,7 +810,8 @@ mod tests {
     #[test]
     fn monitor_table_notify_emits_monitor_p_exit_per_watcher() {
         let mut t = DistMonitorTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let watcher = pid("otp@host", 2);
         let ref_ = mref(7);
         t.insert(ref_.clone(), local.clone(), watcher.clone());
@@ -766,7 +823,7 @@ mod tests {
             DistMessage::MonitorPExit {
                 from, to, ref_: r, ..
             } => {
-                assert!(matches!(from, MonitorTarget::Pid(p) if p == &local));
+                assert!(matches!(from, MonitorTarget::Pid(p) if p == &local.to_erly()));
                 assert_eq!(to, &watcher);
                 assert_eq!(r, &ref_);
             }
@@ -777,23 +834,31 @@ mod tests {
     #[test]
     fn monitor_table_matches_wire_pid_through_its_internal_identity() {
         let mut table = DistMonitorTable::new();
-        let internal = ErlPid::new("nonode@nohost".parse().unwrap(), 7, 3, 0);
-        let wire = ErlPid::new("dream@host".parse().unwrap(), 7, 3, 41);
+        let domain = distributed_domain("dream-monitor-alias@host", 41);
+        let internal = domain.mint_pid(7, 3).expect("valid local pid");
+        let wire = ErlPid::new("dream-monitor-alias@host".parse().unwrap(), 7, 3, 41);
+        let wire_local = domain
+            .classify_pid(wire, None)
+            .expect("exact-current wire alias is local");
         let watcher = pid("otp@host", 2);
         let ref_ = mref(7);
-        table.insert(ref_, wire, watcher);
+        table.insert(ref_, internal.clone(), watcher);
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        assert_eq!(table.monitors_to_notify(&internal, reason, false).len(), 1);
+        assert_eq!(
+            table.monitors_to_notify(&wire_local, reason, false).len(),
+            1
+        );
 
-        table.remove_local(&internal);
+        table.remove_local(&wire_local);
         assert!(table.is_empty());
     }
 
     #[test]
     fn name_monitor_binds_by_ref_and_echoes_the_wire_name() {
         let mut table = DistMonitorTable::new();
-        let target = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let target = local_pid(&domain, 1);
         let watcher = pid("otp@host", 2);
         let ref_ = mref(8);
         let name: ErlAtom = "worker".parse().unwrap();
@@ -822,7 +887,8 @@ mod tests {
     #[test]
     fn monitor_table_remove_by_ref() {
         let mut t = DistMonitorTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let watcher = pid("otp@host", 2);
         let ref_ = mref(7);
         t.insert(ref_.clone(), local, watcher);
@@ -834,8 +900,9 @@ mod tests {
     #[test]
     fn link_table_nodedown_returns_all_local_remote_pairs() {
         let mut t = DistLinkTable::new();
-        let l1 = pid("dream@host", 1);
-        let l2 = pid("dream@host", 2);
+        let domain = VmIdentityDomain::new();
+        let l1 = local_pid(&domain, 1);
+        let l2 = local_pid(&domain, 2);
         let remote = pid("otp@host", 9);
         t.insert(l1.clone(), remote.clone());
         t.insert(l2.clone(), remote.clone());
@@ -853,9 +920,10 @@ mod tests {
     #[test]
     fn local_monitor_table_records_outbound_direction() {
         let mut t = DistLocalMonitorTable::new();
-        let watcher = pid("dream@host", 1); // local watcher
-        let target = pid("otp@host", 9); // remote target
-        let ref_ = mref(5);
+        let domain = VmIdentityDomain::new();
+        let watcher = local_pid(&domain, 1);
+        let target = external_pid("otp@host", 9);
+        let ref_ = local_ref(&domain, 5);
         t.insert(ref_.clone(), watcher.clone(), target.clone());
         assert!(t.contains(&ref_));
         assert_eq!(t.len(), 1);
@@ -864,7 +932,7 @@ mod tests {
         assert_eq!(downs.len(), 1);
         assert_eq!(
             downs[0],
-            (watcher, ref_.clone(), MonitorTarget::Pid(target))
+            (watcher, ref_.clone(), MonitorTarget::Pid(target.to_erly()))
         );
 
         t.remove(&ref_);
@@ -874,8 +942,9 @@ mod tests {
     #[test]
     fn local_name_monitor_keeps_name_for_nodedown() {
         let mut table = DistLocalMonitorTable::new();
-        let watcher = pid("dream@host", 1);
-        let ref_ = mref(9);
+        let domain = VmIdentityDomain::new();
+        let watcher = local_pid(&domain, 1);
+        let ref_ = local_ref(&domain, 9);
         let name: ErlAtom = "worker".parse().unwrap();
         table.insert_named(ref_.clone(), watcher.clone(), name.clone());
         assert_eq!(
@@ -887,10 +956,11 @@ mod tests {
     #[test]
     fn channel_monitor_retains_recipient_and_exact_wire_target() {
         let mut table = DistLocalMonitorTable::new();
-        let watcher = pid("dream@host", 77);
-        let target = pid("otp@host", 9);
-        let pid_ref = mref(10);
-        let name_ref = mref(11);
+        let domain = VmIdentityDomain::new();
+        let watcher = local_pid(&domain, 77);
+        let target = external_pid("otp@host", 9);
+        let pid_ref = local_ref(&domain, 10);
+        let name_ref = local_ref(&domain, 11);
         let name: ErlAtom = "worker".parse().unwrap();
 
         table.insert_channel(pid_ref.clone(), watcher.clone(), target.clone());
@@ -904,7 +974,7 @@ mod tests {
                     recipient: DistLocalMonitorRecipient::ChannelAlias {
                         wire_watcher: watcher.clone(),
                     },
-                    wire_target: MonitorTarget::Pid(target),
+                    wire_target: MonitorTarget::Pid(target.to_erly()),
                 },
                 DistLocalMonitorEntry {
                     ref_: name_ref.clone(),
@@ -934,12 +1004,13 @@ mod tests {
     #[test]
     fn inserting_the_same_ref_replaces_its_connection_identity() {
         let mut table = DistLocalMonitorTable::new();
-        let ref_ = mref(12);
-        let process = pid("dream@host", 1);
-        let channel = pid("dream@host", 99);
+        let domain = VmIdentityDomain::new();
+        let ref_ = local_ref(&domain, 12);
+        let process = local_pid(&domain, 1);
+        let channel = local_pid(&domain, 99);
 
-        table.insert(ref_.clone(), process, pid("otp@host", 1));
-        table.insert_channel(ref_.clone(), channel.clone(), pid("otp@host", 2));
+        table.insert(ref_.clone(), process, external_pid("otp@host", 1));
+        table.insert_channel(ref_.clone(), channel.clone(), external_pid("otp@host", 2));
 
         assert_eq!(table.len(), 1);
         assert_eq!(
@@ -953,18 +1024,19 @@ mod tests {
     #[test]
     fn channel_only_removal_cannot_retire_a_process_monitor() {
         let mut table = DistLocalMonitorTable::new();
-        let process_ref = mref(13);
-        let channel_ref = mref(14);
+        let domain = VmIdentityDomain::new();
+        let process_ref = local_ref(&domain, 13);
+        let channel_ref = local_ref(&domain, 14);
         table.insert(
             process_ref.clone(),
-            pid("dream@host", 1),
-            pid("otp@host", 1),
+            local_pid(&domain, 1),
+            external_pid("otp@host", 1),
         );
-        let wire_watcher = pid("dream@host", 99);
+        let wire_watcher = local_pid(&domain, 99);
         table.insert_channel(
             channel_ref.clone(),
             wire_watcher.clone(),
-            pid("otp@host", 2),
+            external_pid("otp@host", 2),
         );
 
         assert_eq!(table.remove_channel_entry(&process_ref), None);
@@ -990,13 +1062,14 @@ mod tests {
     #[test]
     fn drain_by_watcher_removes_matching_entries_and_leaves_others() {
         let mut t = DistLocalMonitorTable::new();
-        let watcher1 = pid("dream@host", 1);
-        let watcher2 = pid("dream@host", 2);
-        let target1 = pid("otp@host", 9);
-        let target2 = pid("otp@host", 10);
-        let ref1 = mref(1);
-        let ref2 = mref(2);
-        let ref3 = mref(3);
+        let domain = VmIdentityDomain::new();
+        let watcher1 = local_pid(&domain, 1);
+        let watcher2 = local_pid(&domain, 2);
+        let target1 = external_pid("otp@host", 9);
+        let target2 = external_pid("otp@host", 10);
+        let ref1 = local_ref(&domain, 1);
+        let ref2 = local_ref(&domain, 2);
+        let ref3 = local_ref(&domain, 3);
 
         t.insert(ref1.clone(), watcher1.clone(), target1.clone());
         t.insert(ref2.clone(), watcher1.clone(), target2.clone());
@@ -1008,12 +1081,12 @@ mod tests {
         assert!(
             drained
                 .iter()
-                .any(|(r, t)| r == &ref1 && t == &MonitorTarget::Pid(target1.clone()))
+                .any(|(r, t)| r == &ref1 && t == &MonitorTarget::Pid(target1.to_erly()))
         );
         assert!(
             drained
                 .iter()
-                .any(|(r, t)| r == &ref2 && t == &MonitorTarget::Pid(target2.clone()))
+                .any(|(r, t)| r == &ref2 && t == &MonitorTarget::Pid(target2.to_erly()))
         );
 
         // watcher2's entry must survive.
@@ -1027,8 +1100,9 @@ mod tests {
     #[test]
     fn drain_by_watcher_preserves_a_registered_name_wire_target() {
         let mut table = DistLocalMonitorTable::new();
-        let watcher = pid("dream@host", 1);
-        let ref_ = mref(1);
+        let domain = VmIdentityDomain::new();
+        let watcher = local_pid(&domain, 1);
+        let ref_ = local_ref(&domain, 1);
         let name: ErlAtom = "worker".parse().unwrap();
 
         table.insert_named(ref_.clone(), watcher.clone(), name.clone());
@@ -1045,10 +1119,11 @@ mod tests {
     #[test]
     fn drain_by_watcher_noop_for_unknown_watcher() {
         let mut t = DistLocalMonitorTable::new();
-        let watcher = pid("dream@host", 1);
-        let no_match = pid("dream@host", 99);
-        let ref_ = mref(5);
-        t.insert(ref_.clone(), watcher, pid("otp@host", 2));
+        let domain = VmIdentityDomain::new();
+        let watcher = local_pid(&domain, 1);
+        let no_match = local_pid(&domain, 99);
+        let ref_ = local_ref(&domain, 5);
+        t.insert(ref_.clone(), watcher, external_pid("otp@host", 2));
 
         let drained = t.drain_by_watcher(&no_match);
         assert!(drained.is_empty(), "no entries for an unknown watcher");
@@ -1060,9 +1135,10 @@ mod tests {
     #[test]
     fn drain_by_watcher_entries_absent_from_nodedown() {
         let mut t = DistLocalMonitorTable::new();
-        let watcher = pid("dream@host", 1);
-        let target = pid("otp@host", 9);
-        let ref_ = mref(42);
+        let domain = VmIdentityDomain::new();
+        let watcher = local_pid(&domain, 1);
+        let target = external_pid("otp@host", 9);
+        let ref_ = local_ref(&domain, 42);
         t.insert(ref_.clone(), watcher.clone(), target);
 
         t.drain_by_watcher(&watcher);
@@ -1135,7 +1211,8 @@ mod tests {
     #[test]
     fn links_to_notify_honours_exit_payload_flag() {
         let mut t = DistLinkTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let remote = pid("otp@host", 2);
         t.insert(local.clone(), remote);
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"boom").unwrap());
@@ -1154,7 +1231,8 @@ mod tests {
     /// from the flag.
     #[test]
     fn take_exit_honours_exit_payload_flag() {
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let remote = pid("otp@host", 2);
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap());
 
@@ -1178,7 +1256,8 @@ mod tests {
     #[test]
     fn monitors_to_notify_honours_exit_payload_flag() {
         let mut t = DistMonitorTable::new();
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let watcher = pid("otp@host", 2);
         t.insert(mref(7), local.clone(), watcher);
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
@@ -1198,7 +1277,8 @@ mod tests {
     /// from the flag.
     #[test]
     fn take_down_honours_exit_payload_flag() {
-        let local = pid("dream@host", 1);
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
         let watcher = pid("otp@host", 2);
         let ref_ = mref(7);
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap());

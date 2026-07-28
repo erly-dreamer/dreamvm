@@ -361,14 +361,8 @@ fn send_filename_warning(env: &mut dyn EnvOps, raw_name: &[u8]) {
         .unwrap_or(0);
     let error_logger = Term::map_from_pairs(vec![(atom("tag"), atom("warning_msg"))]);
     let metadata = Term::map_from_pairs(vec![
-        (
-            atom("pid"),
-            Term::from(dreamvm_term::Pid::new(env.self_pid())),
-        ),
-        (
-            atom("gl"),
-            Term::from(dreamvm_term::Pid::new(env.group_leader())),
-        ),
+        (atom("pid"), Term::from(env.self_pid())),
+        (atom("gl"), Term::from(env.group_leader())),
         (atom("time"), Term::int(time_us)),
         (atom("error_logger"), error_logger),
     ]);

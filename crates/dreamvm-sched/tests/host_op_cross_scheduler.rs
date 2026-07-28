@@ -16,8 +16,15 @@ use dreamvm_node_substrate::{
 };
 use dreamvm_process::{MsgToken, SeqTraceToken, SpawnOpts, signal_queue::Signal};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
+
+type LocalPidKey = (u32, u32);
+
+fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> LocalPidKey {
+    pid.local_parts(domain)
+        .expect("the placement directory only tracks pids owned by this VM")
+}
 
 const SENDER_SCHED: usize = 0;
 const RECEIVER_SCHED: usize = 1;
@@ -59,7 +66,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex)
     )
 }
 
-fn spawn_parked(scheduler: &mut Scheduler, suffix: &str) -> ErlPid {
+fn spawn_parked(scheduler: &mut Scheduler, suffix: &str) -> DreamPid {
     let (module, function) = recv_loop_module(scheduler.atom_table(), suffix);
     let pid = scheduler.spawn(
         module,
@@ -77,10 +84,11 @@ fn spawn_parked(scheduler: &mut Scheduler, suffix: &str) -> ErlPid {
     pid
 }
 
-fn pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+fn pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         2,
@@ -88,22 +96,22 @@ fn pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
             *resolver_placement
                 .lock()
                 .expect("placement map poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&SENDER_SCHED)
         }),
     );
     let mut schedulers = set.into_schedulers();
 
     let sender = spawn_parked(&mut schedulers[SENDER_SCHED], "sender");
-    placement
-        .lock()
-        .expect("placement map poisoned")
-        .insert(sender.clone(), SENDER_SCHED);
+    placement.lock().expect("placement map poisoned").insert(
+        local_pid_key(&sender, schedulers[SENDER_SCHED].vm_identity_domain()),
+        SENDER_SCHED,
+    );
     let receiver = spawn_parked(&mut schedulers[RECEIVER_SCHED], "receiver");
-    placement
-        .lock()
-        .expect("placement map poisoned")
-        .insert(receiver.clone(), RECEIVER_SCHED);
+    placement.lock().expect("placement map poisoned").insert(
+        local_pid_key(&receiver, schedulers[RECEIVER_SCHED].vm_identity_domain()),
+        RECEIVER_SCHED,
+    );
 
     assert!(
         schedulers[SENDER_SCHED]
@@ -120,10 +128,11 @@ fn pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
     (schedulers, sender, receiver)
 }
 
-fn pinned_trio() -> (Vec<Scheduler>, ErlPid, ErlPid, ErlPid) {
-    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+fn pinned_trio() -> (Vec<Scheduler>, DreamPid, DreamPid, DreamPid) {
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         3,
@@ -131,7 +140,7 @@ fn pinned_trio() -> (Vec<Scheduler>, ErlPid, ErlPid, ErlPid) {
             *resolver_placement
                 .lock()
                 .expect("placement map poisoned")
-                .get(pid)
+                .get(&local_pid_key(pid, &identity_domain))
                 .unwrap_or(&SENDER_SCHED)
         }),
     );
@@ -140,9 +149,18 @@ fn pinned_trio() -> (Vec<Scheduler>, ErlPid, ErlPid, ErlPid) {
     let second = spawn_parked(&mut schedulers[RECEIVER_SCHED], "chain_second");
     let third = spawn_parked(&mut schedulers[THIRD_SCHED], "chain_third");
     let mut placement = placement.lock().expect("placement map poisoned");
-    placement.insert(first.clone(), SENDER_SCHED);
-    placement.insert(second.clone(), RECEIVER_SCHED);
-    placement.insert(third.clone(), THIRD_SCHED);
+    placement.insert(
+        local_pid_key(&first, schedulers[SENDER_SCHED].vm_identity_domain()),
+        SENDER_SCHED,
+    );
+    placement.insert(
+        local_pid_key(&second, schedulers[RECEIVER_SCHED].vm_identity_domain()),
+        RECEIVER_SCHED,
+    );
+    placement.insert(
+        local_pid_key(&third, schedulers[THIRD_SCHED].vm_identity_domain()),
+        THIRD_SCHED,
+    );
     drop(placement);
     (schedulers, first, second, third)
 }
@@ -168,7 +186,7 @@ fn owned(term: &Term) -> OffHeapTerm {
     OffHeapTerm::detach(term)
 }
 
-fn delivered_messages(scheduler: &mut Scheduler, receiver: &ErlPid) -> Vec<Term> {
+fn delivered_messages(scheduler: &mut Scheduler, receiver: &DreamPid) -> Vec<Term> {
     scheduler.process_table_mut().ingest(receiver);
     scheduler
         .process_table()
@@ -247,14 +265,23 @@ fn host_exit_reaches_a_sibling_owned_process() {
 
 #[test]
 fn host_exit_to_remote_pid_queues_exit2() {
-    let mut scheduler = Scheduler::with_node(
-        AtomTable::default(),
-        BifTable::new(),
-        Some("sender@127.0.0.1"),
-    );
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let token = scheduler
+        .vm_identity_domain()
+        .begin_distribution_incarnation()
+        .expect("reserve distribution incarnation");
+    let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+        erly_symbols::NodeName::parse("sender@127.0.0.1").expect("valid node name"),
+        0,
+    )
+    .expect("reserve wire identity");
+    scheduler
+        .vm_identity_domain()
+        .activate_distribution(&token, &mut reservation)
+        .expect("activate distribution");
     let sender = spawn_parked(&mut scheduler, "remote_exit_sender");
     let remote_node = Atom::from_utf8(b"peer@127.0.0.1").expect("valid node atom");
-    let remote = ErlPid::new(remote_node, 17, 0, 1);
+    let remote = DreamPid::external(ErlPid::new(remote_node, 17, 0, 1));
     let reason = Term::tuple2(Term::atom(Atom::known("shutdown")), Term::int(7));
     let (ack, rx) = ProcessEffectAck::channel();
 
@@ -542,7 +569,7 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
             reason: dreamvm_process::ExitReason::Abnormal(reason),
             link_exit: true,
             ..
-        }) if from.inner() == &target && *reason == Term::atom(Atom::known("noproc"))
+        }) if from == &target && *reason == Term::atom(Atom::known("noproc"))
     ));
 }
 
@@ -594,11 +621,21 @@ fn abandoned_deferred_prepare_preserves_a_preexisting_sibling_link() {
 #[test]
 fn deferred_remote_link_publishes_only_when_committed() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let token = scheduler
+        .vm_identity_domain()
+        .begin_distribution_incarnation()
+        .expect("reserve distribution incarnation");
+    let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+        erly_symbols::NodeName::parse("embedded@host").expect("valid node name"),
+        0,
+    )
+    .expect("reserve wire identity");
     scheduler
-        .process_table_mut()
-        .set_wire_node_alias(Atom::known("embedded@host"));
+        .vm_identity_domain()
+        .activate_distribution(&token, &mut reservation)
+        .expect("activate distribution");
     let source = spawn_parked(&mut scheduler, "remote_link_source");
-    let remote = ErlPid::new(Atom::known("peer@host"), 42, 0, 1);
+    let remote = DreamPid::external(ErlPid::new(Atom::known("peer@host"), 42, 0, 1));
     let (ack, rx) = ProcessEffectAck::channel();
 
     queue_and_drain(

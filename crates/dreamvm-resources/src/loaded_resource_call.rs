@@ -2,7 +2,7 @@
 //!
 //! The state here is workspace-internal plumbing. A linked Rustler call
 //! needs the immutable resource registrations committed with its exact module
-//! generation plus the VM's local-node identity. Future resource allocation
+//! generation plus the VM's exact identity domain. Future resource allocation
 //! and codecs can consult that capability without teaching the public BIF
 //! environment about code-server ownership.
 //!
@@ -24,7 +24,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use erly_symbols::Atom;
+use dreamvm_term::{Ref, VmIdentityDomain, VmIdentityError};
 
 use crate::{NativeResourceSet, NativeResourceTypeLease};
 
@@ -35,17 +35,19 @@ thread_local! {
 
 /// Immutable resource authority installed for one linked native call.
 ///
-/// The module and set identify one committed code generation. `local_node` is
-/// cloned from the same VM's process table before the native body receives its
-/// mutable environment.
+/// The module and set identify one committed code generation. The identity
+/// domain is cloned from the same VM's process table before the native body
+/// receives its mutable environment. Retaining the domain, rather than only
+/// its current wire atom, preserves exact same-VM minting authority across
+/// distribution identity transitions.
 /// Rustler compatibility capability; DREAM-native code should pass its
 /// resource or owner capability explicitly.
 #[doc(hidden)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LoadedResourceCallCapability {
     module: &'static str,
     resources: Arc<NativeResourceSet>,
-    local_node: Atom,
+    identity_domain: VmIdentityDomain,
     callback_allocation_gate: Option<NativeResourceTypeLease>,
 }
 
@@ -55,11 +57,15 @@ impl LoadedResourceCallCapability {
     ///
     /// Compatibility-only constructor. Only interpreter dispatch should call
     /// it; DREAM-native code should pass resource capabilities explicitly.
-    pub fn new(module: &'static str, resources: Arc<NativeResourceSet>, local_node: Atom) -> Self {
+    pub fn new(
+        module: &'static str,
+        resources: Arc<NativeResourceSet>,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
         Self {
             module,
             resources,
-            local_node,
+            identity_domain,
             callback_allocation_gate: None,
         }
     }
@@ -70,14 +76,14 @@ impl LoadedResourceCallCapability {
     pub fn for_resource_callback(
         module: &'static str,
         resources: Arc<NativeResourceSet>,
-        local_node: Atom,
+        identity_domain: VmIdentityDomain,
         allocation_gate: NativeResourceTypeLease,
     ) -> Self {
         debug_assert!(Arc::ptr_eq(allocation_gate.resource_set(), &resources));
         Self {
             module,
             resources,
-            local_node,
+            identity_domain,
             callback_allocation_gate: Some(allocation_gate),
         }
     }
@@ -92,15 +98,30 @@ impl LoadedResourceCallCapability {
         &self.resources
     }
 
-    /// Local-node identity owned by the call's VM.
-    pub fn local_node(&self) -> &Atom {
-        &self.local_node
+    /// Mint one resource magic reference owned by this exact VM.
+    ///
+    /// The compatibility shim supplies the encoded magic-reference words, but
+    /// cannot reconstruct VM ownership from a wire node name.
+    #[doc(hidden)]
+    pub fn mint_magic_ref(&self, words: [u32; 3]) -> Result<Ref, VmIdentityError> {
+        self.identity_domain.mint_magic_ref(words)
     }
 
     /// Exact destructor generation that must admit each callback allocation.
     #[doc(hidden)]
     pub fn callback_allocation_gate(&self) -> Option<&NativeResourceTypeLease> {
         self.callback_allocation_gate.as_ref()
+    }
+}
+
+impl std::fmt::Debug for LoadedResourceCallCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedResourceCallCapability")
+            .field("module", &self.module)
+            .field("resources", &self.resources)
+            .field("wire_identity", &self.identity_domain.wire_identity())
+            .field("callback_allocation_gate", &self.callback_allocation_gate)
+            .finish()
     }
 }
 
@@ -191,19 +212,27 @@ mod tests {
         Arc::new(transaction.finish().bind_to_domain(domain, module))
     }
 
-    fn atom(name: &str) -> Atom {
-        Atom::from_utf8(name.as_bytes()).expect("test atom")
-    }
-
     fn capability(
         module: &'static str,
         resources: &Arc<NativeResourceSet>,
     ) -> LoadedResourceCallCapability {
-        LoadedResourceCallCapability::new(
-            module,
-            Arc::clone(resources),
-            atom(&format!("{module}@host")),
-        )
+        LoadedResourceCallCapability::new(module, Arc::clone(resources), VmIdentityDomain::new())
+    }
+
+    #[test]
+    fn magic_reference_minting_retains_exact_vm_authority() {
+        let resources = committed_set("mint", "mint-resource");
+        let identity_domain = VmIdentityDomain::new();
+        let foreign_domain = VmIdentityDomain::new();
+        let capability =
+            LoadedResourceCallCapability::new("mint", resources, identity_domain.clone());
+
+        let reference = capability
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(91))
+            .expect("active VM domain mints a resource reference");
+
+        assert!(reference.local_parts(&identity_domain).is_some());
+        assert!(reference.local_parts(&foreign_domain).is_none());
     }
 
     #[test]

@@ -7,14 +7,12 @@ use dreamvm_code_server::{
     CodePath, CodeServer, LoadedFilename, StageModuleError, StagedModuleToken,
 };
 use dreamvm_error::{Exception, OffHeapException};
-use dreamvm_interp::{
-    AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest,
-};
+use dreamvm_interp::{AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest};
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::TrapFuture;
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use erly_symbols::Atom;
 
 use crate::run_loop::helpers::SchedAtomLowerer;
 use dreamvm_process::{ExitReason, SpawnOpts};
@@ -39,7 +37,7 @@ fn code_reply(outcome: Result<Term, Exception>, reductions: u32) -> CodeServiceR
 
 struct QueuedOperation {
     id: OperationId,
-    caller: ErlPid,
+    caller: DreamPid,
     origin: SchedulerId,
     operation: CodeServiceOperation,
     reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
@@ -48,7 +46,7 @@ struct QueuedOperation {
 
 struct ActiveClaim {
     id: OperationId,
-    caller: ErlPid,
+    caller: DreamPid,
     owner: SchedulerId,
     owner_notify: Arc<tokio::sync::Notify>,
     cancelled: bool,
@@ -72,7 +70,7 @@ impl CodeOperationQueue {
 
     fn push(
         &mut self,
-        caller: ErlPid,
+        caller: DreamPid,
         origin: SchedulerId,
         operation: CodeServiceOperation,
         reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
@@ -101,7 +99,11 @@ impl CodeOperationQueue {
         if self.active.is_some() {
             return None;
         }
-        while self.waiting.front().is_some_and(|operation| operation.reply.is_closed()) {
+        while self
+            .waiting
+            .front()
+            .is_some_and(|operation| operation.reply.is_closed())
+        {
             self.waiting.pop_front();
         }
         let operation = self.waiting.front()?;
@@ -127,9 +129,9 @@ impl CodeOperationQueue {
     }
 
     fn is_cancelled(&self, owner: SchedulerId, id: OperationId) -> bool {
-        self.active.as_ref().is_none_or(|active| {
-            active.owner != owner || active.id != id || active.cancelled
-        })
+        self.active
+            .as_ref()
+            .is_none_or(|active| active.owner != owner || active.id != id || active.cancelled)
     }
 
     fn complete(&mut self, owner: SchedulerId, id: OperationId) {
@@ -142,7 +144,7 @@ impl CodeOperationQueue {
         }
     }
 
-    pub(crate) fn cancel_caller(&mut self, caller: &ErlPid) {
+    pub(crate) fn cancel_caller(&mut self, caller: &DreamPid) {
         self.waiting.retain(|queued| &queued.caller != caller);
         if let Some(active) = self.active.as_mut()
             && &active.caller == caller
@@ -151,7 +153,6 @@ impl CodeOperationQueue {
             active.owner_notify.notify_one();
         }
     }
-
 }
 
 impl Default for CodeOperationQueue {
@@ -185,7 +186,7 @@ impl SchedulerCodeService {
 }
 
 impl CodeService for SchedulerCodeService {
-    fn submit(&self, caller: ErlPid, operation: CodeServiceOperation) -> TrapFuture {
+    fn submit(&self, caller: DreamPid, operation: CodeServiceOperation) -> TrapFuture {
         let (reply, receive) = tokio::sync::oneshot::channel();
         {
             let mut queue = self.queue.lock().unwrap();
@@ -208,15 +209,11 @@ impl CodeService for SchedulerCodeService {
             // its synchronous drive loop indefinitely, so that would strand a
             // completed code operation. Inspect the channel directly instead.
             let mut receive = receive;
-            let received = std::future::poll_fn(move |_cx| {
-                match receive.try_recv() {
-                    Ok(reply) => std::task::Poll::Ready(Some(reply)),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        std::task::Poll::Pending
-                    }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        std::task::Poll::Ready(None)
-                    }
+            let received = std::future::poll_fn(move |_cx| match receive.try_recv() {
+                Ok(reply) => std::task::Poll::Ready(Some(reply)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => std::task::Poll::Pending,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    std::task::Poll::Ready(None)
                 }
             })
             .await;
@@ -284,7 +281,7 @@ struct ActiveOperation {
 enum ActivePhase {
     Preparing,
     Hook {
-        runner: ErlPid,
+        runner: dreamvm_term::Pid,
         token: StagedModuleToken,
         candidate: Arc<DreamModule>,
         continuation: HookContinuation,
@@ -293,7 +290,10 @@ enum ActivePhase {
 }
 
 enum HookContinuation {
-    Single { success: Term, failure: Term },
+    Single {
+        success: Term,
+        failure: Term,
+    },
     EnsureMany {
         module: Atom,
         remaining: VecDeque<PreparedCandidate>,
@@ -314,7 +314,9 @@ fn charlist(value: &str) -> Term {
         .as_bytes()
         .iter()
         .rev()
-        .fold(Term::nil(), |tail, byte| Term::cons(Term::int(*byte as i64), tail))
+        .fold(Term::nil(), |tail, byte| {
+            Term::cons(Term::int(*byte as i64), tail)
+        })
 }
 
 fn code_error(reason: &str) -> Term {
@@ -326,9 +328,12 @@ fn code_service_exception(reason: &str) -> Exception {
 }
 
 fn error_list(errors: Vec<(Atom, &'static str)>) -> Term {
-    let list = errors.into_iter().rev().fold(Term::nil(), |tail, (module, reason)| {
-        Term::cons(tuple(vec![Term::atom(module), atom(reason)]), tail)
-    });
+    let list = errors
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, (module, reason)| {
+            Term::cons(tuple(vec![Term::atom(module), atom(reason)]), tail)
+        });
     tuple(vec![atom("error"), list])
 }
 
@@ -481,11 +486,7 @@ fn prepare_query(
                         continue;
                     };
                     if covered.insert(name.to_owned()) {
-                        entries.push((
-                            name.to_owned(),
-                            charlist(&file.to_string_lossy()),
-                            false,
-                        ));
+                        entries.push((name.to_owned(), charlist(&file.to_string_lossy()), false));
                     }
                 }
             }
@@ -499,7 +500,10 @@ fn prepare_query(
                     tail,
                 )
             });
-            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), reductions)))
+            Some(PreparedCodeOperation::Reply(code_reply(
+                Ok(result),
+                reductions,
+            )))
         }
         CodeServiceOperation::ModuleStatus(request) => {
             let records = status_records(&code_server.lock().unwrap());
@@ -510,13 +514,12 @@ fn prepare_query(
             };
             let result = match request {
                 ModuleStatusRequest::One(module) => status(&module, &mut reductions),
-                ModuleStatusRequest::Many(modules) => modules
-                    .into_iter()
-                    .rev()
-                    .fold(Term::nil(), |tail, module| {
+                ModuleStatusRequest::Many(modules) => {
+                    modules.into_iter().rev().fold(Term::nil(), |tail, module| {
                         let value = status(&module, &mut reductions);
                         Term::cons(tuple(vec![Term::atom(module), value]), tail)
-                    }),
+                    })
+                }
                 ModuleStatusRequest::All => records
                     .keys()
                     .cloned()
@@ -528,7 +531,10 @@ fn prepare_query(
                         Term::cons(tuple(vec![Term::atom(module), value]), tail)
                     }),
             };
-            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), reductions)))
+            Some(PreparedCodeOperation::Reply(code_reply(
+                Ok(result),
+                reductions,
+            )))
         }
         CodeServiceOperation::ModifiedModules => {
             let records = status_records(&code_server.lock().unwrap());
@@ -547,7 +553,10 @@ fn prepare_query(
                 .fold(Term::nil(), |tail, record| {
                     Term::cons(Term::atom(record.module.clone()), tail)
                 });
-            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), reductions)))
+            Some(PreparedCodeOperation::Reply(code_reply(
+                Ok(result),
+                reductions,
+            )))
         }
         CodeServiceOperation::StickDir { path, stick } => {
             let entries = match std::fs::read_dir(path) {
@@ -806,9 +815,9 @@ impl Scheduler {
         Vec<&'static dreamvm_nif::imports::BeamImportRegistration>,
         dreamvm_nif::imports::StrictImportViolation,
     > {
-        self.env
-            .native_imports
-            .check_module_reload(module.name.atom().as_str(), |_, function, arity| {
+        self.env.native_imports.check_module_reload(
+            module.name.atom().as_str(),
+            |_, function, arity| {
                 if module
                     .metadata
                     .exports
@@ -821,7 +830,8 @@ impl Scheduler {
                 } else {
                     dreamvm_nif::imports::ImportTargetStatus::MissingExport
                 }
-            })
+            },
+        )
     }
 
     pub(super) fn drive_code_operations(&mut self) {
@@ -917,10 +927,9 @@ impl Scheduler {
             }
             match prepared.result {
                 Ok(operation) => self.apply_prepared_code_operation(operation),
-                Err(error) => self.finish_code_operation(code_reply(
-                    Err(code_service_exception(&error)),
-                    0,
-                )),
+                Err(error) => {
+                    self.finish_code_operation(code_reply(Err(code_service_exception(&error)), 0))
+                }
             }
         }
     }
@@ -969,7 +978,12 @@ impl Scheduler {
     ) {
         let module_term = Term::atom(prepared.module.clone());
         if matches!(kind, SingleLoadKind::Ensure)
-            && self.env.code_server.lock().unwrap().is_loaded(&prepared.module)
+            && self
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .is_loaded(&prepared.module)
         {
             self.finish_code_operation(code_reply(
                 Ok(tuple(vec![atom("module"), module_term])),
@@ -984,10 +998,7 @@ impl Scheduler {
             .unwrap()
             .is_sticky(&prepared.module)
         {
-            self.finish_code_operation(code_reply(
-                Ok(code_error("sticky_directory")),
-                reductions,
-            ));
+            self.finish_code_operation(code_reply(Ok(code_error("sticky_directory")), reductions));
             return;
         }
         if let Err(error) = self.check_code_candidate(&prepared.candidate) {
@@ -1120,11 +1131,7 @@ impl Scheduler {
                 candidate.info,
                 Some(candidate.source),
             ) {
-                Ok(token) => staged.push((
-                    token,
-                    candidate.module,
-                    candidate.candidate,
-                )),
+                Ok(token) => staged.push((token, candidate.module, candidate.candidate)),
                 Err(StageModuleError::NotPurged { .. }) => {
                     errors.push((module, "not_purged"));
                 }
@@ -1279,10 +1286,8 @@ impl Scheduler {
             return;
         }
         for candidate in &candidates {
-            let result = server.load_module(
-                Arc::clone(&candidate.candidate),
-                candidate.info.clone(),
-            );
+            let result =
+                server.load_module(Arc::clone(&candidate.candidate), candidate.info.clone());
             assert_ne!(
                 result,
                 dreamvm_code_server::LoadResult::NotPurged,
@@ -1301,10 +1306,7 @@ impl Scheduler {
             modules.register(candidate.candidate);
             self.env.native_imports.record_module_reload(
                 module.as_str(),
-                diagnostics
-                    .get(&module)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
+                diagnostics.get(&module).map(Vec::as_slice).unwrap_or(&[]),
             );
         }
         self.env
@@ -1320,17 +1322,24 @@ impl Scheduler {
         &self,
         error: &dreamvm_nif::imports::StrictImportViolation,
     ) -> Term {
-        let targets = error.missing.iter().rev().fold(Term::nil(), |tail, registration| {
-            Term::cons(
-                tuple(vec![
-                    Term::atom(Atom::known(registration.module)),
-                    Term::atom(Atom::known(registration.function)),
-                    Term::int(registration.arity as i64),
-                ]),
-                tail,
-            )
-        });
-        tuple(vec![atom("error"), tuple(vec![atom("native_imports"), targets])])
+        let targets = error
+            .missing
+            .iter()
+            .rev()
+            .fold(Term::nil(), |tail, registration| {
+                Term::cons(
+                    tuple(vec![
+                        Term::atom(Atom::known(registration.module)),
+                        Term::atom(Atom::known(registration.function)),
+                        Term::int(registration.arity as i64),
+                    ]),
+                    tail,
+                )
+            });
+        tuple(vec![
+            atom("error"),
+            tuple(vec![atom("native_imports"), targets]),
+        ])
     }
 
     fn start_code_operation_hook(
@@ -1344,7 +1353,12 @@ impl Scheduler {
         let function = match self.env.atom_table.intern(function.as_str()) {
             Ok(function) => function,
             Err(_) => {
-                let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+                let _ = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap()
+                    .abort_staged_module(token);
                 self.fail_code_operation_hook(continuation, reductions);
                 return;
             }
@@ -1357,6 +1371,9 @@ impl Scheduler {
             },
             SpawnOpts::default(),
         );
+        runner
+            .local_parts(self.kernel.table.identity_domain())
+            .expect("on-load runner must belong to this VM");
         // The transaction that owns this internal runner is scheduler-local.
         // Keep the runner resident until it exits so a sibling cannot observe
         // its terminal RunResult without the matching ActiveOperation state.
@@ -1364,7 +1381,12 @@ impl Scheduler {
             process.flags.migration_pinned = true;
         }
         if self.pool.get_task(&runner).is_none() {
-            let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+            let _ = self
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .abort_staged_module(token);
             self.fail_code_operation_hook(continuation, reductions);
             return;
         }
@@ -1382,11 +1404,7 @@ impl Scheduler {
         };
     }
 
-    fn fail_code_operation_hook(
-        &mut self,
-        continuation: HookContinuation,
-        reductions: u32,
-    ) {
+    fn fail_code_operation_hook(&mut self, continuation: HookContinuation, reductions: u32) {
         match continuation {
             HookContinuation::Single { failure, .. } => {
                 self.finish_code_operation(code_reply(Ok(failure), reductions));
@@ -1444,7 +1462,12 @@ impl Scheduler {
                         Err(error) => Err(code_service_exception(&error)),
                     }
                 } else {
-                    let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+                    let _ = self
+                        .env
+                        .code_server
+                        .lock()
+                        .unwrap()
+                        .abort_staged_module(token);
                     Ok(failure)
                 };
                 self.complete_taken_code_operation(active, code_reply(outcome, reductions));
@@ -1459,7 +1482,12 @@ impl Scheduler {
                         errors.push((module, "badfile"));
                     }
                 } else {
-                    let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+                    let _ = self
+                        .env
+                        .code_server
+                        .lock()
+                        .unwrap()
+                        .abort_staged_module(token);
                     errors.push((module, "on_load_failure"));
                 }
                 self.code_operations.active = Some(active);
@@ -1482,13 +1510,22 @@ impl Scheduler {
         if !cancelled {
             return;
         }
-        let active = self.code_operations.active.take().expect("active operation");
+        let active = self
+            .code_operations
+            .active
+            .take()
+            .expect("active operation");
         if let ActivePhase::Hook { runner, token, .. } = active.phase {
-            let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
-            self.terminate_process_immediately(
-                &runner,
-                ExitReason::Abnormal(atom("killed")),
-            );
+            let _ = self
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .abort_staged_module(token);
+            runner
+                .local_parts(self.kernel.table.identity_domain())
+                .expect("on-load runner must belong to this VM");
+            self.terminate_process_immediately(&runner, ExitReason::Abnormal(atom("killed")));
         }
         self.env
             .code_operations
@@ -1498,15 +1535,15 @@ impl Scheduler {
     }
 
     fn finish_code_operation(&mut self, reply: CodeServiceReply) {
-        let active = self.code_operations.active.take().expect("active code operation");
+        let active = self
+            .code_operations
+            .active
+            .take()
+            .expect("active code operation");
         self.complete_taken_code_operation(active, reply);
     }
 
-    fn complete_taken_code_operation(
-        &mut self,
-        active: ActiveOperation,
-        reply: CodeServiceReply,
-    ) {
+    fn complete_taken_code_operation(&mut self, active: ActiveOperation, reply: CodeServiceReply) {
         self.env
             .code_operations
             .lock()
@@ -1517,7 +1554,11 @@ impl Scheduler {
     }
 
     fn finish_code_operation_without_reply(&mut self) {
-        let active = self.code_operations.active.take().expect("active code operation");
+        let active = self
+            .code_operations
+            .active
+            .take()
+            .expect("active code operation");
         self.env
             .code_operations
             .lock()
@@ -1543,7 +1584,9 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(tokio::sync::Notify::new()),
         );
-        let caller = ErlPid::new(Atom::known("nonode@nohost"), 1, 0, 0);
+        let caller = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(1, 0)
+            .expect("test caller");
 
         // Keep all 129 receives inside one poll of the surrounding Tokio task.
         // Tokio grants 128 cooperative operations per task poll, so using

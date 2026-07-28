@@ -27,10 +27,10 @@ use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_code_host_core::{CodeHost, ModuleEntry};
 use erly_node_substrate::{GenCallEnvelope, SubstrateEvent};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -97,7 +97,7 @@ impl SupervisedCodeHost {
     /// authoritative `CodeServer` by the caller; empty is valid). `runtime` is
     /// the tokio handle the drive task is spawned onto.
     pub fn start(
-        supervisor_pid: ErlPid,
+        supervisor_pid: DreamPid,
         inbound: CodeHostInbound,
         wiring: SubstrateWiring,
         modules: Vec<ModuleEntry>,
@@ -186,7 +186,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
 pub fn install_code_host(
     sched: &mut Scheduler,
     runtime: &Handle,
-) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
+) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
     use dreamvm_code_server::LoadedFilename;
     use std::path::PathBuf;
 

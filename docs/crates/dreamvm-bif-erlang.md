@@ -93,7 +93,18 @@ OTP's file layout exactly:
 - `stdlib`, `binary_mod`, `unicode`, `term_to_binary`, `checksum`, `phash2`,
   `math_mod`, and `time_calendar` implement term and standard runtime helpers.
 - `process` owns process-table operations such as spawn, send, links, monitors,
-  timers, registration, process flags, and process introspection.
+  timers, registration, process flags, and process introspection. Its
+  `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only
+  bounded proper lists of byte integers, matching OTP's `intlist_to_buf`
+  boundary rather than treating binaries or Unicode character lists as
+  alternate spellings. A non-local numeric channel must resolve through the
+  per-VM connected-peer snapshot, and the resulting external identity uses
+  the peer creation advertised by the current distribution handshake; an
+  interned node-name atom alone grants no authority. Remote references
+  preserve one through five words, while local references follow OTP's exact
+  three-or-five shape, 18-bit first-word limit, fixed ordinary-scheduler
+  bound, and five-word pid-before-magic precedence. A missing magic payload
+  becomes an ordinary local reference with the same first three encoded words.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
   this crate does not run EPMD or distribution sockets. The native-child BIF

@@ -55,7 +55,6 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, home_index};
 use dreamvm_term::Term;
-use erly_symbols::Pid as ErlPid;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -83,6 +82,7 @@ const WATCHDOG_SECS: u64 = 8;
 /// so the caller can sanity-check the spread.
 fn run_placement_fanout_trial(n: usize, k: i64) -> usize {
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let domain = primary.vm_identity_domain().clone();
     // Production `pid.id() % N` resolver, steal-on-idle DISABLED. This is the exact
     // configuration that exposes the bug: placement re-homes children across
     // schedulers, but with no steal state installed the handoff's wakeup poke was
@@ -92,7 +92,9 @@ fn run_placement_fanout_trial(n: usize, k: i64) -> usize {
     let set = SchedulerSet::build_with_home_of_no_steal(
         primary,
         n,
-        Arc::new(move |pid: &ErlPid| home_index(pid, n)),
+        Arc::new(move |pid: &dreamvm_term::Pid| {
+            home_index(pid, &domain, n).expect("spawned pids belong to the scheduler VM")
+        }),
     );
     assert_eq!(set.len(), n);
     let mut schedulers = set.into_schedulers();

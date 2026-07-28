@@ -59,8 +59,8 @@ use std::thread::{self, JoinHandle};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType, vec_to_list};
-use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{OffHeapTerm, Pid as ErlPid, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 /// Lookups EACH worker performs per timed iteration (keyed shape). Fixed across
 /// reader counts so each thread does the same amount of work; the wall-clock
@@ -83,8 +83,16 @@ const RANGE_LO: i64 = 1_000;
 const RANGE_HI: i64 = 1_099;
 
 fn owner_pid() -> ErlPid {
-    let node = "nonode@nohost".parse::<Atom>().expect("valid node atom");
-    ErlPid::new(node, 1, 0, 0)
+    test_domain().mint_pid(1, 0).expect("benchmark owner")
+}
+
+fn test_domain() -> &'static VmIdentityDomain {
+    static DOMAIN: std::sync::OnceLock<VmIdentityDomain> = std::sync::OnceLock::new();
+    DOMAIN.get_or_init(VmIdentityDomain::new)
+}
+
+fn new_registry() -> EtsRegistry {
+    EtsRegistry::new(test_domain().clone())
 }
 
 fn table_name(s: &str) -> Term {
@@ -112,7 +120,7 @@ fn range_spec(lo: i64, hi: i64) -> Term {
 
 /// Build a registry with one prefilled table of the given type + read_conc flag.
 fn registry_with_table(name: &str, ttype: TableType, read_conc: bool) -> Arc<EtsRegistry> {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     reg.new_table(
         table_name(name),
         TableOptions {

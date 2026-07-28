@@ -70,7 +70,8 @@
 //! OTP source: `erts/emulator/beam/erl_debugger.c`.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_process::ProcessTable;
+use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::debugger;
@@ -81,18 +82,17 @@ fn atom(s: &str) -> Term {
 }
 
 /// Extract an internal pid from a `Term`, or `badarg`.
-fn pid_arg(t: &Term) -> Result<erly_symbols::Pid, Exception> {
+fn pid_arg(t: &Term, table: &ProcessTable) -> Result<Pid, Exception> {
     match t.view() {
-        ReprView::Pid(p) => Ok(p.inner().clone()),
+        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => Ok(p.clone()),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
 
-/// Extract a session token (a small non-negative integer) as `u32`, or
-/// `badarg`.
-fn session_arg(t: &Term) -> Result<u32, Exception> {
+/// Extract an immediate-integer session argument, or `badarg`.
+fn session_arg(t: &Term) -> Result<i64, Exception> {
     match t.view() {
-        ReprView::Int(n) if n >= 0 && n <= u32::MAX as i64 => Ok(n as u32),
+        ReprView::Int(n) => Ok(n),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -152,9 +152,27 @@ pub fn bif_erl_debugger_toggle_instrumentations(toggles: Term) -> Result<Term, E
 /// `{error, already_exists}` when a debugger is already registered.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_register_1`.
-#[dreamvm_bif_macro::bif(module = "erl_debugger", name = "register", arity = 1, cost = 1)]
-pub fn bif_erl_debugger_register(pid: Term) -> Result<Term, Exception> {
-    let p = pid_arg(&pid)?;
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "register",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_register(
+    _caller: &Pid,
+    pid: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let p = pid_arg(&pid, table)?;
+    if let Some((registered, session)) = debugger::registered() {
+        if registered.local_parts(table.identity_domain()).is_some()
+            && table.is_alive_observed(&registered)
+        {
+            return Ok(Term::tuple(vec![atom("error"), atom("already_exists")]));
+        }
+        debugger::unregister(&registered, session);
+    }
     match debugger::register(p) {
         Some(session) => Ok(Term::tuple(vec![atom("ok"), Term::int(session as i64)])),
         None => Ok(Term::tuple(vec![atom("error"), atom("already_exists")])),
@@ -163,26 +181,60 @@ pub fn bif_erl_debugger_register(pid: Term) -> Result<Term, Exception> {
 
 /// `erl_debugger:unregister(Pid, Session) -> ok`.
 ///
-/// Clears the registered debugger iff `Pid`/`Session` match. Returns `ok`
-/// regardless (a mismatch is a no-op), matching OTP.
+/// Clears the registered debugger iff `Pid`/`Session` match. A different pid
+/// is a no-op; a matching pid with the wrong session raises `badarg`.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_unregister_2`.
-#[dreamvm_bif_macro::bif(module = "erl_debugger", name = "unregister", arity = 2, cost = 1)]
-pub fn bif_erl_debugger_unregister(pid: Term, session: Term) -> Result<Term, Exception> {
-    let p = pid_arg(&pid)?;
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "unregister",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_unregister(
+    _caller: &Pid,
+    pid: Term,
+    session: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let p = pid_arg(&pid, table)?;
     let s = session_arg(&session)?;
-    debugger::unregister(&p, s);
+    if let Some((registered, current_session)) = debugger::registered() {
+        let is_registered_pid =
+            registered.local_parts(table.identity_domain()).is_some() && registered == p;
+        if is_registered_pid {
+            if i64::from(current_session) != s {
+                return Err(Exception::badarg_no_interner());
+            }
+            debugger::unregister(&p, current_session);
+        }
+    }
     Ok(atom("ok"))
 }
 
 /// `erl_debugger:whereis() -> undefined | pid()`.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_whereis_0`.
-#[dreamvm_bif_macro::bif(module = "erl_debugger", name = "whereis", arity = 0, cost = 1)]
-pub fn bif_erl_debugger_whereis() -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "whereis",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_whereis(
+    _caller: &Pid,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     Ok(match debugger::whereis() {
-        Some(p) => Term::pid(dreamvm_term::Pid::new(p)),
+        Some(p)
+            if p.local_parts(table.identity_domain()).is_some() && table.is_alive_observed(&p) =>
+        {
+            Term::pid(p)
+        }
         None => atom("undefined"),
+        Some(_) => atom("undefined"),
     })
 }
 
@@ -237,9 +289,17 @@ pub fn bif_erl_debugger_breakpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_process::{ExitReason, SpawnOpts};
+    use std::sync::Arc;
 
-    fn a_pid() -> erly_symbols::Pid {
-        erly_symbols::Pid::new(Atom::from_utf8(b"nonode@nohost").unwrap(), 7, 0, 0)
+    fn table_and_pid() -> (ProcessTable, Pid) {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let key = table.spawn(SpawnOpts::default());
+        let pid = table
+            .resident_pid(&key)
+            .expect("spawned pid belongs to this process table");
+        (table, pid)
     }
 
     #[test]
@@ -249,30 +309,103 @@ mod tests {
 
     #[test]
     fn register_whereis_unregister_roundtrip() {
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
         crate::vm_registries::set_current_vm(vm);
-        let pid_term = Term::pid(dreamvm_term::Pid::new(a_pid()));
+        let (mut table, caller) = table_and_pid();
+        let pid_term = Term::pid(caller.clone());
         // register succeeds and mints a session, visible via the registry.
-        let reg = bif_erl_debugger_register_inner(pid_term.clone()).unwrap();
+        let reg = bif_erl_debugger_register_inner(&caller, pid_term.clone(), &mut table).unwrap();
         let (_, session) = debugger::registered().expect("a debugger is now registered");
         assert_eq!(
             reg,
             Term::tuple(vec![atom("ok"), Term::int(session as i64)])
         );
         // whereis -> the registered pid
-        assert_eq!(bif_erl_debugger_whereis_inner().unwrap(), pid_term);
+        assert_eq!(
+            bif_erl_debugger_whereis_inner(&caller, &mut table).unwrap(),
+            pid_term
+        );
         // second register -> {error, already_exists}
-        let again = bif_erl_debugger_register_inner(pid_term.clone()).unwrap();
+        let again = bif_erl_debugger_register_inner(&caller, pid_term.clone(), &mut table).unwrap();
         assert_eq!(
             again,
             Term::tuple(vec![atom("error"), atom("already_exists")])
         );
+        assert!(
+            bif_erl_debugger_unregister_inner(
+                &caller,
+                pid_term.clone(),
+                Term::int(i64::from(session) + 1),
+                &mut table,
+            )
+            .is_err(),
+            "the registered pid with the wrong session must raise badarg"
+        );
         // unregister with the right session clears it
         assert_eq!(
-            bif_erl_debugger_unregister_inner(pid_term, Term::int(session as i64)).unwrap(),
+            bif_erl_debugger_unregister_inner(
+                &caller,
+                pid_term,
+                Term::int(session as i64),
+                &mut table,
+            )
+            .unwrap(),
             atom("ok")
         );
-        assert_eq!(bif_erl_debugger_whereis_inner().unwrap(), atom("undefined"));
+        assert_eq!(
+            bif_erl_debugger_whereis_inner(&caller, &mut table).unwrap(),
+            atom("undefined")
+        );
+        crate::vm_registries::clear_current_vm();
+    }
+
+    #[test]
+    fn register_rejects_source_erased_and_foreign_pids() {
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
+        let (mut table, caller) = table_and_pid();
+
+        let source_erased = Term::pid(Pid::external(caller.to_erly()));
+        assert!(
+            bif_erl_debugger_register_inner(&caller, source_erased, &mut table).is_err(),
+            "an exact-visible external pid must not acquire local debugger authority"
+        );
+
+        let (_foreign_table, foreign) = table_and_pid();
+        assert!(
+            bif_erl_debugger_register_inner(&caller, Term::pid(foreign), &mut table,).is_err(),
+            "an internal pid from another VM domain must be rejected"
+        );
+        crate::vm_registries::clear_current_vm();
+    }
+
+    #[test]
+    fn stale_registration_does_not_block_replacement() {
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
+        let (mut table, first) = table_and_pid();
+        bif_erl_debugger_register_inner(&first, Term::pid(first.clone()), &mut table).unwrap();
+
+        table.exit_process(&first, ExitReason::Normal);
+        assert_eq!(
+            bif_erl_debugger_whereis_inner(&first, &mut table).unwrap(),
+            atom("undefined"),
+            "whereis hides a stale debugger registration"
+        );
+        let second_key = table.spawn(SpawnOpts::default());
+        let second = table
+            .resident_pid(&second_key)
+            .expect("replacement pid belongs to this process table");
+        let result =
+            bif_erl_debugger_register_inner(&second, Term::pid(second.clone()), &mut table)
+                .unwrap();
+
+        assert!(matches!(result.view(), ReprView::Tuple(items)
+                if matches!(items.first().map(Term::view), Some(ReprView::Atom(a)) if a.atom().as_str() == "ok")));
+        assert_eq!(
+            bif_erl_debugger_whereis_inner(&second, &mut table).unwrap(),
+            Term::pid(second)
+        );
         crate::vm_registries::clear_current_vm();
     }
 

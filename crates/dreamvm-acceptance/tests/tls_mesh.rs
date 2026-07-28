@@ -61,7 +61,7 @@ use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, RegName, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use erly_symbols::{NodeName, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
@@ -87,16 +87,23 @@ impl MeshNode {
     async fn start(name: &str, epmd_addr: SocketAddr, cert: &Path, key: &Path, ca: &Path) -> Self {
         let atoms = Arc::new(AtomTable::default());
         let proc_table = ProcessTable::new(Arc::clone(&atoms));
+        let identity_domain = proc_table.identity_domain().clone();
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = NodeName::parse(name).expect("valid node name");
-        let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
-            .expect("valid node name")
-            .with_visibility(true)
-            .with_tls(tls);
+        let mut node = DreamNode::with_epmd_in_domain(
+            name.clone(),
+            COOKIE,
+            Arc::clone(&atoms),
+            epmd_addr,
+            identity_domain.clone(),
+        )
+        .expect("valid node name")
+        .with_visibility(true)
+        .with_tls(tls);
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("mesh node must listen + register with EPMD");
-        let (dist_tx, dist_rx) = DistInbox::new();
+        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
         Self {
             node,
             proc_table,
@@ -108,7 +115,7 @@ impl MeshNode {
     }
 
     /// Spawn a process and register it under `name`, returning its pid.
-    fn spawn_registered(&mut self, name: &str) -> ErlPid {
+    fn spawn_registered(&mut self, name: &str) -> DreamPid {
         let pid = self.proc_table.spawn(SpawnOpts::default());
         let idx = self.atoms.intern(name).expect("intern reg name");
         self.proc_table
@@ -213,7 +220,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
 
     // Register a "mesh_rx" process on each node as the cross-node REG_SEND
     // target (the broadcast oracle) and the monitor_nodes subscriber (nodedown).
-    let rx_pids: Vec<ErlPid> = nodes
+    let rx_pids: Vec<DreamPid> = nodes
         .iter_mut()
         .map(|mn| mn.spawn_registered("mesh_rx"))
         .collect();
@@ -267,7 +274,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     {
         let (head, tail) = nodes.split_at_mut(1);
         let m1 = &mut head[0];
-        let from = dreamvm_term::Pid::new(ErlPid::new(
+        let from = dreamvm_term::Pid::external(ErlPid::new(
             NODE_NAMES[0].parse().unwrap(),
             1,
             0,

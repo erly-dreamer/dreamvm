@@ -78,8 +78,8 @@ use std::thread;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType, WriteConcurrency, compile_match_spec};
-use dreamvm_term::Term;
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{Pid as ErlPid, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Fixture helpers (constructed inputs over the real registry -- no .beam needed:
@@ -93,8 +93,16 @@ use erly_symbols::{Atom, Pid as ErlPid};
 const OPS_PER_ITER: usize = 4_000;
 
 fn owner_pid() -> ErlPid {
-    let node = "nonode@nohost".parse::<Atom>().expect("valid node atom");
-    ErlPid::new(node, 1, 0, 0)
+    test_domain().mint_pid(1, 0).expect("benchmark owner")
+}
+
+fn test_domain() -> &'static VmIdentityDomain {
+    static DOMAIN: std::sync::OnceLock<VmIdentityDomain> = std::sync::OnceLock::new();
+    DOMAIN.get_or_init(VmIdentityDomain::new)
+}
+
+fn new_registry() -> EtsRegistry {
+    EtsRegistry::new(test_domain().clone())
 }
 
 fn table_name(s: &str) -> Term {
@@ -119,7 +127,7 @@ fn opts(table_type: TableType, read_conc: bool, write_conc: bool) -> TableOption
 /// resolve against in the timed loop (named-table lookup is O(1) and outside the
 /// contended inner lock, so it does not skew the writer measurement).
 fn registry_with_table(name: &str, table_type: TableType, rwc: bool) -> Arc<EtsRegistry> {
-    let mut reg = EtsRegistry::new();
+    let mut reg = new_registry();
     reg.new_table(table_name(name), opts(table_type, rwc, rwc), owner_pid())
         .expect("table creation must succeed");
     Arc::new(reg)

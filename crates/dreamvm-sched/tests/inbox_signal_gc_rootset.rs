@@ -123,7 +123,7 @@ fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIn
 
 fn sender_pid(n: u32) -> Pid {
     let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-    Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
 }
 
 /// `{tag, [a, b, c]}` -- a heap-bearing term (a tuple over a 3-cons list) used
@@ -163,10 +163,10 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     //       it is heap-independent and correctly NOT a root.
     let msg_payload = heap_payload(sched.atom_table(), "msg_tag");
     let down_reason = heap_payload(sched.atom_table(), "down_reason");
-    let down_ref = {
-        let node = "nonode@nohost".parse::<Atom>().expect("atom");
-        erly_symbols::Ref::new(node, 0, &[77]).expect("ref")
-    };
+    let down_ref = sched
+        .vm_identity_domain()
+        .mint_ref([77, 0, 0])
+        .expect("valid local monitor ref");
     {
         let proc = sched
             .process_table_mut()

@@ -17,13 +17,13 @@ use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_process::{Process, SpawnOpts};
-use dreamvm_term::{Pid, Term};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{Term, VmIdentityDomain};
 
-fn make_process(seq: u32) -> Process {
-    let node = "nonode@nohost".parse().expect("valid node atom");
-    let pid = Pid::new(ErlPid::new(node, 1, seq, 0));
-    Process::new(pid, SpawnOpts::default())
+fn make_process(domain: &VmIdentityDomain, seq: u32) -> Process {
+    let pid = domain
+        .mint_pid(seq + 1, 0)
+        .expect("benchmark pid stays in range");
+    Process::new(domain.clone(), pid, SpawnOpts::default())
 }
 
 /// Fan-out: one publish term, N receiver mailboxes, push the term to each.
@@ -47,8 +47,9 @@ fn bench_envelope(c: &mut Criterion) {
         group.bench_function(format!("fanout_{fanout}"), |b| {
             b.iter_batched(
                 || {
+                    let domain = VmIdentityDomain::new();
                     (0..fanout)
-                        .map(|i| make_process(i as u32))
+                        .map(|i| make_process(&domain, i as u32))
                         .collect::<Vec<_>>()
                 },
                 |mut procs| {

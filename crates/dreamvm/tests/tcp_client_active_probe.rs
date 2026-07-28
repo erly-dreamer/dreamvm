@@ -68,7 +68,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// hanging the suite.
 fn drive_to_exit(
     sched: &mut Scheduler,
-    entry: &erly_symbols::Pid,
+    entry: &dreamvm_term::Pid,
 ) -> Result<dreamvm_term::Term, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

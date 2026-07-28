@@ -209,7 +209,7 @@ fn charlist_from_str(s: &str) -> Term {
 
 /// Drive the scheduler until `entry` exits. Returns the exit value on normal
 /// exit or the exception description on failure.
-fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
