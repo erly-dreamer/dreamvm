@@ -1493,6 +1493,87 @@ fn initiator_recv_challenge_short_body_emits_truncated() {
     );
 }
 
+#[test]
+fn initiator_rejects_challenge_ack_with_trailing_bytes() {
+    let cookie = "cookie";
+    let initiator_challenge = 42;
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        initiator_challenge,
+    );
+    hs.feed_bytes(&build_status(b"ok"));
+    hs.feed_bytes(&build_send_challenge(
+        DFlags::default().bits(),
+        77,
+        2,
+        "peer@host",
+    ));
+
+    let mut body = vec![b'a'];
+    body.extend_from_slice(&test_digest(cookie, initiator_challenge));
+    body.push(0);
+    let events = hs.feed_bytes(&frame(&body));
+
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(error)
+            } if matches!(
+                error.as_ref(),
+                DistError::BadHandshakeBodyLength {
+                    tag: b'a',
+                    expected: 16,
+                    got: 17
+                }
+            )
+        )
+    }));
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+#[test]
+fn acceptor_rejects_challenge_reply_with_trailing_bytes() {
+    let cookie = "cookie";
+    let acceptor_challenge = 77;
+    let mut hs = Handshake::with_accept_challenge(
+        local_identity("acceptor@host", 1, HandshakeRole::Acceptor),
+        cookie,
+        acceptor_challenge,
+    );
+    hs.feed_bytes(&build_send_name(
+        DFlags::default().bits(),
+        2,
+        "initiator@host",
+    ));
+
+    let mut body = vec![b'r'];
+    body.extend_from_slice(&42u32.to_be_bytes());
+    body.extend_from_slice(&test_digest(cookie, acceptor_challenge));
+    body.push(0);
+    let events = hs.feed_bytes(&frame(&body));
+
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(error)
+            } if matches!(
+                error.as_ref(),
+                DistError::BadHandshakeBodyLength {
+                    tag: b'r',
+                    expected: 20,
+                    got: 21
+                }
+            )
+        )
+    }));
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
 // ---------------------------------------------------------------------------
 // Status: alive -- pause-and-resume
 // ---------------------------------------------------------------------------

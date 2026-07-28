@@ -136,6 +136,19 @@ pub enum DistError {
         expected: &'static [u8],
     },
 
+    /// A fixed-size handshake message carried the wrong body length.
+    ///
+    /// OTP requires exact lengths for challenge replies and acknowledgements;
+    /// extra bytes are a protocol error rather than ignorable padding.
+    BadHandshakeBodyLength {
+        /// The handshake message tag whose body was checked.
+        tag: u8,
+        /// The exact body length required after the tag.
+        expected: usize,
+        /// The body length received after the tag.
+        got: usize,
+    },
+
     /// The peer's `recv_challenge` named a different node from the one
     /// the initiator connected to.
     NameMismatch {
@@ -381,6 +394,12 @@ impl fmt::Display for DistError {
                 write!(
                     f,
                     "unexpected handshake tag {tag:#04x}; expected one of {expected:?}"
+                )
+            }
+            Self::BadHandshakeBodyLength { tag, expected, got } => {
+                write!(
+                    f,
+                    "handshake message {tag:#04x} has body length {got}, expected {expected}"
                 )
             }
             Self::NameMismatch { expected, got } => {

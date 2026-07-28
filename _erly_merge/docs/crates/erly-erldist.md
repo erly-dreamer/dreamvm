@@ -1137,6 +1137,10 @@ bytes; no `unwrap` outside tests.
   -- a handshake-stage byte did not match the tag for the
   expected stage (e.g. expected `'s'` for status, got
   something else).
+- `BadHandshakeBodyLength { tag: u8, expected: usize, got: usize }`
+  -- a fixed-size challenge reply or acknowledgement did not
+  have OTP's exact body length. Short and trailing-byte frames
+  both fail closed.
 - `NameMismatch { expected: NodeName, got: String }` -- the
   peer's `recv_challenge` named a node different from the
   one we initiated against.

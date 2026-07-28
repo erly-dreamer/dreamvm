@@ -1429,9 +1429,13 @@ impl Handshake {
             });
         }
 
-        if body.len() < 16 {
+        if body.len() != 16 {
             let got = body.len();
-            return self.fail_closed(|| DistError::Truncated { needed: 16, got });
+            return self.fail_closed(|| DistError::BadHandshakeBodyLength {
+                tag,
+                expected: 16,
+                got,
+            });
         }
 
         let received_digest: [u8; 16] = body[..16].try_into().expect("slice is 16 bytes");
@@ -1665,9 +1669,13 @@ impl Handshake {
         }
 
         // body = Challenge:4bytes + Digest:16bytes
-        if body.len() < 20 {
+        if body.len() != 20 {
             let got = body.len();
-            return self.fail_closed(|| DistError::Truncated { needed: 20, got });
+            return self.fail_closed(|| DistError::BadHandshakeBodyLength {
+                tag,
+                expected: 20,
+                got,
+            });
         }
 
         let peer_challenge = u32::from_be_bytes(body[0..4].try_into().expect("slice is 4 bytes"));
