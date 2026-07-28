@@ -662,6 +662,24 @@ work are independent programs whose status is owned by their own plans.
   supported/caveated/permanent-decline ledger, and explicit coverage gaps. Its
   `ledger_scope` states that static inventory is not terminal conformance
   certification.
+- [ ] Stabilize retained-resource delete/purge/reload before calling the
+  unchanged ported-NIF program certified.
+  - [x] Isolate the failure from dirty scheduling. The minimal sequence retains
+    a normal `ResourceArc`, deletes and purges its wrapper module, then calls
+    `code:load_file/1`. In 20 fresh multi-scheduler runs from the assembled
+    ported-NIF executable, reload returned
+    `{module, 'Elixir.PortedNif.Native'}` 7 times and
+    `{error, on_load_failure}` 13 times.
+  - [x] Locate the unstable boundary. The explicit code operation prepares and
+    stages the replacement, and its pinned `@on_load` runner reaches the direct
+    `erlang:load_nif/2` intercept. The runner then returns a non-`ok` result in
+    failing runs. This is separate from admitted dirty run-to-completion and
+    exact-generation authority release, whose focused regression is green.
+  - [ ] Add a deterministic failing regression around the native generation
+    activation/resource-type publication boundary, fix the ownership or
+    synchronization defect there, and require repeated multi-scheduler success
+    before re-running `just ported-nif`. Do not weaken exact-generation resource
+    identity or add dirty cancellation to make the fixture pass.
 - [x] Remove every remaining `partial / design-gated` implementation row by
   supporting it or moving it to a source-verified permanent boundary.
   Remaining unchecked rows below are differential and terminal certification,
