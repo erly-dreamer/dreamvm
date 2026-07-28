@@ -2110,6 +2110,14 @@ mod tests {
     //   ets:is_compiled_ms(ets:match_spec_compile([{'_',[],[true]}])) =:= true
     // -----------------------------------------------------------------------
 
+    fn load_otp_ets(vm: &mut Vm) {
+        vm.load_bytes(
+            dreamvm_test_fixtures::otp_fixture_bytes("ets")
+                .expect("ets fixture must be registered"),
+        )
+        .expect("otp/ets.beam must load");
+    }
+
     #[test]
     fn ets_magic_references_match_otp() {
         // The fixture `ets_magic_ref_test:run/0` asserts:
@@ -2124,6 +2132,7 @@ mod tests {
         //
         // Differential oracle: OTP 29.0.1 returns `pass` for the same source.
         let mut vm = Vm::new();
+        load_otp_ets(&mut vm);
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_magic_ref_test"))
             .expect("ets_magic_ref_test.beam must load and lower to IR");
 
@@ -2185,6 +2194,7 @@ mod tests {
         // Returns `pass` on all assertions green; badmatch-crashes otherwise.
         //
         let mut vm = Vm::new();
+        load_otp_ets(&mut vm);
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
             "compiled_magic_ref_test",
         ))
