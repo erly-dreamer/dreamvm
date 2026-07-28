@@ -427,6 +427,7 @@ impl NetKernelState {
 /// exit). Each inbound term is one of: a forwarded node-event sentinel (lifted
 /// to a [`SubstrateEvent`] and applied), a `'$gen_call'` (served + replied), or
 /// anything else (dropped without reply, like any non-protocol info message).
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     host_op_tx: HostOpSender,
@@ -540,6 +541,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<NodeName> {
 /// handles). The connect queue is the same one the daemon serve loop drains
 /// (`drain_beam_connect_requests` -> `DreamNode::connect`), so the dial rides
 /// the existing interactive/daemon drain with no new wiring.
+#[allow(clippy::too_many_arguments)]
 fn spawn_connect_reply(
     connect_state: &Arc<ConnectState>,
     host_op_tx: &HostOpSender,
