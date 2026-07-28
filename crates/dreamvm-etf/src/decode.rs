@@ -91,12 +91,20 @@ pub(crate) fn binary_to_term_in_domain(
     Ok(term)
 }
 
-pub(crate) fn binary_to_term_used_in_domain(
+pub(crate) fn binary_to_term_used_prevalidated_in_domain(
     bytes: &[u8],
     domain: &VmIdentityDomain,
     peer_lease: Option<&ExternalNodeLease>,
 ) -> Result<(Term, usize), EtfError> {
-    decode_prefixed(bytes, None, None, Some(domain), peer_lease)
+    decode_prefixed_with_policy(
+        bytes,
+        UNLIMITED_DEPTH,
+        None,
+        None,
+        Some(domain),
+        peer_lease,
+        false,
+    )
 }
 
 /// Decode one 131-prefixed ETF term and report how many input bytes it
@@ -115,14 +123,22 @@ pub(crate) fn binary_to_term_used_trusted_with_hooks(
     decode_prefixed(bytes, Some(atom_hook), Some(hook), None, None)
 }
 
-pub(crate) fn binary_to_term_used_trusted_with_hooks_in_domain(
+pub(crate) fn binary_to_term_used_prevalidated_trusted_with_hooks_in_domain(
     bytes: &[u8],
     atom_hook: &mut dyn FnMut(&ErlAtom) -> bool,
     hook: &mut dyn FnMut(ErlAtom, ErlAtom, u32),
     domain: &VmIdentityDomain,
     peer_lease: Option<&ExternalNodeLease>,
 ) -> Result<(Term, usize), EtfError> {
-    decode_prefixed(bytes, Some(atom_hook), Some(hook), Some(domain), peer_lease)
+    decode_prefixed_with_policy(
+        bytes,
+        UNLIMITED_DEPTH,
+        Some(atom_hook),
+        Some(hook),
+        Some(domain),
+        peer_lease,
+        false,
+    )
 }
 
 fn decode_prefixed(
@@ -139,6 +155,7 @@ fn decode_prefixed(
         export_hook,
         identity_domain,
         peer_lease,
+        true,
     )
 }
 
@@ -149,7 +166,7 @@ fn decode_prefixed_with_depth(
     atom_hook: Option<&mut dyn FnMut(&ErlAtom) -> bool>,
     export_hook: Option<&mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
 ) -> Result<(Term, usize), EtfError> {
-    decode_prefixed_with_policy(bytes, depth, atom_hook, export_hook, None, None)
+    decode_prefixed_with_policy(bytes, depth, atom_hook, export_hook, None, None, true)
 }
 
 fn decode_prefixed_with_policy(
@@ -159,6 +176,7 @@ fn decode_prefixed_with_policy(
     export_hook: Option<&mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
     identity_domain: Option<&VmIdentityDomain>,
     peer_lease: Option<&ExternalNodeLease>,
+    validate_local_hashes: bool,
 ) -> Result<(Term, usize), EtfError> {
     if bytes.is_empty() {
         return Err(EtfError::Decode(DecodeError::Truncated));
@@ -174,6 +192,8 @@ fn decode_prefixed_with_policy(
         export_hook,
         identity_domain,
         peer_lease,
+        local_depth: 0,
+        validate_local_hashes,
     };
     // COMPRESSED_EXT is an outer envelope recognized only immediately after
     // VERSION_MAGIC. OTP's nested term decoder has no tag-80 arm.
@@ -201,11 +221,18 @@ struct Decoder<'input, 'atom_hook, 'export_hook, 'identity> {
     export_hook: Option<&'export_hook mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
     identity_domain: Option<&'identity VmIdentityDomain>,
     peer_lease: Option<&'identity ExternalNodeLease>,
+    local_depth: usize,
+    validate_local_hashes: bool,
 }
 
 struct DecodedValue {
     term: Term,
     root_tag: u8,
+}
+
+enum IdentityNode {
+    Local,
+    External(ErlAtom),
 }
 
 enum BuildFrame {
@@ -257,6 +284,11 @@ enum BuildFrame {
         env: Vec<Term>,
         stage: NewFunStage,
         child_depth: usize,
+    },
+    Local {
+        root_tag: u8,
+        expected_hash: u32,
+        body_start: usize,
     },
 }
 
@@ -332,6 +364,18 @@ impl<'input> Decoder<'input, '_, '_, '_> {
     fn read_atom(&mut self) -> Result<ErlAtom, DecodeError> {
         let t = self.read_u8()?;
         self.decode_atom_for_tag(t)
+    }
+
+    fn read_identity_node(&mut self) -> Result<IdentityNode, DecodeError> {
+        let tag = self.read_u8()?;
+        if tag == tag::NIL_EXT {
+            if self.local_depth == 0 || self.identity_domain.is_none() {
+                return Err(DecodeError::UnknownTag(tag));
+            }
+            Ok(IdentityNode::Local)
+        } else {
+            self.decode_atom_for_tag(tag).map(IdentityNode::External)
+        }
     }
 
     fn decode_atom_for_tag(&mut self, t: u8) -> Result<ErlAtom, DecodeError> {
@@ -437,7 +481,26 @@ impl<'input> Decoder<'input, '_, '_, '_> {
         let child_depth = depth - 1;
         let value = match t {
             tag::ATOM_CACHE_REF => return Err(EtfError::Decode(DecodeError::AtomCacheRef)),
-            tag::LOCAL_EXT => return Err(EtfError::Decode(DecodeError::LocalExt)),
+            tag::LOCAL_EXT => {
+                let domain = self.identity_domain.ok_or(EtfError::LocalExtRequiresVm)?;
+                if !domain.accepts_local_identity() {
+                    return Err(EtfError::LocalExtRequiresVm);
+                }
+                let expected_hash = self.read_u32().map_err(EtfError::Decode)?;
+                let body_start = self.pos;
+                self.local_depth = self
+                    .local_depth
+                    .checked_add(1)
+                    .ok_or(EtfError::LocalExtRequiresVm)?;
+                return Ok(DecodeStep::Child {
+                    frame: BuildFrame::Local {
+                        root_tag: t,
+                        expected_hash,
+                        body_start,
+                    },
+                    depth: child_depth,
+                });
+            }
             tag::FUN_EXT => return Err(EtfError::Decode(DecodeError::RemovedFunExt)),
             // COMPRESSED_EXT is an outer post-version envelope, not a term tag
             // accepted by OTP's nested decoder.
@@ -605,6 +668,8 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                 export_hook: self.export_hook.take(),
                 identity_domain: self.identity_domain,
                 peer_lease: self.peer_lease,
+                local_depth: 0,
+                validate_local_hashes: self.validate_local_hashes,
             };
             let result = inner.read_term(depth);
             (
@@ -877,6 +942,27 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                     depth: child_depth,
                 })
             }
+            BuildFrame::Local {
+                root_tag,
+                expected_hash,
+                body_start,
+            } => {
+                let domain = self.identity_domain.ok_or(EtfError::LocalExtRequiresVm)?;
+                if self.validate_local_hashes {
+                    let observed = crate::block_hash::block_hash(
+                        &self.buf[body_start..self.pos],
+                        domain.local_ext_seed(),
+                    );
+                    if observed != expected_hash {
+                        return Err(EtfError::LocalExtHashMismatch);
+                    }
+                }
+                self.local_depth -= 1;
+                Ok(FrameStep::Value(DecodedValue {
+                    term: value.term,
+                    root_tag,
+                }))
+            }
         }
     }
 
@@ -1053,52 +1139,42 @@ impl<'input> Decoder<'input, '_, '_, '_> {
     }
 
     fn decode_new_pid(&mut self) -> Result<Term, EtfError> {
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let id = self.read_u32().map_err(EtfError::Decode)?;
         let serial = self.read_u32().map_err(EtfError::Decode)?;
         let creation = self.read_u32().map_err(EtfError::Decode)?;
-        Ok(Term::pid(
-            self.classify_pid(Pid::new(node, id, serial, creation))?,
-        ))
+        self.make_pid(node, id, serial, creation)
     }
 
     fn decode_pid_ext(&mut self) -> Result<Term, EtfError> {
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let id = self.read_u32().map_err(EtfError::Decode)?;
         let serial = self.read_u32().map_err(EtfError::Decode)?;
         let creation = self.tiny_creation(tag::PID_EXT).map_err(EtfError::Decode)?;
-        Ok(Term::pid(
-            self.classify_pid(Pid::new(node, id, serial, creation))?,
-        ))
+        self.make_pid(node, id, serial, creation)
     }
 
     fn decode_v4_port(&mut self) -> Result<Term, EtfError> {
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let id = self.read_u64().map_err(EtfError::Decode)?;
         let creation = self.read_u32().map_err(EtfError::Decode)?;
-        Ok(Term::port(
-            self.classify_port(Port::new(node, id, creation))?,
-        ))
+        self.make_port(node, id, creation)
     }
 
     fn decode_new_port_ext(&mut self) -> Result<Term, EtfError> {
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let id = self.read_u32().map_err(EtfError::Decode)? as u64;
         let creation = self.read_u32().map_err(EtfError::Decode)?;
-        Ok(Term::port(
-            self.classify_port(Port::new(node, id, creation))?,
-        ))
+        self.make_port(node, id, creation)
     }
 
     fn decode_port_ext(&mut self) -> Result<Term, EtfError> {
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let id = self.read_u32().map_err(EtfError::Decode)? as u64;
         let creation = self
             .tiny_creation(tag::PORT_EXT)
             .map_err(EtfError::Decode)?;
-        Ok(Term::port(
-            self.classify_port(Port::new(node, id, creation))?,
-        ))
+        self.make_port(node, id, creation)
     }
 
     fn decode_newer_reference(&mut self) -> Result<Term, EtfError> {
@@ -1106,13 +1182,13 @@ impl<'input> Decoder<'input, '_, '_, '_> {
         if len > 5 {
             return Err(EtfError::Decode(DecodeError::RefTooManyIds));
         }
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let creation = self.read_u32().map_err(EtfError::Decode)?;
         let mut ids = Vec::with_capacity(len);
         for _ in 0..len {
             ids.push(self.read_u32().map_err(EtfError::Decode)?);
         }
-        self.make_ref(node, creation, &ids)
+        self.make_ref_for_node(node, creation, &ids)
     }
 
     fn decode_new_reference_ext(&mut self) -> Result<Term, EtfError> {
@@ -1120,7 +1196,7 @@ impl<'input> Decoder<'input, '_, '_, '_> {
         if len > 5 {
             return Err(EtfError::Decode(DecodeError::RefTooManyIds));
         }
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let creation = self
             .tiny_creation(tag::NEW_REFERENCE_EXT)
             .map_err(EtfError::Decode)?;
@@ -1131,11 +1207,11 @@ impl<'input> Decoder<'input, '_, '_, '_> {
         if ids.first().is_some_and(|word| *word >= 1 << 18) {
             return Err(EtfError::LegacyReferenceNumberOutOfRange);
         }
-        self.make_ref(node, creation, &ids)
+        self.make_ref_for_node(node, creation, &ids)
     }
 
     fn decode_reference_ext(&mut self) -> Result<Term, EtfError> {
-        let node = self.read_atom().map_err(EtfError::Decode)?;
+        let node = self.read_identity_node().map_err(EtfError::Decode)?;
         let id = self.read_u32().map_err(EtfError::Decode)?;
         if id >= 1 << 18 {
             return Err(EtfError::LegacyReferenceNumberOutOfRange);
@@ -1143,7 +1219,37 @@ impl<'input> Decoder<'input, '_, '_, '_> {
         let creation = self
             .tiny_creation(tag::REFERENCE_EXT)
             .map_err(EtfError::Decode)?;
-        self.make_ref(node, creation, &[id])
+        self.make_ref_for_node(node, creation, &[id])
+    }
+
+    fn make_pid(
+        &self,
+        node: IdentityNode,
+        id: u32,
+        serial: u32,
+        creation: u32,
+    ) -> Result<Term, EtfError> {
+        let pid = match node {
+            IdentityNode::Local => self
+                .identity_domain
+                .ok_or(EtfError::LocalExtRequiresVm)?
+                .mint_pid(id, serial)?,
+            IdentityNode::External(node) => {
+                self.classify_pid(Pid::new(node, id, serial, creation))?
+            }
+        };
+        Ok(Term::pid(pid))
+    }
+
+    fn make_port(&self, node: IdentityNode, id: u64, creation: u32) -> Result<Term, EtfError> {
+        let port = match node {
+            IdentityNode::Local => self
+                .identity_domain
+                .ok_or(EtfError::LocalExtRequiresVm)?
+                .mint_port(id)?,
+            IdentityNode::External(node) => self.classify_port(Port::new(node, id, creation))?,
+        };
+        Ok(Term::port(port))
     }
 
     fn classify_pid(&self, value: Pid) -> Result<DreamPid, EtfError> {
@@ -1160,13 +1266,36 @@ impl<'input> Decoder<'input, '_, '_, '_> {
         }
     }
 
-    fn make_ref(&self, node: ErlAtom, creation: u32, ids: &[u32]) -> Result<Term, EtfError> {
-        let value = Ref::new(node, creation, ids).map_err(|error| match error {
-            ConstructionError::InvalidRefLen => EtfError::Decode(DecodeError::RefTooManyIds),
-        })?;
-        let reference = match self.identity_domain {
-            Some(domain) => domain.classify_ref(value, self.peer_lease)?,
-            None => dreamvm_term::Ref::external(value),
+    fn make_ref_for_node(
+        &self,
+        node: IdentityNode,
+        creation: u32,
+        ids: &[u32],
+    ) -> Result<Term, EtfError> {
+        let reference = match node {
+            IdentityNode::Local => {
+                let domain = self.identity_domain.ok_or(EtfError::LocalExtRequiresVm)?;
+                let wire = domain.wire_identity();
+                let value = Ref::new(wire.atom().clone(), wire.creation(), ids).map_err(
+                    |error| match error {
+                        ConstructionError::InvalidRefLen => {
+                            EtfError::Decode(DecodeError::RefTooManyIds)
+                        }
+                    },
+                )?;
+                domain.classify_ref(value, None)?
+            }
+            IdentityNode::External(node) => {
+                let value = Ref::new(node, creation, ids).map_err(|error| match error {
+                    ConstructionError::InvalidRefLen => {
+                        EtfError::Decode(DecodeError::RefTooManyIds)
+                    }
+                })?;
+                match self.identity_domain {
+                    Some(domain) => domain.classify_ref(value, self.peer_lease)?,
+                    None => dreamvm_term::Ref::external(value),
+                }
+            }
         };
         if let Some(payload) = self
             .identity_domain
@@ -1469,6 +1598,8 @@ mod tests {
                 export_hook: None,
                 identity_domain: None,
                 peer_lease: None,
+                local_depth: 0,
+                validate_local_hashes: true,
             };
             let error = decoder.read_term(UNLIMITED_DEPTH).unwrap_err();
             (error, decoder.pos)
@@ -1510,6 +1641,8 @@ mod tests {
             export_hook: None,
             identity_domain: None,
             peer_lease: None,
+            local_depth: 0,
+            validate_local_hashes: true,
         };
 
         // Map frames track decoded keys in HashSet<Term>. Inserting the second

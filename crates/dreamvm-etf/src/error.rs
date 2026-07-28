@@ -33,6 +33,24 @@ pub enum EtfError {
     #[error("could not save magic-reference payload: {0}")]
     MagicReferenceSave(#[from] dreamvm_term::MagicReferenceSaveError),
 
+    /// `LOCAL_EXT` was requested or observed without the exact owning VM.
+    #[error("LOCAL_EXT requires the exact VM identity domain")]
+    LocalExtRequiresVm,
+
+    /// A `LOCAL_EXT` wrapper was produced by another VM or was corrupted.
+    #[error("LOCAL_EXT block hash does not match this VM")]
+    LocalExtHashMismatch,
+
+    /// Local encoding encountered an Internal identity from another or
+    /// terminal VM domain.
+    #[error("LOCAL_EXT cannot encode an Internal identity owned by another or terminal VM")]
+    ForeignVmLocalIdentity,
+
+    /// A VM-local identity carried invalid numeric fields or was decoded after
+    /// the domain became terminal.
+    #[error("invalid VM-local identity in LOCAL_EXT: {0}")]
+    LocalIdentity(#[from] dreamvm_term::VmIdentityError),
+
     /// A legacy `REFERENCE_EXT` or `NEW_REFERENCE_EXT` carried a first id word
     /// wider than OTP's 18-bit legacy field.
     ///

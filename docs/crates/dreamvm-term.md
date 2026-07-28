@@ -123,6 +123,11 @@ lock-free, so a reader cannot combine two distribution incarnations. Process
 tables, port tables, schedulers, reply capabilities, and host handles share
 this handle at construction.
 
+Each domain also owns one opaque process-lifetime `LOCAL_EXT` hash seed. Clones
+share it; independent in-process VMs receive distinct seeds. The seed remains
+stable across distribution node-name and creation transitions and is not a
+portable identity or public security token.
+
 The private domain state is typed as non-distributed, distributed, or
 terminal, with a private pre-activation reservation. A coordinator reserves a
 non-forgeable, non-cloneable incarnation token before transport acquisition.

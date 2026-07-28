@@ -18,8 +18,13 @@
 
 mod mock_interner;
 
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BIF_REGISTRY;
+use dreamvm_bif_erlang::process::ProcessBifTable;
 use dreamvm_error::Class;
+use dreamvm_process::ProcessTable;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -64,15 +69,21 @@ fn list_of(elems: &[Term]) -> Term {
         .fold(nil(), |acc, e| cons(e, acc))
 }
 
-fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
-    *BIF_REGISTRY
-        .iter()
-        .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
-        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
-}
-
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).into_sync_result()
+    if let Some(entry) = BIF_REGISTRY.iter().find(|entry| {
+        entry.module == "erlang" && entry.function == function && entry.arity == arity
+    }) {
+        return (entry.func)(args).into_sync_result();
+    }
+
+    let bifs = ProcessBifTable::new();
+    let index = bifs
+        .lookup("erlang", function, arity)
+        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in either registry"));
+    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+    let caller = table.spawn(dreamvm_process::SpawnOpts::default());
+    bifs.dispatch(index, &caller, args, &mut table)
+        .into_sync_result()
 }
 
 fn expect_int(t: &Term) -> i64 {

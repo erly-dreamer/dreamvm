@@ -27,9 +27,12 @@
 // stand-in for PI, so the approx-constant lint does not apply here.
 #![allow(clippy::approx_constant)]
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
+use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BIF_REGISTRY;
+use dreamvm_bif_erlang::process::ProcessBifTable;
+use dreamvm_process::ProcessTable;
 use dreamvm_term::{AtomIndex, NativeRecord, ReprOwned, Term};
 use erly_symbols::{Atom, Pid, Port, Ref};
 use num_bigint::BigInt;
@@ -91,6 +94,16 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
         .iter()
         .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
+}
+
+fn call_process_bif(function: &str, arity: u32, args: &[Term]) -> dreamvm_error::NativeOutcome {
+    let bifs = ProcessBifTable::new();
+    let index = bifs
+        .lookup("erlang", function, arity)
+        .unwrap_or_else(|| panic!("process BIF erlang:{function}/{arity} not in registry"));
+    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+    let caller = table.spawn(dreamvm_process::SpawnOpts::default());
+    bifs.dispatch(index, &caller, args, &mut table)
 }
 
 fn phash2_1(t: &Term) -> i64 {
@@ -1129,7 +1142,7 @@ fn b2t_decodes_otp_compressed_payload() {
 /// runtime uses, returning the COMPRESSED_EXT-framed bytes.
 fn dreamvm_etf_t2b_compressed(t: &Term) -> Vec<u8> {
     let opts = list_of(&[atom_term("compressed")]);
-    let br = (find_bif("term_to_binary", 2).func)(&[t.clone(), opts]);
+    let br = call_process_bif("term_to_binary", 2, &[t.clone(), opts]);
     match br {
         dreamvm_error::NativeOutcome::Return(term) => match term.into_repr_owned() {
             ReprOwned::Binary(bytes) => bytes,
@@ -1147,7 +1160,7 @@ fn t2b_minor_version_matches_otp() {
     // OTP-29.0.1.
     let mk_opts = |v: i64| list_of(&[tuple(vec![atom_term("minor_version"), int(v)])]);
     let encode = |t: &Term, v: i64| -> Vec<u8> {
-        let br = (find_bif("term_to_binary", 2).func)(&[t.clone(), mk_opts(v)]);
+        let br = call_process_bif("term_to_binary", 2, &[t.clone(), mk_opts(v)]);
         match br {
             dreamvm_error::NativeOutcome::Return(term) => match term.into_repr_owned() {
                 ReprOwned::Binary(bytes) => bytes,

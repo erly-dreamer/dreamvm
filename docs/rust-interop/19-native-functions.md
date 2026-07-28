@@ -687,9 +687,10 @@ Trusted atom admission is permanent, including when it occurs in a module
 load callback that later vetoes or panics. Both methods work in ordinary NIFs,
 dirty NIFs, and Rustler's optional load callback. A dirty call borrows the
 exact VM decoder and atom admission only inside its worker arena. The NIF API
-rejects compressed ETF even when the compressed tag is nested. DREAM currently
-supports portable ETF here, not OTP's same-VM
-`LOCAL_EXT` encoding or local resource magic-reference recovery.
+rejects compressed ETF even when the compressed tag is nested. It also accepts
+an uncompressed same-VM `LOCAL_EXT` prefix after validating the VM-seeded hash;
+foreign or corrupted local bytes fail. Live resource magic references recover
+through both portable and local direct ETF without making the bytes owners.
 
 Choose the hash by purpose. `term.hash_phash2()` is the portable
 `erlang:phash2/1` result for BEAM/Rust partitioning or sharding.

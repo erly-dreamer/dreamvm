@@ -155,8 +155,11 @@ BIF and NIF decoding retains the 32 MiB default size bound but has no default
 depth ceiling. `erlang:binary_to_term/2` can still select an explicit
 `{max_term_depth, N}` bound.
 
-The helper intentionally does not accept `LOCAL_EXT`. Export-entry promotion is
-owned by code-loading seams: imports are active before `on_load`, successful
+The helper accepts uncompressed `LOCAL_EXT` only when its block hash matches
+the exact VM identity domain supplied by the calling environment. It preserves
+the same exact-prefix and safe/trusted admission rules as portable ETF;
+compressed input remains rejected. Export-entry promotion is owned by
+code-loading seams: imports are active before `on_load`, successful
 callbacks and delete flip the staging table, failed callbacks leave their stubs
 for the next unrelated flip, and purge does not flip or erase entries.
 

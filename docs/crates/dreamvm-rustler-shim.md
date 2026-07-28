@@ -424,11 +424,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   structural prefix validates. Admission stops at a semantic or atom-cap
   failure and otherwise survives a load veto or panic, while resource
   registration remains transactional. Dirty calls borrow the exact VM decoder
-  only for the worker invocation. VM-local `LOCAL_EXT` remains a named core ETF
-  gap for its block hash and compressed local-node encoding.
-  Resource payload recovery is separate: OTP's ordinary `NEWER_REFERENCE_EXT`
-  path saves and looks up a weak magic-reference association. DREAM does not
-  yet recover that payload after ETF decoding.
+  only for the worker invocation. Uncompressed same-VM `LOCAL_EXT` validates
+  its block hash and compact local identities through that exact decoder.
+  Resource payload recovery uses OTP's weak `NEWER_REFERENCE_EXT` association
+  for portable and local direct ETF; encoded bytes never own the payload.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not

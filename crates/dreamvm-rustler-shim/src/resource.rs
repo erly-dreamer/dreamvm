@@ -821,6 +821,19 @@ mod tests {
             })
         });
         let raw = encode(&call, &resource);
+        let local_bytes = dreamvm_etf::term_to_binary_local_in_domain(
+            &raw,
+            dreamvm_etf::MinorVersion::default(),
+            call.identity_domain(),
+        )
+        .unwrap();
+        let recovered_local =
+            dreamvm_etf::binary_to_term_in_domain(&local_bytes, call.identity_domain(), None)
+                .unwrap();
+        assert!(
+            recovered_local.magic_payload().is_some(),
+            "LOCAL_EXT NIL-node references use the same weak recovery hook"
+        );
         let bytes = dreamvm_etf::term_to_binary(&raw).unwrap();
         drop(raw);
 
@@ -848,6 +861,7 @@ mod tests {
 
         drop(recovered_resource);
         drop(recovered);
+        drop(recovered_local);
         drop(resource);
 
         let expired =
@@ -865,10 +879,23 @@ mod tests {
         let unsaved_raw = encode(&call, &unsaved);
         let plain_identity = RawTerm::reference(unsaved.allocation.reference().clone());
         let unsaved_bytes = dreamvm_etf::term_to_binary(&plain_identity).unwrap();
+        let unsaved_local_bytes = dreamvm_etf::term_to_binary_local_in_domain(
+            &plain_identity,
+            dreamvm_etf::MinorVersion::default(),
+            call.identity_domain(),
+        )
+        .unwrap();
         let measured =
             dreamvm_etf::external_size_opts(&unsaved_raw, dreamvm_etf::MinorVersion::default())
                 .unwrap();
         assert_eq!(measured, unsaved_bytes.len());
+        let measured_local = dreamvm_etf::external_size_local_in_domain(
+            &unsaved_raw,
+            dreamvm_etf::MinorVersion::default(),
+            call.identity_domain(),
+        )
+        .unwrap();
+        assert_eq!(measured_local, unsaved_local_bytes.len());
         drop(unsaved_raw);
         drop(unsaved);
         let after_sizing =
@@ -877,6 +904,16 @@ mod tests {
         assert!(
             after_sizing.magic_payload().is_none(),
             "external_size must not publish a recovery association"
+        );
+        let after_local_sizing = dreamvm_etf::binary_to_term_in_domain(
+            &unsaved_local_bytes,
+            call.identity_domain(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            after_local_sizing.magic_payload().is_none(),
+            "local external_size must not publish a recovery association"
         );
     }
 

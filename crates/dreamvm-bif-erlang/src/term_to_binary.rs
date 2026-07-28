@@ -89,9 +89,9 @@ pub(crate) struct T2bOptions {
     /// changes no output. Tracked only to enforce the OTP rule that
     /// `deterministic` and `local` are mutually exclusive.
     pub(crate) deterministic: bool,
-    /// `local` (OTP 26+): emit the node-local encoding optimisation. DREAM
-    /// does not implement local encoding (single-node terms encode identically
-    /// to the portable form), so the flag is accepted-and-validated only.
+    /// `local` (OTP 26+): emit `LOCAL_EXT`, seeded by this VM and using compact
+    /// node fields for identities owned by it. The bytes are intentionally
+    /// invalid in another VM. Mutually exclusive with `deterministic`.
     pub(crate) local: bool,
     /// `{minor_version, V}` with `V` in `0..=2`. Selects the ETF atom/float
     /// tag set: `V2` (default) emits modern UTF-8 atoms + `NEW_FLOAT_EXT`;
@@ -203,9 +203,18 @@ pub(crate) fn parse_t2b_option_list(opts: &Term) -> Result<T2bOptions, Exception
 /// ```
 ///
 /// OTP source: `external.c` `erts_term_to_binary_simple`.
-pub(crate) fn encode_term(term: &Term, opts: &T2bOptions) -> Result<Vec<u8>, Exception> {
-    let bytes = dreamvm_etf::term_to_binary_opts(term, opts.minor_version)
-        .map_err(|_| Exception::badarg_no_interner())?;
+pub(crate) fn encode_term(
+    term: &Term,
+    opts: &T2bOptions,
+    identity_domain: Option<&VmIdentityDomain>,
+) -> Result<Vec<u8>, Exception> {
+    let bytes = if opts.local {
+        let domain = identity_domain.ok_or_else(Exception::badarg_no_interner)?;
+        dreamvm_etf::term_to_binary_local_in_domain(term, opts.minor_version, domain)
+    } else {
+        dreamvm_etf::term_to_binary_opts(term, opts.minor_version)
+    }
+    .map_err(|_| Exception::badarg_no_interner())?;
     let level = match opts.compression {
         None | Some(0) => return Ok(bytes),
         Some(l) => l,
@@ -294,9 +303,9 @@ pub struct EncodeOptions {
     /// modern UTF-8 atoms + `NEW_FLOAT_EXT`; `V1`/`V0` emit the legacy tags
     /// byte-for-byte with OTP.
     pub minor_version: dreamvm_etf::MinorVersion,
-    /// Node-local encoding optimisation (OTP 26+ `local`). DREAM encodes
-    /// single-node terms identically to the portable form, so this is
-    /// accepted-and-validated only. Mutually exclusive with `deterministic`.
+    /// Node-local `LOCAL_EXT` encoding (OTP 26+ `local`). This context-free
+    /// Rust helper rejects it because producing valid local bytes requires an
+    /// exact VM identity domain. Mutually exclusive with `deterministic`.
     pub local: bool,
 }
 
@@ -309,6 +318,11 @@ pub enum EncodeError {
     /// `parse_t2b_opts` mutual-exclusion: `if (deterministic && local) return
     /// 0 /* badarg */;`).
     DeterministicAndLocal,
+    /// Local encoding was requested through the context-free Rust API.
+    ///
+    /// Use the BEAM `term_to_binary/2` BIF from a running VM; its process
+    /// context supplies the exact domain needed to validate the local format.
+    LocalRequiresVm,
     /// The term could not be encoded to the external term format.
     Encode,
 }
@@ -323,8 +337,8 @@ pub enum EncodeError {
 ///
 /// Returns [`EncodeError::DeterministicAndLocal`] when `opts` sets both
 /// `deterministic` and `local` (OTP rejects the combination with `badarg`),
-/// or [`EncodeError::Encode`] when the term cannot be encoded to the
-/// external term format.
+/// [`EncodeError::LocalRequiresVm`] when this context-free helper is asked for
+/// `LOCAL_EXT`, or [`EncodeError::Encode`] when the term cannot be encoded.
 pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, EncodeError> {
     // OTP's post-parse mutual-exclusion (see `check_t2b_option_combo`).
     if opts.deterministic && opts.local {
@@ -336,7 +350,10 @@ pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, En
         local: opts.local,
         minor_version: opts.minor_version,
     };
-    encode_term(term, &t2b).map_err(|_| EncodeError::Encode)
+    if t2b.local {
+        return Err(EncodeError::LocalRequiresVm);
+    }
+    encode_term(term, &t2b, None).map_err(|_| EncodeError::Encode)
 }
 
 // ---------------------------------------------------------------------------
@@ -376,23 +393,36 @@ fn charge_b2t_reductions(byte_len: usize) {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_binary", arity = 1, cost = 1)]
 pub fn bif_term_to_binary_1(term: Term) -> Result<Term, Exception> {
     let opts = T2bOptions::default();
-    let bytes = encode_term(&term, &opts)?;
+    let bytes = encode_term(&term, &opts, None)?;
     Ok(Term::binary(bytes))
 }
 
 /// `erlang:term_to_binary/2` -- serialise with options.
 ///
-/// Recognised options: `compressed`, `{compressed, Level}`, `{minor_version, V}`.
-/// Compression uses real zlib deflate (flate2) when Level > 0.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_binary", arity = 2, cost = 1)]
-pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
+/// Recognised options: `compressed`, `{compressed, Level}`, `{minor_version,
+/// V}`, `deterministic`, and `local`. Compression uses real zlib deflate when
+/// Level > 0; `local` emits VM-bound `LOCAL_EXT`.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "term_to_binary",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_term_to_binary_2_process(
+    _caller: &Pid,
+    term: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(|| term_to_binary_2_badarg(&term, &opts))?;
     let mut parsed = T2bOptions::default();
     for opt in &options {
         parse_t2b_option(opt, &mut parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
     }
     check_t2b_option_combo(&parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
-    let bytes = encode_term(&term, &parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
+    let bytes = encode_term(&term, &parsed, Some(table.identity_domain()))
+        .map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
     Ok(Term::binary(bytes))
 }
 
@@ -426,7 +456,7 @@ pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_iovec", arity = 1, cost = 1)]
 pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
     let opts = T2bOptions::default();
-    let bytes = encode_term(&term, &opts)?;
+    let bytes = encode_term(&term, &opts, None)?;
     let bin = Term::binary(bytes);
     // Single-element proper list: [bin].
     Ok(Term::cons(bin, Term::nil()))
@@ -434,22 +464,32 @@ pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
 
 /// `erlang:term_to_iovec/2` -- serialise with options, returning an iovec.
 ///
-/// Accepts the same option set as `term_to_binary/2` (`compressed`,
-/// `{compressed, L}`, `{minor_version, V}`).  Deterministic and local options
-/// are validated for OTP compat but do not change the output (DREAM always
-/// emits the canonical wire shape).  Unrecognised options raise `badarg`.
+/// Accepts the same option set as `term_to_binary/2`. Flattening the result is
+/// byte-identical to that BIF, including `LOCAL_EXT` for `local`.
+/// Unrecognised options raise `badarg`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/2` (NIF stub);
 /// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_2`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_iovec", arity = 2, cost = 1)]
-pub fn bif_term_to_iovec_2(term: Term, opts: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "term_to_iovec",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_term_to_iovec_2_process(
+    _caller: &Pid,
+    term: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
     let mut parsed = T2bOptions::default();
     for opt in &options {
         parse_t2b_option_iovec(opt, &mut parsed)?;
     }
     check_t2b_option_combo(&parsed)?;
-    let bytes = encode_term(&term, &parsed)?;
+    let bytes = encode_term(&term, &parsed, Some(table.identity_domain()))?;
     let bin = Term::binary(bytes);
     Ok(Term::cons(bin, Term::nil()))
 }
@@ -905,16 +945,17 @@ pub fn decode_nif_external_term(
     }
 
     let limits = DecodeLimits::default();
-    let prefix_len = dreamvm_etf::external_term_prefix_len_with_opts(data, limits).ok()?;
+    let prefix_len =
+        dreamvm_etf::external_term_prefix_len_with_opts_in_domain(data, limits, identity_domain)
+            .ok()?;
     let prefix = &data[..prefix_len];
 
     // Structurally validate the complete first term before trusted atom
     // admission. ERTS performs the same no-side-effect sizing pass, then its
     // decoder admits atoms and export stubs together in wire order.
     let (decoded, used) = if safe {
-        dreamvm_etf::binary_to_term_used_with_opts_in_domain(
+        dreamvm_etf::binary_to_term_used_structurally_validated_safe_in_domain(
             prefix,
-            true,
             atom_table,
             limits,
             identity_domain,
@@ -1036,6 +1077,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nif_safe_and_trusted_decode_same_vm_local_ext_prefixes() {
+        let domain = VmIdentityDomain::new();
+        let foreign = VmIdentityDomain::new();
+        let source = tuple(vec![atom("ok"), Term::pid(domain.mint_pid(47, 2).unwrap())]);
+        let mut bytes = dreamvm_etf::term_to_binary_local_in_domain(
+            &source,
+            dreamvm_etf::MinorVersion::V2,
+            &domain,
+        )
+        .unwrap();
+        let prefix_len = bytes.len();
+        bytes.extend_from_slice(&[0xde, 0xad]);
+
+        let atoms = AtomTable::default();
+        atoms.intern("ok").unwrap();
+        for safe in [true, false] {
+            let (decoded, used) =
+                super::decode_nif_external_term(&bytes, safe, &atoms, None, &domain).unwrap();
+            assert_eq!(decoded, source);
+            assert_eq!(used, prefix_len);
+            assert!(
+                super::decode_nif_external_term(&bytes, safe, &atoms, None, &foreign).is_none()
+            );
+        }
+
+        bytes[2] ^= 1;
+        assert!(super::decode_nif_external_term(&bytes, false, &atoms, None, &domain).is_none());
+    }
+
     /// Build a minimal `ProcessTable` for tests that exercise the
     /// `wants_process`-gated `binary_to_term/2` inner function.
     fn make_proc_table() -> ProcessTable {
@@ -1094,6 +1165,24 @@ mod tests {
 
     fn tuple(elems: Vec<Term>) -> Term {
         Term::tuple(elems)
+    }
+
+    fn with_test_process<T>(f: impl FnOnce(&Pid, &mut ProcessTable) -> T) -> T {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller = table.spawn(dreamvm_process::SpawnOpts::default());
+        f(&caller, &mut table)
+    }
+
+    fn bif_term_to_binary_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
+        with_test_process(|caller, table| {
+            bif_term_to_binary_2_process_inner(caller, term, opts, table)
+        })
+    }
+
+    fn bif_term_to_iovec_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
+        with_test_process(|caller, table| {
+            bif_term_to_iovec_2_process_inner(caller, term, opts, table)
+        })
     }
 
     fn small_utf8_atom_etf(name: &str) -> Vec<u8> {
@@ -1951,8 +2040,8 @@ mod tests {
 
     #[test]
     fn term_to_binary_2_dispatch_badarg_carries_erl_erts_error_info() {
-        let table = crate::BifTable::new();
-        let bif = table
+        let bifs = crate::process::ProcessBifTable::new();
+        let bif = bifs
             .lookup("erlang", "term_to_binary", 2)
             .expect("term_to_binary/2 must be registered");
         let term = atom("foo");
@@ -1960,10 +2049,11 @@ mod tests {
         let expected_args = list(vec![term.clone(), opts.clone()]);
         let expected_info = Term::map_from_pairs(vec![(atom("module"), atom("erl_erts_errors"))]);
 
-        let err = table
-            .dispatch(bif, &[term, opts])
-            .into_sync_result()
-            .expect_err("bad second argument must raise badarg");
+        let err = with_test_process(|caller, table| {
+            bifs.dispatch(bif, caller, &[term, opts], table)
+                .into_sync_result()
+                .expect_err("bad second argument must raise badarg")
+        });
 
         assert_eq!(err.value, atom("badarg"));
         assert_eq!(err.top_frame_args.as_deref(), Some(&expected_args));
@@ -2939,12 +3029,32 @@ mod tests {
         assert_eq!(back, tuple(vec![atom("a"), atom("b")]));
     }
 
-    /// `term_to_binary/2` accepts the bare `local` atom (OTP 26+), no effect.
+    /// `term_to_binary/2` emits a same-VM `LOCAL_EXT` value for `local`.
     #[test]
     fn term_to_binary_2_local_option_accepted() {
-        let bin = bif_term_to_binary_2_inner(atom("ok"), list(vec![atom("local")]))
-            .expect("term_to_binary/2 must accept the local option");
-        assert!(matches!(bin.view(), ReprView::Binary(_)));
+        with_test_process(|caller, table| {
+            let source = tuple(vec![atom("ok"), Term::pid(caller.clone())]);
+            let opts = list(vec![atom("local")]);
+            let bin =
+                bif_term_to_binary_2_process_inner(caller, source.clone(), opts.clone(), table)
+                    .expect("term_to_binary/2 must accept the local option");
+            let ReprView::Binary(bytes) = bin.view() else {
+                panic!("term_to_binary must return a binary");
+            };
+            assert_eq!(&bytes[..2], &[131, 121]);
+            assert_eq!(
+                dreamvm_etf::binary_to_term_in_domain(bytes, table.identity_domain(), None)
+                    .expect("same VM decodes its local bytes"),
+                source,
+            );
+
+            let iovec = bif_term_to_iovec_2_process_inner(caller, source, opts, table).unwrap();
+            let ReprView::Cons(iovec_bin, tail) = iovec.view() else {
+                panic!("term_to_iovec/2 returns one binary");
+            };
+            assert!(tail.is_nil());
+            assert_eq!(iovec_bin, &bin);
+        });
     }
 
     /// `term_to_binary/2` with both `deterministic` and `local` is `badarg`

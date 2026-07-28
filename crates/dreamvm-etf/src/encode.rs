@@ -4,7 +4,7 @@
 //! layout follow OTP's `erts/emulator/beam/external.c` `enc_term`; golden tests
 //! cover the byte-level contract.
 
-use dreamvm_term::{FunClosure, FunKind, ReprView, Term};
+use dreamvm_term::{FunClosure, FunKind, Pid, Port, Ref, ReprView, Term, VmIdentityDomain};
 use erly_etf::MinorVersion;
 use erly_symbols::Atom as ErlAtom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
@@ -41,6 +41,7 @@ const TAG_MAP_EXT: u8 = 116;
 const TAG_ATOM_UTF8_EXT: u8 = 118;
 const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 const TAG_V4_PORT_EXT: u8 = 120;
+const TAG_LOCAL_EXT: u8 = 121;
 
 /// Serialise a DREAM term to the 131-prefixed external term format under the
 /// given `minor_version`, walking the term directly (no `erly_etf::Term` tree).
@@ -69,8 +70,47 @@ fn encode(
         out: &mut out,
         minor_version,
         save_magic_references,
+        local_domain: None,
     };
     enc.write_term(term)?;
+    Ok(out)
+}
+
+pub(crate) fn term_to_binary_local(
+    term: &Term,
+    minor_version: MinorVersion,
+    domain: &VmIdentityDomain,
+) -> Result<Vec<u8>, EtfError> {
+    encode_local(term, minor_version, domain, true)
+}
+
+pub(crate) fn external_size_local(
+    term: &Term,
+    minor_version: MinorVersion,
+    domain: &VmIdentityDomain,
+) -> Result<usize, EtfError> {
+    encode_local(term, minor_version, domain, false).map(|bytes| bytes.len())
+}
+
+fn encode_local(
+    term: &Term,
+    minor_version: MinorVersion,
+    domain: &VmIdentityDomain,
+    save_magic_references: bool,
+) -> Result<Vec<u8>, EtfError> {
+    if !domain.accepts_local_identity() {
+        return Err(EtfError::ForeignVmLocalIdentity);
+    }
+    let mut out = vec![VERSION_BYTE, TAG_LOCAL_EXT, 0, 0, 0, 0];
+    let mut enc = Encoder {
+        out: &mut out,
+        minor_version,
+        save_magic_references,
+        local_domain: Some(domain),
+    };
+    enc.write_term(term)?;
+    let hash = crate::block_hash::block_hash(&out[6..], domain.local_ext_seed());
+    out[2..6].copy_from_slice(&hash.to_be_bytes());
     Ok(out)
 }
 
@@ -78,6 +118,7 @@ struct Encoder<'a> {
     out: &'a mut Vec<u8>,
     minor_version: MinorVersion,
     save_magic_references: bool,
+    local_domain: Option<&'a VmIdentityDomain>,
 }
 
 /// Work left by the direct encoder. Cursor frames visit compound children in
@@ -256,24 +297,9 @@ impl Encoder<'_> {
             // The canonical `AtomIndex` carries its name (ADR 0004); no table.
             ReprView::Atom(idx) => self.write_atom(idx.atom()),
 
-            ReprView::Pid(p) => {
-                p.with_erly_parts(|node, id, serial, creation| {
-                    self.push_u8(TAG_NEW_PID_EXT);
-                    self.write_atom(node);
-                    self.push_u32_be(id);
-                    self.push_u32_be(serial);
-                    self.push_u32_be(creation);
-                });
-            }
+            ReprView::Pid(pid) => self.write_pid(pid)?,
 
-            ReprView::Port(p) => {
-                p.with_erly_parts(|node, id, creation| {
-                    self.push_u8(TAG_V4_PORT_EXT);
-                    self.write_atom(node);
-                    self.push_u64_be(id);
-                    self.push_u32_be(creation);
-                });
-            }
+            ReprView::Port(port) => self.write_port(port)?,
 
             ReprView::Ref(r) => {
                 if self.save_magic_references
@@ -281,15 +307,7 @@ impl Encoder<'_> {
                 {
                     payload.save_reference(r)?;
                 }
-                r.with_erly_parts(|node, creation, ids| {
-                    self.push_u8(TAG_NEWER_REFERENCE_EXT);
-                    self.push_u16_be(ids.len() as u16);
-                    self.write_atom(node);
-                    self.push_u32_be(creation);
-                    for &word in ids {
-                        self.push_u32_be(word);
-                    }
-                });
+                self.write_ref(r)?;
             }
 
             ReprView::Tuple(elems) => {
@@ -501,6 +519,76 @@ impl Encoder<'_> {
         self.push_bytes(bytes);
     }
 
+    fn write_pid(&mut self, pid: &Pid) -> Result<(), EtfError> {
+        self.push_u8(TAG_NEW_PID_EXT);
+        if let Some(domain) = self.local_domain {
+            if let Some((id, serial)) = pid.local_parts(domain) {
+                self.push_u8(TAG_NIL_EXT);
+                self.push_u32_be(id);
+                self.push_u32_be(serial);
+                self.push_u32_be(0);
+                return Ok(());
+            }
+            if pid.is_internal() {
+                return Err(EtfError::ForeignVmLocalIdentity);
+            }
+        }
+        pid.with_erly_parts(|node, id, serial, creation| {
+            self.write_atom(node);
+            self.push_u32_be(id);
+            self.push_u32_be(serial);
+            self.push_u32_be(creation);
+        });
+        Ok(())
+    }
+
+    fn write_port(&mut self, port: &Port) -> Result<(), EtfError> {
+        self.push_u8(TAG_V4_PORT_EXT);
+        if let Some(domain) = self.local_domain {
+            if let Some(id) = port.local_parts(domain) {
+                self.push_u8(TAG_NIL_EXT);
+                self.push_u64_be(id);
+                self.push_u32_be(0);
+                return Ok(());
+            }
+            if port.is_internal() {
+                return Err(EtfError::ForeignVmLocalIdentity);
+            }
+        }
+        port.with_erly_parts(|node, id, creation| {
+            self.write_atom(node);
+            self.push_u64_be(id);
+            self.push_u32_be(creation);
+        });
+        Ok(())
+    }
+
+    fn write_ref(&mut self, reference: &Ref) -> Result<(), EtfError> {
+        self.push_u8(TAG_NEWER_REFERENCE_EXT);
+        self.push_u16_be(reference.ids().len() as u16);
+        if let Some(domain) = self.local_domain {
+            if let Some(ids) = reference.local_parts(domain) {
+                self.push_u8(TAG_NIL_EXT);
+                self.push_u32_be(0);
+                for &word in ids {
+                    self.push_u32_be(word);
+                }
+                return Ok(());
+            }
+            if reference.is_internal() {
+                return Err(EtfError::ForeignVmLocalIdentity);
+            }
+        }
+        reference.with_erly_parts(|node, creation, ids| {
+            self.write_atom(node);
+            self.push_u32_be(creation);
+            for &word in ids {
+                self.push_u32_be(word);
+            }
+        });
+        Ok(())
+    }
+
     /// Legacy FLOAT_EXT (99, mv0 only): a fixed 31-byte C `"%.20e"` field,
     /// zero-padded. Mirrors `erly_etf::encode::Encoder::write_float_ext`.
     fn write_float_ext(&mut self, f: f64) {
@@ -564,14 +652,7 @@ impl Encoder<'_> {
                 self.write_atom(closure.module.atom());
                 self.write_integer_field(old_index);
                 self.write_integer_field(old_uniq);
-                // Creator pid as NEW_PID_EXT.
-                creator.with_erly_parts(|node, id, serial, creation| {
-                    self.push_u8(TAG_NEW_PID_EXT);
-                    self.write_atom(node);
-                    self.push_u32_be(id);
-                    self.push_u32_be(serial);
-                    self.push_u32_be(creation);
-                });
+                self.write_pid(creator)?;
                 pending.push(EncodeFrame::FinishNewFun { body_start });
                 pending.push(EncodeFrame::Terms {
                     terms: &closure.env,

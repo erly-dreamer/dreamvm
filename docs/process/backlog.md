@@ -225,12 +225,6 @@ alone.
   identity keys in flat maps, ETS, registries, and Mnesia before choosing
   collection policy; preserve representation-independent BEAM Eq/Ord/Hash,
   the one-word `Term`, boxed-payload size guard, and same-domain hot paths.
-- **Core local ETF.** Implement OTP `LOCAL_EXT` and
-  `term_to_binary(Term, [local])` as a VM-identity-aware format: validate its
-  block hash and reconstruct the compressed node/creation representation for
-  nested local identities on ADR 0040's explicit provenance foundation. Keep
-  ordinary ETF unchanged. Resource
-  magic-reference payload recovery is independent of this format.
 - **Resource recovery through ordinary ETF.** Match OTP's ordinary
   `NEWER_REFERENCE_EXT` magic-reference path with a per-VM weak association
   owned by the Rustler resource domain and ETF runtime integration. Encoding

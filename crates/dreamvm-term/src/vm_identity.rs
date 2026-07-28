@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::RandomState};
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use arc_swap::ArcSwap;
@@ -701,11 +702,25 @@ fn non_distributed_wire_identity() -> VmWireIdentity {
     NON_DISTRIBUTED_WIRE_IDENTITY.clone()
 }
 
+static LOCAL_EXT_PROCESS_SECRET: LazyLock<u32> =
+    LazyLock::new(|| RandomState::new().hash_one(std::process::id()) as u32);
+static NEXT_LOCAL_EXT_DOMAIN: AtomicU32 = AtomicU32::new(0);
+
+fn next_local_ext_seed() -> u32 {
+    // Multiplication by an odd value is a permutation of all u32 values. This
+    // keeps every in-process VM distinct until the counter itself wraps, while
+    // RandomState's process-private key makes equal construction order in two
+    // OS processes overwhelmingly unlikely to select the same seed.
+    let ordinal = NEXT_LOCAL_EXT_DOMAIN.fetch_add(1, AtomicOrdering::Relaxed);
+    LOCAL_EXT_PROCESS_SECRET.wrapping_add(ordinal.wrapping_mul(0x9e37_79b9))
+}
+
 struct VmIdentityState {
     lifecycle: ArcSwap<VmIdentityLifecycle>,
     transition: Mutex<()>,
     runtime_owner: Arc<VmIdentityRuntimeOwnerGroup>,
     magic_reference_recovery: Mutex<Vec<Weak<dyn MagicReferenceRecovery>>>,
+    local_ext_seed: u32,
 }
 
 #[derive(Debug)]
@@ -764,6 +779,7 @@ impl VmIdentityDomain {
                 }),
             }),
             magic_reference_recovery: Mutex::new(Vec::new()),
+            local_ext_seed: next_local_ext_seed(),
         }))
     }
 
@@ -835,6 +851,19 @@ impl VmIdentityDomain {
     #[must_use]
     pub fn wire_identity(&self) -> VmWireIdentity {
         self.0.lifecycle.load().wire_identity()
+    }
+
+    /// Return this VM's opaque `LOCAL_EXT` block-hash seed.
+    ///
+    /// OTP derives one process-lifetime value from host, OS-process, and time
+    /// state during emulator startup. DREAM keeps the equivalent authority on
+    /// the VM identity domain because multiple independent VMs can coexist in
+    /// one host process. The value is intentionally opaque: only a caller that
+    /// already holds the exact domain may create or validate local ETF.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn local_ext_seed(&self) -> u32 {
+        self.0.local_ext_seed
     }
 
     /// Atomically snapshot the exact active distribution identity.
@@ -1798,6 +1827,12 @@ mod tests {
         assert!(!first.same_vm(&second));
         assert_ne!(first, second);
         assert_eq!(first.wire_identity(), second.wire_identity());
+        assert_eq!(first.local_ext_seed(), clone.local_ext_seed());
+        assert_ne!(
+            first.local_ext_seed(),
+            second.local_ext_seed(),
+            "independent in-process VMs must reject each other's LOCAL_EXT bytes"
+        );
     }
 
     #[test]

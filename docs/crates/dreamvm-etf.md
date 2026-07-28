@@ -34,6 +34,9 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
   Rustler/ERTS NIF decoding. It validates and sizes exactly the first ETF term,
   bounds that consumed prefix rather than irrelevant trailing bytes, and
   rejects `COMPRESSED_EXT` at any position before inflation.
+- VM-bound direct APIs encode, size, validate, and decode OTP `LOCAL_EXT`.
+  Context-free APIs reject it because the block hash and compact identity
+  nodes are meaningful only in the exact owning VM.
 - `etf_to_dream` interns decoded atoms into a node `AtomTable`.
   `etf_to_dream_unindexed` preserves canonical atom identity without adding a
   node-local table entry.
@@ -154,15 +157,18 @@ for the next unrelated successful flip. Delete performs a flip and purge does
 not, and neither removes an already-active entry. Each VM owns an independent
 table.
 
-`LOCAL_EXT` remains unsupported by the DREAM term codec. OTP tag 121 carries a
-hash over the local block and compresses nested local node identities. Support
-therefore requires VM-local validation and reconstruction rather than a
-portable-tag fallback. Magic-resource recovery is a separate runtime concern.
-The direct codec saves and looks up the weak payload association around
-ordinary `NEWER_REFERENCE_EXT`, whether or not `LOCAL_EXT` is used; its sizing
-path does not save. The Erlang BIF layer now applies the same association to
-`ref_to_list` / `list_to_ref`; generic distribution conversion still needs the
-hook. The parity register tracks those slices separately.
+OTP tag 121 carries a VM-seeded hash over one nested term and compresses
+same-VM pid, port, and reference nodes to `NIL_EXT`. DREAM's VM-bound direct
+codec validates that hash, reconstructs compact identities through the exact
+`VmIdentityDomain`, supports nested wrappers and an outer compressed envelope,
+and rejects foreign, corrupted, context-free, or terminal-VM use. The generic
+`erly_etf::Term` bridge remains intentionally portable and rejects the tag.
+
+Magic-resource recovery uses the same weak payload association for ordinary
+and local `NEWER_REFERENCE_EXT`. Actual encoding publishes the association;
+ordinary and local sizing do not. The Erlang BIF layer applies the same
+association to `ref_to_list` / `list_to_ref`; generic distribution conversion
+still needs the hook.
 
 ## Map encoding
 

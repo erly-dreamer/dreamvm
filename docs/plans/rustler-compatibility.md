@@ -23,9 +23,9 @@ evidence attached to every Rustler row.
 
 D2-VM, both D2-process slices, D2-resource, and scheduler-owned custom resource
 destructors are integrated. Resource monitoring/down callbacks and safe
-resource-backed binaries are complete in the current R3 slice. The next
-bounded restart point is the remaining identity-provenance evidence and
-`LOCAL_EXT` work; it does not reopen implicitly. AOT and generated NIF-cost
+resource-backed binaries are complete in the current R3 slice. `LOCAL_EXT` is
+complete on the identity-provenance foundation; the next bounded restart point
+is the remaining terminal evidence. AOT and generated NIF-cost
 work are independent programs whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
@@ -77,7 +77,7 @@ work are independent programs whose status is owned by their own plans.
      - [x] complete collection parity and connection-scoped retained state
        through ADR 0040; and
      - [ ] complete the remaining terminal lifecycle matrix.
-  7. [ ] Complete `LOCAL_EXT` and the remaining distribution stack-safety
+  7. [x] Complete `LOCAL_EXT` and the remaining distribution stack-safety
      work. The standalone erly and DREAM decoders are already
      default-unbounded.
   8. [x] Finish realistic ports and unchanged-dependency certification.
@@ -152,8 +152,9 @@ work are independent programs whose status is owned by their own plans.
   A destructor's no-caller environment also ships reference creation,
   portable ETF decoding, local liveness/name lookup, and local-pid send.
   Resource-down callbacks use that same bounded no-caller profile.
-  The exact remaining high-level tails are `LOCAL_EXT` and weak
-  resource-payload recovery. `Term::in_env` and `Reference::in_env` have
+  VM-bound `LOCAL_EXT` now works through Rustler safe/trusted decoding. The
+  remaining resource-payload work is generic/textual fan-out and terminal
+  certification. `Term::in_env` and `Reference::in_env` have
   Rustler's lifetime-generic signature and checked same-callback behavior.
   A distinct environment requires Rustler's handleless environment owner and
   is classified with that permanent boundary. Raw environment construction and
@@ -252,8 +253,8 @@ work are independent programs whose status is owned by their own plans.
   declined.
 - [x] Replace value-based local-identity heuristics with ADR 0040's explicit
   Internal/External wrappers and delete the recursive distribution/BIF
-  normalization walks. `LOCAL_EXT` and terminal evidence remain separate
-  unchecked work below.
+  normalization walks. `LOCAL_EXT` is complete; terminal evidence remains
+  separate unchecked work below.
   - [x] Pin mutable internal-pid ordering before choosing a DREAM collection
     policy. Run one compiled escript unchanged on pinned OTP and DREAM through
     a private EPMD; cover flat-map order, lookup, exact/coercing rebuild
@@ -419,7 +420,7 @@ work are independent programs whose status is owned by their own plans.
   receiver is its own sibling-scheduler tracer, and the null-message-env
   sequence-token behavior is preserved. The same-source oracle covers live,
   self, and dead delivery.
-- [ ] Finish `Env::binary_to_term` and `Env::binary_to_term_trusted` beyond the
+- [x] Finish `Env::binary_to_term` and `Env::binary_to_term_trusted` beyond the
   shipped portable-ETF subset for ordinary and initialization Envs. The
   source-exact methods, same-source oracle, and focused tests now cover exact
   prefix use, trailing bytes, safe/trusted atom admission, active
@@ -428,23 +429,20 @@ work are independent programs whose status is owned by their own plans.
   complete: declared imports survive lowering/artifacts, trusted decodes stage
   in wire order, successful flips (including `on_load` and delete) promote,
   purge never does, entries are per VM and monotonic, and visibility remains
-  distinct from callability. Two separate gaps remain: VM-local `LOCAL_EXT`
-  must build on the now-complete ADR 0040 wrapper foundation, while ordinary
-  `NEWER_REFERENCE_EXT` decode does not yet recover a Rustler resource
-  allocation from its weak magic-reference association. Own that
-  payload-recovery work now has its weak resource-domain table and direct ETF
-  encode/decode path: live same-VM allocations recover, expired and foreign
-  identities stay ordinary, encoded bytes are not owners, and sizing does not
-  publish an association. Textual `ref_to_list` exposure and same-VM
-  `list_to_ref` recovery now use the same weak table; expired and foreign
-  identities still become ordinary references, and terminal VM identity is
-  rejected. Generic distribution conversion, callback fan-out, and the
-  complete same-source differential matrix remain; no path may infer a payload
-  from reference identity alone.
+  distinct from callability. VM-local `LOCAL_EXT` now validates through the
+  exact ADR 0040 domain, and direct portable/local `NEWER_REFERENCE_EXT`
+  decoding recovers a live Rustler resource through its weak association.
+  Expired and foreign identities stay ordinary, encoded bytes are not owners,
+  and sizing does not publish an association. Textual `ref_to_list` exposure
+  and same-VM `list_to_ref` recovery use the same weak table; expired and
+  foreign identities remain ordinary references, and terminal VM identity is
+  rejected. Generic distribution conversion, callback fan-out, and the complete
+  same-source differential matrix remain; no path may infer a payload from
+  reference identity alone.
   - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.
-  - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary on ADR 0040's
+  - [x] Add VM-local `LOCAL_EXT` support at the core ETF boundary on ADR 0040's
     completed identity-provenance wrapper foundation.
   - [x] Complete the default-unbounded ETF stack-safety program and remove
     the decoder default depth ceilings. The
@@ -452,8 +450,8 @@ work are independent programs whose status is owned by their own plans.
     exact equality/ordering/hashing, flat sizing, structural clone/copy, direct
     encoding, safe-export walking, generic conversion, and the display-only
     DREAM-to-erly formatting bridge are iterative. The identity rewrite walks
-    are gone. `LOCAL_EXT`, cache-on/off distribution identity replay, and
-    terminal identity evidence remain under their explicit rows; they are not
+    are gone. Cache-on/off distribution identity replay and terminal identity
+    evidence remain under their explicit rows; they are not
     decoder depth ceilings.
     - [x] Replace recursive direct ETF container construction with explicit
       build frames while retaining the public legacy construction ceiling.

@@ -24,8 +24,8 @@ tested on stock Rustler and DREAM. Work proceeds through the remaining safe
 codec/helper tail, transactional resource identity and callbacks, monitors,
 realistic ports, explicit internal/external VM identity provenance for ETF and
 multi-VM boundaries, and a complete same-source differential ledger. ADR 0040
-fixes that cross-crate identity contract before `LOCAL_EXT` or heuristic
-normalization removal. D1's worker-local dirty arena and D2-VM's exact-VM
+supplies the cross-crate identity contract now used by `LOCAL_EXT` and by the
+removal of heuristic normalization walks. D1's worker-local dirty arena and D2-VM's exact-VM
 atom/reference/portable-ETF capability and D2-process read/send capabilities
 are complete. D2-resource's exact-generation normal and dirty `ResourceArc`
 construction and codecs are likewise certified by focused isolation tests plus

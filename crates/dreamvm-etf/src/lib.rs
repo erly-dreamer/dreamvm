@@ -63,10 +63,11 @@
 //! are not serialisable: a Rustler resource projects as a magic reference. An
 //! actual encode publishes only a weak same-VM association, so a live
 //! allocation can be recovered after decoding in that VM while portable bytes
-//! never own or resurrect it. `LOCAL_EXT`
-//! (tag 121) is not supported, since it requires VM-local identity
-//! reconstruction rather than a portable-tag fallback.
+//! never own or resurrect it. VM-bound APIs also support OTP's `LOCAL_EXT`
+//! (tag 121); generic APIs reject it because its compact identities and block
+//! hash are meaningful only in the exact VM that encoded them.
 
+mod block_hash;
 mod codec;
 mod conv;
 mod decode;
@@ -78,7 +79,7 @@ pub use codec::{
     binary_to_term_used_trusted_with_hooks, binary_to_term_used_trusted_with_hooks_in_domain,
     binary_to_term_used_with_opts, binary_to_term_used_with_opts_in_domain,
     binary_to_term_with_opts, intern_atoms, prescan_atoms_safe, term_to_binary,
-    term_to_binary_opts,
+    term_to_binary_local_in_domain, term_to_binary_opts,
 };
 // Rustler's NIF decoder needs a prevalidated one-term prefix and exact
 // consumed-length semantics. Keep these adapter-only hooks out of ordinary
@@ -86,9 +87,11 @@ pub use codec::{
 // decoders above.
 #[doc(hidden)]
 pub use codec::{
+    binary_to_term_used_structurally_validated_safe_in_domain,
     binary_to_term_used_structurally_validated_trusted_with_hooks,
-    binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain, external_size_opts,
-    external_term_prefix_len_with_opts,
+    binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain,
+    external_size_local_in_domain, external_size_opts, external_term_prefix_len_with_opts,
+    external_term_prefix_len_with_opts_in_domain,
 };
 pub use conv::{
     dream_to_etf, dream_to_etf_for_format, etf_to_dream, etf_to_dream_in_domain,

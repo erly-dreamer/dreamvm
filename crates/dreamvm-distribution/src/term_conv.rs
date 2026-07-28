@@ -55,7 +55,11 @@ impl From<dreamvm_etf::EtfError> for DistError {
             | dreamvm_etf::EtfError::SizeLimitExceeded { .. }
             | dreamvm_etf::EtfError::WireLimitExceeded { .. }
             | dreamvm_etf::EtfError::LegacyReferenceNumberOutOfRange
-            | dreamvm_etf::EtfError::MagicReferenceSave(_) => DistError::UnsupportedTermShape {
+            | dreamvm_etf::EtfError::MagicReferenceSave(_)
+            | dreamvm_etf::EtfError::LocalExtRequiresVm
+            | dreamvm_etf::EtfError::LocalExtHashMismatch
+            | dreamvm_etf::EtfError::ForeignVmLocalIdentity
+            | dreamvm_etf::EtfError::LocalIdentity(_) => DistError::UnsupportedTermShape {
                 reason: "codec-only error surfaced during term conversion",
             },
             dreamvm_etf::EtfError::IdentityClassification(error) => {

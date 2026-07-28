@@ -148,7 +148,7 @@ fn prescan_atoms_safe_with_limits(
 ) -> Result<(), EtfError> {
     // Lookup-only visitor: reject the payload the moment an atom name is not
     // already present in the node table (OTP `erts_atom_get`).
-    walk_atoms(payload, limits, &mut |name: String| {
+    walk_atoms(payload, limits, None, &mut |name: String| {
         if atom_table.by_name(&name).is_none() {
             Err(EtfError::SafeAtomRejected { name })
         } else {
@@ -179,19 +179,26 @@ fn prescan_atoms_safe_with_limits(
 /// arm -- `erts_atom_put(ep, len, char_enc, 0)` when `ERTS_DIST_EXT_BTT_SAFE`
 /// is not set (`external.c` ~3055-3067).
 pub fn intern_atoms(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfError> {
-    walk_atoms(payload, DecodeLimits::default(), &mut |name: String| {
-        atom_table.intern(&name).map(|_| ()).map_err(|error| {
-            use dreamvm_atom_table::AtomTableError;
+    walk_atoms(
+        payload,
+        DecodeLimits::default(),
+        None,
+        &mut |name: String| {
+            atom_table.intern(&name).map(|_| ()).map_err(|error| {
+                use dreamvm_atom_table::AtomTableError;
 
-            match error {
-                AtomTableError::CapExceeded { .. }
-                | AtomTableError::ProcessCapacityExceeded { .. } => EtfError::AtomTableCapExceeded,
-                AtomTableError::NameTooLong { .. } => {
-                    EtfError::Decode(erly_etf::DecodeError::InvalidAtom)
+                match error {
+                    AtomTableError::CapExceeded { .. }
+                    | AtomTableError::ProcessCapacityExceeded { .. } => {
+                        EtfError::AtomTableCapExceeded
+                    }
+                    AtomTableError::NameTooLong { .. } => {
+                        EtfError::Decode(erly_etf::DecodeError::InvalidAtom)
+                    }
                 }
-            }
-        })
-    })
+            })
+        },
+    )
 }
 
 /// Shared structural byte-walk over a raw ETF payload that visits every atom
@@ -207,12 +214,25 @@ pub fn intern_atoms(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfErr
 fn walk_atoms(
     payload: &[u8],
     limits: DecodeLimits,
+    identity_domain: Option<&VmIdentityDomain>,
     on_atom: &mut dyn FnMut(String) -> Result<(), EtfError>,
 ) -> Result<(), EtfError> {
     // Preserve fail-closed ordering: a truncated later sibling is reported
     // before a safe lookup or trusted interning callback sees an earlier atom.
-    scan_structure(payload, limits, CompressionPolicy::AllowRoot, None)?;
-    scan_structure(payload, limits, CompressionPolicy::AllowRoot, Some(on_atom))?;
+    scan_structure(
+        payload,
+        limits,
+        CompressionPolicy::AllowRoot,
+        None,
+        identity_domain,
+    )?;
+    scan_structure(
+        payload,
+        limits,
+        CompressionPolicy::AllowRoot,
+        Some(on_atom),
+        identity_domain,
+    )?;
     Ok(())
 }
 
@@ -261,6 +281,7 @@ enum CompressionPolicy {
 enum ScanFrame {
     Terms { remaining: usize, depth: u32 },
     Skip(usize),
+    FinishLocal { expected: u32, body_start: usize },
 }
 
 /// Validate and size one ETF term with an explicit frame stack.
@@ -274,6 +295,18 @@ fn scan_structure(
     limits: DecodeLimits,
     compression: CompressionPolicy,
     on_atom: Option<&mut dyn FnMut(String) -> Result<(), EtfError>>,
+    identity_domain: Option<&VmIdentityDomain>,
+) -> Result<usize, EtfError> {
+    scan_structure_with_local_hashes(payload, limits, compression, on_atom, identity_domain, true)
+}
+
+fn scan_structure_with_local_hashes(
+    payload: &[u8],
+    limits: DecodeLimits,
+    compression: CompressionPolicy,
+    on_atom: Option<&mut dyn FnMut(String) -> Result<(), EtfError>>,
+    identity_domain: Option<&VmIdentityDomain>,
+    validate_local_hashes: bool,
 ) -> Result<usize, EtfError> {
     if payload.first() == Some(&TAG_COMPRESSED) {
         if matches!(compression, CompressionPolicy::RejectAny) {
@@ -282,11 +315,25 @@ fn scan_structure(
             });
         }
         let (inflated, end) = inflate_compressed_payload(payload, 1, limits)?;
-        scan_uncompressed_structure(&inflated, limits, compression, on_atom)?;
+        scan_uncompressed_structure(
+            &inflated,
+            limits,
+            compression,
+            on_atom,
+            identity_domain,
+            validate_local_hashes,
+        )?;
         return Ok(end);
     }
 
-    scan_uncompressed_structure(payload, limits, compression, on_atom)
+    scan_uncompressed_structure(
+        payload,
+        limits,
+        compression,
+        on_atom,
+        identity_domain,
+        validate_local_hashes,
+    )
 }
 
 fn scan_uncompressed_structure(
@@ -294,6 +341,8 @@ fn scan_uncompressed_structure(
     limits: DecodeLimits,
     compression: CompressionPolicy,
     mut on_atom: Option<&mut dyn FnMut(String) -> Result<(), EtfError>>,
+    identity_domain: Option<&VmIdentityDomain>,
+    validate_local_hashes: bool,
 ) -> Result<usize, EtfError> {
     let mut pos = 0;
     let mut stack = vec![ScanFrame::Terms {
@@ -305,6 +354,22 @@ fn scan_uncompressed_structure(
         let (remaining, depth) = match frame {
             ScanFrame::Skip(bytes) => {
                 pos = checked_advance(payload, pos, bytes)?;
+                continue;
+            }
+            ScanFrame::FinishLocal {
+                expected,
+                body_start,
+            } => {
+                let domain = identity_domain.ok_or(EtfError::LocalExtRequiresVm)?;
+                if validate_local_hashes {
+                    let observed = crate::block_hash::block_hash(
+                        &payload[body_start..pos],
+                        domain.local_ext_seed(),
+                    );
+                    if observed != expected {
+                        return Err(EtfError::LocalExtHashMismatch);
+                    }
+                }
                 continue;
             }
             ScanFrame::Terms { remaining: 0, .. } => continue,
@@ -470,9 +535,17 @@ fn scan_uncompressed_structure(
                 });
             }
             TAG_LOCAL_EXT => {
-                return Err(EtfError::UnsupportedTermShape {
-                    reason: "unscannable tag in safe prescan",
+                let domain = identity_domain.ok_or(EtfError::LocalExtRequiresVm)?;
+                if !domain.accepts_local_identity() {
+                    return Err(EtfError::LocalExtRequiresVm);
+                }
+                let expected = read_u32(payload, pos)?;
+                pos += 4;
+                stack.push(ScanFrame::FinishLocal {
+                    expected,
+                    body_start: pos,
                 });
+                push_children(&mut stack, 1, depth, limits)?;
             }
             TAG_COMPRESSED => {
                 let reason = match compression {
@@ -619,6 +692,32 @@ pub fn external_size_opts(term: &Term, minor_version: MinorVersion) -> Result<us
     crate::encode::external_size(term, minor_version)
 }
 
+/// Encode one term in OTP's VM-local external format.
+///
+/// The wrapper is not portable: its block hash is seeded by `domain`, and
+/// Internal pid, port, and reference node fields are compressed to
+/// `NIL_EXT`. Internal identities owned by another VM are rejected rather
+/// than silently rebound.
+#[doc(hidden)]
+pub fn term_to_binary_local_in_domain(
+    term: &Term,
+    minor_version: MinorVersion,
+    domain: &VmIdentityDomain,
+) -> Result<Vec<u8>, EtfError> {
+    crate::encode::term_to_binary_local(term, minor_version, domain)
+}
+
+/// Return the uncompressed VM-local ETF byte size without publishing
+/// recoverable magic payload state.
+#[doc(hidden)]
+pub fn external_size_local_in_domain(
+    term: &Term,
+    minor_version: MinorVersion,
+    domain: &VmIdentityDomain,
+) -> Result<usize, EtfError> {
+    crate::encode::external_size_local(term, minor_version, domain)
+}
+
 /// Decode one 131-prefixed ETF term from `bytes`, allowing trailing bytes.
 ///
 /// OTP's `binary_to_term/1,2` silently ignores any bytes that follow the
@@ -704,7 +803,7 @@ pub fn binary_to_term_used_with_opts(
     atom_table: &AtomTable,
     limits: DecodeLimits,
 ) -> Result<(Term, usize), EtfError> {
-    validate_decode_options(bytes, safe, atom_table, limits)?;
+    validate_decode_options(bytes, safe, atom_table, limits, None)?;
     decode_one_term_used_from_prefix(bytes)
 }
 
@@ -719,8 +818,8 @@ pub fn binary_to_term_used_with_opts_in_domain(
     domain: &VmIdentityDomain,
     peer_lease: Option<&ExternalNodeLease>,
 ) -> Result<(Term, usize), EtfError> {
-    validate_decode_options(bytes, safe, atom_table, limits)?;
-    crate::decode::binary_to_term_used_in_domain(bytes, domain, peer_lease)
+    validate_decode_options(bytes, safe, atom_table, limits, Some(domain))?;
+    crate::decode::binary_to_term_used_prevalidated_in_domain(bytes, domain, peer_lease)
 }
 
 /// Decode a trusted term while admitting atoms and reporting each valid
@@ -741,7 +840,7 @@ pub fn binary_to_term_used_trusted_with_hooks(
     atom_hook: &mut dyn FnMut(&Atom) -> bool,
     hook: &mut dyn FnMut(Atom, Atom, u32),
 ) -> Result<(Term, usize), EtfError> {
-    validate_decode_options(bytes, false, atom_table, limits)?;
+    validate_decode_options(bytes, false, atom_table, limits, None)?;
     crate::decode::binary_to_term_used_trusted_with_hooks(bytes, atom_hook, hook)
 }
 
@@ -756,8 +855,8 @@ pub fn binary_to_term_used_trusted_with_hooks_in_domain(
     domain: &VmIdentityDomain,
     peer_lease: Option<&ExternalNodeLease>,
 ) -> Result<(Term, usize), EtfError> {
-    validate_decode_options(bytes, false, atom_table, limits)?;
-    crate::decode::binary_to_term_used_trusted_with_hooks_in_domain(
+    validate_decode_options(bytes, false, atom_table, limits, Some(domain))?;
+    crate::decode::binary_to_term_used_prevalidated_trusted_with_hooks_in_domain(
         bytes, atom_hook, hook, domain, peer_lease,
     )
 }
@@ -788,9 +887,40 @@ pub fn binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain(
     domain: &VmIdentityDomain,
     peer_lease: Option<&ExternalNodeLease>,
 ) -> Result<(Term, usize), EtfError> {
-    crate::decode::binary_to_term_used_trusted_with_hooks_in_domain(
+    crate::decode::binary_to_term_used_prevalidated_trusted_with_hooks_in_domain(
         bytes, atom_hook, hook, domain, peer_lease,
     )
+}
+
+/// Safe Rustler decode after the caller has validated and sliced one complete
+/// structural prefix.
+#[doc(hidden)]
+pub fn binary_to_term_used_structurally_validated_safe_in_domain(
+    bytes: &[u8],
+    atom_table: &AtomTable,
+    limits: DecodeLimits,
+    domain: &VmIdentityDomain,
+    peer_lease: Option<&ExternalNodeLease>,
+) -> Result<(Term, usize), EtfError> {
+    let payload = bytes
+        .get(1..)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
+    let mut check = |name: String| {
+        if atom_table.by_name(&name).is_none() {
+            Err(EtfError::SafeAtomRejected { name })
+        } else {
+            Ok(())
+        }
+    };
+    scan_structure_with_local_hashes(
+        payload,
+        limits,
+        CompressionPolicy::RejectAny,
+        Some(&mut check),
+        Some(domain),
+        false,
+    )?;
+    crate::decode::binary_to_term_used_prevalidated_in_domain(bytes, domain, peer_lease)
 }
 
 /// Return the exact byte length of the first version-prefixed ETF term while
@@ -820,7 +950,39 @@ pub fn external_term_prefix_len_with_opts(
     // NIF decoding rejects compressed tags before zlib work, including tags in
     // nested generic children. The scanner returns the exact first-term width
     // without considering trailing bytes.
-    let payload_end = scan_structure(payload, limits, CompressionPolicy::RejectAny, None)?;
+    let payload_end = scan_structure(payload, limits, CompressionPolicy::RejectAny, None, None)?;
+    checked_prefix_len(bytes, payload_end, limits)
+}
+
+/// VM-bound form of [`external_term_prefix_len_with_opts`] which validates
+/// `LOCAL_EXT` wrappers against the exact domain.
+#[doc(hidden)]
+pub fn external_term_prefix_len_with_opts_in_domain(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    domain: &VmIdentityDomain,
+) -> Result<usize, EtfError> {
+    if bytes.first() != Some(&131) {
+        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
+    }
+    let payload = bytes
+        .get(1..)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
+    let payload_end = scan_structure(
+        payload,
+        limits,
+        CompressionPolicy::RejectAny,
+        None,
+        Some(domain),
+    )?;
+    checked_prefix_len(bytes, payload_end, limits)
+}
+
+fn checked_prefix_len(
+    bytes: &[u8],
+    payload_end: usize,
+    limits: DecodeLimits,
+) -> Result<usize, EtfError> {
     let used = payload_end
         .checked_add(1)
         .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
@@ -863,7 +1025,7 @@ pub fn binary_to_term_with_opts(
     atom_table: &AtomTable,
     limits: DecodeLimits,
 ) -> Result<Term, EtfError> {
-    validate_decode_options(bytes, safe, atom_table, limits)?;
+    validate_decode_options(bytes, safe, atom_table, limits, None)?;
     decode_one_term_from_prefix(bytes)
 }
 
@@ -872,6 +1034,7 @@ fn validate_decode_options(
     safe: bool,
     atom_table: &AtomTable,
     limits: DecodeLimits,
+    identity_domain: Option<&VmIdentityDomain>,
 ) -> Result<(), EtfError> {
     // Minimum valid payload: 1 version byte + 1 tag byte.
     if bytes.is_empty() {
@@ -892,7 +1055,7 @@ fn validate_decode_options(
     // enforces a finite caller-selected depth limit before construction. The
     // direct decoder itself is iterative and has no separate depth ceiling.
     let payload = if bytes.len() > 1 { &bytes[1..] } else { &[] };
-    check_depth(payload, limits)?;
+    check_depth(payload, limits, identity_domain)?;
 
     // Safe-mode atom prescan: must run BEFORE the full decode so that no new
     // atoms are interned. The direct decoder interns canonical symbols while
@@ -902,15 +1065,31 @@ fn validate_decode_options(
     // OTP source: `external.c` `binary_to_term_2` atom tag handling with
     // `ERTS_DIST_EXT_BTT_SAFE` set.
     if safe {
-        prescan_atoms_safe_with_limits(payload, atom_table, limits)?;
+        walk_atoms(payload, limits, identity_domain, &mut |name: String| {
+            if atom_table.by_name(&name).is_none() {
+                Err(EtfError::SafeAtomRejected { name })
+            } else {
+                Ok(())
+            }
+        })?;
     }
 
     Ok(())
 }
 
 /// Count container nesting without constructing a term.
-fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
-    scan_structure(payload, limits, CompressionPolicy::AllowRoot, None)?;
+fn check_depth(
+    payload: &[u8],
+    limits: DecodeLimits,
+    identity_domain: Option<&VmIdentityDomain>,
+) -> Result<(), EtfError> {
+    scan_structure(
+        payload,
+        limits,
+        CompressionPolicy::AllowRoot,
+        None,
+        identity_domain,
+    )?;
     Ok(())
 }
 
@@ -926,6 +1105,155 @@ mod tests {
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn local_ext_round_trips_only_in_its_exact_vm_and_keeps_raw_codec_closed() {
+        let domain = VmIdentityDomain::new();
+        let foreign = VmIdentityDomain::new();
+        let term = Term::tuple(vec![
+            Term::int(42),
+            Term::pid(domain.mint_pid(7, 3).unwrap()),
+            Term::port(domain.mint_port(11).unwrap()),
+            Term::reference(domain.mint_ref([13, 0, 0]).unwrap()),
+        ]);
+
+        let bytes = term_to_binary_local_in_domain(&term, MinorVersion::V2, &domain).unwrap();
+        assert_eq!(&bytes[..2], &[131, TAG_LOCAL_EXT]);
+        assert_eq!(
+            u32::from_be_bytes(bytes[2..6].try_into().unwrap()),
+            crate::block_hash::block_hash(&bytes[6..], domain.local_ext_seed())
+        );
+        assert_eq!(
+            binary_to_term_in_domain(&bytes, &domain, None).unwrap(),
+            term
+        );
+        assert!(matches!(
+            binary_to_term_in_domain(&bytes, &foreign, None),
+            Err(EtfError::LocalExtHashMismatch)
+        ));
+        assert!(matches!(
+            binary_to_term(&bytes),
+            Err(EtfError::LocalExtRequiresVm)
+        ));
+
+        // Internal identities are compressed to NIL_EXT plus creation zero.
+        assert!(
+            bytes
+                .windows(2)
+                .any(|window| window == [TAG_NEW_PID_EXT, TAG_NIL_EXT])
+        );
+        assert!(
+            bytes
+                .windows(2)
+                .any(|window| window == [TAG_V4_PORT_EXT, TAG_NIL_EXT])
+        );
+        assert!(
+            bytes
+                .windows(4)
+                .any(|window| window == [TAG_NEWER_REFERENCE_EXT, 0, 3, TAG_NIL_EXT])
+        );
+    }
+
+    #[test]
+    fn local_ext_supports_nested_wrappers_trailing_bytes_and_outer_compression() {
+        use std::io::Write as _;
+
+        let domain = VmIdentityDomain::new();
+        let leaf = Term::pid(domain.mint_pid(19, 2).unwrap());
+        let local = term_to_binary_local_in_domain(&leaf, MinorVersion::V2, &domain).unwrap();
+
+        let mut nested = vec![131, TAG_SMALL_TUPLE_EXT, 1];
+        nested.extend_from_slice(&local[1..]);
+        let expected = Term::tuple(vec![leaf.clone()]);
+        assert_eq!(
+            binary_to_term_in_domain(&nested, &domain, None).unwrap(),
+            expected
+        );
+
+        nested.extend_from_slice(&[0xde, 0xad]);
+        let (decoded, used) = binary_to_term_used_with_opts_in_domain(
+            &nested,
+            false,
+            &AtomTable::default(),
+            DecodeLimits::default(),
+            &domain,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(used, nested.len() - 2);
+
+        let raw = &local[1..];
+        let mut deflater =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        deflater.write_all(raw).unwrap();
+        let compressed = deflater.finish().unwrap();
+        let mut outer = vec![131, TAG_COMPRESSED];
+        outer.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        outer.extend_from_slice(&compressed);
+        assert_eq!(
+            binary_to_term_in_domain(&outer, &domain, None).unwrap(),
+            leaf
+        );
+    }
+
+    #[test]
+    fn local_ext_rejects_corruption_and_internal_identity_from_another_vm() {
+        let domain = VmIdentityDomain::new();
+        let foreign = VmIdentityDomain::new();
+        let term = Term::pid(domain.mint_pid(23, 1).unwrap());
+        let mut bytes = term_to_binary_local_in_domain(&term, MinorVersion::V2, &domain).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            binary_to_term_in_domain(&bytes, &domain, None),
+            Err(EtfError::LocalExtHashMismatch)
+        ));
+        assert!(matches!(
+            term_to_binary_local_in_domain(&term, MinorVersion::V2, &foreign),
+            Err(EtfError::ForeignVmLocalIdentity)
+        ));
+    }
+
+    #[test]
+    fn local_ext_tracks_one_vm_across_node_transitions_and_rejects_terminal_encode() {
+        let domain = VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let term = Term::pid(domain.mint_pid(31, 4).unwrap());
+        let before = term_to_binary_local_in_domain(&term, MinorVersion::V2, &domain).unwrap();
+        assert_eq!(
+            binary_to_term_in_domain(&before, &domain, None).unwrap(),
+            term
+        );
+
+        for (node, creation) in [
+            ("local-one@identity.test", 7),
+            ("local-two@identity.test", 8),
+        ] {
+            let token = domain.begin_distribution_incarnation().unwrap();
+            let mut reservation =
+                NodeIdentityReservation::exact(NodeName::parse(node).unwrap(), creation).unwrap();
+            domain
+                .activate_distribution(&token, &mut reservation)
+                .unwrap();
+            // NIL_EXT reconstructs through the owning domain, not through a
+            // node-name snapshot captured when the bytes were produced.
+            assert_eq!(
+                binary_to_term_in_domain(&before, &domain, None).unwrap(),
+                term
+            );
+            assert_eq!(
+                term_to_binary_local_in_domain(&term, MinorVersion::V2, &domain).unwrap(),
+                before
+            );
+            domain.finish_distribution_stop(token).unwrap();
+        }
+
+        drop(runtime_owner);
+        assert!(matches!(
+            term_to_binary_local_in_domain(&term, MinorVersion::V2, &domain),
+            Err(EtfError::ForeignVmLocalIdentity)
+        ));
     }
 
     #[test]
@@ -1258,13 +1586,13 @@ mod tests {
             "prefix sizing must ignore trailing bytes after a 100k-deep term"
         );
         assert_eq!(
-            scan_structure(&payload, limits, CompressionPolicy::AllowRoot, None).unwrap(),
+            scan_structure(&payload, limits, CompressionPolicy::AllowRoot, None, None).unwrap(),
             payload.len()
         );
 
         let truncated = &payload[..payload.len() - 1];
         assert!(matches!(
-            scan_structure(truncated, limits, CompressionPolicy::AllowRoot, None),
+            scan_structure(truncated, limits, CompressionPolicy::AllowRoot, None, None),
             Err(EtfError::Decode(erly_etf::DecodeError::Truncated))
         ));
     }
@@ -1279,9 +1607,9 @@ mod tests {
         let at_limit = unary_tuple_payload(LIMIT as usize, &[TAG_NIL_EXT]);
         let over_limit = unary_tuple_payload(LIMIT as usize + 1, &[TAG_NIL_EXT]);
 
-        assert!(check_depth(&at_limit, limits).is_ok());
+        assert!(check_depth(&at_limit, limits, None).is_ok());
         assert!(matches!(
-            check_depth(&over_limit, limits),
+            check_depth(&over_limit, limits, None),
             Err(EtfError::DepthLimitExceeded {
                 depth,
                 max: LIMIT,
@@ -1309,7 +1637,7 @@ mod tests {
         };
 
         assert_eq!(
-            scan_structure(&payload, limits, CompressionPolicy::AllowRoot, None).unwrap(),
+            scan_structure(&payload, limits, CompressionPolicy::AllowRoot, None, None).unwrap(),
             payload.len()
         );
     }
@@ -1343,6 +1671,7 @@ mod tests {
                 visited.push(name);
                 Ok(())
             }),
+            None,
         )
         .unwrap();
 

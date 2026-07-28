@@ -501,16 +501,36 @@ pub fn bif_external_size_1(term: Term) -> Result<Term, Exception> {
 /// `external_size(T, [{compressed,6}])` returns the same value as
 /// `external_size(T)`, while `byte_size(term_to_binary(T, [{compressed,6}]))`
 /// is far smaller.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "external_size", arity = 2, cost = 1)]
-pub fn bif_external_size_2(term: Term, opts: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "external_size",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_external_size_2_process(
+    _caller: &dreamvm_term::Pid,
+    term: Term,
+    opts: Term,
+    table: &mut dreamvm_process::ProcessTable,
+) -> Result<Term, Exception> {
     // Reuse `term_to_binary/2`'s canonical option parser so the accepted
     // surface (compressed, {compressed,L}, {minor_version,V}, deterministic,
     // local, and the deterministic/local mutual-exclusion) stays in lockstep.
     let parsed = crate::term_to_binary::parse_t2b_option_list(&opts)?;
     // OTP sizes the UNCOMPRESSED encoding regardless of the accepted
     // compression option. `minor_version` is preserved -- it changes size.
-    let size = dreamvm_etf::external_size_opts(&term, parsed.minor_version)
-        .map_err(|_| Exception::badarg_no_interner())?;
+    // The sizing pass must not publish a magic-reference recovery entry.
+    let size = if parsed.local {
+        dreamvm_etf::external_size_local_in_domain(
+            &term,
+            parsed.minor_version,
+            table.identity_domain(),
+        )
+    } else {
+        dreamvm_etf::external_size_opts(&term, parsed.minor_version)
+    }
+    .map_err(|_| Exception::badarg_no_interner())?;
     Ok(Term::from(size as i64))
 }
 
@@ -7231,6 +7251,14 @@ mod phase4_iter_tests {
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
     }
+
+    fn bif_external_size_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
+        let mut table = dreamvm_process::ProcessTable::new(std::sync::Arc::new(
+            dreamvm_atom_table::AtomTable::default(),
+        ));
+        let caller = table.spawn(dreamvm_process::SpawnOpts::default());
+        bif_external_size_2_process_inner(&caller, term, opts, &mut table)
+    }
     /// Call `erlang:system_flag/2` from a unit test. The BIF became
     /// `wants_process = true` for the `reset_seq_trace` arm (which walks the
     /// process table); the other flags ignore the table. Spin up a throwaway
@@ -9850,7 +9878,7 @@ mod phase4_iter_tests {
             compression: Some(9),
             ..Default::default()
         };
-        let t2b_len = encode_term(&t, &opts).expect("encode_term ok").len() as i64;
+        let t2b_len = encode_term(&t, &opts, None).expect("encode_term ok").len() as i64;
 
         let result = bif_external_size_2_inner(t, compressed_opts(9)).expect("external_size/2 ok");
         let ReprView::Int(got) = result.view() else {
@@ -9875,6 +9903,26 @@ mod phase4_iter_tests {
             uncompressed, level_zero,
             "external_size/2 with compressed=0 must equal external_size/1"
         );
+    }
+
+    #[test]
+    fn external_size_local_counts_the_local_wrapper_and_ignores_compression() {
+        let term = atom("ok");
+        let local = Term::cons(atom("local"), Term::nil());
+        let local_compressed =
+            Term::cons(atom("local"), Term::cons(atom("compressed"), Term::nil()));
+        let portable = bif_external_size_1_inner(term.clone()).unwrap();
+        let local_size = bif_external_size_2_inner(term.clone(), local).unwrap();
+        let local_compressed_size = bif_external_size_2_inner(term, local_compressed).unwrap();
+
+        let ReprView::Int(portable) = portable.view() else {
+            panic!("external_size/1 returns an integer");
+        };
+        let ReprView::Int(local_size) = local_size.view() else {
+            panic!("external_size/2 returns an integer");
+        };
+        assert_eq!(local_size, portable + 5, "LOCAL_EXT adds tag plus hash");
+        assert_eq!(local_compressed_size, Term::from(local_size));
     }
 
     // ---- os:set_signal/2 ----
