@@ -56,7 +56,8 @@ fn ok() -> Term {
 // outcome_from_call_reply tests
 // ---------------------------------------------------------------------------
 
-/// CallReply::Reply propagates envelope, reply, and state into Outcome::Reply.
+/// CallReply::Reply propagates reply routing, reply, and state into
+/// Outcome::Reply without retaining the request payload.
 #[test]
 fn outcome_from_call_reply_reply_carries_envelope_and_reply() {
     let envelope = test_envelope();
@@ -64,7 +65,7 @@ fn outcome_from_call_reply_reply_carries_envelope_and_reply() {
         reply_term: ok(),
         state: 11u32,
     };
-    let outcome = outcome_from_call_reply(reply, envelope.clone());
+    let outcome = outcome_from_call_reply(reply, envelope.from_pid.clone(), envelope.tag.clone());
     match outcome {
         Outcome::Reply {
             envelope: env,
@@ -73,7 +74,11 @@ fn outcome_from_call_reply_reply_carries_envelope_and_reply() {
         } => {
             assert_eq!(env.from_pid, envelope.from_pid, "from pid propagated");
             assert_mref_tag(&env.tag, &tag_ref());
-            assert_eq!(env.request, envelope.request, "request propagated");
+            assert_eq!(
+                env.request,
+                Term::Nil,
+                "reply routing does not retain the request"
+            );
             assert_eq!(reply_term, ok());
             assert_eq!(state, 11u32);
         }
@@ -91,7 +96,8 @@ fn reply_hibernate_replies_and_preserves_state() {
             reply_term: ok(),
             state: 17u32,
         },
-        envelope.clone(),
+        envelope.from_pid.clone(),
+        envelope.tag.clone(),
     );
 
     let mut stub = StubSubstrate::new("host@stub");
@@ -106,12 +112,14 @@ fn reply_hibernate_replies_and_preserves_state() {
 /// Every no-reply callback family carries the same hibernate instruction.
 #[test]
 fn no_reply_hibernate_actions_map_to_hibernate_outcomes() {
+    let envelope = test_envelope();
     let deferred = outcome_from_call_reply(
         CallReply::DeferHibernate {
             envelope: test_envelope(),
             state: 1u32,
         },
-        test_envelope(),
+        envelope.from_pid,
+        envelope.tag,
     );
     assert!(matches!(deferred, Outcome::Hibernate(1)));
     assert!(matches!(
@@ -133,7 +141,7 @@ fn outcome_from_call_reply_stop_carries_envelope_and_reply() {
         reason: normal(),
         state: 42u32,
     };
-    let outcome = outcome_from_call_reply(reply, envelope.clone());
+    let outcome = outcome_from_call_reply(reply, envelope.from_pid.clone(), envelope.tag.clone());
     match outcome {
         Outcome::StopWithReply {
             envelope: env,
@@ -158,7 +166,7 @@ fn outcome_from_call_reply_stop_noreply_drops_envelope() {
         reason: normal(),
         state: 99u32,
     };
-    let outcome = outcome_from_call_reply(reply, envelope);
+    let outcome = outcome_from_call_reply(reply, envelope.from_pid, envelope.tag);
     match outcome {
         Outcome::StopNoReply { reason, state } => {
             assert_eq!(reason, normal());
@@ -177,7 +185,7 @@ fn outcome_from_call_reply_defer_drops_envelope() {
         envelope: deferred_envelope,
         state: 7u32,
     };
-    let outcome = outcome_from_call_reply(reply, reply_envelope);
+    let outcome = outcome_from_call_reply(reply, reply_envelope.from_pid, reply_envelope.tag);
     match outcome {
         Outcome::Continue(state) => assert_eq!(state, 7u32),
         _ => panic!("expected Outcome::Continue for Defer"),

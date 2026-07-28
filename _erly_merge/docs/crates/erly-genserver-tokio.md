@@ -190,9 +190,11 @@ tokio task spawned by `spawn_genserver`.
 
 ## Performance budget
 
-Inherits `erly-genserver-core`'s budget. The drive loop is I/O-bound
-(awaiting `AsyncMailbox::recv`); callback dispatch overhead is negligible.
-Deferred benchmarks per ADR 0015.
+Inherits `erly-genserver-core`'s budget. Async call dispatch retains only
+the caller PID and reply tag, then moves the request envelope into the
+callback; it does not deep-clone the request payload. The drive loop is
+I/O-bound (awaiting `AsyncMailbox::recv`). Deferred benchmarks per ADR
+0015.
 
 ## Definition of done
 

@@ -319,8 +319,13 @@ pub(crate) async fn dispatch_async<G: AsyncGenServer>(
 ) -> Outcome<G::State> {
     match classify(event) {
         Dispatch::Call(envelope) => {
-            let reply_envelope = envelope.clone();
-            outcome_from_call_reply(G::handle_call(state, envelope).await, reply_envelope)
+            let reply_from_pid = envelope.from_pid.clone();
+            let reply_tag = envelope.tag.clone();
+            outcome_from_call_reply(
+                G::handle_call(state, envelope).await,
+                reply_from_pid,
+                reply_tag,
+            )
         }
         Dispatch::Cast(msg) => outcome_from_cast_reply(G::handle_cast(state, msg).await),
         Dispatch::Info(msg) => outcome_from_info_reply(G::handle_info(state, msg).await),

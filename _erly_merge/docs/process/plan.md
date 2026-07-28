@@ -91,12 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Demand-driven compressed ETF inflation.** The decoder now grows its
-inflated output buffer only as zlib produces bytes, with explicit growth
-capped at the declared-size sentinel. A tiny malformed stream can no
-longer turn a spoofed 32 MiB declaration into an immediate 32 MiB
-allocation. The full `erly-etf` suite, OTP oracles, doctests, and the
-workspace gate are green.
+**Payload-free gen_call reply routing.** Sync and Tokio gen_server
+dispatch now retain only the caller PID and reply tag before moving the
+original request envelope into the callback. Reply outcomes carry an
+explicitly payload-free envelope, eliminating the unconditional deep
+request clone from every Rust-side gen_server call. Both focused crate
+suites and the workspace gate are green.
 
 ## Recent discoveries
 

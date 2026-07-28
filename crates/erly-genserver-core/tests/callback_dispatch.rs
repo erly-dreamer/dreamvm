@@ -285,15 +285,6 @@ fn default_handle_sys_ignores_all() {
     assert!(matches!(reply, SysReply::Ignore { .. }));
 }
 
-/// GenCallEnvelope is Clone -- drive loop clones it before passing to callback.
-#[test]
-fn gen_call_envelope_clones() {
-    let env = ping_envelope();
-    let cloned = env.clone();
-    assert_eq!(env.from_pid, cloned.from_pid);
-    assert_eq!(env.request, cloned.request);
-}
-
 // ---------------------------------------------------------------------------
 // Additional dispatch tests: stop/defer/StopNoReply through dispatch_event +
 // apply_outcome, exercising the full callback->outcome->apply chain.

@@ -152,7 +152,7 @@ enum ContinueApply<S> { Done, Timeout, Hibernate, Chain, Stop }
 fn continue_apply_from_reply<S>(ContinueReply<S>) -> ContinueApply<S>
 fn dispatch_continue<G: GenServer>(state: G::State, cont: Term)
     -> ContinueApply<G::State>
-fn outcome_from_call_reply<St>(CallReply<St>, GenCallEnvelope) -> Outcome<St>
+fn outcome_from_call_reply<St>(CallReply<St>, Pid, GenCallTag) -> Outcome<St>
 fn outcome_from_cast_reply<St>(CastReply<St>) -> Outcome<St>
 fn outcome_from_info_reply<St>(InfoReply<St>) -> Outcome<St>
 fn outcome_from_sys_reply<St>(SysReply<St>, Pid, GenCallTag) -> Outcome<St>
@@ -258,11 +258,12 @@ nodes.
 ## Performance budget
 
 Cold-path / "don't be embarrassing": the dispatch surface allocates only
-the synthesised info-message tuples and clones the gen_call envelope to
-retain the reply tag (one clone per inbound call, unavoidable: the
-callback consumes the request, the reply path needs the tag). No
-per-message heap churn beyond that. No benchmark gate at v0.1; the work
-is bounded by term size, set by the peer.
+the synthesised info-message tuples. For an inbound gen_call it clones
+only the small caller PID and reply tag before moving the original
+request envelope into the callback; reply outcomes carry `Term::Nil` in
+the request field because routing never reads the request payload. No
+request-sized clone occurs on the ordinary call path. No benchmark gate
+at v0.1; the work is bounded by term size, set by the peer.
 
 ## Runtime stance
 
@@ -285,11 +286,11 @@ this crate; neither requires that this crate know about their runtimes.
       `erly-node-substrate-conformance` driving `dispatch_event` +
       `apply_outcome`) live here (`tests/cross_substrate.rs`).
 - [x] Callback-dispatch unit tests (`tests/callback_dispatch.rs`,
-      15 tests): `GenServer` trait dispatch without node I/O --
+      14 tests): `GenServer` trait dispatch without node I/O --
       call/cast/info/sys routing, all reply variants including
       `StopNoReply` and `Defer`.
 - [x] Dispatch-internals unit tests (`tests/dispatch_internals.rs`,
-      14 tests): direct coverage of `outcome_from_*` mappers and
+      16 tests): direct coverage of `outcome_from_*` mappers and
       `classify`: each `SubstrateEvent` variant mapped to the
       expected `Dispatch`, each reply variant mapped to the expected
       `Outcome`.

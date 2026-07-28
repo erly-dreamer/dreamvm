@@ -171,12 +171,22 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
 
 /// Map a [`CallReply`] into an [`Outcome`].
 ///
-/// The `envelope` must be the cloned envelope retained before handing the
-/// original to the callback (the reply path needs the tag).
-pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelope) -> Outcome<St> {
+/// `from_pid` and `tag` are the routing fields retained before handing the
+/// original envelope to the callback. The request payload is deliberately not
+/// retained: reply routing never reads it.
+pub fn outcome_from_call_reply<St>(
+    reply: CallReply<St>,
+    from_pid: Pid,
+    tag: GenCallTag,
+) -> Outcome<St> {
+    let reply_envelope = || GenCallEnvelope {
+        from_pid,
+        tag,
+        request: Term::Nil,
+    };
     match reply {
         CallReply::Reply { reply_term, state } => Outcome::Reply {
-            envelope,
+            envelope: reply_envelope(),
             reply_term,
             state,
         },
@@ -185,13 +195,13 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             state,
             after_ms,
         } => Outcome::ReplyTimeout {
-            envelope,
+            envelope: reply_envelope(),
             reply_term,
             state,
             after_ms,
         },
         CallReply::ReplyHibernate { reply_term, state } => Outcome::ReplyHibernate {
-            envelope,
+            envelope: reply_envelope(),
             reply_term,
             state,
         },
@@ -214,15 +224,14 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             reason,
             state,
         } => Outcome::StopWithReply {
-            envelope,
+            envelope: reply_envelope(),
             reply_term,
             reason,
             state,
         },
         CallReply::StopNoReply { reason, state } => {
-            // Envelope is dropped; no reply is sent to the caller. The caller
-            // hangs until its timeout fires. OTP reference: gen_server.erl:2561-2562.
-            let _ = envelope;
+            // No reply is sent to the caller. The caller hangs until its timeout
+            // fires. OTP reference: gen_server.erl:2561-2562.
             Outcome::StopNoReply { reason, state }
         }
     }
@@ -291,10 +300,9 @@ pub fn outcome_from_sys_reply<St>(
 pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> Outcome<G::State> {
     match classify(event) {
         Dispatch::Call(env) => {
-            // Clone the envelope before handing ownership to the callback so
-            // the reply path retains the reply tag.
-            let reply_envelope = env.clone();
-            outcome_from_call_reply(G::handle_call(state, env), reply_envelope)
+            let reply_from_pid = env.from_pid.clone();
+            let reply_tag = env.tag.clone();
+            outcome_from_call_reply(G::handle_call(state, env), reply_from_pid, reply_tag)
         }
         Dispatch::Cast(msg) => outcome_from_cast_reply(G::handle_cast(state, msg)),
         Dispatch::Info(msg) => outcome_from_info_reply(G::handle_info(state, msg)),
@@ -465,7 +473,9 @@ pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
 ///
 /// Carries the next state and, for reply-bearing variants, the
 /// [`GenCallEnvelope`] and reply term [`apply_outcome`] sends back to the
-/// caller. The substrate-neutral product of [`dispatch_event`]: a foreign
+/// caller. Reply envelopes retain only routing metadata; their request field is
+/// [`Term::Nil`] because reply routing never reads the consumed request
+/// payload. The substrate-neutral product of [`dispatch_event`]: a foreign
 /// driver inspects it directly or feeds it to [`apply_outcome`].
 pub enum Outcome<S> {
     /// Continue with the new state; no reply.
