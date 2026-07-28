@@ -82,6 +82,9 @@
 //! Pos}}` SHAPE matches, but a non-PCRE2 engine cannot reproduce PCRE2's exact
 //! strings).
 
+#[path = "support/env_bif.rs"]
+mod env_bif;
+
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};
@@ -166,8 +169,23 @@ fn replace(t: &BifTable, subj: Term, re: Term, rep: Term, opts: Term) -> Outcome
 fn split(t: &BifTable, subj: Term, re: Term, opts: Term) -> Outcome {
     call(t, "re", "split", 3, &[subj, re, opts])
 }
-fn compile(t: &BifTable, re: Term, opts: Term) -> Term {
-    term_of(call(t, "re", "compile", 2, &[re, opts]), "compile")
+fn compile_outcome(re: Term, opts: Term) -> Outcome {
+    match env_bif::call("re", "compile", 2, &[re, opts]) {
+        NativeOutcome::Return(term) => Outcome::Term(term),
+        NativeOutcome::Except(e) => {
+            assert_eq!(
+                e.class.as_str(),
+                "error",
+                "re:compile/2 must raise an error-class exception"
+            );
+            Outcome::Badarg
+        }
+        other => panic!("re:compile/2 is synchronous; unexpected: {other:?}"),
+    }
+}
+
+fn compile(_t: &BifTable, re: Term, opts: Term) -> Term {
+    term_of(compile_outcome(re, opts), "compile")
 }
 
 // ---------------------------------------------------------------------------
@@ -1398,25 +1416,13 @@ fn compile_error_shapes() {
     // `{error, _}` shape is reserved for a real PATTERN error, never an option
     // error. (Was `{error, badopt}` before the differential-sweep fix.)
     assert_badarg(
-        call(
-            &t,
-            "re",
-            "compile",
-            2,
-            &[bin("a"), list(vec![atom("totally_bogus_option")])],
-        ),
+        compile_outcome(bin("a"), list(vec![atom("totally_bogus_option")])),
         "compile_unknown_option_is_badarg",
     );
     // A bad *tuple* option likewise raises (probed OTP 29.0.1:
     // `re:compile(<<"a">>,[{bogus,1}])` -> `error:badarg`).
     assert_badarg(
-        call(
-            &t,
-            "re",
-            "compile",
-            2,
-            &[bin("a"), list(vec![tup(vec![atom("bogus"), int(1)])])],
-        ),
+        compile_outcome(bin("a"), list(vec![tup(vec![atom("bogus"), int(1)])])),
         "compile_unknown_tuple_option_is_badarg",
     );
 }

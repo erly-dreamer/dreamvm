@@ -9,8 +9,12 @@
 
 mod mock_interner;
 
-use dreamvm_bif_erlang::BIF_REGISTRY;
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::{BIF_REGISTRY, ProcessBifKind, ProcessBifTable};
 use dreamvm_error::Class;
+use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -38,6 +42,18 @@ fn call_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
     (find_bif(function, 1).func)(args)
         .into_sync_result()
         .unwrap_err()
+}
+
+fn call_process_bif(function: &str, arity: u32, args: &[Term]) -> dreamvm_error::NativeOutcome {
+    let bifs = ProcessBifTable::new();
+    let idx = bifs
+        .lookup("erlang", function, arity)
+        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in ProcessBifTable"));
+    assert_eq!(bifs.kind(idx), Some(ProcessBifKind::Table));
+
+    let mut processes = ProcessTable::new(Arc::new(AtomTable::default()));
+    let caller = processes.spawn(SpawnOpts::default());
+    bifs.dispatch(idx, &caller, args, &mut processes)
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +424,7 @@ fn external_fun_of_arity(arity: u32) -> Term {
 }
 
 fn fun_info(fun: &Term, key: &str) -> Term {
-    let br = (find_bif("fun_info", 2).func)(&[fun.clone(), atom_term(key)]);
+    let br = call_process_bif("fun_info", 2, &[fun.clone(), atom_term(key)]);
     let res = match br {
         dreamvm_error::NativeOutcome::Return(t) => t,
         dreamvm_error::NativeOutcome::Except(e) => {
@@ -497,7 +513,7 @@ fn fun_info_new_uniq_returns_undefined_for_unknown_md5() {
     // 16-byte module MD5 is only attached when `op_make_fun3` runs against a
     // loaded `DreamModule`). With no MD5 available, OTP returns
     // `{new_uniq, undefined}`; we do the same.
-    let val = (find_bif("fun_info", 2).func)(&[local_fun(vec![]), atom_term("new_uniq")]);
+    let val = call_process_bif("fun_info", 2, &[local_fun(vec![]), atom_term("new_uniq")]);
     let t = match val {
         dreamvm_error::NativeOutcome::Return(t) => t,
         other => panic!("fun_info(new_uniq) must return a Term, got {other:?}"),
@@ -516,7 +532,7 @@ fn fun_info_new_uniq_returns_undefined_for_unknown_md5() {
 
 #[test]
 fn fun_info_non_fun_is_badarg() {
-    let res = (find_bif("fun_info", 2).func)(&[int(42), atom_term("type")]);
+    let res = call_process_bif("fun_info", 2, &[int(42), atom_term("type")]);
     assert!(
         res.into_sync_result().is_err(),
         "fun_info/2 on a non-fun must raise badarg"

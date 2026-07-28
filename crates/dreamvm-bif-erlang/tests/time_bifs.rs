@@ -29,6 +29,9 @@
 
 use std::collections::HashSet;
 
+#[path = "support/env_bif.rs"]
+mod env_bif;
+
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::Class;
 use dreamvm_term::{ReprView, Term};
@@ -492,10 +495,13 @@ fn system_time_approximates_monotonic_plus_offset() {
 
 #[test]
 fn make_ref_values_are_unique() {
-    let t = BifTable::new();
+    let mut env = env_bif::EnvBifHarness::new();
     let mut seen = HashSet::new();
     for _ in 0..100_000 {
-        let r = call(&t, "make_ref", &[]).expect("make_ref/0 must not error");
+        let r = env
+            .call("erlang", "make_ref", 0, &[])
+            .into_sync_result()
+            .expect("make_ref/0 must not error");
         match r.view() {
             ReprView::Ref(rf) => {
                 // The full ref identity (all id words) must be distinct. Render

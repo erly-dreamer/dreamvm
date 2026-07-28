@@ -3,16 +3,12 @@
 //! Refs minted before distribution use `nonode@nohost`. A VM constructed with
 //! a node name uses that identity for refs minted by its process table.
 //!
-//! # Binary isolation
-//!
-//! This is a standalone test binary because `seed_live_node` writes a
-//! process-wide `OnceLock`. Keeping it isolated preserves the unseeded clock
-//! and identity assumptions in `time_bifs.rs`.
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifTable, VmRegistries, lifecycle::seed_live_node, vm_registries};
+#[path = "support/env_bif.rs"]
+mod env_bif;
+
 use dreamvm_error::NativeOutcome;
 use dreamvm_process::ProcessTable;
 use dreamvm_term::{
@@ -32,36 +28,35 @@ fn ref_node(t: &Term) -> String {
     }
 }
 
-/// Invoke `erlang:make_ref/0` through the `BifTable` and return the `Term`.
-fn invoke_make_ref(t: &BifTable) -> Term {
-    let bif_ref = t
-        .lookup("erlang", "make_ref", 0)
-        .expect("erlang:make_ref/0 must be in BifTable");
-    match t.dispatch(bif_ref, &[]) {
+/// Invoke `erlang:make_ref/0` through its Env dispatch pole.
+fn invoke_make_ref(domain: VmIdentityDomain) -> Term {
+    match env_bif::call_in_domain(domain, "erlang", "make_ref", 0, &[]) {
         NativeOutcome::Return(term) => term,
         other => panic!("make_ref/0 returned unexpected NativeOutcome variant: {other:?}"),
     }
 }
 
 // ---------------------------------------------------------------------------
-// make_ref/0 -- uses LIVE_NODE_ATOM global (post-seed only in this binary)
+// make_ref/0 -- uses the process table's exact VM identity domain
 // ---------------------------------------------------------------------------
 
-/// After `seed_live_node`, `make_ref/0` carries the live node atom.
+/// After distribution activation, `make_ref/0` carries the live node atom.
 ///
 /// The pre-seed path (nonode@nohost) is covered by `time_bifs.rs` which never
 /// seeds the live node atom.
 #[test]
 fn make_ref_carries_live_node_after_dist_up() {
-    // Install a fresh per-VM registry into the slot-scoped thread-local
-    // so the seed lands somewhere `make_ref/0`'s read path will see.
-    // Standalone-test-binary isolation means no other test in this
-    // process touches the same Arc.
-    let vm = Arc::new(VmRegistries::new());
-    vm_registries::set_current_vm(Arc::clone(&vm));
-    seed_live_node(&vm, "testnode@127.0.0.1");
-    let t = BifTable::new();
-    let term = invoke_make_ref(&t);
+    let domain = VmIdentityDomain::new();
+    let owner = domain
+        .begin_distribution_incarnation()
+        .expect("begin test node incarnation");
+    let mut reservation =
+        NodeIdentityReservation::exact(NodeName::parse("testnode@127.0.0.1").unwrap(), 1)
+            .expect("reserve test node identity");
+    domain
+        .activate_distribution(&owner, &mut reservation)
+        .expect("activate test node identity");
+    let term = invoke_make_ref(domain);
     assert_eq!(
         ref_node(&term),
         "testnode@127.0.0.1",

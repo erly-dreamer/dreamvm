@@ -1860,7 +1860,7 @@ fn cancel_and_read_unknown_ref_return_false() {
 
     // A fresh make_ref-shaped ref (creation 0, high id words) that was never a
     // timer -- the wheel has no entry under it.
-    let fake = make_ref_term(&pt, 987654, 321);
+    let fake = make_ref_term(&pt, 200_000, 321);
 
     let c = dispatch(
         &table,
