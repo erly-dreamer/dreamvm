@@ -1961,9 +1961,9 @@ fn bif_erts_internal_is_system_process(
 /// - `link` -- atomically link the caller to the new process.
 /// - `monitor` -- place a monitor on the new process from the caller.
 ///
-/// Unsupported options (accepted silently to avoid crashing OTP lib calls):
-/// `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`, `priority`,
-/// `message_queue_data`.
+/// Heap, priority, message-queue, monitor, link, async-distribution, and
+/// scheduler options follow OTP's strict option grammar. Unknown or malformed
+/// entries raise `badarg` before a child is created.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `spawn_opt_4`. Returns
 /// `{Pid, MonitorRef}` when `SPO_MONITOR` is set, `Pid` otherwise.
@@ -2014,9 +2014,9 @@ fn bif_spawn_opt_4(
             ReprView::Nil => break,
             ReprView::Cons(pair_h, pair_t) => {
                 let head = &pair_h;
-                if is_atom_named(head, "link") {
+                if is_atom_named(head, "link") || opt_is_link_request(head)? {
                     do_link = true;
-                } else if opt_is_monitor_request(head) {
+                } else if opt_is_monitor_request(head)? {
                     do_monitor = true;
                 } else {
                     parse_heap_spawn_opt(head, &mut spawn_opts)?;
@@ -2159,8 +2159,7 @@ fn bif_spawn_opt_4(
 /// ## Options
 ///
 /// `link` and `monitor` are honoured (mirroring `spawn_opt/4`). Other
-/// options are silently accepted for OTP-lib compatibility, matching
-/// the spawn_opt/4 surface.
+/// recognized options use the same strict parser as `spawn_opt/4`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `spawn_opt/2` body
 /// (lowering rule) + `erts/emulator/beam/bif.c` `spawn_opt_4` (the
@@ -2190,8 +2189,7 @@ fn bif_spawn_opt_2(
         None => return Err(Exception::badarg_no_interner()),
     };
 
-    // Parse opts -- same surface as spawn_opt/4 (link, monitor; heap opts;
-    // others silently accepted for OTP-lib compat).
+    // Parse opts through the same strict surface as spawn_opt/4.
     let mut do_link = false;
     let mut do_monitor = false;
     let mut spawn_opts = SpawnOpts::default();
@@ -2201,9 +2199,9 @@ fn bif_spawn_opt_2(
             ReprView::Nil => break,
             ReprView::Cons(pair_h, pair_t) => {
                 let head = &pair_h;
-                if is_atom_named(head, "link") {
+                if is_atom_named(head, "link") || opt_is_link_request(head)? {
                     do_link = true;
-                } else if opt_is_monitor_request(head) {
+                } else if opt_is_monitor_request(head)? {
                     do_monitor = true;
                 } else {
                     parse_heap_spawn_opt(head, &mut spawn_opts)?;
@@ -8642,32 +8640,43 @@ fn build_max_heap_size_map(size: usize, kill: bool, error_logger: bool) -> Term 
 ///   - the tuple `{monitor, MonitorOpts}` where `MonitorOpts` is a *list*
 ///     (e.g. `[]`, `[{alias, demonitor}]`, `[{tag, T}]`).
 ///
-/// A non-list `MonitorOpts` (e.g. a map `#{}`) is `badarg` in OTP. DREAM does
-/// not yet implement custom alias/tag monitor semantics, so the `MonitorOpts`
-/// content is accepted but not acted on -- the observable contract DREAM
-/// honours is the `{Pid, Ref}` return shape, which is what the tuple form
-/// selects. (DREAM's leniency on the *content* matches its existing leniency on
-/// other spawn options; see the parser comments.)
+/// A non-list or malformed `MonitorOpts` is `badarg` in OTP. DREAM does not
+/// yet apply custom alias/tag semantics to the spawned monitor, but validates
+/// the list with the ordinary `monitor/3` parser before creating the child.
 ///
 /// OTP source: `erts/emulator/beam/erl_create_process` option parse; the
 /// `am_monitor` arm accepts both the atom and the `{monitor, List}` tuple
 /// (`bif.c` `spawn_opt` / `erl_bif_info` spawn-option handling).
-fn opt_is_monitor_request(opt: &Term) -> bool {
+fn opt_is_monitor_request(opt: &Term) -> Result<bool, Exception> {
     if is_atom_named(opt, "monitor") {
-        return true;
+        return Ok(true);
     }
     if let ReprView::Tuple(elems) = opt.view()
         && elems.len() == 2
         && is_atom_named(&elems[0], "monitor")
     {
-        // The tuple form is a monitor request only when MonitorOpts is a list
-        // (OTP raises badarg for a non-list, e.g. a map). DREAM treats a
-        // non-list value as "not a monitor request" and falls through to the
-        // silent-accept path rather than raising, matching its lenient stance
-        // on other malformed-but-harmless spawn options.
-        return is_list_or_nil(&elems[1]);
+        let _ = parse_monitor_opts(&elems[1])?;
+        return Ok(true);
     }
-    false
+    Ok(false)
+}
+
+/// Recognize and validate the tuple-form spawn link option.
+fn opt_is_link_request(opt: &Term) -> Result<bool, Exception> {
+    let ReprView::Tuple(elems) = opt.view() else {
+        return Ok(false);
+    };
+    if elems.len() != 2 || !is_atom_named(&elems[0], "link") {
+        return Ok(false);
+    }
+    let mut cur = &elems[1];
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(true),
+            ReprView::Cons(head, tail) if is_atom_named(head, "priority") => cur = tail,
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
 }
 
 /// Parse a single heap-related `spawn_opt` option into `opts`.
@@ -8677,16 +8686,13 @@ fn opt_is_monitor_request(opt: &Term) -> bool {
 /// `{max_heap_size, N | #{size=>N, kill=>Bool, error_logger=>Bool}}`,
 /// `{priority, normal | high | low | max}`.
 ///
-/// Unrecognised options are silently accepted (OTP-lib compat).
-/// A well-formed but invalid value (negative int, bad atom) returns `badarg`.
+/// Unrecognised options and invalid values return `badarg`.
 ///
 /// OTP source: `bif.c` `spawn_opt_4` option-parsing loop.
 fn parse_heap_spawn_opt(opt: &Term, out: &mut SpawnOpts) -> Result<(), Exception> {
     let (key, val) = match opt.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
-        // Atom options other than `link`/`monitor` are silently accepted.
-        ReprView::Atom(_) => return Ok(()),
-        _ => return Ok(()),
+        _ => return Err(Exception::badarg_no_interner()),
     };
 
     if is_atom_named(&key, "min_heap_size") {
@@ -8775,8 +8781,26 @@ fn parse_heap_spawn_opt(opt: &Term, out: &mut SpawnOpts) -> Result<(), Exception
         // OTP: `{priority, Level}` -- initial scheduling priority.
         // OTP source: `bif.c` spawn_opt loop `am_priority`.
         out.priority = Some(term_to_priority(&val)?);
+    } else if is_atom_named(&key, "async_dist") {
+        // The ProcessTable spawn seam cannot yet select distribution send
+        // behavior, but the option still has OTP's strict boolean grammar.
+        if !is_atom_named(&val, "true") && !is_atom_named(&val, "false") {
+            return Err(Exception::badarg_no_interner());
+        }
+    } else if is_atom_named(&key, "scheduler") {
+        // Scheduler binding is applied above the ProcessTable layer. Validate
+        // the documented id range here rather than accepting an arbitrary
+        // value that cannot mean a scheduler.
+        let total = crate::vm_registries::current_or_fallback()
+            .total_schedulers
+            .load(std::sync::atomic::Ordering::Acquire);
+        match val.view() {
+            ReprView::Int(n) if n >= 0 && usize::try_from(n).is_ok_and(|n| n <= total) => {}
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    } else {
+        return Err(Exception::badarg_no_interner());
     }
-    // All other `{Key, Value}` options silently accepted for OTP-lib compat.
     Ok(())
 }
 
@@ -16006,6 +16030,45 @@ mod tests {
             kind: dreamvm_term::FunKind::Local,
             creator: None,
         })
+    }
+
+    #[test]
+    fn spawn_opt_rejects_unknown_and_malformed_options_before_spawning() {
+        let at = Arc::new(AtomTable::default());
+        let invalid_options = [
+            cached_atom!("unknown_spawn_option"),
+            Term::int(42),
+            Term::tuple(vec![cached_atom!("unknown_spawn_option"), Term::int(1)]),
+            Term::tuple(vec![
+                cached_atom!("priority"),
+                cached_atom!("normal"),
+                Term::int(1),
+            ]),
+            Term::tuple(vec![
+                cached_atom!("monitor"),
+                Term::cons(cached_atom!("unknown_monitor_option"), Term::nil()),
+            ]),
+            Term::tuple(vec![
+                cached_atom!("link"),
+                Term::cons(cached_atom!("unknown_link_option"), Term::nil()),
+            ]),
+        ];
+
+        for option in invalid_options {
+            let mut pt = make_table_with_atoms(Arc::clone(&at));
+            let caller = pt.spawn(SpawnOpts::default());
+            let before = pt.len();
+            let target = make_local_fun(&at, 0);
+            let opts = Term::cons(option, Term::nil());
+            let err = bif_spawn_opt_2_inner(&caller, target, opts, &mut pt)
+                .expect_err("invalid spawn option must raise");
+            assert!(
+                matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                "expected badarg, got {:?}",
+                err.value,
+            );
+            assert_eq!(pt.len(), before, "a rejected option must not spawn a child");
+        }
     }
 
     #[test]
