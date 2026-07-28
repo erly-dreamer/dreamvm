@@ -1847,10 +1847,11 @@ impl ProcessKernel {
                     RegName::Pid(pid) => Some(pid),
                     RegName::Port(_) => None,
                 }),
-            SendDest::RemotePid(_)
-            | SendDest::RemoteName { .. }
-            | SendDest::AliasRef { .. }
-            | SendDest::LocalAliasRef { .. } => {
+            SendDest::LocalAliasRef { alias_ref } => {
+                self.table.deliver_external_alias(&alias_ref, msg, false);
+                return;
+            }
+            SendDest::RemotePid(_) | SendDest::RemoteName { .. } | SendDest::AliasRef { .. } => {
                 tracing::warn!("remote or alias send rejected by native process kernel");
                 return;
             }

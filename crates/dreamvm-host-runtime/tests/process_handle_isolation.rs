@@ -92,7 +92,15 @@ fn colliding_counters() -> (
         process_b.erly_pid(),
         "independent VMs must exercise an equal raw-pid collision"
     );
-    assert_ne!(process_a.pid(), process_b.pid());
+    assert_eq!(
+        process_a.pid(),
+        process_b.pid(),
+        "pid equality follows the BEAM value even when local authority differs"
+    );
+    assert!(
+        process_a.pid().exact_local_identity_key() != process_b.pid().exact_local_identity_key(),
+        "colliding BEAM values must retain distinct VM-local authority"
+    );
     (vm_a, vm_b, process_a, process_b)
 }
 
@@ -150,7 +158,15 @@ fn colliding_pids_never_cross_vm_process_handles() {
         process_b.erly_pid(),
         "independent nonode pid spaces must exercise the canonical collision"
     );
-    assert_ne!(process_a.pid(), process_b.pid());
+    assert_eq!(
+        process_a.pid(),
+        process_b.pid(),
+        "pid equality follows the BEAM value even when local authority differs"
+    );
+    assert!(
+        process_a.pid().exact_local_identity_key() != process_b.pid().exact_local_identity_key(),
+        "colliding BEAM values must retain distinct VM-local authority"
+    );
     let process_a_clone = process_a.clone();
     assert_eq!(process_a, process_a_clone);
     assert_ne!(process_a, process_b);
@@ -235,7 +251,15 @@ fn colliding_pids_never_cross_vm_process_handles() {
         .spawn_service_blocking(counter_spec())
         .expect("spawn recreated counter");
     assert_eq!(process_a.erly_pid(), process_c.erly_pid());
-    assert_ne!(process_a.pid(), process_c.pid());
+    assert_eq!(
+        process_a.pid(),
+        process_c.pid(),
+        "recreated non-distributed VMs can mint the same BEAM pid value"
+    );
+    assert!(
+        process_a.pid().exact_local_identity_key() != process_c.pid().exact_local_identity_key(),
+        "a recreated VM must never inherit the old VM's local authority"
+    );
 
     let stale: Result<i64, CallError> =
         vm_c.node().call_blocking(process_a, Add(100), CALL_TIMEOUT);

@@ -4311,8 +4311,10 @@ impl Scheduler {
                     trace_token: None,
                 });
             }
-            SendDest::LocalAliasRef { .. } => {
-                tracing::warn!("off-VM send to a local alias is unsupported");
+            SendDest::LocalAliasRef { alias_ref } => {
+                self.kernel
+                    .table
+                    .deliver_external_alias(&alias_ref, msg.into_term(), false);
             }
         }
     }

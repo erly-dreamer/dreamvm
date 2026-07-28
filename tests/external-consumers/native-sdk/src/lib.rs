@@ -28,7 +28,7 @@ use sdk::process::{
     AsyncCtx, AtomError, AtomInternError, AtomTableError, CallError, Child, CompileError,
     DetachedReplyError, EvalError, Fiber, FiberCallError, FiberEvalError, FiberMultiCallOutcome,
     FiberRecvTimeout, FiberTimeout, FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome,
-    NodeDest, NodeDestError, Port, ProcessEffectError,
+    ErlPid, NodeDest, NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
     SupervisorStartError, ThreadCtx, TryRecvError, WaitError, atom,
@@ -148,7 +148,7 @@ pub fn typed_callback_monitor(
 }
 
 /// Raw callbacks use the canonical `Ref` carried by the ETF `DOWN` tuple.
-pub fn raw_callback_monitor(context: &mut Ctx<'_>, target: Pid) -> Result<Ref, EffectError> {
+pub fn raw_callback_monitor(context: &mut Ctx<'_>, target: ErlPid) -> Result<Ref, EffectError> {
     let monitor = context.monitor(target)?;
     context.demonitor(&monitor)?;
     Ok(monitor)
@@ -1495,7 +1495,8 @@ mod tests {
     use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
     use sdk::process::{
         AtomError, AtomInternError, AtomTableError, CallError, EvalError, FiberCallError,
-        FiberEvalError, NodeDest, NodeDestError, ProcessEffectError, ResolveError, SpawnError,
+        FiberEvalError, ErlPid, NodeDest, NodeDestError, ProcessEffectError, ResolveError,
+        SpawnError,
     };
 
     struct TestWorkspace(PathBuf);
@@ -2018,7 +2019,7 @@ mod tests {
         );
 
         let call = CallError::Destination(NodeDestError::ForeignProcessHandle {
-            pid: Pid::new(Atom::known("foreign@host"), 1, 0, 0),
+            pid: ErlPid::new(Atom::known("foreign@host"), 1, 0, 0),
         });
         assert!(
             call.source()

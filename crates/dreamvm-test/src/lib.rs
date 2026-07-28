@@ -151,13 +151,14 @@ pub use dreamvm_host_runtime::{Node, ProcessHandle};
 pub use dreamvm_messaging::traits::Request;
 /// Codec traits and term views used by the test facade.
 pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermBuilder, TermRef};
+/// VM-bound process identity returned by [`LiveVm::sink_pid`].
+pub use dreamvm_term::Pid;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use dreamvm_test_harness::OracleParseError;
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
-/// Canonical BEAM identities returned by [`LiveVm::sink`] and
-/// [`LiveVm::sink_pid`].
-pub use erly_symbols::{Atom, NodeName, Pid};
+/// Atom and node-name identities used by the test facade.
+pub use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 /// A persistent VM for process and message tests.
 pub use live::LiveVm;
 /// A module compiled from inline Erlang source.

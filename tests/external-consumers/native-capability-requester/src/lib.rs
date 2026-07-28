@@ -805,7 +805,17 @@ mod tests {
             .expect("start live target");
 
         let target_pid = target.pid().clone();
-        let absent = Pid::new(atom("nonode@nohost"), u32::MAX - 1, 0, 0);
+        let departed = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(|_ctx| async { Ok(()) }))
+            .expect("start a process that exits immediately");
+        wait_until(Duration::from_secs(1), || {
+            departed
+                .summary_blocking()
+                .expect("query departed process")
+                .is_none()
+        });
+        let absent = departed.pid().clone();
         vm.node()
             .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.unlink(absent)
