@@ -77,7 +77,9 @@ const ATOM_UNDEFINED: &str = "undefined";
 pub enum PrepareResult {
     /// The candidate validated and is staged locally.
     Prepared,
-    /// Validation failed; `Reason` is a human-readable atom-friendly string.
+    /// Validation failed. DREAM's encoder uses a human-readable atom-friendly
+    /// string; a peer's non-atom Erlang reason is normalized to
+    /// `"remote_error"` during decoding so its negative vote is not lost.
     Error(String),
 }
 
@@ -311,18 +313,15 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
                             detail: "result tuple must be tagged `error`",
                         });
                     }
+                    // `{error, Reason}` conventionally permits any Erlang term.
+                    // DREAM emits short atom reasons itself, but an expected
+                    // peer's structured reason is still a decisive negative
+                    // vote. Normalizing its diagnostic keeps the wire model
+                    // compact without dropping the vote and wedging the
+                    // coordinator in `Coordinating`.
                     let reason = match t[1].view() {
                         ReprView::Atom(a) => a.atom().as_str().to_string(),
-                        // A non-atom Reason is a wrong-shaped recognised frame
-                        // (the encoder always emits an atom Reason). Surface it
-                        // as Malformed rather than flattening it into a bogus
-                        // `unknown` vote that masks protocol/version skew.
-                        _ => {
-                            return Err(MsgDecodeError::Malformed {
-                                tag: TAG_PREPARED,
-                                detail: "error Reason must be an atom",
-                            });
-                        }
+                        _ => "remote_error".to_string(),
                     };
                     PrepareResult::Error(reason)
                 }
@@ -551,12 +550,10 @@ mod tests {
     }
 
     #[test]
-    fn prepared_error_with_non_atom_reason_is_malformed() {
+    fn prepared_error_with_non_atom_reason_remains_a_negative_vote() {
         // `{hot_reload_prepared, Id, FromNode, {error, Reason}}` where Reason is
-        // NOT an atom is a wrong-shaped recognised frame (the encoder always
-        // emits an atom Reason). The decoder must surface it as `Malformed` per
-        // its own contract, not silently flatten it into a legitimate `unknown`
-        // error vote -- a malformed peer frame is protocol skew, not a vote.
+        // not an atom is valid Erlang error vocabulary. DREAM does not need to
+        // retain the arbitrary payload, but it must retain the negative vote.
         let table = at();
         let term = Term::tuple(vec![
             Term::atom_indexed(table.intern(TAG_PREPARED).unwrap()),
@@ -568,15 +565,14 @@ mod tests {
                 Term::int(42),
             ]),
         ]);
-        assert!(
-            matches!(
-                decode_message(&term),
-                Err(MsgDecodeError::Malformed {
-                    tag: TAG_PREPARED,
-                    ..
-                })
-            ),
-            "a non-atom error Reason must decode as Malformed, not a flattened `unknown` vote"
+        assert_eq!(
+            decode_message(&term),
+            Ok(ClusterReloadMsg::Prepared {
+                update_id: 1,
+                from_node: "dream@host".to_string(),
+                result: PrepareResult::Error("remote_error".to_string()),
+            }),
+            "a structured error reason must still reach the coordinator as a negative vote"
         );
     }
 }

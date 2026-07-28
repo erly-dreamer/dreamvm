@@ -52,7 +52,10 @@ the v0.5 critical path).
    `{hot_reload_abort, UpdateId}`; losing an expected participant can trigger
    the same broadcast. Every participant rolls back its staging. A participant
    that loses its coordinator self-aborts locally rather than broadcasting as a
-   coordinator.
+   coordinator. DREAM emits short atom reasons, while decoding accepts any
+   Erlang reason term and normalizes non-atoms to `remote_error`; a structured
+   negative vote therefore cannot be mistaken for unrelated traffic and leave
+   the coordinator waiting forever.
 4. **Bounded-prepare safety net.** A participant that reported `prepared` arms a
    deadline (`ClusterReloadConfig::prepare_timeout`, default 60 s). If neither a
    commit nor an abort arrives before it elapses, the participant *self-aborts*:
@@ -272,8 +275,8 @@ touch downward.
       directed REG_SEND to the coordinator's registered cluster-server name); the
   `send_reg` transport itself lives in `dreamvm-node`, not in this sans-io
   crate, and is exercised by the live driver path, not here.
-- [x] Tests: 33 unit tests (codec round-trips incl. rollback shapes + the
-      malformed-error-Reason reject + coordinator state machine + empty-`expected`
+- [x] Tests: unit tests (codec round-trips incl. rollback shapes + structured
+      error reasons retained as negative votes + coordinator state machine + empty-`expected`
       immediate commit + same-id prepare-replay idempotency + the purge-state
       gate + rollback/reverse-migration paths)
       + 10 integration tests (9 active + 1 ignored live-cluster walk): 7 in
