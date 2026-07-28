@@ -6810,7 +6810,7 @@ impl Scheduler {
                 // Arm the deadline timer (borrows the table) before the state
                 // write. On fire, `expire_timers` sets the state's `timed_out`
                 // flag, which `resolve_mailbox_await` reads on the next poll.
-                let deadline = deadline_ms.map(|ms| now + ms);
+                let deadline = super::absolute_deadline(now, deadline_ms);
                 let timeout_ref =
                     deadline.and_then(|d| self.kernel.table.arm_await_timeout(pid, d));
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
@@ -7292,7 +7292,7 @@ impl Scheduler {
         };
         // Arm the deadline and selective reference wait, then park.
         let now = dreamvm_timer::now_ms();
-        let deadline = deadline_ms.map(|ms| now + ms);
+        let deadline = super::absolute_deadline(now, deadline_ms);
         let timeout_ref = deadline.and_then(|d| self.kernel.table.arm_await_timeout(pid, d));
         if let Some(proc) = self.kernel.table.get_mut(pid) {
             let removals_snapshot = proc.inbox.removals();

@@ -58,6 +58,16 @@ const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
 /// virtual clock, so this cap never applies to them.
 const VIRTUAL_CLOCK_PARK_CAP_MS: u64 = 2;
 
+/// Convert a relative scheduler timeout to the monotonic absolute deadline.
+///
+/// Native APIs deliberately saturate durations that exceed the scheduler's
+/// millisecond representation. Preserve that contract when adding the current
+/// clock so a very large finite wait stays far-future instead of overflowing.
+#[inline]
+fn absolute_deadline(now: u64, relative_ms: Option<u64>) -> Option<u64> {
+    relative_ms.map(|ms| now.saturating_add(ms))
+}
+
 /// Whether a slot boundary must enter the collector.
 ///
 /// `allocation_pressure` is distinct from `young_full`: DREAM stores the Y
@@ -3543,7 +3553,7 @@ impl Scheduler {
                     // re-parks `TrapWaiting` via `MailboxAwaitContinue`. Subsequent
                     // arrivals wake it through the shipped `wake_eligible` sites
                     // (`trap_wants_mailbox` is in the predicate).
-                    let deadline = spec.deadline_ms.map(|ms| dreamvm_timer::now_ms() + ms);
+                    let deadline = absolute_deadline(dreamvm_timer::now_ms(), spec.deadline_ms);
                     let timeout_ref =
                         deadline.and_then(|d| self.kernel.table.arm_await_timeout(&erl_pid, d));
                     if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
@@ -4675,6 +4685,21 @@ mod gc_boundary_tests {
     #[test]
     fn a_quiet_boundary_does_not_collect() {
         assert!(!should_collect_at_boundary(false, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod absolute_deadline_tests {
+    use super::absolute_deadline;
+
+    #[test]
+    fn oversized_relative_timeout_stays_at_the_latest_deadline() {
+        assert_eq!(absolute_deadline(1, Some(u64::MAX)), Some(u64::MAX));
+    }
+
+    #[test]
+    fn infinity_has_no_deadline() {
+        assert_eq!(absolute_deadline(42, None), None);
     }
 }
 

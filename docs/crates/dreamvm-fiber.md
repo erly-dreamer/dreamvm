@@ -86,7 +86,9 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 Finite waits accept `std::time::Duration` directly. `Timeout::infinity()` is
 the explicit unbounded form. The fiber boundary rounds nonzero fractional
 milliseconds up before handing them to the scheduler, so a timeout or sleep
-never fires earlier than the Rust duration requested.
+never fires earlier than the Rust duration requested. Durations beyond the
+scheduler clock's range saturate at its latest deadline rather than wrapping
+into an immediate timeout.
 
 `send` uses the process table's normal routing. Remote pids become distributed
 pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.

@@ -65,7 +65,9 @@ fn node_name_atom(node: &NodeName) -> Atom {
 /// Pass a [`Duration`] directly for a finite timeout. Use
 /// [`Timeout::infinity`] when the operation should wait without a deadline.
 /// Finite sub-millisecond values round up to the scheduler's next millisecond
-/// so the wait never ends earlier than requested.
+/// so the wait never ends earlier than requested. Durations beyond the
+/// scheduler clock's range saturate at its latest deadline rather than
+/// overflowing into an immediate timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout(Option<Duration>);
 
