@@ -134,6 +134,10 @@ host:
 - The `erly-file` codec's `parse_read_file_info_reply` accepts both shapes
   (`decode_file_time` tries the posix integer first, then the calendar tuple),
   so the encode-then-decode round-trip closes for every `{time, T}` value.
+- `#file_info{}` permits `undefined` in every field. The shared `FileInfo`
+  represents each field with `Option`, and the reply encoder writes `None`
+  back as the atom `undefined`; host metadata reads currently produce
+  `Some(...)` for every field they can obtain.
 
 `read_file_info` follows symlinks (`std::fs::metadata`, stat);
 `read_link_info` does not (`std::fs::symlink_metadata`, lstat).
@@ -459,9 +463,9 @@ v0.1 ships:
   shape against the codec as interim differential. The `read_file_info`
   `{time, T}` coverage asserts the default/`universal` slots are
   `{{Y,M,D},{H,Mi,S}}` calendar tuples and `posix` slots round-trip
-  through the codec as `FileTime::Posix`, and pins a known POSIX instant
-  against its exact UTC tuple (timezone-independent, proving the conversion
-  rather than just the shape). `read_link_info` uses the same `{time, T}`
+  through the codec as `Some(FileTime::Posix { .. })`, and pins a known POSIX
+  instant against its exact UTC tuple (timezone-independent, proving the
+  conversion rather than just the shape). `read_link_info` uses the same `{time, T}`
   path through `lstat`, and symlink tests pin the stat/lstat split:
   `read_file_info` follows the target, while `read_link_info` reports the
   link itself. An unknown `{time, _}` atom round-trips to

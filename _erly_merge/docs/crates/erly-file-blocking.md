@@ -94,13 +94,15 @@ What this crate adds:
 - `list_dir(&mut self, path: &str) -> Result<Vec<String>, FileClientError>`
   -- directory entries decoded from charlists.
 - `read_file_info(&mut self, path: &str) -> Result<FileInfo, FileClientError>`
-  -- file metadata including time fields as `FileTime::Calendar` (local
-  calendar tuple form; OTP default for the one-argument form).
+  -- file metadata including defined time fields as
+  `Some(FileTime::Calendar { .. })` (local calendar tuple form; OTP default
+  for the one-argument form). Any OTP `undefined` record field is `None`.
 - `read_file_info_with_opts(&mut self, path: &str, time_format: FileTimeFormat) -> Result<FileInfo, FileClientError>`
   -- two-argument form with explicit time representation. Use
-  `FileTimeFormat::Posix` to receive POSIX epoch seconds (`FileTime::Posix
-  { seconds }`) in the `atime`, `mtime`, and `ctime` fields -- more useful
-  for cross-machine / cross-timezone comparisons. Reference:
+  `FileTimeFormat::Posix` to receive POSIX epoch seconds
+  (`Some(FileTime::Posix { seconds })` when defined) in the `atime`, `mtime`,
+  and `ctime` fields -- more useful for cross-machine / cross-timezone
+  comparisons. Reference:
   `kernel/src/file.erl:342-343, 655-666`.
 - `peer(&self) -> &PeerInfo` -- identity of the remote peer.
 - `close(self)` -- explicit drop for symmetry with `DistConnection`.
@@ -151,8 +153,9 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 - [x] `read_file_info(path)` -- encodes, drives RPC, decodes `FileInfo`
   with typed time, file-type, and access.
 - [x] `read_file_info_with_opts(path, time_format)` -- two-argument form
-  with `FileTimeFormat`; surfaces `FileTime::Posix { seconds }` for
-  `FileTimeFormat::Posix` and `FileTime::Calendar` for local/universal.
+  with `FileTimeFormat`; surfaces `Some(FileTime::Posix { seconds })` for
+  defined posix times and `Some(FileTime::Calendar { .. })` for defined
+  local/universal times.
 - [x] `FileClientError` variants cover all live-drive-loop failure modes
   and wrap `FileError` via `#[from]`.
 - [x] `tests/lifecycle.rs` -- sequential calls, drop-no-envelope,

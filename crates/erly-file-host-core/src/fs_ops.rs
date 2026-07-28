@@ -576,19 +576,19 @@ fn metadata_to_file_info(
         (0u32, 1u32, 0u64, 0u64, 0u64, 0u32, 0u32);
 
     Ok(FileInfo {
-        size,
-        file_type,
-        access,
-        atime,
-        mtime,
-        ctime,
-        mode,
-        links,
-        major_device,
-        minor_device,
-        inode,
-        uid,
-        gid,
+        size: Some(size),
+        file_type: Some(file_type),
+        access: Some(access),
+        atime: Some(atime),
+        mtime: Some(mtime),
+        ctime: Some(ctime),
+        mode: Some(mode),
+        links: Some(links),
+        major_device: Some(major_device),
+        minor_device: Some(minor_device),
+        inode: Some(inode),
+        uid: Some(uid),
+        gid: Some(gid),
     })
 }
 
@@ -865,10 +865,11 @@ mod tests {
         let info =
             read_handle_info(&file, FileTimeFormat::Posix).expect("metadata from live handle");
 
-        assert_eq!(info.size, data.len() as u64);
-        assert_eq!(info.file_type, FileType::Regular);
+        assert_eq!(info.size, Some(data.len() as u64));
+        assert_eq!(info.file_type, Some(FileType::Regular));
         assert_eq!(
-            info.links, 0,
+            info.links,
+            Some(0),
             "an unlinked Unix file has no remaining directory entries"
         );
     }

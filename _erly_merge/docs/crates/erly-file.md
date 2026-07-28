@@ -112,27 +112,26 @@ No conversion to `SystemTime` is attempted (calendar-to-unix-epoch
 conversion requires a timezone, which we do not assume; posix-to-SystemTime
 is a one-liner for callers who want it).
 
-`FileInfo` fields (13, mirroring the 13 data fields in OTP's `#file_info{}` record -- the `file_info` tag atom is wire-format only). All
-13 fields are non-optional concrete types: a successful
-`read_file_info/1` on a named file sets every field, so none are wrapped
-in `Option`. (OTP's `#file_info{}` record types each field as
-`| 'undefined'`, but those `undefined` values arise only for the
-fd-/device-specific paths this crate does not surface; the named-file
-read path always populates them.)
-- `size: u64` -- file size in bytes.
-- `file_type: FileType` -- see `FileType` enum.
-- `access: Access` -- see `Access` enum.
-- `atime: FileTime` -- last access time.
-- `mtime: FileTime` -- last modification time.
-- `ctime: FileTime` -- last status-change time on Unix; creation time
+`FileInfo` has 13 fields, mirroring the 13 data fields in OTP's
+`#file_info{}` record (the `file_info` tag atom is wire-format only).
+`kernel/include/file.hrl` permits the atom `undefined` in every slot, so every
+Rust field is an `Option`. `None` means the peer reported `undefined`; the
+decoder never substitutes zero or a guessed enum value.
+- `size: Option<u64>` -- file size in bytes.
+- `file_type: Option<FileType>` -- see `FileType` enum.
+- `access: Option<Access>` -- see `Access` enum.
+- `atime: Option<FileTime>` -- last access time.
+- `mtime: Option<FileTime>` -- last modification time.
+- `ctime: Option<FileTime>` -- last status-change time on Unix; creation time
   on Windows.
-- `mode: u32` -- Unix permission bits (or Windows approximation).
-- `links: u32` -- number of hard links.
-- `major_device: u64` -- filesystem id (Unix) or drive number (Windows).
-- `minor_device: u64` -- minor device; zero on non-Unix.
-- `inode: u64` -- inode number; zero on non-Unix.
-- `uid: u32` -- owner uid; zero on non-Unix.
-- `gid: u32` -- owner gid; zero on non-Unix.
+- `mode: Option<u32>` -- Unix permission bits (or Windows approximation).
+- `links: Option<u32>` -- number of hard links.
+- `major_device: Option<u64>` -- filesystem id (Unix) or drive number
+  (Windows).
+- `minor_device: Option<u64>` -- minor device.
+- `inode: Option<u64>` -- inode number.
+- `uid: Option<u32>` -- owner uid.
+- `gid: Option<u32>` -- owner gid.
 
 **`FileType` enum**
 
@@ -210,6 +209,8 @@ raw reason; they are never silently mapped to a known variant.
 ### Behavioural guarantees
 
 - **No fabrication.** Any unexpected wire shape returns a typed error.
+- **No fabricated metadata.** An OTP `undefined` file-info field becomes
+  `None`, never zero or a guessed enum variant.
 - **No silent posix-atom mapping.** Unknown posix atoms become
   `PosixError::Other(atom)`, never coerced to the nearest known variant.
 - **`FileType::Unknown` is forward-compat, not a fabrication.** An OTP
@@ -384,15 +385,16 @@ surfaced a workload where the codec is the bottleneck).
 function, args (charlist round-trip), and label for all three encoders.
 Includes Unicode path and empty path cases.
 
-**Decoder unit tests** (`tests/decoding.rs`, 57 tests): happy paths and
+**Decoder unit tests** (`tests/decoding.rs`, 58 tests): happy paths and
 typed-error paths for all three parse functions. Covers:
 - `read_file`: ok with bytes, empty binary, `max_bytes` cap cases
   (at-cap OK, over-cap errors), posix atom coverage sweep, unknown
   posix atom, shape mismatches.
 - `list_dir`: empty list, single entry, multiple entries, unicode
   filename, posix errors, non-list payload, non-charlist filename.
-- `read_file_info`: regular file, directory, symlink, device, other
-  type, unknown file type (forward-compat), unknown access (error),
+- `read_file_info`: regular file, directory, symlink, device, other,
+  all-`undefined` record fields,
+  unknown file type (forward-compat), unknown access (error),
   time fields, posix errors, shape mismatches, wrong tag.
 
 **Inline error tests** (`src/error.rs`, 8 tests): per-`FileError`-

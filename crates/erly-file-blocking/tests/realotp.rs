@@ -103,21 +103,18 @@ fn file_live_against_real_otp() {
     eprintln!("read_file_info /etc/hostname: {info:?}");
     assert_eq!(
         info.file_type,
-        FileType::Regular,
+        Some(FileType::Regular),
         "/etc/hostname should be a regular file"
     );
-    assert!(
-        info.size > 0,
-        "/etc/hostname should have size > 0 (got {})",
-        info.size
-    );
+    let size = info.size.expect("OTP should report /etc/hostname size");
+    assert!(size > 0, "/etc/hostname should have size > 0 (got {size})");
     // Bytes read by read_file/1 should match the size reported here;
     // we already retrieved the bytes above.
     assert_eq!(
-        info.size as usize,
+        size as usize,
         bytes.len(),
         "size from read_file_info ({}) should match bytes read ({})",
-        info.size,
+        size,
         bytes.len()
     );
     // /etc/hostname is owned by root (uid 0) on every distribution we
@@ -129,27 +126,31 @@ fn file_live_against_real_otp() {
     // decoder misaligned, so simply touching the field through the
     // struct API exercises the position.
     assert!(
-        matches!(info.access, Access::Read | Access::ReadWrite),
+        matches!(info.access.as_ref(), Some(Access::Read | Access::ReadWrite)),
         "/etc/hostname should be at least readable; got {:?}",
         info.access
     );
     assert!(
-        info.mode != 0,
+        info.mode.is_some_and(|mode| mode != 0),
         "mode should be non-zero (POSIX permission bits)"
     );
     assert_eq!(
-        info.links, 1,
-        "/etc/hostname is conventionally a single hardlink; got {}",
+        info.links,
+        Some(1),
+        "/etc/hostname is conventionally a single hardlink; got {:?}",
         info.links
     );
-    assert_ne!(info.inode, 0, "inode must be non-zero on a real filesystem");
+    assert!(
+        info.inode.is_some_and(|inode| inode != 0),
+        "inode must be non-zero on a real filesystem"
+    );
     // Touching the remaining fields through the public API confirms
-    // the decoder produced a fully-populated struct -- positional
+    // the decoder produced values in the expected positions -- positional
     // misalignment would have surfaced a parse error before we got
     // here. Logging them keeps the test diagnostic-useful when it
     // does start to fail.
     eprintln!(
-        "  uid={} gid={} mode={:o} major_device={} minor_device={}",
+        "  uid={:?} gid={:?} mode={:?} major_device={:?} minor_device={:?}",
         info.uid, info.gid, info.mode, info.major_device, info.minor_device
     );
 

@@ -63,7 +63,8 @@ pub fn encode_list_dir_call(path: &str) -> RpcEnvelope {
 /// `Path` is encoded as a charlist.
 ///
 /// Note: this is the one-argument form, which uses the `local` time option
-/// by default. Time fields in `FileInfo` will be `FileTime::Calendar` tuples.
+/// by default. Defined time fields in `FileInfo` will be
+/// `Some(FileTime::Calendar { .. })`.
 ///
 /// Reference: `kernel/src/file.erl:665-666`.
 pub fn encode_read_file_info_call(path: &str) -> RpcEnvelope {
@@ -82,7 +83,8 @@ pub fn encode_read_file_info_call(path: &str) -> RpcEnvelope {
 /// option term in the options list.
 ///
 /// Use `FileTimeFormat::Posix` to receive POSIX epoch seconds in the time
-/// fields (`FileTime::Posix { seconds }`) rather than local-calendar tuples.
+/// fields (`Some(FileTime::Posix { seconds })`) rather than local-calendar
+/// tuples.
 /// This is more useful for cross-machine / cross-timezone comparisons.
 ///
 /// Reference: `kernel/src/file.erl:655-666`, `file.erl:342-343`.

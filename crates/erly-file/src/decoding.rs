@@ -335,19 +335,20 @@ fn decode_file_info_tuple(mut term: Term, call: &'static str) -> Result<FileInfo
         }
     }
 
-    let size = require_u64(&fields[1], "size", call)?;
-    let file_type = decode_file_type(&fields[2], call)?;
-    let access = decode_access(&fields[3], call)?;
-    let atime = decode_file_time(&fields[4], "atime", call)?;
-    let mtime = decode_file_time(&fields[5], "mtime", call)?;
-    let ctime = decode_file_time(&fields[6], "ctime", call)?;
-    let mode = require_u32(&fields[7], "mode", call)?;
-    let links = require_u32(&fields[8], "links", call)?;
-    let major_device = require_u64(&fields[9], "major_device", call)?;
-    let minor_device = require_u64(&fields[10], "minor_device", call)?;
-    let inode = require_u64(&fields[11], "inode", call)?;
-    let uid = require_u32(&fields[12], "uid", call)?;
-    let gid = require_u32(&fields[13], "gid", call)?;
+    let size = decode_optional(&fields[1], |term| require_u64(term, "size", call))?;
+    let file_type = decode_optional(&fields[2], |term| decode_file_type(term, call))?;
+    let access = decode_optional(&fields[3], |term| decode_access(term, call))?;
+    let atime = decode_optional(&fields[4], |term| decode_file_time(term, "atime", call))?;
+    let mtime = decode_optional(&fields[5], |term| decode_file_time(term, "mtime", call))?;
+    let ctime = decode_optional(&fields[6], |term| decode_file_time(term, "ctime", call))?;
+    let mode = decode_optional(&fields[7], |term| require_u32(term, "mode", call))?;
+    let links = decode_optional(&fields[8], |term| require_u32(term, "links", call))?;
+    let major_device = decode_optional(&fields[9], |term| require_u64(term, "major_device", call))?;
+    let minor_device =
+        decode_optional(&fields[10], |term| require_u64(term, "minor_device", call))?;
+    let inode = decode_optional(&fields[11], |term| require_u64(term, "inode", call))?;
+    let uid = decode_optional(&fields[12], |term| require_u32(term, "uid", call))?;
+    let gid = decode_optional(&fields[13], |term| require_u32(term, "gid", call))?;
 
     Ok(FileInfo {
         size,
@@ -364,6 +365,17 @@ fn decode_file_info_tuple(mut term: Term, call: &'static str) -> Result<FileInfo
         uid,
         gid,
     })
+}
+
+fn decode_optional<T>(
+    term: &Term,
+    decode: impl FnOnce(&Term) -> Result<T, FileError>,
+) -> Result<Option<T>, FileError> {
+    if matches!(term, Term::Atom(atom) if atom.as_str() == "undefined") {
+        Ok(None)
+    } else {
+        decode(term).map(Some)
+    }
 }
 
 /// Decode the `type` field atom to `FileType`.

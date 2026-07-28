@@ -132,19 +132,19 @@ pub fn encode_list_dir_all_ok(raw_names: &[Vec<u8>]) -> Term {
 /// The calendar conversion is `file.erl`'s client-side job.
 pub fn encode_file_info_ok(info: &FileInfo) -> Term {
     let file_info_atom = Term::Atom(atom(b"file_info"));
-    let size = encode_u64(info.size);
-    let ftype = encode_file_type(&info.file_type);
-    let access = encode_access(&info.access);
-    let atime = encode_file_time(&info.atime);
-    let mtime = encode_file_time(&info.mtime);
-    let ctime = encode_file_time(&info.ctime);
-    let mode = encode_u64(u64::from(info.mode));
-    let links = encode_u64(u64::from(info.links));
-    let major_device = encode_u64(info.major_device);
-    let minor_device = encode_u64(info.minor_device);
-    let inode = encode_u64(info.inode);
-    let uid = encode_u64(u64::from(info.uid));
-    let gid = encode_u64(u64::from(info.gid));
+    let size = encode_optional(info.size.as_ref(), |value| encode_u64(*value));
+    let ftype = encode_optional(info.file_type.as_ref(), encode_file_type);
+    let access = encode_optional(info.access.as_ref(), encode_access);
+    let atime = encode_optional(info.atime.as_ref(), encode_file_time);
+    let mtime = encode_optional(info.mtime.as_ref(), encode_file_time);
+    let ctime = encode_optional(info.ctime.as_ref(), encode_file_time);
+    let mode = encode_optional(info.mode.as_ref(), |value| encode_u64(u64::from(*value)));
+    let links = encode_optional(info.links.as_ref(), |value| encode_u64(u64::from(*value)));
+    let major_device = encode_optional(info.major_device.as_ref(), |value| encode_u64(*value));
+    let minor_device = encode_optional(info.minor_device.as_ref(), |value| encode_u64(*value));
+    let inode = encode_optional(info.inode.as_ref(), |value| encode_u64(*value));
+    let uid = encode_optional(info.uid.as_ref(), |value| encode_u64(u64::from(*value)));
+    let gid = encode_optional(info.gid.as_ref(), |value| encode_u64(u64::from(*value)));
     let tuple = Term::Tuple(vec![
         file_info_atom,
         size,
@@ -162,6 +162,10 @@ pub fn encode_file_info_ok(info: &FileInfo) -> Term {
         gid,
     ]);
     Term::Tuple(vec![ok_atom(), tuple])
+}
+
+fn encode_optional<T>(value: Option<&T>, encode: impl FnOnce(&T) -> Term) -> Term {
+    value.map_or_else(|| Term::Atom(atom(b"undefined")), encode)
 }
 
 // ---------------------------------------------------------------------------
@@ -479,5 +483,29 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn file_info_undefined_fields_round_trip() {
+        let info = FileInfo {
+            size: None,
+            file_type: None,
+            access: None,
+            atime: None,
+            mtime: None,
+            ctime: None,
+            mode: None,
+            links: None,
+            major_device: None,
+            minor_device: None,
+            inode: None,
+            uid: None,
+            gid: None,
+        };
+
+        let reply = encode_file_info_ok(&info);
+        let decoded =
+            erly_file::parse_read_file_info_reply(reply).expect("undefined fields round-trip");
+        assert_eq!(decoded, info);
     }
 }

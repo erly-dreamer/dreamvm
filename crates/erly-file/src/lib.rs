@@ -52,6 +52,9 @@
 //!
 //! **Types**: [`FileInfo`] (the `#file_info{}` mirror), [`FileType`],
 //! [`Access`], [`FileTime`], [`FileTimeFormat`].
+//! Every `FileInfo` field is an `Option`: OTP's record contract permits
+//! `undefined` in every slot, and the codec preserves that absence instead of
+//! substituting a zero or guessed value.
 //!
 //! **Errors**: [`FileError`] carries typed failures including `BadRpc`
 //! (the peer's RPC layer returned an error), `Posix` (a typed POSIX

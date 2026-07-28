@@ -163,10 +163,10 @@ pub enum Access {
 /// Typed representation of the `#file_info{}` record.
 ///
 /// All fields correspond directly to `#file_info{}` fields (see
-/// `kernel/include/file.hrl`). Fields that OTP documents as potentially
-/// `undefined` (platform-specific or fd-based calls) are wrapped in
-/// `Option`; fields OTP guarantees to be set for a successful
-/// `read_file_info/1` on a named file are non-optional.
+/// `kernel/include/file.hrl`). OTP permits the atom `undefined` in every
+/// field, so every Rust field is optional. A value reported as absent stays
+/// absent rather than being replaced with a plausible-looking zero or enum
+/// variant.
 ///
 /// On the distribution wire, `#file_info{}` becomes the tuple:
 /// `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
@@ -175,32 +175,31 @@ pub enum Access {
 /// Reference: `kernel/include/file.hrl`, `kernel/doc/references/file.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileInfo {
-    /// File size in bytes.
-    pub size: u64,
-    /// File type: regular, directory, device, symlink, other, or unknown.
-    pub file_type: FileType,
-    /// Access mode: read, write, read_write, or none.
-    pub access: Access,
-    /// Last access time (local calendar tuple by default).
-    pub atime: FileTime,
-    /// Last modification time (local calendar tuple by default).
-    pub mtime: FileTime,
+    /// File size in bytes, or `None` for OTP's `undefined`.
+    pub size: Option<u64>,
+    /// File type, or `None` for OTP's `undefined`.
+    pub file_type: Option<FileType>,
+    /// Access mode, or `None` for OTP's `undefined`.
+    pub access: Option<Access>,
+    /// Last access time, or `None` for OTP's `undefined`.
+    pub atime: Option<FileTime>,
+    /// Last modification time, or `None` for OTP's `undefined`.
+    pub mtime: Option<FileTime>,
     /// Last status-change time on Unix; creation time on Windows.
-    /// (Local calendar tuple by default.)
-    pub ctime: FileTime,
-    /// File permission bits (Unix mode integer, or Windows approximation).
-    pub mode: u32,
-    /// Number of hard links to the file (1 on filesystems without link support).
-    pub links: u32,
-    /// File-system identifier: drive number on Windows, major device on Unix.
-    pub major_device: u64,
-    /// Minor device number; only meaningful for device files on Unix.
-    /// Zero on non-Unix platforms.
-    pub minor_device: u64,
-    /// Inode number on Unix. Zero on non-Unix platforms.
-    pub inode: u64,
-    /// Owner user ID on Unix. Zero on non-Unix platforms.
-    pub uid: u32,
-    /// Owner group ID on Unix. Zero on non-Unix platforms.
-    pub gid: u32,
+    /// `None` represents OTP's `undefined`.
+    pub ctime: Option<FileTime>,
+    /// File permission bits, or `None` for OTP's `undefined`.
+    pub mode: Option<u32>,
+    /// Number of hard links, or `None` for OTP's `undefined`.
+    pub links: Option<u32>,
+    /// File-system identifier, or `None` for OTP's `undefined`.
+    pub major_device: Option<u64>,
+    /// Minor device number, or `None` for OTP's `undefined`.
+    pub minor_device: Option<u64>,
+    /// Inode number, or `None` for OTP's `undefined`.
+    pub inode: Option<u64>,
+    /// Owner user ID, or `None` for OTP's `undefined`.
+    pub uid: Option<u32>,
+    /// Owner group ID, or `None` for OTP's `undefined`.
+    pub gid: Option<u32>,
 }

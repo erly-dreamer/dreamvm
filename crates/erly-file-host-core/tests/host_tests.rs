@@ -210,8 +210,8 @@ fn read_file_info_round_trip() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     let info = parse_read_file_info_reply(reply).expect("parse failed");
-    assert_eq!(info.size, 5, "size mismatch");
-    assert_eq!(info.file_type, erly_file::FileType::Regular);
+    assert_eq!(info.size, Some(5), "size mismatch");
+    assert_eq!(info.file_type, Some(erly_file::FileType::Regular));
 }
 
 #[test]
@@ -228,7 +228,7 @@ fn read_file_info_directory() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     let info = parse_read_file_info_reply(reply).expect("parse failed");
-    assert_eq!(info.file_type, erly_file::FileType::Directory);
+    assert_eq!(info.file_type, Some(erly_file::FileType::Directory));
 }
 
 #[test]
@@ -378,7 +378,7 @@ fn read_file_info_posix_yields_integer_times() {
         (&info.ctime, "ctime"),
     ] {
         assert!(
-            matches!(time, FileTime::Posix { .. }),
+            matches!(time, Some(FileTime::Posix { .. })),
             "{slot}: expected FileTime::Posix after codec decode, got {time:?}"
         );
     }
@@ -422,14 +422,14 @@ fn read_file_info_universal_pins_known_mtime_tuple() {
     let info = parse_read_file_info_reply(reply).expect("parse failed");
     assert_eq!(
         info.mtime,
-        erly_file::FileTime::Calendar {
+        Some(erly_file::FileTime::Calendar {
             year: 2023,
             month: 11,
             day: 14,
             hour: 22,
             minute: 13,
             second: 20,
-        },
+        }),
         "universal mtime tuple mismatch"
     );
 }
@@ -508,7 +508,7 @@ fn read_link_info_on_symlink_returns_symlink_type() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     let info = parse_read_file_info_reply(reply).expect("parse failed");
-    assert_eq!(info.file_type, FileType::Symlink);
+    assert_eq!(info.file_type, Some(FileType::Symlink));
 }
 
 #[test]
@@ -543,9 +543,9 @@ fn read_link_info_posix_yields_integer_times() {
     }
 
     let info = parse_read_file_info_reply(reply).expect("parse failed");
-    assert_eq!(info.file_type, FileType::Symlink);
+    assert_eq!(info.file_type, Some(FileType::Symlink));
     assert!(
-        matches!(info.mtime, FileTime::Posix { .. }),
+        matches!(info.mtime, Some(FileTime::Posix { .. })),
         "read_link_info {{time, posix}} should round-trip as FileTime::Posix"
     );
 }
@@ -566,7 +566,7 @@ fn read_file_info_on_symlink_follows_target() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     let info = parse_read_file_info_reply(reply).expect("parse failed");
-    assert_eq!(info.file_type, FileType::Regular);
+    assert_eq!(info.file_type, Some(FileType::Regular));
 }
 
 // ---------------------------------------------------------------------------

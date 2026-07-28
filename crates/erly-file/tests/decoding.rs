@@ -422,11 +422,11 @@ fn read_file_info_ok_regular_file() {
     let info_tuple = file_info_tuple(1024, "regular", "read", 2024);
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("regular file info");
-    assert_eq!(info.size, 1024);
-    assert_eq!(info.file_type, FileType::Regular);
-    assert_eq!(info.access, Access::Read);
+    assert_eq!(info.size, Some(1024));
+    assert_eq!(info.file_type, Some(FileType::Regular));
+    assert_eq!(info.access, Some(Access::Read));
     // Calendar tuple form (the default one-argument form uses {time, local}).
-    let FileTime::Calendar { year, .. } = info.atime else {
+    let Some(FileTime::Calendar { year, .. }) = info.atime else {
         panic!(
             "expected Calendar variant for default read_file_info, got {:?}",
             info.atime
@@ -436,12 +436,52 @@ fn read_file_info_ok_regular_file() {
 }
 
 #[test]
+fn read_file_info_accepts_undefined_for_every_record_field() {
+    let reply = ok_reply(Term::Tuple(vec![
+        atom_term("file_info"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+        atom_term("undefined"),
+    ]));
+
+    let info = parse_read_file_info_reply(reply).expect("undefined fields are valid");
+    assert_eq!(
+        info,
+        FileInfo {
+            size: None,
+            file_type: None,
+            access: None,
+            atime: None,
+            mtime: None,
+            ctime: None,
+            mode: None,
+            links: None,
+            major_device: None,
+            minor_device: None,
+            inode: None,
+            uid: None,
+            gid: None,
+        }
+    );
+}
+
+#[test]
 fn read_file_info_ok_directory() {
     let info_tuple = file_info_tuple(4096, "directory", "read_write", 2023);
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("directory info");
-    assert_eq!(info.file_type, FileType::Directory);
-    assert_eq!(info.access, Access::ReadWrite);
+    assert_eq!(info.file_type, Some(FileType::Directory));
+    assert_eq!(info.access, Some(Access::ReadWrite));
 }
 
 #[test]
@@ -449,7 +489,7 @@ fn read_file_info_ok_symlink() {
     let info_tuple = file_info_tuple(0, "symlink", "read", 2024);
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("symlink info");
-    assert_eq!(info.file_type, FileType::Symlink);
+    assert_eq!(info.file_type, Some(FileType::Symlink));
 }
 
 #[test]
@@ -457,8 +497,8 @@ fn read_file_info_ok_device() {
     let info_tuple = file_info_tuple(0, "device", "none", 2024);
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("device info");
-    assert_eq!(info.file_type, FileType::Device);
-    assert_eq!(info.access, Access::None);
+    assert_eq!(info.file_type, Some(FileType::Device));
+    assert_eq!(info.access, Some(Access::None));
 }
 
 #[test]
@@ -467,7 +507,7 @@ fn read_file_info_ok_other_type() {
     let info_tuple = file_info_tuple(0, "other", "none", 2024);
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("other type");
-    assert_eq!(info.file_type, FileType::Other);
+    assert_eq!(info.file_type, Some(FileType::Other));
 }
 
 /// An unknown file-type atom becomes `FileType::Unknown` (forward-compat).
@@ -478,7 +518,7 @@ fn read_file_info_unknown_file_type_becomes_unknown_variant() {
     let info = parse_read_file_info_reply(reply).expect("forward-compat type");
     assert_eq!(
         info.file_type,
-        FileType::Unknown("future_otp_type".to_owned()),
+        Some(FileType::Unknown("future_otp_type".to_owned())),
         "unknown file-type atom should produce FileType::Unknown, not an error"
     );
 }
@@ -524,14 +564,14 @@ fn read_file_info_time_fields_decode() {
     };
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("time decode");
-    let FileTime::Calendar {
+    let Some(FileTime::Calendar {
         year,
         month,
         day,
         hour,
         minute,
         second,
-    } = info.atime
+    }) = info.atime
     else {
         panic!("expected Calendar variant, got {:?}", info.atime);
     };
@@ -767,7 +807,7 @@ fn posix_timestamp_decodes_to_posix_variant() {
     let reply = ok_reply(file_info_with_posix_time(epoch_seconds));
     let info = parse_read_file_info_reply(reply).expect("posix time decode");
     match info.atime {
-        FileTime::Posix { seconds } => assert_eq!(seconds, i64::from(epoch_seconds)),
+        Some(FileTime::Posix { seconds }) => assert_eq!(seconds, i64::from(epoch_seconds)),
         other => panic!("expected Posix variant for integer time, got {other:?}"),
     }
 }
@@ -778,7 +818,7 @@ fn posix_timestamp_zero_is_valid() {
     let reply = ok_reply(file_info_with_posix_time(0));
     let info = parse_read_file_info_reply(reply).expect("zero posix time");
     assert!(
-        matches!(info.atime, FileTime::Posix { seconds: 0 }),
+        matches!(info.atime, Some(FileTime::Posix { seconds: 0 })),
         "expected Posix(0), got {:?}",
         info.atime
     );
@@ -791,7 +831,7 @@ fn calendar_tuple_decodes_to_calendar_variant() {
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("calendar time decode");
     assert!(
-        matches!(info.atime, FileTime::Calendar { year: 2025, .. }),
+        matches!(info.atime, Some(FileTime::Calendar { year: 2025, .. })),
         "expected Calendar(2025), got {:?}",
         info.atime
     );
@@ -822,7 +862,7 @@ fn posix_timestamp_bigint_max_filetime_decodes() {
     let reply = ok_reply(file_info_with_raw_time(time_term));
     let info = parse_read_file_info_reply(reply).expect("BigInt max filetime");
     match info.atime {
-        FileTime::Posix { seconds } => assert_eq!(seconds, 253_402_300_799_i64),
+        Some(FileTime::Posix { seconds }) => assert_eq!(seconds, 253_402_300_799_i64),
         other => panic!("expected Posix(253402300799), got {other:?}"),
     }
 }
@@ -835,7 +875,7 @@ fn posix_timestamp_bigint_just_above_i32_max_decodes() {
     let reply = ok_reply(file_info_with_raw_time(time_term));
     let info = parse_read_file_info_reply(reply).expect("BigInt just above i32::MAX");
     match info.atime {
-        FileTime::Posix { seconds } => assert_eq!(seconds, 2_147_483_648_i64),
+        Some(FileTime::Posix { seconds }) => assert_eq!(seconds, 2_147_483_648_i64),
         other => panic!("expected Posix(2147483648), got {other:?}"),
     }
 }
@@ -848,7 +888,7 @@ fn posix_timestamp_bigint_min_filetime_decodes() {
     let reply = ok_reply(file_info_with_raw_time(time_term));
     let info = parse_read_file_info_reply(reply).expect("BigInt min filetime");
     match info.atime {
-        FileTime::Posix { seconds } => assert_eq!(seconds, -2_145_916_800_i64),
+        Some(FileTime::Posix { seconds }) => assert_eq!(seconds, -2_145_916_800_i64),
         other => panic!("expected Posix(-2145916800), got {other:?}"),
     }
 }

@@ -113,8 +113,8 @@ fn read_file_info_returns_typed_info() {
     let info = live
         .read_file_info("/etc/hostname")
         .expect("read_file_info");
-    assert_eq!(info.size, 1024);
-    assert_eq!(info.file_type, FileType::Regular);
+    assert_eq!(info.size, Some(1024));
+    assert_eq!(info.file_type, Some(FileType::Regular));
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn read_file_info_directory_type() {
     let reply = make_file_info_reply(4096, "directory");
     let mut live = build_live(vec![reply]);
     let info = live.read_file_info("/etc").expect("read_file_info dir");
-    assert_eq!(info.file_type, FileType::Directory);
+    assert_eq!(info.file_type, Some(FileType::Directory));
 }
 
 // ---------------------------------------------------------------------------
@@ -157,19 +157,19 @@ fn read_file_info_with_opts_posix_time_surfaces_posix_variant() {
         .read_file_info_with_opts("/etc/hostname", FileTimeFormat::Posix)
         .expect("posix time info");
     match info.atime {
-        FileTime::Posix { seconds } => {
+        Some(FileTime::Posix { seconds }) => {
             assert_eq!(seconds, i64::from(epoch_seconds));
         }
         other => panic!("expected Posix variant, got {other:?}"),
     }
     // mtime and ctime also carry posix timestamps.
     assert!(
-        matches!(info.mtime, FileTime::Posix { .. }),
+        matches!(info.mtime, Some(FileTime::Posix { .. })),
         "mtime should be Posix, got {:?}",
         info.mtime
     );
     assert!(
-        matches!(info.ctime, FileTime::Posix { .. }),
+        matches!(info.ctime, Some(FileTime::Posix { .. })),
         "ctime should be Posix, got {:?}",
         info.ctime
     );

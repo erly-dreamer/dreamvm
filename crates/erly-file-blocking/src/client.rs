@@ -150,8 +150,9 @@ impl<A: Adapter> FileClient<A> {
     /// Stat a remote file via `file:read_file_info(Path)`.
     ///
     /// Returns a [`FileInfo`] mirroring the `#file_info{}` record. Time
-    /// fields use `FileTime::Calendar` (local calendar tuple form), which is
-    /// OTP's default for the one-argument form.
+    /// fields that OTP defines use `Some(FileTime::Calendar { .. })` (local
+    /// calendar tuple form), which is OTP's default for the one-argument form.
+    /// Any record field returned as the atom `undefined` is `None`.
     ///
     /// Returns `Err(FileClientError::Codec(FileError::Posix { reason: Enoent }))` when
     /// the path does not exist.
@@ -167,8 +168,8 @@ impl<A: Adapter> FileClient<A> {
     /// Like [`read_file_info`], but allows the caller to specify the time
     /// representation via `time_format`. Use [`FileTimeFormat::Posix`] to
     /// receive POSIX epoch seconds in the `atime`, `mtime`, and `ctime`
-    /// fields (`FileTime::Posix { seconds }`), which is more useful for
-    /// cross-machine / cross-timezone comparisons.
+    /// fields (`Some(FileTime::Posix { seconds })` when defined), which is
+    /// more useful for cross-machine / cross-timezone comparisons.
     ///
     /// Returns `Err(FileClientError::Codec(FileError::Posix { reason: Enoent }))` when
     /// the path does not exist.
