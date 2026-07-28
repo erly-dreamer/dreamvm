@@ -309,6 +309,41 @@ fn named_registry_duplicate_registration_errors_with_existing_pid() {
 }
 
 #[test]
+fn named_registry_rejects_second_name_for_pid() {
+    let mut reg = NamedProcessRegistry::new();
+    let pid = make_pid("test@127.0.0.1", 1);
+    let first = Atom::known("first");
+    let second = Atom::known("second");
+
+    reg.register_name(first.clone(), pid.clone()).unwrap();
+
+    let err = reg
+        .register_name(second.clone(), pid.clone())
+        .expect_err("one pid cannot hold two names");
+    assert!(matches!(
+        err,
+        NodeError::PidAlreadyRegistered {
+            pid: registered,
+            existing
+        } if registered == pid && existing == first
+    ));
+    assert_eq!(reg.whereis(&second), None);
+}
+
+#[test]
+fn named_registry_unregister_pid_removes_both_indexes() {
+    let mut reg = NamedProcessRegistry::new();
+    let pid = make_pid("test@127.0.0.1", 1);
+    let name = Atom::known("worker");
+    reg.register_name(name.clone(), pid.clone()).unwrap();
+
+    reg.unregister_pid(&pid);
+
+    assert_eq!(reg.whereis(&name), None);
+    assert_eq!(reg.find_name_for_pid(&pid), None);
+}
+
+#[test]
 fn named_registry_unregister_absent_errors() {
     let mut reg = NamedProcessRegistry::new();
     let name = Atom::known("ghost");

@@ -91,12 +91,11 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Tokio dead-target routing fast path.** Inbound pid-targeted
-messages now check for a live mailbox before decoding structured
-`system` and `$gen_call` envelopes. Dead-target traffic is discarded
-without cloning request payload trees, while live-target routing
-retains the same structured mailbox events. Decode-hook tests plus
-the workspace gate are green.
+**Indexed named-process teardown.** Both node runtimes now enforce
+the one-name-per-pid invariant inside their named-process registries,
+then use the reverse index as the sole teardown path. Terminating an
+unnamed or named process no longer scans every registered name.
+Registry invariant tests plus the workspace gate are green.
 
 ## Recent discoveries
 

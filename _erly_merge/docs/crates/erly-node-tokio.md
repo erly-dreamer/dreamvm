@@ -414,7 +414,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   pids likewise clone the registry's canonical atom instead of
   parsing and interning the node name for each message. Inbound
   messages check that their target mailbox is live before decoding
-  structured `system` or `$gen_call` envelopes.
+  structured `system` or `$gen_call` envelopes. Named-process
+  teardown uses the registry's reverse index and is O(1); the
+  registry enforces the one-name-per-pid invariant at registration.
 - **Warm path -- per-peer task.** Each peer drive task parks in
   `tokio::select!` between the outbound MPSC channel and
   `AsyncAdapter::poll().await`. Idle CPU is proportional to

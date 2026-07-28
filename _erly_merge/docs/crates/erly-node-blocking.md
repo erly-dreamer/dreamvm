@@ -2318,7 +2318,8 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   microseconds. Mailbox push is O(1) under the bounded queue.
   Node-originated synthetic sender pids clone the process registry's
   canonical atom rather than parsing and interning the node name for
-  each message.
+  each message. Named-process teardown uses the registry's reverse
+  index and is O(1); the registry enforces one name per pid.
   Per-peer poll cost is `erly-erldist-blocking::poll`'s cost
   plus the pool's bookkeeping.
 - **"Don't be embarrassing."** The node is not in any hot

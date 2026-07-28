@@ -40,6 +40,12 @@ impl NamedProcessRegistry {
                 current: current.clone(),
             });
         }
+        if let Some(existing) = self.by_pid.get(&pid) {
+            return Err(NodeError::PidAlreadyRegistered {
+                pid,
+                existing: existing.clone(),
+            });
+        }
         self.by_pid.insert(pid.clone(), name.clone());
         self.names.insert(name, pid);
         Ok(())
@@ -55,21 +61,17 @@ impl NamedProcessRegistry {
         }
     }
 
-    /// Remove every name mapping that points at `pid`.
+    /// Remove the name mapping that points at `pid`.
     ///
     /// Used by the local-process teardown path (`terminate_local`): a
     /// terminating process holds only its pid, not its registered name, so the
     /// registry resolves the reverse direction. A no-op when `pid` holds no
-    /// name. (A pid can hold at most one name under the `register_name`
-    /// invariant, but the path tolerates more without relying on that.)
+    /// name. A pid can hold at most one name because `register_name` updates
+    /// the forward and reverse indexes together and rejects a second name.
     pub fn unregister_pid(&mut self, pid: &Pid) {
         if let Some(name) = self.by_pid.remove(pid) {
             self.names.remove(&name);
         }
-        // Defensive: if the reverse index ever lagged the forward map (older
-        // history, or a future code path that bypasses register_name), drop any
-        // stale forward entries too. Cheap when the invariant holds.
-        self.names.retain(|_, registered| registered != pid);
     }
 
     pub fn whereis(&self, name: &Atom) -> Option<Pid> {
@@ -88,5 +90,53 @@ impl NamedProcessRegistry {
         let mut names: Vec<Atom> = self.names.keys().cloned().collect();
         names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pid(id: u32) -> Pid {
+        Pid::new(Atom::known("test@host"), id, 0, 1)
+    }
+
+    #[test]
+    fn one_pid_cannot_hold_two_names() {
+        let mut registry = NamedProcessRegistry::new();
+        let process = pid(1);
+        let first = Atom::known("first");
+        let second = Atom::known("second");
+
+        registry
+            .register_name(first.clone(), process.clone())
+            .expect("first registration succeeds");
+        let error = registry
+            .register_name(second.clone(), process.clone())
+            .expect_err("second name for one pid is rejected");
+
+        assert!(matches!(
+            error,
+            NodeError::PidAlreadyRegistered {
+                pid,
+                existing
+            } if pid == process && existing == first
+        ));
+        assert_eq!(registry.whereis(&second), None);
+    }
+
+    #[test]
+    fn unregister_pid_removes_both_indexes() {
+        let mut registry = NamedProcessRegistry::new();
+        let process = pid(1);
+        let name = Atom::known("worker");
+        registry
+            .register_name(name.clone(), process.clone())
+            .expect("registration succeeds");
+
+        registry.unregister_pid(&process);
+
+        assert_eq!(registry.whereis(&name), None);
+        assert_eq!(registry.find_name_for_pid(&process), None);
     }
 }
