@@ -248,7 +248,7 @@ fn cmp_numbers(a: &Term, b: &Term, exact: bool) -> Ordering {
         (None, None) => {
             let (an, am) = int_sign_mag(a);
             let (bn, bm) = int_sign_mag(b);
-            cmp_int_int(an, &am, bn, &bm)
+            cmp_int_int(an, am.as_slice(), bn, bm.as_slice())
         }
         (None, Some(y)) => {
             if exact {
@@ -256,7 +256,7 @@ fn cmp_numbers(a: &Term, b: &Term, exact: bool) -> Ordering {
                 Ordering::Less
             } else {
                 let (an, am) = int_sign_mag(a);
-                cmp_int_float(an, &am, y)
+                cmp_int_float(an, am.as_slice(), y)
             }
         }
         (Some(x), None) => {
@@ -264,8 +264,22 @@ fn cmp_numbers(a: &Term, b: &Term, exact: bool) -> Ordering {
                 Ordering::Greater
             } else {
                 let (bn, bm) = int_sign_mag(b);
-                cmp_int_float(bn, &bm, x).reverse()
+                cmp_int_float(bn, bm.as_slice(), x).reverse()
             }
+        }
+    }
+}
+
+enum IntegerMagnitude<'a> {
+    Inline([u8; 8]),
+    Borrowed(&'a [u8]),
+}
+
+impl IntegerMagnitude<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => trim(bytes),
+            Self::Borrowed(bytes) => trim(bytes),
         }
     }
 }
@@ -273,27 +287,27 @@ fn cmp_numbers(a: &Term, b: &Term, exact: bool) -> Ordering {
 /// Normalize an integer-valued term to `(negative, little-endian
 /// magnitude)`. The magnitude has no high-order zero bytes; a zero
 /// value is `(false, [])`.
-fn int_sign_mag(t: &Term) -> (bool, Vec<u8>) {
-    match t {
-        Term::SmallInteger(v) => norm(false, vec![*v]),
-        Term::Integer(v) => norm(*v < 0, (*v as i64).unsigned_abs().to_le_bytes().to_vec()),
-        Term::BigInt(BigInt { sign, digits }) => {
-            norm(matches!(sign, Sign::Negative), digits.clone())
+fn int_sign_mag(t: &Term) -> (bool, IntegerMagnitude<'_>) {
+    let (negative, magnitude) = match t {
+        Term::SmallInteger(v) => {
+            let mut bytes = [0_u8; 8];
+            bytes[0] = *v;
+            (false, IntegerMagnitude::Inline(bytes))
         }
+        Term::Integer(v) => (
+            *v < 0,
+            IntegerMagnitude::Inline((*v as i64).unsigned_abs().to_le_bytes()),
+        ),
+        Term::BigInt(BigInt { sign, digits }) => (
+            matches!(sign, Sign::Negative),
+            IntegerMagnitude::Borrowed(digits),
+        ),
         _ => unreachable!("int_sign_mag on non-integer term"),
-    }
-}
-
-/// Trim high-order zero bytes; a zero magnitude clears the sign so
-/// `-0 == +0`.
-fn norm(negative: bool, mut mag: Vec<u8>) -> (bool, Vec<u8>) {
-    while mag.last() == Some(&0) {
-        mag.pop();
-    }
-    if mag.is_empty() {
-        (false, mag)
+    };
+    if magnitude.as_slice().is_empty() {
+        (false, magnitude)
     } else {
-        (negative, mag)
+        (negative, magnitude)
     }
 }
 
