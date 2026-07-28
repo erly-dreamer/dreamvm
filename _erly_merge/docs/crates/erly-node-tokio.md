@@ -351,6 +351,10 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   `realotp_inbound_monitor.rs` against a real OTP fixture. The inbound
   unresolvable-name monitor path is covered by
   `mode_b_inbound_monitor_p_unresolvable_name_replies_noproc`.
+  Completion of a remote registered-name monitor removes both its
+  primary entry and target-node index while still delivering the
+  named `DOWN`; covered by
+  `named_remote_monitor_down_clears_target_node_index`.
 - `NodeEvent::SpawnRequest` surfaces on inbound `SPAWN_REQUEST`;
   `reply_spawn_request` dispatches the matching `SPAWN_REPLY`.
   Covered by `mode_b_surfaces_spawn_request_without_handler` and

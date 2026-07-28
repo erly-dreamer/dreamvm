@@ -1355,6 +1355,7 @@ impl NodeCore {
         if self.mailbox_manager.contains(to) {
             self.fire_local_monitor_down(to, ref_.clone(), from, Some(peer), reason);
         }
+        self.named_target_node.remove(&ref_);
         self.monitor_registry.remove(&ref_);
     }
 
@@ -2090,6 +2091,49 @@ mod tests {
             }
             other => panic!("expected MonitorDown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn named_remote_monitor_down_clears_target_node_index() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let name = Atom::known("some_service");
+        let mref = core
+            .monitor_named(watcher.clone(), name.clone(), peer.clone())
+            .expect("monitor_named");
+
+        assert_eq!(core.named_target_node.get(&mref), Some(&peer));
+        core.deliver_inbound_monitor_down(
+            MonitorTarget::Name(name),
+            &watcher,
+            mref.clone(),
+            Term::Atom(Atom::known("normal")),
+            &peer,
+        );
+
+        assert!(
+            !core.named_target_node.contains_key(&mref),
+            "completed monitor must not retain its target-node side entry"
+        );
+        assert!(
+            !core.monitor_registry.contains_key(&mref),
+            "completed monitor must leave the primary registry"
+        );
+        assert!(
+            matches!(
+                mailbox.try_recv().expect("try_recv"),
+                Some(MailboxEvent::MonitorDown { ref_, .. }) if ref_ == mref
+            ),
+            "the cleanup must not suppress DOWN delivery"
+        );
     }
 
     #[test]

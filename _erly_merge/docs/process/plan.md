@@ -91,12 +91,11 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Unknown Line-chunk version parity.** `ParsedBeam::lines()` now
-mirrors OTP's loader: a nonzero version is treated as absent line
-information, while the raw chunk remains available and malformed
-version-0 tables still fail with typed errors. The obsolete
-unsupported-version error variant is removed. Focused format and
-disassembler suites plus the workspace gate are green.
+**Tokio remote-name monitor cleanup.** Completing a monitor of a
+registered name on a remote node now removes the target-node side
+index together with the primary monitor entry. Named `DOWN`
+delivery is unchanged, and the focused node test plus workspace
+gate are green.
 
 ## Recent discoveries
 
