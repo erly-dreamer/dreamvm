@@ -203,8 +203,14 @@ where
     // Aggregation helpers
     // -----------------------------------------------------------------------
 
-    /// Search every peer for a locally-registered name; return the first peer
-    /// that has it in the pool's lexicographic [`NodeName`] dispatch order.
+    /// Search every peer for a locally-registered name.
+    ///
+    /// Returns the first match in the pool's lexicographic [`NodeName`]
+    /// dispatch order, even when another peer failed to answer. Returns
+    /// `Ok(None)` only when every dispatched peer answered `undefined`. If no
+    /// peer found the name and any dispatched peer failed, returns the error
+    /// from the lexicographically first failed peer. Returns
+    /// [`FleetError::NoPeers`] when no peer was dispatched.
     pub fn whereis_anywhere(
         &mut self,
         name: Atom,
@@ -222,7 +228,14 @@ where
             }
         }
 
-        Ok(None)
+        match result
+            .failures
+            .into_iter()
+            .min_by(|(left, _), (right, _)| left.cmp(right))
+        {
+            Some((_node, error)) => Err(error),
+            None => Ok(None),
+        }
     }
 
     /// Snapshot every peer's view of the cluster (visible AND hidden connections).

@@ -288,6 +288,13 @@ named entries on the public surface:
 - **`whereis_anywhere`** -- searches every connected peer for
   a locally-registered name, returns the first match in the
   pool's lexicographic `NodeName` dispatch order.
+  A positive reply wins even if another dispatched peer failed:
+  one confirmed location is enough to answer the lookup. If no
+  peer reports the name, `Ok(None)` means every dispatched peer
+  answered `undefined`; any failure instead returns the
+  `FleetError` from the lexicographically first failed peer.
+  `NoPeers` remains reserved for the case where no peer was
+  dispatched, including an all-skipped pool.
   Equivalent to "where is `my_named_process` actually living"
   across a cluster where the name is locally registered (the
   `global` module's territory is a different crate).

@@ -18,13 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
-use erly_cluster_fanout::{FleetError, FleetSession, NodeDownReason};
+use erly_cluster_fanout::{FleetError, FleetSession, NodeDownReason, WhereisTarget};
 use erly_dist_pool_blocking::{
     ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
 };
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::{Atom, NodeName, Pid};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -69,6 +69,29 @@ fn make_pool(adapters: Vec<Result<MockAdapter, ConnectError>>) -> Pool<MockAdapt
             .unwrap()
             .pop_front()
             .unwrap_or(Err(ConnectError::Underlying("queue empty".to_owned())))
+    })
+}
+
+fn make_pool_by_node(adapters: Vec<(NodeName, MockAdapter)>) -> Pool<MockAdapter> {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: Duration::from_millis(10),
+        max_pending_events: 64,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let adapters = Arc::new(Mutex::new(
+        adapters
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+    ));
+    let local = mock_local_caller();
+    Pool::with_connector(config, local, move |node| {
+        adapters
+            .lock()
+            .unwrap()
+            .remove(node)
+            .ok_or_else(|| ConnectError::Underlying(format!("no adapter for {node}")))
     })
 }
 
@@ -671,6 +694,134 @@ fn whereis_anywhere_returns_none_when_all_peers_return_undefined() {
     assert!(
         matches!(result, Ok(None)),
         "expected Ok(None) when every peer reports undefined, got: {result:?}"
+    );
+}
+
+/// If every dispatched peer times out, `whereis_anywhere` surfaces the first
+/// peer's failure instead of claiming the name is absent.
+#[test]
+fn whereis_anywhere_returns_timeout_when_all_peers_time_out() {
+    let n1 = node("whereis_timeout_a@127.0.0.1");
+    let n2 = node("whereis_timeout_b@127.0.0.1");
+
+    let mut pool = make_pool_by_node(vec![
+        (n1.clone(), healthy_adapter()),
+        (n2.clone(), healthy_adapter()),
+    ]);
+    pool.add_peer(n1.clone());
+    pool.add_peer(n2.clone());
+    drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
+
+    let mut fleet = FleetSession::new(&mut pool);
+    let name = Atom::known("missing_server");
+
+    let result = fleet.whereis_anywhere(name, Duration::from_millis(25));
+
+    assert!(
+        matches!(result, Err(FleetError::Timeout)),
+        "expected a timeout when every dispatched peer times out, got: {result:?}"
+    );
+}
+
+/// A match wins even when an earlier peer in lexicographic dispatch order
+/// fails. A partial survey is sufficient for a positive lookup.
+#[test]
+fn whereis_anywhere_returns_match_when_another_peer_fails() {
+    let failing = node("whereis_mixed_a@127.0.0.1");
+    let matching = node("whereis_mixed_b@127.0.0.1");
+    let target = Pid::new(Atom::known("target@127.0.0.1"), 42, 3, 7);
+
+    let mut pool = make_pool_by_node(vec![
+        (failing.clone(), healthy_adapter()),
+        (
+            matching.clone(),
+            scripted_adapter(vec![Term::Pid(target.clone())]),
+        ),
+    ]);
+    pool.add_peer(failing.clone());
+    pool.add_peer(matching.clone());
+    drain_until_all_up(
+        &mut pool,
+        &[failing.clone(), matching.clone()],
+        Duration::from_secs(2),
+    );
+
+    let mut fleet = FleetSession::new(&mut pool);
+    let name = Atom::known("present_server");
+
+    let result = fleet.whereis_anywhere(name, Duration::from_millis(25));
+
+    match result {
+        Ok(Some((node, WhereisTarget::Pid(pid)))) => {
+            assert_eq!(node, matching);
+            assert_eq!(pid, target);
+        }
+        other => panic!("expected the matching peer's pid despite one timeout, got: {other:?}"),
+    }
+}
+
+/// A negative answer does not hide another dispatched peer's failure.
+#[test]
+fn whereis_anywhere_returns_failure_after_partial_negative_answers() {
+    let answered = node("whereis_partial_a@127.0.0.1");
+    let failing = node("whereis_partial_b@127.0.0.1");
+
+    let mut pool = make_pool_by_node(vec![
+        (
+            answered.clone(),
+            scripted_adapter(vec![atom_term("undefined")]),
+        ),
+        (failing.clone(), healthy_adapter()),
+    ]);
+    pool.add_peer(answered.clone());
+    pool.add_peer(failing.clone());
+    drain_until_all_up(
+        &mut pool,
+        &[answered.clone(), failing.clone()],
+        Duration::from_secs(2),
+    );
+
+    let mut fleet = FleetSession::new(&mut pool);
+    let name = Atom::known("missing_server");
+
+    let result = fleet.whereis_anywhere(name, Duration::from_millis(25));
+
+    assert!(
+        matches!(result, Err(FleetError::Timeout)),
+        "expected the failed peer's timeout after a partial negative survey, got: {result:?}"
+    );
+}
+
+/// Multiple failures are reduced by peer name rather than worker completion
+/// timing, so callers receive a stable error across runs.
+#[test]
+fn whereis_anywhere_returns_lexicographically_first_failure() {
+    let first = node("whereis_errors_a@127.0.0.1");
+    let second = node("whereis_errors_b@127.0.0.1");
+
+    let mut pool = make_pool_by_node(vec![
+        (
+            first.clone(),
+            scripted_adapter(vec![Term::SmallInteger(123)]),
+        ),
+        (second.clone(), healthy_adapter()),
+    ]);
+    pool.add_peer(second.clone());
+    pool.add_peer(first.clone());
+    drain_until_all_up(
+        &mut pool,
+        &[first.clone(), second.clone()],
+        Duration::from_secs(2),
+    );
+
+    let mut fleet = FleetSession::new(&mut pool);
+    let name = Atom::known("missing_server");
+
+    let result = fleet.whereis_anywhere(name, Duration::from_millis(25));
+
+    assert!(
+        matches!(result, Err(FleetError::BadReply { .. })),
+        "expected the lexicographically first peer's bad reply, got: {result:?}"
     );
 }
 
