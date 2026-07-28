@@ -4189,20 +4189,37 @@ pub fn bif_binary_to_integer_2(binary: Term, base: Term) -> Result<Term, Excepti
     binary_to_integer_chars(&binary, b)
 }
 
-/// Shared body for `binary_to_integer/{1,2}`. Decodes the binary as
-/// ASCII bytes, accepts an optional leading `+` or `-` sign followed by
-/// one or more digits valid in `base`, then converts via the i64 fast
-/// path with bigint fallback on overflow.
+/// Shared binary adapter for `binary_to_integer/{1,2}`.
 ///
-/// Any non-digit byte, empty input, or non-binary input maps to `badarg`,
-/// matching OTP's `chars_to_integer` plus `c2int_is_invalid_char`.
+/// Any non-digit byte, empty input, or non-binary input maps to `badarg`.
+/// Text that would exceed OTP's maximum bignum size maps to `system_limit`.
 pub(crate) fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, Exception> {
-    use num_bigint::BigInt;
-
     let bytes = match binary.view() {
         ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
+    parse_integer_bytes(bytes, base)
+}
+
+// OTP's 64-bit bignum header stores at most 65,535 machine-word digits. The
+// 32-bit header has one extra arity bit, keeping the maximum magnitude close
+// to four million bits on both architectures.
+const OTP_MAX_BIGNUM_BITS: u64 = match usize::BITS {
+    64 => ((1u64 << 16) - 1) * 64,
+    32 => ((1u64 << 17) - 1) * 32,
+    width => ((1u64 << 16) - 1) * width as u64,
+};
+
+// `erlang.erl::big_binary_to_int/2` rejects these significant-text sizes
+// before validating individual digits. The exact early checks bound the work
+// required before the bignum bit ceiling can be applied.
+const OTP_MAX_INTEGER_TEXT_BYTES: usize = 4_194_304;
+const OTP_MAX_BASE_10_INTEGER_TEXT_BYTES: usize = 1_262_611;
+
+/// Parse one complete textual integer using OTP's value and resource limits.
+fn parse_integer_bytes(bytes: &[u8], base: u32) -> Result<Term, Exception> {
+    use num_bigint::BigInt;
+
     if bytes.is_empty() {
         return Err(Exception::badarg_no_interner());
     }
@@ -4216,37 +4233,44 @@ pub(crate) fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, 
         return Err(Exception::badarg_no_interner());
     }
 
-    // i64 fast path: try to multiply-accumulate, fall back on overflow.
-    let mut small: Option<i64> = Some(0);
-    let mut big: Option<BigInt> = None;
+    // OTP trims leading zeroes before its size checks. An arbitrarily long
+    // zero representation therefore remains the integer zero.
+    let significant = body
+        .iter()
+        .position(|byte| *byte != b'0')
+        .map_or(&[][..], |first| &body[first..]);
+    if significant.len() > OTP_MAX_INTEGER_TEXT_BYTES
+        || (base >= 10 && significant.len() > OTP_MAX_BASE_10_INTEGER_TEXT_BYTES)
+    {
+        return Err(Exception::system_limit_no_interner());
+    }
+
+    // Validate the complete input before constructing the magnitude. OTP's
+    // segmentizer likewise reports a later invalid digit before combining
+    // otherwise oversized-but-not-early-rejected segments.
+    for &byte in body {
+        integer_digit(byte, base).ok_or_else(Exception::badarg_no_interner)?;
+    }
+
+    if significant.is_empty() {
+        return Ok(Term::int(0));
+    }
+    if integer_text_definitely_exceeds_bignum(significant, base) {
+        return Err(Exception::system_limit_no_interner());
+    }
+
+    // Retain the allocation-free common path. Once it overflows, parse the
+    // validated text with num-bigint's radix-chunk implementation rather than
+    // growing a bignum once per source digit.
+    let mut small = Some(0i64);
     for &c in body {
-        let d = match c {
-            b'0'..=b'9' => (c - b'0') as u32,
-            b'a'..=b'z' => (c - b'a') as u32 + 10,
-            b'A'..=b'Z' => (c - b'A') as u32 + 10,
-            _ => return Err(Exception::badarg_no_interner()),
+        let d = integer_digit(c, base).expect("digits were validated above");
+        let Some(value) = small else {
+            break;
         };
-        if d >= base {
-            return Err(Exception::badarg_no_interner());
-        }
-        if let Some(v) = small {
-            let next = v
-                .checked_mul(base as i64)
-                .and_then(|m| m.checked_add(d as i64));
-            match next {
-                Some(n) => small = Some(n),
-                None => {
-                    let mut nbig = BigInt::from(v);
-                    nbig *= base;
-                    nbig += d;
-                    small = None;
-                    big = Some(nbig);
-                }
-            }
-        } else if let Some(n) = big.as_mut() {
-            *n *= base;
-            *n += d;
-        }
+        small = value
+            .checked_mul(base as i64)
+            .and_then(|m| m.checked_add(d as i64));
     }
 
     // The fast path keeps the magnitude in `small`; the sign is applied
@@ -4267,13 +4291,44 @@ pub(crate) fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, 
             Term::int(v)
         }
     } else {
-        let mut n = big.expect("either small or big is set on each digit");
+        let mut n = BigInt::parse_bytes(body, base).expect("digits were validated above");
+        if n.bits() > OTP_MAX_BIGNUM_BITS {
+            return Err(Exception::system_limit_no_interner());
+        }
         if sign < 0 {
             n = -n;
         }
         Term::bigint_or_int(n)
     };
     Ok(term)
+}
+
+fn integer_text_definitely_exceeds_bignum(significant: &[u8], base: u32) -> bool {
+    let first = integer_digit(significant[0], base).expect("digits were validated above");
+    if base.is_power_of_two() {
+        let bits_per_digit = u64::from(base.trailing_zeros());
+        let first_bits = u64::from(u32::BITS - first.leading_zeros());
+        let trailing_bits = (significant.len() as u64 - 1).saturating_mul(bits_per_digit);
+        return trailing_bits.saturating_add(first_bits) > OTP_MAX_BIGNUM_BITS;
+    }
+
+    // Every value with this text width is at least
+    // `first * base^(digits - 1)`. A half-bit margin makes this a conservative
+    // rejection test despite floating-point rounding; the exact BigInt bit
+    // check below owns the narrow boundary that remains.
+    let lower_bound_bits =
+        f64::from(first).log2() + (significant.len() as f64 - 1.0) * f64::from(base).log2();
+    lower_bound_bits > OTP_MAX_BIGNUM_BITS as f64 + 0.5
+}
+
+fn integer_digit(byte: u8, base: u32) -> Option<u32> {
+    let digit = match byte {
+        b'0'..=b'9' => (byte - b'0') as u32,
+        b'a'..=b'z' => (byte - b'a') as u32 + 10,
+        b'A'..=b'Z' => (byte - b'A') as u32 + 10,
+        _ => return None,
+    };
+    (digit < base).then_some(digit)
 }
 
 // ---------------------------------------------------------------------------
@@ -4311,7 +4366,8 @@ fn charlist_to_string(list: &Term) -> Result<String, Exception> {
 /// The string must consist of an optional leading `+` or `-` followed by one
 /// or more decimal digits. Whitespace and any other non-digit character is
 /// `badarg`. An empty list is `badarg`. Large values that overflow `i64` are
-/// promoted to `Repr::BigInt`.
+/// promoted to `Repr::BigInt`; values beyond OTP's bignum ceiling raise
+/// `system_limit`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::list_to_integer/1` delegates
 /// to `erts_internal:list_to_integer/2` (`erts/emulator/beam/big.c:3129`,
@@ -4356,80 +4412,9 @@ pub fn bif_list_to_integer_2(list: Term, base: Term) -> Result<Term, Exception> 
     parse_integer_string(&buf, b)
 }
 
-/// Shared parser for `list_to_integer/{1,2}`.
-///
-/// Accepts `[+-]? digit+` where the digit set is determined by `base`. Returns
-/// `Repr::Int` for values that fit in `i64`, `Repr::BigInt` otherwise. An
-/// empty digit body or any invalid character raises `badarg`.
+/// Shared list adapter for `list_to_integer/{1,2}`.
 fn parse_integer_string(buf: &str, base: u32) -> Result<Term, Exception> {
-    use num_bigint::BigInt;
-
-    let bytes = buf.as_bytes();
-    if bytes.is_empty() {
-        return Err(Exception::badarg_no_interner());
-    }
-    let (sign, body) = match bytes[0] {
-        b'+' => (1i64, &bytes[1..]),
-        b'-' => (-1i64, &bytes[1..]),
-        _ => (1i64, bytes),
-    };
-    if body.is_empty() {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // i64 fast path with bigint fallback on overflow -- mirrors binary_to_integer_chars.
-    let mut small: Option<i64> = Some(0);
-    let mut big: Option<BigInt> = None;
-    for &c in body {
-        let d = match c {
-            b'0'..=b'9' => (c - b'0') as u32,
-            b'a'..=b'z' => (c - b'a') as u32 + 10,
-            b'A'..=b'Z' => (c - b'A') as u32 + 10,
-            _ => return Err(Exception::badarg_no_interner()),
-        };
-        if d >= base {
-            return Err(Exception::badarg_no_interner());
-        }
-        if let Some(v) = small {
-            let next = v
-                .checked_mul(base as i64)
-                .and_then(|m| m.checked_add(d as i64));
-            match next {
-                Some(n) => small = Some(n),
-                None => {
-                    let mut nbig = BigInt::from(v);
-                    nbig *= base;
-                    nbig += d;
-                    small = None;
-                    big = Some(nbig);
-                }
-            }
-        } else if let Some(n) = big.as_mut() {
-            *n *= base;
-            *n += d;
-        }
-    }
-
-    let term = if let Some(v) = small {
-        if sign < 0 {
-            match v.checked_neg() {
-                Some(n) => Term::int(n),
-                None => {
-                    let big = -BigInt::from(v);
-                    Term::bigint_or_int(big)
-                }
-            }
-        } else {
-            Term::int(v)
-        }
-    } else {
-        let mut n = big.expect("either small or big is set on each digit");
-        if sign < 0 {
-            n = -n;
-        }
-        Term::bigint_or_int(n)
-    };
-    Ok(term)
+    parse_integer_bytes(buf.as_bytes(), base)
 }
 
 // ---------------------------------------------------------------------------
@@ -9689,6 +9674,35 @@ mod phase4_iter_tests {
     fn list_to_integer_1_zero() {
         let r = bif_list_to_integer_1_inner(list_of_ints(&[b'0' as i64])).unwrap();
         assert_eq!(r, Term::int(0));
+    }
+
+    #[test]
+    fn list_to_integer_1_enforces_otp_bignum_limit_after_leading_zeroes() {
+        let oversized = "9".repeat(OTP_MAX_BASE_10_INTEGER_TEXT_BYTES + 1);
+        let error = parse_integer_string(&oversized, 10).expect_err("must exceed OTP bignum limit");
+        assert!(
+            matches!(
+                error.value.view(),
+                ReprView::Atom(atom) if atom.atom().as_str() == "system_limit"
+            ),
+            "expected system_limit, got {error:?}"
+        );
+
+        let zeroes = "0".repeat(OTP_MAX_BASE_10_INTEGER_TEXT_BYTES + 1);
+        assert_eq!(
+            parse_integer_string(&zeroes, 10).expect("leading zeroes are trimmed"),
+            Term::int(0)
+        );
+    }
+
+    #[test]
+    fn text_integer_bit_limit_matches_otp_word_sized_bignum_header() {
+        let mut at_limit = vec![b'0'; OTP_MAX_BIGNUM_BITS as usize];
+        at_limit[0] = b'1';
+        assert!(!integer_text_definitely_exceeds_bignum(&at_limit, 2));
+
+        at_limit.push(b'0');
+        assert!(integer_text_definitely_exceeds_bignum(&at_limit, 2));
     }
 
     #[test]

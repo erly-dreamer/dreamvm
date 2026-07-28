@@ -92,6 +92,9 @@ OTP's file layout exactly:
   on both direct-BIF and interpreter-guard paths.
 - `stdlib`, `binary_mod`, `unicode`, `term_to_binary`, `checksum`, `phash2`,
   `math_mod`, and `time_calendar` implement term and standard runtime helpers.
+  Text-to-integer conversion accepts the complete BEAM integer domain but
+  retains OTP's architecture-sized bignum ceiling: oversized list and binary
+  representations raise `system_limit` after sign and leading-zero handling.
 - `process` owns process-table operations such as spawn, send, links, monitors,
   timers, registration, process flags, and process introspection. Its
   `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only

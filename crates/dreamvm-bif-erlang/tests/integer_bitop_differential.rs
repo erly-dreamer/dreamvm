@@ -6,7 +6,8 @@
 //!     uppercase digits, negatives, zero, bignums)
 //!   - `list_to_integer/{1,2}`, `binary_to_integer/{1,2}` (sign, base digit
 //!     sets, bignum promotion, badarg on empty / bare-sign / bad digit /
-//!     whitespace / trailing garbage / out-of-range base)
+//!     whitespace / trailing garbage / out-of-range base, and system_limit at
+//!     OTP's bignum ceiling)
 //!   - `band/2`, `bor/2`, `bxor/2`, `bnot/1` -- two's-complement infinite-
 //!     precision semantics on mixed-sign bignums (the prime divergence
 //!     suspect; verified already-correct against OTP here)
@@ -281,6 +282,17 @@ fn binary_to_integer_base16_and_sign() {
 fn binary_to_integer_empty_is_badarg() {
     // OTP: binary_to_integer(<<>>) -> badarg.
     assert_error(call("binary_to_integer", 1, &[binary(b"")]), "badarg");
+}
+
+#[test]
+fn binary_to_integer_oversized_decimal_is_system_limit() {
+    // Pinned OTP 29.0.1 checks this exact first-impossible decimal text size
+    // before constructing a bignum.
+    let oversized = vec![b'9'; 1_262_612];
+    assert_error(
+        call("binary_to_integer", 1, &[binary(&oversized)]),
+        "system_limit",
+    );
 }
 
 // ===========================================================================
