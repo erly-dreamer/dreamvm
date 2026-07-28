@@ -67,7 +67,7 @@ work are independent programs whose status is owned by their own plans.
      - [x] scheduler-owned custom destructors and ordinary `Drop`;
      - [x] `down` callbacks and monitoring/demonitoring; and
      - [x] safe resource-backed binaries.
-  6. [ ] Close ADR 0040's remaining collection, connection-ownership, and
+  6. [x] Close ADR 0040's remaining collection, connection-ownership, and
      terminal evidence after the wrapper foundation:
      - [x] integrate the start-only multi-scheduler owner, worker activation,
        serving, boot handoff, and quiesced final drain;
@@ -76,7 +76,7 @@ work are independent programs whose status is owned by their own plans.
        same-name restart; and
      - [x] complete collection parity and connection-scoped retained state
        through ADR 0040; and
-     - [ ] complete the remaining terminal lifecycle matrix.
+     - [x] complete the remaining terminal lifecycle matrix.
   7. [x] Complete `LOCAL_EXT` and the remaining distribution stack-safety
      work. The standalone erly and DREAM decoders are already
      default-unbounded.
@@ -258,8 +258,8 @@ work are independent programs whose status is owned by their own plans.
   declined.
 - [x] Replace value-based local-identity heuristics with ADR 0040's explicit
   Internal/External wrappers and delete the recursive distribution/BIF
-  normalization walks. `LOCAL_EXT` is complete; terminal evidence remains
-  separate unchecked work below.
+  normalization walks. `LOCAL_EXT` and the terminal operation matrix are
+  complete.
   - [x] Pin mutable internal-pid ordering before choosing a DREAM collection
     policy. Run one compiled escript unchanged on pinned OTP and DREAM through
     a private EPMD; cover flat-map order, lookup, exact/coercing rebuild
@@ -631,8 +631,9 @@ work are independent programs whose status is owned by their own plans.
 
 - [x] Expand the same-source corpus across feature-gated codecs, dirty paths,
   generation transitions, and the realistic stateful-resource composition.
-- [ ] Extend the same-source corpus across the remaining ADR 0040 terminal
-  ledger rows as those semantics land.
+- [x] Extend the evidence corpus across ADR 0040's terminal ledger rows.
+  Stock Rustler cannot retain values beyond VM teardown, so the terminal
+  operation matrix is a focused DREAM proof rather than a same-source oracle.
   - [x] Differentially certify the BEAM-visible `LOCAL_EXT` contract with one
     unchanged pinned-OTP/DREAM probe: nested internal pid/port/reference
     same-runtime round-trip, outer compression, corrupt wrapper-hash
@@ -643,7 +644,10 @@ work are independent programs whose status is owned by their own plans.
     process can express. The unchanged source covers ordinary safe/trusted,
     dirty CPU/I/O, destructor, and process-down callback recovery, expired
     bytes, and exact replacement-generation rejection.
-  - [ ] Complete the remaining terminal lifecycle rows.
+  - [x] Complete the remaining terminal lifecycle rows. The active matrix
+    covers distributed and non-distributed teardown across retained
+    pid/port/reference values, every mint and exact-current classification
+    family, direct and generic ETF, lifecycle mutation, and cross-VM transfer.
 - [x] Add one realistic stateful resource port to the same-source corpus. The
   watched-buffer flow composes synchronized mutation, retained resource-binary
   ownership and decode, monitor/down delivery, successful and repeated
