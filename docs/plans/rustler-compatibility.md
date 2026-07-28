@@ -25,9 +25,11 @@ D2-VM, both D2-process slices, D2-resource, and scheduler-owned custom resource
 destructors are integrated. Resource monitoring/down callbacks and safe
 resource-backed binaries are complete in the current R3 slice. `LOCAL_EXT` is
 complete on the identity-provenance foundation, as are the terminal identity
-matrix and aggregate ordering differential. The next bounded restart point is
-the retained-resource reload defect. AOT and generated NIF-cost work are
-independent programs whose status is owned by their own plans.
+matrix and aggregate ordering differential. The retained-resource reload race
+is fixed and its focused multi-scheduler probe is stable; the next bounded
+restart point is the final integrated ported-NIF run. AOT and generated
+NIF-cost work are independent programs whose status is owned by their own
+plans.
 
 ### Safe pause and restart checkpoint
 
@@ -677,7 +679,7 @@ independent programs whose status is owned by their own plans.
   supported/caveated/permanent-decline ledger, and explicit coverage gaps. Its
   `ledger_scope` states that static inventory is not terminal conformance
   certification.
-- [ ] Stabilize retained-resource delete/purge/reload before calling the
+- [x] Stabilize retained-resource delete/purge/reload before calling the
   unchanged ported-NIF program certified.
   - [x] Isolate the failure from dirty scheduling. The minimal sequence retains
     a normal `ResourceArc`, deletes and purges its wrapper module, then calls
@@ -687,14 +689,19 @@ independent programs whose status is owned by their own plans.
     `{error, on_load_failure}` 13 times.
   - [x] Locate the unstable boundary. The explicit code operation prepares and
     stages the replacement, and its pinned `@on_load` runner reaches the direct
-    `erlang:load_nif/2` intercept. The runner then returns a non-`ok` result in
-    failing runs. This is separate from admitted dirty run-to-completion and
-    exact-generation authority release, whose focused regression is green.
-  - [ ] Add a deterministic failing regression around the native generation
-    activation/resource-type publication boundary, fix the ownership or
-    synchronization defect there, and require repeated multi-scheduler success
-    before re-running `just ported-nif`. Do not weaken exact-generation resource
-    identity or add dirty cancellation to make the fixture pass.
+    `erlang:load_nif/2` intercept. The unchanged callback then vetoed the load
+    only when `whereis_pid(application_controller)` returned `None`.
+    Initialization name lookup read the VM-global registry but incorrectly
+    required the registered pid to reside in the load runner's scheduler-local
+    process table. Resource registration, preflight, and finalization remained
+    stable.
+  - [x] Add a deterministic sibling-scheduler regression and resolve a
+    registered pid by VM provenance rather than caller-scheduler residency.
+    A newly assembled artifact containing the fix completed 50 of 50 fresh
+    retained-resource delete/purge/reload runs successfully under normal
+    multi-scheduler execution; the historical pre-fix samples completed only
+    7 of 20 and 28 of 50. Exact-generation resource identity and admitted
+    dirty run-to-completion remain unchanged.
 - [x] Remove every remaining `partial / design-gated` implementation row by
   supporting it or moving it to a source-verified permanent boundary.
   Remaining unchecked rows below are differential and terminal certification,
