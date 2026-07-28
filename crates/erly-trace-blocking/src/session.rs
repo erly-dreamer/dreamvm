@@ -625,8 +625,9 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceClien
             match &elements[1] {
                 Term::Nil => Ok(()),
                 Term::List {
-                    elements: items, ..
-                } => {
+                    elements: items,
+                    tail,
+                } if matches!(tail.as_ref(), Term::Nil) => {
                     for item in items {
                         if let Term::Tuple(t) = item
                             && t.len() == 4
@@ -932,6 +933,30 @@ mod tests {
             err,
             TraceClientError::UnexpectedReply { call: "dbg:tp", .. }
         ));
+    }
+
+    #[test]
+    fn check_setup_reply_improper_list_is_unexpected() {
+        let payload = Term::List {
+            elements: vec![Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::Atom(Atom::known("node@host")),
+                Term::SmallInteger(1),
+            ])],
+            tail: Box::new(Term::Atom(Atom::known("improper_tail"))),
+        };
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), payload.clone()]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                TraceClientError::UnexpectedReply {
+                    call: "dbg:tp",
+                    term,
+                } if **term == payload
+            ),
+            "expected UnexpectedReply for an improper match list, got {err:?}"
+        );
     }
 
     #[test]

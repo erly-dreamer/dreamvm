@@ -108,11 +108,11 @@
 //! global, so concurrent traces against the same peer must use separate
 //! clients on separate connections.
 //!
-//! The recipe's `max_events`, `max_duration`, and `read_timeout` fields
-//! are accepted by the API surface but not enforced by this client: the
-//! caller drives the session and decides when to call
-//! [`TraceTokioSession::stop`]. For client-side limit enforcement, use
-//! the blocking sibling `erly-trace-blocking`.
+//! The session enforces the recipe's `max_events` and `max_duration`
+//! limits while the caller drives it through
+//! [`TraceTokioSession::next_event`]. The `read_timeout` field is
+//! validated with the rest of the recipe, but the tracer stream
+//! currently uses a fixed five-second socket read timeout.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -6,6 +6,7 @@
 //! (not built here -- deferred to the realotp gate).
 //!
 //! What stays here:
+//! - `dbg:trace_port` `{badrpc, _}` -> `BadRpc`.
 //! - `dbg:tracer` `{error, Reason}` -> `RemoteRefused`.
 //! - `dbg:tracer` `{badrpc, _}` -> `BadRpc`.
 //! - `dbg:tracer` unexpected shape -> `UnexpectedReply`.
@@ -65,6 +66,23 @@ async fn trace_err(
 // ---------------------------------------------------------------------------
 // dbg:tracer reply paths
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn trace_port_badrpc_surfaces_badrpc() {
+    let trace_port_reply = badrpc(atom_term("nodedown"));
+    let mut live = build_live(vec![trace_port_reply]);
+    let err = trace_err(&mut live, &minimal_recipe()).await;
+    assert!(
+        matches!(
+            err,
+            TraceTokioClientError::BadRpc {
+                call: "dbg:trace_port",
+                ..
+            }
+        ),
+        "expected BadRpc for dbg:trace_port, got {err:?}"
+    );
+}
 
 #[tokio::test]
 async fn tracer_refused_surfaces_remote_refused() {

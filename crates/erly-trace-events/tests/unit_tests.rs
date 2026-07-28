@@ -861,6 +861,15 @@ fn delta_to_monotonic_zero() {
 }
 
 #[test]
+fn delta_to_monotonic_saturates_at_i64_bounds() {
+    let min = Timestamp::Monotonic(i64::MIN);
+    let max = Timestamp::Monotonic(i64::MAX);
+
+    assert_eq!(min.delta_to(&max), Some(i64::MAX));
+    assert_eq!(max.delta_to(&min), Some(i64::MIN));
+}
+
+#[test]
 fn delta_to_strict_monotonic_uses_monotonic_field() {
     let a = Timestamp::StrictMonotonic {
         monotonic: 100,
@@ -885,6 +894,21 @@ fn delta_to_strict_monotonic_negative() {
         unique: 20,
     };
     assert_eq!(a.delta_to(&b), Some(-200));
+}
+
+#[test]
+fn delta_to_strict_monotonic_saturates_at_i64_bounds() {
+    let min = Timestamp::StrictMonotonic {
+        monotonic: i64::MIN,
+        unique: 1,
+    };
+    let max = Timestamp::StrictMonotonic {
+        monotonic: i64::MAX,
+        unique: 2,
+    };
+
+    assert_eq!(min.delta_to(&max), Some(i64::MAX));
+    assert_eq!(max.delta_to(&min), Some(i64::MIN));
 }
 
 #[test]
@@ -1296,6 +1320,18 @@ fn timestamp_unit_microsecond_to_nanoseconds() {
         Some(-5_000)
     );
     assert_eq!(TimestampUnit::Microsecond.delta_to_nanoseconds(0), Some(0));
+}
+
+#[test]
+fn timestamp_unit_microsecond_to_nanoseconds_saturates() {
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_nanoseconds(i64::MAX),
+        Some(i64::MAX)
+    );
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_nanoseconds(i64::MIN),
+        Some(i64::MIN)
+    );
 }
 
 #[test]

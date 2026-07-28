@@ -134,6 +134,12 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             .inner
             .run_rpc(recipe::encode_trace_port_spec_call())
             .await?;
+        if let Some(reason) = is_badrpc(&port_fun) {
+            return Err(TraceTokioClientError::BadRpc {
+                call: "dbg:trace_port",
+                reason: Box::new(reason.clone()),
+            });
+        }
 
         // Step 2: install the tracer using the spec fun.
         let tracer_reply = self
@@ -387,7 +393,10 @@ fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceTokioClientError> 
         });
     }
     match reply {
-        Term::SmallInteger(_) | Term::Integer(_) => Ok(()),
+        // OTP returns a non-negative count. SmallInteger is u8, so it
+        // is always non-negative; Integer must be checked explicitly.
+        Term::SmallInteger(_) => Ok(()),
+        Term::Integer(n) if *n >= 0 => Ok(()),
         Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
             Err(TraceTokioClientError::RemoteRefused {
                 call: "erlang:trace_pattern",
@@ -416,24 +425,31 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceTokio
             })
         }
         Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
-            if let Term::List {
-                elements: items, ..
-            } = &elements[1]
-            {
-                for item in items {
-                    if let Term::Tuple(t) = item
-                        && t.len() == 4
-                        && atom_eq(&t[0], "matched")
-                    {
-                        return Err(TraceTokioClientError::TracePatternRefused {
-                            call: label,
-                            node: Box::new(t[1].clone()),
-                            rpc_error: Box::new(t[3].clone()),
-                        });
+            match &elements[1] {
+                Term::Nil => Ok(()),
+                Term::List {
+                    elements: items,
+                    tail,
+                } if matches!(tail.as_ref(), Term::Nil) => {
+                    for item in items {
+                        if let Term::Tuple(t) = item
+                            && t.len() == 4
+                            && atom_eq(&t[0], "matched")
+                        {
+                            return Err(TraceTokioClientError::TracePatternRefused {
+                                call: label,
+                                node: Box::new(t[1].clone()),
+                                rpc_error: Box::new(t[3].clone()),
+                            });
+                        }
                     }
+                    Ok(())
                 }
+                other => Err(TraceTokioClientError::UnexpectedReply {
+                    call: label,
+                    term: Box::new(other.clone()),
+                }),
             }
-            Ok(())
         }
         _ => Err(TraceTokioClientError::UnexpectedReply {
             call: label,
@@ -601,6 +617,22 @@ mod tests {
     }
 
     #[test]
+    fn check_trace_pattern_reply_rejects_negative_integer() {
+        let reply = Term::Integer(-1);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceTokioClientError::UnexpectedReply {
+                    call: "erlang:trace_pattern",
+                    ..
+                }
+            ),
+            "expected UnexpectedReply for a negative match count, got {err:?}"
+        );
+    }
+
+    #[test]
     fn parse_listen_port_reply_ok() {
         let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::Integer(54321)]);
         assert_eq!(parse_listen_port_reply(&reply).unwrap(), 54321);
@@ -626,6 +658,47 @@ mod tests {
             },
         ]);
         assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_rejects_non_list_ok_payload() {
+        let payload = Term::Atom(Atom::known("not_a_match_list"));
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), payload.clone()]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                TraceTokioClientError::UnexpectedReply {
+                    call: "dbg:tp",
+                    term,
+                } if **term == payload
+            ),
+            "expected UnexpectedReply for a non-list setup payload, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_setup_reply_rejects_improper_match_list() {
+        let payload = Term::List {
+            elements: vec![Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::Atom(Atom::known("node@host")),
+                Term::SmallInteger(1),
+            ])],
+            tail: Box::new(Term::Atom(Atom::known("improper_tail"))),
+        };
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), payload.clone()]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                TraceTokioClientError::UnexpectedReply {
+                    call: "dbg:tp",
+                    term,
+                } if **term == payload
+            ),
+            "expected UnexpectedReply for an improper match list, got {err:?}"
+        );
     }
 
     #[test]

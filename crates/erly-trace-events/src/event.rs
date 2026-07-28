@@ -195,11 +195,11 @@ impl Timestamp {
                 let delta = to_us(*mb, *sb, *ub) - to_us(*ma, *sa, *ua);
                 Some(delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
             }
-            (Timestamp::Monotonic(a), Timestamp::Monotonic(b)) => Some(b - a),
+            (Timestamp::Monotonic(a), Timestamp::Monotonic(b)) => Some(b.saturating_sub(*a)),
             (
                 Timestamp::StrictMonotonic { monotonic: a, .. },
                 Timestamp::StrictMonotonic { monotonic: b, .. },
-            ) => Some(b - a),
+            ) => Some(b.saturating_sub(*a)),
             _ => None,
         }
     }
@@ -265,11 +265,14 @@ impl TimestampUnit {
 
     /// Convert a delta value (in this unit) to nanoseconds.
     ///
+    /// A microsecond delta whose nanosecond representation exceeds the
+    /// `i64` range saturates at [`i64::MIN`] or [`i64::MAX`].
+    ///
     /// Returns `None` for `NativeMonotonic` for the same reason as
     /// [`delta_to_microseconds`](Self::delta_to_microseconds).
     pub fn delta_to_nanoseconds(self, delta: i64) -> Option<i64> {
         match self {
-            TimestampUnit::Microsecond => Some(delta * 1_000),
+            TimestampUnit::Microsecond => Some(delta.saturating_mul(1_000)),
             TimestampUnit::Nanosecond => Some(delta),
             TimestampUnit::NativeMonotonic => None,
         }

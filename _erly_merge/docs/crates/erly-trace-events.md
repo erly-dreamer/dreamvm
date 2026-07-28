@@ -966,9 +966,11 @@ different variants. Negative results are valid when `later` is before
 accepted `u32` component overflows (a single absolute value can reach
 `~4.29e21` us at `u32::MAX` mega-seconds, beyond `i64`); the `i64`
 result is saturating, clamping to `i64::MIN`/`i64::MAX` for the
-degenerate case of timestamps more than `~292_471` years apart. The
-`Display` impl likewise renders in `u128`. See `TimestampUnit` for the
-conversion helpers that turn a delta into a portable unit.
+degenerate case of timestamps more than `~292_471` years apart.
+`Monotonic` and `StrictMonotonic` subtraction follows the same
+saturating contract across the full `i64` input range. The `Display`
+impl likewise renders in `u128`. See `TimestampUnit` for the conversion
+helpers that turn a delta into a portable unit.
 
 `TimestampUnit` enum (`Microsecond`, `Nanosecond`, `NativeMonotonic`):
 names the unit associated with a `delta_to` result. Tools attach it
@@ -979,7 +981,8 @@ where all events share the same unit). Conversion helpers:
   for `NativeMonotonic` (platform-specific; tool must resolve from
   `erlang:system_info(time_unit)` or recording annotation).
 - `delta_to_nanoseconds(delta: i64) -> Option<i64>`: same caveat for
-  `NativeMonotonic`. Derives `Hash, PartialOrd, Ord`; `serde` feature
+  `NativeMonotonic`; microsecond-to-nanosecond conversion saturates at
+  the `i64` bounds. Derives `Hash, PartialOrd, Ord`; `serde` feature
   adds `Serialize, Deserialize`.
 
 Programmatic constructors for test harnesses and simulators (no
