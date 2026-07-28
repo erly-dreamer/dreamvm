@@ -16,7 +16,10 @@ main(_) ->
     FirstCreation = erlang:system_info(creation),
 
     Pid = self(),
-    [Port | _] = erlang:ports(),
+    %% Own the port under test instead of depending on either runtime to expose
+    %% an incidental bootstrap port. /bin/cat stays harmlessly alive until its
+    %% controlling port is closed, so the same identity spans stop and restart.
+    Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
     Ref = make_ref(),
     %% Keep one real local closure. OTP 29's encoder writes
     %% erts_init_process_id as NEW_FUN_EXT's creator regardless of which process
@@ -132,6 +135,7 @@ main(_) ->
     io:format("REPORT=~w~n",
               [{ExactActive, ForeignActive, Oversized, ExactStopped,
                 StaleStopped, Restarted}]),
+    true = port_close(Port),
     halt(0).
 
 fun_creator(Fun) ->

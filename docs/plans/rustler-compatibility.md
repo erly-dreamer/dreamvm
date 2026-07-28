@@ -299,10 +299,11 @@ work are independent programs whose status is owned by their own plans.
       not change the decoded fun while an oversized exact-current creator still
       raises `badarg`. The focused pid/reference DREAM replay is active across
       exact-current decode, stop, stale decode, and same-name restart. The
-      unchanged aggregate port/fun replay remains ignored because DREAM's
-      `erlang:ports/0` exposes no initial runtime port, so it cannot yet reach
-      the identity assertions. This does not complete the aggregate ADR item or
-      the separate known-source two-VM matrix.
+      active aggregate replay owns a harmless `/bin/cat` port and retains it
+      through stop and same-name restart, so it certifies the complete
+      pid/port/reference/local-fun report unchanged on pinned OTP and DREAM.
+      This does not complete the separate ordering aggregate ADR item above or
+      the known-source two-VM matrix.
   - [x] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
     re-export the existing `LocalPidDomain` so Rustler and core identities share
     one source-VM token rather than parallel domains. Rebase the existing

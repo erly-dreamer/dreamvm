@@ -154,9 +154,10 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   oversized exact-current rejection without reporting raw identities, node
   names, creations, host names, hashes, or port IDs. A focused active DREAM
   replay covers pid/reference exact-current decode, stop, stale decode, and
-  same-name restart against pinned OTP. The unchanged aggregate port/fun replay
-  remains ignored because DREAM's `erlang:ports/0` currently exposes no initial
-  runtime port, so the fixture cannot reach its identity assertions.
+  same-name restart against pinned OTP. The active aggregate replay owns one
+  harmless `/bin/cat` port, retains it through stop and same-name restart, and
+  certifies the complete pid/port/reference/local-fun report unchanged on
+  pinned OTP and DREAM.
 - **Authority:** OTP 29
   `erts/emulator/beam/external.c::{enc_term,dec_term}` (`FUN_DEF` and
   `NEW_FUN_EXT`) and
@@ -172,8 +173,7 @@ implementer, and include the audit question, mechanism, mitigation, and test.
     dream_identity_provenance_core_lifecycle_matches_pinned_otp -- --exact
   cargo test -p dreamvm-cli \
     --test dream_identity_provenance_lifecycle_diff \
-    dream_identity_provenance_aggregate_replay_requires_runtime_port_enumeration \
-    -- --ignored --exact
+    dream_identity_provenance_aggregate_lifecycle_matches_pinned_otp -- --exact
   ```
 
 ## Native APIs with status and output values

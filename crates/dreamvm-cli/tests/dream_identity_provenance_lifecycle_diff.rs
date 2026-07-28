@@ -8,9 +8,8 @@
 //!
 //! The report is semantic and deterministic: runtime identities, host names,
 //! raw creations, and hashes never enter it. OTP's characterization is active.
-//! DREAM's core replay is active. The unchanged aggregate replay remains
-//! ignored because `erlang:ports/0` exposes no initial DREAM runtime port and
-//! therefore fails before reaching an identity assertion.
+//! DREAM's core replay is active. The aggregate replay owns the real port whose
+//! identity it follows rather than depending on runtime bootstrap ports.
 
 mod support;
 
@@ -321,8 +320,7 @@ fn dream_identity_provenance_core_lifecycle_matches_pinned_otp() {
 }
 
 #[test]
-#[ignore = "aggregate replay is blocked before identity assertions because DREAM erlang:ports/0 exposes no initial runtime port; core pid/reference lifecycle replay is active"]
-fn dream_identity_provenance_aggregate_replay_requires_runtime_port_enumeration() {
+fn dream_identity_provenance_aggregate_lifecycle_matches_pinned_otp() {
     let otp_root = required_otp_root();
     let script = tempfile("identity-provenance-lifecycle", ".escript", PROBE);
 
