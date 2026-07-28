@@ -91,11 +91,11 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Indexed named-process teardown.** Both node runtimes now enforce
-the one-name-per-pid invariant inside their named-process registries,
-then use the reverse index as the sole teardown path. Terminating an
-unnamed or named process no longer scans every registered name.
-Registry invariant tests plus the workspace gate are green.
+**Indexed registered-name inspection.** The blocking node's
+`process_info(Pid, registered_name)` path now reads its existing
+pid-to-name reverse index directly. A process query no longer
+allocates, sorts, and searches the complete registered-name table.
+Named and unnamed shape tests plus the workspace gate are green.
 
 ## Recent discoveries
 

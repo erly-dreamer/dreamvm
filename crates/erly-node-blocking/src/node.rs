@@ -3465,14 +3465,12 @@ impl NodeCore {
         match key.as_str() {
             "registered_name" => {
                 // Special: list form returns {registered_name, []} when not registered.
-                let names = self.named_processes.registered_names();
-                let found = names.into_iter().find(|n| {
+                Some(
                     self.named_processes
-                        .whereis(n)
-                        .map(|p| p == *pid)
-                        .unwrap_or(false)
-                });
-                Some(found.map(Term::Atom).unwrap_or(empty_list))
+                        .find_name_for_pid(pid)
+                        .map(Term::Atom)
+                        .unwrap_or(empty_list),
+                )
             }
             "links" => {
                 let linked = self.link_registry.linked_to(pid);

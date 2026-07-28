@@ -2509,6 +2509,28 @@ fn process_info_registered_name_unnamed_returns_bare_list() {
     node.shutdown().unwrap();
 }
 
+#[test]
+fn process_info_registered_name_uses_registered_atom() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let pid = node.local_pid();
+    let _ = node.subscribe(pid.clone()).expect("subscribe fresh pid");
+    let name = Atom::known("worker");
+    node.register_name(name.clone(), pid.clone())
+        .expect("register live local pid");
+
+    let key = Term::Atom(Atom::known("registered_name"));
+    let reply = node._test_process_info_reply(&pid, &key);
+
+    assert_eq!(
+        reply,
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("registered_name")),
+            Term::Atom(name),
+        ])
+    );
+    node.shutdown().unwrap();
+}
+
 /// F-0008: `process_info(Pid, monitors)` for a process monitoring a named
 /// process must return `{process, {Name, Node}}` not `{process, Name}`
 /// (erl_bif_info.c:1810-1814).

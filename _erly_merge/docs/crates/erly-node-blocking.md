@@ -2320,6 +2320,8 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   canonical atom rather than parsing and interning the node name for
   each message. Named-process teardown uses the registry's reverse
   index and is O(1); the registry enforces one name per pid.
+  `process_info(Pid, registered_name)` uses the same O(1) reverse
+  lookup rather than sorting the complete name table.
   Per-peer poll cost is `erly-erldist-blocking::poll`'s cost
   plus the pool's bookkeeping.
 - **"Don't be embarrassing."** The node is not in any hot
