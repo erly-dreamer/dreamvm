@@ -91,12 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Owned trace-event projection.** `erly-trace-events` now moves
-retained payloads out of its owned decoded tuple instead of
-recursively cloning message, argument, exception, sequential-trace,
-and GC term trees. Receive and sequential-trace tag discrimination
-also avoids per-event atom/string construction. The differential
-oracle, property tests, unit suite, and workspace gate are green.
+**Buffered live-trace streams.** Both blocking and Tokio live-trace
+clients now place their tracer-port TCP socket behind `BufReader`.
+The framing reader's small header and body reads are coalesced into
+buffered socket reads, while Tokio still offloads both connection and
+stream work from runtime workers. Focused client tests plus the
+workspace gate are green.
 
 ## Recent discoveries
 

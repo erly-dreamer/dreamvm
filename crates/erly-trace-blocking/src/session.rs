@@ -1,5 +1,6 @@
 //! `TraceClient` and `TraceSession` runtime.
 
+use std::io::BufReader;
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use crate::recipe::{
     Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
     encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
 };
+
+type TraceStream = BufReader<TcpStream>;
 
 /// A live tracer attached to a remote BEAM node.
 ///
@@ -237,7 +240,7 @@ impl<A: Adapter> TraceClient<A> {
     fn setup_after_tracer(
         &mut self,
         recipe: &Recipe,
-    ) -> Result<TracerClient<TcpStream>, TraceClientError> {
+    ) -> Result<TracerClient<TraceStream>, TraceClientError> {
         // Step 3: ask for the listen port.
         let listen_port = {
             let node_atom = node_atom(&self.peer_info.name)?;
@@ -314,7 +317,7 @@ impl<A: Adapter> TraceClient<A> {
 /// `dbg:stop()` cleanup RPC.
 pub struct TraceSession<'a, A: Adapter = DistConnection> {
     parent: &'a mut TraceClient<A>,
-    tracer: Option<TracerClient<TcpStream>>,
+    tracer: Option<TracerClient<TraceStream>>,
     limits: LimitTracker,
     stopped: bool,
     stop_reason: StopReason,
@@ -675,7 +678,10 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceClientError> {
     }
 }
 
-fn connect_tracer_port(host: &str, port: u16) -> Result<TracerClient<TcpStream>, TraceClientError> {
+fn connect_tracer_port(
+    host: &str,
+    port: u16,
+) -> Result<TracerClient<TraceStream>, TraceClientError> {
     // The remote node reports its hostname in `peer.name`. We
     // connect there directly; v0.1 does not silently rewrite the
     // host to localhost on failure, since on remote-node deployments
@@ -687,7 +693,7 @@ fn connect_tracer_port(host: &str, port: u16) -> Result<TracerClient<TcpStream>,
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(TraceClientError::TracerListen)?;
-    Ok(TracerClient::new(stream))
+    Ok(TracerClient::new(BufReader::new(stream)))
 }
 
 fn node_atom(node_name: &NodeName) -> Result<Atom, TraceClientError> {

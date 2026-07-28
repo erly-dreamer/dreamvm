@@ -814,7 +814,9 @@ opportunity, but per the trust model that is out of scope.
   3. The TCP-socket buffer pressure on the tracer port.
 - Budget: per-event overhead from this crate (limits check
   + iterator state) under 10 microseconds; the dominant
-  cost is the inherited per-event framing.
+  cost is the inherited per-event framing. The tracer socket
+  is buffered so header and body reads are coalesced rather
+  than each forcing a socket syscall.
 - Memory: O(in-flight TCP buffer); the iterator does not
   buffer events. `Limits::max_events` does not retain past
   events; it just counts.

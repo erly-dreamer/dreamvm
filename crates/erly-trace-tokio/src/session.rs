@@ -1,5 +1,6 @@
 //! `TraceTokioClient` and `TraceTokioSession` runtime.
 
+use std::io::BufReader;
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -14,10 +15,11 @@ use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
 use crate::error::TraceTokioClientError;
 
 type TraceReadResult = (
-    TracerClient<TcpStream>,
+    TracerClient<TraceStream>,
     Result<Option<TraceEvent>, TracerError>,
 );
 type TraceReadTask = tokio::task::JoinHandle<TraceReadResult>;
+type TraceStream = BufReader<TcpStream>;
 
 /// Map a `TraceClientError` from the blocking recipe encoders into the
 /// equivalent `TraceTokioClientError`.
@@ -192,7 +194,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
     async fn setup_after_tracer(
         &mut self,
         recipe_cfg: &Recipe,
-    ) -> Result<TracerClient<TcpStream>, TraceTokioClientError> {
+    ) -> Result<TracerClient<TraceStream>, TraceTokioClientError> {
         // Step 3: ask for the listen port.
         let listen_port = {
             let node_atom = node_atom(&self.peer_info.name)?;
@@ -242,7 +244,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 /// or the peer node restarts.
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
-    tracer: Option<TracerClient<TcpStream>>,
+    tracer: Option<TracerClient<TraceStream>>,
     read_task: Option<TraceReadTask>,
     limits: recipe::LimitTracker,
     stopped: bool,
@@ -520,7 +522,7 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceTokioClientError> {
 async fn connect_tracer_port(
     host: &str,
     port: u16,
-) -> Result<TracerClient<TcpStream>, TraceTokioClientError> {
+) -> Result<TracerClient<TraceStream>, TraceTokioClientError> {
     let host = host.to_owned();
     tokio::task::spawn_blocking(move || {
         let stream = TcpStream::connect((host.as_str(), port))
@@ -528,7 +530,7 @@ async fn connect_tracer_port(
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .map_err(TraceTokioClientError::TracerListen)?;
-        Ok(TracerClient::new(stream))
+        Ok(TracerClient::new(BufReader::new(stream)))
     })
     .await
     .map_err(|e| TraceTokioClientError::TracerListen(std::io::Error::other(e)))?
@@ -630,7 +632,7 @@ mod tests {
         let client = AsyncClient::spawn(adapter, mock_rpc());
         let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
             client: &client,
-            tracer: Some(TracerClient::new(stream)),
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
             read_task: None,
             limits: recipe::LimitTracker::new(Limits::default()),
             stopped: false,

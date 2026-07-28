@@ -16,10 +16,10 @@ drives it by calling `session.next_event().await` in a loop.
 
 The async counterpart of `erly-trace-blocking`. Control-plane RPCs
 (setup and teardown) use `AsyncClient` from `erly-rpc-tokio`. The
-tracer data stream is a blocking `std::net::TcpStream` driven inside
-`tokio::task::spawn_blocking`; both the initial tracer-port connection
-and subsequent blocking reads are offloaded so neither can stall a Tokio
-worker. `erly-tracer-client` is built on
+tracer data stream is a buffered blocking `std::net::TcpStream` driven
+inside `tokio::task::spawn_blocking`; both the initial tracer-port
+connection and subsequent blocking reads are offloaded so neither can
+stall a Tokio worker. `erly-tracer-client` is built on
 `std::io::Read` and does not require an async `Read` adapter for v0.1.
 
 The component pieces:
@@ -84,7 +84,7 @@ pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> { /* private 
 
 impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// Pull the next typed event. Awaits on a spawn_blocking-driven
-    /// TcpStream. Returns `Ok(None)` on clean stop (`max_events` /
+    /// buffered TcpStream. Returns `Ok(None)` on clean stop (`max_events` /
     /// `max_duration` reached, remote tracer closed, or `stop()`
     /// called). Cancellation-safe: dropping this future retains its
     /// in-flight read, and the next call resumes awaiting that read.
@@ -216,7 +216,7 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
 
 - `TraceTokioClient::connect`, `trace`, `peer`, `close`,
   `rpc_timeout`, `set_rpc_timeout` implemented as documented.
-- `TraceTokioSession::next_event` (spawn_blocking-driven TcpStream)
+- `TraceTokioSession::next_event` (spawn_blocking-driven buffered TcpStream)
   and `stop` implemented. `next_event` enforces `Limits`
   (`max_events` / `max_duration`) client-side via the shared
   `LimitTracker`, matching the blocking sibling.
@@ -238,7 +238,9 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
 Cold-path "don't be embarrassing". Bottleneck is the network round trip
 for setup and the tracer TCP stream bandwidth. Per-event overhead is
 dominated by the inherited `erly-tracer-client` / `erly-trace-events`
-framing; benchmarks deferred per ADR 0015.
+framing. The stream is buffered so the 5-byte header and frame body
+reads do not each force a socket syscall. Benchmarks are deferred per
+ADR 0015.
 
 ## Test strategy
 
