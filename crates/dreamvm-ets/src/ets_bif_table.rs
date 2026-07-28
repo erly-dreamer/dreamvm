@@ -242,7 +242,7 @@ fn shim_whereis_1(
     // table -> the tid reference (N5; usable for every `ets:*` op).
     let name = match args[0].view() {
         ReprView::Atom(idx) => idx.atom().as_str().to_string(),
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     let guard = ets.read().expect("ets registry lock poisoned");
     match guard.get_by_name(&name) {
@@ -441,7 +441,7 @@ fn shim_info_2(
     debug_assert_eq!(args.len(), 2);
     let key_str = match args[1].view() {
         ReprView::Atom(idx) => idx.atom().as_str().to_string(),
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     // OTP `erl_db.c::ets_info_2`: when the table does not exist, return the
     // atom `undefined` (not badarg). All other errors surface as badarg.
@@ -479,7 +479,7 @@ fn shim_select_3(
     debug_assert_eq!(args.len(), 3);
     let limit = match args[2].view() {
         ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     ets.read()
         .expect("ets registry lock poisoned")
@@ -519,7 +519,7 @@ fn shim_select_reverse_3(
     debug_assert_eq!(args.len(), 3);
     let limit = match args[2].view() {
         ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     ets.read()
         .expect("ets registry lock poisoned")
@@ -607,7 +607,7 @@ fn shim_match_3(
     debug_assert_eq!(args.len(), 3);
     let limit = match args[2].view() {
         ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     ets.read()
         .expect("ets registry lock poisoned")
@@ -635,7 +635,7 @@ fn shim_match_object_3(
     debug_assert_eq!(args.len(), 3);
     let limit = match args[2].view() {
         ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     ets.read()
         .expect("ets registry lock poisoned")
@@ -675,7 +675,7 @@ fn shim_lookup_element_3(
     debug_assert_eq!(args.len(), 3);
     let pos = match args[2].view() {
         ReprView::Int(n) if n >= 1 => n as usize,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     trace_ets_pg("lookup_element", &args[0], &args[1], None);
     let result = ets
@@ -723,7 +723,7 @@ fn shim_lookup_element_default_4(
     debug_assert_eq!(args.len(), 4);
     let pos = match args[2].view() {
         ReprView::Int(n) if n >= 1 => n as usize,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     trace_ets_pg("lookup_element_default", &args[0], &args[1], None);
     let result = ets
@@ -774,7 +774,7 @@ fn shim_give_away_3(
     let registry = ets.read().expect("ets registry lock poisoned");
     let new_owner = match args[1].view() {
         ReprView::Pid(p) if p.local_parts(registry.identity_domain()).is_some() => p.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     // give_away is &self (only mutates per-table owner field): read lock.
     registry
@@ -1043,7 +1043,8 @@ fn tab2file_write(
 ) -> Result<Term, Exception> {
     use erly_ets_snapshot::{EtsHeader, EtsKind, EtsProtection};
 
-    let filename = flatten_charlist_or_binary(file).ok_or_else(Exception::badarg_no_interner)?;
+    let filename =
+        flatten_charlist_or_binary(file).ok_or_else(|| crate::EtsError::BadArg.into_exception())?;
 
     // Collect metadata + objects under a single read lock (matches OTP taking
     // ets:info before the dump). `tab2file_meta` resolves the table id (and
@@ -1123,7 +1124,8 @@ fn tab2file_write(
     // value; surface it as badarg rather than writing a truncated file.
     let mut etf_objects: Vec<erly_etf::Term> = Vec::with_capacity(objects.len());
     for obj in &objects {
-        let etf = dreamvm_etf::dream_to_etf(obj).map_err(|_| Exception::badarg_no_interner())?;
+        let etf =
+            dreamvm_etf::dream_to_etf(obj).map_err(|_| crate::EtsError::BadArg.into_exception())?;
         etf_objects.push(etf);
     }
 
@@ -1153,7 +1155,7 @@ fn parse_tab2file_options(
                 cur = t.clone();
             }
             // Improper list / non-list options argument: badarg.
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return Err(crate::EtsError::BadArg.into_exception()),
         }
     }
     Ok(extended)
@@ -1294,8 +1296,8 @@ fn shim_file2tab_1(
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
 
-    let filename =
-        flatten_charlist_or_binary(&args[0]).ok_or_else(Exception::badarg_no_interner)?;
+    let filename = flatten_charlist_or_binary(&args[0])
+        .ok_or_else(|| crate::EtsError::BadArg.into_exception())?;
 
     // Parse the OTP disk_log halt-log snapshot via erly-ets-snapshot.
     // `open` uses std::fs synchronously (same posture as prim_file:read_file).
@@ -2449,6 +2451,76 @@ mod tests {
         table
             .dispatch(idx, &caller_pid(), args, ets)
             .unwrap_or_else(|e| panic!("ets:{function} dispatch raised: {e:?}"))
+    }
+
+    /// Resolve + dispatch a faulting `ets:<function>/<arity>` through the real
+    /// BIF table.
+    fn dispatch_ets_error(
+        table: &EtsBifTable,
+        ets: &RwLock<EtsRegistry>,
+        function: &str,
+        args: &[Term],
+    ) -> Exception {
+        let idx = table
+            .lookup(function, args.len() as u32)
+            .unwrap_or_else(|| panic!("ets:{function}/{} must be registered", args.len()));
+        table.dispatch(idx, &caller_pid(), args, ets).unwrap_err()
+    }
+
+    fn assert_module_only_error_info(exception: &Exception) {
+        let expected =
+            Term::map_from_pairs(vec![(atom_arg("module"), atom_arg("erl_stdlib_errors"))]);
+        assert_eq!(
+            exception.top_frame_error_info.as_deref(),
+            Some(&expected),
+            "ETS badarg must carry EEP-54 module metadata",
+        );
+    }
+
+    #[test]
+    fn argument_validation_keeps_eep54_error_info() {
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let bad_limit = atom_arg("not_an_integer");
+        let cases = [
+            ("whereis", vec![Term::int(1)]),
+            ("info", vec![Term::int(1), Term::int(2)]),
+            ("select", vec![Term::int(1), Term::nil(), bad_limit.clone()]),
+            (
+                "select_reverse",
+                vec![Term::int(1), Term::nil(), bad_limit.clone()],
+            ),
+            ("match", vec![Term::int(1), Term::nil(), bad_limit.clone()]),
+            (
+                "match_object",
+                vec![Term::int(1), Term::nil(), bad_limit.clone()],
+            ),
+            (
+                "lookup_element",
+                vec![Term::int(1), Term::int(1), bad_limit.clone()],
+            ),
+            (
+                "lookup_element",
+                vec![
+                    Term::int(1),
+                    Term::int(1),
+                    bad_limit.clone(),
+                    atom_arg("default"),
+                ],
+            ),
+            (
+                "give_away",
+                vec![Term::int(1), atom_arg("not_a_pid"), Term::nil()],
+            ),
+            ("tab2file", vec![Term::int(1), Term::int(2)]),
+            ("tab2file", vec![Term::int(1), Term::int(2), Term::int(3)]),
+            ("file2tab", vec![Term::int(1)]),
+        ];
+
+        for (function, args) in cases {
+            let exception = dispatch_ets_error(&table, &ets, function, &args);
+            assert_module_only_error_info(&exception);
+        }
     }
 
     fn is_true(t: &Term) -> bool {
