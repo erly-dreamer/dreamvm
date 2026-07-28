@@ -74,7 +74,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
     }
 
     fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid> {
-        self.ctx.table.resident_pid(pid)
+        self.ctx.table.canonical_local_pid(pid)
     }
 
     fn is_process_alive(&mut self, pid: &Pid) -> bool {
@@ -83,10 +83,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
 
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<Pid> {
         let name = self.ctx.atom_table.existing(name.as_str())?;
-        match self.ctx.table.whereis_name(&name) {
-            Some(dreamvm_process::RegName::Pid(pid)) => self.ctx.table.resident_pid(&pid),
-            Some(dreamvm_process::RegName::Port(_)) | None => None,
-        }
+        registered_nif_load_pid(self.ctx.table, &name)
     }
 
     fn nif_send(&mut self, target: &Pid, msg: Term) -> bool {
@@ -97,6 +94,22 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
             return false;
         }
         dreamvm_bif_erlang::trace::execute_nif_send(self.ctx.table, &self.caller, target, msg)
+    }
+}
+
+/// Resolve one registered process for a Rustler initialization environment.
+///
+/// The name registry is shared by every scheduler in the VM and stores an
+/// already-validated, provenance-bearing pid. Requiring that pid to be
+/// resident in the *calling scheduler's* table would make `whereis_pid`
+/// spuriously fail whenever the registered process is homed on a sibling.
+fn registered_nif_load_pid(
+    table: &dreamvm_process::ProcessTable,
+    name: &dreamvm_term::AtomIndex,
+) -> Option<Pid> {
+    match table.whereis_name(name) {
+        Some(dreamvm_process::RegName::Pid(pid)) => table.canonical_local_pid(&pid),
+        Some(dreamvm_process::RegName::Port(_)) | None => None,
     }
 }
 
@@ -1017,7 +1030,10 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{charlist_to_string, load_nif_error, module_nif_load_response, nif_basename};
+    use super::{
+        charlist_to_string, load_nif_error, module_nif_load_response, nif_basename,
+        registered_nif_load_pid,
+    };
     use dreamvm_code_server::ModuleNifLoadResult;
     use dreamvm_code_server::nif_interception::{FakeLoad, by_basename};
     use dreamvm_term::{ReprView, Term};
@@ -1158,5 +1174,36 @@ mod tests {
         assert!(first.local_parts(table.identity_domain()).is_some());
         assert_eq!(first.ids().len(), 3);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn initialization_whereis_resolves_a_sibling_owned_registered_process() {
+        let atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut owner = dreamvm_process::ProcessTable::new(std::sync::Arc::clone(&atoms));
+        let mut caller = dreamvm_process::ProcessTable::new_in_domain(
+            std::sync::Arc::clone(&atoms),
+            owner.identity_domain().clone(),
+        );
+        caller.share_process_admission_with(&owner);
+        caller.set_live_set(owner.live_set_handle());
+        caller.set_name_registry(owner.name_registry_handle());
+
+        let registered = owner.spawn(dreamvm_process::SpawnOpts::default());
+        let name = atoms
+            .intern("rustler_init_registered_sibling")
+            .expect("fixture atom");
+        owner
+            .register_name(name.clone(), registered.clone())
+            .expect("fixture name registration");
+
+        assert!(
+            caller.resident_pid(&registered).is_none(),
+            "the registered process is intentionally absent from the load caller's scheduler"
+        );
+        assert_eq!(
+            registered_nif_load_pid(&caller, &name),
+            Some(registered),
+            "initialization whereis must read the VM-wide registry rather than one scheduler table"
+        );
     }
 }
