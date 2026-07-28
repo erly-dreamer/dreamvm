@@ -25,7 +25,7 @@ in `erly-io-host-core`. This crate is glue only.
 
 ## Inbound delivery
 
-The io protocol (`{io_request, From, MRef, Request}`) is a plain `!`
+The io protocol (`{io_request, From, ReplyAs, Request}`) is a plain `!`
 message, not a `'$gen_call'`. Both node substrates route it via
 `SubstrateEvent::Message` identically; no `decode_gen_call` bridge
 step is needed (unlike `erly-code-host-tokio`).

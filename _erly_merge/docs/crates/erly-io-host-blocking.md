@@ -144,7 +144,7 @@ blocking thread.
 
 ## Test strategy
 
-- **Unit tests** (`tests/io_host.rs`, 22 tests): request shapes, deep
+- **Unit tests** (`tests/io_host.rs`, 23 tests): request shapes, deep
   iolists, latin1, shutdown/re-registration via a real
   `erly-node-blocking` `Node`.
 - **Real-OTP differential** (`tests/realotp.rs`, 1 test): real OTP peer

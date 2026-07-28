@@ -11,6 +11,7 @@ use erly_etf::Term;
 /// - a normal return -> `{Ref, return, Value}` (line 1262);
 /// - `throw:Reason` -> `{Ref, throw, Reason}` (line 1265);
 /// - `exit:Reason` -> `{Ref, exit, Reason}` (line 1267);
+/// - an erpc protocol error -> `{Ref, error, {erpc, Reason}}` (line 1271);
 /// - `error:Reason` -> `{Ref, error, Reason, Stack}` (line 1274).
 ///
 /// The caller's `erpc:call` re-raises the class faithfully: a `throw` outcome
@@ -32,6 +33,14 @@ pub enum ErpcOutcome {
     /// The handler asks the caller to observe `exit:Reason`: encodes
     /// `{Ref, exit, Reason}`. The caller re-raises `exit({exception, Reason})`.
     Exit(Term),
+    /// The handler reports an erpc protocol error: encodes
+    /// `{Ref, error, {erpc, Reason}}`. The caller raises
+    /// `error({erpc, Reason})` directly, without an `exception` wrapper.
+    ///
+    /// Use this for failures in the erpc request itself, such as OTP's
+    /// `system_limit` argument error. Use [`ErpcOutcome::Error`] for an
+    /// application exception raised while executing the requested function.
+    ErpcError(Term),
     /// The handler asks the caller to observe `error:Reason`: encodes
     /// `{Ref, error, Reason, [{M, F, A, []}]}` with the single synthetic stack
     /// frame OTP's `trim_stack/4` guarantees. The caller re-raises

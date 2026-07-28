@@ -34,7 +34,7 @@ protocol logic; the bridges are glue only.
 
 `erly-io-host-core` is the runtime-neutral, substrate-generic core of the
 `erly-io-host` family: an io_protocol group-leader host that decodes inbound
-`{io_request, From, MRef, Request}` messages and dispatches them to a
+`{io_request, From, ReplyAs, Request}` messages and dispatches them to a
 caller-supplied `IoSink` over any `NodeSubstrate`.
 
 ## Public surface
@@ -58,10 +58,11 @@ caller-supplied `IoSink` over any `NodeSubstrate`.
 
 ## Wire protocol
 
-Inbound: `{io_request, FromPid, MRef, Request}` -- a plain `!` message.
+Inbound: `{io_request, FromPid, ReplyAs, Request}` -- a plain `!` message.
+`ReplyAs` may be any Erlang term and is echoed unchanged in the reply.
 This is NOT a `'$gen_call'`; the tokio bridge does not need `decode_gen_call`.
 
-Outbound reply: `{io_reply, MRef, ok | {error, request} | {error, F} | {error, {put_chars, Enc, Chars}}}`
+Outbound reply: `{io_reply, ReplyAs, ok | {error, request} | {error, F} | {error, {put_chars, Enc, Chars}}}`
 
 - `{error, request}` -- unrecognized request shape (`IoRequest::Other`).
 - `{error, F}` -- MFA render failure; `F` is the function atom (e.g. `format`).

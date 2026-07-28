@@ -1,6 +1,6 @@
 //! io_protocol request decoder.
 //!
-//! The OTP io_protocol sends `{io_request, FromPid, MRef, Request}` to the
+//! The OTP io_protocol sends `{io_request, FromPid, ReplyAs, Request}` to the
 //! group-leader pid. This module decodes the outer envelope and the `Request`
 //! field into typed Rust values.
 //!
@@ -8,7 +8,7 @@
 //! `kernel/src/group.erl` (receiver side).
 
 use erly_etf::Term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, Pid};
 
 /// A decoded io_protocol request.
 ///
@@ -97,20 +97,20 @@ impl IoRequest {
 pub(crate) struct IoEnvelope {
     /// The pid that sent the io_request (should receive the io_reply).
     pub from: Pid,
-    /// The monitor reference used as the reply tag.
-    pub mref: Ref,
+    /// The arbitrary correlation term to echo in the io_reply.
+    pub reply_as: Term,
     /// The decoded request.
     pub request: IoRequest,
 }
 
-/// Try to decode a raw `Term` as an `{io_request, From, MRef, Request}` envelope.
+/// Try to decode a raw `Term` as an `{io_request, From, ReplyAs, Request}` envelope.
 ///
 /// Returns `None` only when the term is not a recognizable io_request
 /// envelope (wrong tag, wrong outer shape, or a non-pid `From`). In that
 /// case the caller correctly ignores the message.
 ///
-/// When the envelope is recognizable (`io_request` atom + pid From + ref
-/// MRef) but the `Request` body is unrecognized, this still returns
+/// When the envelope is recognizable (`io_request` atom + pid From) but the
+/// `Request` body is unrecognized, this still returns
 /// `Some(IoEnvelope { request: IoRequest::Other(..) })` so that
 /// `handle_event` replies `{error, request}` rather than silently dropping
 /// the message. OTP's `group.erl:499-500` has the same catch-all: any
@@ -128,18 +128,16 @@ pub(crate) fn try_decode_envelope(term: &Term) -> Option<IoEnvelope> {
         // Non-pid From: not a valid io_request; ignore.
         _ => return None,
     };
-    let mref = match &els[2] {
-        Term::Reference(r) => r.clone(),
-        // Non-ref ReplyAs: not a valid io_request; ignore.
-        _ => return None,
-    };
+    // OTP defines ReplyAs as an arbitrary term and echoes it unchanged in
+    // `{io_reply, ReplyAs, Reply}` (`kernel/src/group.erl::io_reply/3`).
+    let reply_as = els[2].clone();
     // Request body may be anything -- decode_request always returns a valid
     // IoRequest (falling back to IoRequest::Other for unrecognized shapes).
     // The caller will reply {error, request} for Other variants.
     let request = decode_request(&els[3]);
     Some(IoEnvelope {
         from,
-        mref,
+        reply_as,
         request,
     })
 }

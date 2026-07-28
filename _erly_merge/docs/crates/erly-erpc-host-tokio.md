@@ -40,7 +40,8 @@ for the protocol contract.
   `Fut: Future<Output = R> + Send + 'static` where `R: Into<ErpcOutcome>` --
   the caller's async handler. A bare `Term` output is taken as
   `ErpcOutcome::Return`; an explicit `ErpcOutcome` selects the exit-reason
-  class the caller observes (`Return` / `Throw` / `Exit` / `Error`,
+  class the caller observes (`Return` / `Throw` / `Exit` / `ErpcError` /
+  `Error`,
   `erpc.erl::execute_call/4` lines 1260-1277). Panics inside the handler are
   caught and translated to the OTP `{Ref, error, erpc_panic, [{M, F, A, []}]}`
   exit shape (the single synthetic stack frame OTP's `trim_stack/4`
@@ -70,11 +71,14 @@ for the protocol contract.
 - Result envelope construction (`build_outcome_term`, by outcome class,
   `erpc.erl::execute_call/4` lines 1260-1277): `Return(v)` -> `{Ref, return, v}`;
   `Throw(r)` -> `{Ref, throw, r}`; `Exit(r)` -> `{Ref, exit, r}`; `Error(r)` ->
-  `{Ref, error, r, [{M, F, A, []}]}`; panic -> `{Ref, error, erpc_panic,
-  [{M, F, A, []}]}`. Matches the blocking sibling's wire shape.
+  `{Ref, error, r, [{M, F, A, []}]}`; `ErpcError(r)` ->
+  `{Ref, error, {erpc, r}}`; panic -> `{Ref, error, erpc_panic,
+  [{M, F, A, []}]}`. `ErpcError` is a protocol failure and makes the caller
+  raise `error({erpc, r})` directly; `Error` is an application exception.
+  Matches the blocking sibling's wire shape.
 - `ErpcOutcome` (public enum): `Return(Term)` / `Throw(Term)` / `Exit(Term)`
-  / `Error(Term)`, with `impl From<Term> for ErpcOutcome` (a bare `Term` is a
-  `Return`). Identical to the blocking sibling.
+  / `ErpcError(Term)` / `Error(Term)`, with `impl From<Term> for ErpcOutcome`
+  (a bare `Term` is a `Return`). Identical to the blocking sibling.
 - `ErpcCall` (public struct): the decoded erpc payload. Identical shape to the
   blocking sibling: `ref_: Option<Ref>` (`Some` for a call, `None` for a
   cast), `module`, `function`, `args`, `from`.

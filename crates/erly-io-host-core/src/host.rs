@@ -1,7 +1,7 @@
 //! [`IoHost`]: the substrate-generic io_protocol group-leader host.
 //!
 //! Registers `group_leader` on a [`NodeSubstrate`], routes inbound
-//! [`SubstrateEvent`] messages for the `{io_request, From, MRef, Request}`
+//! [`SubstrateEvent`] messages for the `{io_request, From, ReplyAs, Request}`
 //! plain-message protocol, dispatches recognised requests to the caller-
 //! supplied [`IoSink`], and replies through the substrate. Generic over the
 //! mailbox type `M`. Never bound to a concrete `erly-node`; a custom
@@ -13,7 +13,7 @@
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, Pid};
 
 use crate::error::IoHostError;
 use crate::protocol::{IoEnvelope, IoRequest, try_decode_envelope};
@@ -60,12 +60,13 @@ type SubErr<S> = IoHostError<<S as NodeSubstrate>::Error>;
 ///
 /// # Wire protocol
 ///
-/// Inbound: `{io_request, FromPid, MRef, Request}` -- a plain `!` message,
+/// Inbound: `{io_request, FromPid, ReplyAs, Request}` -- a plain `!` message,
 /// not a `'$gen_call'`. Any [`SubstrateEvent::Message`] is matched against
 /// the `io_request` shape; all other shapes (including
 /// `SubstrateEvent::GenCall`) are silently ignored.
 ///
-/// Outbound reply: `{io_reply, MRef, ok | {error, request}}`.
+/// Outbound reply: `{io_reply, ReplyAs, ok | {error, request}}`. `ReplyAs`
+/// is an arbitrary term echoed unchanged.
 ///
 /// Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`).
 ///
@@ -169,7 +170,8 @@ impl<M, S: IoSink> IoHost<M, S> {
     ///
     /// Dispatches:
     ///
-    /// - [`SubstrateEvent::Message`] containing `{io_request, From, MRef, Request}`:
+    /// - [`SubstrateEvent::Message`] containing
+    ///   `{io_request, From, ReplyAs, Request}`:
     ///   decodes the request, calls the sink, and sends an io reply back to
     ///   the sender.
     /// - All other event types are silently ignored; they are not expected on
@@ -224,25 +226,25 @@ impl<M, S: IoSink> IoHost<M, S> {
                 reply
             }
         };
-        self.send_io_reply(substrate, &env.from, &env.mref, reply)?;
+        self.send_io_reply(substrate, &env.from, env.reply_as, reply)?;
         Ok(())
     }
 
-    /// Send `{io_reply, MRef, Reply}` to `from`.
+    /// Send `{io_reply, ReplyAs, Reply}` to `from`.
     ///
     /// Reference: `stdlib/src/io.erl:1671` -- the receiver pattern-matches
-    /// `{io_reply, Mref, Reply}`.
+    /// `{io_reply, ReplyAs, Reply}`.
     fn send_io_reply<Sub: NodeSubstrate<Mailbox = M>>(
         &mut self,
         substrate: &mut Sub,
         from: &Pid,
-        mref: &Ref,
+        reply_as: Term,
         io_reply: IoReply,
     ) -> Result<(), SubErr<Sub>> {
         let io_reply_atom = Atom::from_utf8(b"io_reply").expect("static atom");
         let reply = Term::Tuple(vec![
             Term::Atom(io_reply_atom),
-            Term::Reference(mref.clone()),
+            reply_as,
             io_reply.into_term(),
         ]);
 

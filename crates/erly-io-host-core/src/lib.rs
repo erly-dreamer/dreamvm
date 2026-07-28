@@ -1,9 +1,9 @@
 //! Server-side io_protocol group-leader host over any [`NodeSubstrate`].
 //!
 //! Register a pid as `group_leader` on a Rust-side BEAM node, receive
-//! `{io_request, From, MRef, Request}` messages from peer processes, decode
+//! `{io_request, From, ReplyAs, Request}` messages from peer processes, decode
 //! them into typed [`IoRequest`]s, and hand them to a caller-supplied
-//! [`IoSink`]. The host sends the `{io_reply, MRef, Reply}` reply on its
+//! [`IoSink`]. The host sends the `{io_reply, ReplyAs, Reply}` reply on its
 //! own.
 //!
 //! ## Quick start
@@ -37,9 +37,10 @@
 //!
 //! In Erlang, process output (`io:format/2`, `io:put_chars/2`, etc.) is not
 //! written to a file descriptor. Each process carries a *group leader* pid;
-//! `io` requests are sent to that pid as `{io_request, From, MRef, Request}`
+//! `io` requests are sent to that pid as `{io_request, From, ReplyAs, Request}`
 //! messages, and the group leader produces the side effect and replies
-//! `{io_reply, MRef, Reply}`. OTP's default group leader writes to the
+//! `{io_reply, ReplyAs, Reply}`. `ReplyAs` is an arbitrary correlation term
+//! that is echoed unchanged. OTP's default group leader writes to the
 //! controlling terminal; this crate lets a Rust-side BEAM node intercept
 //! that traffic for any peer whose group leader is set to the host's pid.
 //!

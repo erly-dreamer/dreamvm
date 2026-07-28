@@ -451,6 +451,7 @@ fn decode_cast_args(request: &SpawnRequest) -> DecodedRequest {
 /// - `Return(v)` -> `{Ref, return, v}` (line 1262);
 /// - `Throw(r)` -> `{Ref, throw, r}` (line 1265);
 /// - `Exit(r)` -> `{Ref, exit, r}` (line 1267);
+/// - `ErpcError(r)` -> `{Ref, error, {erpc, r}}` (line 1271);
 /// - `Error(r)` -> `{Ref, error, r, [{M, F, A, []}]}` (line 1274, with the
 ///   single synthetic stack frame -- see [`build_error_term`]).
 fn build_outcome_term(ref_: &Ref, call: &ErpcCall, outcome: ErpcOutcome) -> Term {
@@ -458,6 +459,7 @@ fn build_outcome_term(ref_: &Ref, call: &ErpcCall, outcome: ErpcOutcome) -> Term
         ErpcOutcome::Return(value) => build_return_term(ref_, value),
         ErpcOutcome::Throw(reason) => build_class_term(ref_, "throw", reason),
         ErpcOutcome::Exit(reason) => build_class_term(ref_, "exit", reason),
+        ErpcOutcome::ErpcError(reason) => build_erpc_error_term(ref_, reason),
         ErpcOutcome::Error(reason) => build_error_term(ref_, call, reason),
     }
 }
@@ -483,6 +485,23 @@ fn build_class_term(ref_: &Ref, class: &'static str, reason: Term) -> Term {
         Term::Reference(ref_.clone()),
         Term::Atom(class_atom),
         reason,
+    ])
+}
+
+/// Build `{Ref, error, {erpc, Reason}}` -- an OTP erpc protocol error.
+///
+/// Unlike an application exception, this shape has no stack element. OTP's
+/// `result/4` raises `error({erpc, Reason})` directly for it.
+///
+/// Reference: `erpc.erl::execute_call/4` lines 1268-1274 and `result/4`
+/// lines 1379-1382.
+fn build_erpc_error_term(ref_: &Ref, reason: Term) -> Term {
+    let error_atom = Atom::from_utf8(b"error").expect("static atom");
+    let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
+    Term::Tuple(vec![
+        Term::Reference(ref_.clone()),
+        Term::Atom(error_atom),
+        Term::Tuple(vec![Term::Atom(erpc_atom), reason]),
     ])
 }
 
@@ -810,6 +829,24 @@ mod tests {
             }
             other => panic!("stack must be a one-frame list, got {other:?}"),
         }
+    }
+
+    /// `ErpcError(r)` encodes `{Ref, error, {erpc, r}}` without a stack.
+    #[test]
+    fn erpc_error_outcome_encodes_three_tuple_without_stack() {
+        let call = outcome_call();
+        let reason = Term::Atom(Atom::known("system_limit"));
+        let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::ErpcError(reason.clone()));
+        let els = match &term {
+            Term::Tuple(els) => els,
+            other => panic!("expected 3-tuple, got {other:?}"),
+        };
+        assert_eq!(els.len(), 3);
+        assert!(matches!(&els[1], Term::Atom(a) if a.as_str() == "error"));
+        assert_eq!(
+            els[2],
+            Term::Tuple(vec![Term::Atom(Atom::known("erpc")), reason])
+        );
     }
 
     /// A panicking handler encodes `{Ref, error, erpc_panic, [{M, F, A, []}]}`.

@@ -89,7 +89,8 @@
 //!
 //! A handler returns an [`ErpcOutcome`] (or a bare [`Term`](erly_etf::Term), taken as
 //! `ErpcOutcome::Return`) so it can select the exit-reason class the caller
-//! observes: `return`, `throw`, `exit`, or `error`
+//! observes: `return`, `throw`, `exit`, an erpc protocol error, or an
+//! application error
 //! (`erpc.erl::execute_call/4` lines 1260-1277). A panicking handler is
 //! reported as `{Ref, error, erpc_panic, [...]}`.
 //!

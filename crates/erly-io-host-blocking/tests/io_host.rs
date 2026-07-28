@@ -318,6 +318,38 @@ fn supported_put_chars_replies_ok() {
 }
 
 #[test]
+fn arbitrary_reply_as_term_is_echoed_unchanged() {
+    let mut node = test_node();
+    let sink = CollectSink::default();
+    let mut io = IoHost::with_substrate(&mut node, sink).expect("host start");
+    let (from, _mref, mut mailbox) = reply_mailbox(&mut node);
+    let reply_as = Term::Tuple(vec![
+        Term::Atom(Atom::known("caller_tag")),
+        Term::Integer(17),
+    ]);
+    let event = MailboxEvent::Message(Term::Tuple(vec![
+        Term::Atom(Atom::known("io_request")),
+        Term::Pid(from),
+        reply_as.clone(),
+        put_chars_request_binary("ok"),
+    ]));
+
+    handle_mailbox_event(&mut io, &mut node, event).expect("handle");
+
+    let event = mailbox
+        .try_recv()
+        .expect("mailbox alive")
+        .expect("io reply message");
+    let MailboxEvent::Message(Term::Tuple(elements)) = &event else {
+        panic!("expected io_reply tuple");
+    };
+    assert_eq!(
+        elements,
+        &vec![Term::Atom(Atom::known("io_reply")), reply_as, ok_term()]
+    );
+}
+
+#[test]
 fn supported_formatted_put_chars_replies_ok() {
     let mut node = test_node();
     let sink = CollectSink::default();

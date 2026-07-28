@@ -46,7 +46,10 @@ stable across the supported range.
   `ErpcOutcome`. A bare `Term` is taken as `ErpcOutcome::Return` (the common
   success-only handler needs no change), or an explicit `ErpcOutcome` selects
   the exit-reason class the caller observes: `Return` / `Throw` / `Exit` /
-  `Error` (`erpc.erl::execute_call/4` lines 1260-1277). Panics inside the
+  `ErpcError` / `Error` (`erpc.erl::execute_call/4` lines 1260-1277).
+  `ErpcError(reason)` is a protocol failure and makes the caller raise
+  `error({erpc, reason})`; `Error(reason)` is an application exception and
+  includes a synthetic Erlang stack. Panics inside the
   handler are caught (`catch_unwind` with `AssertUnwindSafe`) and translated
   to the OTP `{Ref, error, erpc_panic, [{M, F, A, []}]}` exit shape (the
   single synthetic stack frame OTP's `trim_stack/4` guarantees; never an
@@ -91,6 +94,8 @@ stable across the supported range.
   - `Throw(r)`: `{Ref, throw, r}` (line 1265). The caller re-throws `r`.
   - `Exit(r)`: `{Ref, exit, r}` (line 1267). The caller re-raises
     `exit({exception, r})`.
+  - `ErpcError(r)`: `{Ref, error, {erpc, r}}` (line 1271). The caller raises
+    `error({erpc, r})` directly.
   - `Error(r)`: `{Ref, error, r, [{M, F, A, []}]}` (line 1274). The caller
     re-raises `error({exception, r, Stack})`.
   - Panic: `{Ref, error, erpc_panic, [{M, F, A, []}]}` -- a Rust panic has no
@@ -100,8 +105,10 @@ stable across the supported range.
     1322-1331; the minimum is one frame, never `[]`). Producing a real Rust
     backtrace inside that frame is deferred (see Out of scope).
 - `ErpcOutcome` (public enum): `Return(Term)` / `Throw(Term)` / `Exit(Term)`
-  / `Error(Term)`, with `impl From<Term> for ErpcOutcome` (a bare `Term` is a
-  `Return`). Selects the exit-reason class the caller observes.
+  / `ErpcError(Term)` / `Error(Term)`, with `impl From<Term> for
+  ErpcOutcome` (a bare `Term` is a `Return`). `ErpcError` is distinct from
+  `Error` because OTP gives protocol failures and application exceptions
+  observably different exception shapes.
 - `ErpcCall` (public struct): the decoded erpc payload
   `{ ref_: Option<Ref>, module, function, args, from }`. `ref_` is the erpc
   correlation reference embedded in the exit-reason tuple -- `Some` for a
@@ -360,6 +367,7 @@ from the dispatch-level coverage in `tests/dispatch.rs`:
   `non_ref_first_element_refuses_with_argument_list_decode_failure`.
 - Exit-shape encoding: `return_outcome_encodes_return_tuple`,
   `throw_outcome_encodes_throw_tuple`, `exit_outcome_encodes_exit_tuple`,
+  `erpc_error_outcome_encodes_three_tuple_without_stack`,
   `error_outcome_encodes_error_tuple_with_one_frame_stack`,
   `panic_term_reason_is_erpc_panic` -- each pins the OTP-faithful tuple shape
   against `erpc.erl::execute_call/4` lines 1260-1277.
