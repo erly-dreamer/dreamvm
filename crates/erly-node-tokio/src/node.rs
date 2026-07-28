@@ -8,6 +8,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -896,9 +897,11 @@ async fn register_and_spawn_peer(
 ) -> tokio::sync::mpsc::UnboundedSender<erly_erldist::DistMessage> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let token = next_peer_token();
+    let live = Arc::new(AtomicBool::new(true));
     let sender = PeerSender {
         token,
         tx: tx.clone(),
+        live: Arc::clone(&live),
         task_abort: None,
         dflags: conn.negotiated_flags(),
         direction,
@@ -913,13 +916,15 @@ async fn register_and_spawn_peer(
 
     let task_core = Arc::downgrade(&core);
     let task_peer_name = peer_name.clone();
+    let task_live = Arc::clone(&live);
     let task = tokio::spawn(async move {
-        run_peer_task(task_peer_name, token, conn, rx, task_core).await;
+        run_peer_task(task_peer_name, token, task_live, conn, rx, task_core).await;
     });
     let abort = task.abort_handle();
     {
         let mut core = core.lock().await;
         if !core.attach_peer_task(&peer_name, token, abort) {
+            live.store(false, Ordering::Release);
             task.abort();
         }
     }

@@ -275,8 +275,10 @@ the same per-peer drive loop as outbound connections.
 
 Dropping the last `Node` clone aborts the accept loop and drops the
 core registry, which aborts established peer tasks. Replacing a peer
-entry aborts the displaced task and stale tasks verify their
-connection token before sending or routing messages.
+entry marks the displaced task's per-connection liveness flag false
+before aborting it. Outbound sends check that atomic flag without
+reacquiring the core mutex; inbound routing still verifies the
+connection token under the mutex it already needs for state mutation.
 
 ### Inbound spawn-request model (ADR 0035)
 
@@ -417,6 +419,8 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   structured `system` or `$gen_call` envelopes. Named-process
   teardown uses the registry's reverse index and is O(1); the
   registry enforces the one-name-per-pid invariant at registration.
+  Outbound peer tasks check a per-connection atomic liveness flag
+  before writing; they do not reacquire this mutex for every message.
 - **Warm path -- per-peer task.** Each peer drive task parks in
   `tokio::select!` between the outbound MPSC channel and
   `AsyncAdapter::poll().await`. Idle CPU is proportional to

@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use erly_erldist::{DFlag, DFlags, DistMessage, MonitorTarget, SpawnReplyFlags, SpawnResult};
 use erly_etf::Term;
@@ -49,6 +49,7 @@ use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnR
 pub(crate) struct PeerSender {
     pub(crate) token: u64,
     pub(crate) tx: tokio::sync::mpsc::UnboundedSender<DistMessage>,
+    pub(crate) live: Arc<AtomicBool>,
     pub(crate) task_abort: Option<tokio::task::AbortHandle>,
     /// Negotiated capability flags. Retained for Mode B/C when we need to
     /// inspect dflags for conditional protocol message encoding.
@@ -58,6 +59,7 @@ pub(crate) struct PeerSender {
 
 impl PeerSender {
     fn abort_task(&self) {
+        self.live.store(false, Ordering::Release);
         if let Some(handle) = &self.task_abort {
             handle.abort();
         }
@@ -383,7 +385,8 @@ impl NodeCore {
         if current.token != token {
             return;
         }
-        if self.peer_senders.remove(name).is_some() {
+        if let Some(current) = self.peer_senders.remove(name) {
+            current.live.store(false, Ordering::Release);
             self.push_peer_disconnected(name.clone(), reason);
             self.pending_spawn_requests.retain(|_, h| h.peer != *name);
             self.on_peer_disconnect(name);
@@ -1770,6 +1773,7 @@ mod tests {
             PeerSender {
                 token,
                 tx,
+                live: Arc::new(AtomicBool::new(true)),
                 task_abort: None,
                 dflags: DFlags::default(),
                 direction,
@@ -1805,6 +1809,7 @@ mod tests {
         let mut core = core();
         let peer = node_name("peer@127.0.0.1");
         let (first, _rx) = sender(1, PeerDirection::Outbound);
+        let first_live = Arc::clone(&first.live);
         assert!(matches!(
             core.register_peer(peer.clone(), first),
             RegisterPeer::Inserted
@@ -1816,9 +1821,29 @@ mod tests {
         ));
 
         assert!(!core.is_peer_current(&peer, 1));
+        assert!(!first_live.load(Ordering::Acquire));
         assert!(core.is_peer_current(&peer, 2));
         assert_eq!(core.peer_count(), 1);
         assert_eq!(core.peer_senders[&peer].direction, PeerDirection::Inbound);
+    }
+
+    #[test]
+    fn deregistration_invalidates_only_the_current_peer_task() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, _rx) = sender(1, PeerDirection::Inbound);
+        let live = Arc::clone(&sender.live);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+
+        core.deregister_peer(&peer, 2, NodeDownCause::Closed);
+        assert!(live.load(Ordering::Acquire));
+
+        core.deregister_peer(&peer, 1, NodeDownCause::Closed);
+        assert!(!live.load(Ordering::Acquire));
+        assert!(!core.is_peer_current(&peer, 1));
     }
 
     #[test]

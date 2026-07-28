@@ -11,6 +11,7 @@
 //! 2. The task loops: `tokio::select!` between the outbound command channel
 //!    and `adapter.poll()`. On `Closed` or error it deregisters the peer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
@@ -54,6 +55,7 @@ impl std::error::Error for PeerConnError {}
 pub(crate) async fn run_peer_task<A>(
     peer_name: NodeName,
     peer_token: u64,
+    live: Arc<AtomicBool>,
     mut adapter: A,
     mut cmd_rx: mpsc::UnboundedReceiver<DistMessage>,
     core: Weak<Mutex<NodeCore>>,
@@ -77,7 +79,7 @@ pub(crate) async fn run_peer_task<A>(
                         return;
                     }
                     Some(msg) => {
-                        if !is_current_peer(&core, &peer_name, peer_token).await {
+                        if !live.load(Ordering::Acquire) {
                             return;
                         }
                         if let Err(e) = adapter.send(msg).await {
@@ -117,18 +119,6 @@ pub(crate) async fn run_peer_task<A>(
             }
         }
     }
-}
-
-async fn is_current_peer(
-    core: &Weak<Mutex<NodeCore>>,
-    peer_name: &NodeName,
-    peer_token: u64,
-) -> bool {
-    let Some(core) = core.upgrade() else {
-        return false;
-    };
-    let core = core.lock().await;
-    core.is_peer_current(peer_name, peer_token)
 }
 
 async fn deregister_peer(

@@ -91,12 +91,13 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Signal-driven blocking mailboxes.** `Mailbox::recv` now parks on a
-per-slot condition variable and wakes directly on enqueue or kill.
-Timeout and dead-letter behavior are unchanged, while idle receivers no
-longer wake every millisecond or impose a polling latency floor. Wakeup
-regressions, the full blocking-node suite including real OTP/TLS tests,
-and the workspace gate are green.
+**Lock-free stale-peer checks on outbound sends.** Tokio peer tasks now
+check a per-connection atomic liveness flag before socket writes.
+Replacement, deregistration, and shutdown invalidate the flag before
+aborting or dropping the task, preserving stale-connection safety
+without reacquiring the central `NodeCore` mutex for every outbound
+message. The full Tokio-node suite, real OTP tests, and workspace gate
+are green.
 
 ## Recent discoveries
 
