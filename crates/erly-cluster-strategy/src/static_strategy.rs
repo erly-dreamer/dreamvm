@@ -1,5 +1,6 @@
 //! `StaticStrategy`: a fixed list of nodes from configuration.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use erly_symbols::NodeName;
@@ -20,7 +21,9 @@ pub struct StaticStrategy {
 
 impl StaticStrategy {
     /// Construct a static strategy over a fixed node list.
-    pub fn new(nodes: Vec<NodeName>) -> Self {
+    pub fn new(mut nodes: Vec<NodeName>) -> Self {
+        let mut seen = HashSet::new();
+        nodes.retain(|node| seen.insert(node.clone()));
         Self {
             nodes,
             emitted: false,
@@ -86,5 +89,14 @@ mod tests {
         assert!(second.added.is_empty());
         assert!(second.removed.is_empty());
         assert!(second.steady);
+    }
+
+    #[test]
+    fn first_poll_deduplicates_nodes_in_input_order() {
+        let a = node("a@host");
+        let b = node("b@host");
+        let mut strategy = StaticStrategy::new(vec![a.clone(), b.clone(), a.clone(), b.clone()]);
+        let first = strategy.poll().expect("ok");
+        assert_eq!(first.added, vec![a, b]);
     }
 }

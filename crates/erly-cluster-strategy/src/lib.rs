@@ -49,8 +49,8 @@
 //! - [`DiscoveryStrategy`] - the trait every source implements.
 //! - [`DiscoveryUpdate`] - the added / removed / steady diff returned by
 //!   each poll.
-//! - [`StaticStrategy`] - a fixed node list from configuration. Emits the
-//!   full list once, then reports steady.
+//! - [`StaticStrategy`] - a fixed node list from configuration. Deduplicates
+//!   it in input order, emits the resulting list once, then reports steady.
 //! - [`EpmdLocalStrategy`] - queries the local EPMD daemon's name list;
 //!   [`NameDomain`] selects OTP shortname or longname host rendering.
 //! - [`DnsStrategy`] - resolves `A` / `AAAA` records and builds node names

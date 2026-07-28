@@ -159,7 +159,8 @@ about. Outlier in the codebase, but a justified one.
 
 ### `StaticStrategy`
 
-A fixed list of nodes from configuration. Emits the full list as
+A fixed list of nodes from configuration. Duplicate names are collapsed while
+preserving their first input position. Emits the resulting list as
 `added` on the first poll, then `steady = true` with empty
 `added` / `removed` on every subsequent poll.
 
