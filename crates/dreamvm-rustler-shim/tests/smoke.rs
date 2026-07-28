@@ -1091,6 +1091,7 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
         .mint_pid(29, 0)
         .expect("dirty resource caller pid");
     let capability = dirty_resource_capability(&domain, identity_domain.clone());
+    let generation = std::sync::Arc::downgrade(capability.resources());
     let table = dirty_resource_table(&local_node, identity_domain);
     let constructor = table
         .lookup("Elixir.Shim.Smoke", "dirty_resource_new", 1)
@@ -1129,11 +1130,16 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
     DIRTY_RESOURCE_BODY_RELEASE.store(true, Ordering::Release);
     while !DIRTY_RESOURCE_BODY_FINISHED.load(Ordering::Acquire)
         || DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst) == 0
+        || generation.strong_count() != 0
     {
         assert!(std::time::Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
     assert_eq!(DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst), 1);
+    assert!(
+        generation.upgrade().is_none(),
+        "completed detached dirty work must release its exact-generation call authority"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
