@@ -4,6 +4,8 @@
 //! table. The unindexed form preserves canonical atom identity without
 //! requiring node state.
 
+use std::collections::HashSet;
+
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{
     AtomIndex, ExternalNodeLease, FunClosure, FunKind, Pid as DreamPid, Port as DreamPort,
@@ -166,7 +168,19 @@ enum EtfToDreamWork<'a> {
     Visit(&'a EtfTerm),
     FinishTuple(usize),
     FinishList(usize),
-    FinishMap(usize),
+    BuildMapKey {
+        pairs: &'a [(EtfTerm, EtfTerm)],
+        next_pair: usize,
+        converted: Vec<(Term, Term)>,
+        seen_keys: HashSet<Term>,
+    },
+    BuildMapValue {
+        pairs: &'a [(EtfTerm, EtfTerm)],
+        next_pair: usize,
+        converted: Vec<(Term, Term)>,
+        seen_keys: HashSet<Term>,
+        key: Term,
+    },
     FinishNewFun {
         fun: &'a EtfNewFun,
         module: AtomIndex,
@@ -246,10 +260,16 @@ fn etf_to_dream_with(
             // MAP_EXT (tag 116). DREAM canonicalises the wire-ordered pairs
             // after all key/value children have been converted.
             EtfToDreamWork::Visit(EtfTerm::Map(pairs)) => {
-                work.push(EtfToDreamWork::FinishMap(pairs.len()));
-                for (key, value) in pairs.iter().rev() {
-                    work.push(EtfToDreamWork::Visit(value));
-                    work.push(EtfToDreamWork::Visit(key));
+                if pairs.is_empty() {
+                    values.push(Term::map_from_pairs(Vec::new()));
+                } else {
+                    work.push(EtfToDreamWork::BuildMapKey {
+                        pairs,
+                        next_pair: 0,
+                        converted: Vec::with_capacity(pairs.len().min(64)),
+                        seen_keys: HashSet::with_capacity(pairs.len().min(64)),
+                    });
+                    work.push(EtfToDreamWork::Visit(&pairs[0].0));
                 }
             }
 
@@ -336,18 +356,48 @@ fn etf_to_dream_with(
                 }
                 values.push(list);
             }
-            EtfToDreamWork::FinishMap(pair_count) => {
-                let children = take_last(&mut values, pair_count * 2);
-                let mut iter = children.into_iter();
-                let pairs = (0..pair_count)
-                    .map(|_| {
-                        (
-                            iter.next().expect("map finish frame has key"),
-                            iter.next().expect("map finish frame has value"),
-                        )
-                    })
-                    .collect();
-                values.push(make_map(pairs));
+            EtfToDreamWork::BuildMapKey {
+                pairs,
+                next_pair,
+                converted,
+                mut seen_keys,
+            } => {
+                let key = values.pop().expect("map key conversion produced one term");
+                if !seen_keys.insert(key.clone()) {
+                    return Err(EtfError::Decode(erly_etf::DecodeError::DuplicateMapKey));
+                }
+                work.push(EtfToDreamWork::BuildMapValue {
+                    pairs,
+                    next_pair,
+                    converted,
+                    seen_keys,
+                    key,
+                });
+                work.push(EtfToDreamWork::Visit(&pairs[next_pair].1));
+            }
+            EtfToDreamWork::BuildMapValue {
+                pairs,
+                next_pair,
+                mut converted,
+                seen_keys,
+                key,
+            } => {
+                let value = values
+                    .pop()
+                    .expect("map value conversion produced one term");
+                converted.push((key, value));
+                let next_pair = next_pair + 1;
+                if next_pair == pairs.len() {
+                    values.push(make_map(converted));
+                } else {
+                    work.push(EtfToDreamWork::BuildMapKey {
+                        pairs,
+                        next_pair,
+                        converted,
+                        seen_keys,
+                    });
+                    work.push(EtfToDreamWork::Visit(&pairs[next_pair].0));
+                }
             }
             EtfToDreamWork::FinishNewFun { fun, module } => {
                 let env = take_last(&mut values, fun.free_vars.len());
@@ -1068,22 +1118,26 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
 }
 
 /// Build a `Repr::Map` from key/value pairs, enforcing DREAM's map invariant:
-/// pairs sorted by key in BEAM term order, duplicate keys collapsed
-/// last-write-wins.
+/// pairs sorted by key in BEAM term order.
 ///
 /// This mirrors `dreamvm-bif-maps::make_map_from_unsorted`, reimplemented here
 /// because that helper lives in a higher layer. The sort key is `Term`'s `Ord`,
 /// which is BEAM term order defined in `dreamvm-term`.
 ///
-/// OTP source: `erl_map.c` `flatmap_from_validated_list` -- duplicate keys keep
-/// the last value; decode of MAP_EXT preserves wire pair order, but DREAM
-/// normalises to sorted key order (a documented BEAM-safe choice, since OTP
-/// map iteration order is implementation-defined).
+/// MAP_EXT conversion rejects duplicate keys before reaching this helper,
+/// matching OTP's external decoder. DREAM then normalises the accepted pairs
+/// to sorted key order, a BEAM-safe choice because map iteration order is an
+/// implementation detail.
 fn make_map(pairs: Vec<(Term, Term)>) -> Term {
-    // `map_from_pairs` is stable-sort + last-value-wins for duplicate keys
-    // (matching OTP `flatmap_from_validated_list`: duplicate keys -> last
-    // value in list wins). Wire pair order is the input here, so the right
-    // value falls out by construction.
+    debug_assert_eq!(
+        pairs
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<HashSet<_>>()
+            .len(),
+        pairs.len(),
+        "MAP_EXT duplicate keys are rejected while converting each key"
+    );
     Term::map_from_pairs(pairs)
 }
 
@@ -1369,6 +1423,33 @@ mod tests {
             dream_to_etf(&Term::from(256i64)).unwrap(),
             EtfTerm::Integer(256)
         ));
+    }
+
+    #[test]
+    fn generic_map_conversion_rejects_duplicate_keys_in_wire_order() {
+        use std::cell::RefCell;
+
+        let atom = |name: &str| EtfTerm::Atom(ErlAtom::from_utf8(name.as_bytes()).unwrap());
+        let map = EtfTerm::Map(vec![
+            (atom("key"), atom("first")),
+            (atom("key"), atom("duplicate_value")),
+            (atom("later_key"), atom("later_value")),
+        ]);
+        let seen = RefCell::new(Vec::new());
+        let result = etf_to_dream_with_atom(&map, &|atom| {
+            seen.borrow_mut().push(atom.as_str().to_string());
+            unindexed_atom(atom)
+        });
+
+        assert!(matches!(
+            result,
+            Err(EtfError::Decode(erly_etf::DecodeError::DuplicateMapKey))
+        ));
+        assert_eq!(
+            *seen.borrow(),
+            ["key", "first", "key"],
+            "duplicate rejection must stop before its value or later pairs are admitted"
+        );
     }
 
     #[test]

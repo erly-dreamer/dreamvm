@@ -73,6 +73,11 @@ remains live. This applies to both the direct codec and the generic
 distribution bridge. Raw, stale, or foreign decode remains an ordinary
 reference; bytes and generic trees never own the payload.
 
+Both the direct decoder and the generic distribution bridge reject a
+`MAP_EXT` tree with duplicate keys. Generic conversion checks each converted
+key before visiting that pair's value or any later pair, preserving the
+decoder's wire-order atom-admission and failure boundary.
+
 Local closures require a VM identity anchor and 16-byte `uniq`. The encoder
 uses that anchor's node incarnation but always writes the init pid numbers
 `(0, 0)`, matching OTP rather than exposing the process that formed the
