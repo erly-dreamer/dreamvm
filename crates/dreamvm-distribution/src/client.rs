@@ -3824,6 +3824,9 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_exit_requires_the_recorded_watcher_before_retiring_channel() {
+        // The VM owns its current incarnation before distribution peers and
+        // external identities can retain leases for that visible pair.
+        let domain = distributed_identity("client@127.0.0.1", 1);
         let (mut peer, _server_connection) = connected_test_peer().await;
         let atom_table = Arc::new(AtomTable::default());
         let local_node: Atom = "client@127.0.0.1".parse().unwrap();
@@ -3831,10 +3834,12 @@ mod tests {
         let expected_watcher = ErlPid::new(local_node.clone(), 41, 0, 1);
         let wrong_watcher = ErlPid::new(local_node.clone(), 42, 0, 1);
         let remote_target = ErlPid::new(remote_node, 7, 0, 2);
-        let ref_ = ErlRef::new(local_node, 0, &[99]).unwrap();
+        let ref_ = ErlRef::new(local_node, 1, &[99]).unwrap();
         let reason = EtfTerm::Atom("normal".parse().unwrap());
-        let canonical_ref = DreamRef::external(ref_.clone());
-        let canonical_watcher = DreamPid::external(expected_watcher.clone());
+        let canonical_ref = domain.classify_ref(ref_.clone(), None).unwrap();
+        let canonical_watcher = domain.classify_pid(expected_watcher.clone(), None).unwrap();
+        assert!(canonical_ref.local_parts(&domain).is_some());
+        assert!(canonical_watcher.local_parts(&domain).is_some());
         let canonical_target = DreamPid::external(remote_target.clone());
         peer.record_local_channel_monitor(
             canonical_ref.clone(),
@@ -3842,7 +3847,7 @@ mod tests {
             canonical_target,
         );
 
-        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+        let (tx, rx) = DistInbox::new_in_domain(domain);
         peer.route_events_to_inbox(
             vec![DistEvent::Message(Box::new(DistMessage::MonitorPExit {
                 from: MonitorTarget::Pid(remote_target.clone()),

@@ -3729,7 +3729,7 @@ mod tests {
         use dreamvm_resources::DistEvent;
 
         let at = atom_table();
-        let watched = make_erl_pid("nonode@nohost");
+        let watched = ErlPid::new("demonitor-p@host".parse().unwrap(), 1, 0, 7);
         let watcher = make_erl_pid("watcher@host");
         // local_creation = 7 (the current EPMD incarnation); the inbound ref was
         // stamped with creation 7 on the way out and bounced back.
@@ -3952,7 +3952,7 @@ mod tests {
         use dreamvm_resources::DistEvent;
 
         let at = atom_table();
-        let watched = make_erl_pid("nonode@nohost");
+        let watched = ErlPid::new("stale-ref@host".parse().unwrap(), 1, 0, 7);
         let watcher = make_erl_pid("watcher@host");
         // Inbound creation 3 while the current incarnation is 7: stale.
         let stale_ref = wire_round_tripped_ref("stale-ref@host", 3, 64);
