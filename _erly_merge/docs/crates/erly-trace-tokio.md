@@ -17,7 +17,9 @@ drives it by calling `session.next_event().await` in a loop.
 The async counterpart of `erly-trace-blocking`. Control-plane RPCs
 (setup and teardown) use `AsyncClient` from `erly-rpc-tokio`. The
 tracer data stream is a blocking `std::net::TcpStream` driven inside
-`tokio::task::spawn_blocking`; `erly-tracer-client` is built on
+`tokio::task::spawn_blocking`; both the initial tracer-port connection
+and subsequent blocking reads are offloaded so neither can stall a Tokio
+worker. `erly-tracer-client` is built on
 `std::io::Read` and does not require an async `Read` adapter for v0.1.
 
 The component pieces:

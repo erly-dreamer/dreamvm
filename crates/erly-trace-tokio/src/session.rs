@@ -224,7 +224,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 
         // Step 5: connect to the tracer port.
         let host = self.peer_info.name.host();
-        connect_tracer_port(host, listen_port)
+        connect_tracer_port(host, listen_port).await
     }
 }
 
@@ -489,15 +489,21 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceTokioClientError> {
     }
 }
 
-fn connect_tracer_port(
+async fn connect_tracer_port(
     host: &str,
     port: u16,
 ) -> Result<TracerClient<TcpStream>, TraceTokioClientError> {
-    let stream = TcpStream::connect((host, port)).map_err(TraceTokioClientError::TracerListen)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(TraceTokioClientError::TracerListen)?;
-    Ok(TracerClient::new(stream))
+    let host = host.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let stream = TcpStream::connect((host.as_str(), port))
+            .map_err(TraceTokioClientError::TracerListen)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(TraceTokioClientError::TracerListen)?;
+        Ok(TracerClient::new(stream))
+    })
+    .await
+    .map_err(|e| TraceTokioClientError::TracerListen(std::io::Error::other(e)))?
 }
 
 fn node_atom(node_name: &erly_symbols::NodeName) -> Result<Atom, TraceTokioClientError> {
@@ -517,6 +523,19 @@ fn is_pid(t: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tracer_port_connect_is_awaitable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accept = std::thread::spawn(move || listener.accept().expect("accept tracer client"));
+
+        let client = connect_tracer_port("127.0.0.1", port)
+            .await
+            .expect("connect tracer port");
+        drop(client);
+        let _ = accept.join().expect("accept thread");
+    }
 
     // Session-level limit enforcement.
     //
