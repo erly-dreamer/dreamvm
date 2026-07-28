@@ -344,7 +344,7 @@ impl TestClock {
     /// A parked scheduler holding a `receive ... after` timer whose virtual
     /// deadline this crosses wakes and fires it on its next slot.
     pub fn advance(&self, delta: Duration) {
-        let delta_ns = i64::try_from(delta.as_nanos()).unwrap_or(i64::MAX);
+        let delta_ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
         self.clock.advance(delta_ns);
         self.wake.notify_one();
     }

@@ -97,7 +97,7 @@ fn advance(milliseconds: Term) -> Result<Term, Exception> {
     };
     crate::vm_registries::current_or_fallback()
         .virtual_clock
-        .advance(ms.saturating_mul(1_000_000));
+        .advance((ms as u64).saturating_mul(1_000_000));
     Ok(ok())
 }
 

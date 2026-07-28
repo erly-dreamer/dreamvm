@@ -477,7 +477,10 @@ fn mono_epoch() -> std::time::Instant {
 /// clock-independent and accepts explicit timestamps.
 pub fn now_ms() -> u64 {
     if let Some(mono_ns) = virtual_mono_ns() {
-        return u64::try_from(mono_ns / 1_000_000).unwrap_or(u64::MAX);
+        // DREAM's monotonic epoch begins at zero. Virtual-clock controls only
+        // move forward, but clamp defensively rather than turning an invalid
+        // negative value into `u64::MAX` and expiring every live timer.
+        return u64::try_from(mono_ns.max(0) / 1_000_000).unwrap_or(u64::MAX);
     }
     u64::try_from(mono_epoch().elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -582,12 +585,18 @@ impl VirtualClock {
 
     /// Advance virtual time by `delta_ns`. Enables the clock if it was not
     /// already frozen, pinning the base at the current real instant first so a
-    /// bare `advance` behaves as freeze-then-advance.
-    pub fn advance(&self, delta_ns: i64) {
+    /// bare `advance` behaves as freeze-then-advance. Virtual time never
+    /// rewinds and saturates at [`i64::MAX`] instead of wrapping.
+    pub fn advance(&self, delta_ns: u64) {
         if !self.is_enabled() {
             self.freeze();
         }
-        self.mono_ns.fetch_add(delta_ns, Ordering::AcqRel);
+        let delta_ns = i64::try_from(delta_ns).unwrap_or(i64::MAX);
+        let _ = self
+            .mono_ns
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_add(delta_ns))
+            });
     }
 
     /// Restore real time: subsequent reads fall through to the monotonic epoch.
@@ -618,7 +627,9 @@ impl VirtualClock {
     /// This is the timeout-compression primitive: the scheduler calls it to
     /// skip idle virtual time straight to the next timer deadline.
     pub fn advance_to_mono_ms(&self, target_ms: u64) -> bool {
-        let target_ns = (target_ms as i64).saturating_mul(1_000_000);
+        let target_ns = i64::try_from(target_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000);
         let prev = self.mono_ns.fetch_max(target_ns, Ordering::AcqRel);
         target_ns > prev
     }
@@ -743,6 +754,16 @@ mod virtual_clock_tests {
         // Time is now frozen at (real base + 1s); it does not keep ticking.
         let pinned = now_ns();
         assert_eq!(now_ns(), pinned);
+    }
+
+    #[test]
+    fn advance_saturates_instead_of_wrapping_negative() {
+        let _guard = Installed;
+        let clock = Arc::new(VirtualClock::new());
+        set_virtual_clock(Arc::clone(&clock));
+        clock.advance(u64::MAX);
+        assert_eq!(now_ns(), i64::MAX);
+        assert_eq!(now_ms(), (i64::MAX / 1_000_000) as u64);
     }
 
     #[test]
