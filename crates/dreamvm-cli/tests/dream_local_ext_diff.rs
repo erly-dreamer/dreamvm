@@ -1,0 +1,109 @@
+//! Semantic differential for OTP's VM-local external-term format.
+//!
+//! The same escript runs under pinned OTP and DREAM, but each runtime creates
+//! and consumes its own `LOCAL_EXT` bytes. Those bytes intentionally contain a
+//! runtime-secret hash, so comparing them across runtimes would be meaningless.
+//! Instead, the probe compares the observable contract: nested internal
+//! identities round-trip in their originating runtime, outer compression keeps
+//! that behavior, a changed wrapper hash is rejected, and `local` cannot be
+//! combined with `deterministic`.
+//!
+//! Foreign-runtime, stale-incarnation, terminal-runtime, and restart rejection
+//! need more than one VM identity and remain covered by focused DREAM tests at
+//! the ETF boundary.
+
+mod support;
+
+use support::{
+    assert_result_lines_match, otp_root, result_lines, run_dream_escript, run_otp_escript,
+};
+
+const LOCAL_EXT_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Port = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
+    Ref = make_ref(),
+    Term = {outer,
+            [{pid, self()},
+             #{nested => [{port, Port}, {reference, {deep, Ref}}]},
+             {compressible, binary:copy(<<"dream-local-ext-">>, 256)}]},
+
+    Local = term_to_binary(Term, [local]),
+    Decoded = binary_to_term(Local),
+    emit("local_roundtrip", Decoded =:= Term),
+    emit("nested_identity_shapes", identity_shapes(Decoded)),
+
+    Compressed = term_to_binary(Term, [local, {compressed, 6}]),
+    emit("compressed_outer", is_compressed(Compressed)),
+    emit("compressed_roundtrip", binary_to_term(Compressed) =:= Term),
+
+    CorruptHash = corrupt_local_hash(Local),
+    emit("corrupt_hash", badarg(fun() -> binary_to_term(CorruptHash) end)),
+    emit("local_deterministic",
+         badarg(fun() -> term_to_binary(Term, [local, deterministic]) end)),
+    emit("deterministic_local",
+         badarg(fun() -> term_to_binary(Term, [deterministic, local]) end)),
+
+    port_close(Port),
+    ok.
+
+emit(Tag, Value) ->
+    io:format("~s|~p~n", [Tag, Value]).
+
+identity_shapes({outer,
+                 [{pid, Pid},
+                  #{nested := [{port, Port}, {reference, {deep, Ref}}]},
+                  {compressible, Payload}]}) ->
+    is_pid(Pid) andalso is_port(Port) andalso is_reference(Ref)
+        andalso is_binary(Payload).
+
+is_compressed(<<131, 80, _/binary>>) -> true;
+is_compressed(_) -> false.
+
+%% LOCAL_EXT is VERSION (131), LOCAL_EXT ('y' / 121), a four-byte block hash,
+%% then the wrapped term. Flip only the first hash byte.
+corrupt_local_hash(<<131, 121, HashByte, Rest/binary>>) ->
+    <<131, 121, (HashByte bxor 1), Rest/binary>>.
+
+badarg(Fun) ->
+    try Fun() of
+        _ -> accepted
+    catch
+        error:badarg -> badarg;
+        Class:Reason -> {Class, Reason}
+    end.
+"#;
+
+#[test]
+fn local_ext_semantics_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("local-ext", ".escript", LOCAL_EXT_PROBE);
+    let otp_out = run_otp_escript(&otp_root, &script, &[]);
+    let dream_out = run_dream_escript(&otp_root, &script, &[]);
+    let otp = result_lines(&otp_out);
+    let dream = result_lines(&dream_out);
+
+    assert_eq!(
+        otp,
+        vec![
+            "local_roundtrip|true",
+            "nested_identity_shapes|true",
+            "compressed_outer|true",
+            "compressed_roundtrip|true",
+            "corrupt_hash|badarg",
+            "local_deterministic|badarg",
+            "deterministic_local|badarg",
+        ],
+        "sanity: pinned OTP LOCAL_EXT baseline changed:\n{otp:#?}\n\
+         --- complete OTP output ---\n{otp_out}"
+    );
+
+    assert_result_lines_match(
+        &dream,
+        &otp,
+        &dream_out,
+        "DREAM same-runtime LOCAL_EXT semantics diverged from pinned OTP",
+    );
+}

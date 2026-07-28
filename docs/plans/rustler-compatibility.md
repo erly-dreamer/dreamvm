@@ -630,6 +630,14 @@ work are independent programs whose status is owned by their own plans.
   generation transitions, and the realistic stateful-resource composition.
 - [ ] Extend the same-source corpus across the remaining ADR 0040 consumers
   and terminal ledger rows as those semantics land.
+  - [x] Differentially certify the BEAM-visible `LOCAL_EXT` contract with one
+    unchanged pinned-OTP/DREAM probe: nested internal pid/port/reference
+    same-runtime round-trip, outer compression, corrupt wrapper-hash
+    rejection, and both `local`/`deterministic` option orders. Keep byte
+    equality out of the oracle because the hash is intentionally
+    runtime-local.
+  - [ ] Complete the remaining weak resource-reference ETF and terminal
+    lifecycle rows that one stock one-VM process can express.
 - [x] Add one realistic stateful resource port to the same-source corpus. The
   watched-buffer flow composes synchronized mutation, retained resource-binary
   ownership and decode, monitor/down delivery, successful and repeated

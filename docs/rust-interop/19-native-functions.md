@@ -692,6 +692,17 @@ an uncompressed same-VM `LOCAL_EXT` prefix after validating the VM-seeded hash;
 foreign or corrupted local bytes fail. Live resource magic references recover
 through both portable and local direct ETF without making the bytes owners.
 
+BEAM code can create the same VM-local format with
+`term_to_binary(Term, [local])`, including nested local pids, ports, and
+references. The compressed form,
+`term_to_binary(Term, [local, {compressed, Level}])`, has the same
+same-running-VM round-trip contract. Treat either result as an opaque,
+short-lived local token: do not compare its bytes across runtimes, persist it,
+or send it to another VM. A changed wrapper hash is rejected with `badarg`,
+and OTP does not allow `local` and `deterministic` in the same option list.
+Use ordinary portable ETF for storage and cross-node or cross-runtime
+boundaries.
+
 Choose the hash by purpose. `term.hash_phash2()` is the portable
 `erlang:phash2/1` result for BEAM/Rust partitioning or sharding.
 `term.hash_internal(salt)` and Rust's `Hash` implementation are VM-local hash
