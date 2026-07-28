@@ -129,7 +129,8 @@ documented):
 - `SaveCalls(u32)` -- `0..=10000` (`erlang.erl:8262`,`:8336`);
   self-target form only. Construct via
   `ProcessFlag::try_save_calls(n)` to validate the range locally;
-  the bare variant remains constructible without validation.
+  the bare variant remains constructible without validation and preserves
+  the supplied non-negative integer for OTP to validate.
 - `Sensitive(bool)` -- `sensitive`
 - `FullsweepAfter(u32)` -- `fullsweep_after`
 - `AsyncDist(bool)` -- `async_dist`

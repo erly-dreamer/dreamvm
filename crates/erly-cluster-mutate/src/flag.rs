@@ -284,12 +284,12 @@ impl ProcessFlag {
             Self::MinBinVheapSize(n) => nonneg_u64_to_term(*n),
             Self::MaxHeapSize(opts) => opts.to_term(),
             Self::MessageQueueData(mqd) => Term::Atom(Atom::known(mqd.as_atom_str())),
-            // save_calls is documented 0..10000 (erlang.erl:8262); the
-            // raw `SaveCalls(u32)` variant is constructible without
-            // validation (pre-1.0 freedom; pair with `try_save_calls`
-            // for validated construction). The encoder always fits in
-            // i32 for the documented range.
-            Self::SaveCalls(n) => Term::Integer(*n as i32),
+            // save_calls is documented 0..10000 (erlang.erl:8262); the raw
+            // `SaveCalls(u32)` variant is constructible without validation.
+            // Preserve even an out-of-range raw value as a non-negative ETF
+            // integer so OTP can reject the value, rather than silently
+            // wrapping it to a negative i32.
+            Self::SaveCalls(n) => nonneg_u64_to_term(u64::from(*n)),
             Self::Sensitive(b) => Term::Atom(Atom::known(if *b { "true" } else { "false" })),
             // fullsweep_after is non_neg_integer per erlang.erl:8327
             // (no documented upper bound); fall back to bignum if it
@@ -924,6 +924,18 @@ mod tests {
             Term::BigInt(_) => {}
             other => panic!("expected BigInt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn save_calls_above_i32_encodes_as_positive_bignum() {
+        // The raw variant deliberately permits any u32. Even though OTP
+        // rejects values above 10000, the encoder must preserve the supplied
+        // non-negative value instead of wrapping it to a negative i32.
+        let flag = ProcessFlag::SaveCalls(u32::MAX);
+        let t = flag.value_term();
+        let (sign, digits) = assert_bigint(&t);
+        assert_eq!(sign, Sign::Positive);
+        assert_eq!(digits, &u32::MAX.to_le_bytes().to_vec());
     }
 
     #[test]
