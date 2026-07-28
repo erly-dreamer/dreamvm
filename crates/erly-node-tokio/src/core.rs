@@ -259,9 +259,7 @@ impl NodeCore {
     /// belongs to a previous incarnation of this node and must not be treated
     /// as local.
     pub(crate) fn is_local_pid(&self, pid: &Pid) -> bool {
-        NodeName::parse(pid.node().as_str())
-            .map(|n| n == self.name && pid.creation() == self.creation)
-            .unwrap_or(false)
+        pid.node() == self.process_registry.node_atom() && pid.creation() == self.creation
     }
 
     /// Whether `pid` refers to a live process from this node's perspective.

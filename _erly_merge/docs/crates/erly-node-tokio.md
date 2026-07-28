@@ -408,7 +408,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   (`local_pid`, `local_ref`) acquire the `Arc<tokio::sync::
   Mutex<NodeCore>>` for one operation then release it. No I/O
   behind the lock. Target: sub-microsecond per call on a
-  lightly-contended node.
+  lightly-contended node. Locality checks compare the canonical
+  node atom and creation directly; they do not parse or allocate a
+  `NodeName` on the message path.
 - **Warm path -- per-peer task.** Each peer drive task parks in
   `tokio::select!` between the outbound MPSC channel and
   `AsyncAdapter::poll().await`. Idle CPU is proportional to

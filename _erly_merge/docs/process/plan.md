@@ -91,11 +91,11 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Tokio remote-name monitor cleanup.** Completing a monitor of a
-registered name on a remote node now removes the target-node side
-index together with the primary monitor entry. Named `DOWN`
-delivery is unchanged, and the focused node test plus workspace
-gate are green.
+**Tokio pid-locality fast path.** The creation-aware locality check
+now compares a pid's canonical node atom directly with the process
+registry's atom instead of parsing and allocating a `NodeName` on
+every message-path check. Existing local, foreign, and stale-
+creation tests plus the workspace gate are green.
 
 ## Recent discoveries
 
