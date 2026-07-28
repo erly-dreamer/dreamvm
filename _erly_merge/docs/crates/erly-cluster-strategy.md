@@ -3,9 +3,9 @@
 Status: ready
 Release: v0.1
 Layer: 6 (see xtask layer map)
-Dependencies: `erly-symbols`, `erly-epmd-blocking`. The DNS
-strategy uses `std::net` only (no third-party DNS resolver at
-v0.1; see Open questions).
+Dependencies: `erly-symbols`, `erly-net-kernel`,
+`erly-epmd-blocking`. The DNS strategy uses `std::net` only (no
+third-party DNS resolver at v0.1; see Open questions).
 
 ## What this crate is
 
@@ -198,14 +198,16 @@ same EPMD host.
 ```text
 pub struct EpmdLocalStrategy {
     host: String,
+    name_domain: NameDomain,
     poll_interval: Duration,
     known: HashSet<NodeName>,
     epmd_options: erly_epmd_blocking::ConnectOptions,
 }
 
 impl EpmdLocalStrategy {
-    /// Construct an EPMD-local strategy targeting `host`.
-    pub fn new(host: impl Into<String>) -> Self;
+    /// Construct an EPMD-local strategy targeting `host` and explicitly
+    /// select OTP shortnames or longnames.
+    pub fn new(host: impl Into<String>, name_domain: NameDomain) -> Self;
 
     /// Override the EPMD port (default 4369 per
     /// `lib/kernel/src/erl_epmd.erl:47`).
@@ -238,11 +240,20 @@ impl DiscoveryStrategy for EpmdLocalStrategy {
 }
 ```
 
+`NameDomain` is re-exported from `erly-net-kernel`, which owns the
+`shortnames | longnames` representation also returned by
+`net_kernel:get_state/0`. EPMD does not include this information in a
+`NAMES_RESP`, so the constructor requires the caller to provide it instead of
+guessing. In `Shortnames` mode the host portion of each discovered node is
+truncated before its first dot, matching OTP `net_adm:uptodot/1`. In
+`Longnames` mode the full configured host is retained. The full host is always
+used to connect to EPMD; truncation applies only when assembling `name@host`.
+
 `poll` connects to EPMD, issues `NAMES_REQ`, parses the reply
 into the typed `NamesResponse { epmd_port, entries:
 Vec<NamesEntry> }` from `erly-epmd`, constructs
-`NodeName::parse(&format!("{}@{}", entry.name, self.host))` for each entry, and
-diffs against `self.known`. The diff is `added = new - known`,
+`NodeName::parse` from each entry name plus the mode-adjusted host, and diffs
+against `self.known`. The diff is `added = new - known`,
 `removed = known - new`; `self.known` is replaced with `new`
 for the next poll. `steady` is always `false` (EPMD's
 registration set is inherently dynamic). Reference:
@@ -522,7 +533,8 @@ succeeds and every inner returns `steady = true`.
   - `StaticStrategy` emits the full list on first poll, then
     `steady = true` with empty diffs.
   - `EpmdLocalStrategy` diffs correctly across simulated EPMD
-    responses (added / removed / unchanged combinations).
+    responses (added / removed / unchanged combinations), truncates a dotted
+    host for shortnames, and preserves it for longnames.
   - `DnsStrategy` diffs correctly across simulated resolver
     output (added / removed / unchanged combinations).
   - `CombinedStrategy`: present-if-any, removed-only-when-none,
@@ -548,7 +560,8 @@ succeeds and every inner returns `steady = true`.
   stable across hosts and exercises the resolver code path
   without needing a controlled DNS server.
 - Layer 6 entry in `crates/xtask/src/main.rs::layer_map`
-  (depends on `erly-symbols`, `erly-epmd-blocking`). All five
+  (depends on `erly-symbols`, `erly-net-kernel`,
+  `erly-epmd-blocking`). All five
   gates green: `cargo build --workspace`, `cargo clippy
   --workspace --all-targets -- -D warnings`, `cargo test
   --workspace`, `cargo fmt --check --all`, `cargo xtask
@@ -616,7 +629,8 @@ Concretely:
   - `EpmdLocalStrategy`: hand-construct `NamesResponse` values
     (the typed shape from `erly-epmd`), feed via a test
     constructor that bypasses the live EPMD call, assert
-    correct diffs across a sequence of polls.
+    correct diffs across a sequence of polls and exact shortname /
+    longname host rendering.
   - `DnsStrategy`: hand-construct resolver output via a test
     constructor that bypasses the system resolver, assert
     correct diffs across a sequence of polls.

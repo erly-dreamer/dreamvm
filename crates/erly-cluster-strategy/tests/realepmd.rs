@@ -11,7 +11,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use erly_cluster_strategy::{DiscoveryStrategy, EpmdConnectOptions, EpmdLocalStrategy};
+use erly_cluster_strategy::{DiscoveryStrategy, EpmdConnectOptions, EpmdLocalStrategy, NameDomain};
 use erly_epmd_blocking::{NodeType, Protocol, RegisterRequest, register};
 
 fn free_port() -> u16 {
@@ -121,7 +121,7 @@ fn epmd_local_strategy_diffs_against_real_daemon() {
     let port = free_port();
     let _guard = EpmdGuard::start(port).expect("start epmd");
 
-    let mut strategy = EpmdLocalStrategy::new("127.0.0.1")
+    let mut strategy = EpmdLocalStrategy::new("127.0.0.1", NameDomain::Longnames)
         .with_epmd_options(_guard.opts())
         .with_poll_interval(Duration::from_secs(1));
 

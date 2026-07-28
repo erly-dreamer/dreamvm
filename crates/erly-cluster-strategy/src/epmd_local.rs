@@ -7,7 +7,7 @@ use std::time::Duration;
 use erly_epmd_blocking::{ConnectOptions, EpmdBlockingError, NamesResponse, names};
 use erly_symbols::NodeName;
 
-use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, diff_sets};
+use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, NameDomain, diff_sets};
 
 /// Default poll interval for [`EpmdLocalStrategy`].
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -18,17 +18,18 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// runs on the same EPMD host. Each `poll` opens a fresh TCP connection
 /// (matching OTP's own behaviour: EPMD closes after `NAMES_RESP`).
 ///
-/// The host portion of every produced [`NodeName`] is the configured host,
-/// not a per-entry value: an EPMD daemon answers for exactly one host (its
-/// own); `NAMES_RESP` carries name + port pairs, not name + host pairs.
-/// Callers surveying multiple EPMD daemons instantiate one strategy per
-/// host and merge externally.
+/// `NAMES_RESP` carries name + port pairs, not name + host pairs. The host
+/// portion of every produced [`NodeName`] therefore comes from the configured
+/// host: preserved for longnames, or truncated before the first dot for
+/// shortnames as OTP's `net_adm:uptodot/1` does. Callers surveying multiple
+/// EPMD daemons instantiate one strategy per host and merge externally.
 ///
 /// `steady` is always `false`: EPMD's registration set is inherently
 /// dynamic.
 #[derive(Debug)]
 pub struct EpmdLocalStrategy {
     host: String,
+    name_domain: NameDomain,
     poll_interval: Duration,
     known: HashSet<NodeName>,
     epmd_options: ConnectOptions,
@@ -37,11 +38,16 @@ pub struct EpmdLocalStrategy {
 impl EpmdLocalStrategy {
     /// Construct an EPMD-local strategy targeting `host`.
     ///
+    /// `name_domain` must match the distribution mode of the nodes being
+    /// discovered. Shortnames use only the portion of `host` before its first
+    /// dot; longnames preserve the full host.
+    ///
     /// Uses [`ConnectOptions::default`] (port 4369, family `Auto`, all
     /// timeouts 10 s). Use [`Self::with_epmd_options`] to customise.
-    pub fn new(host: impl Into<String>) -> Self {
+    pub fn new(host: impl Into<String>, name_domain: NameDomain) -> Self {
         Self {
             host: host.into(),
+            name_domain,
             poll_interval: DEFAULT_POLL_INTERVAL,
             known: HashSet::new(),
             epmd_options: ConnectOptions::default(),
@@ -82,10 +88,11 @@ impl EpmdLocalStrategy {
         response: &NamesResponse,
     ) -> Result<DiscoveryUpdate, DiscoveryError> {
         self.validate_config()?;
+        let node_host = self.node_host();
         let current: HashSet<NodeName> = response
             .entries
             .iter()
-            .filter_map(|entry| NodeName::parse(&format!("{}@{}", entry.name, self.host)).ok())
+            .filter_map(|entry| NodeName::parse(&format!("{}@{node_host}", entry.name)).ok())
             .collect();
         let (added, removed) = diff_sets(&mut self.known, current);
         Ok(DiscoveryUpdate {
@@ -101,7 +108,7 @@ impl EpmdLocalStrategy {
     /// up front rather than returning an empty diff. Per-entry failures
     /// from oddly-named EPMD registrations remain silent drops.
     fn validate_config(&self) -> Result<(), DiscoveryError> {
-        NodeName::parse(&format!("probe@{}", self.host))
+        NodeName::parse(&format!("probe@{}", self.node_host()))
             .map(|_| ())
             .map_err(|e| DiscoveryError::Configuration {
                 reason: format!(
@@ -109,6 +116,16 @@ impl EpmdLocalStrategy {
                     self.host
                 ),
             })
+    }
+
+    fn node_host(&self) -> &str {
+        match self.name_domain {
+            NameDomain::Shortnames => self
+                .host
+                .split_once('.')
+                .map_or(&self.host, |(host, _)| host),
+            NameDomain::Longnames => &self.host,
+        }
     }
 }
 
@@ -161,6 +178,7 @@ fn map_epmd_error(host: &str, source: EpmdBlockingError) -> DiscoveryError {
 mod tests {
     use super::*;
     use erly_epmd_blocking::NamesEntry;
+    use erly_net_kernel::NameDomain;
 
     fn nn(s: &str) -> NodeName {
         NodeName::parse(s).expect("valid node name")
@@ -182,7 +200,7 @@ mod tests {
 
     #[test]
     fn first_poll_reports_all_entries_as_added() {
-        let mut s = EpmdLocalStrategy::new("box");
+        let mut s = EpmdLocalStrategy::new("box", NameDomain::Shortnames);
         let r = resp(vec![entry("alpha", 1), entry("beta", 2)]);
         let u = s.apply_names(&r).expect("config ok");
         assert!(!u.steady);
@@ -193,8 +211,26 @@ mod tests {
     }
 
     #[test]
+    fn shortnames_truncate_the_host_at_the_first_dot() {
+        let mut s = EpmdLocalStrategy::new("box.example.test", NameDomain::Shortnames);
+        let update = s
+            .apply_names(&resp(vec![entry("alpha", 1)]))
+            .expect("shortname configuration is valid");
+        assert_eq!(update.added, vec![nn("alpha@box")]);
+    }
+
+    #[test]
+    fn longnames_preserve_the_full_host() {
+        let mut s = EpmdLocalStrategy::new("box.example.test", NameDomain::Longnames);
+        let update = s
+            .apply_names(&resp(vec![entry("alpha", 1)]))
+            .expect("longname configuration is valid");
+        assert_eq!(update.added, vec![nn("alpha@box.example.test")]);
+    }
+
+    #[test]
     fn second_poll_diffs_against_known_set() {
-        let mut s = EpmdLocalStrategy::new("box");
+        let mut s = EpmdLocalStrategy::new("box", NameDomain::Shortnames);
         let _ = s
             .apply_names(&resp(vec![entry("alpha", 1), entry("beta", 2)]))
             .expect("config ok");
@@ -209,7 +245,7 @@ mod tests {
 
     #[test]
     fn unchanged_set_yields_empty_diff() {
-        let mut s = EpmdLocalStrategy::new("box");
+        let mut s = EpmdLocalStrategy::new("box", NameDomain::Shortnames);
         let r = resp(vec![entry("alpha", 1)]);
         let _ = s.apply_names(&r).expect("config ok");
         let u = s.apply_names(&r).expect("config ok");
@@ -219,7 +255,7 @@ mod tests {
 
     #[test]
     fn empty_response_after_populated_drops_all() {
-        let mut s = EpmdLocalStrategy::new("box");
+        let mut s = EpmdLocalStrategy::new("box", NameDomain::Shortnames);
         let _ = s
             .apply_names(&resp(vec![entry("alpha", 1), entry("beta", 2)]))
             .expect("config ok");
@@ -235,7 +271,7 @@ mod tests {
         // A NamesEntry whose name contains '@' would make the combined
         // `name@host` ambiguous; NodeName::parse rejects it as BadAtCount.
         // The strategy drops such entries rather than failing the poll.
-        let mut s = EpmdLocalStrategy::new("box");
+        let mut s = EpmdLocalStrategy::new("box", NameDomain::Shortnames);
         let u = s
             .apply_names(&resp(vec![entry("ok", 1), entry("bad@thing", 2)]))
             .expect("config ok");
@@ -244,7 +280,7 @@ mod tests {
 
     #[test]
     fn empty_host_surfaces_configuration_error() {
-        let mut s = EpmdLocalStrategy::new("");
+        let mut s = EpmdLocalStrategy::new("", NameDomain::Shortnames);
         match s.apply_names(&resp(vec![entry("alpha", 1)])) {
             Err(DiscoveryError::Configuration { reason }) => {
                 assert!(reason.contains("EPMD host"));
@@ -258,7 +294,7 @@ mod tests {
         // self.host with '@' would compose into a node name with two
         // '@'s; NodeName::parse rejects it. Without validation every
         // entry would silently drop.
-        let mut s = EpmdLocalStrategy::new("box@extra");
+        let mut s = EpmdLocalStrategy::new("box@extra", NameDomain::Shortnames);
         match s.apply_names(&resp(vec![entry("alpha", 1)])) {
             Err(DiscoveryError::Configuration { reason }) => {
                 assert!(reason.contains("box@extra"));
@@ -353,7 +389,7 @@ mod tests {
         // `poll()` runs `validate_config()` before opening any TCP
         // connection; an invalid host short-circuits with `Configuration`
         // and never touches EPMD (so no listener fixture is needed).
-        let mut s = EpmdLocalStrategy::new("");
+        let mut s = EpmdLocalStrategy::new("", NameDomain::Shortnames);
         match s.poll() {
             Err(DiscoveryError::Configuration { reason }) => {
                 assert!(reason.contains("EPMD host"));
@@ -364,13 +400,14 @@ mod tests {
 
     #[test]
     fn default_poll_interval_is_five_seconds() {
-        let s = EpmdLocalStrategy::new("box");
+        let s = EpmdLocalStrategy::new("box", NameDomain::Shortnames);
         assert_eq!(s.poll_interval(), DEFAULT_POLL_INTERVAL);
     }
 
     #[test]
     fn with_poll_interval_overrides() {
-        let s = EpmdLocalStrategy::new("box").with_poll_interval(Duration::from_secs(30));
+        let s = EpmdLocalStrategy::new("box", NameDomain::Shortnames)
+            .with_poll_interval(Duration::from_secs(30));
         assert_eq!(s.poll_interval(), Duration::from_secs(30));
     }
 }

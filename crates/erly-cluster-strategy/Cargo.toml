@@ -7,13 +7,15 @@ repository.workspace = true
 publish.workspace = true
 description = "Swappable cluster-discovery strategies (Static / EpmdLocal / Dns) for the erly toolbox."
 
-# Layer 6: consumes erly-epmd-blocking (layer 5) and erly-symbols (layer 1).
+# Layer 6: consumes erly-epmd-blocking (layer 5), erly-net-kernel (layer 4),
+# and erly-symbols (layer 1).
 # Surface declared in `docs/crates/erly-cluster-strategy.md`. Sans-io at the
 # trait level; blocking implementations use std::net only.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-net-kernel = { path = "../erly-net-kernel", version = "0.1.0" }
 
 [dev-dependencies]
 erly-epmd = { path = "../erly-epmd", version = "0.1.0" }

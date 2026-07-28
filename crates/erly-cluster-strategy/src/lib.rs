@@ -51,7 +51,8 @@
 //!   each poll.
 //! - [`StaticStrategy`] - a fixed node list from configuration. Emits the
 //!   full list once, then reports steady.
-//! - [`EpmdLocalStrategy`] - queries the local EPMD daemon's name list.
+//! - [`EpmdLocalStrategy`] - queries the local EPMD daemon's name list;
+//!   [`NameDomain`] selects OTP shortname or longname host rendering.
 //! - [`DnsStrategy`] - resolves `A` / `AAAA` records and builds node names
 //!   from the returned IP addresses.
 //! - [`CombinedStrategy`] - additive union of several strategies (static
@@ -61,6 +62,8 @@
 //!
 //! - `erly-epmd-blocking` - the blocking EPMD client that
 //!   [`EpmdLocalStrategy`] drives under the hood.
+//! - `erly-net-kernel` - owns [`NameDomain`], the shortnames / longnames
+//!   distinction shared with `net_kernel`.
 //! - `erly-symbols` - the [`erly_symbols::NodeName`] type every strategy
 //!   produces.
 //!
@@ -88,6 +91,7 @@ use std::time::Duration;
 use erly_symbols::NodeName;
 
 pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+pub use erly_net_kernel::NameDomain;
 
 mod combined;
 mod dns;

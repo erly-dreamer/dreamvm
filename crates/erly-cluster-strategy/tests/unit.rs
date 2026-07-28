@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use erly_cluster_strategy::{
-    DiscoveryError, DiscoveryStrategy, EpmdConnectOptions, EpmdLocalStrategy,
+    DiscoveryError, DiscoveryStrategy, EpmdConnectOptions, EpmdLocalStrategy, NameDomain,
 };
 use erly_epmd_blocking::{AddressFamily, EpmdBlockingError};
 
@@ -103,7 +103,8 @@ fn poll_through_scripted_emitter_diffs_correctly() {
         received
     });
 
-    let mut s = EpmdLocalStrategy::new("127.0.0.1").with_epmd_options(opts_for(addr));
+    let mut s = EpmdLocalStrategy::new("127.0.0.1", NameDomain::Longnames)
+        .with_epmd_options(opts_for(addr));
     let update = s.poll().expect("poll ok");
     assert_eq!(update.added.len(), 1);
     assert_eq!(update.added[0].name(), "foo");
@@ -124,7 +125,8 @@ fn malformed_reply_surfaces_as_resolution_with_typed_source() {
     // `Closed { MidReply }`. The strategy classifies a mid-reply close as
     // Resolution (a protocol-shape break, not a transport failure).
     let (addr, handle) = spawn_emitter(vec![0x00, 0x01]);
-    let mut s = EpmdLocalStrategy::new("127.0.0.1").with_epmd_options(opts_for(addr));
+    let mut s = EpmdLocalStrategy::new("127.0.0.1", NameDomain::Longnames)
+        .with_epmd_options(opts_for(addr));
     let err = s.poll().expect_err("malformed reply must fail");
     let DiscoveryError::Resolution { target, source } = err else {
         panic!("expected Resolution, got {err:?}");
@@ -152,7 +154,8 @@ fn connection_refused_surfaces_as_io_with_typed_source() {
     // bind-then-drop TOCTOU pattern flagged in `upstream-footguns.md`.
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
 
-    let mut s = EpmdLocalStrategy::new("127.0.0.1").with_epmd_options(opts_for(addr));
+    let mut s = EpmdLocalStrategy::new("127.0.0.1", NameDomain::Longnames)
+        .with_epmd_options(opts_for(addr));
     let err = s.poll().expect_err("refused connect must fail");
     let DiscoveryError::Io { context, source } = err else {
         panic!("expected Io, got {err:?}");
@@ -180,7 +183,7 @@ fn no_address_for_family_surfaces_as_io() {
         read_timeout: Duration::from_secs(1),
         write_timeout: Duration::from_secs(1),
     };
-    let mut s = EpmdLocalStrategy::new("127.0.0.1").with_epmd_options(opts);
+    let mut s = EpmdLocalStrategy::new("127.0.0.1", NameDomain::Longnames).with_epmd_options(opts);
     let err = s.poll().expect_err("family mismatch must fail");
     let DiscoveryError::Io { source, .. } = err else {
         panic!("expected Io, got {err:?}");
