@@ -44,6 +44,8 @@ use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
+const DEVICE_READ_CREATION: u32 = 11;
+const DEVICE_LIMIT_CREATION: u32 = 12;
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -81,7 +83,11 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("poem.txt"), b"line one\nline two\n").expect("seed file");
 
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node_creation(
+        AtomTable::default(),
+        BifTable::new(),
+        Some((NODE, DEVICE_READ_CREATION)),
+    );
 
     // Boot the native erly file host (incl. the FileDeviceDriver) into the
     // scheduler -- the Chain-A streaming path under test.
@@ -109,7 +115,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     park(&mut sched, &caller_pid);
 
     // ---- Step 1: {open, "poem.txt", [read]} -> {ok, DevicePid} ------------
-    let open_mref = ErlRef::new(atom(NODE), 0, &[1, 0, 0]).expect("3-word ref");
+    let open_mref = ErlRef::new(atom(NODE), DEVICE_READ_CREATION, &[1, 0, 0]).expect("3-word ref");
     let open_envelope = DreamTerm::tuple(vec![
         atom_term("$gen_call"),
         DreamTerm::tuple(vec![
@@ -142,7 +148,13 @@ fn open_returns_device_pid_then_get_line_reads_content() {
 
     // ---- Step 2: io_request {get_line, latin1, ''} -> first line ----------
     park(&mut sched, &caller_pid);
-    let line1 = io_get_line(&mut sched, &caller_pid, &device_pid, &[2, 0, 0]);
+    let line1 = io_get_line(
+        &mut sched,
+        &caller_pid,
+        &device_pid,
+        DEVICE_READ_CREATION,
+        &[2, 0, 0],
+    );
     assert_eq!(
         line1, "line one\n",
         "first get_line must return the first line"
@@ -150,7 +162,13 @@ fn open_returns_device_pid_then_get_line_reads_content() {
 
     // ---- Step 3: a second get_line -> second line (device state persists) -
     park(&mut sched, &caller_pid);
-    let line2 = io_get_line(&mut sched, &caller_pid, &device_pid, &[3, 0, 0]);
+    let line2 = io_get_line(
+        &mut sched,
+        &caller_pid,
+        &device_pid,
+        DEVICE_READ_CREATION,
+        &[3, 0, 0],
+    );
     assert_eq!(
         line2, "line two\n",
         "second get_line must return the second line (buffered device state)"
@@ -158,7 +176,8 @@ fn open_returns_device_pid_then_get_line_reads_content() {
 
     // ---- Step 4: file_request close -> ok, and the device is torn down ----
     park(&mut sched, &caller_pid);
-    let close_reply_as = ErlRef::new(atom(NODE), 0, &[4, 0, 0]).expect("3-word ref");
+    let close_reply_as =
+        ErlRef::new(atom(NODE), DEVICE_READ_CREATION, &[4, 0, 0]).expect("3-word ref");
     let close_req = DreamTerm::tuple(vec![
         atom_term("file_request"),
         DreamTerm::pid(caller_pid.clone()),
@@ -194,7 +213,11 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("poem.txt"), b"line one\n").expect("seed file");
 
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node_creation(
+        AtomTable::default(),
+        BifTable::new(),
+        Some((NODE, DEVICE_LIMIT_CREATION)),
+    );
 
     install_file_server_2(
         &mut sched,
@@ -217,7 +240,7 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
         .expect("caller uses the final process slot");
     park(&mut sched, &caller_pid);
 
-    let open_mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("3-word ref");
+    let open_mref = ErlRef::new(atom(NODE), DEVICE_LIMIT_CREATION, &[9, 0, 0]).expect("3-word ref");
     let supervisor_pid =
         match sched
             .process_table()
@@ -260,9 +283,10 @@ fn io_get_line(
     sched: &mut Scheduler,
     caller: &Pid,
     device_pid: &Pid,
+    creation: u32,
     reply_words: &[u32; 3],
 ) -> String {
-    let reply_as = ErlRef::new(atom(NODE), 0, reply_words).expect("3-word ref");
+    let reply_as = ErlRef::new(atom(NODE), creation, reply_words).expect("3-word ref");
     // {io_request, From, ReplyAs, {get_line, latin1, ''}}
     let req = DreamTerm::tuple(vec![
         atom_term("io_request"),
