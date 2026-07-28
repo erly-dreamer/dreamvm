@@ -400,7 +400,7 @@ plans.
   - [x] Make ordinary ETF, `external_size`, iovec, Rust entry points, and
     distribution encode project from provenance; remove both recursive
     identity-rewrite walks after all entry points use the same policy.
-  - [ ] Preserve the representation and hot-path posture through the identity
+  - [x] Preserve the representation and hot-path posture through the identity
     cut, then record the measured regression review.
     - [x] Keep the one-word `Term`, 48-byte boxed-payload guard, compact
       pid/port/reference wrappers, and same-domain key fast paths.
@@ -413,8 +413,13 @@ plans.
     - [x] Run the pinned-OTP flat-map, ETS, registry, and Mnesia probes before
       choosing collection policy; do not silently repair OTP behavior under a
       parity claim.
-    - [ ] Run and record the focused before/after regression review using the
-      existing `live_set_contains`, `send_envelope`, and `dist_codec` rigs.
+    - [x] Run the smallest focused before/after spot review with the existing
+      `live_set_contains`, `send_envelope`, and `dist_codec` rigs. The mixed
+      directional result shows no broad regression signal, but concurrent host
+      load and a historical erly API mismatch make it non-certifying. Keep the
+      quiet-host, date-matched erly repeat as a performance follow-up rather
+      than a correctness blocker; see
+      [the run note](../perf/runs/rustler-identity-provenance-2026-07-28.md).
 - [x] Certify the completed ordinary Atom/Term leaf as one checked slice:
   built-in atoms and truthiness; one-way Atom/Term equality; exact expression
   `atoms!` evaluation, Latin-1 bounds, retry behavior, and per-VM admission;
@@ -816,4 +821,4 @@ behavior is supported.
   - [x] The security/trust cut passes its full `just gate`, unchanged-source
     ported-NIF oracle, compatibility-report tests, and external-consumer check.
   - [ ] Repeat the final integrated-program gate after retained-resource
-    reload is stable and the focused identity performance review is recorded.
+    reload is stable.
