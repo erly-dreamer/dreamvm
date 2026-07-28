@@ -9,6 +9,12 @@ use dreamvm_term::{Pid as DreamPid, ResourceRef, Term};
 
 use crate::trait_def::{ExitDisposition, RustProcess};
 
+fn closed_resource_exit_reason() -> ExitReason {
+    ExitReason::Abnormal(Term::atom(
+        erly_symbols::Atom::from_utf8(b"closed").expect("closed is a valid ASCII atom"),
+    ))
+}
+
 /// Remove the current message from a native process mailbox and apply the
 /// sequential trace-token semantics shared with bytecode `remove_message`.
 ///
@@ -251,11 +257,9 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// the panicking message; the host's resource is force-closed and the
     /// scheduler reaps it via [`DriveRustProcess::is_closed`].
     ///
-    /// # Panics
-    ///
-    /// Panics if the process's `Resource<T>` is already closed. That signals a
-    /// programming error (driving a process after `exit()` was called), not a
-    /// process-body fault, so it stays fail-loud.
+    /// If the process resource was closed independently of the process-table
+    /// lifecycle, driving converts that terminal state to an abnormal `closed`
+    /// process exit. It never unwinds the driving thread.
     pub fn drive(&mut self, table: &mut ProcessTable) -> Vec<Term> {
         let (replies, _messages, fatal_exit) = self.drive_counted(table);
         // `RustProcessHost` is also a low-level ProcessTable adapter for users
@@ -279,10 +283,6 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// panics still counts: it did a message's worth of work before the body
     /// faulted and the process was torn down.
     ///
-    /// # Panics
-    ///
-    /// Panics under the same condition as [`Self::drive`]: the process's
-    /// `Resource<T>` is already closed when a message is dispatched.
     pub fn drive_counted(
         &mut self,
         table: &mut ProcessTable,
@@ -294,6 +294,13 @@ impl<T: RustProcess> RustProcessHost<T> {
         let mut replies = Vec::new();
         let mut messages: u32 = 0;
         let mut fatal_exit = None;
+
+        // A ResourceRef can close the shared value independently of the host.
+        // Detect that terminal state even with an empty mailbox so the driver
+        // cannot be reaped while leaving a resident process-table zombie.
+        if self.resource.is_closed() {
+            return (replies, messages, Some(closed_resource_exit_reason()));
+        }
 
         loop {
             // Drain one message from the process's mailbox.
@@ -326,10 +333,12 @@ impl<T: RustProcess> RustProcessHost<T> {
 
             match outcome {
                 Ok(Ok(mut msg_replies)) => replies.append(&mut msg_replies),
-                // The resource closed underneath the driver (`exit()` already
-                // ran) -- a programming error, not a body panic. Stay loud.
+                // A concurrent ResourceRef close can win after the pre-drive
+                // check but before this borrow. Report the same process exit;
+                // never unwind the scheduler thread.
                 Ok(Err(_closed)) => {
-                    panic!("RustProcessHost::drive called on a closed resource")
+                    fatal_exit = Some(closed_resource_exit_reason());
+                    break;
                 }
                 // The body panicked: isolate it to an abnormal `rust_panic`
                 // exit and stop draining this (now dead) process.

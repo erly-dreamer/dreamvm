@@ -75,6 +75,11 @@ scheduler then applies ordinary lifecycle propagation. The exit message is
 bounded, while the full panic payload is sent to structured logging. Panics
 from VM invariants outside the callback remain fail-fast.
 
+If a retained resource handle closes the process state independently, the next
+drive reports an abnormal `closed` exit even when the mailbox is empty. The
+scheduler applies the same lifecycle cleanup instead of panicking or leaving a
+resident process without a driver.
+
 ### Replies
 
 The low-level callback returns a `Vec<Term>` to its driver. Direct callers

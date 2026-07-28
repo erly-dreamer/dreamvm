@@ -49,7 +49,7 @@ use crate::trait_def::RustProcess;
 /// let atom_table = Arc::new(AtomTable::new(64));
 /// let mut table = ProcessTable::new(Arc::clone(&atom_table));
 /// let (pid, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table)?;
-/// table.send(&pid.to_erly(), Term::from(42_i64));
+/// table.send(&pid, Term::from(42_i64));
 /// let replies = host.drive(&mut table);
 /// assert_eq!(replies, vec![Term::from(42_i64)]);
 /// # Ok::<(), dreamvm_process::SpawnLimitError>(())

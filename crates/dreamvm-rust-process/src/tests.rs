@@ -212,6 +212,63 @@ fn drive_on_empty_mailbox_returns_empty() {
 }
 
 #[test]
+fn drive_of_independently_closed_resource_exits_the_process() {
+    let mut table = make_table();
+    let observer = table.spawn(SpawnOpts::default());
+    let (pid, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let monitor_ref = table
+        .identity_domain()
+        .mint_ref([11, 0, 0])
+        .expect("valid local ref");
+    table
+        .monitor(&observer, &pid, monitor_ref)
+        .expect("both processes are live");
+    let resource = host.as_resource_ref();
+
+    // A retained resource handle can close the shared process state without
+    // consuming the host. The next drive must finish the process-table
+    // lifecycle even when there is no message to dispatch.
+    resource.close();
+    let replies = host.drive(&mut table);
+
+    assert!(replies.is_empty());
+    assert!(
+        !table.contains(&pid),
+        "a closed resource must not leave a resident process without a driver"
+    );
+    let signal = table
+        .get_mut(&observer)
+        .expect("observer remains live")
+        .next_signal()
+        .expect("closed process must notify its monitor");
+    assert!(
+        matches!(
+            signal,
+            Signal::Down { reason, .. }
+                if matches!(reason.view(), ReprView::Atom(atom) if atom.atom().as_str() == "closed")
+        ),
+        "independent closure must propagate the typed `closed` reason"
+    );
+}
+
+#[test]
+fn closed_resource_with_queued_message_does_not_panic_the_driver() {
+    let mut table = make_table();
+    let (pid, mut host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
+    let resource = host.as_resource_ref();
+
+    resource.close();
+    table.send(&pid, Term::int(42));
+    let replies = host.drive(&mut table);
+
+    assert!(replies.is_empty());
+    assert!(
+        !table.contains(&pid),
+        "the queued message cannot keep a closed native process alive"
+    );
+}
+
+#[test]
 fn exit_removes_process_from_table() {
     let mut table = make_table();
     let (pid, host) = spawn_rust_process(Echo, SpawnOpts::default(), &mut table);
