@@ -106,7 +106,12 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
     bytes need to be UTF-8 validated and a `&str` borrow into the
     chunk payload would expose any latin1-fallback decoding to
     callers; the cost is bounded by `NumFnames` (typically 1-4
-    per module).
+    per module). Version `0` is decoded strictly. For any other
+    version, `ParsedBeam::lines()` returns `None`, matching
+    `beam_file.c::parse_line_chunk`: OTP accepts the module and
+    discards line information without inspecting the unknown
+    version's remaining bytes. `chunk(b"Line")` still exposes the
+    raw payload to forward-compatible tools.
   - `Attr` -- ETF blob via `erly-etf::decode_term`. Returned as
     a `Term` so callers can structurally match on attribute
     keys.
@@ -190,7 +195,7 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   (`IndexTableMalformed`), atom name encoding or length failure
   (`BadAtomConstruction` with
   typed `AtomError` source from `erly-symbols`), mandatory chunk
-  missing, unsupported Line chunk version, ETF decode failure inside
+  missing, malformed version-0 Line chunk, ETF decode failure inside
   an ETF-bearing chunk, and `flate2` errors during `LitT`
   decompression (error chain preserved via `Arc<io::Error>`).
   `EncodeError` covers form-size and chunk-size overflow on encode.

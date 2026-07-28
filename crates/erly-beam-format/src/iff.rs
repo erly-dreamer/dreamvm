@@ -311,7 +311,7 @@ impl<'a> ParsedBeam<'a> {
         self.chunk(b"Dbgi").map(|c| decode_dbgi(c.data))
     }
 
-    /// Decoded `Line` chunk, or `None` if absent.
+    /// Decoded version-0 `Line` chunk, or `None` if absent or unsupported.
     ///
     /// Whether a `Line` chunk is present depends on the compiler option set,
     /// not on `+no_debug_info`. `+no_debug_info` (also written as
@@ -319,10 +319,21 @@ impl<'a> ParsedBeam<'a> {
     /// The `slim` option (OTP 25+) omits `Line` as part of its size-optimised
     /// output. Modules compiled without any line-number options include a
     /// `Line` chunk; modules built with `+slim` do not.
+    ///
+    /// OTP's loader reads the version word first and, when it is not zero,
+    /// accepts the module while discarding its line information
+    /// (`beam_file.c::parse_line_chunk`). This accessor mirrors that behavior:
+    /// an unknown version returns `None`. The raw chunk remains available
+    /// through [`Self::chunk`]. A malformed version-0 table still returns a
+    /// typed error.
     /// Reference: `build_line_table/2` and the `slim` branch in
     /// `lib/compiler/src/beam_asm.erl`.
     pub fn lines(&self) -> Option<Result<crate::chunk::LineTable, BeamError>> {
-        self.chunk(b"Line").map(|c| decode_line(c.data))
+        self.chunk(b"Line").and_then(|c| match decode_line(c.data) {
+            Ok(Some(table)) => Some(Ok(table)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        })
     }
 
     /// Decoded `Docs` chunk as an ETF term, or `None` if absent.

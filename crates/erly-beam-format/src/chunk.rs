@@ -105,10 +105,10 @@ pub struct LineEntry {
 /// Decoded `Line` chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineTable {
-    /// Line-table layout version. OTP emits version `0` exclusively
-    /// (hardcoded in `build_line_table/2` at
-    /// `lib/compiler/src/beam_asm.erl`). Versions `1`+ are reserved
-    /// and not emitted; this decoder rejects them.
+    /// Line-table layout version. Decoded tables always carry version `0`,
+    /// the version emitted by OTP's `build_line_table/2`. OTP ignores an
+    /// unknown version and loads the module without line information, and
+    /// [`crate::ParsedBeam::lines`] does the same.
     pub version: u32,
     /// Layout-specific flag bits.
     pub flags: u32,
@@ -380,8 +380,26 @@ fn line_file(wire: u32) -> LineFile {
     }
 }
 
-pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
-    // Minimum header: 5 × u32 = 20 bytes.
+pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
+    // OTP reads the version word first and accepts an unknown version without
+    // inspecting the rest of the chunk (`beam_file.c::parse_line_chunk`).
+    if data.len() < 4 {
+        return Err(BeamError::UnexpectedTermShape {
+            chunk: *b"Line",
+            detail: format!(
+                "Line chunk version truncated: {} bytes available, 4 required",
+                data.len()
+            ),
+        });
+    }
+
+    let version = be_u32(data, 0);
+    if version != 0 {
+        return Ok(None);
+    }
+
+    // Version 0 has a 5 × u32 = 20-byte header. Its structural validation
+    // remains strict even though unknown future versions are ignored.
     if data.len() < 20 {
         return Err(BeamError::UnexpectedTermShape {
             chunk: *b"Line",
@@ -392,19 +410,10 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
         });
     }
 
-    let version = be_u32(data, 0);
     let flags = be_u32(data, 4);
     let num_instr = be_u32(data, 8);
     let num_lines = be_u32(data, 12) as usize;
     let num_fnames = be_u32(data, 16) as usize;
-
-    // OTP emits version 0 exclusively (per `build_line_table/2` in
-    // `lib/compiler/src/beam_asm.erl`). A non-zero version indicates a
-    // future OTP revision that changed the wire format; guard rather than
-    // silently misparse it.
-    if version > 0 {
-        return Err(BeamError::UnsupportedLineTableVersion(version));
-    }
 
     // Decode the line-item stream.
     // Pre-allocation cap: each line item is at least 1 byte.
@@ -568,13 +577,13 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
         pos = name_end;
     }
 
-    Ok(LineTable {
+    Ok(Some(LineTable {
         version,
         flags,
         num_instr,
         files,
         entries,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------

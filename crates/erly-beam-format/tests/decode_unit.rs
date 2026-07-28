@@ -1498,14 +1498,31 @@ fn parse_line_truncated_header() {
 }
 
 #[test]
-fn parse_line_rejects_unsupported_version() {
+fn parse_line_ignores_unsupported_version_like_otp() {
     let payload = build_line_chunk(1, 0, 0, &[], &[]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
-    let result = parsed.lines().expect("Line chunk should be present");
+
     assert!(
-        matches!(result, Err(BeamError::UnsupportedLineTableVersion(1))),
-        "expected UnsupportedLineTableVersion(1), got {result:?}"
+        parsed.lines().is_none(),
+        "OTP accepts an unknown Line version and discards line information"
+    );
+    assert_eq!(
+        parsed.chunk(b"Line").expect("raw Line chunk").data,
+        payload,
+        "ignoring the decoded table must not hide the raw chunk"
+    );
+}
+
+#[test]
+fn parse_line_ignores_truncated_body_for_unsupported_version() {
+    let payload = 7_u32.to_be_bytes();
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+
+    assert!(
+        parsed.lines().is_none(),
+        "OTP does not inspect the body after an unsupported version word"
     );
 }
 

@@ -91,13 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Async distribution hostname resolution.** Plain and TLS Tokio
-distribution initiators now resolve peer hostnames through Tokio
-under `connect_timeout`, rather than running blocking resolver calls
-on executor workers. TLS failures preserve the hostname and port in
-the same typed `Resolve` / `ResolveTimeout` shape as plaintext
-failures instead of fabricating a loopback connect target. Focused
-plain/TLS tests and the workspace gate are green.
+**Unknown Line-chunk version parity.** `ParsedBeam::lines()` now
+mirrors OTP's loader: a nonzero version is treated as absent line
+information, while the raw chunk remains available and malformed
+version-0 tables still fail with typed errors. The obsolete
+unsupported-version error variant is removed. Focused format and
+disassembler suites plus the workspace gate are green.
 
 ## Recent discoveries
 

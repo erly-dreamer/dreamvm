@@ -112,11 +112,6 @@ pub enum BeamError {
         /// match arms.
         detail: String,
     },
-    /// The Line chunk's version field carries a value this decoder
-    /// does not support. OTP emits version 0 exclusively (per
-    /// `build_line_table/2` in `lib/compiler/src/beam_asm.erl`);
-    /// higher values are reserved for future OTP revisions.
-    UnsupportedLineTableVersion(u32),
     /// A `tag_a` file-index in the Line chunk's item stream referenced a
     /// filename slot beyond the declared `num_fnames`. Wire indices are
     /// 0-based over `[source | Fnames]`; valid range is `0..=num_fnames`
@@ -235,12 +230,6 @@ impl fmt::Display for BeamError {
                     f,
                     "unexpected term shape in chunk {:?}: {detail}",
                     String::from_utf8_lossy(chunk)
-                )
-            }
-            Self::UnsupportedLineTableVersion(v) => {
-                write!(
-                    f,
-                    "unsupported Line chunk version {v} (expected 0, per OTP beam_asm.erl)"
                 )
             }
             Self::LineFileIndexOutOfRange {

@@ -62,7 +62,7 @@
 //!   zeroed as OTP does before hashing.
 //! - [`BeamError`] / [`EncodeError`] - typed errors for every
 //!   malformed-input shape (truncation, bad magic, out-of-range atom
-//!   indices, unsupported Line-table version, decompression failure,
+//!   indices, malformed version-0 Line tables, decompression failure,
 //!   unexpected term shape in an ETF-bearing chunk).
 //!
 //! ## Related crates
