@@ -1036,8 +1036,11 @@ pub trait AdapterWaker: Send + Sync {
 
 pub trait Adapter {
     type Error: std::error::Error + Send + Sync + 'static;
+    type Waker: AdapterWaker + Send + Sync + Clone + 'static;
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
+    fn waker(&self) -> Self::Waker;
+    fn negotiated_flags(&self) -> DFlags;
 }
 
 // AsyncAdapter is the Send-bounded form generated from LocalAsyncAdapter
@@ -1047,6 +1050,7 @@ pub trait LocalAsyncAdapter {
     type Error: std::error::Error + Send + Sync + 'static;
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
     async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error>;
+    fn negotiated_flags(&self) -> DFlags;
 }
 pub trait AsyncAdapter: LocalAsyncAdapter + Send { /* generated */ }
 ```

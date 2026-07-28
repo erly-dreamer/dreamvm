@@ -32,7 +32,7 @@ use erly_erldist::{AsyncAdapter, DistEvent, NodeDownReason};
 use erly_rpc::Rpc;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-const MAX_OUTBOUND_PER_STEP: usize = 64;
+const MAX_OUTBOUND_PER_BATCH: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Per-peer work function type
@@ -180,29 +180,34 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
             }
         }
 
+        if let Some(reason) = closed_reason {
+            return StepOutcome::Closed(reason);
+        }
+
         // Drain outbound: the messages the Rpc state machine auto-generated
         // in response to the inbound batch (RPC replies, monitor acks, etc.).
         // Callers that need to send their own frames do so directly via the
         // `&mut A` handed to their `with_peer` closure, so there is no
         // separate caller-enqueued outbound queue here.
-        let mut sent = 0;
-        while sent < MAX_OUTBOUND_PER_STEP {
-            let Some(msg) = self.rpc.take_outbound() else {
-                break;
-            };
-            if let Err(e) = self.adapter.send(msg).await {
-                return StepOutcome::Closed(PeerDownReason::AdapterError {
-                    source: Arc::new(e),
-                });
+        loop {
+            let mut sent = 0;
+            while sent < MAX_OUTBOUND_PER_BATCH {
+                let Some(msg) = self.rpc.take_outbound() else {
+                    return StepOutcome::Continue;
+                };
+                if let Err(e) = self.adapter.send(msg).await {
+                    return StepOutcome::Closed(PeerDownReason::AdapterError {
+                        source: Arc::new(e),
+                    });
+                }
+                sent += 1;
             }
-            sent += 1;
-        }
 
-        if let Some(reason) = closed_reason {
-            return StepOutcome::Closed(reason);
+            // Preserve fairness under a large auto-reply burst, then resume
+            // draining immediately. Returning to the actor select here would
+            // strand any remainder until unrelated I/O or a command arrived.
+            tokio::task::yield_now().await;
         }
-
-        StepOutcome::Continue
     }
 }
 
@@ -228,8 +233,9 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_erldist::{DFlags, DistMessage};
+    use erly_erldist::{DFlags, DistMessage, MonitorTarget};
     use erly_otp_harness::mock_async::mock_local_caller;
+    use erly_symbols::{Atom, Pid, Ref};
 
     #[derive(Debug)]
     struct TestError;
@@ -242,12 +248,16 @@ mod tests {
 
     impl std::error::Error for TestError {}
 
-    struct TestAdapter;
+    #[derive(Default)]
+    struct TestAdapter {
+        sent: usize,
+    }
 
     impl AsyncAdapter for TestAdapter {
         type Error = TestError;
 
         async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            self.sent += 1;
             Ok(())
         }
 
@@ -281,12 +291,41 @@ mod tests {
 
     #[tokio::test]
     async fn poll_error_closes_actor_with_adapter_error() {
-        let mut actor = PeerActor::new(TestAdapter, Rpc::new(mock_local_caller(), false));
+        let mut actor =
+            PeerActor::new(TestAdapter::default(), Rpc::new(mock_local_caller(), false));
         let outcome = actor.step_inbound(Err(TestError)).await;
 
         assert!(matches!(
             outcome,
             StepOutcome::Closed(PeerDownReason::AdapterError { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn inbound_auto_reply_burst_drains_past_batch_boundary() {
+        let rpc = Rpc::new(mock_local_caller(), false);
+        let target = rpc.self_pid().clone();
+        let from = Pid::new(Atom::known("peer@host"), 100, 0, 1);
+        let events = (0..=MAX_OUTBOUND_PER_BATCH)
+            .map(|id| {
+                DistEvent::Message(Box::new(DistMessage::MonitorP {
+                    from: from.clone(),
+                    to: MonitorTarget::Pid(target.clone()),
+                    ref_: Ref::new(Atom::known("peer@host"), 1, &[id as u32, 2, 3])
+                        .expect("valid ref"),
+                }))
+            })
+            .collect();
+        let mut actor = PeerActor::new(TestAdapter::default(), rpc);
+
+        let outcome = actor.step_inbound(Ok(events)).await;
+
+        assert!(matches!(outcome, StepOutcome::Continue));
+        assert_eq!(
+            actor.adapter.sent,
+            MAX_OUTBOUND_PER_BATCH + 1,
+            "the remainder after a full batch must be sent without waiting for unrelated I/O"
+        );
+        assert!(actor.rpc.take_outbound().is_none());
     }
 }

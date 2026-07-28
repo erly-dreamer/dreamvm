@@ -22,7 +22,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use erly_erldist::{Adapter, AdapterWaker, DistEvent, DistMessage};
+use erly_erldist::{Adapter, AdapterWaker, DFlags, DistEvent, DistMessage};
 use erly_symbols::{NodeName, Pid};
 
 use crate::conn::PeerConnError;
@@ -58,17 +58,24 @@ pub struct NodePeerHandle {
     core: Rc<RefCell<NodeCore>>,
     peer: NodeName,
     self_pid: Pid,
+    negotiated_flags: DFlags,
 }
 
 impl NodePeerHandle {
     /// Build a handle sharing `core`, targeting `peer`, on behalf of the
     /// client bound to `self_pid`. Constructed only by the
     /// `Node::start_<family>_blocking` constructors.
-    pub(crate) fn new(core: Rc<RefCell<NodeCore>>, peer: NodeName, self_pid: Pid) -> Self {
+    pub(crate) fn new(
+        core: Rc<RefCell<NodeCore>>,
+        peer: NodeName,
+        self_pid: Pid,
+        negotiated_flags: DFlags,
+    ) -> Self {
         Self {
             core,
             peer,
             self_pid,
+            negotiated_flags,
         }
     }
 
@@ -89,6 +96,10 @@ impl Adapter for NodePeerHandle {
 
     fn waker(&self) -> NodePeerHandleWaker {
         NodePeerHandleWaker
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.negotiated_flags
     }
 
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {

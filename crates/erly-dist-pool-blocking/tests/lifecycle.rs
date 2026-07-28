@@ -355,6 +355,54 @@ fn with_peer_up_peer_returns_result() {
     assert_eq!(result.unwrap(), 99u32);
 }
 
+#[test]
+fn erpc_enabled_when_spawn_negotiated() {
+    use erly_symbols::Atom;
+
+    let mut pool = pool_from_list(vec![Ok(healthy_adapter())], ReconnectPolicy::None);
+    let n = node("spawn-ok@127.0.0.1");
+    pool.add_peer(n.clone());
+    let events = wait_for_event(&mut pool, is_peer_up, BUDGET);
+    assert!(events.iter().any(is_peer_up), "expected PeerUp");
+
+    let enabled = pool
+        .with_peer(&n, |_adapter, rpc| {
+            rpc.erpc_cast(Atom::known("erlang"), Atom::known("now"), Vec::new())
+                .is_ok()
+        })
+        .expect("with_peer delivered");
+
+    assert!(
+        enabled,
+        "erpc_cast must succeed when DFLAG_SPAWN was negotiated"
+    );
+}
+
+#[test]
+fn erpc_disabled_when_spawn_not_negotiated() {
+    use erly_erldist::{DFlag, DFlags};
+    use erly_symbols::Atom;
+
+    let adapter = healthy_adapter().with_negotiated_flags(DFlags::default().clear(DFlag::Spawn));
+    let mut pool = pool_from_list(vec![Ok(adapter)], ReconnectPolicy::None);
+    let n = node("spawn-no@127.0.0.1");
+    pool.add_peer(n.clone());
+    let events = wait_for_event(&mut pool, is_peer_up, BUDGET);
+    assert!(events.iter().any(is_peer_up), "expected PeerUp");
+
+    let disabled = pool
+        .with_peer(&n, |_adapter, rpc| {
+            rpc.erpc_cast(Atom::known("erlang"), Atom::known("now"), Vec::new())
+                .is_err()
+        })
+        .expect("with_peer delivered");
+
+    assert!(
+        disabled,
+        "erpc_cast must return SpawnNotNegotiated when DFLAG_SPAWN was absent"
+    );
+}
+
 /// `with_peer` on an unregistered peer returns `NoSuchPeer`.
 #[test]
 fn with_peer_unknown_returns_no_such_peer() {

@@ -52,6 +52,10 @@ impl Adapter for PollFailsAfterSend {
         MockWaker
     }
 
+    fn negotiated_flags(&self) -> erly_erldist::DFlags {
+        erly_erldist::DFlags::default()
+    }
+
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
         self.sent.lock().unwrap().push(msg);
         Ok(())

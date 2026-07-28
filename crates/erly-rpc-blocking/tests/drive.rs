@@ -128,6 +128,9 @@ fn node_down_short_circuits_outbound_drain_after_close() {
         fn waker(&self) -> MockWaker {
             MockWaker
         }
+        fn negotiated_flags(&self) -> erly_erldist::DFlags {
+            erly_erldist::DFlags::default()
+        }
         fn send(&mut self, _: DistMessage) -> Result<(), Self::Error> {
             Err(SendForbidden)
         }
@@ -203,6 +206,9 @@ fn reply_wins_over_close_in_same_batch() {
         type Waker = MockWaker;
         fn waker(&self) -> MockWaker {
             MockWaker
+        }
+        fn negotiated_flags(&self) -> erly_erldist::DFlags {
+            erly_erldist::DFlags::default()
         }
         fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
             // Capture the alias from the outgoing $gen_call so we can address
@@ -301,6 +307,9 @@ fn reply_wins_over_deadline_after_outbound_drain() {
         fn waker(&self) -> MockWaker {
             MockWaker
         }
+        fn negotiated_flags(&self) -> erly_erldist::DFlags {
+            erly_erldist::DFlags::default()
+        }
         fn send(&mut self, msg: DistMessage) -> Result<(), StubError> {
             // Capture the alias from the initial $gen_call. The auto-
             // MONITOR_P_EXIT send (second call) is what burns the deadline.
@@ -390,6 +399,9 @@ fn surfaces_adapter_poll_error() {
         fn waker(&self) -> MockWaker {
             MockWaker
         }
+        fn negotiated_flags(&self) -> erly_erldist::DFlags {
+            erly_erldist::DFlags::default()
+        }
         fn send(&mut self, _: DistMessage) -> Result<(), Boom> {
             Ok(())
         }
@@ -432,6 +444,9 @@ fn surfaces_adapter_send_error() {
         type Waker = MockWaker;
         fn waker(&self) -> MockWaker {
             MockWaker
+        }
+        fn negotiated_flags(&self) -> erly_erldist::DFlags {
+            erly_erldist::DFlags::default()
         }
         fn send(&mut self, _: DistMessage) -> Result<(), Boom> {
             Err(Boom)

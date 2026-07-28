@@ -238,13 +238,12 @@ Plus pool-specific variants:
 ### Waker bootstrap
 
 The adapter (and its waker) are created inside the worker thread. A
-one-shot `Sender<A::Waker>` is passed at spawn; the worker sends back
-its waker after the first successful connect. The coordinator caches it
-lazily on the first `with_peer`/`fan_out` call. Until the waker is
-cached, commands sent via `cmd_tx` are still processed on the next
-`poll()` return (at most `WORKER_POLL_TIMEOUT = 100ms`). In practice
-the waker arrives within milliseconds of `PeerUp`, so the first
-`with_peer` call always has it cached.
+shared latest-value slot is passed at spawn; the worker replaces it
+after every successful connection, before emitting `PeerUp`. This
+includes reconnects, so `with_peer` and `fan_out` never keep waking a
+socket generation that has already been discarded. Until the first
+waker is installed, commands sent via `cmd_tx` are still processed on
+the next `poll()` return (at most `WORKER_POLL_TIMEOUT = 100ms`).
 
 The 100 ms value is a deliberate choice: mock-adapter tests use a
 no-op `MockWaker`, so the worker actually sleeps the full timeout on
@@ -383,6 +382,9 @@ All items verified:
   on Up/Failed/empty pools, `with_peer` on Up/unknown peer,
   `poll_events(ZERO)` is non-blocking, `remove_peer` Disconnect
   event, peer_count tracking, nodedown-reason mapping.
+- [x] Each peer `Rpc` receives the adapter's handshake-negotiated
+  `DFLAG_SPAWN` capability, and reconnect replaces the prior
+  connection's waker.
 
 Benchmarks and the ADR 0030 "idle-CPU" and "with_peer latency" targets
 are tracked as deferred; see `docs/stewardship/performance-bar.md`.

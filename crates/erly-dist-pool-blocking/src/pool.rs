@@ -8,24 +8,20 @@
 //! ## Waker bootstrap
 //!
 //! The adapter (and its waker) are created inside the worker thread. The
-//! coordinator needs the waker to send wake signals. Solution: the worker sends
-//! its waker back via a one-shot `Sender<A::Waker>` passed at spawn time. The
-//! coordinator stores a `Receiver<A::Waker>` in `PeerHandle`; the first call
-//! to `with_peer` or `fan_out` on an Up peer calls `waker_rx.try_recv()` to
-//! materialise the waker and caches it. Until the waker is cached,
-//! `cmd_tx.send(cmd)` alone suffices: the worker drains commands after every
-//! `poll()` return, so a command sent without a concurrent wake is picked up at
-//! the next poll timeout (at most `WORKER_POLL_TIMEOUT`). In practice the waker
-//! arrives almost immediately after `PeerUp`, so the first `with_peer` call
-//! always has it cached.
+//! coordinator needs the waker to send wake signals. A shared latest-value
+//! slot bridges that ownership boundary: every successful connect replaces
+//! the slot before `PeerUp` is emitted, including reconnects. Until the first
+//! waker is installed, `cmd_tx.send(cmd)` alone suffices: the worker drains
+//! commands after every `poll()` return, so a command is picked up at the next
+//! poll timeout (at most `WORKER_POLL_TIMEOUT`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
-use erly_erldist::{Adapter, AdapterWaker, DistEvent, NodeDownReason};
+use erly_erldist::{Adapter, AdapterWaker, DFlag, DistEvent, NodeDownReason};
 use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::NodeName;
 use rand::{Rng as _, SeedableRng as _};
@@ -122,31 +118,61 @@ enum WorkerEvent {
 // Per-peer handle held by the coordinator
 // ---------------------------------------------------------------------------
 
+struct WakerSlot<W> {
+    current: Arc<Mutex<Option<W>>>,
+}
+
+impl<W> Clone for WakerSlot<W> {
+    fn clone(&self) -> Self {
+        Self {
+            current: Arc::clone(&self.current),
+        }
+    }
+}
+
+impl<W> WakerSlot<W> {
+    fn new() -> Self {
+        Self {
+            current: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn replace(&self, waker: W) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(waker);
+    }
+}
+
+impl<W: AdapterWaker + Clone> WakerSlot<W> {
+    fn wake(&self) {
+        let waker = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
 struct PeerHandle<A: Adapter + Send + 'static> {
     cmd_tx: Sender<PeerCmd<A>>,
     worker: Option<JoinHandle<()>>,
-    /// Lazily populated: None until the worker sends it via `waker_rx`.
-    waker: Option<A::Waker>,
-    /// One-shot channel carrying the waker from the worker after first connect.
-    waker_rx: Receiver<A::Waker>,
+    /// Latest adapter waker, replaced atomically after every successful
+    /// connection so reconnection never leaves the coordinator with a stale
+    /// socket's wake handle.
+    waker: WakerSlot<A::Waker>,
     snapshot: PeerSnapshot,
 }
 
 impl<A: Adapter + Send + 'static> PeerHandle<A> {
-    /// Fetch the waker if not yet cached. Once fetched, caches it permanently.
-    fn get_waker(&mut self) -> Option<&A::Waker> {
-        if self.waker.is_none() {
-            self.waker = self.waker_rx.try_recv().ok();
-        }
-        self.waker.as_ref()
-    }
-
-    fn wake(&mut self) {
-        // Materialise the waker if available; if not, the worker will drain
-        // the cmd on the next poll() return (at most WORKER_POLL_TIMEOUT).
-        if let Some(w) = self.get_waker() {
-            w.wake();
-        }
+    fn wake(&self) {
+        // Before the first connection installs a waker, the worker will drain
+        // the command on the next poll return (at most WORKER_POLL_TIMEOUT).
+        self.waker.wake();
     }
 }
 
@@ -181,7 +207,7 @@ fn do_connect<A>(
     local_caller: &LocalCaller,
     cmd_rx: &Receiver<PeerCmd<A>>,
     event_tx: &Sender<WorkerEvent>,
-    waker_tx: &Sender<A::Waker>,
+    waker: &WakerSlot<A::Waker>,
     config: &PoolConfig,
     attempt: u32,
     is_reconnect: bool,
@@ -236,18 +262,10 @@ where
                 return new_state;
             }
 
-            // Connected! Send the waker to the coordinator.
-            //
-            // Use try_send (non-blocking): on a fast reconnect the
-            // coordinator may not have consumed the previous waker yet
-            // (waker_rx is drained lazily on the first with_peer / fan_out
-            // call). If the channel is full, the new waker is silently
-            // dropped; the coordinator keeps the stale waker or none at all.
-            // Both are safe: waker.wake() is best-effort and the worker
-            // drains commands after every WORKER_POLL_TIMEOUT regardless,
-            // so command latency is bounded even without a functioning waker.
-            let waker = adapter.waker();
-            let _ = waker_tx.try_send(waker);
+            // Publish the current connection's waker. Reconnection replaces
+            // the prior handle before PeerUp is emitted, so coordinator wake
+            // calls always target the live adapter generation.
+            waker.replace(adapter.waker());
 
             let now = Instant::now();
             let _ = event_tx.send(WorkerEvent::PeerUp {
@@ -264,7 +282,8 @@ where
             );
 
             // Enter the poll/dispatch loop.
-            let mut rpc = Rpc::new(local_caller.clone(), false);
+            let spawn_negotiated = adapter.negotiated_flags().contains(DFlag::Spawn);
+            let mut rpc = Rpc::new(local_caller.clone(), spawn_negotiated);
             poll_loop(
                 node,
                 &mut adapter,
@@ -626,7 +645,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     fn spawn_peer_worker(&mut self, node: NodeName) {
         let (cmd_tx, cmd_rx) = bounded::<PeerCmd<A>>(64);
-        let (waker_tx, waker_rx) = bounded::<A::Waker>(1);
+        let waker = WakerSlot::new();
+        let worker_waker = waker.clone();
 
         let connector = Arc::clone(&self.connector);
         let liveness_probe = self.liveness_probe.clone();
@@ -661,7 +681,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                                     &local_caller,
                                     &cmd_rx,
                                     &event_tx,
-                                    &waker_tx,
+                                    &worker_waker,
                                     &config,
                                     1,
                                     false,
@@ -696,7 +716,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                                     &local_caller,
                                     &cmd_rx,
                                     &event_tx,
-                                    &waker_tx,
+                                    &worker_waker,
                                     &config,
                                     attempt,
                                     true,
@@ -754,8 +774,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             PeerHandle {
                 cmd_tx,
                 worker: Some(worker),
-                waker: None,
-                waker_rx,
+                waker,
                 snapshot,
             },
         );
@@ -1255,6 +1274,21 @@ fn classify_adapter_error<E: std::error::Error + Send + Sync + 'static>(e: E) ->
 mod tests {
     use super::*;
 
+    #[derive(Clone)]
+    struct RecordingWaker {
+        generation: u8,
+        wakes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AdapterWaker for RecordingWaker {
+        fn wake(&self) {
+            self.wakes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(self.generation);
+        }
+    }
+
     #[derive(Debug)]
     struct TestError(&'static str);
 
@@ -1307,6 +1341,30 @@ mod tests {
             classify_adapter_error(TestError("connection is already closed")),
             PeerDownReason::Closed
         ));
+    }
+
+    #[test]
+    fn waker_slot_replaces_stale_connection_generation() {
+        let wakes = Arc::new(Mutex::new(Vec::new()));
+        let slot = WakerSlot::new();
+        slot.replace(RecordingWaker {
+            generation: 1,
+            wakes: Arc::clone(&wakes),
+        });
+        slot.wake();
+        slot.replace(RecordingWaker {
+            generation: 2,
+            wakes: Arc::clone(&wakes),
+        });
+        slot.wake();
+
+        assert_eq!(
+            *wakes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![1, 2],
+            "a reconnect must replace the old adapter generation's waker"
+        );
     }
 
     #[test]

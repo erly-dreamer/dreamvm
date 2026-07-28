@@ -234,7 +234,8 @@ drop.
 - `Pool::shutdown().await` graceful drain (peers, then
   coordinators).
 - `poll_events` (drain with timeout) and `subscribe_events`
-  (broadcast stream).
+  (broadcast stream). An idle `poll_events` parks on the async
+  receiver; it does not spin-yield while waiting.
 - Cancellation-state-safety on every async public API.
 - Cheaply-cloneable `Pool` via internal `Arc`.
 - `tokio-console` integration behind the `console` feature.
@@ -347,6 +348,8 @@ awaits the supervisor's join handle.
   `PeerUp` for a fresh peer.
 - [x] `poll_events()` test: `PeerUp` is observable on
   connect under both layouts.
+- [x] Auto-generated RPC replies drain in fair 64-message batches
+  without stranding a remainder until unrelated I/O arrives.
 - [x] Sibling parity (shared types): `PoolConfig`,
   `PoolEvent`, `PeerDownReason`, `PoolError`, `ReconnectPolicy`
   all come from `erly-dist-pool-types`; no fork.

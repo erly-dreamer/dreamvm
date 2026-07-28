@@ -145,6 +145,10 @@ impl Adapter for PeerConn {
         }
     }
 
+    fn negotiated_flags(&self) -> DFlags {
+        PeerConn::negotiated_flags(self)
+    }
+
     fn send(&mut self, msg: DistMessage) -> Result<(), PeerConnError> {
         match self {
             Self::Plain(c) => c.send(msg).map_err(PeerConnError::Plain),

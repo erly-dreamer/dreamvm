@@ -2422,19 +2422,24 @@ impl Node {
         peer: &NodeName,
         spawn_negotiated: bool,
     ) -> Result<(Rpc, NodePeerHandle, Pid, Mailbox, PeerInfo), NodeError> {
-        let (pid, mailbox, peer_info) = {
+        let (pid, mailbox, peer_info, negotiated_flags) = {
             let mut core = self.core.borrow_mut();
-            let peer_info = match core.peer_registry.get_mut(peer) {
-                Some(entry) => entry.connection.peer().clone(),
+            let (peer_info, negotiated_flags) = match core.peer_registry.get_mut(peer) {
+                Some(entry) => (entry.connection.peer().clone(), entry.dflags),
                 None => return Err(NodeError::PeerNotConnected { node: peer.clone() }),
             };
             let (pid, mailbox) = core.allocate_client_pid();
-            (pid, mailbox, peer_info)
+            (pid, mailbox, peer_info, negotiated_flags)
         };
         let local = LocalCaller::try_from_raw(self.name.clone(), self.creation)
             .expect("Node creation is non-zero by construction");
         let rpc = Rpc::with_self_pid(local, spawn_negotiated, pid.clone());
-        let handle = NodePeerHandle::new(Rc::clone(&self.core), peer.clone(), pid.clone());
+        let handle = NodePeerHandle::new(
+            Rc::clone(&self.core),
+            peer.clone(),
+            pid.clone(),
+            negotiated_flags,
+        );
         Ok((rpc, handle, pid, mailbox, peer_info))
     }
 

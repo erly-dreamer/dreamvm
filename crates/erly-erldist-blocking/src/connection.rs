@@ -285,4 +285,8 @@ impl Adapter for DistConnection {
             tx: Arc::clone(&self.wakeup_tx),
         }
     }
+
+    fn negotiated_flags(&self) -> DFlags {
+        DistConnection::negotiated_flags(self)
+    }
 }

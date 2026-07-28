@@ -24,7 +24,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use rand::{Rng as _, SeedableRng as _};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 
 use crate::actor::{ActorRequest, PeerActor, make_with_peer_request};
 use crate::coordinator::{CoordinatorId, run_coordinator};
@@ -304,7 +304,7 @@ impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
 /// event channel.
 pub struct Pool<A: AsyncAdapter + Send + 'static> {
     inner: Arc<Mutex<Inner<A>>>,
-    events_rx: Arc<Mutex<mpsc::Receiver<PoolEvent>>>,
+    events_rx: Arc<AsyncMutex<mpsc::Receiver<PoolEvent>>>,
     /// Sentinel `Arc` cloned only on `Pool::clone` (never cloned by any
     /// other code path). `Pool::drop` checks `Arc::strong_count` to know
     /// whether it is the last `Pool` clone, which is the trigger to abort
@@ -417,7 +417,7 @@ where
 
         Self {
             inner: inner_arc,
-            events_rx: Arc::new(Mutex::new(events_rx)),
+            events_rx: Arc::new(AsyncMutex::new(events_rx)),
             handle: Arc::new(()),
         }
     }
@@ -787,6 +787,7 @@ where
     /// Drain lifecycle events, waiting up to `timeout` for the first event if
     /// none are immediately available.
     pub async fn poll_events(&self, timeout: Duration) -> Vec<PoolEvent> {
+        let started = Instant::now();
         let mut events = Vec::new();
 
         // Prepend EventsDropped marker if any were lost.
@@ -801,46 +802,34 @@ where
             }
         }
 
-        // Non-blocking drain.
-        {
-            let mut rx = self.events_rx.lock().unwrap();
-            while let Ok(ev) = rx.try_recv() {
-                events.push(ev);
-            }
+        // The async receiver mutex lets an empty drain park on `recv`
+        // without holding a blocking mutex or repeatedly rescheduling the
+        // task. Concurrent pollers intentionally serialize: this is one
+        // work-queue receiver, while broadcast subscribers use
+        // `subscribe_events`.
+        let mut rx = match self.events_rx.try_lock() {
+            Ok(rx) => rx,
+            Err(_) => match tokio::time::timeout(timeout, self.events_rx.lock()).await {
+                Ok(rx) => rx,
+                Err(_) => return events,
+            },
+        };
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
         }
 
         if !events.is_empty() {
             return events;
         }
 
-        // Wait for first event.
-        //
-        // Poll with periodic yields. Each iteration: lock, try_recv, drop lock,
-        // yield. The lock is always released before .await so clippy's
-        // await-holding-lock lint is not triggered.
-        let maybe_ev = {
-            let events_rx = Arc::clone(&self.events_rx);
-            tokio::time::timeout(timeout, async move {
-                loop {
-                    // Try once with the lock held (no .await here).
-                    let maybe = {
-                        let mut rx = events_rx.lock().unwrap();
-                        rx.try_recv().ok()
-                    }; // MutexGuard dropped here, before any .await.
-                    if let Some(ev) = maybe {
-                        return ev;
-                    }
-                    // Yield to allow the pool's background tasks to enqueue.
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-        };
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return events;
+        }
 
-        if let Ok(ev) = maybe_ev {
+        if let Ok(Some(ev)) = tokio::time::timeout(remaining, rx.recv()).await {
             events.push(ev);
             // Drain any additional events that arrived while we were waiting.
-            let mut rx = self.events_rx.lock().unwrap();
             while let Ok(ev) = rx.try_recv() {
                 events.push(ev);
             }

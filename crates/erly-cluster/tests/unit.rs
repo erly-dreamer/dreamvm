@@ -2212,6 +2212,10 @@ mod session_companion_tests {
                 erly_otp_harness::mock::MockWaker
             }
 
+            fn negotiated_flags(&self) -> erly_erldist::DFlags {
+                erly_erldist::DFlags::default()
+            }
+
             fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
                 if let Some(alias) = extract_alias(&msg) {
                     self.pending_alias = Some(alias);

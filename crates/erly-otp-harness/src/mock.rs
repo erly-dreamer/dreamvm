@@ -29,7 +29,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use erly_erldist::{AdapterWaker, DistEvent, DistMessage, NodeDownReason, PeerInfo};
+use erly_erldist::{AdapterWaker, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo};
 use erly_erldist_blocking::Adapter;
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc};
@@ -91,6 +91,7 @@ impl std::error::Error for MockError {}
 pub struct MockAdapter {
     sent: Arc<Mutex<Vec<DistMessage>>>,
     mode: Mode,
+    negotiated_flags: DFlags,
 }
 
 /// Behaviour modes for [`MockAdapter`].
@@ -198,6 +199,14 @@ enum Mode {
 }
 
 impl MockAdapter {
+    /// Override the distribution capabilities reported by this mock.
+    ///
+    /// The default is [`DFlags::default`], matching a modern OTP peer.
+    pub fn with_negotiated_flags(mut self, flags: DFlags) -> Self {
+        self.negotiated_flags = flags;
+        self
+    }
+
     /// Build a `MockAdapter` and return a shared handle to the
     /// recorded-sends vector.
     ///
@@ -213,6 +222,7 @@ impl MockAdapter {
                 pending_alias: None,
                 replies: VecDeque::from(replies),
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -234,6 +244,7 @@ impl MockAdapter {
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Failing,
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -259,6 +270,7 @@ impl MockAdapter {
             mode: Mode::DroppingAfterSend {
                 closed_emitted: false,
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -295,6 +307,7 @@ impl MockAdapter {
                 closed_emitted: false,
                 reason,
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -312,6 +325,7 @@ impl MockAdapter {
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Ticking,
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -401,6 +415,7 @@ impl MockAdapter {
             mode: Mode::InboundCall {
                 pending: Some(Box::new(message)),
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent, from_pid, tag_term)
     }
@@ -424,6 +439,7 @@ impl MockAdapter {
                 replies: VecDeque::from(replies),
                 closed_emitted: false,
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -460,6 +476,7 @@ impl MockAdapter {
                 per_send_polls,
                 pending_polls: 0,
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -498,6 +515,7 @@ impl MockAdapter {
             mode: Mode::Fanout {
                 pending: Some(pairs),
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -540,6 +558,7 @@ impl MockAdapter {
             mode: Mode::WithExit {
                 pending: Some((from, to, reason)),
             },
+            negotiated_flags: DFlags::default(),
         };
         (adapter, sent)
     }
@@ -565,6 +584,10 @@ impl Adapter for MockAdapter {
 
     fn waker(&self) -> MockWaker {
         MockWaker
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.negotiated_flags
     }
 
     fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {

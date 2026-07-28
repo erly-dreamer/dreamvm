@@ -725,6 +725,10 @@ impl Adapter for PollErrAfter {
         self.inner.waker()
     }
 
+    fn negotiated_flags(&self) -> erly_erldist::DFlags {
+        self.inner.negotiated_flags()
+    }
+
     fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
         self.inner.send(msg)
     }

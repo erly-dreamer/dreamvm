@@ -512,4 +512,8 @@ impl Adapter for TlsDistConnection {
     fn waker(&self) -> PipeWaker {
         PipeWaker::from_tx(Arc::clone(&self.wakeup_tx))
     }
+
+    fn negotiated_flags(&self) -> DFlags {
+        TlsDistConnection::negotiated_flags(self)
+    }
 }

@@ -523,6 +523,10 @@ the feature no longer toggles them in or out of the dep graph.
 pub struct MockAdapter { /* private; internal Mode enum */ }
 
 impl MockAdapter {
+    /// Override the handshake capabilities returned by
+    /// `Adapter::negotiated_flags`. Defaults to `DFlags::default()`.
+    pub fn with_negotiated_flags(self, flags: DFlags) -> Self;
+
     /// Reply-driven mode: each `poll` pops one reply from the
     /// queue and delivers it as an `AliasSend` carrying the
     /// captured outgoing alias.

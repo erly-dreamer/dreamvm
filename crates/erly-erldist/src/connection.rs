@@ -2585,6 +2585,13 @@ pub trait Adapter {
     /// Cheap to call repeatedly; the returned waker is `Clone`. The caller
     /// may hold multiple clones and call `wake()` from any thread.
     fn waker(&self) -> Self::Waker;
+
+    /// The capability flags negotiated for this connection at handshake time.
+    ///
+    /// Drivers use this protocol fact to enable only capabilities agreed with
+    /// the peer. In particular, [`DFlag::Spawn`] gates the `erpc`
+    /// (`spawn_request`) family.
+    fn negotiated_flags(&self) -> DFlags;
 }
 
 /// Encode a `u64` as the canonical ETF integer term.
