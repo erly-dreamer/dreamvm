@@ -52,7 +52,6 @@ pub(crate) struct PeerSender {
     pub(crate) task_abort: Option<tokio::task::AbortHandle>,
     /// Negotiated capability flags. Retained for Mode B/C when we need to
     /// inspect dflags for conditional protocol message encoding.
-    #[allow(dead_code)]
     pub(crate) dflags: DFlags,
     pub(crate) direction: PeerDirection,
 }
@@ -663,6 +662,36 @@ impl NodeCore {
         }
     }
 
+    /// Send a normal message to a pid using the envelope negotiated with the
+    /// peer. OTP replaces `DOP_SEND` with `DOP_SEND_SENDER` when
+    /// `DFLAG_SEND_SENDER` is set (`dist.c::erts_dsig_send_msg`).
+    fn send_pid_to_peer(
+        &mut self,
+        peer: &NodeName,
+        to: Pid,
+        message: Term,
+    ) -> Result<(), NodeError> {
+        let send_sender = self
+            .peer_senders
+            .get(peer)
+            .is_some_and(|entry| entry.dflags.contains(DFlag::SendSender));
+        let msg = if send_sender {
+            DistMessage::SendSender {
+                from: self.process_registry.peek_or_synthetic_pid(&self.name),
+                to,
+                message,
+                trace_token: None,
+            }
+        } else {
+            DistMessage::Send {
+                to,
+                message,
+                trace_token: None,
+            }
+        };
+        self.send_to_peer_tx(peer, msg)
+    }
+
     /// Route a `send` by `SendTarget`.
     ///
     /// Used by [`crate::substrate_impl::NodeSubstrateGuard`] and the public
@@ -684,13 +713,8 @@ impl NodeCore {
             }
             SendTarget::RemotePid(pid) => {
                 if let Some(node) = pid_node_name(&pid) {
-                    let msg = erly_erldist::DistMessage::Send {
-                        to: pid,
-                        message,
-                        trace_token: None,
-                    };
                     // Silently drop if peer gone.
-                    let _ = self.send_to_peer_tx(&node, msg);
+                    let _ = self.send_pid_to_peer(&node, pid, message);
                 }
                 Ok(())
             }
@@ -935,13 +959,8 @@ impl NodeCore {
         match &envelope.tag {
             crate::gen_call::GenCallTag::Mref(mref) => {
                 let reply_msg = Term::Tuple(vec![Term::Reference(mref.clone()), reply]);
-                let msg = DistMessage::Send {
-                    to: envelope.from_pid.clone(),
-                    message: reply_msg,
-                    trace_token: None,
-                };
                 // Fire-and-forget if peer gone.
-                let _ = self.send_to_peer_tx(&from_node, msg);
+                let _ = self.send_pid_to_peer(&from_node, envelope.from_pid.clone(), reply_msg);
             }
             crate::gen_call::GenCallTag::Alias(alias_ref) => {
                 let alias_atom = crate::gen_call::alias_atom();
@@ -1801,6 +1820,101 @@ mod tests {
         assert!(core.is_peer_current(&peer, 2));
         assert_eq!(core.peer_count(), 1);
         assert_eq!(core.peer_senders[&peer].direction, PeerDirection::Inbound);
+    }
+
+    #[test]
+    fn pid_send_and_gen_call_reply_use_send_sender_when_negotiated() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(sender.dflags.contains(DFlag::SendSender));
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let remote_pid = Pid::new(peer_atom.clone(), 7, 0, 1);
+        let payload = Term::Atom(Atom::known("hello"));
+        core.send(SendTarget::RemotePid(remote_pid.clone()), payload.clone())
+            .expect("send");
+
+        let expected_from = Pid::new(Atom::known("local@127.0.0.1"), 0, 0, 1);
+        match rx.try_recv().expect("pid send queued") {
+            DistMessage::SendSender {
+                from, to, message, ..
+            } => {
+                assert_eq!(from, expected_from);
+                assert_eq!(to, remote_pid);
+                assert_eq!(message, payload);
+            }
+            other => panic!("expected SendSender, got {other:?}"),
+        }
+
+        let mref = Ref::new(peer_atom, 1, &[1, 0, 0]).expect("valid ref");
+        let envelope = crate::gen_call::GenCallEnvelope {
+            from_pid: remote_pid.clone(),
+            tag: crate::gen_call::GenCallTag::Mref(mref.clone()),
+            request: Term::Atom(Atom::known("status")),
+        };
+        let reply = Term::Atom(Atom::known("ok"));
+        core.reply_gen_call(&envelope, reply.clone())
+            .expect("reply");
+
+        match rx.try_recv().expect("gen call reply queued") {
+            DistMessage::SendSender {
+                from, to, message, ..
+            } => {
+                assert_eq!(from, expected_from);
+                assert_eq!(to, remote_pid);
+                assert_eq!(message, Term::Tuple(vec![Term::Reference(mref), reply]));
+            }
+            other => panic!("expected SendSender, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pid_send_and_gen_call_reply_use_legacy_send_without_flag() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (mut sender, mut rx) = sender(1, PeerDirection::Inbound);
+        sender.dflags = sender.dflags.clear(DFlag::SendSender);
+        assert!(matches!(
+            core.register_peer(peer, sender),
+            RegisterPeer::Inserted
+        ));
+
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let remote_pid = Pid::new(peer_atom.clone(), 7, 0, 1);
+        let payload = Term::Atom(Atom::known("hello"));
+        core.send(SendTarget::RemotePid(remote_pid.clone()), payload.clone())
+            .expect("send");
+
+        match rx.try_recv().expect("pid send queued") {
+            DistMessage::Send { to, message, .. } => {
+                assert_eq!(to, remote_pid);
+                assert_eq!(message, payload);
+            }
+            other => panic!("expected legacy Send, got {other:?}"),
+        }
+
+        let mref = Ref::new(peer_atom, 1, &[1, 0, 0]).expect("valid ref");
+        let envelope = crate::gen_call::GenCallEnvelope {
+            from_pid: remote_pid.clone(),
+            tag: crate::gen_call::GenCallTag::Mref(mref.clone()),
+            request: Term::Atom(Atom::known("status")),
+        };
+        let reply = Term::Atom(Atom::known("ok"));
+        core.reply_gen_call(&envelope, reply.clone())
+            .expect("reply");
+
+        match rx.try_recv().expect("gen call reply queued") {
+            DistMessage::Send { to, message, .. } => {
+                assert_eq!(to, remote_pid);
+                assert_eq!(message, Term::Tuple(vec![Term::Reference(mref), reply]));
+            }
+            other => panic!("expected legacy Send, got {other:?}"),
+        }
     }
 
     #[test]

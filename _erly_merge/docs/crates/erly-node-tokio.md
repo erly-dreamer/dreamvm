@@ -52,9 +52,12 @@ loop.
 - `Node::spawn_local_named(name, opts)` -- allocate pid + subscribe +
   register name atomically.
 - `Node::send(target, msg)` -- fire-and-forget send to local pid,
-  local name, remote pid, or remote registered name.
+  local name, remote pid, or remote registered name. Remote-pid
+  sends use `DOP_SEND_SENDER` when the peer negotiated
+  `DFLAG_SEND_SENDER`, and fall back to legacy `DOP_SEND` otherwise.
 - `Node::reply_gen_call(envelope, reply)` -- reply to a decoded
-  `'$gen_call'` message.
+  `'$gen_call'` message. Legacy mref replies follow the same
+  `DFLAG_SEND_SENDER` envelope selection as ordinary pid sends.
 - Structured inbound decode: `'$gen_call'` and `{system, ...}` messages
   addressed to a subscribed local pid are decoded at the dist boundary into
   `MailboxEvent::GenCall { envelope }` / `MailboxEvent::SysCall { from_pid,
