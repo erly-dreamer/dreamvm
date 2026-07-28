@@ -193,8 +193,9 @@ pub struct ModuleRepr {
     pub type_chunk_version: Option<u32>,
     /// Literal table from `LitT`; empty when the module has no literals.
     pub literals: Vec<Term>,
-    /// Source line table from the `Line` chunk; `None` when absent
-    /// (e.g. compiled with `+slim`).
+    /// Source line table from the `Line` chunk; `None` when absent (for
+    /// example, compiled with `+slim`) or when the chunk uses an unknown
+    /// version that OTP accepts without line information.
     pub line_table: Option<LineTable>,
     /// Module attributes from the `Attr` chunk; `None` when stripped.
     pub attributes: Option<Term>,
@@ -458,6 +459,30 @@ mod tests {
         out
     }
 
+    /// Locate one chunk's payload inside a real IFF BEAM fixture.
+    fn find_chunk_payload(bytes: &[u8], wanted: &[u8; 4]) -> (usize, usize) {
+        let mut pos = 12usize;
+        while pos + 8 <= bytes.len() {
+            let id = &bytes[pos..pos + 4];
+            let size = u32::from_be_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize;
+            let payload = pos + 8;
+            if id == wanted {
+                return (payload, size);
+            }
+            let pad = (4 - size % 4) % 4;
+            pos += 8 + size + pad;
+        }
+        panic!(
+            "{} chunk not found in BEAM bytes",
+            String::from_utf8_lossy(wanted)
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Real-fixture tests
     // -----------------------------------------------------------------------
@@ -685,6 +710,41 @@ mod tests {
             module.compile_info.is_some(),
             "factorial carries a CInf chunk; compile_info must be Some"
         );
+    }
+
+    #[test]
+    fn unknown_line_version_loads_without_line_information_like_otp() {
+        let source = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let mut future = source.to_vec();
+        let (line, size) = find_chunk_payload(source, b"Line");
+        assert!(size >= 20, "real fixture must carry a complete Line header");
+        future[line..line + 4].copy_from_slice(&1u32.to_be_bytes());
+
+        let module = parse_beam(&future)
+            .expect("OTP accepts unknown Line versions and discards their information");
+        assert_eq!(module.name.as_str(), "factorial");
+        assert!(!module.functions.is_empty());
+        assert!(
+            module.line_table.is_none(),
+            "an unknown layout must not be decoded as version 0"
+        );
+    }
+
+    #[test]
+    fn malformed_version_zero_line_table_remains_an_error() {
+        let source = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let mut malformed = source.to_vec();
+        let (line, size) = find_chunk_payload(source, b"Line");
+        assert!(size >= 20, "real fixture must carry a complete Line header");
+        // Version stays zero, but the declared line-item count cannot fit in
+        // the existing payload. Unlike an unknown version, OTP parses this
+        // known layout and rejects the malformed structure.
+        malformed[line + 12..line + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        assert!(matches!(
+            parse_beam(&malformed),
+            Err(LoaderError::BeamFormat(_))
+        ));
     }
 
     #[test]

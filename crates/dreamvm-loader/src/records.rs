@@ -181,6 +181,9 @@ impl<'a> Cursor<'a> {
         b: u8,
         allow_extended_length: bool,
     ) -> Result<u64, RecordChunkError> {
+        // Callers have already consumed `b`; retain its byte position so any
+        // error in the following magnitude names the complete operand.
+        let operand_offset = self.pos.saturating_sub(1);
         if b & 0x08 == 0 {
             // 4-bit value in the high nibble.
             return Ok((b >> 4) as u64);
@@ -214,7 +217,7 @@ impl<'a> Cursor<'a> {
         let value_bytes = self.take(byte_len)?;
         let significant = value_bytes.iter().skip_while(|&&byte| byte == 0);
         if significant.clone().count() > std::mem::size_of::<u64>() {
-            return Err(RecordChunkError::IntegerOutOfRange(self.pos));
+            return Err(RecordChunkError::IntegerOutOfRange(operand_offset));
         }
         let mut acc: u64 = 0;
         for &byte in significant {
@@ -691,6 +694,26 @@ mod tests {
         };
         assert_eq!(value.sign, erly_etf::Sign::Positive);
         assert_eq!(value.digits, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn out_of_range_unsigned_integer_reports_its_operand_offset() {
+        // u-tag, extended length 9, followed by a nine-byte nonzero
+        // magnitude. The cursor has consumed the entire magnitude when it
+        // discovers that it cannot fit in u64, but the diagnostic must still
+        // identify the operand's first byte.
+        let bytes = [0xf8, 0x00, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        let mut cursor = Cursor {
+            bytes: &bytes,
+            pos: 0,
+            atoms: &[],
+            literals: &[],
+        };
+
+        assert!(matches!(
+            cursor.decode_operand(),
+            Err(RecordChunkError::IntegerOutOfRange(0))
+        ));
     }
 
     #[test]

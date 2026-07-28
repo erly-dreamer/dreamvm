@@ -91,6 +91,13 @@ cannot request an allocation based solely on an untrusted header value.
 Malformed bytes are returned as typed errors. The loader does not try to
 salvage a partially decoded module.
 
+Line-table handling follows OTP's version boundary. A well-formed version-0
+`Line` chunk is decoded, a malformed version-0 chunk is rejected, and an
+unknown nonzero version is accepted while its line information is discarded.
+Native-record compact-integer diagnostics identify the first byte of the
+failing operand even when the decoder consumed its complete magnitude before
+discovering the range error.
+
 ## Boundaries
 
 This crate owns BEAM-to-`ModuleRepr` decoding and the format-derived
@@ -127,8 +134,10 @@ the bytes in their runtime and call `parse_beam`, as
 The crate tests real modules from `dreamvm-test-fixtures` for module identity,
 tables, function bodies, optional metadata, exact raw SHA-256, MD5 stability,
 installed-generation metadata including compiler-emitted `on_load`, and OTP 29
-native records. A valid ignored-chunk variant proves that two inputs may share
-OTP module MD5 while retaining different raw identities. Its
+native records. Real-fixture mutations prove that an unknown `Line` version
+loads without line data while a malformed version-0 table is rejected. A valid
+ignored-chunk variant proves that two inputs may share OTP module MD5 while
+retaining different raw identities. Its
 committed differential oracle projects module names, exports, and
 function metadata from pinned OTP's `beam_disasm:file/1`, then compares each
 field with `ModuleRepr`. `cargo xtask gen-loader-oracle` is the authoritative
