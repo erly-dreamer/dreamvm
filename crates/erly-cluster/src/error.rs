@@ -218,6 +218,17 @@ impl std::error::Error for ClusterError {
 /// diagnostics without including full term dumps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyParseError {
+    /// The remote call returned `{badrpc, Reason}`.
+    ///
+    /// This is a valid RPC failure envelope, not a malformed reply. The
+    /// reason is summarized to keep parse errors small while preserving the
+    /// call context and failure classification.
+    BadRpc {
+        /// Human-readable description of the call that failed.
+        context: &'static str,
+        /// A lightweight description of the remote failure reason.
+        reason: TermDescription,
+    },
     /// The reply had a shape we did not expect (wrong arity, wrong
     /// atom key, missing field, etc.).
     UnexpectedShape {
@@ -265,6 +276,9 @@ pub enum ReplyParseError {
 impl fmt::Display for ReplyParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BadRpc { context, reason } => {
+                write!(f, "remote {context} returned {{badrpc, {reason}}}")
+            }
             Self::UnexpectedShape { context, got } => {
                 write!(f, "unexpected reply shape in {context}: got {got}")
             }
@@ -290,7 +304,7 @@ impl std::error::Error for ReplyParseError {
             Self::BadNodeName { source, .. } => Some(source),
             Self::NetKernel(e) => Some(e),
             Self::Global(e) => Some(e),
-            Self::UnexpectedShape { .. } | Self::RemoteError { .. } => None,
+            Self::BadRpc { .. } | Self::UnexpectedShape { .. } | Self::RemoteError { .. } => None,
         }
     }
 }

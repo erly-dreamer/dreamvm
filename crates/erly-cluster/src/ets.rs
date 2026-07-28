@@ -537,6 +537,9 @@ fn is_undefined(t: &Term) -> bool {
 }
 
 fn parse_fixed(t: Term) -> Result<Option<bool>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "ets:info/2 fixed") {
+        return Err(err);
+    }
     if is_undefined(&t) {
         return Ok(None);
     }
@@ -544,6 +547,9 @@ fn parse_fixed(t: Term) -> Result<Option<bool>, ReplyParseError> {
 }
 
 fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "ets:info/2 safe_fixed_monotonic_time") {
+        return Err(err);
+    }
     if is_undefined(&t) {
         return Ok(None);
     }
@@ -608,6 +614,9 @@ pub fn first_keys(
 }
 
 fn parse_first_keys(t: Term) -> Result<Vec<Term>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "erly_companion:ets_first_keys/2") {
+        return Err(err);
+    }
     // Expected reply: `{ok, Keys}` where Keys is a proper list (or nil).
     match t {
         Term::Tuple(ref elems) if elems.len() == 2 => {

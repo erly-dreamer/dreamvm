@@ -660,6 +660,9 @@ pub enum SessionError<E> {
 }
 
 pub enum ReplyParseError {
+    /// A valid `{badrpc, Reason}` RPC failure envelope. The reason is
+    /// summarized so parser errors remain small.
+    BadRpc { context: &'static str, reason: TermDescription },
     UnexpectedShape { context: &'static str, got: TermDescription },
     BadNodeName {
         context: &'static str,

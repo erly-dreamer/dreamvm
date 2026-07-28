@@ -127,9 +127,9 @@ fn reply_parse_error_from_code(err: CodeError) -> ReplyParseError {
     }
 
     match err {
-        CodeError::BadRpc { call, reason } => ReplyParseError::UnexpectedShape {
+        CodeError::BadRpc { call, reason } => ReplyParseError::BadRpc {
             context: call,
-            got: crate::error::describe_term(&reason),
+            reason: crate::error::describe_term(&reason),
         },
         CodeError::UnexpectedReply { call, got } => ReplyParseError::UnexpectedShape {
             context: call,

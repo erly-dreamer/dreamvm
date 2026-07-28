@@ -38,7 +38,7 @@ use erly_symbols::{Atom, Pid, Port};
 use crate::{
     ReplyParser,
     error::{ClusterError, ReplyParseError},
-    parsers::{expect_atom, expect_bool, expect_list, expect_pid},
+    parsers::{badrpc_error, expect_atom, expect_bool, expect_list, expect_pid},
 };
 
 use erly_erldist::DistMessage;
@@ -196,6 +196,9 @@ pub fn list(
 }
 
 fn parse_pid_list(t: Term) -> Result<Vec<Pid>, ReplyParseError> {
+    if let Some(err) = badrpc_error(&t, "erlang:processes/0") {
+        return Err(err);
+    }
     let items = expect_list(&t, "processes reply")?;
     let mut pids = Vec::with_capacity(items.len());
     for item in items {
@@ -239,6 +242,9 @@ pub fn registered(
 }
 
 fn parse_registered(t: Term) -> Result<Vec<RegisteredEntry>, ReplyParseError> {
+    if let Some(err) = badrpc_error(&t, "erlang:registered/0") {
+        return Err(err);
+    }
     let items = expect_list(&t, "registered reply")?;
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
@@ -270,6 +276,9 @@ pub fn whereis(
 }
 
 fn parse_whereis(t: Term) -> Result<Option<WhereisTarget>, ReplyParseError> {
+    if let Some(err) = badrpc_error(&t, "erlang:whereis/1") {
+        return Err(err);
+    }
     match &t {
         Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
         Term::Pid(p) => Ok(Some(WhereisTarget::Pid(p.clone()))),
@@ -293,7 +302,12 @@ pub fn is_alive(
         tail: Box::new(Term::Nil),
     };
     let (id, msg) = rpc.call(erlang, is_process_alive, args);
-    let parser = ReplyParser::new(|t| expect_bool(&t, "is_process_alive reply"));
+    let parser = ReplyParser::new(|t| {
+        if let Some(err) = badrpc_error(&t, "erlang:is_process_alive/1") {
+            return Err(err);
+        }
+        expect_bool(&t, "is_process_alive reply")
+    });
     Ok((id, msg, parser))
 }
 
@@ -323,9 +337,9 @@ fn reply_parse_error_from_process_info(err: ProcessInfoError) -> ReplyParseError
     }
 
     match err {
-        ProcessInfoError::BadRpc { call, reason } => ReplyParseError::UnexpectedShape {
+        ProcessInfoError::BadRpc { call, reason } => ReplyParseError::BadRpc {
             context: call,
-            got: crate::error::describe_term(&reason),
+            reason: crate::error::describe_term(&reason),
         },
         ProcessInfoError::UnexpectedReply { call, term } => ReplyParseError::UnexpectedShape {
             context: call,

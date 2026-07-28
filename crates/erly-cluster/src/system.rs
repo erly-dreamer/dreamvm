@@ -193,6 +193,9 @@ pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>)
 }
 
 fn parse_node(t: Term) -> Result<Atom, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "erlang:node/0") {
+        return Err(err);
+    }
     match &t {
         Term::Atom(a) => Ok(a.clone()),
         other => Err(ReplyParseError::UnexpectedShape {
@@ -243,6 +246,9 @@ pub fn nodes_connected(
 }
 
 fn parse_nodes(t: Term) -> Result<Vec<NodeName>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "erlang:nodes/0,1") {
+        return Err(err);
+    }
     let items = expect_list(&t, "nodes reply")?;
     let mut nodes = Vec::with_capacity(items.len());
     for item in items {
@@ -325,9 +331,9 @@ fn reply_parse_error_from_system_info(
     }
 
     match err {
-        SystemInfoError::BadRpc { call, reason } => ReplyParseError::UnexpectedShape {
+        SystemInfoError::BadRpc { call, reason } => ReplyParseError::BadRpc {
             context: call,
-            got: crate::error::describe_term(&reason),
+            reason: crate::error::describe_term(&reason),
         },
         SystemInfoError::UnexpectedReply { call, term } => ReplyParseError::UnexpectedShape {
             context: call,

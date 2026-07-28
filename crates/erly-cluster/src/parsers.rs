@@ -190,6 +190,14 @@ pub(crate) fn is_badrpc(t: &Term) -> Option<&Term> {
     erly_rpc::is_badrpc(t)
 }
 
+/// Classify a `{badrpc, Reason}` reply without treating it as malformed.
+pub(crate) fn badrpc_error(t: &Term, context: &'static str) -> Option<ReplyParseError> {
+    is_badrpc(t).map(|reason| ReplyParseError::BadRpc {
+        context,
+        reason: describe_term(reason),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // NodeName parser
 // ---------------------------------------------------------------------------

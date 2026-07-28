@@ -94,6 +94,23 @@ fn tuple4(a: Term, b: Term, c: Term, d: Term) -> Term {
     Term::Tuple(vec![a, b, c, d])
 }
 
+fn badrpc(reason: &str) -> Term {
+    tuple2(
+        Term::Atom(Atom::known("badrpc")),
+        Term::Atom(Atom::known(reason)),
+    )
+}
+
+fn assert_badrpc(err: ReplyParseError, context: &'static str, reason: &str) {
+    assert_eq!(
+        err,
+        ReplyParseError::BadRpc {
+            context,
+            reason: TermDescription::Atom(reason.to_owned()),
+        }
+    );
+}
+
 fn charlist(s: &str) -> Term {
     make_list(
         s.as_bytes()
@@ -136,6 +153,18 @@ fn reply_parse_error_unexpected_shape_displays() {
     let s = format!("{err}");
     assert!(s.contains("test context"), "display: {s}");
     assert!(s.contains("foo"), "display: {s}");
+}
+
+#[test]
+fn reply_parse_error_badrpc_displays() {
+    let err = ReplyParseError::BadRpc {
+        context: "erlang:processes/0",
+        reason: TermDescription::Atom("nodedown".to_owned()),
+    };
+    let display = err.to_string();
+    assert!(display.contains("erlang:processes/0"), "display: {display}");
+    assert!(display.contains("badrpc"), "display: {display}");
+    assert!(display.contains("nodedown"), "display: {display}");
 }
 
 #[test]
@@ -187,6 +216,39 @@ fn process_list_rejects_non_list() {
     assert!(
         matches!(err, ReplyParseError::UnexpectedShape { .. }),
         "expected UnexpectedShape, got {err:?}"
+    );
+}
+
+#[test]
+fn process_local_parsers_classify_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = erly_cluster::process::list(&mut rpc).expect("list");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:processes/0",
+        "nodedown",
+    );
+
+    let (_, _, parser) = erly_cluster::process::registered(&mut rpc).expect("registered");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:registered/0",
+        "nodedown",
+    );
+
+    let (_, _, parser) =
+        erly_cluster::process::whereis(&mut rpc, Atom::known("init")).expect("whereis");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:whereis/1",
+        "nodedown",
+    );
+
+    let (_, _, parser) = erly_cluster::process::is_alive(&mut rpc, test_pid()).expect("is_alive");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:is_process_alive/1",
+        "nodedown",
     );
 }
 
@@ -438,6 +500,19 @@ fn process_info_bad_status_atom_returns_unexpected_shape() {
     );
 }
 
+#[test]
+fn process_info_classifies_codec_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        erly_cluster::process::info(&mut rpc, test_pid(), ProcessInfoKeys::default_set())
+            .expect("info");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:process_info",
+        "nodedown",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // process::whereis
 // ---------------------------------------------------------------------------
@@ -627,6 +702,17 @@ fn which_applications_rejects_wrong_tuple_arity() {
     let reply = make_list(vec![bad_entry]);
     let err = parser.parse(reply).expect_err("wrong arity should fail");
     assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
+}
+
+#[test]
+fn which_applications_classifies_codec_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = erly_cluster::app::which_applications(&mut rpc).expect("which_apps");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "application:which_applications",
+        "nodedown",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,6 +1390,25 @@ fn ets_fixation_malformed_holder_errors() {
     ));
 }
 
+#[test]
+fn ets_fixation_parsers_classify_badrpc() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(Atom::known("t"));
+    let (_, _, parser) = erly_cluster::ets::fixed(&mut rpc, table.clone()).expect("fixed");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "ets:info/2 fixed",
+        "nodedown",
+    );
+
+    let (_, _, parser) = erly_cluster::ets::fixation(&mut rpc, table).expect("fixation");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "ets:info/2 safe_fixed_monotonic_time",
+        "nodedown",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // code::all_loaded / code::module_status_all
 // ---------------------------------------------------------------------------
@@ -1332,6 +1437,17 @@ fn code_all_loaded_parses_modules() {
     );
     assert_eq!(result[1].module.as_str(), "erlang");
     assert_eq!(result[1].source, ModuleSource::Preloaded);
+}
+
+#[test]
+fn code_all_loaded_classifies_codec_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = erly_cluster::code::all_loaded(&mut rpc).expect("all_loaded");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "code:all_loaded",
+        "nodedown",
+    );
 }
 
 #[test]
@@ -1385,6 +1501,18 @@ fn system_info_parses_integer_value() {
     // the signed `Integer` variant is reserved for `Creation` /
     // `StartTime`.
     assert_eq!(result, SystemInfoValue::UnsignedInteger(42));
+}
+
+#[test]
+fn system_info_classifies_codec_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = erly_cluster::system::system_info(&mut rpc, SystemInfoKey::ProcessCount)
+        .expect("system_info");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:system_info",
+        "nodedown",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1645,6 +1773,24 @@ fn nodes_rejects_invalid_node_name() {
     ));
 }
 
+#[test]
+fn system_node_parsers_classify_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = erly_cluster::system::node(&mut rpc).expect("node");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:node/0",
+        "nodedown",
+    );
+
+    let (_, _, parser) = erly_cluster::system::nodes(&mut rpc).expect("nodes");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erlang:nodes/0,1",
+        "nodedown",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // system::nodes_filtered
 // ---------------------------------------------------------------------------
@@ -1831,6 +1977,18 @@ fn ets_first_keys_parser_malformed_shape() {
             }
         ),
         "got: {err:?}"
+    );
+}
+
+#[test]
+fn ets_first_keys_parser_classifies_badrpc() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(Atom::known("tab"));
+    let (_, _, parser) = erly_cluster::ets::first_keys(&mut rpc, table, 2).expect("first_keys");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "erly_companion:ets_first_keys/2",
+        "nodedown",
     );
 }
 
