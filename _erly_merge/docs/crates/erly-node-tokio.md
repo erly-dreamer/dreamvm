@@ -421,7 +421,8 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   registry enforces the one-name-per-pid invariant at registration.
   Direct pid monitors are also reverse-indexed by target, so process
   exit visits only monitors that can fire rather than scanning the
-  full registry.
+  full registry. Monitors are reverse-indexed by source pid as well,
+  so terminating a watcher visits only monitors that process created.
   Outbound peer tasks check a per-connection atomic liveness flag
   before writing; they do not reacquire this mutex for every message.
 - **Warm path -- per-peer task.** Each peer drive task parks in

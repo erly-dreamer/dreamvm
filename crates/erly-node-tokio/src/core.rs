@@ -129,6 +129,11 @@ pub(crate) struct NodeCore {
     /// Process exit is a hot lifecycle path; indexing refs by target avoids
     /// scanning every unrelated monitor before firing `DOWN`.
     pid_targeted_by_pid: HashMap<Pid, Vec<Ref>>,
+    /// Reverse index for monitors created by each source pid.
+    ///
+    /// Terminating a local process drops only that process's outbound
+    /// monitors rather than scanning the full registry.
+    monitors_by_source_pid: HashMap<Pid, Vec<Ref>>,
     /// Target node for named-remote monitors (`MonitorTarget::Name` entries
     /// established via [`NodeCore::monitor_named`] for the outbound
     /// `erlang:monitor(process, {Name, Node})` form). Keyed by the monitor
@@ -188,6 +193,7 @@ impl NodeCore {
             events_notify,
             monitor_registry: HashMap::new(),
             pid_targeted_by_pid: HashMap::new(),
+            monitors_by_source_pid: HashMap::new(),
             named_target_node: HashMap::new(),
             name_targeted_by_pid: HashMap::new(),
             pending_spawn_requests: HashMap::new(),
@@ -420,6 +426,10 @@ impl NodeCore {
     }
 
     fn record_monitor(&mut self, ref_: Ref, entry: MonitorEntry) {
+        self.monitors_by_source_pid
+            .entry(entry.from.clone())
+            .or_default()
+            .push(ref_.clone());
         if let MonitorTarget::Pid(target) = &entry.target {
             self.pid_targeted_by_pid
                 .entry(target.clone())
@@ -431,6 +441,15 @@ impl NodeCore {
 
     fn remove_monitor(&mut self, ref_: &Ref) -> Option<MonitorEntry> {
         let entry = self.monitor_registry.remove(ref_)?;
+        let remove_source = if let Some(refs) = self.monitors_by_source_pid.get_mut(&entry.from) {
+            refs.retain(|candidate| candidate != ref_);
+            refs.is_empty()
+        } else {
+            false
+        };
+        if remove_source {
+            self.monitors_by_source_pid.remove(&entry.from);
+        }
         if let MonitorTarget::Pid(target) = &entry.target {
             let remove_bucket = if let Some(refs) = self.pid_targeted_by_pid.get_mut(target) {
                 refs.retain(|candidate| candidate != ref_);
@@ -468,6 +487,11 @@ impl NodeCore {
     /// Test seam: number of pids in the direct-monitor target index.
     pub(crate) fn pid_targeted_by_pid_len(&self) -> usize {
         self.pid_targeted_by_pid.len()
+    }
+
+    /// Test seam: number of source pids in the outbound-monitor index.
+    pub(crate) fn monitor_source_pid_len(&self) -> usize {
+        self.monitors_by_source_pid.len()
     }
 
     /// Test seam: number of distinct pids tracked by the link registry
@@ -1414,12 +1438,11 @@ impl NodeCore {
         self.propagate_links_on_death(pid, normal.clone());
         self.fire_monitor_down_for_pid(pid, normal);
         // Drop all outbound monitors this pid created.
-        let outbound: Vec<Ref> = self
-            .monitor_registry
-            .iter()
-            .filter(|(_, e)| &e.from == pid)
-            .map(|(r, _)| r.clone())
-            .collect();
+        let outbound = self
+            .monitors_by_source_pid
+            .get(pid)
+            .cloned()
+            .unwrap_or_default();
         for ref_ in outbound {
             let _ = self.demonitor(pid.clone(), ref_);
         }

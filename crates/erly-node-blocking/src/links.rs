@@ -101,6 +101,8 @@ pub(crate) struct MonitorRegistry {
     monitors: HashMap<Ref, MonitorEntry>,
     /// Reverse index: target_pid -> Vec<Ref> for efficient cleanup on disconnect.
     by_target_pid: HashMap<Pid, Vec<Ref>>,
+    /// Reverse index: source_pid -> Vec<Ref> for process teardown.
+    by_source_pid: HashMap<Pid, Vec<Ref>>,
     /// Target node for named-remote monitors (`MonitorTarget::Name` entries that
     /// target a registered name on a specific peer node). Populated by
     /// `add_named_on_node`; keyed by the monitor ref.
@@ -116,12 +118,17 @@ impl MonitorRegistry {
         Self {
             monitors: HashMap::new(),
             by_target_pid: HashMap::new(),
+            by_source_pid: HashMap::new(),
             named_target_node: HashMap::new(),
         }
     }
 
     /// Record a monitor from `from` watching `target` identified by `ref_`.
     pub(crate) fn add(&mut self, ref_: Ref, from: Pid, target: MonitorTarget) {
+        self.by_source_pid
+            .entry(from.clone())
+            .or_default()
+            .push(ref_.clone());
         if let MonitorTarget::Pid(ref pid) = target {
             self.by_target_pid
                 .entry(pid.clone())
@@ -145,6 +152,10 @@ impl MonitorRegistry {
         name: erly_symbols::Atom,
         target_node: NodeName,
     ) {
+        self.by_source_pid
+            .entry(from.clone())
+            .or_default()
+            .push(ref_.clone());
         self.named_target_node.insert(ref_.clone(), target_node);
         self.monitors.insert(
             ref_,
@@ -177,6 +188,10 @@ impl MonitorRegistry {
         name: erly_symbols::Atom,
         resolved: Pid,
     ) {
+        self.by_source_pid
+            .entry(from.clone())
+            .or_default()
+            .push(ref_.clone());
         self.by_target_pid
             .entry(resolved)
             .or_default()
@@ -194,6 +209,12 @@ impl MonitorRegistry {
     pub(crate) fn remove(&mut self, ref_: &Ref) -> Option<MonitorEntry> {
         self.named_target_node.remove(ref_);
         let entry = self.monitors.remove(ref_)?;
+        if let Some(refs) = self.by_source_pid.get_mut(&entry.from) {
+            refs.retain(|candidate| candidate != ref_);
+            if refs.is_empty() {
+                self.by_source_pid.remove(&entry.from);
+            }
+        }
         match entry.target {
             // Pid target: indexed by the target pid -- O(1) bucket lookup.
             MonitorTarget::Pid(ref pid) => {
@@ -241,7 +262,7 @@ impl MonitorRegistry {
         if self.by_target_pid.contains_key(pid) {
             return true;
         }
-        self.monitors.values().any(|e| &e.from == pid)
+        self.by_source_pid.contains_key(pid)
     }
 
     /// All monitor references currently tracked.
@@ -251,11 +272,7 @@ impl MonitorRegistry {
 
     /// All refs for monitors whose `from` pid is `pid` (outbound monitors).
     pub(crate) fn refs_for_source_pid(&self, pid: &Pid) -> Vec<Ref> {
-        self.monitors
-            .iter()
-            .filter(|(_, e)| &e.from == pid)
-            .map(|(r, _)| r.clone())
-            .collect()
+        self.by_source_pid.get(pid).cloned().unwrap_or_default()
     }
 
     /// All `from` pids that have a monitor targeting `pid`.
@@ -268,5 +285,53 @@ impl MonitorRegistry {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_symbols::Atom;
+
+    fn pid(id: u32) -> Pid {
+        Pid::new(Atom::known("n@h"), id, 0, 1)
+    }
+
+    fn reference(id: u32) -> Ref {
+        Ref::new(Atom::known("n@h"), 1, &[id]).expect("valid test ref")
+    }
+
+    #[test]
+    fn source_index_tracks_all_monitor_forms_and_removal() {
+        let source = pid(1);
+        let target = pid(2);
+        let direct_ref = reference(1);
+        let named_ref = reference(2);
+        let mut registry = MonitorRegistry::new();
+
+        registry.add(
+            direct_ref.clone(),
+            source.clone(),
+            MonitorTarget::Pid(target),
+        );
+        registry.add_named_on_node(
+            named_ref.clone(),
+            source.clone(),
+            Atom::known("server"),
+            NodeName::parse("remote@host").expect("valid node"),
+        );
+        assert_eq!(
+            registry.refs_for_source_pid(&source),
+            vec![direct_ref.clone(), named_ref.clone()]
+        );
+
+        registry.remove(&direct_ref);
+        assert_eq!(
+            registry.refs_for_source_pid(&source),
+            vec![named_ref.clone()]
+        );
+        registry.remove(&named_ref);
+        assert!(registry.refs_for_source_pid(&source).is_empty());
+        assert!(!registry.has_pid(&source));
     }
 }

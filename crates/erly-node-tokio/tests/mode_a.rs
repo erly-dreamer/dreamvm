@@ -535,13 +535,15 @@ async fn direct_pid_monitor_index_tracks_demonitor_and_exit() {
         .await
         .expect("direct monitor succeeds");
     assert_eq!(node._test_pid_targeted_by_pid_len().await, 1);
+    assert_eq!(node._test_monitor_source_pid_len().await, 1);
 
     node.demonitor(watcher.clone(), first)
         .await
         .expect("direct demonitor succeeds");
     assert_eq!(node._test_pid_targeted_by_pid_len().await, 0);
+    assert_eq!(node._test_monitor_source_pid_len().await, 0);
 
-    node.monitor(watcher, MonitorTarget::Pid(target.clone()))
+    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
         .await
         .expect("second direct monitor succeeds");
     assert_eq!(node._test_pid_targeted_by_pid_len().await, 1);
@@ -550,6 +552,22 @@ async fn direct_pid_monitor_index_tracks_demonitor_and_exit() {
         .await
         .expect("target exit succeeds");
     assert_eq!(node._test_pid_targeted_by_pid_len().await, 0);
+    assert_eq!(node._test_monitor_registry_len().await, 0);
+    assert_eq!(node._test_monitor_source_pid_len().await, 0);
+
+    let (second_target, _second_target_mailbox) = node.spawn_local(opts()).await;
+    let (third_target, _third_target_mailbox) = node.spawn_local(opts()).await;
+    node.monitor(watcher.clone(), MonitorTarget::Pid(second_target.clone()))
+        .await
+        .expect("monitor second target");
+    node.monitor(watcher.clone(), MonitorTarget::Pid(third_target))
+        .await
+        .expect("monitor third target");
+    assert_eq!(node._test_monitor_source_pid_len().await, 1);
+    assert_eq!(node._test_monitor_registry_len().await, 2);
+
+    node.terminate_local(&watcher).await;
+    assert_eq!(node._test_monitor_source_pid_len().await, 0);
     assert_eq!(node._test_monitor_registry_len().await, 0);
 }
 

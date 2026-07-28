@@ -2320,6 +2320,9 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   canonical atom rather than parsing and interning the node name for
   each message. Named-process teardown uses the registry's reverse
   index and is O(1); the registry enforces one name per pid.
+  Monitor refs are reverse-indexed by source pid, so terminating a
+  watcher visits only monitors that process created rather than
+  scanning the full registry.
   `process_info(Pid, registered_name)` uses the same O(1) reverse
   lookup rather than sorting the complete name table. Backpressure
   release checks temporarily take ownership of their paused-pid
