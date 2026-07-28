@@ -240,15 +240,6 @@ where
                 let error_str = e.to_string();
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
-                // Emit PeerDown with the typed LivenessProbeFailed reason,
-                // preserving the source chain per the resilience discipline.
-                let _ = event_tx.send(WorkerEvent::PeerDown {
-                    node: node.clone(),
-                    reason: PeerDownReason::LivenessProbeFailed {
-                        source: Arc::new(e),
-                    },
-                    at: now,
-                });
                 let _ = event_tx.send(WorkerEvent::ReconnectFailed {
                     node: node.clone(),
                     attempt,

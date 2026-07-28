@@ -555,17 +555,13 @@ fn peer_count_tracks_adds_and_removes() {
 }
 
 // ---------------------------------------------------------------------------
-// NodeDownReason mapping (unit: no thread needed)
+// Liveness probe failure
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// LivenessProbeFailed emission
-// ---------------------------------------------------------------------------
-
-/// A liveness probe that returns `Err(ConnectError)` causes
-/// `PeerDown { LivenessProbeFailed { source } }` with the typed source.
+/// A liveness probe runs before `PeerUp`, so its failure is a failed
+/// connection attempt rather than a down transition.
 #[test]
-fn liveness_probe_failure_emits_peer_down_typed() {
+fn liveness_probe_failure_does_not_emit_peer_down() {
     let local = mock_local_caller();
     let config = PoolConfig {
         reconnect: ReconnectPolicy::None,
@@ -582,27 +578,11 @@ fn liveness_probe_failure_emits_peer_down_typed() {
     let n = node("probe_fail@127.0.0.1");
     pool.add_peer(n.clone());
 
-    // Wait until we see PeerDown.
-    let events = wait_for_event(&mut pool, is_peer_down, BUDGET);
-    let down = events
-        .iter()
-        .find(|e| matches!(e, PoolEvent::PeerDown { .. }))
-        .expect("expected PeerDown from probe failure");
-
-    if let PoolEvent::PeerDown { reason, .. } = down {
-        assert!(
-            matches!(reason, PeerDownReason::LivenessProbeFailed { .. }),
-            "expected LivenessProbeFailed; got {reason:?}"
-        );
-        // The source must be the typed ConnectError; confirm it formats
-        // correctly (downcast is not needed to verify it flows through).
-        if let PeerDownReason::LivenessProbeFailed { source } = reason {
-            assert!(
-                source.to_string().contains("probe refused"),
-                "expected source to contain 'probe refused'; got {source}"
-            );
-        }
-    }
+    let events = wait_for_event(&mut pool, is_gave_up, BUDGET);
+    assert!(events.iter().any(is_reconnect_failed), "got {events:?}");
+    assert!(events.iter().any(is_gave_up), "got {events:?}");
+    assert!(!events.iter().any(is_peer_up), "got {events:?}");
+    assert!(!events.iter().any(is_peer_down), "got {events:?}");
 }
 
 // ---------------------------------------------------------------------------

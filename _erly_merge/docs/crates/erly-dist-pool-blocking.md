@@ -82,9 +82,6 @@ pub enum PoolEvent {
 pub enum PeerDownReason {
     PeerNotResponding,
     Closed,
-    LivenessProbeFailed {
-        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
-    },
     AdapterError {
         source: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
@@ -197,6 +194,10 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 }
 ```
 
+The liveness probe runs before the pool publishes `PeerUp`. A probe failure
+therefore follows the failed-connection path (`ReconnectFailed`, then retry or
+`ReconnectGaveUp`); it does not emit `PeerDown` for a peer that was never up.
+
 ### Reconnect math
 
 `ExponentialBackoff` computes the delay before attempt `n`
@@ -230,7 +231,6 @@ internally. Default `None` uses `rand::rng()`.
 - `SendNetTickFailed`  -> `PeerDownReason::SendNetTickFailed`
 
 Plus pool-specific variants:
-- `LivenessProbeFailed { source }` from the liveness probe path.
 - `AdapterError { source }` from any other adapter-side error.
 - `Disconnect` from `remove_peer` on an Up peer.
 - `Panicked(payload)` from a caught worker panic (worker thread

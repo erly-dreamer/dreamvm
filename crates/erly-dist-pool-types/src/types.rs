@@ -246,23 +246,6 @@ pub enum PeerDownReason {
     /// `connection_closed`-vs-`shutdown` split to make at the erly layer; a
     /// single `Closed` reason covers it.
     Closed,
-    /// A periodic liveness probe failed on a peer that had gone silent.
-    ///
-    /// This is an erly-level reason, not an OTP `nodedown_reason` mapping:
-    /// the liveness probe is the pool's own caller-supplied health check,
-    /// layered above the distribution protocol. OTP has no `nodedown_reason`
-    /// counterpart. A missed `net_ticktime` surfaces as
-    /// `PeerNotResponding`, whereas this reason is raised by an explicit
-    /// probe the pool ran against a peer that had gone quiet.
-    ///
-    /// `source` carries the typed probe error so callers can downcast to
-    /// the concrete error type rather than parsing a string. The source
-    /// chain is preserved through the `Arc<dyn Error>`. `Arc` permits
-    /// `Clone` on the outer event type.
-    LivenessProbeFailed {
-        /// The typed error returned by the probe closure.
-        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
-    },
     /// An adapter-level error broke the connection.
     ///
     /// `source` carries the typed adapter error so callers can downcast
@@ -329,7 +312,6 @@ impl fmt::Display for PeerDownReason {
         match self {
             Self::PeerNotResponding => write!(f, "peer not responding (net_ticktime exceeded)"),
             Self::Closed => write!(f, "peer closed the connection"),
-            Self::LivenessProbeFailed { source } => write!(f, "liveness probe failed: {source}"),
             Self::AdapterError { source } => write!(f, "adapter error: {source}"),
             Self::SendNetTickFailed { source } => {
                 write!(f, "failed to send keepalive tick to peer: {source}")
