@@ -664,8 +664,11 @@ impl Scheduler {
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table: &dreamvm_bif_erlang::BifTable = &self.env.bifs.bif_table;
         let load_result = {
-            let path_guard = self.env.code_path.read().unwrap();
+            // Preserve the environment-wide order: code_server -> code_path
+            // -> modules. Sibling schedulers may load or inspect code
+            // concurrently, so reversing the first two can deadlock.
             let mut server_guard = self.env.code_server.lock().unwrap();
+            let path_guard = self.env.code_path.read().unwrap();
             let result = server_guard.ensure_loaded(
                 &erl_atom,
                 &path_guard,
