@@ -235,8 +235,10 @@ work are independent programs whose status is owned by their own plans.
   - [x] Extend the same-source stock/DREAM corpus with DirtyCpu construction,
     owned decode/return, and DirtyIo borrowed decode. R3 adds a separate
     same-source custom-destructor lifecycle result. Resource binaries are now
-    covered by their own same-source result; local ETF payload recovery remains
-    outside this slice.
+    covered by their own same-source result. Portable ETF weak-resource
+    recovery is covered in ordinary safe/trusted, dirty CPU/I/O, destructor,
+    and process-down callback contexts, with expired-byte and replacement-
+    generation rejection.
 - [x] Certify the safe high-level `Atom` contract for normal and dirty calls:
   codecs, exact built-ins, `Send + Sync`, one-way Term equality, truthiness,
   expression-complete `atoms!`, and exact-VM admission are shipped. Upstream

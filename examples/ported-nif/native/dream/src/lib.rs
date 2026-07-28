@@ -419,7 +419,7 @@ fn whereis_pid(env: &mut dyn EnvOps, name_or_pid: Term) -> Result<Option<Pid>, E
         // Rustler first recognizes any pid term and then unwraps LocalPid
         // decoding. Preserve its surprising remote-pid nif_panicked edge.
         ReprView::Pid(pid) => env
-            .canonical_local_pid(pid.inner())
+            .canonical_local_pid(pid)
             .map(Some)
             .ok_or_else(|| Exception::error(Term::atom(atom("nif_panicked")))),
         ReprView::Atom(name) => {
@@ -438,7 +438,7 @@ fn whereis_pid(env: &mut dyn EnvOps, name_or_pid: Term) -> Result<Option<Pid>, E
 fn dirty_whereis_pid(env: &mut dyn EnvOps, name_or_pid: Term) -> Result<Option<Pid>, Exception> {
     match name_or_pid.view() {
         ReprView::Pid(pid) => env
-            .canonical_local_pid(pid.inner())
+            .canonical_local_pid(pid)
             .map(Some)
             .ok_or_else(|| Exception::error(Term::atom(atom("nif_panicked")))),
         ReprView::Atom(name) => {
@@ -514,7 +514,7 @@ fn counter_resource(term: &Term) -> Result<&DreamCounterResource, Exception> {
 }
 
 fn make_counter_resource(env: &mut dyn EnvOps, value: i64) -> Term {
-    let reference = TermRef::new(env.make_ref());
+    let reference = env.make_ref();
     let resource = Arc::new(DreamCounterResource {
         _reference: reference.clone(),
         value: AtomicI64::new(value),

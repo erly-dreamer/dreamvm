@@ -471,24 +471,16 @@ proof, not a forced mapping):
   environments are fresh, process-independent, and limited to exact-VM
   atom/ref/ETF, liveness/name lookup, and no-sender local delivery.
   VM-local `LOCAL_EXT` and weak resource recovery after ordinary reference ETF
-  remain itemized separately. Exact-generation dirty resource construction and
-  codecs are shipped. `Term::in_env` and `Reference::in_env` expose Rustler's
+  are shipped. Same-source evidence covers safe and trusted ordinary decode,
+  dirty CPU and I/O decode, destructor and process-down callback environments,
+  expired bytes, and rejection by a replacement resource generation.
+  Exact-generation dirty resource construction and codecs are shipped.
+  `Term::in_env` and `Reference::in_env` expose Rustler's
   lifetime-generic source shape and check the same callback arena. A genuinely
   independent destination is unreachable without the permanently declined
   handleless environment family, so it is a terminal boundary rather than
   unfinished work. Raw Env construction and C arguments are likewise permanent
   boundaries, not unfinished verbs.
-- Local ETF recovery of an encoded resource reference. The safe high-level
-  resource profile is shipped: registration, normal/dirty construction and
-  codecs, safe resource binaries, exact generation checks, scheduler-owned
-  destruction, and process monitoring/down. The checked stateful-resource port
-  composes mutation, retained-binary decoding, monitor/down, demonitor, and
-  final destruction in one stock-Rustler/DREAM same-source workflow. Ordinary
-  ETF encoding of an opaque resource reference still does not recover its weak
-  VM-local payload association after decode. Resource-binary ETF
-  materialization deliberately loses its owner and is not part of this
-  remaining identity task.
-
 A design gate is an interim state, not a completion classification. At
 completion every public Rustler 0.37.4 item is either supported under the
 same-source differential oracle, supported with a source-verified caveat for

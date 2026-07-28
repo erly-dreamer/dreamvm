@@ -678,35 +678,59 @@ defmodule PortedNif do
   @doc false
   def rustler_resource_generation_probe do
     retained = Native.resource_new(41)
+    retained_external = :erlang.term_to_binary(retained)
     retained_binary = Native.resource_binary(retained)
+
+    live_etf = {
+      Native.resource_etf_read(retained_external),
+      Native.resource_etf_read_trusted(retained_external),
+      Native.resource_etf_round_trip(retained)
+    }
+
     true = :code.delete(Native)
     # `code:purge/1` reports whether it killed a lingering process. There is no
     # such process here, so a successful purge returns false.
     false = :code.purge(Native)
     {:module, Native} = :code.load_file(Native)
     fresh = Native.resource_new(42)
+    fresh_external = :erlang.term_to_binary(fresh)
 
     report =
       {
+        live_etf,
         Native.resource_shape(retained),
         Native.resource_shape(retained_binary),
         capture_error(fn -> Native.resource_read_owned(retained) end),
         capture_error(fn -> Native.resource_read_owned(retained_binary) end),
         capture_error(fn -> Native.dirty_resource_read_owned(retained) end),
+        {
+          capture_error(fn -> Native.resource_etf_read(retained_external) end),
+          capture_error(fn -> Native.resource_etf_read_trusted(retained_external) end)
+        },
         Native.resource_read_owned(fresh),
         Native.dirty_resource_read_borrowed(fresh),
-        Native.dirty_resource_echo(fresh) === fresh
+        Native.dirty_resource_echo(fresh) === fresh,
+        {
+          Native.resource_etf_read(fresh_external),
+          Native.resource_etf_read_trusted(fresh_external),
+          Native.dirty_cpu_resource_etf_read(fresh_external),
+          Native.dirty_io_resource_etf_read(fresh_external),
+          Native.resource_etf_round_trip(fresh)
+        }
       }
 
     {
+      {41, 41, 41},
       {true, true, false},
       {false, false, false},
       {:error, :badarg},
       {:error, :badarg},
       {:error, :badarg},
+      {{:error, :badarg}, {:error, :badarg}},
       42,
       42,
-      true
+      true,
+      {42, 42, 42, 42, 42}
     } =
       report
 
@@ -781,21 +805,25 @@ defmodule PortedNif do
 
     {holder, monitor} =
       spawn_monitor(fn ->
-        Native.resource_destructor_new(receiver)
+        resource = Native.resource_destructor_new(receiver)
+        send(caller, {:resource_destructor_external, :erlang.term_to_binary(resource)})
       end)
 
     try do
-      outcome =
+      {down, message, external} =
         await_resource_destructor(
           holder,
           monitor,
           System.monotonic_time(:millisecond) + 5_000,
           false,
+          nil,
           nil
         )
 
+      outcome = {down, message, Native.destructor_resource_etf_shape(external)}
+
       expected =
-        {true, {:resource_destructor, true, true, true, true, true, true}}
+        {true, {:resource_destructor, true, true, true, true, true, {true, true}}, {true, false}}
 
       ^expected = outcome
       outcome
@@ -804,20 +832,23 @@ defmodule PortedNif do
     end
   end
 
-  defp await_resource_destructor(_holder, _monitor, _deadline, true, message)
-       when not is_nil(message),
-       do: {true, message}
+  defp await_resource_destructor(_holder, _monitor, _deadline, true, message, external)
+       when not is_nil(message) and not is_nil(external),
+       do: {true, message, external}
 
-  defp await_resource_destructor(holder, monitor, deadline, down, message) do
+  defp await_resource_destructor(holder, monitor, deadline, down, message, external) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
       {:DOWN, ^monitor, :process, ^holder, :normal} ->
-        await_resource_destructor(holder, monitor, deadline, true, message)
+        await_resource_destructor(holder, monitor, deadline, true, message, external)
 
       {:resource_destructor_message,
        {:resource_destructor, _, _, _, _, _, _} = destructor_message} ->
-        await_resource_destructor(holder, monitor, deadline, down, destructor_message)
+        await_resource_destructor(holder, monitor, deadline, down, destructor_message, external)
+
+      {:resource_destructor_external, encoded} ->
+        await_resource_destructor(holder, monitor, deadline, down, message, encoded)
     after
       remaining -> raise "Rustler resource destructor did not complete"
     end
@@ -851,8 +882,9 @@ defmodule PortedNif do
 
     down =
       receive do
-        {:watched_buffer_down, reported_pid, matched, value, count, scheduler_thread} ->
-          {reported_pid == target, matched, value, count, scheduler_thread}
+        {:watched_buffer_down, reported_pid, matched, value, count, scheduler_thread,
+         resource_etf_ok} ->
+          {reported_pid == target, matched, value, count, scheduler_thread, resource_etf_ok}
       after
         5_000 -> raise "watched buffer down callback did not complete"
       end
@@ -885,7 +917,7 @@ defmodule PortedNif do
 
     {
       {{15, 0, true}, true, 120, true},
-      {true, true, 15, 1, true},
+      {true, true, 15, 1, true, true},
       {{15, 1, false}, {true, true, false}, {15, 1, false}},
       true,
       {15, 1, true}

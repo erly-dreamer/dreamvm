@@ -101,6 +101,7 @@ impl rustler::Resource for DestructorResource {
             .binary_to_term(b"\x83d\0\x02ok")
             .and_then(|(term, consumed)| Atom::decode(term).ok().map(|atom| (atom, consumed)))
             .is_some_and(|(atom, consumed)| atom == rustler::types::atom::ok() && consumed == 6);
+        let resource_etf_ok = callback_resource_etf_round_trip(env, 301);
         let _ = env.send(
             &self.receiver,
             (
@@ -110,7 +111,7 @@ impl rustler::Resource for DestructorResource {
                 receiver_alive,
                 direct_lookup,
                 name_lookup,
-                etf_ok,
+                (etf_ok, resource_etf_ok),
             ),
         );
     }
@@ -152,6 +153,7 @@ impl rustler::Resource for WatchedBuffer {
         } else {
             self.down_count.load(Ordering::SeqCst)
         };
+        let resource_etf_ok = callback_resource_etf_round_trip(env, 302);
         let _ = env.send(
             &self.receiver,
             (
@@ -161,6 +163,7 @@ impl rustler::Resource for WatchedBuffer {
                 self.value.load(Ordering::SeqCst),
                 down_count,
                 rustler::thread::is_scheduler_thread(),
+                resource_etf_ok,
             ),
         );
     }
@@ -411,21 +414,110 @@ fn watched_buffer_cancel(
 
 #[rustler::nif]
 fn resource_new(value: i64) -> rustler::ResourceArc<CounterResource> {
-    rustler::ResourceArc::new(CounterResource {
-        value: AtomicI64::new(value),
-        prefix: [1, 2],
-        bytes: (0..192).map(|byte| byte as u8).collect(),
-    })
+    rustler::ResourceArc::new(counter_resource(value))
 }
 
-#[rustler::nif]
-fn resource_from(value: i64) -> rustler::ResourceArc<CounterResource> {
+fn counter_resource(value: i64) -> CounterResource {
     CounterResource {
         value: AtomicI64::new(value),
         prefix: [1, 2],
         bytes: (0..192).map(|byte| byte as u8).collect(),
     }
-    .into()
+}
+
+fn callback_resource_etf_round_trip(env: rustler::Env<'_>, value: i64) -> bool {
+    let resource = rustler::ResourceArc::new(counter_resource(value));
+    let external = resource.clone().encode(env).to_binary();
+    decode_counter_resource_etf(env, external.as_slice()).is_ok_and(|decoded| decoded == value)
+}
+
+fn decode_counter_resource_etf(env: rustler::Env<'_>, external: &[u8]) -> rustler::NifResult<i64> {
+    let (term, consumed) = env.binary_to_term(external).ok_or(rustler::Error::BadArg)?;
+    if consumed != external.len() {
+        return Err(rustler::Error::BadArg);
+    }
+    let resource = rustler::ResourceArc::<CounterResource>::decode(term)?;
+    Ok(resource.value.load(Ordering::SeqCst))
+}
+
+fn decode_counter_resource_etf_trusted(
+    env: rustler::Env<'_>,
+    external: &[u8],
+) -> rustler::NifResult<i64> {
+    // The fixture controls these bytes: they came from Term::to_binary or
+    // erlang:term_to_binary in this same probe.
+    let (term, consumed) =
+        unsafe { env.binary_to_term_trusted(external) }.ok_or(rustler::Error::BadArg)?;
+    if consumed != external.len() {
+        return Err(rustler::Error::BadArg);
+    }
+    let resource = rustler::ResourceArc::<CounterResource>::decode(term)?;
+    Ok(resource.value.load(Ordering::SeqCst))
+}
+
+fn decode_destructor_resource_etf(
+    env: rustler::Env<'_>,
+    external: &[u8],
+) -> rustler::NifResult<(bool, bool)> {
+    let (term, consumed) = env.binary_to_term(external).ok_or(rustler::Error::BadArg)?;
+    if consumed != external.len() {
+        return Err(rustler::Error::BadArg);
+    }
+    Ok((
+        term.is_ref(),
+        term.try_get_resource::<DestructorResource>().is_some(),
+    ))
+}
+
+#[rustler::nif]
+fn resource_etf_read(env: rustler::Env<'_>, external: Binary<'_>) -> rustler::NifResult<i64> {
+    decode_counter_resource_etf(env, external.as_slice())
+}
+
+#[rustler::nif]
+fn resource_etf_read_trusted(
+    env: rustler::Env<'_>,
+    external: Binary<'_>,
+) -> rustler::NifResult<i64> {
+    decode_counter_resource_etf_trusted(env, external.as_slice())
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_cpu_resource_etf_read(
+    env: rustler::Env<'_>,
+    external: Binary<'_>,
+) -> rustler::NifResult<i64> {
+    decode_counter_resource_etf(env, external.as_slice())
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_io_resource_etf_read(
+    env: rustler::Env<'_>,
+    external: Binary<'_>,
+) -> rustler::NifResult<i64> {
+    decode_counter_resource_etf(env, external.as_slice())
+}
+
+#[rustler::nif]
+fn resource_etf_round_trip(
+    env: rustler::Env<'_>,
+    resource: rustler::ResourceArc<CounterResource>,
+) -> rustler::NifResult<i64> {
+    let external = resource.encode(env).to_binary();
+    decode_counter_resource_etf(env, external.as_slice())
+}
+
+#[rustler::nif]
+fn destructor_resource_etf_shape(
+    env: rustler::Env<'_>,
+    external: Binary<'_>,
+) -> rustler::NifResult<(bool, bool)> {
+    decode_destructor_resource_etf(env, external.as_slice())
+}
+
+#[rustler::nif]
+fn resource_from(value: i64) -> rustler::ResourceArc<CounterResource> {
+    counter_resource(value).into()
 }
 
 #[rustler::nif]
@@ -486,11 +578,7 @@ fn resource_binary_selector_panic<'a>(
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn dirty_resource_new(value: i64) -> rustler::ResourceArc<CounterResource> {
-    rustler::ResourceArc::new(CounterResource {
-        value: AtomicI64::new(value),
-        prefix: [1, 2],
-        bytes: (0..192).map(|byte| byte as u8).collect(),
-    })
+    rustler::ResourceArc::new(counter_resource(value))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]

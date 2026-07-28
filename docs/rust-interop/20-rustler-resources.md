@@ -379,9 +379,10 @@ VM, but encoding one into another DREAM VM is rejected. They also do not have a
 portable payload representation. Ordinary ETF can carry their reference
 identity, but the in-memory Rust value remains local to the VM that owns it.
 DREAM mints that reference from the exact VM identity domain, so matching node
-text alone never grants same-VM resource authority. Crossing an ETF or
-distribution boundary preserves the reference value but not the opaque Rust
-payload or its local ownership rights.
+text alone never grants same-VM resource authority. A different VM sees only
+the reference value. The originating VM may recover the opaque payload when
+the exact reference returns through ETF or distribution while another local
+owner still keeps the allocation alive.
 
 ## Current limits
 
@@ -433,9 +434,18 @@ Neither encoded bytes nor a textual reference are owners, so neither keeps the
 resource alive. `external_size/1,2` only measures the representation and does
 not publish an association. Recovery covers the direct `term_to_binary` /
 VM-bound `binary_to_term` path, including Rustler's ordinary environment
-codec, and a same-VM `ref_to_list` / `list_to_ref` round trip. An expired or
-foreign textual identity becomes an ordinary reference rather than
-resurrecting or importing the Rust value.
+codec, both dirty scheduler classes, scheduler-owned destructor and `down`
+callback environments, and a same-VM `ref_to_list` / `list_to_ref` round trip.
+An expired or foreign textual identity becomes an ordinary reference rather
+than resurrecting or importing the Rust value.
+
+The module-load environment uses the same exact-VM ETF decoder, but there is
+no valid same-type resource-recovery scenario to expose there: ERTS forbids
+allocating that resource during load, and the initial generation cannot
+already contain one. DREAM therefore tests initialization ETF decoding and
+its VM binding without inventing a provisional resource generation. Resource
+recovery is differentially exercised in the normal, dirty, destructor, and
+`down` contexts where stock Rustler defines it.
 
 Distribution carries only the resource's ordinary reference identity. A
 remote VM cannot access the Rust allocation, but if it returns that reference

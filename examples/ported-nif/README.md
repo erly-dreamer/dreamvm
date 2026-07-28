@@ -122,12 +122,19 @@ generated precedence row discards the pending `f32` badarg and then raises
 runtimes. The lifecycle comparison also retains a resource term across module
 deletion, purge, and a fresh load: the term remains an opaque reference, the
 new exact resource type rejects it with `badarg`, and a newly allocated
-resource works. Its resource-binary probe exposes field, interior, static, and
-empty byte windows from one unchanged `ResourceArc`, then checks ordinary
-binary behavior and retained resource decoding on stock Rustler and DREAM. It
-covers normal and dirty calls, local send/clone, the 64-byte and 512-bit copied
-view thresholds, nested views, final-owner destruction, selector panic,
-`binary:copy`, ETF identity loss, and rejection by a fresh module generation.
+resource works. Before that transition, ordinary safe and trusted ETF
+decoding recover the live exact allocation. After replacement, the new
+generation rejects the old encoding with `badarg`; a fresh encoding recovers
+through ordinary safe and trusted decoding, both dirty scheduler classes, and
+an encode/decode round trip. This proves that weak reference recovery does not
+bypass the exact resource-type generation lease. Its
+resource-binary probe exposes field, interior, static, and empty byte windows
+from one unchanged `ResourceArc`, then checks ordinary binary behavior and
+retained resource decoding on stock Rustler and DREAM. It covers normal and
+dirty calls, local send/clone, the 64-byte and 512-bit copied view thresholds,
+nested views, final-owner destruction, selector panic, `binary:copy`, ETF
+identity loss for binary-backed views, and rejection by a fresh module
+generation.
 Referenced storage sizes are normalized because ERTS reports its internal
 resource allocation while DREAM reports the selected window; both must report
 a nonzero retained owner for a nonempty source.
@@ -135,12 +142,17 @@ One separate lifecycle result releases the final BEAM owner from a short-lived
 process and compares the resulting custom destructor on stock BEAM and DREAM.
 The unchanged callback must run on a scheduler, create a fresh reference,
 decode portable ETF, confirm direct and registered-name liveness for a local
-receiver, and send that receiver a message from its no-caller environment.
+receiver, recover a temporary live resource through ordinary ETF, and send
+that receiver a message from its no-caller environment. The parent retains
+only the original resource's encoded bytes; after the callback and final
+`Drop`, decoding those bytes yields an ordinary reference rather than
+resurrecting the allocation.
 Another lifecycle result uses one stateful watched-buffer resource as an
 application-shaped flow. It updates shared state, retains the allocation only
 through a safe resource binary, decodes that binary in later calls, observes
-one target through `down`, cancels a second monitor, and checks the final
-destructor report. Raw pids, opaque monitor tokens, callback timing, and
+one target through `down`, recovers a temporary live resource through that
+callback's ordinary ETF environment, cancels a second monitor, and checks the
+final destructor report. Raw pids, opaque monitor tokens, callback timing, and
 allocator-specific referenced sizes are projected to stable predicates before
 the stock Rustler and unchanged DREAM-shim results are compared.
 It also checks one real unchanged dependency graph through `rustler_logger`
@@ -167,7 +179,7 @@ The shim path and the hand-written port are different migration choices:
 | Process-query `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; local-pid codecs and caller/liveness reads also work in admitted dirty calls. Clone an Atom before a consuming helper when it is reused; `LocalPid::is_alive` borrows the domain-bearing value so unchanged code can send with it afterward | Route the same behavior through `EnvOps`; reject remote pids before the body |
 | `Env::whereis_pid` | Pass a local pid or registered process-name atom from a normal or admitted dirty call; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
 | `Env::send` + `env::SendError` | From a normal or admitted dirty call, send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM. Dirty query and send authority stay separate, and a call without the send capability rejects before message encoding | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
-| `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, a valid term beyond the former default depth ceilings, malformed input, and compressed rejection. A trusted export staged by the load callback becomes safe-visible only after that successful load commits; visibility does not claim the function is callable. | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |
+| `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, a valid term beyond the former default depth ceilings, malformed input, and compressed rejection. Normal, dirty-CPU, dirty-I/O, destructor, and `down` callback environments also recover an exact live same-VM resource through ordinary ETF. A trusted export staged by the load callback becomes safe-visible only after that successful load commits; visibility does not claim the function is callable. | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, live init timeslice accounting, and fresh reference minting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal- and dirty-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, a handle sent to another local process, and dirty CPU/I/O construction and codecs | The comparison port uses an example-local magic reference with the same opaque shared-state behavior. Its constructor stays a short normal Env-aware BIF to mint the canonical VM-local reference; its owned read, borrowed read, and echo twins use dirty CPU/I/O. The unchanged Rustler source on stock BEAM and through the shim is the dirty-construction proof. New DREAM-native code normally uses `dreamvm_native::resources` |
 | `ResourceArc::make_binary` | Return a field or slice as an ordinary BEAM binary while the binary retains the resource owner. Matching resource decoders accept the retained binary; small derived views, `binary:copy`, and ETF materialization keep the bytes but lose resource identity. DREAM strengthens the safe selector lifetime and omits the unchecked helper | Choose a DREAM-native byte owner whose lifecycle matches the application instead of depending on the Rustler compatibility allocation |
