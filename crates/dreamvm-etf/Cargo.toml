@@ -22,6 +22,9 @@ thiserror          = { workspace = true }
 # criterion companion to scripts/perf-dist-throughput.sh; see
 # docs/design/remaining-perf-rigs.md Section 1.6).
 criterion = { workspace = true }
+# The dist-codec bench pins identity mint/copy/encode allocation counts before
+# Criterion runs, using the same bench-only counting allocator as dreamvm-nif.
+stats_alloc = "0.1"
 
 [[bench]]
 name = "dist_codec"

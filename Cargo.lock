@@ -1825,6 +1825,7 @@ dependencies = [
  "flate2",
  "num-bigint",
  "smallvec",
+ "stats_alloc",
  "thiserror",
 ]
 

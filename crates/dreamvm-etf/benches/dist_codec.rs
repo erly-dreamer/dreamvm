@@ -63,13 +63,91 @@
 
 #![allow(missing_docs)]
 
+use std::alloc::System;
 use std::hint::black_box;
 use std::sync::Arc;
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion};
 use dreamvm_etf::{binary_to_term, term_to_binary};
-use dreamvm_term::{Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Term};
+use dreamvm_term::{
+    Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Term, VmIdentityDomain,
+    VmIdentityRuntimeOwner,
+};
 use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+
+#[global_allocator]
+static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+#[inline(never)]
+fn count_allocs<R>(f: impl FnOnce() -> R) -> (u64, R) {
+    let region = Region::new(GLOBAL);
+    let result = f();
+    let change = region.change();
+    ((change.allocations + change.reallocations) as u64, result)
+}
+
+fn assert_identity_allocations() {
+    let domain = VmIdentityDomain::new();
+    let _owner = VmIdentityRuntimeOwner::new(domain.clone());
+    let pid = domain.mint_pid(7, 2).unwrap();
+    let port = domain.mint_port(11).unwrap();
+    let reference = domain.mint_ref([13, 0, 0]).unwrap();
+    let pid_term = Term::pid(pid.clone());
+    let port_term = Term::port(port.clone());
+    let ref_term = Term::reference(reference.clone());
+
+    // Warm lazy allocator and encoder state before opening measured regions.
+    black_box(domain.mint_pid(1, 0).unwrap());
+    black_box(domain.mint_port(1).unwrap());
+    black_box(domain.mint_ref([1, 0, 0]).unwrap());
+    black_box(pid.clone());
+    black_box(port.clone());
+    black_box(reference.clone());
+    black_box(pid_term.clone());
+    black_box(port_term.clone());
+    black_box(ref_term.clone());
+    black_box(term_to_binary(&pid_term).unwrap());
+    black_box(term_to_binary(&port_term).unwrap());
+    black_box(term_to_binary(&ref_term).unwrap());
+
+    for (label, allocations) in [
+        ("mint_pid", count_allocs(|| domain.mint_pid(2, 0)).0),
+        ("mint_port", count_allocs(|| domain.mint_port(2)).0),
+        ("mint_ref", count_allocs(|| domain.mint_ref([2, 0, 0])).0),
+        ("clone_pid", count_allocs(|| pid.clone()).0),
+        ("clone_port", count_allocs(|| port.clone()).0),
+        ("clone_ref", count_allocs(|| reference.clone()).0),
+    ] {
+        assert_eq!(
+            allocations, 0,
+            "{label} must not add a provenance allocation"
+        );
+    }
+
+    for (label, allocations) in [
+        ("copy_pid_term", count_allocs(|| pid_term.clone()).0),
+        ("copy_port_term", count_allocs(|| port_term.clone()).0),
+        ("copy_ref_term", count_allocs(|| ref_term.clone()).0),
+    ] {
+        assert_eq!(
+            allocations, 1,
+            "{label} must retain the existing one-box allocation posture"
+        );
+    }
+
+    for (label, term, expected) in [
+        ("encode_pid", &pid_term, 3),
+        ("encode_port", &port_term, 3),
+        ("encode_ref", &ref_term, 3),
+    ] {
+        let allocations = count_allocs(|| term_to_binary(term).unwrap()).0;
+        assert_eq!(
+            allocations, expected,
+            "{label} changed its fixed output-buffer allocation posture"
+        );
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Message-shape fixtures (built once, outside the timed region)
@@ -207,5 +285,10 @@ fn bench_dist_codec(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_dist_codec);
-criterion_main!(benches);
+fn main() {
+    assert_identity_allocations();
+
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_dist_codec(&mut criterion);
+    criterion.final_summary();
+}
