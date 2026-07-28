@@ -74,6 +74,7 @@
 //! is fixed at build time through the embedded archives this crate consumes.
 
 pub mod application_bundle;
+mod archive_entry;
 pub mod artifacts;
 pub mod async_loader;
 pub mod boot;
@@ -93,6 +94,7 @@ pub use application_bundle::{
     EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
     MAX_APPLICATION_TOTAL_BYTES, validate_application_archive, validate_application_identity,
 };
+pub use archive_entry::MAX_ARCHIVE_ENTRY_BYTES;
 pub use artifacts::{
     App, AppResourceError, SysConfig, SysConfigError, VmArgs, VmArgsError, parse_app_resource,
     parse_sys_config, parse_vm_args, vm_args_code_dirs,

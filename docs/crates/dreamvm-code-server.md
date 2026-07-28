@@ -156,6 +156,13 @@ opens of unchanged content reuse one file, and replacement content gets a new
 file so existing open handles keep their original bytes. Generated ASCII leaf
 names avoid virtual-path character and length restrictions on Windows.
 
+Every entry inflated from an embedded runtime, primary escript, or `.ez`
+archive is bounded by `MAX_ARCHIVE_ENTRY_BYTES` (128 MiB). DREAM checks both
+the size declared in ZIP metadata and the bytes actually produced by the
+decoder, and uses fallible allocation. Oversized or allocation-failing module
+reads become typed source errors; optional resource reads report a miss. ZIP
+metadata cannot request an unbounded heap allocation.
+
 ADR 0010 is the governing boundary: third-party BEAM code is normally loaded
 from the runtime code path. Repository fixtures remain committed when a test
 needs stable, versioned bytecode.

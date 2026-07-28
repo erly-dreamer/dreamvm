@@ -27,9 +27,10 @@
 //! expose a public type to downstream crates beyond what the code path needs;
 //! all functions are `pub(crate)`.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use crate::archive_entry::read_archive_entry;
 use crate::code_path::{ModuleReadError, ModuleSourceKind};
 
 pub(crate) struct ResolvedArchiveModule {
@@ -67,9 +68,8 @@ pub(crate) fn read_entry_from_bytes(archive_bytes: &[u8], entry_path: &str) -> O
     let cursor = Cursor::new(archive_bytes);
     let mut zip = zip::ZipArchive::new(cursor).ok()?;
     let mut file = zip.by_name(entry_path).ok()?;
-    let mut buf = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let size = file.size();
+    read_archive_entry(&mut file, size).ok()
 }
 
 /// Resolve a module from a direct or virtual `.ez` path without collapsing
@@ -175,9 +175,9 @@ fn read_entry_typed(
             ));
         }
     };
-    let mut bytes = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut bytes).map_err(|error| {
-        ModuleReadError::io(
+    let size = file.size();
+    let bytes = read_archive_entry(&mut file, size).map_err(|error| {
+        ModuleReadError::archive_entry_read(
             ModuleSourceKind::EzArchive,
             archive_path,
             Some(entry_path.to_string()),
@@ -223,9 +223,9 @@ fn resolve_by_scanning_top_level(
             error,
         )
     })?;
-    let mut bytes = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut bytes).map_err(|error| {
-        ModuleReadError::io(
+    let size = file.size();
+    let bytes = read_archive_entry(&mut file, size).map_err(|error| {
+        ModuleReadError::archive_entry_read(
             ModuleSourceKind::EzArchive,
             archive_path,
             Some(entry.clone()),

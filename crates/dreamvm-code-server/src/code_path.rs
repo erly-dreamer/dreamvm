@@ -37,7 +37,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -50,6 +50,7 @@ use dreamvm_boot_image::{
     SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
 };
 
+use crate::archive_entry::{ArchiveEntryReadError, read_archive_entry};
 use crate::ez_archive;
 
 /// The OTP object-file extension (`code:objfile_extension/0` -> `".beam"`).
@@ -177,6 +178,24 @@ impl ModuleReadError {
             entry,
             kind: ModuleReadErrorKind::Unavailable,
             detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn archive_entry_read(
+        source_kind: ModuleSourceKind,
+        path: impl Into<PathBuf>,
+        entry: Option<String>,
+        error: &ArchiveEntryReadError,
+    ) -> Self {
+        if let ArchiveEntryReadError::Io(error) = error {
+            return Self::io(source_kind, path, entry, error);
+        }
+        Self {
+            source_kind,
+            path: path.into(),
+            entry,
+            kind: ModuleReadErrorKind::InvalidArchive,
+            detail: error.to_string(),
         }
     }
 }
@@ -1262,9 +1281,8 @@ fn read_entry_from_zip(bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
     let cursor = Cursor::new(&bytes[start..]);
     let mut zip = zip::ZipArchive::new(cursor).ok()?;
     let mut file = zip.by_name(entry_path).ok()?;
-    let mut buf = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let size = file.size();
+    read_archive_entry(&mut file, size).ok()
 }
 
 fn read_entry_from_zip_typed(
@@ -1294,16 +1312,16 @@ fn read_entry_from_zip_typed(
             ));
         }
     };
-    let mut buf = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut buf).map_err(|error| {
-        ModuleReadError::io(
+    let size = file.size();
+    let bytes = read_archive_entry(&mut file, size).map_err(|error| {
+        ModuleReadError::archive_entry_read(
             ModuleSourceKind::PrimaryArchive,
             archive_path,
             Some(entry_path.to_string()),
             &error,
         )
     })?;
-    Ok(Some(buf))
+    Ok(Some(bytes))
 }
 
 fn clean_filesystem_miss(kind: io::ErrorKind) -> bool {

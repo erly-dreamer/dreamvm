@@ -19,7 +19,7 @@
 //! experiments may use standard Stored entries without changing the loader.
 //! There is no serialized-IR cache.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +27,7 @@ use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
+use crate::archive_entry::read_archive_entry;
 use crate::code_path::{ModuleReadError, ModuleReadErrorKind, ModuleSourceKind};
 
 /// The sentinel virtual OTP root for the embedded set.
@@ -397,9 +398,9 @@ impl EmbeddedArchive {
             tracing::Level::TRACE
         );
         let read_started = timed.then(std::time::Instant::now);
-        let mut bytes = Vec::with_capacity(file.size() as usize);
-        file.read_to_end(&mut bytes).map_err(|error| {
-            ModuleReadError::io(
+        let size = file.size();
+        let bytes = read_archive_entry(&mut file, size).map_err(|error| {
+            ModuleReadError::archive_entry_read(
                 ModuleSourceKind::EmbeddedArchive,
                 source,
                 Some(entry.clone()),
@@ -594,9 +595,8 @@ impl EmbeddedArchive {
     fn read_entry(&self, entry: &str) -> Option<Vec<u8>> {
         self.with_archive(|zip| {
             let mut file = zip.by_name(entry).ok()?;
-            let mut buf = Vec::with_capacity(file.size() as usize);
-            file.read_to_end(&mut buf).ok()?;
-            Some(buf)
+            let size = file.size();
+            read_archive_entry(&mut file, size).ok()
         })
     }
 }
