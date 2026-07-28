@@ -190,7 +190,9 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// Pass `Duration::ZERO` for a pure non-blocking drain.
     pub fn poll_events(&mut self, timeout: Duration) -> Vec<PoolEvent>;
 
-    /// Explicit teardown; also runs in Drop.
+    /// Explicit teardown; also runs in Drop. Signals every worker before
+    /// waiting, then gives the whole worker set a 10-second grace period.
+    /// Stuck workers are detached and reported in `ShutdownResult::abandoned`.
     pub fn shutdown(self) -> ShutdownResult;
 }
 ```

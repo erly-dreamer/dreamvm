@@ -55,6 +55,13 @@ use crate::types::{
 ///   adapter that does not honour the waker.
 const WORKER_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Total grace period for peer workers to exit after a shutdown signal.
+///
+/// Rust threads cannot be forcefully cancelled. After this deadline the pool
+/// drops the join handle (detaching the stuck worker) and reports the peer as
+/// abandoned from [`Pool::shutdown`].
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 // ---------------------------------------------------------------------------
 // Commands coordinator -> worker
 // ---------------------------------------------------------------------------
@@ -622,7 +629,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     /// Remove a peer from the pool.
     ///
-    /// Signals the worker to stop and waits briefly for it to join. Emits
+    /// Signals the worker to stop and waits up to the worker shutdown grace
+    /// period for it to join. Emits
     /// `PoolEvent::PeerDown { reason: Disconnect }` when the peer was `Up` at
     /// removal time. Idempotent.
     pub fn remove_peer(&mut self, node: &NodeName) {
@@ -785,8 +793,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             let _ = handle.cmd_tx.send(PeerCmd::Shutdown);
             handle.wake();
             if let Some(worker) = handle.worker.take() {
-                // Best-effort join with a short timeout.
-                let _ = worker.join();
+                let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
+                let _ = join_worker_until(worker, deadline);
             }
         }
     }
@@ -968,9 +976,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         self.drain_worker_events(Duration::ZERO);
 
         let nodes: Vec<NodeName> = self.peer_order.drain(..).collect();
-        let mut joined = Vec::new();
-        let mut abandoned = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut workers = Vec::new();
 
         for node in &nodes {
             if let Some(mut handle) = self.peers.remove(node) {
@@ -985,15 +991,23 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 let _ = handle.cmd_tx.send(PeerCmd::Shutdown);
                 handle.wake();
                 if let Some(worker) = handle.worker.take() {
-                    if Instant::now() < deadline {
-                        match worker.join() {
-                            Ok(()) => joined.push(node.clone()),
-                            Err(_) => abandoned.push(node.clone()),
-                        }
-                    } else {
-                        abandoned.push(node.clone());
-                    }
+                    workers.push((node.clone(), worker));
                 }
+            }
+        }
+
+        // Signal every worker before waiting for any one of them. A single
+        // stuck worker therefore cannot delay delivery of the shutdown signal
+        // to its siblings. `join_worker_until` only calls the unbounded
+        // `JoinHandle::join` after `is_finished()` reports completion.
+        let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
+        let mut joined = Vec::new();
+        let mut abandoned = Vec::new();
+        for (node, worker) in workers {
+            if join_worker_until(worker, deadline) {
+                joined.push(node);
+            } else {
+                abandoned.push(node);
             }
         }
 
@@ -1239,6 +1253,17 @@ fn sample_jitter_rand(seed: Option<u64>) -> f32 {
     }
 }
 
+fn join_worker_until(worker: JoinHandle<()>, deadline: Instant) -> bool {
+    while !worker.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+    worker.join().is_ok()
+}
+
 fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
     match reason {
         NodeDownReason::NetTickTimeout => PeerDownReason::PeerNotResponding,
@@ -1406,5 +1431,29 @@ mod tests {
             NextReconnect::Reconnecting { attempt, .. } => assert_eq!(attempt, u32::MAX),
             NextReconnect::Failed => panic!("unlimited retries should keep reconnecting"),
         }
+    }
+
+    #[test]
+    fn join_worker_until_does_not_block_past_deadline() {
+        let worker = thread::spawn(|| thread::sleep(Duration::from_millis(500)));
+        let started = Instant::now();
+
+        assert!(!join_worker_until(
+            worker,
+            Instant::now() + Duration::from_millis(20)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "timed join must detach a stuck worker promptly"
+        );
+    }
+
+    #[test]
+    fn join_worker_until_joins_completed_worker() {
+        let worker = thread::spawn(|| {});
+        assert!(join_worker_until(
+            worker,
+            Instant::now() + Duration::from_secs(1)
+        ));
     }
 }
