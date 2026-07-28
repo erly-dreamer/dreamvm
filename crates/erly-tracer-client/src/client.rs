@@ -51,7 +51,13 @@ impl<R: Read> TracerClient<R> {
         // Read the 5-byte header, tracking byte count manually so we can
         // distinguish clean EOF at a frame boundary from a truncated header.
         let mut header = [0u8; 5];
-        let n = read_full(&mut self.reader, &mut header)?;
+        let n = match read_full(&mut self.reader, &mut header) {
+            Ok(n) => n,
+            Err(e) => {
+                self.finished = true;
+                return Err(TracerError::Io(e));
+            }
+        };
         if n == 0 {
             // Clean EOF exactly at a frame boundary.
             self.finished = true;
@@ -87,7 +93,13 @@ impl<R: Read> TracerClient<R> {
                 }
 
                 let body = &mut self.body_buf[..size_usize];
-                let n = read_full(&mut self.reader, body)?;
+                let n = match read_full(&mut self.reader, body) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.finished = true;
+                        return Err(TracerError::Io(e));
+                    }
+                };
                 if n < size_usize {
                     self.finished = true;
                     return Err(TracerError::Io(io::Error::new(
@@ -96,9 +108,13 @@ impl<R: Read> TracerClient<R> {
                     )));
                 }
 
-                erly_trace_events::decode_event(&self.body_buf[..size_usize])
-                    .map(Some)
-                    .map_err(TracerError::Trace)
+                match erly_trace_events::decode_event(&self.body_buf[..size_usize]) {
+                    Ok(event) => Ok(Some(event)),
+                    Err(e) => {
+                        self.finished = true;
+                        Err(TracerError::Trace(e))
+                    }
+                }
             }
             1 => {
                 // Op==1: no body; `size` is the drop count.

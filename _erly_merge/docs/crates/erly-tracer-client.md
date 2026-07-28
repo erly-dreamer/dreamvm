@@ -117,7 +117,11 @@ The `Iterator` impl wraps `next_event`: it returns
 `Some(Err(_))` on error, `Some(Ok(event))` on a successful
 event, and `None` on clean EOF. After the iterator yields
 `None` or any `Err(_)`, calling `.next()` again will return
-`None` (no resync).
+`None` (no resync). The same terminal-error rule applies when
+calling `next_event` directly: an I/O error may have consumed
+part of a header or body, and a decode error has consumed the
+whole invalid frame, so a later call returns `Ok(None)` rather
+than guessing at a recovery boundary.
 
 ### Output shape
 

@@ -4,7 +4,7 @@
 //! interface to verify that the streaming reader yields identical events to the
 //! slice-mode `erly_trace_events::events()` iterator.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 
 use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
 
@@ -38,6 +38,38 @@ fn assert_fixture_matches(fixture_path: &str) {
     for (i, (exp, act)) in expected.iter().zip(got.iter()).enumerate() {
         assert_eq!(exp, act, "event {i} mismatch in {fixture_path}");
     }
+}
+
+struct ScriptedReader {
+    steps: std::collections::VecDeque<Result<Vec<u8>, io::ErrorKind>>,
+}
+
+impl ScriptedReader {
+    fn new(steps: impl IntoIterator<Item = Result<Vec<u8>, io::ErrorKind>>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+        }
+    }
+}
+
+impl Read for ScriptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.steps.pop_front() {
+            Some(Ok(bytes)) => {
+                assert!(bytes.len() <= buf.len(), "scripted read exceeds buffer");
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            Some(Err(kind)) => Err(io::Error::new(kind, "scripted read failure")),
+            None => Ok(0),
+        }
+    }
+}
+
+fn drop_frame(count: u32) -> Vec<u8> {
+    let mut frame = vec![1];
+    frame.extend_from_slice(&count.to_be_bytes());
+    frame
 }
 
 const FIXTURES: &str = concat!(
@@ -83,6 +115,51 @@ fn truncated_header_returns_io_error() {
         Err(TracerError::Io(_)) => {}
         other => panic!("expected Io error, got {other:?}"),
     }
+}
+
+#[test]
+fn partial_header_io_error_finishes_client() {
+    let reader = ScriptedReader::new([
+        Ok(vec![0, 0]),
+        Err(io::ErrorKind::TimedOut),
+        Ok(drop_frame(7)),
+    ]);
+    let mut client = TracerClient::new(reader);
+
+    assert!(matches!(client.next_event(), Err(TracerError::Io(_))));
+    assert!(
+        matches!(client.next_event(), Ok(None)),
+        "retrying after a partial-header error must not parse from an unaligned stream"
+    );
+}
+
+#[test]
+fn partial_body_io_error_finishes_client() {
+    let reader = ScriptedReader::new([
+        Ok(vec![0, 0, 0, 0, 3]),
+        Ok(vec![131]),
+        Err(io::ErrorKind::TimedOut),
+        Ok(drop_frame(9)),
+    ]);
+    let mut client = TracerClient::new(reader);
+
+    assert!(matches!(client.next_event(), Err(TracerError::Io(_))));
+    assert!(
+        matches!(client.next_event(), Ok(None)),
+        "retrying after a partial-body error must not parse from an unaligned stream"
+    );
+}
+
+#[test]
+fn decode_error_finishes_client() {
+    let reader = ScriptedReader::new([Ok(vec![0, 0, 0, 0, 1]), Ok(vec![0]), Ok(drop_frame(11))]);
+    let mut client = TracerClient::new(reader);
+
+    assert!(matches!(client.next_event(), Err(TracerError::Trace(_))));
+    assert!(
+        matches!(client.next_event(), Ok(None)),
+        "the documented stop-after-error contract includes decode errors"
+    );
 }
 
 #[test]
