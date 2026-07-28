@@ -477,12 +477,10 @@ pub fn bif_floor(a: Term) -> Result<Term, Exception> {
 /// `erlang:float/1` -- numeric coercion to float.
 ///
 /// Integers (small and big) promote to `f64`; floats pass through; anything
-/// else raises `badarg`. A bignum that exceeds the `f64` range loses
-/// precision the same way OTP's `BigInt -> float` conversion does -- the
-/// value rounds to the nearest representable double, with `+inf` / `-inf`
-/// at the saturation boundary.
+/// else raises `badarg`. A bignum that exceeds the finite `f64` range also
+/// raises `badarg`; non-finite values never become observable terms.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_guard.c::erlang_float_1`.
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::float_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float", arity = 1, cost = 1)]
 pub fn bif_float(a: Term) -> Result<Term, Exception> {
     use num_traits::ToPrimitive;
@@ -490,10 +488,12 @@ pub fn bif_float(a: Term) -> Result<Term, Exception> {
         ReprView::Float(_) => Ok(a),
         ReprView::Int(n) => Ok(Term::from(n as f64)),
         ReprView::BigInt(b) => {
-            // ToPrimitive::to_f64 returns the nearest representable double;
-            // saturates to +/- inf for values outside the f64 range.
             let f = b.to_f64().ok_or_else(Exception::badarg_no_interner)?;
-            Ok(Term::from(f))
+            if f.is_finite() {
+                Ok(Term::from(f))
+            } else {
+                Err(Exception::badarg_no_interner())
+            }
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -634,5 +634,18 @@ mod tests {
         let huge = Term::bigint(num_bigint::BigInt::from(1u64) << 2000u32);
         assert_badarith(bif_float_div_inner(huge.clone(), Term::from(2i64)));
         assert_badarith(bif_float_div_inner(Term::from(1i64), huge));
+    }
+
+    #[test]
+    fn float_rejects_bignums_outside_the_finite_range() {
+        let huge = num_bigint::BigInt::from(1u64) << 2000u32;
+        for value in [huge.clone(), -huge] {
+            let err = bif_float_inner(Term::bigint(value)).expect_err("overflow must raise badarg");
+            assert!(
+                matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                "expected badarg, got {:?}",
+                err.value,
+            );
+        }
     }
 }
