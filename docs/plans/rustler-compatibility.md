@@ -152,9 +152,10 @@ work are independent programs whose status is owned by their own plans.
   A destructor's no-caller environment also ships reference creation,
   portable ETF decoding, local liveness/name lookup, and local-pid send.
   Resource-down callbacks use that same bounded no-caller profile.
-  VM-bound `LOCAL_EXT` now works through Rustler safe/trusted decoding. The
-  remaining resource-payload work is generic/textual fan-out and terminal
-  certification. `Term::in_env` and `Reference::in_env` have
+  VM-bound `LOCAL_EXT` now works through Rustler safe/trusted decoding.
+  Resource-payload recovery now covers direct ETF, generic distribution,
+  textual references, and terminal behavior. `Term::in_env` and
+  `Reference::in_env` have
   Rustler's lifetime-generic signature and checked same-callback behavior.
   A distinct environment requires Rustler's handleless environment owner and
   is classified with that permanent boundary. Raw environment construction and
@@ -436,9 +437,11 @@ work are independent programs whose status is owned by their own plans.
   and sizing does not publish an association. Textual `ref_to_list` exposure
   and same-VM `list_to_ref` recovery use the same weak table; expired and
   foreign identities remain ordinary references, and terminal VM identity is
-  rejected. Generic distribution conversion, callback fan-out, and the complete
-  same-source differential matrix remain; no path may infer a payload from
-  reference identity alone.
+  rejected. Generic distribution send and same-VM return now publish and
+  recover through the same table; bytes and generic trees are not owners, and
+  raw, foreign, expired, stale-incarnation, and terminal cases remain
+  isolated. The complete same-source differential matrix remains; no path may
+  infer a payload from reference identity alone.
   - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.

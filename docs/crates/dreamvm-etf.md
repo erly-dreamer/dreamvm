@@ -48,6 +48,8 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
   record metadata, in their ETF wire order.
 - `dream_to_etf` converts DREAM terms to the generic ETF tree. Encoding reads
   atom names from their canonical identity and does not need an atom table.
+  A payload-bearing reference publishes its weak recovery association before
+  the generic tree exposes that identity.
 - `dream_to_etf_for_format` uses the same iterative conversion engine but maps
   DREAM-only resource leaves to display-only synthetic ports and malformed
   internal leaves to a diagnostic placeholder. Substitution is local to the
@@ -66,9 +68,10 @@ bitstrings, maps, big integers, external funs, local closures, and native
 records. DREAM-native resource records and internal sentinels are not
 serializable. A Rustler resource projects as a magic reference. The direct
 encoder publishes a weak association before exposing its identity and a
-VM-bound direct decoder recovers the payload only while the original
-allocation remains live. Raw or foreign decode remains an ordinary reference;
-the bytes never own the payload.
+VM-bound decoder recovers the payload only while the original allocation
+remains live. This applies to both the direct codec and the generic
+distribution bridge. Raw, stale, or foreign decode remains an ordinary
+reference; bytes and generic trees never own the payload.
 
 Local closures require their creator pid and 16-byte `uniq`. Missing identity
 data is an error; the encoder never invents it. Counts and byte lengths that do
@@ -167,8 +170,10 @@ and rejects foreign, corrupted, context-free, or terminal-VM use. The generic
 Magic-resource recovery uses the same weak payload association for ordinary
 and local `NEWER_REFERENCE_EXT`. Actual encoding publishes the association;
 ordinary and local sizing do not. The Erlang BIF layer applies the same
-association to `ref_to_list` / `list_to_ref`; generic distribution conversion
-still needs the hook.
+association to `ref_to_list` / `list_to_ref`. Generic DREAM-to-erly conversion
+publishes it for distribution, and VM-bound erly-to-DREAM conversion recovers
+only an exact-current live allocation. Context-free conversion stays
+source-erased and ordinary.
 
 ## Map encoding
 

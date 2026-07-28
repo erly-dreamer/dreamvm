@@ -174,6 +174,14 @@ External. VM-bound ETF entry points, including `binary_to_term`, Rustler
 external-term decoding, and distribution ingress, receive an explicit domain
 and apply the same exact-current classification rule.
 
+Rustler resources travel over distribution as ordinary reference identities,
+not as Rust allocations. Outbound conversion publishes a weak association in
+the source VM. A foreign VM sees an ordinary reference, but if that identity is
+returned unchanged, the source VM can recover the original allocation while
+another owner still keeps it live. Bytes and generic ETF trees are not owners;
+expired, stale-incarnation, foreign, and context-free decodes remain ordinary
+references, and terminal VM identity is rejected.
+
 ### Flow control and accounting
 
 Each peer owns a `DistOutQueue`. It tracks queued wire bytes against the
@@ -238,6 +246,11 @@ BEAM compatibility is the contract. For a supported control message, DREAM
 must match OTP's delivery, ordering, link/monitor, error, and stale-identity
 behavior. An unknown or malformed peer message must produce a typed error or a
 documented protocol close; it must not leave partially applied process state.
+
+Focused generic-conversion tests exercise resource send, byte encoding,
+same-VM return, context-free and foreign isolation, expiration, distribution
+restart, and terminal teardown through the same wrappers used by the router
+and connection send paths.
 
 Important invariants include:
 

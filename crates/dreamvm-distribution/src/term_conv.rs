@@ -122,10 +122,71 @@ pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, DistError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{ReprView, Term};
+    use dreamvm_resources::{
+        ErasedNativeResource, NativeResourceArc, NativeResourceDomain, NativeResourceRegistration,
+        NativeResourceTransaction,
+    };
+    use dreamvm_term::{
+        NodeIdentityReservation, ReprView, Term, VmIdentityIncarnationToken, VmIdentityRuntimeOwner,
+    };
+    use erly_symbols::NodeName;
+    use std::sync::Arc;
 
     fn atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    fn distributed_domain(
+        node: &str,
+        creation: u32,
+    ) -> (VmIdentityDomain, VmIdentityIncarnationToken) {
+        let domain = VmIdentityDomain::new();
+        let token = domain.begin_distribution_incarnation().unwrap();
+        let mut reservation =
+            NodeIdentityReservation::exact(NodeName::parse(node).unwrap(), creation).unwrap();
+        domain
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        (domain, token)
+    }
+
+    #[derive(Debug)]
+    struct GenericDistResource(u32);
+
+    fn resource_term(
+        domain: &VmIdentityDomain,
+        words: [u32; 3],
+    ) -> (NativeResourceArc<GenericDistResource>, Term) {
+        let resource_domain = Arc::new(NativeResourceDomain::new());
+        resource_domain.bind_identity_domain(domain);
+        let mut transaction =
+            NativeResourceTransaction::new("generic_dist_resource", "distribution-tests");
+        transaction
+            .register(
+                NativeResourceRegistration::new::<GenericDistResource>()
+                    .with_name("generic_dist_resource"),
+            )
+            .unwrap();
+        let set = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(resource_domain, "generic_dist_resource"),
+        );
+        let reference = domain.mint_magic_ref(words).unwrap();
+        let resource = NativeResourceArc::new(
+            GenericDistResource(73),
+            set.lease_for::<GenericDistResource>().unwrap(),
+            reference.clone(),
+        )
+        .unwrap();
+        let erased = resource.erase();
+        let term = Term::magic_reference(reference, erased.magic_payload());
+        (resource, term)
+    }
+
+    fn decoded_resource(term: &Term) -> Option<&ErasedNativeResource> {
+        term.magic_payload()
+            .and_then(|payload| payload.downcast_ref::<ErasedNativeResource>())
     }
 
     #[test]
@@ -167,5 +228,89 @@ mod tests {
             dream_to_etf(&Term::NON_VALUE),
             Err(DistError::UnsupportedTermShape { .. })
         ));
+    }
+
+    #[test]
+    fn generic_distribution_round_trip_recovers_only_a_live_same_vm_resource() {
+        let atoms = atom_table();
+        let (domain, _token) = distributed_domain("generic-resource@dist.test", 7);
+        let (resource, source) = resource_term(&domain, [19, 1 << 17, 23]);
+
+        // This is the generic DREAM -> erly tree -> distribution bytes path.
+        let outbound = dream_to_etf(&source).unwrap();
+        let bytes = erly_etf::encode_with_prefix(&outbound);
+        let received_tree = erly_etf::decode_with_prefix(&bytes).unwrap();
+        let received = etf_to_dream_in_domain(&received_tree, &atoms, &domain).unwrap();
+        assert!(resource.same_erased_allocation(
+            decoded_resource(&received).expect("same-VM receive recovers the allocation")
+        ));
+
+        // A peer may return a received term through the same generic encoder.
+        let returned_tree = dream_to_etf(&received).unwrap();
+        let returned_bytes = erly_etf::encode_with_prefix(&returned_tree);
+        let returned_tree = erly_etf::decode_with_prefix(&returned_bytes).unwrap();
+        let returned = etf_to_dream_in_domain(&returned_tree, &atoms, &domain).unwrap();
+        assert!(resource.same_erased_allocation(
+            decoded_resource(&returned).expect("same-VM re-encode and return recovers")
+        ));
+        assert_eq!(resource.0, 73);
+
+        let raw = etf_to_dream(&received_tree, &atoms).unwrap();
+        assert!(
+            raw.magic_payload().is_none(),
+            "context-free generic conversion must remain an ordinary reference"
+        );
+        let foreign_domain = VmIdentityDomain::new();
+        let foreign = etf_to_dream_in_domain(&received_tree, &atoms, &foreign_domain).unwrap();
+        assert!(
+            foreign.magic_payload().is_none(),
+            "a foreign VM cannot recover the allocation"
+        );
+
+        drop(returned);
+        drop(received);
+        drop(source);
+        drop(resource);
+        let expired = etf_to_dream_in_domain(&received_tree, &atoms, &domain).unwrap();
+        assert!(
+            expired.magic_payload().is_none(),
+            "distribution bytes and generic trees cannot own or resurrect the allocation"
+        );
+    }
+
+    #[test]
+    fn generic_distribution_recovery_rejects_stale_restart_and_terminal_identity() {
+        let atoms = atom_table();
+        let node = "generic-restart@dist.test";
+        let (domain, first_token) = distributed_domain(node, 11);
+        let (resource, source) = resource_term(&domain, [29, 1 << 17, 31]);
+        let first_tree = dream_to_etf(&source).unwrap();
+
+        domain.finish_distribution_stop(first_token).unwrap();
+        let second_token = domain.begin_distribution_incarnation().unwrap();
+        let mut second =
+            NodeIdentityReservation::exact(NodeName::parse(node).unwrap(), 12).unwrap();
+        domain
+            .activate_distribution(&second_token, &mut second)
+            .unwrap();
+
+        let stale = etf_to_dream_in_domain(&first_tree, &atoms, &domain).unwrap();
+        assert!(
+            stale.magic_payload().is_none(),
+            "an earlier distribution incarnation remains external after restart"
+        );
+
+        let current_tree = dream_to_etf(&source).unwrap();
+        let current = etf_to_dream_in_domain(&current_tree, &atoms, &domain).unwrap();
+        assert!(resource.same_erased_allocation(
+            decoded_resource(&current).expect("the current incarnation still recovers")
+        ));
+
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        drop(owner);
+        assert!(
+            etf_to_dream_in_domain(&current_tree, &atoms, &domain).is_err(),
+            "an exact-current reference is rejected after terminal VM teardown"
+        );
     }
 }

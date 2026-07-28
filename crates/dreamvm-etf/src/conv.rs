@@ -206,7 +206,15 @@ fn etf_to_dream_with(
             }
             EtfToDreamWork::Visit(EtfTerm::Reference(reference)) => {
                 mk_atom(reference.node())?;
-                values.push(Term::reference(identity.reference(reference.clone())?));
+                let reference = identity.reference(reference.clone())?;
+                if let Some(payload) = identity
+                    .domain
+                    .and_then(|domain| domain.recover_magic_reference(&reference))
+                {
+                    values.push(Term::magic_reference(reference, payload));
+                } else {
+                    values.push(Term::reference(reference));
+                }
             }
             EtfToDreamWork::Visit(EtfTerm::Tuple(elements)) => {
                 work.push(EtfToDreamWork::FinishTuple(elements.len()));
@@ -491,7 +499,17 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
         },
         ReprView::Atom(index) => EtfTerm::Atom(index.atom().clone()),
         ReprView::Pid(pid) => EtfTerm::Pid(pid.to_erly()),
-        ReprView::Ref(reference) => EtfTerm::Reference(reference.to_erly()),
+        ReprView::Ref(reference) => {
+            // OTP's generic distribution encoder publishes the same weak
+            // magic-reference association as the direct ETF encoder before
+            // exposing NEWER_REFERENCE_EXT.
+            if matches!(policy, DreamToEtfPolicy::Strict)
+                && let Some(payload) = term.magic_payload()
+            {
+                payload.save_reference(reference)?;
+            }
+            EtfTerm::Reference(reference.to_erly())
+        }
         ReprView::Tuple([]) => EtfTerm::Tuple(Vec::new()),
         ReprView::Tuple(_) | ReprView::Cons(_, _) => return Ok(None),
         ReprView::Binary(bytes) => EtfTerm::Binary(bytes.to_vec()),

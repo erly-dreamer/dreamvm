@@ -435,9 +435,14 @@ not publish an association. Recovery covers the direct `term_to_binary` /
 VM-bound `binary_to_term` path, including Rustler's ordinary environment
 codec, and a same-VM `ref_to_list` / `list_to_ref` round trip. An expired or
 foreign textual identity becomes an ordinary reference rather than
-resurrecting or importing the Rust value. Distribution's generic conversion
-path remains follow-on work; do not use serialized identities as a resource
-owner.
+resurrecting or importing the Rust value.
+
+Distribution carries only the resource's ordinary reference identity. A
+remote VM cannot access the Rust allocation, but if it returns that reference
+unchanged, the originating VM recovers the resource while another owner still
+keeps it alive. Expired allocations and references returned after a node
+incarnation changes remain ordinary references. Do not use serialized
+identities as a resource owner.
 
 During graceful shutdown, DREAM cancels active resource monitors that have not
 yet been claimed by target exit and drains already-queued callbacks and
