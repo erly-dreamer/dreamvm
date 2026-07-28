@@ -24,9 +24,10 @@ evidence attached to every Rustler row.
 D2-VM, both D2-process slices, D2-resource, and scheduler-owned custom resource
 destructors are integrated. Resource monitoring/down callbacks and safe
 resource-backed binaries are complete in the current R3 slice. `LOCAL_EXT` is
-complete on the identity-provenance foundation; the next bounded restart point
-is the remaining terminal evidence. AOT and generated NIF-cost
-work are independent programs whose status is owned by their own plans.
+complete on the identity-provenance foundation, as are the terminal identity
+matrix and aggregate ordering differential. The next bounded restart point is
+the retained-resource reload defect. AOT and generated NIF-cost work are
+independent programs whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
 
