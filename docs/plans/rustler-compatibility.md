@@ -435,10 +435,12 @@ work are independent programs whose status is owned by their own plans.
   payload-recovery work now has its weak resource-domain table and direct ETF
   encode/decode path: live same-VM allocations recover, expired and foreign
   identities stay ordinary, encoded bytes are not owners, and sizing does not
-  publish an association. Generic distribution conversion, textual
-  `ref_to_list`/`list_to_ref`, callback fan-out, and the complete same-source
-  differential matrix remain; no path may infer a payload from reference
-  identity alone.
+  publish an association. Textual `ref_to_list` exposure and same-VM
+  `list_to_ref` recovery now use the same weak table; expired and foreign
+  identities still become ordinary references, and terminal VM identity is
+  rejected. Generic distribution conversion, callback fan-out, and the
+  complete same-source differential matrix remain; no path may infer a payload
+  from reference identity alone.
   - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.

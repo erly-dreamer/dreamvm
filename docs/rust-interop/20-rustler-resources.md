@@ -429,13 +429,15 @@ The weak association creates three useful cases:
 - decoding the bytes in another VM never grants access to the originating
   VM's Rust value.
 
-The encoded binary is not an owner and does not keep the resource alive.
-`external_size/1,2` only measures the representation and does not publish an
-association. Recovery currently covers the direct `term_to_binary` /
+Neither encoded bytes nor a textual reference are owners, so neither keeps the
+resource alive. `external_size/1,2` only measures the representation and does
+not publish an association. Recovery covers the direct `term_to_binary` /
 VM-bound `binary_to_term` path, including Rustler's ordinary environment
-codec. Distribution's generic conversion path and textual
-`ref_to_list`/`list_to_ref` recovery remain follow-on work; do not use those
-paths as a local resource cache yet.
+codec, and a same-VM `ref_to_list` / `list_to_ref` round trip. An expired or
+foreign textual identity becomes an ordinary reference rather than
+resurrecting or importing the Rust value. Distribution's generic conversion
+path remains follow-on work; do not use serialized identities as a resource
+owner.
 
 During graceful shutdown, DREAM cancels active resource monitors that have not
 yet been claimed by target exit and drains already-queued callbacks and

@@ -160,9 +160,9 @@ therefore requires VM-local validation and reconstruction rather than a
 portable-tag fallback. Magic-resource recovery is a separate runtime concern.
 The direct codec saves and looks up the weak payload association around
 ordinary `NEWER_REFERENCE_EXT`, whether or not `LOCAL_EXT` is used; its sizing
-path does not save. Generic distribution conversion and textual reference
-projection still need the same hook. The parity register tracks those slices
-separately.
+path does not save. The Erlang BIF layer now applies the same association to
+`ref_to_list` / `list_to_ref`; generic distribution conversion still needs the
+hook. The parity register tracks those slices separately.
 
 ## Map encoding
 

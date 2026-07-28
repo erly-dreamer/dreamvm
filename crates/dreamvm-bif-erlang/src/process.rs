@@ -52,7 +52,9 @@ use dreamvm_process::{
     SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
+use dreamvm_term::{
+    Arena, LocalTextRefKind, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term,
+};
 #[cfg(test)]
 use erly_symbols::Atom;
 #[cfg(test)]
@@ -452,6 +454,13 @@ fn bif_ref_to_list_proc(
     let ReprView::Ref(r) = reference.view() else {
         unreachable!("matched above")
     };
+    // OTP's ref_to_list_1 publishes the same weak association through
+    // erts_magic_ref_save_bin before exposing the textual identity.
+    if let Some(payload) = reference.magic_payload() {
+        payload
+            .save_reference(r)
+            .map_err(|_| Exception::badarg_no_interner())?;
+    }
     let channel_no = ref_node_slot(&r.node_atom(), &table.local_node(), table.atom_table());
     let mut s = String::with_capacity(32);
     s.push_str("#Ref<");
@@ -679,7 +688,7 @@ fn bif_list_to_ref_proc(
     }
     ids.reverse();
 
-    let reference = match node {
+    match node {
         TextIdentityNode::Local => {
             let total_schedulers = crate::vm_registries::current_or_fallback()
                 .total_schedulers
@@ -690,22 +699,28 @@ fn bif_list_to_ref_proc(
                 .identity_domain()
                 .classify_local_text_ref(&ids, max_scheduler_id)
                 .map_err(|_| Exception::badarg_no_interner())?;
-            // Weak same-VM resource recovery will eventually consult the
-            // resource-domain table before this call for a magic candidate.
-            // Until that registry exists, the materializer applies OTP's
-            // ordinary-reference fallback with the same validated words.
-            table
+            let kind = classified.kind();
+            let reference = table
                 .identity_domain()
                 .materialize_local_text_ref(classified)
-                .map_err(|_| Exception::badarg_no_interner())?
+                .map_err(|_| Exception::badarg_no_interner())?;
+            // OTP's list_to_ref_1 checks pid references first, then consults
+            // erts_magic_ref_lookup_bin, and otherwise materializes an
+            // ordinary reference with the same validated words.
+            if kind == LocalTextRefKind::MagicCandidate
+                && let Some(payload) = table.identity_domain().recover_magic_reference(&reference)
+            {
+                Ok(Term::magic_reference(reference, payload))
+            } else {
+                Ok(Term::reference(reference))
+            }
         }
         TextIdentityNode::Remote { node, creation } => {
             let reference = erly_symbols::Ref::new(node, creation, &ids)
                 .map_err(|_| Exception::badarg_no_interner())?;
-            Ref::external(reference)
+            Ok(Term::reference(Ref::external(reference)))
         }
-    };
-    Ok(Term::reference(reference))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10794,6 +10809,41 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct TextResource(u32);
+
+    fn text_resource(
+        table: &ProcessTable,
+        words: [u32; 3],
+    ) -> (dreamvm_resources::NativeResourceArc<TextResource>, Term) {
+        use dreamvm_resources::{
+            NativeResourceDomain, NativeResourceRegistration, NativeResourceTransaction,
+        };
+
+        let domain = Arc::new(NativeResourceDomain::new());
+        domain.bind_identity_domain(table.identity_domain());
+        let mut transaction =
+            NativeResourceTransaction::new("text_resource_mod", "process-bif-tests");
+        transaction
+            .register(NativeResourceRegistration::new::<TextResource>().with_name("text_resource"))
+            .unwrap();
+        let set = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(domain, "text_resource_mod"),
+        );
+        let reference = table.identity_domain().mint_magic_ref(words).unwrap();
+        let resource = dreamvm_resources::NativeResourceArc::new(
+            TextResource(41),
+            set.lease_for::<TextResource>().unwrap(),
+            reference.clone(),
+        )
+        .unwrap();
+        let erased = resource.erase();
+        let term = Term::magic_reference(reference, erased.magic_payload());
+        (resource, term)
+    }
+
     /// Unwrap a synchronously-returned `NativeOutcome::Return` value. The local
     /// (self-owned target) suspend / resume paths never trap, so their inner-BIF
     /// results are always `Return`; a `Trap` here is a bug in the test's setup
@@ -11452,6 +11502,62 @@ mod tests {
             panic!("expected Ref")
         };
         assert_eq!(rr.to_erly().ids(), &[10, 20, 30]);
+    }
+
+    #[test]
+    fn resource_text_round_trip_recovers_only_a_live_same_vm_allocation() {
+        let _vm = CurrentVmGuard::with_scheduler_counts(1, 1);
+        let mut table = make_table();
+        let caller = make_pid();
+        let (resource, term) = text_resource(&table, [7, 1 << 17, 9]);
+
+        let text = bif_ref_to_list_proc_inner(&caller, term.clone(), &mut table).unwrap();
+        assert_eq!(charlist_to_string(&text), "#Ref<0.9.131072.7>");
+        let recovered = bif_list_to_ref_proc_inner(&caller, text.clone(), &mut table).unwrap();
+        let recovered_resource = recovered
+            .magic_payload()
+            .and_then(|payload| payload.downcast_ref::<dreamvm_resources::ErasedNativeResource>())
+            .expect("a live same-VM textual reference recovers its resource");
+        assert!(resource.same_erased_allocation(recovered_resource));
+        assert_eq!(resource.0, 41);
+
+        let mut foreign_table = make_table();
+        let foreign_caller = make_pid();
+        let foreign =
+            bif_list_to_ref_proc_inner(&foreign_caller, text.clone(), &mut foreign_table).unwrap();
+        assert!(
+            foreign.magic_payload().is_none(),
+            "the same visible textual identity cannot cross VM ownership domains"
+        );
+
+        drop(recovered);
+        drop(term);
+        drop(resource);
+        let expired = bif_list_to_ref_proc_inner(&caller, text, &mut table).unwrap();
+        assert!(
+            expired.magic_payload().is_none(),
+            "text keeps reference identity but cannot own or resurrect the allocation"
+        );
+    }
+
+    #[test]
+    fn terminal_vm_rejects_local_text_reference_materialization() {
+        let _caller_table = make_table();
+        let caller = make_pid();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        drop(owner);
+        let mut table = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain);
+
+        assert!(
+            bif_list_to_ref_proc_inner(
+                &caller,
+                crate::stdlib::string_to_charlist("#Ref<0.3.0.1>"),
+                &mut table,
+            )
+            .is_err(),
+            "a terminal VM must reject an exact-current textual reference"
+        );
     }
 
     /// `erlang:ref_to_list/1` on a Resource must return a valid `#Ref<...>`

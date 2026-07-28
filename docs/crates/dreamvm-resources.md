@@ -186,9 +186,11 @@ Each native resource domain also owns an independent weak magic-reference
 table. Actual direct ETF exposure inserts the allocation's exact VM-local
 reference identity without increasing its strong count. Direct VM-bound decode
 may upgrade that entry; final allocation drop removes only its own entry, and
-an expired lookup falls back to an ordinary reference. A VM identity retains
-only weak recovery-service handles, so neither encoded bytes nor identity
-plumbing extend the domain or allocation lifetime.
+an expired lookup falls back to an ordinary reference. Textual
+`ref_to_list` exposure and same-VM `list_to_ref` recovery use the same table
+and fallback rule. A VM identity retains only weak recovery-service handles,
+so encoded bytes, textual identities, and identity plumbing cannot extend the
+domain or allocation lifetime.
 Resource allocation during NIF initialization is not future work: ERTS has an internal
 checked-build assertion that it is not allowed in load/upgrade contexts and
 defines no supported result. DREAM's Rustler load callback records a sticky
