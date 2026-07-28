@@ -1229,9 +1229,9 @@ pub enum Instruction {
     /// `put_map_exact {fail, src, dst, live, {list, [key, val, ...]}}` -- update existing keys.
     ///
     /// Like `put_map_assoc` but each key *must* exist in `src`; if any key
-    /// is absent, branches to `fail` (which is required to be non-zero by
-    /// the compiler). Raises `badkey` if a key is absent and `fail ==
-    /// Label::NO_FAIL` (should not occur in well-formed bytecode).
+    /// is absent, branches to `fail` when it is nonzero. With
+    /// `fail == Label::NO_FAIL`, the ordinary body-context form emitted for
+    /// map updates, a missing key raises `error:{badkey, Key}`.
     ///
     /// OTP source: `erts/emulator/beam/emu/ops.tab` `put_map_exact` -> `sorted_put_map_exact`
     PutMapExact {
@@ -2432,7 +2432,7 @@ pub enum Instruction {
     ///
     /// Branches to `fail` if `src` is not a fun of exactly `arity` arguments.
     ///
-    /// OTP source: opcode 132.
+    /// OTP source: opcode 115.
     IsFunction2 {
         /// Branch target on failure.
         fail: Label,
