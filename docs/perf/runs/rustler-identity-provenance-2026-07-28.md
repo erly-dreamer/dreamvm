@@ -9,10 +9,10 @@ This spot review asked whether ADR 0040's identity-provenance cut showed an
 obvious regression in the existing local-key, send-envelope, or identity-codec
 microbenchmarks.
 
-- Before: `9e0dd70db2c9`, the parent of `f69c91ab8` (`runtime: share one VM
-  identity domain`).
-- After: `04809fd456aa`, current main after the terminal and allocation
-  evidence landed.
+- Before: the parent of the change named `runtime: share one VM identity
+  domain`.
+- After: the integrated state after the terminal and allocation evidence
+  landed.
 
 The subjects include later correctness fixes on top of the original cut.
 Results therefore describe these two repository states; they do not attribute
