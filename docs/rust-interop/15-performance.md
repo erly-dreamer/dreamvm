@@ -135,6 +135,19 @@ bytes in a `Vec<u8>`, while the typed path can retain DREAM's shared binary
 backing. Choose the raw API when the callback needs ETF values; it is not a
 zero-conversion version of the typed API.
 
+The same benchmark includes `native_boundary_retained_send`. It compares
+generic `send(owned_term)` with `send_owned(owned_term)` for a small value, a
+1,024-element list, and a shared 64 KiB binary. Both rows clone the same
+detached template. The direct row removes the generic path's redundant detach
+and structural traversal; it does not bypass destination resolution, VM
+identity admission, bounded ingress, mailbox delivery, or scheduling. A
+receiver-side barrier drains every sample outside its timed interval.
+
+Use `send_owned` when the application already has an `OwnedTerm`. Do not
+encode a typed value early merely to select this method: ordinary `send`
+retains the clearer typed boundary and its owned encoder can move supported
+buffers directly.
+
 Boot, process spawn, smoke calls, and shutdown are outside the timed sections.
 The full rows include the public `ProcessHandle::call` path: codec work,
 mailbox delivery, scheduling, alias routing, and reply decoding. This means the

@@ -95,6 +95,14 @@ Callers that already hold the canonical `erly_symbols::Mfa` use the matching
 `*_mfa` methods. Those methods reuse the target atoms and reject an argument
 count that does not match its arity before dispatch.
 
+`Node::send_owned` and `ProcessHandle::send_owned`, plus their blocking twins,
+consume an existing `OwnedTerm` directly into this ingress. Both paths resolve
+the same destinations and call the substrate's one iterative destination
+transfer. A generic send still encodes and detaches exactly once; the owned
+path avoids converting a detached term back into a raw term and traversing it
+again. Transfer failures remain typed in `SendError`, while a terminal VM
+continues to report `VmStopped`.
+
 Malformed call and eval envelopes remain inspectable:
 `CallError::InvalidReply` and `EvalError::InvalidReply` carry the complete
 detached reply. Likewise, `ResolveError::NotPid` retains a registry's canonical
@@ -166,6 +174,13 @@ VM closes its ingress. Its `Rejected` variant retains `AtomTableError` for the
 255-character limit, the VM's configured quota, and aggregate process-wide
 immediate-atom exhaustion. A call already racing shutdown may complete when it
 observes an open ingress, matching the other `Node` operations.
+
+`Node::make_ref` is the corresponding VM-sensitive retained constructor. It
+draws from the same process-wide reference counter as monitors, timers, and
+BEAM `make_ref/0`, mints through this node's exact identity domain, and returns
+an `OwnedTerm`. It rejects a closed ingress or terminal identity domain with
+`ReferenceMintError::VmStopped`. No public environment, saved-term generation,
+or parallel VM-ownership token is introduced.
 
 ### State scope
 

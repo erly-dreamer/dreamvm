@@ -15,6 +15,8 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | `Vm::start` | Running `Vm` | `BootError`, including distinct cancelled and panicked async host tasks |
 | `Vm::stop` | Inspectable drained, timed-out, stopped, or scheduler-panicked `ShutdownOutcome` | `ShutdownError` if the async host task is cancelled or panics |
 | `Node::intern_atom` | VM-scoped dynamic `Atom` | `AtomInternError`, distinguishing a stopped VM from a typed atom-policy rejection |
+| `Node::make_ref` | Detached reference owned by that VM | `ReferenceMintError::VmStopped` after ingress or identity teardown |
+| `Node::send_owned` or `ProcessHandle::send_owned` | Consumed `OwnedTerm` queued for delivery | `SendError`; the consumed value is dropped on failure |
 | `TermRef::decode` | Rust value | `ConvError` |
 | Native BIF | BEAM term | BEAM exception |
 | `Node::eval` or `Node::eval_terms` | Decoded Rust value or `OwnedTerm` | `EvalError` |
@@ -281,6 +283,20 @@ capability. That lower-level form is outside the service's failure boundary: a
 panic sends no reply and does not stop the service. Use `defer` for
 service-owned work and `Node::reply` only when the detached lifecycle is part
 of the application design.
+
+Detached work can retain an arbitrary message as `OwnedTerm`. When the work
+finishes, `ProcessHandle::send_owned` or `Node::send_owned` consumes that owner
+into bounded VM ingress. Dropping the future before ingress accepts it drops
+the message and performs no VM-side send. An error also drops it. After
+`Ok(())`, the queue owns the message and it cannot be recalled. The blocking
+forms have the same ownership boundary.
+
+This is per-value RAII: dropping an `OwnedTerm` or clearing a
+`Vec<OwnedTerm>` releases exactly those values and their resource or binary
+owners. There is no shared retained environment whose clear operation
+invalidates unrelated saved handles. A fresh VM-sensitive correlation
+reference comes from `Node::make_ref`; ordinary portable values remain
+constructible without a VM.
 
 A service with reconstructible caches or buffers can implement
 `TypedHibernate` and start through `ServiceSpec::hibernating_typed`. Use

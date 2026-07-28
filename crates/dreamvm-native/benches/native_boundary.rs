@@ -15,6 +15,13 @@
 //! public call encoding, mailbox delivery, scheduling, service decoding,
 //! reply encoding, alias routing, and caller decoding.
 //!
+//! A separate retained-send group compares the generic
+//! `ProcessHandle::send(OwnedTerm)` path with `send_owned` for a small value, a
+//! deep list, and a shared 64 KiB binary. Both rows clone the same detached
+//! template before each send. A receiver-side call drains each sample outside
+//! the timed section, so the result isolates ingress and redundant term
+//! traversal rather than unbounded mailbox growth.
+//!
 //! Each Criterion sample creates and joins the eight caller tasks once; that
 //! setup is included and amortized across the sample's calls. The VM uses one
 //! scheduler and a four-worker Tokio runtime.
@@ -57,6 +64,11 @@ enum BoundaryReply {
     Control { sequence: u64 },
     SharedBinary { sequence: u64, payload: OwnedTerm },
 }
+
+#[derive(Clone, Debug, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(())]
+struct Drain;
 
 #[derive(Clone)]
 enum Shape {
@@ -276,6 +288,92 @@ fn start_service(runtime: &Runtime, home: Home) -> (Vm, ProcessHandle) {
     (vm, handle)
 }
 
+fn start_send_drain(runtime: &Runtime) -> (Vm, ProcessHandle) {
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .tokio_handle(runtime.handle().clone())
+            .thread_ceiling(1),
+    )
+    .expect("send benchmark VM starts");
+    let handle = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            loop {
+                match ctx.recv::<OwnedTerm>().await {
+                    Some(Delivery::Call { from, .. }) => {
+                        let _ = ctx.reply(from, ());
+                    }
+                    Some(Delivery::Info(_)) => {}
+                    Some(_) => {}
+                    None => return Ok(()),
+                }
+            }
+        }))
+        .expect("send benchmark drain starts");
+    (vm, handle)
+}
+
+#[derive(Clone, Copy)]
+enum SendPath {
+    Generic,
+    Owned,
+}
+
+impl SendPath {
+    const ALL: [Self; 2] = [Self::Generic, Self::Owned];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Generic => "generic_send_owned_term",
+            Self::Owned => "send_owned",
+        }
+    }
+}
+
+fn send_shapes() -> [(&'static str, OwnedTerm); 3] {
+    [
+        (
+            "small",
+            OwnedTerm::encode_owned(("retained".to_owned(), 42_u64)),
+        ),
+        (
+            "deep_list_1024",
+            OwnedTerm::encode_owned((0_i64..1_024).collect::<Vec<_>>()),
+        ),
+        (
+            "shared_binary_64k",
+            OwnedTerm::encode_owned(Bytes::from(vec![0xA5; BINARY_BYTES])),
+        ),
+    ]
+}
+
+async fn retained_sends(
+    handle: &ProcessHandle,
+    template: &OwnedTerm,
+    path: SendPath,
+    iterations: u64,
+) -> Duration {
+    let started = Instant::now();
+    for _ in 0..iterations {
+        match path {
+            SendPath::Generic => handle
+                .send(template.clone())
+                .await
+                .expect("generic retained send"),
+            SendPath::Owned => handle
+                .send_owned(template.clone())
+                .await
+                .expect("direct retained send"),
+        }
+    }
+    let elapsed = started.elapsed();
+    handle
+        .call(Drain, CALL_TIMEOUT)
+        .await
+        .expect("receiver drains the timed sample");
+    elapsed
+}
+
 async fn verify_service(handle: &ProcessHandle) {
     for (sequence, shape) in shapes().into_iter().enumerate() {
         let sequence = sequence as u64;
@@ -360,6 +458,26 @@ fn bench_round_trips(c: &mut Criterion, runtime: &Runtime) {
     group.finish();
 }
 
+fn bench_retained_sends(c: &mut Criterion, runtime: &Runtime) {
+    let (vm, handle) = start_send_drain(runtime);
+    let mut group = c.benchmark_group("native_boundary_retained_send");
+    group.throughput(Throughput::Elements(1));
+
+    for (shape, template) in send_shapes() {
+        for path in SendPath::ALL {
+            let id = BenchmarkId::new(path.id(), shape);
+            group.bench_function(id, |bench| {
+                bench.iter_custom(|iterations| {
+                    runtime.block_on(retained_sends(&handle, &template, path, iterations))
+                });
+            });
+        }
+    }
+
+    group.finish();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -370,5 +488,6 @@ fn main() {
 
     bench_codec(&mut criterion);
     bench_round_trips(&mut criterion, &runtime);
+    bench_retained_sends(&mut criterion, &runtime);
     criterion.final_summary();
 }

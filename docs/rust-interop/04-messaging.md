@@ -206,6 +206,20 @@ let reply = node
     .await?;
 ```
 
+Use `send_owned` when the message is already an `OwnedTerm` retained by
+detached work:
+
+```rust,ignore
+let message = OwnedTerm::encode_owned(result);
+process.send_owned(message).await?;
+```
+
+`Node::send_owned(destination, message)` provides the same path when the
+destination is not already a `ProcessHandle`. Blocking threads use
+`send_owned_blocking`. Each method consumes the detached owner and avoids the
+extra term traversal performed when an `OwnedTerm` goes through generic
+`send`. Clone the term before sending only when the caller must keep a copy.
+
 `send` delivers its value unchanged, so a gen_server handles it through
 `handle_info`. `cast` adds the standard `{'$gen_cast', Message}` envelope, so
 the same server handles its decoded payload through `handle_cast`. Both are
@@ -216,6 +230,18 @@ liveness. Calls monitor the resolved server before sending. They return
 when the server exits, or `noconnection` when a remote peer disappears, in
 addition to timeout, VM shutdown, invalid reply-envelope, and reply-decoding
 failures.
+
+All four owned-send methods use the same destination resolution and VM
+identity admission as generic sends. Portable values and existing external
+identities may cross VMs. An internal pid, port, or reference from a different
+non-distributed VM returns `SendError::Transfer`; a handle from another VM
+returns `SendError::Destination`. Same-VM binary and resource backing stays
+shared. These checks happen before the operation is queued.
+
+An off-VM send has no application process waiting for a reply. DREAM still
+uses its VM-owned synthetic host pid where BEAM tracing or a distribution
+control message requires a sender identity. `send_owned` changes term
+ownership and construction cost, not tracing or wire semantics.
 
 Blocking callers use the corresponding `call_blocking`, `cast_blocking`, and
 `send_blocking` methods. Blocking calls require a timeout and drop their reply

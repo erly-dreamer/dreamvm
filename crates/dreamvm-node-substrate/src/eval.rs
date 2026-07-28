@@ -482,9 +482,8 @@ impl EvalHandle {
     ///
     /// Panics when called from an asynchronous Tokio execution context. Use it
     /// from an ordinary OS thread or DREAM's thread process home.
-    pub fn send_blocking(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
-        let msg =
-            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&msg), self.vm_identity_domain())?;
+    pub fn send_blocking(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
+        let msg = transfer_off_heap_term_to_vm(msg, self.vm_identity_domain())?;
         let result = self.ingress.blocking_send(HostOp::OffVmSend {
             from: self.caller.clone(),
             dest,

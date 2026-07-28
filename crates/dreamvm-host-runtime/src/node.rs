@@ -61,14 +61,17 @@ use dreamvm_nif::{
 };
 #[cfg(feature = "beam")]
 use dreamvm_nif::{ExceptionClass, encode_to_term};
-use dreamvm_node_substrate::{EvalHandle, QueryHandle, SendDest};
+use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 use dreamvm_process::CompletionSender;
 pub use dreamvm_process::RegName as RegisteredNameOwner;
 use dreamvm_sched::{
     ChildFactoryPanic, ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildLease,
     SpawnChildRequest,
 };
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{
+    AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term, TermTransferError,
+    next_ref_counter, ref_counter_words,
+};
 use erly_genserver_core::GenServerError;
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
 #[cfg(test)]
@@ -342,6 +345,14 @@ pub enum AtomInternError {
         /// The atom-table failure that rejected the operation.
         source: dreamvm_atom_table::AtomTableError,
     },
+}
+
+/// Why [`Node::make_ref`] could not mint a VM-owned reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReferenceMintError {
+    /// The VM stopped accepting external work before the reference was minted.
+    #[error("VM stopped before a reference could be minted")]
+    VmStopped,
 }
 
 impl std::fmt::Display for AtomInternError {
@@ -928,6 +939,21 @@ impl ProcessHandle {
         self.node.send(self, msg).await
     }
 
+    /// Consume and send an already detached term without encoding it again.
+    ///
+    /// Use this when work on another task or thread retained an [`OwnedTerm`]
+    /// for later delivery. On `Ok(())`, the VM owns the queued message and it
+    /// cannot be recalled. On cancellation before ingress or on `Err`, the
+    /// consumed owner is dropped and cannot be recovered.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future before VM ingress accepts the send abandons it and
+    /// drops the message. After `Ok(())`, the message is queued.
+    pub async fn send_owned(&self, msg: OwnedTerm) -> Result<(), SendError> {
+        self.node.send_owned(self, msg).await
+    }
+
     /// Blocking counterpart to [`Self::send`].
     ///
     /// # Panics
@@ -935,6 +961,18 @@ impl ProcessHandle {
     /// Follows [`Node::send_blocking`]'s runtime-context contract.
     pub fn send_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
         self.node.send_blocking(self, msg)
+    }
+
+    /// Blocking counterpart to [`Self::send_owned`].
+    ///
+    /// The consumed message is dropped on `Err`; after `Ok(())`, ownership has
+    /// moved into the VM's ingress queue.
+    ///
+    /// # Panics
+    ///
+    /// Follows [`Node::send_owned_blocking`]'s runtime-context contract.
+    pub fn send_owned_blocking(&self, msg: OwnedTerm) -> Result<(), SendError> {
+        self.node.send_owned_blocking(self, msg)
     }
 
     /// Cast a message to this process without waiting for a reply.
@@ -1359,6 +1397,30 @@ impl Node {
             .map_err(AtomInternError::from)
     }
 
+    /// Mint a fresh BEAM reference owned by this VM.
+    ///
+    /// The result is already detached, so it can be retained across tasks or
+    /// threads and later sent as an [`OwnedTerm`]. This method uses the same
+    /// process-wide reference counter as monitors, timers, and
+    /// `erlang:make_ref/0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReferenceMintError::VmStopped`] after the VM stops accepting
+    /// external work or its identity domain reaches terminal teardown. A call
+    /// racing shutdown may still succeed while both remain active.
+    pub fn make_ref(&self) -> Result<OwnedTerm, ReferenceMintError> {
+        if self.eval.vm_ingress_is_closed() {
+            return Err(ReferenceMintError::VmStopped);
+        }
+        let reference = self
+            .eval
+            .vm_identity_domain()
+            .mint_ref(ref_counter_words(next_ref_counter()))
+            .map_err(|_| ReferenceMintError::VmStopped)?;
+        Ok(OwnedTerm::from_raw(&Term::reference(reference)))
+    }
+
     /// Read node-wide process memory totals.
     ///
     /// These totals cover VM-managed process heaps and mailbox lengths. They do
@@ -1469,7 +1531,7 @@ impl Node {
                 .map_err(DetachedReplyError::Scope)?;
             let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
             self.eval
-                .send_blocking(dest, msg)
+                .send_blocking(dest, OffHeapTerm::detach(&msg))
                 .map_err(|_| DetachedReplyError::VmStopped)
         })
     }
@@ -2381,6 +2443,28 @@ impl Node {
         self.send_encoded(to.into_node_dest(), term).await
     }
 
+    /// Consume and send an already detached term without encoding it again.
+    ///
+    /// This is the direct path for a value retained across a task, thread, or
+    /// suspension. Destination resolution and VM-identity admission are the
+    /// same as [`Self::send`]. Same-VM resource and binary owners remain shared;
+    /// identities that cannot safely enter this VM return
+    /// [`SendError::Transfer`] before the operation is queued.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future before VM ingress accepts the send abandons it and
+    /// drops the consumed message. After `Ok(())`, the VM owns the queued
+    /// message and it cannot be recalled.
+    pub async fn send_owned(
+        &self,
+        to: impl IntoNodeDest,
+        message: OwnedTerm,
+    ) -> Result<(), SendError> {
+        self.send_encoded(to.into_node_dest(), message.into_off_heap())
+            .await
+    }
+
     async fn send_encoded(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
         let dest = self
             .resolve_dest(to, Self::RESOLVE_TIMEOUT)
@@ -2389,7 +2473,7 @@ impl Node {
         self.eval
             .send(dest, term)
             .await
-            .map_err(|_| SendError::VmStopped)
+            .map_err(send_dispatch_error)
     }
 
     /// Send `msg` synchronously, waiting only for VM ingress capacity. The
@@ -2408,14 +2492,32 @@ impl Node {
         self.send_encoded_blocking(to.into_node_dest(), term)
     }
 
+    /// Blocking counterpart to [`Self::send_owned`].
+    ///
+    /// It consumes the detached owner and waits only for destination
+    /// resolution and VM ingress capacity. The message is dropped on `Err`;
+    /// after `Ok(())`, it is queued and cannot be recalled.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn send_owned_blocking(
+        &self,
+        to: impl IntoNodeDest,
+        message: OwnedTerm,
+    ) -> Result<(), SendError> {
+        self.send_encoded_blocking(to.into_node_dest(), message.into_off_heap())
+    }
+
     fn send_encoded_blocking(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
         crate::blocking::run(|| {
             let dest = self
                 .resolve_dest_blocking(to, BlockingDeadline::new(Self::RESOLVE_TIMEOUT))
                 .map_err(send_resolution_error)?;
             self.eval
-                .send_blocking(dest, term.into_term())
-                .map_err(|_| SendError::VmStopped)
+                .send_blocking(dest, term)
+                .map_err(send_dispatch_error)
         })
     }
 
@@ -3550,6 +3652,14 @@ fn send_resolution_error(error: ResolveDestError) -> SendError {
     }
 }
 
+fn send_dispatch_error(error: EvalDispatchError) -> SendError {
+    match error {
+        EvalDispatchError::SchedulerGone | EvalDispatchError::Full => SendError::VmStopped,
+        EvalDispatchError::Transfer(TermTransferError::DestinationTerminal) => SendError::VmStopped,
+        EvalDispatchError::Transfer(error) => SendError::Transfer(error),
+    }
+}
+
 /// Why a destination cannot be used by a [`Node`] operation.
 ///
 /// VM-scoped process handles are checked by both async and blocking methods.
@@ -3686,7 +3796,8 @@ impl std::error::Error for DetachedReplyError {
     }
 }
 
-/// Why a [`Node::send`] or [`Node::cast`] could not be delivered.
+/// Why a [`Node::send`], [`Node::send_owned`], or [`Node::cast`] could not be
+/// delivered.
 #[derive(Debug)]
 pub enum SendError {
     /// The VM stopped before the operation was queued.
@@ -3699,6 +3810,8 @@ pub enum SendError {
     /// The process handle belongs to another VM, or the blocking path was
     /// given a destination that requires asynchronous resolution.
     Destination(NodeDestError),
+    /// The message carries an identity that cannot safely enter this VM.
+    Transfer(TermTransferError),
 }
 
 impl std::fmt::Display for SendError {
@@ -3707,6 +3820,7 @@ impl std::fmt::Display for SendError {
             Self::VmStopped => f.write_str("VM stopped before send was queued"),
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::Destination(error) => write!(f, "send destination invalid: {error}"),
+            Self::Transfer(error) => write!(f, "send term transfer failed: {error}"),
         }
     }
 }
@@ -3716,6 +3830,7 @@ impl std::error::Error for SendError {
         match self {
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
+            Self::Transfer(error) => Some(error),
             Self::VmStopped => None,
         }
     }

@@ -512,6 +512,13 @@ pub mod process {
     //! feature-invariant, so another dependency enabling `beam` cannot
     //! invalidate native application source.
     //!
+    //! Detached work can keep an arbitrary
+    //! [`OwnedTerm`](crate::codec::OwnedTerm), then consume it through
+    //! [`ProcessHandle::send_owned`] or [`Node::send_owned`] without encoding
+    //! and detaching it again. Their blocking siblings provide the same
+    //! ownership handoff to ordinary threads. [`Node::make_ref`] constructs a
+    //! fresh VM-owned reference as an `OwnedTerm` for correlation tags.
+    //!
     //! Lifecycle waits use BEAM monitor semantics. Async code chooses
     //! [`ProcessHandle::wait`] or [`ProcessHandle::wait_timeout`]; an ordinary
     //! host thread chooses [`ProcessHandle::wait_blocking`] or
@@ -715,12 +722,13 @@ pub mod process {
         EvalError, ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome,
         NoMessage, Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError,
         PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit,
-        ProcessLimitError, ProcessMonitor, ProcessSpec, RecvTimeout, RegisteredNameOwner,
-        ResolveError, RestartType, SendError, ServiceContext, ServiceSpec, ServiceStart, Shutdown,
-        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
-        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
+        ProcessLimitError, ProcessMonitor, ProcessSpec, RecvTimeout, ReferenceMintError,
+        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceContext, ServiceSpec,
+        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
+        TypedHibernate, WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.

@@ -308,6 +308,34 @@ hashes differently; use `cmp_arith` when those values should compare as
 numerically equal. Choose `OwnedTerm` only when the value must survive its
 borrow or cross a thread or suspension boundary.
 
+When that retained value is ready for a mailbox, consume it through
+`ProcessHandle::send_owned` or `Node::send_owned`. These methods pass its
+detached storage directly to the VM instead of encoding and detaching it
+again:
+
+```rust,ignore
+let retained = OwnedTerm::encode_owned(work_result);
+worker.send_owned(retained).await?;
+```
+
+The send consumes the owner. Cancelling before ingress or receiving an error
+drops the value; success moves it into the queued message. Cloning first is the
+explicit way to keep another owner. Binaries and resources keep their
+reference-counted backing on a same-VM send.
+
+Some values need a VM to construct them. Fixed atoms and portable terms do not;
+dynamic atoms use `Node::intern_atom`, and a fresh reference uses
+`Node::make_ref`. The returned reference is an `OwnedTerm` tied to that VM's
+identity space and can be used as a correlation tag:
+
+```rust,ignore
+let tag = node.make_ref()?;
+worker.send_owned(tag).await?;
+```
+
+The `Node` supplies the VM ownership explicitly. DREAM does not expose an
+ambient term environment or a second retained-term owner.
+
 ## Accept iodata
 
 `IoData` is a decode-only convenience for Erlang and Elixir iodata. It accepts

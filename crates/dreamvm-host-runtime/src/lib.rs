@@ -55,6 +55,10 @@
 //!   spawning, and introspection.
 //! - [`ProcessHandle`] and [`SupervisorHandle`] address a live process or
 //!   supervisor tree.
+//! - [`dreamvm_nif::OwnedTerm`] retains an arbitrary value across tasks or
+//!   threads. Consume it with [`Node::send_owned`] or
+//!   [`ProcessHandle::send_owned`] to avoid encoding it again; create a
+//!   VM-owned correlation reference with [`Node::make_ref`].
 //! - [`ServiceSpec`] and [`SupervisorSpec`] describe typed gen_servers and
 //!   Rust supervision trees.
 //! - [`ProcessSpec`] selects a process home for a typed native process.
@@ -304,7 +308,7 @@ pub use node::CompileError;
 pub use node::{
     AtomInternError, CallError, DetachedReplyError, EvalError, IntoNodeDest, IntrospectionError,
     MultiCallOutcome, Node, NodeDest, NodeDestError, ProcessHandle, ProcessHome,
-    RegisteredNameOwner, ResolveError, SendError, SpawnError, SupervisorChild,
+    ReferenceMintError, RegisteredNameOwner, ResolveError, SendError, SpawnError, SupervisorChild,
     SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle, WaitError,
 };
 // Async and bounded-thread process homes.

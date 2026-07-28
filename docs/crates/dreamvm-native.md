@@ -120,7 +120,10 @@ consumer; it is not a requirement that every public item be glob-importable.
   names, and unknown node-down reasons use the same `OwnedTerm` exposed by
   `codec`.
 - `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
-  Rust supervisors, and the async, thread, and fiber process homes.
+  Rust supervisors, and the async, thread, and fiber process homes. Retained
+  `OwnedTerm` values can be consumed through the handles' direct owned-send
+  methods, while `Node::make_ref` supplies an explicitly VM-owned correlation
+  tag.
 - `embed` owns `Vm`, `VmConfig`, runtime ownership, named-node and
   in-process full-mesh configuration, checked BEAM scheduler topology,
   VM-local child commands, and shutdown.
@@ -353,6 +356,11 @@ instead of translating them into a second set of startup variants.
   VM's lifecycle and atom quota. `AtomInternError` distinguishes a stopped VM
   from atom-policy rejection and retains `AtomTableError` as the rejection's
   typed source.
+- `OwnedTerm` is the only retained-term owner. `send_owned` consumes it through
+  the ordinary destination and ingress path without another encode/detach
+  traversal. `Node::make_ref` mints the one VM-sensitive retained value through
+  the exact node handle; the facade exposes no ambient environment or saved
+  handle generation.
 - `Vm::start` can create several independent VMs in one process. With the
   default `beam` feature, `SchedulerTopology` selects the total and initially
   online BEAM reduction workers for each local VM. Native process homes retain

@@ -1,0 +1,444 @@
+//! Retained native terms cross the off-VM ingress boundary without re-encoding.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+#[cfg(feature = "beam")]
+use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{
+    Node, NodeDestError, ProcessHandle, ProcessSpec, ReferenceMintError, SchedulerRuntime,
+    SendError,
+};
+#[cfg(feature = "beam")]
+use dreamvm_host_runtime::{ThreadTierPool, runtime_assembly};
+use dreamvm_messaging::Delivery;
+use dreamvm_nif::{Bytes, OwnedTerm};
+use dreamvm_resources::Resource;
+use dreamvm_sched::Scheduler;
+#[cfg(feature = "beam")]
+use dreamvm_term::Ref as DreamRef;
+use dreamvm_term::{MagicPayload, Term, TermTransferError};
+use erly_symbols::Atom;
+#[cfg(feature = "beam")]
+use erly_symbols::Ref as ErlRef;
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("test atom")
+}
+
+fn scheduler(node: Option<&str>) -> Scheduler {
+    #[cfg(feature = "beam")]
+    {
+        common::scheduler_on_node(AtomTable::default(), BifTable::new(), node)
+    }
+    #[cfg(not(feature = "beam"))]
+    {
+        assert!(node.is_none(), "native-only tests cannot name a node");
+        Scheduler::new()
+    }
+}
+
+fn runtime() -> SchedulerRuntime {
+    SchedulerRuntime::spawn(scheduler(None)).expect("scheduler runtime starts")
+}
+
+fn receiver(
+    node: &Node,
+    count: usize,
+) -> (ProcessHandle, std::sync::mpsc::Receiver<Vec<OwnedTerm>>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let process = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            let mut messages = Vec::with_capacity(count);
+            for _ in 0..count {
+                match ctx.recv::<OwnedTerm>().await {
+                    Some(Delivery::Info(message)) => messages.push(message),
+                    other => panic!("expected retained info message, got {other:?}"),
+                }
+            }
+            tx.send(messages).expect("return retained messages");
+            Ok(())
+        }))
+        .expect("spawn retained-term receiver");
+    (process, rx)
+}
+
+fn recv_messages(rx: std::sync::mpsc::Receiver<Vec<OwnedTerm>>, count: usize) -> Vec<OwnedTerm> {
+    let messages = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("receiver returns retained messages");
+    assert_eq!(messages.len(), count);
+    messages
+}
+
+struct RetainedBytes {
+    bytes: Vec<u8>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for RetainedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for RetainedBytes {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn retained_binary(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> OwnedTerm {
+    let owner = Arc::new(RetainedBytes { bytes, drops });
+    let raw = Term::compat_binary_from_owner(Arc::clone(&owner), owner.bytes.len());
+    let owned = OwnedTerm::from_raw(&raw);
+    drop(raw);
+    drop(owner);
+    owned
+}
+
+struct ResourceProbe {
+    value: usize,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for ResourceProbe {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct MagicProbe {
+    value: usize,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for MagicProbe {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn public_retained_handles_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<Node>();
+    assert_send_sync::<ProcessHandle>();
+    assert_send_sync::<OwnedTerm>();
+}
+
+#[test]
+fn make_ref_is_unique_vm_owned_decodable_and_terminal_aware() {
+    let vm = runtime();
+    let node = vm.node().clone();
+
+    let first = node.make_ref().expect("mint first reference");
+    let second = node.make_ref().expect("mint second reference");
+    assert_ne!(first, second);
+    assert!(
+        first
+            .borrow()
+            .raw()
+            .as_reference()
+            .expect("reference term")
+            .is_internal()
+    );
+    assert_eq!(
+        first.decode::<OwnedTerm>().expect("decode retained ref"),
+        first
+    );
+
+    drop(vm);
+    assert_eq!(node.make_ref(), Err(ReferenceMintError::VmStopped));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_and_blocking_owned_sends_preserve_large_and_deep_terms() {
+    let vm = runtime();
+    let node = vm.node().clone();
+    let (process, rx) = receiver(&node, 4);
+
+    let mut deep = Term::nil();
+    for value in 0..4_096 {
+        deep = Term::cons(Term::int(value), deep);
+    }
+    let deep = OwnedTerm::from_raw(&deep);
+    let binary = OwnedTerm::encode_owned(Bytes::from(vec![0xA5; 64 * 1024]));
+    let expected_deep = deep.clone();
+    let expected_binary = binary.clone();
+
+    process
+        .send_owned(deep.clone())
+        .await
+        .expect("async retained send");
+    process
+        .send_owned_blocking(binary.clone())
+        .expect("blocking retained send");
+    node.send_owned(&process, deep)
+        .await
+        .expect("node async retained send");
+    node.send_owned_blocking(&process, binary)
+        .expect("node blocking retained send");
+
+    let messages = recv_messages(rx, 4);
+    assert_eq!(messages[0], expected_deep);
+    assert_eq!(messages[1], expected_binary);
+    assert_eq!(messages[2], expected_deep);
+    assert_eq!(messages[3], expected_binary);
+}
+
+#[test]
+fn same_vm_send_retains_resource_binary_owner_and_magic_payload() {
+    let vm = runtime();
+    let node = vm.node().clone();
+    let (process, rx) = receiver(&node, 3);
+
+    let resource_drops = Arc::new(AtomicUsize::new(0));
+    let resource = Resource::new_unregistered(ResourceProbe {
+        value: 41,
+        drops: Arc::clone(&resource_drops),
+    });
+    let resource_message = OwnedTerm::encode(&resource);
+    drop(resource);
+
+    let binary_drops = Arc::new(AtomicUsize::new(0));
+    let binary_message = retained_binary(vec![0xBC; 4_096], Arc::clone(&binary_drops));
+
+    let magic_drops = Arc::new(AtomicUsize::new(0));
+    let ordinary_ref = node.make_ref().expect("mint magic identity");
+    let reference = ordinary_ref
+        .borrow()
+        .raw()
+        .as_reference()
+        .expect("reference term")
+        .clone();
+    let magic_owner = Arc::new(MagicProbe {
+        value: 73,
+        drops: Arc::clone(&magic_drops),
+    });
+    let magic_raw = Term::magic_reference(reference, MagicPayload::new(Arc::clone(&magic_owner)));
+    let magic_message = OwnedTerm::from_raw(&magic_raw);
+    drop(magic_raw);
+    drop(magic_owner);
+
+    process
+        .send_owned_blocking(resource_message)
+        .expect("send resource");
+    process
+        .send_owned_blocking(binary_message)
+        .expect("send retained binary");
+    process
+        .send_owned_blocking(magic_message)
+        .expect("send magic payload");
+
+    let mut messages = recv_messages(rx, 3);
+    let received_resource = messages[0]
+        .decode::<Resource<ResourceProbe>>()
+        .expect("resource identity survives");
+    assert_eq!(
+        received_resource
+            .with_value(|probe| probe.value)
+            .expect("resource remains open"),
+        41
+    );
+    assert_eq!(
+        messages[1]
+            .decode::<Bytes>()
+            .expect("retained binary remains a binary")
+            .as_ref(),
+        &[0xBC; 4_096]
+    );
+    assert_eq!(
+        messages[2]
+            .borrow()
+            .raw()
+            .magic_payload()
+            .and_then(|payload| payload.downcast_ref::<MagicProbe>())
+            .map(|probe| probe.value),
+        Some(73)
+    );
+    assert!(
+        messages[2]
+            .borrow()
+            .raw()
+            .as_reference()
+            .expect("magic reference")
+            .is_internal()
+    );
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(binary_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+
+    drop(received_resource);
+    messages.clear();
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(binary_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_vm_send_admits_portable_values_and_rejects_local_authority() {
+    let vm_a = runtime();
+    let vm_b = runtime();
+    let node_a = vm_a.node().clone();
+    let node_b = vm_b.node().clone();
+    let (receiver_b, rx) = receiver(&node_b, 1);
+
+    node_b
+        .send_owned(
+            &receiver_b,
+            OwnedTerm::encode_owned(("portable".to_owned(), 7_u64)),
+        )
+        .await
+        .expect("portable retained term crosses VMs");
+    assert_eq!(
+        recv_messages(rx, 1)[0]
+            .decode::<(String, u64)>()
+            .expect("portable payload"),
+        ("portable".to_owned(), 7)
+    );
+
+    let local_reference = node_a.make_ref().expect("source reference");
+    assert!(matches!(
+        node_b
+            .send_owned(&receiver_b, local_reference.clone())
+            .await,
+        Err(SendError::Transfer(TermTransferError::NonPortableSource))
+    ));
+    assert!(matches!(
+        node_b.send_owned(&receiver_b, local_reference).await,
+        Err(SendError::Transfer(TermTransferError::NonPortableSource))
+    ));
+
+    let (receiver_a, _) = receiver(&node_a, 0);
+    assert!(matches!(
+        node_b
+            .send_owned(&receiver_a, OwnedTerm::encode(&99_u64))
+            .await,
+        Err(SendError::Destination(
+            NodeDestError::ForeignProcessHandle { .. }
+        ))
+    ));
+}
+
+#[cfg(feature = "beam")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distributed_source_identity_externalizes_once_and_external_stays_external() {
+    let vm_a = SchedulerRuntime::spawn(scheduler(Some("retained_a@127.0.0.1")))
+        .expect("source runtime starts");
+    let vm_b = SchedulerRuntime::spawn(scheduler(Some("retained_b@127.0.0.1")))
+        .expect("destination runtime starts");
+    let node_a = vm_a.node().clone();
+    let node_b = vm_b.node().clone();
+    let (receiver_b, rx) = receiver(&node_b, 2);
+
+    let internal = node_a.make_ref().expect("source reference");
+    let expected = internal
+        .borrow()
+        .raw()
+        .as_reference()
+        .expect("reference")
+        .to_erly();
+    node_b
+        .send_owned(&receiver_b, internal)
+        .await
+        .expect("distributed source externalizes");
+
+    let external = DreamRef::external(
+        ErlRef::new(atom("peer@retained.test"), 9, &[31, 0, 0]).expect("external reference"),
+    );
+    let expected_external = external.to_erly();
+    node_b
+        .send_owned(&receiver_b, OwnedTerm::from_raw(&Term::reference(external)))
+        .await
+        .expect("external identity remains portable");
+
+    let messages = recv_messages(rx, 2);
+    let moved = messages[0]
+        .borrow()
+        .raw()
+        .as_reference()
+        .expect("moved reference");
+    assert!(!moved.is_internal());
+    assert_eq!(moved.to_erly(), expected);
+    let unchanged = messages[1]
+        .borrow()
+        .raw()
+        .as_reference()
+        .expect("external reference");
+    assert!(!unchanged.is_internal());
+    assert_eq!(unchanged.to_erly(), expected_external);
+}
+
+#[cfg(feature = "beam")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_drops_the_consumed_owner_once() {
+    let sched = scheduler(None);
+    let ingress = sched.host_op_bounded_sender();
+    loop {
+        match ingress.try_send(dreamvm_node_substrate::HostOp::Unregister {
+            name: atom("saturate"),
+        }) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                panic!("ingress closed before saturation")
+            }
+        }
+    }
+    let saturated = runtime_assembly::node_from_runtime_parts(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        sched.arc_atom_table(),
+        ThreadTierPool::new(1),
+    );
+    let cancelled_drops = Arc::new(AtomicUsize::new(0));
+    let cancelled = retained_binary(vec![1; 128], Arc::clone(&cancelled_drops));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            saturated.send_owned(atom("nowhere"), cancelled),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(cancelled_drops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_vm_drops_the_consumed_owner_once() {
+    let vm = runtime();
+    let stopped_node = vm.node().clone();
+    drop(vm);
+    let stopped_drops = Arc::new(AtomicUsize::new(0));
+    let stopped = retained_binary(vec![2; 128], Arc::clone(&stopped_drops));
+    assert!(matches!(
+        stopped_node.send_owned(atom("nowhere"), stopped).await,
+        Err(SendError::VmStopped)
+    ));
+    assert_eq!(stopped_drops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_pid_send_still_reports_queue_success() {
+    let vm = runtime();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            Ok(())
+        }))
+        .expect("spawn short-lived process");
+    process.wait().await.expect("observe process exit");
+    process
+        .send_owned(OwnedTerm::encode_owned("dropped".to_owned()))
+        .await
+        .expect("BEAM send to a dead pid succeeds");
+}
