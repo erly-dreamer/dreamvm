@@ -855,7 +855,7 @@ opportunity, but per the trust model that is out of scope.
   mid-session, post-condition trace state cleared. Uses
   `OtpFixture::start(...) -> Option` returning `None` when
   the OTP toolchain is absent; no `#[ignore]`.
-- **Inline unit tests**: `src/session.rs` (17 tests,
+- **Inline unit tests**: `src/session.rs` (18 tests,
   `is_badrpc` detection and reply parsing --
   `check_trace_pattern_reply_*`, `check_setup_reply_*`,
   `parse_listen_port_reply_*`); `src/limits.rs` (4 tests,

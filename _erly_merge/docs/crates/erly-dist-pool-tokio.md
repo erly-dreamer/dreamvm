@@ -218,6 +218,11 @@ is the project-wide async-cancellation discipline; see
 For `fan_out`, dropping the result is equivalent to dropping
 each per-peer `with_peer` future independently.
 
+For `poll_events`, an overflow marker is consumed only after
+the poller owns the shared work-queue receiver. Cancelling a
+poller while it waits for that receiver leaves the marker for
+the next poll.
+
 `Pool::shutdown().await` signals every `Up` peer's actor, then
 awaits each peer's completion (via `JoinHandle` under
 `TaskPerPeer`, via a `oneshot::Receiver<()>` driven by a Drop

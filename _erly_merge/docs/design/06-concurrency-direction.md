@@ -210,6 +210,7 @@ pub trait Adapter {
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
     fn waker(&self) -> Self::Waker;
+    fn negotiated_flags(&self) -> DFlags;
 }
 ```
 
@@ -228,6 +229,7 @@ pub trait LocalAsyncAdapter {
     type Error: std::error::Error + Send + Sync + 'static;
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
     async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error>;
+    fn negotiated_flags(&self) -> DFlags;
 }
 ```
 
@@ -278,6 +280,7 @@ pub trait Adapter {
     type Error;
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
+    fn negotiated_flags(&self) -> DFlags;
 
     /// Return a handle that interrupts the next (or in-progress) `poll`.
     /// The handle is `Send + Sync + Clone` and cheap to invoke.

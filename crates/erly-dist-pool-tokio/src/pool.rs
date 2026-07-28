@@ -788,19 +788,6 @@ where
     /// none are immediately available.
     pub async fn poll_events(&self, timeout: Duration) -> Vec<PoolEvent> {
         let started = Instant::now();
-        let mut events = Vec::new();
-
-        // Prepend EventsDropped marker if any were lost.
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.events_dropped > 0 {
-                let dropped = std::mem::take(&mut inner.events_dropped);
-                events.push(PoolEvent::EventsDropped {
-                    dropped,
-                    at: Instant::now(),
-                });
-            }
-        }
 
         // The async receiver mutex lets an empty drain park on `recv`
         // without holding a blocking mutex or repeatedly rescheduling the
@@ -811,9 +798,24 @@ where
             Ok(rx) => rx,
             Err(_) => match tokio::time::timeout(timeout, self.events_rx.lock()).await {
                 Ok(rx) => rx,
-                Err(_) => return events,
+                Err(_) => return Vec::new(),
             },
         };
+
+        // Do not destructively consume the overflow marker until this poller
+        // owns the receiver. A future cancelled while waiting for `events_rx`
+        // must leave the marker for the next poller.
+        let mut events = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.events_dropped > 0 {
+                let dropped = std::mem::take(&mut inner.events_dropped);
+                events.push(PoolEvent::EventsDropped {
+                    dropped,
+                    at: Instant::now(),
+                });
+            }
+        }
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
         }
@@ -1784,9 +1786,54 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{NextState, compute_next_state, emit_clean_disconnect};
-    use erly_dist_pool_types::ReconnectPolicy;
+    use super::{NextState, Pool, PoolLayout, compute_next_state, emit_clean_disconnect};
+    use erly_dist_pool_types::{ConnectError, PoolConfig, PoolEvent, ReconnectPolicy};
+    use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn cancelled_poll_waiting_for_receiver_preserves_dropped_marker() {
+        let pool = Pool::with_connector(
+            PoolConfig::default(),
+            mock_local_caller(),
+            PoolLayout::TaskPerPeer,
+            |_node| {
+                let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+            },
+        );
+
+        let held_rx = pool.events_rx.lock().await;
+        pool.inner.lock().unwrap().events_dropped = 3;
+
+        let mut contender = Box::pin(pool.poll_events(Duration::from_secs(1)));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(contender.as_mut().poll(&mut context), Poll::Pending),
+            "contending poll must wait for the receiver mutex"
+        );
+        drop(contender);
+
+        assert_eq!(
+            pool.inner.lock().unwrap().events_dropped,
+            3,
+            "cancelling before receiver ownership must preserve the marker"
+        );
+        drop(held_rx);
+
+        let events = pool.poll_events(Duration::ZERO).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [PoolEvent::EventsDropped { dropped: 3, .. }]
+            ),
+            "the next poll must observe the preserved marker, got {events:?}"
+        );
+
+        let _ = pool.shutdown().await;
+    }
 
     /// The normal clean-removal case: no entry holds the slot when the
     /// notice is processed, so the departure is emitted.
