@@ -92,11 +92,9 @@ fn local_gen_call_to_file_server_2_round_trips() {
             .expect("test process capacity");
 
     // (2) Register file_server_2 -> supervisor_pid and launch the drive task.
-    //     The Tx mints host self-pids from the SAME generator the table spawns
-    //     from (`sched.arc_pid_gen()`, ADR 0015 C6), so a host self-pid can
-    //     never collide with a table-spawned pid; file_server_2 stays bound to
-    //     supervisor_pid (the host's own duplicate registration loses the race
-    //     -- see the module doc).
+    //     The drive seeds the Tx with the resident supervisor pid, so every
+    //     reply carries a live process-table sender authority. The erly host's
+    //     own duplicate file_server_2 registration loses to this binding.
     // `start` returns the FileDeviceDriver for the `{open, ...}` streaming path;
     // this test exercises only the whole-file `{read_file, ...}` round-trip
     // (no device pid), so the driver is unused here. The streaming-device path

@@ -78,8 +78,9 @@ pub struct FileHostInbound {
 }
 
 /// The scheduler-side wiring a [`SupervisedFileHost`] needs to talk to the
-/// `ProcessTable`: the three inputs `DreamSubstrateTx::new` takes, in one
-/// bundle. The drive task builds its `DreamSubstrateTx` from these, and
+/// `ProcessTable`: the shared inputs `DreamSubstrateTx::with_self_pid` takes, in
+/// one bundle. The drive task builds its `DreamSubstrateTx` from these and the
+/// resident supervisor pid, and
 /// [`SupervisedFileHost::start`] reuses `host_op_tx` to push the authoritative
 /// `file_server_2` name registration.
 ///
@@ -193,6 +194,7 @@ impl SupervisedFileHost {
             "file_server_2",
             exit_route,
             drive(
+                supervisor_pid.clone(),
                 inbound.rx,
                 device_msg_rx,
                 lifecycle_tx,
@@ -647,9 +649,11 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 /// message, and replies via the substrate.
 ///
 /// Runs until the inbound channel closes (the supervisor dropped its sender on
-/// exit). Construction calls `FileHost::with_substrate`, which issues the host's
-/// own `spawn_local_named("file_server_2", _)` (the duplicate registration that
-/// loses to the supervisor's -- see the module doc).
+/// exit). The substrate's outbound sender identity is the resident supervisor
+/// pid. Construction still calls `FileHost::with_substrate`, which issues the
+/// host's own `spawn_local_named("file_server_2", _)`; its duplicate registration
+/// loses to the supervisor's, while `with_self_pid` prevents that setup identity
+/// from replacing the sender authority.
 ///
 /// The loop `select!`s over two scheduler -> tokio channels:
 /// - `inbound_rx` -- `'$gen_call'` envelopes (whole-file ops + `{open, ...}`).
@@ -661,6 +665,7 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 ///   device teardown's `terminate_local` is observed).
 #[allow(clippy::too_many_arguments)]
 async fn drive(
+    supervisor_pid: DreamPid,
     mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     mut device_msg_rx: UnboundedReceiver<(DreamPid, dreamvm_term::OffHeapTerm)>,
     lifecycle_tx: StdSender<DeviceLifecycle>,
@@ -671,12 +676,19 @@ async fn drive(
     root: FileRoot,
     config: FileHostConfig,
 ) {
-    let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        pid_gen,
+        Arc::clone(&atom_table),
+        supervisor_pid.to_erly(),
+    );
 
-    // with_substrate mints the host's self-pid and queues its own
-    // HostOp::Register for file_server_2 (which loses to the supervisor's
-    // earlier one). Served through the observing wrapper so the host's
-    // self-pid (a spawn_local_named rather than a device) is not mistaken for a device.
+    // with_substrate mints its setup pid and queues its own HostOp::Register for
+    // file_server_2 (which loses to the supervisor's earlier one). The seeded
+    // self-pid remains the outbound sender, so every ordinary HostOp::Send /
+    // HostOp::Reply retains a resident process-table authority. Serve setup
+    // through the observing wrapper so its spawn_local_named pid is not
+    // mistaken for a device.
     let mut host = {
         let mut obs = DeviceObservingTx {
             inner: &mut tx,

@@ -153,10 +153,10 @@ section. This amendment is the binding record.
 1. **The host shares the table's `PidGenerator` (fixed now, chunk C6).**
    `DreamSubstrateTx` minted self-pids from a *separate*
    `Arc<PidGenerator>` than the table owns by value; the two have
-   independent atomic counters and would mint colliding `ErlPid`s. Inert
-   for `file_server_2` (it never uses its self-pid -- the name binds to
-   the real supervisor pid), but a latent identity-corruption class the
-   moment a host uses its minted pid (erpc, supervisor). **Decision:**
+   independent atomic counters and would mint colliding `ErlPid`s. The
+   `file_server_2` bridge binds its outbound sender authority to its real
+   resident supervisor pid; the shared generator remains required for device
+   pids and for hosts that mint their own resident processes. **Decision:**
    make `ProcessTable` hold `Arc<PidGenerator>`, expose
    `ProcessTable::arc_pid_gen()` / `Scheduler::arc_pid_gen()` (mirroring
    `arc_atom_table()`), and feed `SubstrateWiring` from it. `next(&self)`
