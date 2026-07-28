@@ -47,9 +47,9 @@ use dreamvm_error::{
 // naming them. Only the six hand-written process shims below (`exit/2`,
 // `exit_signal/{2,3}`, `alias/{0,1}`, `unalias/1`) carry explicit submits.
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, ProcessBifFn,
-    ProcessBifRegistration, ProcessPriority, ProcessStatus, ProcessTable, RegName, Signal,
-    SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
+    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, OutgoingMonitorTarget,
+    ProcessBifFn, ProcessBifRegistration, ProcessPriority, ProcessStatus, ProcessTable, RegName,
+    Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{
@@ -57,11 +57,13 @@ use dreamvm_term::{
 };
 #[cfg(test)]
 use erly_symbols::Atom;
+use erly_symbols::NodeName;
+#[cfg(test)]
+use erly_symbols::Pid as ErlPid;
 #[cfg(test)]
 use erly_symbols::Port as ErlPort;
 #[cfg(test)]
 use erly_symbols::Ref as ErlRef;
-use erly_symbols::{NodeName, Pid as ErlPid};
 use rustc_hash::FxHashMap as HashMap;
 
 // ---------------------------------------------------------------------------
@@ -3330,8 +3332,8 @@ fn bif_monitor_2(
 
 /// Set up the cross-node `{Name, Node}` remote-monitor (the remote arm of
 /// `monitor/2,3`): queue the outbound name-target `DOP_MONITOR_P`, record the
-/// watcher-side bookkeeping (`monitors_out` placeholder + the `name_monitors_out`
-/// `{Name, Node}` DOWN-object override), and auto-connect the peer.
+/// watcher-side typed `{Name, Node}` target in `monitors_out`, and auto-connect
+/// the peer. No placeholder pid is manufactured for a registered name.
 ///
 /// Shared by the `monitor/2,3` BIF and the native `Env::monitor_name` verb
 /// (v0.8 C6), so a native process monitors a remote registered name through the
@@ -3367,12 +3369,11 @@ pub fn setup_remote_name_monitor(
     }
     // Cross-node name monitor: queue an outbound name-target `DOP_MONITOR_P` and
     // record the watcher-side bookkeeping. The queued carrier retains the
-    // registered-name role directly; the process-local monitor map keeps a
-    // placeholder solely as its existing target-index value.
+    // registered-name role directly; the process-local monitor map retains
+    // that semantic object without fabricating a process pid.
     let node_atom = node_idx.atom().clone();
     let name_atom = name_idx.atom().clone();
     NodeName::parse(node_atom.as_str()).map_err(|_| Exception::badarg_no_interner())?;
-    let placeholder_target = Pid::external(ErlPid::new(node_atom.clone(), 0, 0, 0));
     table
         .pending_dist_monitors
         .push(dreamvm_process::PendingDistMonitor {
@@ -3384,14 +3385,14 @@ pub fn setup_remote_name_monitor(
             ref_: mref.clone(),
         });
     if let Some(caller_proc) = table.get_mut(watcher) {
-        let r = caller_proc.rare_mut();
-        // `monitors_out[ref]` lets `demonitor/1,2` find the monitor; the
-        // placeholder pid is the dist-demonitor target_node key.
-        r.monitors_out.insert(mref.clone(), placeholder_target);
-        // The name-override side-channel: the DOWN object is `{Name, Node}`, not
-        // the placeholder pid.
-        r.name_monitors_out
-            .insert(mref.clone(), (name_idx.clone(), node_idx.clone()));
+        caller_proc.rare_mut().monitors_out.insert(
+            mref.clone(),
+            OutgoingMonitorTarget::Name {
+                name: name_idx.clone(),
+                node: node_idx.clone(),
+                resolved_local_pid: None,
+            },
+        );
     }
     // Auto-connect: monitoring `{Name, Node}` on a not-yet-connected node
     // TRIGGERS the connection in OTP (`erts_monitor` -> `erts_dsig_prepare`
@@ -3618,7 +3619,7 @@ pub(crate) fn monitor_setup(
                     caller_proc
                         .rare_mut()
                         .monitors_out
-                        .insert(mref.clone(), target.clone());
+                        .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
                 }
                 // Auto-connect: monitoring a REMOTE PID on a not-yet-connected
                 // node TRIGGERS the connection in OTP, exactly as the
@@ -3660,7 +3661,7 @@ pub(crate) fn monitor_setup(
                     caller_proc
                         .rare_mut()
                         .monitors_out
-                        .insert(mref.clone(), target.clone());
+                        .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
                 }
             } else if table.route_delivery_via_directory(CrossSchedSignal::Monitor {
                 target: target.clone(),
@@ -3687,7 +3688,7 @@ pub(crate) fn monitor_setup(
                     caller_proc
                         .rare_mut()
                         .monitors_out
-                        .insert(mref.clone(), target.clone());
+                        .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
                 }
             } else if !table.is_alive(&target)
                 || table.monitor(caller, &target, mref.clone()).is_none()
@@ -3727,10 +3728,14 @@ pub(crate) fn monitor_setup(
                     if let Ok(node_idx) = table.atom_table().intern(&node_str)
                         && let Some(caller_proc) = table.get_mut(&caller_erl)
                     {
-                        caller_proc
-                            .rare_mut()
-                            .name_monitors_out
-                            .insert(mref.clone(), (name_idx.clone(), node_idx));
+                        caller_proc.rare_mut().monitors_out.insert(
+                            mref.clone(),
+                            OutgoingMonitorTarget::Name {
+                                name: name_idx.clone(),
+                                node: node_idx,
+                                resolved_local_pid: Some(target.clone()),
+                            },
+                        );
                     }
                 }
                 // The pid-keyed monitor is ALREADY recorded on the target's
@@ -4187,64 +4192,63 @@ pub fn demonitor_impl(
     let caller_erl = local_pid_key(caller, table)?;
     let mref = MonitorRef(reference.clone());
 
-    // Find the target pid from the caller's monitors_out.
-    let (target_erl, watched_name) = table.get(&caller_erl).map_or((None, None), |p| {
-        p.rare_opt().map_or((None, None), |r| {
-            (
-                r.monitors_out.get(&reference).cloned(),
-                r.name_monitors_out
-                    .get(&reference)
-                    .map(|(name, _node)| name.atom().clone()),
-            )
-        })
-    });
+    let target = table
+        .get(&caller_erl)
+        .and_then(|process| process.rare_opt()?.monitors_out.get(&reference))
+        .cloned();
 
-    let was_active = if let Some(tgt) = target_erl {
-        // Remote-pid target: queue a `DOP_DEMONITOR_P` for the daemon to
-        // emit (and to remove the local-origin entry from the
-        // connection's `local_monitors` table). The local-side
-        // bookkeeping below still runs: `monitors_out[ref]` is removed
-        // from the caller via `table.demonitor`'s dead-target arm
-        // (b4a05ea closed that path); `flush` scrubs any
-        // already-delivered DOWN.
-        if tgt.local_parts(table.identity_domain()).is_none() {
-            NodeName::parse(tgt.node_atom().as_str())
-                .map_err(|_| Exception::badarg_no_interner())?;
-            table
-                .pending_dist_demonitors
-                .push(dreamvm_process::PendingDistDemonitor {
-                    watcher: caller.clone(),
-                    target: match watched_name {
-                        Some(name) => dreamvm_process::DistMonitorTarget::Name {
-                            node: tgt.node_atom(),
-                            name,
-                        },
-                        None => dreamvm_process::DistMonitorTarget::Pid(tgt.clone()),
-                    },
-                    ref_: reference.clone(),
-                });
-        } else {
-            // Cross-scheduler demonitor (multi-scheduler K-A cluster sweep): a
-            // local-node target owned by a *sibling* scheduler is absent from THIS
-            // table, so `table.demonitor` below takes its dead-target arm -- it
-            // correctly scrubs the OBSERVER's (caller, self-owned) `monitors_out` +
-            // flush, but the TARGET's symmetric `monitors_in[ref]` entry lives on the
-            // sibling's table and is never removed. That leaks a stale watcher record
-            // on the target; when the target later exits, its monitor-DOWN cascade
-            // walks `monitors_in`, finds the dangling ref, and routes a spurious
-            // `MonitorDown` to the (already-demonitored) observer. Route a
-            // `CrossSchedSignal::Demonitor` so the owning scheduler scrubs the
-            // target-side half under its own `&mut` (`apply_local_cross_sched_signal`),
-            // matching OTP's `erts_proc_sig_send_demonitor`, which sends a demonitor
-            // signal to the target's scheduler. At N=1 (and for a self-owned target)
-            // `try_route_cross_sched` returns false, so this is inert and the local
-            // `table.demonitor` does the whole job byte-identically.
-            table.try_route_cross_sched(CrossSchedSignal::Demonitor {
-                target: tgt.clone(),
-                mref: reference.clone(),
-            });
+    let was_active = if let Some(target) = target {
+        match target {
+            OutgoingMonitorTarget::Pid(target_pid) => {
+                if target_pid.local_parts(table.identity_domain()).is_none() {
+                    NodeName::parse(target_pid.node_atom().as_str())
+                        .map_err(|_| Exception::badarg_no_interner())?;
+                    table
+                        .pending_dist_demonitors
+                        .push(dreamvm_process::PendingDistDemonitor {
+                            watcher: caller.clone(),
+                            target: dreamvm_process::DistMonitorTarget::Pid(target_pid.clone()),
+                            ref_: reference.clone(),
+                        });
+                } else {
+                    // A sibling scheduler owns the target-side half. Routing is
+                    // harmless for a same-table target and keeps cleanup exact
+                    // after migration.
+                    table.try_route_cross_sched(CrossSchedSignal::Demonitor {
+                        target: target_pid.clone(),
+                        mref: reference.clone(),
+                    });
+                }
+                table.demonitor(&caller_erl, &target_pid, &mref, flush)
+            }
+            OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid,
+            } => {
+                if let Some(target_pid) = resolved_local_pid {
+                    table.try_route_cross_sched(CrossSchedSignal::Demonitor {
+                        target: target_pid.clone(),
+                        mref: reference.clone(),
+                    });
+                    table.demonitor(&caller_erl, &target_pid, &mref, flush)
+                } else {
+                    NodeName::parse(node.atom().as_str())
+                        .map_err(|_| Exception::badarg_no_interner())?;
+                    table
+                        .pending_dist_demonitors
+                        .push(dreamvm_process::PendingDistDemonitor {
+                            watcher: caller.clone(),
+                            target: dreamvm_process::DistMonitorTarget::Name {
+                                node: node.atom().clone(),
+                                name: name.atom().clone(),
+                            },
+                            ref_: reference.clone(),
+                        });
+                    table.demonitor_without_pid(&caller_erl, &mref, flush)
+                }
+            }
         }
-        table.demonitor(&caller_erl, &tgt, &mref, flush)
     } else {
         // Ref not found: the monitor was already cancelled OR already
         // fired (the DOWN was drained into the mailbox, which removes
@@ -5247,17 +5251,13 @@ fn bif_process_info(
             let mut list: Vec<Term> = r
                 .monitors_out
                 .iter()
-                .map(|(ref_id, p)| {
-                    let inner = if let Some((name_idx, node_idx)) = r.name_monitors_out.get(ref_id)
-                    {
-                        // Name-target monitor: OTP returns {process, {Name, Node}}.
-                        Term::tuple(vec![
-                            Term::atom_indexed(name_idx.clone()),
-                            Term::atom_indexed(node_idx.clone()),
-                        ])
-                    } else {
-                        // Pid-target monitor: OTP returns {process, Pid}.
-                        Term::pid(p.clone())
+                .map(|(_ref_id, target)| {
+                    let inner = match target {
+                        OutgoingMonitorTarget::Pid(pid) => Term::pid(pid.clone()),
+                        OutgoingMonitorTarget::Name { name, node, .. } => Term::tuple(vec![
+                            Term::atom_indexed(name.clone()),
+                            Term::atom_indexed(node.clone()),
+                        ]),
                     };
                     Term::tuple(vec![cached_atom!("process"), inner])
                 })
@@ -11109,10 +11109,14 @@ mod tests {
             rare.monitors_out.contains_key(&mref),
             "monitors_out records the ref for demonitor/1,2"
         );
-        assert!(
-            rare.name_monitors_out.contains_key(&mref),
-            "name_monitors_out records the {{Name, Node}} override"
-        );
+        assert!(matches!(
+            rare.monitors_out.get(&mref),
+            Some(OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid: None,
+            }) if name.atom().as_str() == "planner" && node.atom().as_str() == "worker@host"
+        ));
     }
 
     // C6: a remote-name monitor on a non-distributed node is `error:badarg`
@@ -13074,8 +13078,8 @@ mod tests {
                 if node.as_str() == "n2@127.0.0.1" && name.as_str() == "some_server"
         ));
 
-        // The watcher-side bookkeeping: monitors_out (for demonitor) + the
-        // name-override side-channel (for the {Name, Node} DOWN object).
+        // The watcher-side bookkeeping retains the typed registered-name
+        // target for both demonitor routing and the {Name, Node} DOWN object.
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert!(
             caller_proc
@@ -13083,12 +13087,19 @@ mod tests {
                 .is_some_and(|r| r.monitors_out.contains_key(&ref_id)),
             "monitors_out must hold the ref so demonitor/1,2 can find it"
         );
-        let (name, node) = caller_proc
+        let target = caller_proc
             .rare_opt()
-            .and_then(|r| r.name_monitors_out.get(&ref_id))
-            .expect("name_monitors_out must record the {Name, Node} override");
-        assert_eq!(name.atom().as_str(), "some_server");
-        assert_eq!(node.atom().as_str(), "n2@127.0.0.1");
+            .and_then(|r| r.monitors_out.get(&ref_id))
+            .expect("monitors_out must record the typed {Name, Node} target");
+        assert!(matches!(
+            target,
+            OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid: None,
+            } if name.atom().as_str() == "some_server"
+                && node.atom().as_str() == "n2@127.0.0.1"
+        ));
 
         // No immediate DOWN is delivered: OTP sets up the monitor and lets the
         // dist machinery deliver the DOWN asynchronously (connect, then exit /
@@ -13118,8 +13129,8 @@ mod tests {
         assert!(
             pt.get(&caller_erl)
                 .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.name_monitors_out.contains_key(&ref_id)),
-            "demonitor must clear name-monitor side-channel state"
+                .is_none_or(|rare| !rare.monitors_out.contains_key(&ref_id)),
+            "demonitor must clear the typed outgoing monitor state"
         );
     }
 
@@ -13148,7 +13159,7 @@ mod tests {
             caller_proc
                 .rare_opt()
                 .and_then(|r| r.monitors_out.get(&ref_id)),
-            Some(&caller_erl),
+            Some(&OutgoingMonitorTarget::Pid(caller_erl.clone())),
             "self-monitor must record the outgoing half"
         );
         assert_eq!(
@@ -13458,7 +13469,7 @@ mod tests {
             .unwrap()
             .rare_mut()
             .monitors_out
-            .insert(r.clone(), child.clone());
+            .insert(r.clone(), OutgoingMonitorTarget::Pid(child.clone()));
 
         let result =
             bif_spawn_request_abandon_1_inner(&caller, Term::reference(r.clone()), &mut pt)
@@ -13468,7 +13479,7 @@ mod tests {
             pt.get(&caller_erl)
                 .and_then(|p| p.rare_opt())
                 .and_then(|rare| rare.monitors_out.get(&r)),
-            Some(&child),
+            Some(&OutgoingMonitorTarget::Pid(child.clone())),
             "an established monitor is not pending spawn state"
         );
         assert!(pt.pending_dist_demonitors.is_empty());

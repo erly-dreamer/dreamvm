@@ -1441,7 +1441,7 @@ impl ProcessKernel {
                     .and_then(|process| process.rare_opt()?.monitors_out.get(&ref_).cloned());
                 let active = target.is_some();
                 if let Some(target) = target {
-                    self.table.demonitor(
+                    self.table.demonitor_target(
                         &from_key,
                         &target,
                         &dreamvm_process::MonitorRef(ref_),
@@ -2187,7 +2187,6 @@ impl ProcessKernel {
                             process.push_with_token(message.clone(), None);
                             let rare = process.rare_mut();
                             rare.monitors_out.remove(&ref_id);
-                            rare.name_monitors_out.remove(&ref_id);
                             rare.priority_monitors_out.remove(&ref_id);
                             deactivate_alias = rare.alias_monitors_out.remove(&ref_id).is_some();
                         }
@@ -2681,8 +2680,12 @@ impl ProcessKernel {
                             });
                             let active = target.is_some();
                             if let Some(target) = target {
-                                self.table
-                                    .demonitor(&pid_key, &target, &MonitorRef(ref_), false);
+                                self.table.demonitor_target(
+                                    &pid_key,
+                                    &target,
+                                    &MonitorRef(ref_),
+                                    false,
+                                );
                             }
                             self.fibers
                                 .get_mut(&pid)

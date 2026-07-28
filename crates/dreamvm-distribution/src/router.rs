@@ -16,8 +16,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
     DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyResult, ExitReason,
-    MonitorNodesOpts, MonitorObject, PendingDistRelationshipNoproc, ProcessTable, RegName,
-    SeqTraceToken, signal_queue::Signal,
+    MonitorNodesOpts, MonitorObject, OutgoingMonitorTarget, PendingDistRelationshipNoproc,
+    ProcessTable, RegName, SeqTraceToken, signal_queue::Signal,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -1660,8 +1660,9 @@ pub fn apply_events_to_table(
                         DistMonitorObject::Name(_) => {
                             let Some((name, node)) = proc
                                 .rare_opt()
-                                .and_then(|rare| rare.name_monitors_out.get(&ref_))
-                                .cloned()
+                                .and_then(|rare| rare.monitors_out.get(&ref_))
+                                .and_then(OutgoingMonitorTarget::name_object)
+                                .map(|(name, node)| (name.clone(), node.clone()))
                             else {
                                 continue;
                             };
@@ -4850,7 +4851,7 @@ mod tests {
         );
         assert_eq!(
             proc.rare_opt().and_then(|r| r.monitors_out.get(&spawn_ref)),
-            Some(&child_identity),
+            Some(&OutgoingMonitorTarget::Pid(child_identity)),
             "the origin monitor must point at the child, keyed by the spawn ref"
         );
         let recorded = table

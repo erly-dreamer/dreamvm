@@ -307,9 +307,9 @@ mod multi_scheduler_tests {
     use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
     use dreamvm_process::{
         DistExitTarget, DistMonitorTarget, DistSpawnCleanupState, DistSpawnReplyState, ExitReason,
-        MonitorNodesOpts, MonitorObject, PendingDistDemonitor, PendingDistExit, PendingDistLink,
-        PendingDistMonitor, PendingDistSpawnRequest, PendingDistUnlink, Process, ProcessStatus,
-        SpawnOpts, signal_queue::Signal,
+        MonitorNodesOpts, MonitorObject, OutgoingMonitorTarget, PendingDistDemonitor,
+        PendingDistExit, PendingDistLink, PendingDistMonitor, PendingDistSpawnRequest,
+        PendingDistUnlink, Process, ProcessStatus, SpawnOpts, signal_queue::Signal,
     };
     use dreamvm_resources::{DistInbox, connect_queue::ConnectReq};
     use dreamvm_sched::{EntryPoint, Scheduler};
@@ -944,20 +944,19 @@ mod multi_scheduler_tests {
                     .get_mut(&watcher)
                     .expect("new watcher remains resident on its worker");
                 process.status = ProcessStatus::Suspended;
+                let target = match watched_name_indices {
+                    Some((name, node)) => OutgoingMonitorTarget::Name {
+                        name,
+                        node,
+                        resolved_local_pid: None,
+                    },
+                    None => OutgoingMonitorTarget::Pid(self.target.clone()),
+                };
                 process
                     .rare_mut()
                     .monitors_out
-                    .insert(completion_ref.clone(), self.target.clone());
-                process
-                    .rare_mut()
-                    .monitors_out
-                    .insert(cancel_ref.clone(), self.target.clone());
-                if let Some((name, node)) = watched_name_indices {
-                    process.rare_mut().name_monitors_out.extend([
-                        (completion_ref, (name.clone(), node.clone())),
-                        (cancel_ref, (name, node)),
-                    ]);
-                }
+                    .insert(completion_ref, target.clone());
+                process.rare_mut().monitors_out.insert(cancel_ref, target);
 
                 for ref_ in [&self.completion_ref, &self.cancel_ref] {
                     scheduler
@@ -986,15 +985,6 @@ mod multi_scheduler_tests {
                     .rare_mut()
                     .monitors_out
                     .remove(&cancel_ref);
-                if self.watched_name.is_some() {
-                    scheduler
-                        .process_table_mut()
-                        .get_mut(watcher)
-                        .expect("suspended watcher remains resident")
-                        .rare_mut()
-                        .name_monitors_out
-                        .remove(&cancel_ref);
-                }
                 scheduler
                     .process_table_mut()
                     .pending_dist_demonitors
@@ -1070,7 +1060,7 @@ mod multi_scheduler_tests {
                 .expect("new watcher remains resident on scheduler 2")
                 .rare_mut()
                 .monitors_out
-                .insert(monitor_ref, self.target.clone());
+                .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
 
             let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             let state = scheduler.connect_state();
@@ -1360,16 +1350,15 @@ mod multi_scheduler_tests {
                     .get_mut(&watcher)
                     .expect("new watcher remains resident on scheduler 2");
                 process.status = ProcessStatus::Suspended;
-                process
-                    .rare_mut()
-                    .monitors_out
-                    .insert(monitor_ref.clone(), self.target.clone());
-                if let Some(indices) = watched_name_indices {
-                    process
-                        .rare_mut()
-                        .name_monitors_out
-                        .insert(monitor_ref, indices);
-                }
+                let target = match watched_name_indices {
+                    Some((name, node)) => OutgoingMonitorTarget::Name {
+                        name,
+                        node,
+                        resolved_local_pid: None,
+                    },
+                    None => OutgoingMonitorTarget::Pid(self.target.clone()),
+                };
+                process.rare_mut().monitors_out.insert(monitor_ref, target);
                 scheduler
                     .process_table_mut()
                     .pending_dist_monitors
@@ -1455,7 +1444,7 @@ mod multi_scheduler_tests {
                 process
                     .rare_mut()
                     .monitors_out
-                    .insert(monitor_ref, self.target.clone());
+                    .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
                 let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
                 scheduler
                     .process_table_mut()
@@ -1744,7 +1733,7 @@ mod multi_scheduler_tests {
                     .expect("new watcher is resident until publication")
                     .rare_mut()
                     .monitors_out
-                    .insert(monitor_ref, self.target.clone());
+                    .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
                 scheduler
                     .process_table_mut()
                     .pending_dist_monitors

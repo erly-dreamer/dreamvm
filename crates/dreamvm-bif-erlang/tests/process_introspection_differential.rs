@@ -1708,10 +1708,10 @@ fn process_info_garbage_collection_info_bin_vheap_block_size_is_bin_vh_min_size(
 //
 // This test drives the full BIF path end-to-end:
 //   1. Register a target process under a local name.
-//   2. Call `erlang:monitor/2` from the watcher -- Fix 1a records the name
-//      override in `name_monitors_out`.
-//   3. Call `erlang:process_info(Watcher, monitors)` -- Fix 1b consults
-//      `name_monitors_out` and emits `{process, {Name, Node}}`.
+//   2. Call `erlang:monitor/2` from the watcher -- the typed outgoing monitor
+//      record retains the registered-name object.
+//   3. Call `erlang:process_info(Watcher, monitors)` -- introspection reads that
+//      same record and emits `{process, {Name, Node}}`.
 #[test]
 fn process_info_monitors_named_returns_name_node_tuple() {
     let bt = ProcessBifTable::new();

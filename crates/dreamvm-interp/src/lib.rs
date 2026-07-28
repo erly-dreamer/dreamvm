@@ -105,7 +105,8 @@ use dreamvm_ir::{
 use dreamvm_mailbox::SweepAction;
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{
-    DebugFuture, ExitDelivery, LocalPidKey, ProcessTable, Signal, SignalDispatch, SystemTaskKind,
+    DebugFuture, ExitDelivery, LocalPidKey, OutgoingMonitorTarget, ProcessTable, Signal,
+    SignalDispatch, SystemTaskKind,
 };
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
@@ -29733,12 +29734,10 @@ fn drain_signals(
                     let mut deactivate_alias = false;
                     if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
                         let r = proc.rare_mut();
-                        // Down is a one-shot; clear monitors_out (+ the name-target
-                        // override) so a later demonitor on the same ref correctly
-                        // returns "already cancelled" rather than walking a stale
-                        // entry.
+                        // DOWN is one-shot; the typed target and name object
+                        // leave together so a later demonitor cannot observe
+                        // half of the relationship.
                         r.monitors_out.remove(&ref_id);
-                        r.name_monitors_out.remove(&ref_id);
                         prio = r.priority_monitors_out.remove(&ref_id);
                         deactivate_alias = r.alias_monitors_out.remove(&ref_id).is_some();
                     }
@@ -29817,6 +29816,7 @@ fn drain_signals(
                                 .and_then(|(candidate, _)| {
                                     r.monitors_out
                                         .get(candidate)
+                                        .and_then(OutgoingMonitorTarget::process_pid)
                                         .cloned()
                                         .map(|target| (candidate.clone(), target))
                                 })
@@ -45134,9 +45134,10 @@ mod tests {
         // Down signal survives the gate; in production this record is
         // populated by `monitor/2` at the BIF surface.
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.rare_mut()
-                .monitors_out
-                .insert(mon_ref.clone(), sender_pid.clone());
+            proc.rare_mut().monitors_out.insert(
+                mon_ref.clone(),
+                OutgoingMonitorTarget::Pid(sender_pid.clone()),
+            );
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
                 object: dreamvm_process::MonitorObject::Pid(sender_pid.clone()),
@@ -45195,9 +45196,9 @@ mod tests {
     /// monitor regardless of whether it resolved to a live pid -- so a
     /// `{Name, Node}` monitor that fires on the remote process's exit (or on
     /// `noconnection`) reports the name form, not the pid carried by the wire
-    /// `DOP_MONITOR_P_EXIT`. The watcher-side `name_monitors_out[ref]` override
-    /// is consulted at this single DOWN-delivery choke point, so both the
-    /// inbound `MONITOR_P_EXIT` and nodedown-synthesised paths get it.
+    /// `DOP_MONITOR_P_EXIT`. The typed watcher-side origin record retains the
+    /// name object, so both inbound `MONITOR_P_EXIT` and nodedown-synthesised
+    /// paths report it without a parallel-map override.
     #[test]
     fn signal_down_for_remote_name_monitor_reports_name_node_object() {
         use dreamvm_bif_erlang::ProcessBifTable;
@@ -45214,20 +45215,23 @@ mod tests {
 
         // The wire DOP_MONITOR_P_EXIT carries the resolved remote pid, but the
         // watcher must report `{Name, Node}` (the name-monitor object).
-        let resolved_pid = make_signal_sender_pid(process_table.identity_domain());
         let mon_ref = make_monitor_ref(process_table.identity_domain());
         let reason = Term::from(42i64);
         let name_idx = atom_table.intern("some_server").unwrap();
         let node_idx = atom_table.intern("n2@127.0.0.1").unwrap();
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            // The BIF records both halves for a remote name monitor: the
-            // monitors_out entry (so the Down survives the demonitor gate) and
-            // the name_monitors_out override (so the object is `{Name, Node}`).
+            // The BIF records one typed remote-name target so the Down survives
+            // the demonitor gate and retains its `{Name, Node}` object.
             let r = proc.rare_mut();
-            r.monitors_out.insert(mon_ref.clone(), resolved_pid.clone());
-            r.name_monitors_out
-                .insert(mon_ref.clone(), (name_idx.clone(), node_idx.clone()));
+            r.monitors_out.insert(
+                mon_ref.clone(),
+                OutgoingMonitorTarget::Name {
+                    name: name_idx.clone(),
+                    node: node_idx.clone(),
+                    resolved_local_pid: None,
+                },
+            );
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
                 object: dreamvm_process::MonitorObject::Name {
@@ -45284,15 +45288,8 @@ mod tests {
             ),
         }
 
-        // The override is a one-shot: cleared alongside monitors_out so a later
-        // demonitor on the ref is a no-op.
+        // The typed target is one-shot, so a later demonitor is a no-op.
         let proc = process_table.get(&caller_erl_pid).unwrap();
-        assert!(
-            !proc
-                .rare_opt()
-                .is_some_and(|r| r.name_monitors_out.contains_key(&mon_ref)),
-            "name_monitors_out must be cleared after the DOWN fires"
-        );
         assert!(
             !proc
                 .rare_opt()
@@ -45467,7 +45464,8 @@ mod tests {
             // Priority monitor: origin record + priority mark, then the DOWN.
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), target.clone());
+                r.monitors_out
+                    .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
                 r.priority_monitors_out.insert(mref.clone());
             }
             proc.push_signal(Signal::Down {
@@ -45515,7 +45513,7 @@ mod tests {
             proc.push_with_token(Term::from(1i64), None);
             proc.rare_mut()
                 .monitors_out
-                .insert(mref.clone(), target.clone());
+                .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
             // No priority mark.
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
@@ -45570,7 +45568,8 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), target.clone());
+                r.monitors_out
+                    .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
                 r.alias_monitors_out
                     .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
@@ -45635,7 +45634,7 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.rare_mut()
                 .monitors_out
-                .insert(mref.clone(), target.clone());
+                .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
             // Deliberately NOT inserted into alias_monitors_out.
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
@@ -45721,7 +45720,8 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&owner) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), server.clone());
+                r.monitors_out
+                    .insert(mref.clone(), OutgoingMonitorTarget::Pid(server.clone()));
                 r.alias_monitors_out
                     .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
@@ -45790,7 +45790,8 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&owner) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), server.clone());
+                r.monitors_out
+                    .insert(mref.clone(), OutgoingMonitorTarget::Pid(server.clone()));
                 r.alias_monitors_out
                     .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
@@ -45851,7 +45852,8 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&owner) {
             {
                 let r = proc.rare_mut();
-                r.monitors_out.insert(mref.clone(), server.clone());
+                r.monitors_out
+                    .insert(mref.clone(), OutgoingMonitorTarget::Pid(server.clone()));
                 // reply_demonitor, NOT plain demonitor: deactivates on the first
                 // delivered message too.
                 r.alias_monitors_out.insert(

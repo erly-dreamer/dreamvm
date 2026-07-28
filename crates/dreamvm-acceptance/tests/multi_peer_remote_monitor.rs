@@ -86,8 +86,8 @@ use dreamvm_bif_erlang::PROCESS_BIF_REGISTRY;
 use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, MonitorObject, MonitorRef, PendingDistMonitor, ProcessTable,
-    SpawnOpts, signal_queue::Signal,
+    DistMonitorTarget, ExitReason, MonitorObject, MonitorRef, OutgoingMonitorTarget,
+    PendingDistMonitor, ProcessTable, SpawnOpts, signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
 use dreamvm_term::{Pid as DvmPid, Ref as DvmRef, ReprView, Term};
@@ -284,11 +284,6 @@ async fn send_name_monitor(
 ) {
     let remote_atom: Atom = remote_node.parse().expect("valid remote node atom");
     let watched_name: Atom = name.parse().expect("valid registered name atom");
-    let remote_creation = origin
-        .node
-        .peer_creation(&node_name(remote_node))
-        .expect("named monitor peer is connected");
-    let placeholder = DvmPid::external(ErlPid::new(remote_atom.clone(), 0, 0, remote_creation));
     let name_idx = origin.atoms.intern(name).expect("intern monitor name");
     let node_idx = origin
         .atoms
@@ -299,9 +294,14 @@ async fn send_name_monitor(
         .get_mut(watcher)
         .expect("watcher process exists");
     let rare = watcher_proc.rare_mut();
-    rare.monitors_out.insert(ref_.clone(), placeholder.clone());
-    rare.name_monitors_out
-        .insert(ref_.clone(), (name_idx, node_idx));
+    rare.monitors_out.insert(
+        ref_.clone(),
+        OutgoingMonitorTarget::Name {
+            name: name_idx,
+            node: node_idx,
+            resolved_local_pid: None,
+        },
+    );
 
     assert!(
         origin
@@ -645,7 +645,7 @@ async fn demonitor_flush_scrubs_already_delivered_remote_down() {
         .expect("watcher process exists")
         .rare_mut()
         .monitors_out
-        .insert(ref_.clone(), target.clone());
+        .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
 
     // Let n2 absorb the DOP_MONITOR_P so it records the reverse monitor.
     for _ in 0..50 {
@@ -980,7 +980,8 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
             .and_then(|r| r.monitors_out.get(&monitor_ref))
             .expect("monitors_out must contain the BIF-issued ref");
         assert_eq!(
-            recorded_target, &target,
+            recorded_target,
+            &OutgoingMonitorTarget::Pid(target.clone()),
             "monitors_out[ref] must map to the remote target pid"
         );
     }
@@ -1291,7 +1292,7 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
         .expect("watcher must exist")
         .rare_mut()
         .monitors_out
-        .insert(ref_.clone(), target.clone());
+        .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
 
     assert_eq!(
         n1.proc_table.pending_dist_monitors.len(),

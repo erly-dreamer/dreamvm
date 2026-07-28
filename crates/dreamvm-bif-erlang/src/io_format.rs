@@ -966,9 +966,10 @@ fn send_io_request_to_pid(
                 ref_: erl_ref.clone(),
             });
         if let Some(proc) = table.get_mut(&caller_key) {
-            proc.rare_mut()
-                .monitors_out
-                .insert(erl_ref.clone(), io_pid.clone());
+            proc.rare_mut().monitors_out.insert(
+                erl_ref.clone(),
+                dreamvm_process::OutgoingMonitorTarget::Pid(io_pid.clone()),
+            );
         }
 
         let fut: Pin<

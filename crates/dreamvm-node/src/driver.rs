@@ -1513,7 +1513,6 @@ mod tests {
         let rare = watcher_process.rare_opt().expect("monitor state allocated");
         let exact_reference = reference.clone();
         assert!(!rare.monitors_out.contains_key(&exact_reference));
-        assert!(!rare.name_monitors_out.contains_key(&exact_reference));
         assert!(!rare.alias_monitors_out.contains_key(&exact_reference));
         assert!(
             !scheduler

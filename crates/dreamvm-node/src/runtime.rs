@@ -1012,9 +1012,9 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{
-        DistMonitorTarget, DistSpawnLinkOutcome, ExitReason, PendingDistMonitor,
-        PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnReply,
-        PendingDistSpawnRequest, SpawnOpts,
+        DistMonitorTarget, DistSpawnLinkOutcome, ExitReason, OutgoingMonitorTarget,
+        PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSpawnLink,
+        PendingDistSpawnReply, PendingDistSpawnRequest, SpawnOpts,
     };
     use dreamvm_resources::DistEvent;
     use dreamvm_sched::Scheduler;
@@ -1074,7 +1074,7 @@ mod tests {
             .unwrap()
             .rare_mut()
             .monitors_out
-            .insert(ref_.clone(), target.clone());
+            .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
         scheduler
             .process_table_mut()
             .pending_dist_monitors

@@ -113,9 +113,10 @@ use crate::pending_work_limits::{
 };
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, PendingIntrospect, PidRegistrySet,
-    PortRegistryMap, Process, ProcessPriority, ProcessStatus, SeqTraceToken, SpawnDefaultsStore,
-    SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
+    ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, OutgoingMonitorTarget,
+    PendingIntrospect, PidRegistrySet, PortRegistryMap, Process, ProcessPriority, ProcessStatus,
+    SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
+    process_status_atom_name,
 };
 use crate::signal_queue::{Signal, SystemTaskKind};
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
@@ -3371,10 +3372,10 @@ impl ProcessTable {
             && reply_state.monitor
             && let Some(process) = self.get_mut(&exact_requester)
         {
-            process
-                .rare_mut()
-                .monitors_out
-                .insert(exact_request_ref.clone(), exact_child.clone());
+            process.rare_mut().monitors_out.insert(
+                exact_request_ref.clone(),
+                OutgoingMonitorTarget::Pid(exact_child.clone()),
+            );
         }
         if accepted_child.is_some()
             && monitor_confirmed
@@ -6920,14 +6921,34 @@ impl ProcessTable {
                     // bif_demonitor's remote arm. No-op for the common local
                     // io-server (the intercept above only matches an
                     // io_reply_waiters ref).
-                    if mon_target.local_parts(&self.identity_domain).is_none() {
-                        self.pending_dist_demonitors.push(PendingDistDemonitor {
-                            watcher: observer.clone(),
-                            target: DistMonitorTarget::Pid(mon_target.clone()),
-                            ref_: reply_as_ref.clone(),
-                        });
+                    let target_pid = mon_target.process_pid().cloned();
+                    match &mon_target {
+                        OutgoingMonitorTarget::Pid(pid)
+                            if pid.local_parts(&self.identity_domain).is_none() =>
+                        {
+                            self.pending_dist_demonitors.push(PendingDistDemonitor {
+                                watcher: observer.clone(),
+                                target: DistMonitorTarget::Pid(pid.clone()),
+                                ref_: reply_as_ref.clone(),
+                            });
+                        }
+                        OutgoingMonitorTarget::Name { name, node, .. } => {
+                            self.pending_dist_demonitors.push(PendingDistDemonitor {
+                                watcher: observer.clone(),
+                                target: DistMonitorTarget::Name {
+                                    node: node.atom().clone(),
+                                    name: name.atom().clone(),
+                                },
+                                ref_: reply_as_ref.clone(),
+                            });
+                        }
+                        OutgoingMonitorTarget::Pid(_) => {}
                     }
-                    self.demonitor(&observer, &mon_target, &MonitorRef(monitor_ref), true);
+                    if let Some(target_pid) = target_pid {
+                        self.demonitor(&observer, &target_pid, &MonitorRef(monitor_ref), true);
+                    } else {
+                        self.demonitor_without_pid(&observer, &MonitorRef(monitor_ref), true);
+                    }
                 }
                 // Slot filled; skip mailbox delivery entirely.
                 return true;
@@ -7473,7 +7494,10 @@ impl ProcessTable {
             let proc = self.processes.get_mut_by_key(observer_key)?;
             let proc_pid = proc.pid.clone();
             let r = proc.rare_mut();
-            r.monitors_out.insert(monitor_ref.clone(), proc_pid.clone());
+            r.monitors_out.insert(
+                monitor_ref.clone(),
+                OutgoingMonitorTarget::Pid(proc_pid.clone()),
+            );
             r.monitors_in.insert(monitor_ref.clone(), proc_pid);
             return Some(MonitorRef(monitor_ref));
         }
@@ -7556,6 +7580,45 @@ impl ProcessTable {
         true
     }
 
+    /// Cancel an outgoing monitor that has no process pid on this VM.
+    ///
+    /// Remote registered-name monitors use this path: their connection-side
+    /// cleanup is queued by the caller, while this method retires the
+    /// process-owned origin entry and optional queued DOWN.
+    pub fn demonitor_without_pid(
+        &mut self,
+        observer_pid: &Pid,
+        mref: &MonitorRef,
+        flush: bool,
+    ) -> bool {
+        if mref.0.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        let Some(observer_key) = self.packed_local_pid_key(observer_pid) else {
+            return false;
+        };
+        let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
+            return false;
+        };
+        Self::clear_observer_monitor(observer, mref, flush);
+        self.monitor_tags.remove(&mref.0);
+        true
+    }
+
+    /// Cancel one typed outgoing monitor target.
+    pub fn demonitor_target(
+        &mut self,
+        observer_pid: &Pid,
+        target: &OutgoingMonitorTarget,
+        mref: &MonitorRef,
+        flush: bool,
+    ) -> bool {
+        match target.process_pid() {
+            Some(target_pid) => self.demonitor(observer_pid, target_pid, mref, flush),
+            None => self.demonitor_without_pid(observer_pid, mref, flush),
+        }
+    }
+
     fn clear_observer_monitor(observer: &mut Process, mref: &MonitorRef, flush: bool) -> bool {
         let monitor_ref = &mref.0;
         let removed = {
@@ -7566,7 +7629,6 @@ impl ProcessTable {
             // Clear any demonitor-class alias mark alongside the monitor (the
             // alias itself is removed by the demonitor BIF's `remove_alias`).
             r.alias_monitors_out.remove(monitor_ref);
-            r.name_monitors_out.remove(monitor_ref);
             removed
         };
         if flush {
@@ -7828,15 +7890,16 @@ impl ProcessTable {
                         })
                         .collect::<Vec<_>>()
                 });
-            // monitors_out is keyed by ref (value = target PID). Captured so
-            // we can remove the symmetric `monitors_in` entry from each target
-            // before the dying watcher's record is dropped.
-            let monitors_out: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
-                r.monitors_out
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            });
+            // Capture typed outgoing targets so local pid relationships can
+            // remove their symmetric `monitors_in` entry and remote
+            // relationships can retire their exact connection half.
+            let monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)> =
+                proc.rare_opt().map_or(Vec::new(), |r| {
+                    r.monitors_out
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                });
             // Suspend monitors, target half: the pids currently suspending the
             // dying process.
             let suspended_by: Vec<Pid> = proc
@@ -7914,25 +7977,27 @@ impl ProcessTable {
         // published setup to the coordinator (or the coordinator sent it), the
         // queue is absent, so append DEMONITOR_P to the same worker FIFO. This
         // closes the publication/exit race without sharing the peer pool.
-        for (ref_id, target_pid) in &monitors_out {
+        for (ref_id, monitor_target) in &monitors_out {
             let handled_cleanup = ref_id
                 .local_parts(&self.identity_domain)
                 .and_then(|_| ref_id.exact_local_identity_key())
                 .is_some_and(|key| handled_remote_monitor_cleanup.contains(&key));
-            if target_pid.local_parts(&self.identity_domain).is_some() || handled_cleanup {
+            if monitor_target
+                .process_pid()
+                .is_some_and(|pid| pid.local_parts(&self.identity_domain).is_some())
+                || handled_cleanup
+            {
                 continue;
             }
-            let target = self
-                .get(pid)
-                .and_then(Process::rare_opt)
-                .and_then(|rare| rare.name_monitors_out.get(ref_id))
-                .map_or_else(
-                    || DistMonitorTarget::Pid(target_pid.clone()),
-                    |(name, node)| DistMonitorTarget::Name {
-                        node: node.atom().clone(),
-                        name: name.atom().clone(),
-                    },
-                );
+            let target = match monitor_target {
+                OutgoingMonitorTarget::Pid(target_pid) => {
+                    DistMonitorTarget::Pid(target_pid.clone())
+                }
+                OutgoingMonitorTarget::Name { name, node, .. } => DistMonitorTarget::Name {
+                    node: node.atom().clone(),
+                    name: name.atom().clone(),
+                },
+            };
             if !self.cancel_pending_dist_monitor(&exact_pid, &target, ref_id) {
                 self.pending_dist_demonitors.push(PendingDistDemonitor {
                     watcher: exact_pid.clone(),
@@ -7950,8 +8015,10 @@ impl ProcessTable {
         // origin monitors are connection-owned after their setup queue drains;
         // the parked fiber-call case above queues its DEMONITOR_P explicitly,
         // while DreamNode owns the general watcher-exit connection walk.
-        for (ref_id, target_pid) in &monitors_out {
-            if let Some(target_proc) = self.get_mut(target_pid) {
+        for (ref_id, monitor_target) in &monitors_out {
+            if let Some(target_pid) = monitor_target.process_pid()
+                && let Some(target_proc) = self.get_mut(target_pid)
+            {
                 target_proc
                     .rare_opt_mut()
                     .map(|r| r.monitors_in.remove(ref_id));
@@ -8517,12 +8584,13 @@ impl ProcessTable {
             // The monitor/link cluster lives behind the lazy rare box. A
             // process with no monitors (common) has `rare_opt() == None` and
             // we collect empties without forcing the allocation.
-            let monitors_out: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
-                r.monitors_out
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            });
+            let monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)> =
+                proc.rare_opt().map_or(Vec::new(), |r| {
+                    r.monitors_out
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                });
             // Collect monitors_in keys (we will NOT push DOWN signals).
             let monitors_in: Vec<DreamRef> = proc
                 .rare_opt()
@@ -8536,8 +8604,10 @@ impl ProcessTable {
         // Symmetric cleanup of monitors_out (dying process WAS the watcher):
         // drop each target's monitors_in entry pointing at this now-dead process
         // so a later exit on the target does not iterate a stale watcher pid.
-        for (ref_id, target_pid) in &monitors_out {
-            if let Some(target_proc) = self.get_mut(target_pid) {
+        for (ref_id, monitor_target) in &monitors_out {
+            if let Some(target_pid) = monitor_target.process_pid()
+                && let Some(target_proc) = self.get_mut(target_pid)
+            {
                 target_proc
                     .rare_opt_mut()
                     .map(|r| r.monitors_in.remove(ref_id));
@@ -11697,7 +11767,7 @@ mod tests {
         assert_eq!(
             proc.rare_opt()
                 .and_then(|rs| rs.monitors_out.get(mref.inner())),
-            Some(&pid),
+            Some(&OutgoingMonitorTarget::Pid(pid.clone())),
             "self-monitor must record the outgoing half"
         );
         assert_eq!(
@@ -11735,7 +11805,7 @@ mod tests {
         assert_eq!(
             proc.rare_opt()
                 .and_then(|rs| rs.monitors_out.get(mref.inner())),
-            Some(&pid),
+            Some(&OutgoingMonitorTarget::Pid(pid.clone())),
             "monitor lookup must normalize the observer pid"
         );
         assert_eq!(

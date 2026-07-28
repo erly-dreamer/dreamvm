@@ -380,11 +380,11 @@ work are independent programs whose status is owned by their own plans.
     - [x] Carry the inbound distribution peer separately from the semantic
       requester for spawn replies; a third-node requester does not identify
       the connection that delivered the request.
-    - [ ] Consolidate per-process `monitors_out` / `name_monitors_out` state
+    - [x] Consolidate per-process `monitors_out` / `name_monitors_out` state
       behind one typed pid-or-name monitor target.
     - [x] Scope inbound registered-name monitor bindings by both peer and
       reference, matching OTP's per-connection ownership.
-    - [ ] Replace spawn-reply boolean/placeholder/parallel-error carriers with
+    - [x] Replace spawn-reply boolean/placeholder/parallel-error carriers with
       one typed accepted-or-refused outcome so retained state cannot
       contradict itself.
   - [x] Make ordinary ETF, `external_size`, iovec, Rust entry points, and

@@ -48,7 +48,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_gc::{ForceCloseResourceDropHook, GcAccounting};
 use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 
-use crate::process::{ExitStatusReason, MsgToken, Process, ProcessStatus, SeqTraceToken};
+use crate::process::{
+    ExitStatusReason, MsgToken, OutgoingMonitorTarget, Process, ProcessStatus, SeqTraceToken,
+};
 
 // ---------------------------------------------------------------------------
 // ExitReason
@@ -336,7 +338,7 @@ impl SignalDispatch {
         observer
             .rare_mut()
             .monitors_out
-            .insert(monitor_ref.clone(), target_pid);
+            .insert(monitor_ref.clone(), OutgoingMonitorTarget::Pid(target_pid));
         // Target records: ref -> observer pid (keyed by ref so the same
         // observer may hold multiple monitors on this process simultaneously).
         target

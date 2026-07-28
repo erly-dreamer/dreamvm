@@ -19,10 +19,10 @@ use dreamvm_process::{
     DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnReplyAction, DistSpawnReplyInput,
     DistSpawnReplyResult, ExitReason, FiberCallTarget, FiberDeliver, FiberPark,
     MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken, OffVmRemoteAction,
-    OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
-    PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnReply,
-    PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus, RegName, SeqTraceToken,
-    SpawnOpts,
+    OffVmRemoteChannelTarget, OutgoingMonitorTarget, PendingDistDemonitor, PendingDistExit,
+    PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSend,
+    PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus,
+    RegName, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
@@ -4358,7 +4358,7 @@ impl Scheduler {
                     process
                         .rare_mut()
                         .monitors_out
-                        .insert(ref_.clone(), target.clone());
+                        .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
                 }
                 return Ok(ProcessEffectOutcome::Done);
             }
@@ -4382,7 +4382,7 @@ impl Scheduler {
             process
                 .rare_mut()
                 .monitors_out
-                .insert(ref_.clone(), target.clone());
+                .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
         }
         NodeName::parse(target.node_atom().as_str())
             .map_err(|_| ProcessEffectError::RemoteUnsupported)?;
@@ -4492,31 +4492,57 @@ impl Scheduler {
             return false;
         };
 
-        if target
-            .local_parts(self.kernel.table.identity_domain())
-            .is_none()
-        {
-            if NodeName::parse(target.node_atom().as_str()).is_ok() {
+        match &target {
+            OutgoingMonitorTarget::Pid(pid)
+                if pid.local_parts(self.kernel.table.identity_domain()).is_none() =>
+            {
+                if NodeName::parse(pid.node_atom().as_str()).is_ok() {
+                    self.kernel
+                        .table
+                        .pending_dist_demonitors
+                        .push(PendingDistDemonitor {
+                            watcher: watcher.clone(),
+                            target: DistMonitorTarget::Pid(pid.clone()),
+                            ref_: ref_.clone(),
+                        });
+                }
+            }
+            OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid: None,
+            } => {
                 self.kernel
                     .table
                     .pending_dist_demonitors
                     .push(PendingDistDemonitor {
                         watcher: watcher.clone(),
-                        target: DistMonitorTarget::Pid(target.clone()),
+                        target: DistMonitorTarget::Name {
+                            node: node.atom().clone(),
+                            name: name.atom().clone(),
+                        },
                         ref_: ref_.clone(),
                     });
             }
-        } else if !self.kernel.table.home_is_local(&target) {
-            self.kernel
-                .table
-                .try_route_cross_sched(CrossSchedSignal::Demonitor {
-                    target: target.clone(),
-                    mref: ref_.clone(),
-                });
+            _ => {
+                if let Some(pid) = target.process_pid()
+                    && !self.kernel.table.home_is_local(pid)
+                {
+                    self.kernel
+                        .table
+                        .try_route_cross_sched(CrossSchedSignal::Demonitor {
+                            target: pid.clone(),
+                            mref: ref_.clone(),
+                        });
+                }
+            }
         }
-        self.kernel
-            .table
-            .demonitor(&watcher_key, &target, &MonitorRef(ref_), false)
+        self.kernel.table.demonitor_target(
+            &watcher_key,
+            &target,
+            &MonitorRef(ref_),
+            false,
+        )
     }
 
     fn apply_process_link(
@@ -5090,8 +5116,9 @@ impl Scheduler {
                             DistMonitorObject::Name(_) => {
                                 let Some((name, node)) = proc
                                     .rare_opt()
-                                    .and_then(|rare| rare.name_monitors_out.get(&ref_))
-                                    .cloned()
+                                    .and_then(|rare| rare.monitors_out.get(&ref_))
+                                    .and_then(OutgoingMonitorTarget::name_object)
+                                    .map(|(name, node)| (name.clone(), node.clone()))
                                 else {
                                     continue;
                                 };
@@ -7101,7 +7128,10 @@ impl Scheduler {
                 caller_proc
                     .rare_mut()
                     .monitors_out
-                    .insert(mref_term.clone(), server_pid.clone());
+                    .insert(
+                        mref_term.clone(),
+                        OutgoingMonitorTarget::Pid(server_pid.clone()),
+                    );
                 self.kernel
                     .table
                     .pending_dist_monitors

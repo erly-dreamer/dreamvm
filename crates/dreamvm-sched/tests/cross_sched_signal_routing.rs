@@ -48,7 +48,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts};
+use dreamvm_process::{ExitReason, OutgoingMonitorTarget, ProcessStatus, Signal, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
 use erly_symbols::Atom;
@@ -345,7 +345,7 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
         p_proc
             .rare_mut()
             .monitors_out
-            .insert(mref.clone(), q.clone());
+            .insert(mref.clone(), OutgoingMonitorTarget::Pid(q.clone()));
     }
     {
         let q_proc = scheds[SCHED_Q]

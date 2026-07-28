@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_process::SpawnOpts;
+use dreamvm_process::{OutgoingMonitorTarget, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Term, VmIdentityDomain};
 
@@ -220,7 +220,7 @@ fn demonitor_scrubs_sibling_scheduler_target_half() {
         p_proc
             .rare_mut()
             .monitors_out
-            .insert(mref.clone(), q.clone());
+            .insert(mref.clone(), OutgoingMonitorTarget::Pid(q.clone()));
     }
     {
         let q_proc = scheds[SCHED_Q]

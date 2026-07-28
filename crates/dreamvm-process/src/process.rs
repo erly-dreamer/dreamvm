@@ -12,7 +12,8 @@
 //! - `inbox`: arrival-ordered messages and typed process signals.
 //! - `links`: bidirectional local and distributed links.
 //! - `monitors_out`: monitors *this process* placed on other processes.
-//!   Key: `dreamvm_term::Ref` (the monitor ref); Value: `dreamvm_term::Pid`.
+//!   Key: `dreamvm_term::Ref` (the monitor ref); Value: one typed pid-or-name
+//!   target.
 //! - `monitors_in`: monitors other processes placed *on this process*.
 //!   Key: monitor ref; Value: observer PID. Supports multiple monitors from
 //!   the same observer (each with a distinct ref), matching BEAM semantics.
@@ -110,6 +111,51 @@ pub enum MailboxAwaitResolution {
     /// No match and no timeout yet (a spurious arrival wake): the caller must
     /// re-park `TrapWaiting`, leaving the state installed.
     StillWaiting,
+}
+
+/// Semantic target retained by the origin half of a process monitor.
+///
+/// Name targets keep their BEAM-visible `{Name, Node}` object in the same
+/// entry as their routing state. A local name target also retains the exact
+/// resolved pid so target-side cleanup can remove `monitors_in`; a remote name
+/// has no process pid and never fabricates a placeholder one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutgoingMonitorTarget {
+    /// A monitor placed directly on a process pid.
+    Pid(Pid),
+    /// A monitor placed through a registered name.
+    Name {
+        /// Registered process name shown by `process_info/2` and `DOWN`.
+        name: AtomIndex,
+        /// Node shown by `process_info/2` and `DOWN`.
+        node: AtomIndex,
+        /// Exact local process resolved when a local name monitor was placed.
+        ///
+        /// Remote registered-name monitors have no process pid on this VM.
+        resolved_local_pid: Option<Pid>,
+    },
+}
+
+impl OutgoingMonitorTarget {
+    /// Exact process pid used for local relationship cleanup, when one exists.
+    #[must_use]
+    pub fn process_pid(&self) -> Option<&Pid> {
+        match self {
+            Self::Pid(pid) => Some(pid),
+            Self::Name {
+                resolved_local_pid, ..
+            } => resolved_local_pid.as_ref(),
+        }
+    }
+
+    /// Registered-name object retained by a name-target monitor.
+    #[must_use]
+    pub fn name_object(&self) -> Option<(&AtomIndex, &AtomIndex)> {
+        match self {
+            Self::Pid(_) => None,
+            Self::Name { name, node, .. } => Some((name, node)),
+        }
+    }
 }
 
 fn static_atom(name: &str) -> Term {
@@ -2926,10 +2972,11 @@ pub struct ProcessRareState {
     pub priority_links: PidRegistrySet,
 
     /// Monitors this process placed on other processes. Keyed by the monitor
-    /// [`DreamRef`]; value is the target [`Pid`] (local or remote). Hoisted twin of
-    /// the former inline `monitors_out`. See the `monitors_out` cleanup
+    /// [`DreamRef`]; each value retains one typed pid-or-name target. A name
+    /// target carries its visible object and any resolved local pid together,
+    /// so parallel maps cannot disagree. See the `monitors_out` cleanup
     /// contract (two-half invariant) documented on the former inline field.
-    pub monitors_out: RefRegistryMap<Pid>,
+    pub monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
 
     /// Monitor refs placed with the `[priority]` option (OTP 28+). A subset of
     /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
@@ -2948,12 +2995,6 @@ pub struct ProcessRareState {
     /// delivered via the alias (OTP `ERTS_ML_STATE_ALIAS_ONCE`). An
     /// `explicit_unalias` alias is absent from this map (it survives the DOWN).
     pub alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
-
-    /// Registered-name + node override for the DOWN `Object` of a *remote*
-    /// `monitor(process, {Name, RemoteNode})`. A subset of
-    /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
-    /// `name_monitors_out`.
-    pub name_monitors_out: RefRegistryMap<(AtomIndex, AtomIndex)>,
 
     /// Port monitors this process placed (`erlang:monitor(port, PortOrName)`),
     /// keyed by the monitor [`DreamRef`]. The origin half of a port monitor: the
@@ -3094,7 +3135,6 @@ impl ProcessRareState {
             monitors_out: RefRegistryMap::new(identity_domain.clone()),
             priority_monitors_out: RefRegistrySet::new(identity_domain.clone()),
             alias_monitors_out: RefRegistryMap::new(identity_domain.clone()),
-            name_monitors_out: RefRegistryMap::new(identity_domain.clone()),
             port_monitors_out: RefRegistryMap::new(identity_domain.clone()),
             dist_spawn_reply_state: RefRegistryMap::new(identity_domain.clone()),
             monitors_in: RefRegistryMap::new(identity_domain.clone()),
@@ -3174,8 +3214,8 @@ pub struct Process {
     pub inbox: Inbox,
 
     // The monitor/link cluster (`links`, `priority_links`, `monitors_out`,
-    // `priority_monitors_out`, `alias_monitors_out`, `name_monitors_out`,
-    // `monitors_in`, `name_monitors_in`) plus the suspend / busy_dist_port /
+    // `priority_monitors_out`, `alias_monitors_out`, `monitors_in`,
+    // `name_monitors_in`) plus the suspend / busy_dist_port /
     // async-unlink / io / introspect / introspect-reply / purge / save_calls /
     // rand / deferred-pdict-write
     // machinery live on `ProcessRareState` (the lazily-allocated cold cluster).
