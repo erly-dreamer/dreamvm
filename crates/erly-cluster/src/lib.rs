@@ -430,12 +430,14 @@ impl<'a, A: Adapter> Session<'a, A> {
     }
 
     /// Call `ets:info/1` for `table`, filtered to `keys`.
+    ///
+    /// Returns `Ok(None)` if the table does not exist.
     pub fn ets_info(
         &mut self,
         table: ets::EtsTableId,
         keys: ets::EtsInfoKeys,
         timeout: Duration,
-    ) -> Result<ets::EtsInfo, SessionError<A::Error>> {
+    ) -> Result<Option<ets::EtsInfo>, SessionError<A::Error>> {
         let (id, msg, parser) = ets::info(self.rpc, table, keys).map_err(SessionError::Cluster)?;
         self.drive(id, msg, parser, timeout)
     }

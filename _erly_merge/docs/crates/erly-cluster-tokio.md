@@ -104,7 +104,7 @@ where A::Error: std::error::Error + Send + Sync + 'static
     pub async fn ets_all(&self)
         -> Result<Vec<EtsTableId>, ClusterTokioClientError>;
     pub async fn ets_info(&self, table: EtsTableId, keys: EtsInfoKeys)
-        -> Result<EtsInfo, ClusterTokioClientError>;
+        -> Result<Option<EtsInfo>, ClusterTokioClientError>;
     pub async fn ets_fixed(&self, table: EtsTableId)
         -> Result<Option<bool>, ClusterTokioClientError>;
     pub async fn ets_fixation(&self, table: EtsTableId)

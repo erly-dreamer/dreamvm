@@ -249,7 +249,8 @@ fn cluster_verbs_against_real_otp() {
     let first_table: EtsTableId = tables[0].clone();
     let ets_info = session
         .ets_info(first_table, EtsInfoKeys::all(), timeout)
-        .expect("ets:info");
+        .expect("ets:info")
+        .expect("table returned by ets:all must still exist");
     // At minimum memory should be available.
     assert!(ets_info.memory.is_some(), "ets:info should return memory");
 

@@ -667,11 +667,13 @@ where
     }
 
     /// Call `ets:info/1` for `table`, filtered to `keys`.
+    ///
+    /// Returns `Ok(None)` if the table does not exist.
     pub async fn ets_info(
         &self,
         table: ets::EtsTableId,
         keys: ets::EtsInfoKeys,
-    ) -> Result<ets::EtsInfo, ClusterTokioClientError> {
+    ) -> Result<Option<ets::EtsInfo>, ClusterTokioClientError> {
         let deadline = Instant::now() + self.timeout();
         let mut inner = self.inner.lock().await;
         let (pending_id, msg, parser) = ets::info(&mut inner.rpc, table, keys)

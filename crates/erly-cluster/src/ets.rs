@@ -306,15 +306,15 @@ fn parse_all(t: Term) -> Result<Vec<EtsTableId>, ReplyParseError> {
 /// client-side to the keys the caller requested, which avoids the N-round-
 /// trips alternative of calling `ets:info/2` per key.
 ///
-/// If the table does not exist, OTP returns the atom `undefined`.
-/// In that case all fields in `EtsInfo` are `None`.
+/// If the table does not exist, OTP returns the atom `undefined`, which
+/// surfaces as `Ok(None)`. A present table returns `Ok(Some(info))`.
 ///
 /// Reference: `lib/stdlib/src/ets.erl::info/1`.
 pub fn info(
     rpc: &mut Rpc,
     table: EtsTableId,
     keys: EtsInfoKeys,
-) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError> {
+) -> Result<(PendingId, DistMessage, ReplyParser<Option<EtsInfo>>), ClusterError> {
     let ets = Atom::known("ets");
     let info_f = Atom::known("info");
     let args = Term::List {
@@ -327,12 +327,12 @@ pub fn info(
     Ok((id, msg, parser))
 }
 
-fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<EtsInfo, ReplyParseError> {
+fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<Option<EtsInfo>, ReplyParseError> {
     // Table not found.
     if let Term::Atom(ref a) = t
         && a.as_str() == "undefined"
     {
-        return Ok(EtsInfo::default());
+        return Ok(None);
     }
 
     let items = expect_list(&t, "ets:info reply")?;
@@ -352,7 +352,7 @@ fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<EtsInfo, ReplyParseError> 
         };
         apply_ets_info_key(&mut info, *key, value)?;
     }
-    Ok(info)
+    Ok(Some(info))
 }
 
 fn apply_ets_info_key(

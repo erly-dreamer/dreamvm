@@ -283,7 +283,7 @@ companion-deployment story matches `ets::first_keys` and
 ```text
 pub fn all(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<EtsTableId>>), ClusterError>;
 
-pub fn info(rpc: &mut Rpc, table: EtsTableId, keys: EtsInfoKeys) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError>;
+pub fn info(rpc: &mut Rpc, table: EtsTableId, keys: EtsInfoKeys) -> Result<(PendingId, DistMessage, ReplyParser<Option<EtsInfo>>), ClusterError>;
 
 pub fn first_keys(rpc: &mut Rpc, table: EtsTableId, max: usize) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Term>>), ClusterError>;
 
@@ -308,6 +308,13 @@ shapes `ets:all/0` returns; the same shapes accepted by
 `named_table`, `node`, `decentralized_counters`. The `info` verb
 calls `ets:info/1` once and filters client-side, so the enum
 mirrors exactly what that one round trip returns.
+
+`info` returns `Option<EtsInfo>` because OTP's bare `undefined` reply means
+the table does not exist. `None` represents that table-level absence;
+`Some(EtsInfo)` represents a table that existed when OTP answered. The
+individual fields inside `EtsInfo` remain optional because callers select a
+key subset and some keys may be absent for a particular table shape. These
+two levels are intentionally distinct.
 
 `ets:info/2` accepts five further keys that `ets:info/1` does
 *not* return; these are covered (or classified out) separately,

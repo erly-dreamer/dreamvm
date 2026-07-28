@@ -44,6 +44,9 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   `nodes`, `nodes_connected`, `nodes_filtered`,
   `net_kernel_state`, `peer_node_name`, `net_ticktime`,
   `globally_registered_names`, `whereis_globally`.
+  `ets_info` returns `Option<EtsInfo>`: `None` is OTP's `undefined` reply for
+  a table that no longer exists, while `Some(info)` is metadata for a present
+  table.
 - `ClusterClientError` -- the blocking error type, wrapping the sans-io
   `SessionError` via `From` plus adding the standard blocking-only
   variants (`Connect`, `Adapter`, `ZeroCreation`, `RpcTimeout`, `NodeDown`).

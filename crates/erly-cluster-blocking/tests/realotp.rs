@@ -175,7 +175,8 @@ fn cluster_live_verbs_against_real_otp() {
     let first_table = tables[0].clone();
     let ets_info = live
         .ets_info(first_table.clone(), EtsInfoKeys::all())
-        .expect("ets_info");
+        .expect("ets_info")
+        .expect("table returned by ets_all must still exist");
     assert!(ets_info.memory.is_some(), "ets:info should return memory");
 
     eprintln!("--- ets_fixed ---");

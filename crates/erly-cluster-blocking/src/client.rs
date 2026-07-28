@@ -297,11 +297,13 @@ where
     }
 
     /// Call `ets:info/1` for `table`, filtered to `keys`.
+    ///
+    /// Returns `Ok(None)` if the table does not exist.
     pub fn ets_info(
         &mut self,
         table: ets::EtsTableId,
         keys: ets::EtsInfoKeys,
-    ) -> Result<ets::EtsInfo, ClusterClientError> {
+    ) -> Result<Option<ets::EtsInfo>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .ets_info(table, keys, self.timeout)

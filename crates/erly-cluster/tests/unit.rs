@@ -977,7 +977,10 @@ fn ets_info_parses_full_proplist() {
             Term::Atom(Atom::known("false")),
         ),
     ]);
-    let result = parser.parse(reply).expect("parse ets info");
+    let result = parser
+        .parse(reply)
+        .expect("parse ets info")
+        .expect("table exists");
     assert_eq!(result.name, Some(Atom::known("ac_tab")));
     assert_eq!(result.size, Some(100));
     assert_eq!(result.memory, Some(2048));
@@ -986,7 +989,7 @@ fn ets_info_parses_full_proplist() {
 }
 
 #[test]
-fn ets_info_undefined_returns_default() {
+fn ets_info_undefined_returns_none() {
     let mut rpc = test_rpc();
     let table = EtsTableId::Name(Atom::known("no_such_table"));
     let keys = EtsInfoKeys::all();
@@ -994,8 +997,10 @@ fn ets_info_undefined_returns_default() {
     let result = parser
         .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
-    assert_eq!(result.name, None);
-    assert_eq!(result.size, None);
+    assert!(
+        result.is_none(),
+        "missing table must remain distinguishable"
+    );
 }
 
 #[test]
@@ -1050,7 +1055,10 @@ fn ets_info_id_reference() {
         Term::Atom(Atom::known("id")),
         Term::Reference(r.clone()),
     )]);
-    let result = parser.parse(reply).expect("parse ets id (ref)");
+    let result = parser
+        .parse(reply)
+        .expect("parse ets id (ref)")
+        .expect("table exists");
     assert!(
         matches!(result.id, Some(EtsTableId::Reference(_))),
         "{result:?}"
@@ -1067,7 +1075,10 @@ fn ets_info_id_named_atom() {
         Term::Atom(Atom::known("id")),
         Term::Atom(Atom::known("t")),
     )]);
-    let result = parser.parse(reply).expect("parse ets id (atom)");
+    let result = parser
+        .parse(reply)
+        .expect("parse ets id (atom)")
+        .expect("table exists");
     assert!(
         matches!(&result.id, Some(EtsTableId::Name(a)) if a.as_str() == "t"),
         "{result:?}"
@@ -1104,7 +1115,10 @@ fn ets_info_named_table_true() {
         Term::Atom(Atom::known("named_table")),
         Term::Atom(Atom::known("true")),
     )]);
-    let result = parser.parse(reply).expect("parse ets named_table");
+    let result = parser
+        .parse(reply)
+        .expect("parse ets named_table")
+        .expect("table exists");
     assert_eq!(result.named_table, Some(true));
 }
 
@@ -1118,7 +1132,10 @@ fn ets_info_named_table_false() {
         Term::Atom(Atom::known("named_table")),
         Term::Atom(Atom::known("false")),
     )]);
-    let result = parser.parse(reply).expect("parse ets named_table false");
+    let result = parser
+        .parse(reply)
+        .expect("parse ets named_table false")
+        .expect("table exists");
     assert_eq!(result.named_table, Some(false));
 }
 
@@ -1132,7 +1149,10 @@ fn ets_info_node_atom() {
         Term::Atom(Atom::known("node")),
         Term::Atom(Atom::known("mynode@host")),
     )]);
-    let result = parser.parse(reply).expect("parse ets node");
+    let result = parser
+        .parse(reply)
+        .expect("parse ets node")
+        .expect("table exists");
     assert!(
         matches!(&result.node, Some(a) if a.as_str() == "mynode@host"),
         "{result:?}"
@@ -1151,7 +1171,8 @@ fn ets_info_decentralized_counters_true() {
     )]);
     let result = parser
         .parse(reply)
-        .expect("parse ets decentralized_counters");
+        .expect("parse ets decentralized_counters")
+        .expect("table exists");
     assert_eq!(result.decentralized_counters, Some(true));
 }
 
@@ -1169,7 +1190,10 @@ fn ets_info_absent_key_leaves_field_none() {
     let keys = EtsInfoKeys(vec![EtsInfoKey::Size, EtsInfoKey::Memory]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![tuple2(Term::Atom(Atom::known("size")), int(42))]);
-    let result = parser.parse(reply).expect("absent key should not error");
+    let result = parser
+        .parse(reply)
+        .expect("absent key should not error")
+        .expect("table exists");
     assert_eq!(result.size, Some(42));
     assert_eq!(result.memory, None);
 }

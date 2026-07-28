@@ -97,7 +97,7 @@ fn all_parser(rpc: &mut Rpc) -> ReplyParser<Vec<EtsTableId>> {
     parser
 }
 
-fn info_named_parser(rpc: &mut Rpc) -> ReplyParser<erly_cluster::ets::EtsInfo> {
+fn info_named_parser(rpc: &mut Rpc) -> ReplyParser<Option<erly_cluster::ets::EtsInfo>> {
     use erly_symbols::Atom;
     let name = Atom::from_utf8(b"oracle_named_set").expect("valid atom");
     let table = EtsTableId::Name(name);
@@ -105,7 +105,7 @@ fn info_named_parser(rpc: &mut Rpc) -> ReplyParser<erly_cluster::ets::EtsInfo> {
     parser
 }
 
-fn info_unnamed_parser(rpc: &mut Rpc) -> ReplyParser<erly_cluster::ets::EtsInfo> {
+fn info_unnamed_parser(rpc: &mut Rpc) -> ReplyParser<Option<erly_cluster::ets::EtsInfo>> {
     use erly_symbols::{Atom, Ref};
     // Use a dummy ref -- the parser is built from the keys only, not the table id.
     let node = Atom::from_utf8(b"oracle@127.0.0.1").expect("valid atom");
@@ -231,7 +231,8 @@ fn assert_info_named(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     let parser = info_named_parser(rpc);
     let info = parser
         .parse(reply)
-        .unwrap_or_else(|e| panic!("{}: ets:info named parse failed: {e:?}", entry.description));
+        .unwrap_or_else(|e| panic!("{}: ets:info named parse failed: {e:?}", entry.description))
+        .unwrap_or_else(|| panic!("{}: named table unexpectedly absent", entry.description));
     // The `id` field in ets:info/1 is an internal reference in OTP 23+,
     // even for named tables. Assert the Reference path.
     let id = info.id.unwrap_or_else(|| {
@@ -301,12 +302,15 @@ fn assert_info_named(entry: &Entry, reply: Term, rpc: &mut Rpc) {
 /// `ets:info/1` for an unnamed table -- check the `id` is a Reference.
 fn assert_info_unnamed(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     let parser = info_unnamed_parser(rpc);
-    let info = parser.parse(reply).unwrap_or_else(|e| {
-        panic!(
-            "{}: ets:info unnamed parse failed: {e:?}",
-            entry.description
-        )
-    });
+    let info = parser
+        .parse(reply)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: ets:info unnamed parse failed: {e:?}",
+                entry.description
+            )
+        })
+        .unwrap_or_else(|| panic!("{}: unnamed table unexpectedly absent", entry.description));
     // Unnamed table: `id` must be a Reference.
     let id = info.id.unwrap_or_else(|| {
         panic!(
@@ -334,7 +338,7 @@ fn assert_info_unnamed(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     );
 }
 
-/// `ets:info/1` for a missing table -- all fields must be None (undefined path).
+/// `ets:info/1` for a missing table -- the table itself must be absent.
 fn assert_info_undefined(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     let parser = info_named_parser(rpc);
     let info = parser.parse(reply).unwrap_or_else(|e| {
@@ -343,20 +347,9 @@ fn assert_info_undefined(entry: &Entry, reply: Term, rpc: &mut Rpc) {
             entry.description
         )
     });
-    // Missing table: OTP replies `undefined`; all fields must be None.
     assert!(
-        info.id.is_none(),
-        "{}: info for missing table must have id = None",
-        entry.description
-    );
-    assert!(
-        info.table_type.is_none(),
-        "{}: info for missing table must have table_type = None",
-        entry.description
-    );
-    assert!(
-        info.owner.is_none(),
-        "{}: info for missing table must have owner = None",
+        info.is_none(),
+        "{}: OTP undefined must decode as table absence",
         entry.description
     );
 }
@@ -368,12 +361,15 @@ fn assert_info_undefined(entry: &Entry, reply: Term, rpc: &mut Rpc) {
 /// atom from the `type` key and the `private` atom from the `protection` key.
 fn assert_info_ordered_set(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     let parser = info_named_parser(rpc);
-    let info = parser.parse(reply).unwrap_or_else(|e| {
-        panic!(
-            "{}: ets:info ordered_set parse failed: {e:?}",
-            entry.description
-        )
-    });
+    let info = parser
+        .parse(reply)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: ets:info ordered_set parse failed: {e:?}",
+                entry.description
+            )
+        })
+        .unwrap_or_else(|| panic!("{}: ordered_set unexpectedly absent", entry.description));
     let table_type = info
         .table_type
         .unwrap_or_else(|| panic!("{}: ets:info must return a type field", entry.description));
@@ -404,7 +400,8 @@ fn assert_info_bag(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     let parser = info_named_parser(rpc);
     let info = parser
         .parse(reply)
-        .unwrap_or_else(|e| panic!("{}: ets:info bag parse failed: {e:?}", entry.description));
+        .unwrap_or_else(|e| panic!("{}: ets:info bag parse failed: {e:?}", entry.description))
+        .unwrap_or_else(|| panic!("{}: bag unexpectedly absent", entry.description));
     let table_type = info
         .table_type
         .unwrap_or_else(|| panic!("{}: ets:info must return a type field", entry.description));
@@ -431,12 +428,15 @@ fn assert_info_bag(entry: &Entry, reply: Term, rpc: &mut Rpc) {
 /// `ets:info/1` for the named duplicate_bag table -- type = DuplicateBag.
 fn assert_info_duplicate_bag(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     let parser = info_named_parser(rpc);
-    let info = parser.parse(reply).unwrap_or_else(|e| {
-        panic!(
-            "{}: ets:info duplicate_bag parse failed: {e:?}",
-            entry.description
-        )
-    });
+    let info = parser
+        .parse(reply)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: ets:info duplicate_bag parse failed: {e:?}",
+                entry.description
+            )
+        })
+        .unwrap_or_else(|| panic!("{}: duplicate_bag unexpectedly absent", entry.description));
     let table_type = info
         .table_type
         .unwrap_or_else(|| panic!("{}: ets:info must return a type field", entry.description));
