@@ -2378,7 +2378,15 @@ mod shims_impl {
             // SAFETY: frame is valid.
             let value = unsafe { decode_operand(frame, size_enc) };
             match value.as_int() {
-                Some(n) if n >= 0 => Some((n as usize) * unit),
+                Some(n) if n >= 0 => {
+                    match usize::try_from(n)
+                        .ok()
+                        .and_then(|size| size.checked_mul(unit))
+                    {
+                        Some(bits) => Some(bits),
+                        None => return 1,
+                    }
+                }
                 // Negative size fails the match (BEAM badarg -> fail label).
                 Some(_) => return 1,
                 // A non-integer size is a bytecode-invariant violation; deopt so
@@ -3359,7 +3367,7 @@ mod tests {
     };
 
     use super::{
-        runtime_helper_bindings, shim_bif1, shim_filter_rem_ne_zero,
+        runtime_helper_bindings, shim_bif1, shim_bs_get_binary2, shim_filter_rem_ne_zero,
         shim_process_exit_wait_timeout, shim_store_bool, shim_store_int,
     };
 
@@ -3455,6 +3463,21 @@ mod tests {
         shim_store_int(&mut frame, 0, 42, 0, 0);
 
         assert_eq!(x[0], Term::int(42));
+    }
+
+    #[test]
+    fn bs_get_binary2_overflow_follows_the_fail_branch() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        // The largest fixnum multiplied by the encoded unit cannot fit usize.
+        // Use a fixnum because `as_int` deliberately excludes bignums.
+        x[0] = Term::int(FIXNUM_MAX);
+        let mut frame = frame_for(&mut x);
+        let packed = 2_u64 | (17_u64 << 32);
+
+        let status = shim_bs_get_binary2(&mut frame, 0, 1, 0, packed);
+
+        assert_eq!(status, 1);
+        assert_eq!(frame.status, JITFRAME_OK);
     }
 
     #[test]
