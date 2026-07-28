@@ -50,6 +50,7 @@ pub fn classify_send_error(error: &SendError) -> &'static str {
         SendError::VmStopped => "vm_stopped",
         SendError::Resolve(_) => "resolve",
         SendError::Destination(_) => "destination",
+        SendError::Transfer(_) => "transfer",
     }
 }
 
