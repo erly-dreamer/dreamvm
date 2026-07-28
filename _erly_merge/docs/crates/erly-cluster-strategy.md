@@ -346,6 +346,12 @@ into a string, applies the suffix, constructs
 `self.known`. `steady` is always `false`. The implementation
 passes a dummy port (`0`) to `ToSocketAddrs` because we only
 care about the address; the port that comes back is discarded.
+An empty system-resolver result is a `DiscoveryError::Resolution`;
+the last-known set is retained so a transient empty DNS answer
+does not evict every peer. `apply_addresses` remains the lower-level
+manual diff seam: callers supplying their own authoritative resolver
+output may pass an empty set when they deliberately mean to remove
+all known peers.
 
 **Why IP-as-host, not reverse-resolved hostname.**
 `std::net::ToSocketAddrs` returns `SocketAddr` values --

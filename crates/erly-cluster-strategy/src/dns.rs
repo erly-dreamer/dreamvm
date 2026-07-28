@@ -2,6 +2,7 @@
 //! resolver and constructs node names from the returned IP addresses.
 
 use std::collections::HashSet;
+use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
@@ -17,6 +18,10 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(10);
 ///
 /// Useful for Kubernetes headless-Service deployments where the cluster
 /// membership is whatever pods currently resolve under a stable DNS name.
+///
+/// An empty system-resolver answer is treated as a resolution failure and
+/// retains the last-known peer set. This prevents a transient empty DNS answer
+/// from evicting every connected peer.
 ///
 /// `steady` is always `false`: DNS responses are inherently dynamic.
 #[derive(Debug)]
@@ -98,6 +103,27 @@ impl DnsStrategy {
         })
     }
 
+    fn apply_lookup_result<I>(
+        &mut self,
+        target: &str,
+        addresses: I,
+    ) -> Result<DiscoveryUpdate, DiscoveryError>
+    where
+        I: IntoIterator<Item = SocketAddr>,
+    {
+        let mut addresses = addresses.into_iter().peekable();
+        if addresses.peek().is_none() {
+            return Err(DiscoveryError::Resolution {
+                target: target.to_owned(),
+                source: Box::new(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "system resolver returned no A or AAAA addresses",
+                )),
+            });
+        }
+        self.apply_addresses(addresses)
+    }
+
     /// Probe whether `self.node_name_prefix` and `self.suffix` would
     /// compose into a parseable `NodeName` with a stub host part. Catches
     /// the "every entry fails silently" foot-gun (empty prefix, prefix
@@ -123,6 +149,7 @@ impl DiscoveryStrategy for DnsStrategy {
     fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError> {
         self.validate_config()?;
         let DnsQuery::AHost { hostname } = &self.query;
+        let hostname = hostname.clone();
         // Port is irrelevant; the resolver requires `host:port` form. The
         // resolver returns SocketAddrs but we only care about the IPs.
         let lookup = (hostname.as_str(), 0u16).to_socket_addrs().map_err(|e| {
@@ -131,7 +158,7 @@ impl DiscoveryStrategy for DnsStrategy {
                 source: Box::new(e),
             }
         })?;
-        self.apply_addresses(lookup)
+        self.apply_lookup_result(&hostname, lookup)
     }
 
     fn poll_interval(&self) -> Duration {
@@ -195,6 +222,21 @@ mod tests {
         let _ = s.apply_addresses(addrs).expect("config ok");
         let u = s.apply_addresses(addrs).expect("config ok");
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn empty_lookup_is_resolution_error_and_retains_known_peers() {
+        let mut s = fresh();
+        let known = sa4(10, 0, 0, 1);
+        s.apply_addresses([known]).expect("initial resolution");
+
+        match s.apply_lookup_result("service.internal", std::iter::empty()) {
+            Err(DiscoveryError::Resolution { target, .. }) => {
+                assert_eq!(target, "service.internal");
+            }
+            other => panic!("expected Resolution, got {other:?}"),
+        }
+        assert_eq!(s.known, HashSet::from([nn("my-app@10.0.0.1")]));
     }
 
     #[test]
