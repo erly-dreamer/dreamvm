@@ -6433,9 +6433,20 @@ impl Scheduler {
 
         match poll_result {
             std::task::Poll::Pending => {
-                let desire = desire.expect("a fiber that yields Pending must record a park desire");
-                self.apply_fiber_desire(pid, desire);
-                self.kernel.table.publish_pending_trap(pid);
+                if let Some(desire) = desire {
+                    self.apply_fiber_desire(pid, desire);
+                    self.kernel.table.publish_pending_trap(pid);
+                } else {
+                    // Production fibers suspend only through `Fiber` verbs,
+                    // which record their park desire before yielding. The
+                    // doc-hidden raw test coroutine can violate that protocol;
+                    // contain the malformed body as a native-process fault
+                    // instead of unwinding the scheduler thread.
+                    let reason = dreamvm_resources::rust_panic_reason(
+                        "fiber yielded without recording a park desire",
+                    );
+                    self.resolve_ready_trap(pid, Err(Exception::exit(reason)));
+                }
             }
             std::task::Poll::Ready(outcome) => {
                 // The body returned (a result term, or a caught panic -> the

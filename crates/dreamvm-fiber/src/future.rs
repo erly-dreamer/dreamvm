@@ -64,7 +64,9 @@ type FiberCoroutine = Coroutine<(), (), FiberOutcome>;
 /// The private inner type keeps corosensei out of the public process facade,
 /// while the `Send` bound proves every pre-poll capture may follow an unstarted
 /// scheduler to its final thread. Application code should use `ProcessSpec`'s
-/// fiber constructor instead.
+/// fiber constructor instead. A raw body that yields without first recording a
+/// park desire violates the scheduler protocol and exits as an isolated native
+/// process fault; it does not panic the scheduler thread.
 #[doc(hidden)]
 pub struct TestCoroutine(FiberCoroutine);
 

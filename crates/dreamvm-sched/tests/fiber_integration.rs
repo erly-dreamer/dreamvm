@@ -14,6 +14,8 @@
 //!   kill path drops the trap and force-unwinds the suspended stack.
 //! - `fiber_body_panic_is_isolated_as_rust_panic_exit`: a body panic surfaces as
 //!   a `{rust_panic, Msg}` abnormal exit; the scheduler survives.
+//! - `fiber_missing_park_desire_is_isolated_as_process_exit`: a malformed raw
+//!   test coroutine cannot unwind the scheduler when it yields without a park.
 //! - `fiber_recv_any_resolves_on_message_arrival`: a `MailboxAny` park resolved
 //!   by a real send (head-of-queue, bare term).
 //! - `in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail`: a real
@@ -396,6 +398,60 @@ fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
     assert!(
         sched.process_table().get(&fiber_pid).is_none(),
         "panicked fiber process must be gone from the table"
+    );
+}
+
+#[test]
+fn fiber_missing_park_desire_is_isolated_as_process_exit() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    // Only the doc-hidden raw test constructor can yield outside a `Fiber`
+    // verb. Production bodies record a Desire before every suspension.
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
+        assert!(matches!(channel::take_resume(), Resume::Start));
+        yielder.suspend(());
+        unreachable!("the malformed yield must terminate the fiber")
+    });
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "missing-park"));
+
+    let mut reason_term = None;
+    for _ in 0..200_000 {
+        match sched.run_one() {
+            RunResult::Exited(p, ExitReason::Abnormal(reason), _) if p == fiber_pid => {
+                reason_term = Some(reason);
+                break;
+            }
+            RunResult::Exited(p, reason, _) if p == fiber_pid => {
+                panic!("malformed fiber must exit abnormally, got {reason:?}");
+            }
+            RunResult::Exception(p, InterpError::Exception(exc)) if p == fiber_pid => {
+                reason_term = Some(exc.value.clone());
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let reason = reason_term.expect("malformed fiber never exited");
+    assert!(
+        term_is_rust_panic(&reason),
+        "protocol fault must use the bounded native-fault reason; got {reason:?}"
+    );
+    assert!(
+        sched.process_table().get(&fiber_pid).is_none(),
+        "malformed fiber process must be removed"
+    );
+    let mut sibling_ran_after_fault = false;
+    for _ in 0..8 {
+        if matches!(sched.run_one(), RunResult::Yielded(p) if p == sibling) {
+            sibling_ran_after_fault = true;
+            break;
+        }
+    }
+    assert!(
+        sibling_ran_after_fault,
+        "the scheduler must keep driving its sibling after the malformed fiber"
     );
 }
 

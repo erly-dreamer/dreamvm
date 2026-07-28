@@ -197,7 +197,9 @@ Fiber traps are event-driven. After one immediate readiness check, a parked
 fiber leaves the scheduler's trap poll set. Mailbox arrivals republish receive
 parks, and the timer wheel republishes sleep and deadline parks. A fully idle VM
 can therefore sleep while fibers are parked instead of scanning every fiber on
-each scheduler pass.
+each scheduler pass. The doc-hidden raw coroutine test seam is contained as a
+native-process fault if it yields without a park desire; a malformed test body
+cannot unwind the scheduler.
 
 ## Boundaries
 
