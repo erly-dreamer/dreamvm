@@ -16662,7 +16662,7 @@ mod tests {
         };
 
         // A different process (the sender) sends to the alias.
-        let sender = make_pid();
+        let sender = pt.spawn(SpawnOpts::default());
         let msg = Term::from(42i64);
         let result = bif_send_inner(&sender, alias_term, msg.clone(), &mut pt).unwrap();
         assert_eq!(result, msg, "send to alias must return the message");
@@ -16703,7 +16703,7 @@ mod tests {
             .unwrap();
 
         // Send to the now-inactive alias.
-        let sender = make_pid();
+        let sender = pt.spawn(SpawnOpts::default());
         let msg = Term::from(99i64);
         let result = bif_send_inner(&sender, alias_term, msg, &mut pt).unwrap();
         // send/2 returns the message even for silent drops.

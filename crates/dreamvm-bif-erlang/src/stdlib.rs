@@ -36,7 +36,6 @@ const ERTS_MAX_TUPLE_SIZE: i64 = (1 << 24) - 1;
 #[cfg(test)]
 struct TestReferenceProcess {
     domain: dreamvm_term::VmIdentityDomain,
-    next_ref: u32,
 }
 
 #[cfg(test)]
@@ -57,18 +56,16 @@ impl dreamvm_bif_traits::BifProcess for TestReferenceProcess {
     }
 
     fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> dreamvm_term::Ref {
-        let id = self.next_ref;
-        self.next_ref += 1;
+        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
         self.domain
-            .mint_ref([id, 0, 0])
+            .mint_ref(words)
             .expect("test reference id is valid")
     }
 
     fn make_magic_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> dreamvm_term::Ref {
-        let id = self.next_ref;
-        self.next_ref += 1;
+        let words = dreamvm_term::magic_ref_counter_words(dreamvm_term::next_ref_counter());
         self.domain
-            .mint_magic_ref([id, 1 << 17, 0])
+            .mint_magic_ref(words)
             .expect("test magic-reference id is valid")
     }
 }
@@ -77,10 +74,7 @@ impl dreamvm_bif_traits::BifProcess for TestReferenceProcess {
 pub(crate) fn with_test_reference_env<R>(f: impl FnOnce(&mut dyn EnvOps) -> R) -> R {
     let domain = dreamvm_term::VmIdentityDomain::new();
     let caller = domain.mint_pid(1, 0).expect("test caller pid is valid");
-    let mut process = TestReferenceProcess {
-        domain,
-        next_ref: 1,
-    };
+    let mut process = TestReferenceProcess { domain };
     let mut ctx = ();
     let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller);
     f(&mut env)
