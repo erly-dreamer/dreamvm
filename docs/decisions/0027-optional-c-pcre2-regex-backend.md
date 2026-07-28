@@ -223,7 +223,8 @@ backtracking recursion VM and a UAX #29 grapheme segmenter in pure Rust.
   `pcre2` crate's builder exposes neither compile option, and PCRE2 has no
   in-pattern verb for them; a pattern reaches the PCRE2 tail with them only
   in the rare combination of a C-only construct plus one of these options,
-  so the degrade is to `nomatch`, never a wrong answer). `anchored` +
+  so an inline `run` raises `badarg`, never a plausible wrong `nomatch`).
+  `anchored` +
   `global` keeps the same re-anchor-per-continuation gap as the pure-Rust
   path.
 - The crate scope doc's `re:` engine-decision section and the

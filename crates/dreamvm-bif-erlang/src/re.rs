@@ -93,8 +93,8 @@
 //!   error** (`reject_unsupported_pcre`). `fancy-regex` PARSES `(?R)` but does
 //!   NOT recurse, so a balanced-paren pattern matches the WRONG span -- a
 //!   silent wrong answer (the worst case). DREAM rejects it at compile time
-//!   (`{error, {Reason, Pos}}`); on the run path it degrades to `nomatch`,
-//!   never a wrong match. Probed OTP 29.0.1:
+//!   (`{error, {Reason, Pos}}`); on the inline run path it raises `badarg`,
+//!   never a plausible but wrong `nomatch`. Probed OTP 29.0.1:
 //!   `re:run("(a(b)c)","\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`.
 //! - **Subroutine calls `(?1)`, `(?+1)`, `(?-1)`, `(?&name)`, `(?P>name)`
 //!   fail to compile** (an honest `fancy-regex` parse error surfaced as
@@ -1465,8 +1465,8 @@ enum RegexError {
     Unsupported(&'static str, usize),
     /// A genuine libpcre2 compile error `(message, byte_offset_in_pattern)`
     /// from the `c-pcre2` backend. Rendered as `{error, {Charlist, Position}}`
-    /// like a fancy compile error; on the run path it raises `badarg` (a real
-    /// bad pattern), NOT the honest `nomatch` degrade of `Unsupported`.
+    /// like a fancy compile error; on the run path it raises `badarg`, as do
+    /// typed unsupported-pattern rejections.
     #[cfg(feature = "c-pcre2")]
     Pcre2(String, usize),
 }
@@ -2155,13 +2155,11 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // A GENUINELY bad inline pattern raises `error:badarg` -- NOT `nomatch`
     // (probed OTP 29.0.1: `re:run("abc","(unclosed",[])` -> `error:badarg`;
     // likewise `[z-a]`, `a**`). OTP's `re:run/3` compiles the pattern with the
-    // same C entry point as `re:compile/2`, so a compile failure propagates as
-    // a raised `badarg`, identical to `re:replace`/`re:split` (which already
-    // raise here). The single exception is DREAM's HONEST-rejection of a
-    // PCRE2-only construct it cannot match faithfully (`(?R)` whole-pattern
-    // recursion, `RegexError::Unsupported`): on the run path that degrades to
-    // `nomatch` rather than a wrong match, a deliberate additive-resilience
-    // choice (see the module-level honest-error note + `reject_unsupported_pcre`).
+    // same C entry point as `re:compile/2`, so every compile failure propagates
+    // as a raised `badarg`, identical to `re:replace`/`re:split`. This includes
+    // DREAM's typed rejection of PCRE2-only constructs the default engine
+    // cannot match faithfully: returning `nomatch` would be a silent wrong
+    // result rather than an honest unsupported-pattern failure.
     // An invalid-UTF-8 raw pattern under `unicode` also raises `badarg`,
     // matching the subject path (`re:run(<<"ab">>,<<255,97>>,[unicode])`).
     if let Some(raw) = term_to_bytes(re, unicode)
@@ -2178,9 +2176,7 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     let flags = extract_compile_flags(options);
     let engine = match compile_engine(&pattern_str, &flags) {
         Ok(e) => e,
-        // A real compile error -> `badarg` (OTP); an honest unsupported-PCRE
-        // rejection -> `nomatch` (no wrong match) on the run path only.
-        Err(RegexError::Unsupported(_, _)) => return Ok(atom_named("nomatch")),
+        Err(RegexError::Unsupported(_, _)) => return Err(Exception::badarg_no_interner()),
         Err(RegexError::Fancy(_)) => return Err(Exception::badarg_no_interner()),
         #[cfg(feature = "c-pcre2")]
         Err(RegexError::Pcre2(_, _)) => return Err(Exception::badarg_no_interner()),
@@ -5703,21 +5699,21 @@ mod tests {
         );
     }
 
-    /// On the run path a `(?R)` pattern degrades to `nomatch` (an honest
-    /// non-match), NEVER a `{match, _}` with the wrong span. This is the
-    /// security-relevant assertion: no silent wrong answer escapes.
+    /// On the run path a `(?R)` pattern raises `badarg`, never a plausible
+    /// `nomatch` or a `{match, _}` with the wrong span.
     ///
     /// Default-path only: with `c-pcre2` the run yields the CORRECT
     /// `{match, [{0,7}]}` (verified against OTP in the `re_c_pcre2_differential`
-    /// integration test), so the degrade-to-nomatch guard applies only off.
+    /// integration test), so the rejection guard applies only off.
     #[cfg(not(feature = "c-pcre2"))]
     #[test]
-    fn recursion_run_is_nomatch_not_wrong_match() {
-        let r = bif_re_run_2_inner(bin("(a(b)c)"), bin(r"\((?:[^()]|(?R))*\)")).unwrap();
+    fn recursion_run_is_badarg_not_a_plausible_wrong_result() {
+        let err = bif_re_run_2_inner(bin("(a(b)c)"), bin(r"\((?:[^()]|(?R))*\)"))
+            .expect_err("unsupported inline recursion must raise");
         assert!(
-            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "nomatch"),
-            "(?R) run must be nomatch (not a wrong match), got {:?}",
-            r
+            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "(?R) run must raise badarg, got {:?}",
+            err.value,
         );
     }
 

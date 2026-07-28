@@ -2090,8 +2090,8 @@ fn newline_crlf_common_cases() {
 ///
 /// The honest-error contract: `re:compile` with these conventions returns
 /// a `{error, {Charlist, 0}}` tuple (NOT `{ok, MP}`). The inline-pattern
-/// run path returns `nomatch` (the "no wrong positive" contract -- the
-/// same as the existing `(?R)` honest-rejection).
+/// run path raises `badarg`; `nomatch` would incorrectly claim that a
+/// successfully understood pattern did not match.
 ///
 /// OTP 29.0.1 SUCCEEDS with these (native PCRE2 support):
 ///   re:run("first\rsecond","(?m)^second",[{newline,cr}]) -> {match,[{6,6}]}
@@ -2121,9 +2121,8 @@ fn newline_cr_and_any_are_notsup() {
         "newline_cr_compile_notsup: expected {{error, _}}, got {r:?}"
     );
 
-    // {newline, cr}: unsupported on run inline-pattern path -> nomatch
-    // (no wrong positive -- OTP would return {match,[{6,6}]}).
-    assert_nomatch(
+    // {newline, cr}: unsupported on run inline-pattern path -> badarg.
+    assert_badarg(
         run(
             &t,
             bin("first\rsecond"),
@@ -2133,14 +2132,14 @@ fn newline_cr_and_any_are_notsup() {
                 capture(atom("first"), "index"),
             ]),
         ),
-        "newline_cr_run_nomatch",
+        "newline_cr_run_badarg",
     );
 
     // IMPORTANT: without the fix DREAM would silently give a WRONG match here
     // (treating \n as the separator when \r is requested). Verify: "first\nsecond"
     // with {newline,cr} should give nomatch (OTP: nomatch). DREAM must not give
     // a wrong {match, ...} by silently falling back to lf mode.
-    assert_nomatch(
+    assert_badarg(
         run(
             &t,
             bin("first\nsecond"),
@@ -2150,7 +2149,7 @@ fn newline_cr_and_any_are_notsup() {
                 capture(atom("first"), "index"),
             ]),
         ),
-        "newline_cr_run_lf_subject_nomatch",
+        "newline_cr_run_lf_subject_badarg",
     );
 
     // {newline, any}: unsupported -> {error, {Charlist, 0}} on compile.
@@ -2164,16 +2163,16 @@ fn newline_cr_and_any_are_notsup() {
         "newline_any_compile_notsup: expected {{error, _}}, got {r2:?}"
     );
 
-    // {newline, any}: unsupported on run path -> nomatch (no wrong positive).
+    // {newline, any}: unsupported on run path -> badarg.
     // (subject bytes: "a" ++ [0x85] ++ "b" where 0x85 = NEL)
-    assert_nomatch(
+    assert_badarg(
         run(
             &t,
             binb(b"a\x85b"),
             bin("(?m)^b"),
             list(vec![tup(vec![atom("newline"), atom("any")])]),
         ),
-        "newline_any_run_nomatch",
+        "newline_any_run_badarg",
     );
 }
 
