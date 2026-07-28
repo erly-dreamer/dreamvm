@@ -276,12 +276,14 @@ work are independent programs whose status is owned by their own plans.
       first/last/next/prev sequences, cursor reset, and AVL balance/size
       invariants without silently rebuilding.
     - [ ] Complete the aggregate direct DREAM replay. The multi-scheduler
-      distribution owner, lifecycle-stale flat-map logical Eq/Ord/Hash view,
+      distribution owner, lifecycle-stale flat-map physical Eq/Ord/Hash view,
       and ETS topology-preserving ordered set have focused active coverage.
-      The unchanged aggregate fixture now reaches DREAM but times out in its
-      `global`/Mnesia application path; keep that precise temporary `#[ignore]`
-      until those applications can complete the same fixture. A permanent skip
-      or a DREAM-only expected value is not an acceptable completion.
+      The unchanged aggregate fixture still exceeds its outer runtime bound
+      with the one-second Mnesia operation bounds. A shorter diagnostic bound
+      lets the report complete and confirms the projected `global` and Mnesia
+      results match OTP, so retain the temporary `#[ignore]` only while the
+      original timing/runtime path is diagnosed. A permanent skip or a
+      DREAM-only expected value is not an acceptable completion.
     - [x] Extend the pinned-OTP evidence to the actual arbitrary-term registry
       and Mnesia rather than inferring either from flat maps or ETS. `global`
       is the relevant registry: it retains lookup and mutation behavior in its

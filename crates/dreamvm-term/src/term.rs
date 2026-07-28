@@ -135,9 +135,9 @@ fn hamt_off_heap(hamt: imbl::HashMap<Term, Term>) -> imbl::HashMap<Term, Term> {
 /// identity, making an existing map's order stale. Point operations therefore
 /// validate a binary-search candidate by exact equality and fall back to a
 /// bounded equality scan when the physical order is stale. Map equality,
-/// hashing, and `<`/`>` comparison current-sort a borrowed pair stream without
-/// changing the stored enumeration; comparison then reorders the atom
-/// partition by index to match OTP's map term ordering.
+/// hashing, and `<`/`>` comparison consume that retained physical pair stream;
+/// comparison then reorders the atom partition by index to match OTP's map
+/// term ordering.
 #[derive(Debug, Clone)]
 pub struct SortedMap(Vec<(Term, Term)>);
 
@@ -268,9 +268,9 @@ impl PartialEq for SortedMap {
         if self.len() != other.len() {
             return false;
         }
-        sorted_map_pair_refs(self.as_slice())
+        flat_map_pair_refs(self.as_slice())
             .into_iter()
-            .zip(sorted_map_pair_refs(other.as_slice()))
+            .zip(flat_map_pair_refs(other.as_slice()))
             .all(|((left_key, left_value), (right_key, right_value))| {
                 compare_terms_iterative(left_key, right_key, true) == Ordering::Equal
                     && compare_terms_iterative(left_value, right_value, true) == Ordering::Equal
@@ -282,7 +282,7 @@ impl Eq for SortedMap {}
 
 impl Hash for SortedMap {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let pairs = sorted_map_pair_refs(self.as_slice());
+        let pairs = flat_map_pair_refs(self.as_slice());
         pairs.len().hash(state);
         for (key, value) in pairs {
             hash_term_iterative(key, state);
@@ -2168,8 +2168,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    sorted_map_pair_refs(a.as_slice()),
-                                    sorted_map_pair_refs(b.as_slice()),
+                                    flat_map_pair_refs(a.as_slice()),
+                                    flat_map_pair_refs(b.as_slice()),
                                     exact,
                                     &mut pending,
                                 );
@@ -2192,7 +2192,7 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    sorted_map_pair_refs(a.as_slice()),
+                                    flat_map_pair_refs(a.as_slice()),
                                     sorted_hamt_pair_refs(b),
                                     exact,
                                     &mut pending,
@@ -2205,7 +2205,7 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
                                     sorted_hamt_pair_refs(a),
-                                    sorted_map_pair_refs(b.as_slice()),
+                                    flat_map_pair_refs(b.as_slice()),
                                     exact,
                                     &mut pending,
                                 );
@@ -3684,7 +3684,7 @@ mod display_tests {
     }
 
     #[test]
-    fn retained_map_identity_activation_keeps_logical_eq_ord_and_hash_consistent() {
+    fn retained_map_identity_activation_preserves_otp_physical_comparison() {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
@@ -3697,6 +3697,13 @@ mod display_tests {
             value.hash(&mut hasher);
             hasher.finish()
         }
+
+        let ordinary_left = Term::map_from_pairs(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
+        let ordinary_right = Term::map_from_pairs(vec![(atom("a"), int(1)), (atom("b"), int(2))]);
+        assert_eq!(ordinary_left, ordinary_right);
+        assert_eq!(ordinary_left.cmp(&ordinary_right), Ordering::Equal);
+        assert_eq!(ordinary_left.cmp_arith(&ordinary_right), Ordering::Equal);
+        assert_eq!(hash(&ordinary_left), hash(&ordinary_right));
 
         let domain = VmIdentityDomain::new();
         let _runtime_owner = VmIdentityRuntimeOwner::new(domain.clone());
@@ -3742,29 +3749,23 @@ mod display_tests {
             fresh_pairs.as_slice(),
             "OTP-compatible retained enumeration remains physically stale"
         );
-        assert_eq!(
+        // OTP 29 compares a retained flat map through its physical slots.
+        // Rebuilding `maps:to_list(M)` under the new visible order produces a
+        // different slot order, so both `=:=` and coercing `==` are false.
+        assert_ne!(
             retained_pairs, fresh_pairs,
-            "public SortedMap equality must compare logical current order"
-        );
-        assert_eq!(
-            hash(retained_pairs),
-            hash(fresh_pairs),
-            "public SortedMap hashing must compare logical current order"
+            "retained and rebuilt flat maps occupy different physical orders"
         );
 
-        assert_eq!(retained, fresh);
-        assert_eq!(retained.cmp(&fresh), Ordering::Equal);
-        assert_eq!(hash(&retained), hash(&fresh));
+        assert_ne!(retained, fresh);
+        assert_eq!(retained.cmp(&fresh), Ordering::Greater);
+        assert_eq!(retained.cmp_arith(&fresh), Ordering::Greater);
 
         let nested_retained = Term::tuple(vec![Term::tuple(vec![retained])]);
         let nested_fresh = Term::tuple(vec![Term::tuple(vec![fresh])]);
-        assert_eq!(nested_retained, nested_fresh);
-        assert_eq!(nested_retained.cmp(&nested_fresh), Ordering::Equal);
-        assert_eq!(
-            hash(&nested_retained),
-            hash(&nested_fresh),
-            "iterative compound hashing must use the same logical map order"
-        );
+        assert_ne!(nested_retained, nested_fresh);
+        assert_eq!(nested_retained.cmp(&nested_fresh), Ordering::Greater);
+        assert_eq!(nested_retained.cmp_arith(&nested_fresh), Ordering::Greater);
     }
 
     #[test]
@@ -4737,12 +4738,9 @@ impl PartialEq for Term {
                     compare_terms_iterative(self, other, true) == Ordering::Equal
                 }
                 (ReprView::HamtMap(a), ReprView::HamtMap(b)) => a == b,
-                (ReprView::Map(sm), ReprView::HamtMap(hamt))
-                | (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
-                    if sm.len() != hamt.len() {
-                        return false;
-                    }
-                    sm.as_slice().iter().all(|(k, v)| hamt.get(k) == Some(v))
+                (ReprView::Map(_), ReprView::HamtMap(_))
+                | (ReprView::HamtMap(_), ReprView::Map(_)) => {
+                    compare_terms_iterative(self, other, true) == Ordering::Equal
                 }
                 (ReprView::Nil, ReprView::Nil) => true,
                 // Iterative cons equality -- avoids recursive stack overflow on
@@ -5009,7 +5007,7 @@ impl Hash for Term {
             }
             ReprView::Map(sm) => {
                 7u8.hash(state);
-                let pairs = sorted_map_pair_refs(sm.as_slice());
+                let pairs = flat_map_pair_refs(sm.as_slice());
                 pairs.len().hash(state);
                 for (key, value) in pairs {
                     hash_term_iterative(key, state);
@@ -5183,7 +5181,7 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 }
                 ReprView::Map(map) => {
                     7u8.hash(state);
-                    let pairs = sorted_map_pair_refs(map.as_slice());
+                    let pairs = flat_map_pair_refs(map.as_slice());
                     pairs.len().hash(state);
                     pending.push(HashTask::MapPairs(pairs, 0));
                 }
@@ -5882,16 +5880,14 @@ fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
     a.cmp(b)
 }
 
-/// Borrow and exact-sort a flat map by the keys' current visible identities.
+/// Borrow a flat map in its retained physical slot order.
 ///
 /// Distribution activation can change where an internal pid/port/ref sorts
 /// relative to external identities while OTP preserves the retained flat
-/// map's physical enumeration. Equality, ordering, and hashing consume this
-/// logical current-order view without mutating that observable storage order.
-fn sorted_map_pair_refs(pairs: &[(Term, Term)]) -> Vec<(&Term, &Term)> {
-    let mut pairs: Vec<_> = pairs.iter().map(|(key, value)| (key, value)).collect();
-    pairs.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
-    pairs
+/// map's physical enumeration. Equality, ordering, and hashing consume that
+/// same stale order, matching OTP's flat-map comparison path.
+fn flat_map_pair_refs(pairs: &[(Term, Term)]) -> Vec<(&Term, &Term)> {
+    pairs.iter().map(|(key, value)| (key, value)).collect()
 }
 
 /// Borrow and exact-sort a HAMT map without cloning its term graphs.

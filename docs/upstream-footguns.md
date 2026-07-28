@@ -72,13 +72,13 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   External pid but remains unequal under both `=:=` and `==`; the old External
   pid sorts first.
 - **DREAM behavior:** DREAM's flat maps preserve their physical enumeration
-  across identity changes while equality, ordering, and hashing consume a
-  current-sorted borrowed view. Its ETS `ordered_set` uses a private AVL that
-  retains physical topology and the observable traversal cursor across
-  identity lifecycle changes. Neither structure silently rebuilds its
-  observable storage. The aggregate direct replay now reaches DREAM but times
-  out in the `global`/Mnesia application path; focused flat-map and ordered-set
-  lifecycle regressions remain active.
+  across identity changes, and equality, ordering, and hashing consume those
+  retained slots. Rebuilding under the new visible order is therefore neither
+  `=:=` nor `==` to the retained map, matching OTP. Its ETS `ordered_set` uses
+  a private AVL that retains physical topology and the observable traversal
+  cursor across identity lifecycle changes. Neither structure silently
+  rebuilds its observable storage. Focused flat-map and ordered-set lifecycle
+  regressions are active.
 - **Related activation rule:** OTP `setnode_2` raises creations below `4` and
   increments past every referenced external `(node, creation)`. That prevents
   activation from changing equality as well as order. DREAM must hold the same
@@ -98,10 +98,12 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   cannot wedge the oracle. Dynamic `net_kernel:start/1` now works through the
   VM-owned lifecycle bridge, including stop/reset and same-name restart.
   Focused DREAM regressions actively cover lifecycle-stale flat maps and ETS
-  ordered sets. Keep the strict aggregate replay ignored only while its
-  unrelated `global`/Mnesia application path cannot complete. Repeated
-  creation collisions and last-carrier release remain required before
-  selecting a DREAM data structure.
+  ordered sets. The strict aggregate remains ignored because its original
+  one-second Mnesia operation bounds exceed the outer DREAM runtime bound. A
+  shorter diagnostic bound completes and confirms the projected `global` and
+  Mnesia results match OTP; the remaining timing/runtime path must be fixed
+  without weakening the oracle. Repeated creation collisions and last-carrier
+  release remain required before selecting a DREAM data structure.
   Keep known-source cross-VM values External even on an exact visible match.
   Run the characterization and the pending direct comparison with:
 

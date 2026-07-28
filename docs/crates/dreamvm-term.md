@@ -334,9 +334,14 @@ window and shared root; small extracted bitstrings use independent,
 offset-zero storage. Whole-byte binaries use their canonical private byte
 window.
 
-The representation threshold is not part of value identity: a HAMT that
-shrinks below 33 entries can equal a freshly constructed flat map, so both
-representations feed the same length-prefixed sorted pair stream to `Hash`.
+The representation threshold is not part of ordinary immutable value identity:
+a HAMT that shrinks below 33 entries can equal a freshly constructed flat map,
+so both representations feed the same length-prefixed pair stream to `Hash`.
+The OTP lifecycle edge is deliberately different. When an Internal identity
+key changes visible order, a retained flat map keeps its physical slots;
+equality, ordering, and hashing consume those stale slots, so rebuilding its
+enumeration can produce a map that is neither `=:=` nor `==` to the retained
+map.
 For OTP 29 native records, the definition's exported flag participates in
 exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin
