@@ -17,15 +17,15 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
-### Rustler compatibility — terminal certification
+### Rustler compatibility — certified high-level profile
 
-Finish the high-level Rustler 0.37.4 source shim so unchanged native code can be
-tested on stock Rustler and DREAM. The safe high-level surface, resource
+The high-level Rustler 0.37.4 source shim lets unchanged native code be tested
+on stock Rustler and DREAM. The safe high-level surface, resource
 lifecycle, realistic ports, explicit identity provenance, default-unbounded
-codec work, weak same-VM resource recovery, and `LOCAL_EXT` are implemented.
-The remaining bounded work is the aggregate identity/Mnesia replay,
-retained-resource delete/purge/reload stabilization, and terminal
-ledger/oracle/gate certification. The general C NIF ABI, handleless
+codec work, weak same-VM resource recovery, `LOCAL_EXT`, aggregate identity
+ordering, retained-resource reload, and terminal teardown evidence are
+implemented and certified. The integrated workspace gate and fresh
+unchanged-source ported-NIF comparison pass. The general C NIF ABI, handleless
 environments, arbitrary-thread send, and retrofitted cancellation into
 unmodified dirty bodies remain permanently declined. See the
 [Rustler plan](../plans/rustler-compatibility.md) and authoritative

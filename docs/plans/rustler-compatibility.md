@@ -57,10 +57,10 @@ plans.
     tests prove isolation and cleanup. The same-source nested proof runs
     `maps:update_with/3` with `&Native.dirty_vm_error/1`, so an atom-returning
     dirty Rustler body must retain the exact-VM handoff through the outer
-    continuation. The core identity wrappers now retain exact per-VM
-    provenance; the still-open ADR 0040 terminal evidence must
-    not be inferred from this Rustler-specific proof.
-- [ ] Resume the remaining Rustler program in this order, with a review and
+    continuation. The core identity wrappers retain exact per-VM provenance;
+    the separate terminal matrix supplies ADR 0040's teardown evidence rather
+    than inferring it from this Rustler-specific proof.
+- [x] Resume the remaining Rustler program in this order, with a review and
   green integration boundary between capability families:
   1. [x] D2-VM.
   2. [x] D2-process query operations.
@@ -84,7 +84,7 @@ plans.
      work. The standalone erly and DREAM decoders are already
      default-unbounded.
   8. [x] Finish realistic ports and unchanged-dependency certification.
-  9. [ ] Close the terminal compatibility ledger after its named identity/ETF
+  9. [x] Close the terminal compatibility ledger after its named identity/ETF
      prerequisites. The independent certification audits are complete:
      - [x] public-surface confinement;
      - [x] performance isolation; and
@@ -738,10 +738,11 @@ behavior is supported.
 
 - [x] The roadmap ledger contains only supported rows, documented representation
   caveats where upstream leaves behavior unspecified, and permanent declines.
-- [ ] Every supported semantic row has a stock-Rustler/DREAM same-source oracle or
-  another explicitly justified differential proof. The terminal and aggregate
-  identity rows are now active; final certification still waits for the
-  retained-resource reload oracle to pass reliably.
+- [x] Every supported semantic row has a stock-Rustler/DREAM same-source oracle
+  or another explicitly justified differential proof. Terminal teardown uses
+  the focused DREAM matrix because stock Rustler cannot retain values beyond
+  VM teardown; aggregate identity ordering and retained-resource reload are
+  active and stable.
 - [x] Load and resource tests cover two independent VMs, generation transitions,
   load-callback order and rollback, duplicate and `register = false` behavior,
   resource-only modules, stale and cross-VM handles, and exactly-once drop.
@@ -816,9 +817,11 @@ behavior is supported.
   - [x] Reconcile rustdoc, public Rustler guidance, crate scopes, the trust
     model, and this ledger without claiming native Rust is a hostile-tenant or
     process-isolation boundary.
-- [ ] The workspace gate and the dedicated ported-NIF check pass for the final
+- [x] The workspace gate and the dedicated ported-NIF check pass for the final
   integrated program.
   - [x] The security/trust cut passes its full `just gate`, unchanged-source
     ported-NIF oracle, compatibility-report tests, and external-consumer check.
-  - [ ] Repeat the final integrated-program gate after retained-resource
-    reload is stable.
+  - [x] Repeat the final integrated-program gate after retained-resource
+    reload is stable. The integrated `just gate` and a fresh `just ported-nif`
+    both pass; the latter rebuilds and compares the hand-DREAM and unchanged
+    Rustler-shim assemblies.
