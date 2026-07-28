@@ -17,29 +17,17 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
-### Rustler compatibility — D2-resource certified
+### Rustler compatibility — terminal certification
 
 Finish the high-level Rustler 0.37.4 source shim so unchanged native code can be
-tested on stock Rustler and DREAM. Work proceeds through the remaining safe
-codec/helper tail, transactional resource identity and callbacks, monitors,
-realistic ports, explicit internal/external VM identity provenance for ETF and
-multi-VM boundaries, and a complete same-source differential ledger. ADR 0040
-supplies the cross-crate identity contract now used by `LOCAL_EXT` and by the
-removal of heuristic normalization walks. D1's worker-local dirty arena and D2-VM's exact-VM
-atom/reference/portable-ETF capability and D2-process read/send capabilities
-are complete. D2-resource's exact-generation normal and dirty `ResourceArc`
-construction and codecs are likewise certified by focused isolation tests plus
-the same-source stock-Rustler/DREAM corpus. The process-bound initialization
-`Env`, scheduler-owned resource destruction, monitor/down behavior, and safe
-resource-backed binaries are also complete. One realistic stateful resource
-now composes those lifecycle capabilities under the stock-Rustler/DREAM
-same-source oracle. The next bounded Rustler slices are weak same-VM resource
-ETF recovery, identity provenance, remaining default-unbounded codec work,
-other realistic ports, and terminal certification in the detailed Rustler
-plan. The general C NIF ABI, handleless environments,
-arbitrary-thread send, and retrofitted cancellation into unmodified dirty
-bodies remain
-permanently declined. See the
+tested on stock Rustler and DREAM. The safe high-level surface, resource
+lifecycle, realistic ports, explicit identity provenance, default-unbounded
+codec work, weak same-VM resource recovery, and `LOCAL_EXT` are implemented.
+The remaining bounded work is the aggregate identity/Mnesia replay,
+retained-resource delete/purge/reload stabilization, and terminal
+ledger/oracle/gate certification. The general C NIF ABI, handleless
+environments, arbitrary-thread send, and retrofitted cancellation into
+unmodified dirty bodies remain permanently declined. See the
 [Rustler plan](../plans/rustler-compatibility.md) and authoritative
 [compatibility ledger](../rust-interop/18-rustler-shim-roadmap.md).
 

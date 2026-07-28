@@ -877,8 +877,8 @@ resource recovery through direct ETF, textual references, and generic
 distribution re-encoding have also landed on ADR 0040's exact VM identity. An
 unchanged pinned-OTP/DREAM BEAM probe now certifies same-runtime local
 round-trip, compression, corrupt-hash rejection, and the deterministic-option
-conflict. The remaining weak resource-reference and terminal matrix is
-certification work. Unsupported upstream load/upgrade allocation is
+conflict. The remaining terminal matrix is certification work. Unsupported
+upstream load/upgrade allocation is
 source-verified; DREAM safely vetoes its load callback.
 `OwnedEnv` is a certification and migration item, not an implementation step.
 

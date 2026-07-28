@@ -322,7 +322,7 @@ work are independent programs whose status is owned by their own plans.
       Scheduler-local identities are minted as Internal wrappers from that
       domain and follow its lifecycle; construction does not fabricate
       distribution activation or reserve a public node/creation pair.
-  - [ ] Complete VM-domain runtime and lifecycle integration.
+  - [x] Complete VM-domain runtime and lifecycle integration.
     - [x] Inject one domain into every scheduler/process/port table and node
       service at construction; remove allocate-then-replace assembly seams.
     - [x] Harden the current shared reference sequence so it issues
@@ -632,16 +632,19 @@ work are independent programs whose status is owned by their own plans.
 
 - [x] Expand the same-source corpus across feature-gated codecs, dirty paths,
   generation transitions, and the realistic stateful-resource composition.
-- [ ] Extend the same-source corpus across the remaining ADR 0040 consumers
-  and terminal ledger rows as those semantics land.
+- [ ] Extend the same-source corpus across the remaining ADR 0040 terminal
+  ledger rows as those semantics land.
   - [x] Differentially certify the BEAM-visible `LOCAL_EXT` contract with one
     unchanged pinned-OTP/DREAM probe: nested internal pid/port/reference
     same-runtime round-trip, outer compression, corrupt wrapper-hash
     rejection, and both `local`/`deterministic` option orders. Keep byte
     equality out of the oracle because the hash is intentionally
     runtime-local.
-  - [ ] Complete the remaining weak resource-reference ETF and terminal
-    lifecycle rows that one stock one-VM process can express.
+  - [x] Complete the weak resource-reference ETF rows that one stock one-VM
+    process can express. The unchanged source covers ordinary safe/trusted,
+    dirty CPU/I/O, destructor, and process-down callback recovery, expired
+    bytes, and exact replacement-generation rejection.
+  - [ ] Complete the remaining terminal lifecycle rows.
 - [x] Add one realistic stateful resource port to the same-source corpus. The
   watched-buffer flow composes synchronized mutation, retained resource-binary
   ownership and decode, monitor/down delivery, successful and repeated
@@ -709,7 +712,7 @@ behavior is supported.
 
 ## Completion gates
 
-- [ ] The roadmap ledger contains only supported rows, documented representation
+- [x] The roadmap ledger contains only supported rows, documented representation
   caveats where upstream leaves behavior unspecified, and permanent declines.
 - [ ] Every supported semantic row has a stock-Rustler/DREAM same-source oracle or
   another explicitly justified differential proof.
