@@ -41,6 +41,32 @@ pub(crate) fn is_badrpc(t: &Term) -> Option<&Term> {
     erly_rpc::is_badrpc(t)
 }
 
+/// Extract a `badarg` exception from an OTP `rpc:call` failure reason.
+///
+/// OTP normally returns `{'EXIT', {badarg, Detail}}`, but the exception
+/// reason may also be the bare atom in `{'EXIT', badarg}`. The returned
+/// description is the detail term for the former and the `badarg` atom for
+/// the latter.
+pub(crate) fn extract_exit_badarg(reason: &Term) -> Option<erly_etf::TermDescription> {
+    let outer = match reason {
+        Term::Tuple(elements) if elements.len() == 2 => elements,
+        _ => return None,
+    };
+    if !matches!(&outer[0], Term::Atom(atom) if atom.as_str() == "EXIT") {
+        return None;
+    }
+    match &outer[1] {
+        Term::Atom(atom) if atom.as_str() == "badarg" => Some(describe_term(&outer[1])),
+        Term::Tuple(elements)
+            if elements.len() == 2
+                && matches!(&elements[0], Term::Atom(atom) if atom.as_str() == "badarg") =>
+        {
+            Some(describe_term(&elements[1]))
+        }
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -64,5 +90,30 @@ mod tests {
     fn is_badrpc_rejects_ok() {
         let t = Term::Tuple(vec![atom_t("ok"), atom_t("whatever")]);
         assert!(is_badrpc(&t).is_none());
+    }
+
+    #[test]
+    fn extract_exit_badarg_accepts_wrapped_detail() {
+        let detail = Term::List {
+            elements: vec![atom_t("stack_frame")],
+            tail: Box::new(Term::Nil),
+        };
+        let reason = Term::Tuple(vec![
+            atom_t("EXIT"),
+            Term::Tuple(vec![atom_t("badarg"), detail]),
+        ]);
+        assert_eq!(
+            extract_exit_badarg(&reason),
+            Some(erly_etf::TermDescription::List { length: 1 })
+        );
+    }
+
+    #[test]
+    fn extract_exit_badarg_accepts_bare_reason() {
+        let reason = Term::Tuple(vec![atom_t("EXIT"), atom_t("badarg")]);
+        assert_eq!(
+            extract_exit_badarg(&reason),
+            Some(erly_etf::TermDescription::Atom("badarg".to_owned()))
+        );
     }
 }

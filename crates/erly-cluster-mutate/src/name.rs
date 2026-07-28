@@ -18,7 +18,7 @@ use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
-use crate::parsers::{describe_term, is_badrpc};
+use crate::parsers::{describe_term, extract_exit_badarg, is_badrpc};
 use crate::{DistMessage, ReplyParser};
 
 // ---------------------------------------------------------------------------
@@ -81,30 +81,6 @@ fn classify_badrpc_reason(reason: &Term, call: &'static str) -> ReplyParseError 
         call,
         reason: Box::new(reason.clone()),
     }
-}
-
-/// Try to extract the detail from `{'EXIT', {badarg, Detail}}`.
-///
-/// Returns `Some(detail_description)` if the pattern matches.
-fn extract_exit_badarg(reason: &Term) -> Option<erly_etf::TermDescription> {
-    let outer = match reason {
-        Term::Tuple(e) => e,
-        _ => return None,
-    };
-    if outer.len() != 2 {
-        return None;
-    }
-    if !matches!(&outer[0], Term::Atom(a) if a.as_str() == "EXIT") {
-        return None;
-    }
-    let inner = match &outer[1] {
-        Term::Tuple(e) => e,
-        _ => return None,
-    };
-    if inner.len() != 2 || !matches!(&inner[0], Term::Atom(a) if a.as_str() == "badarg") {
-        return None;
-    }
-    Some(describe_term(&inner[1]))
 }
 
 // ---------------------------------------------------------------------------
@@ -204,6 +180,26 @@ mod tests {
         let pid = make_pid();
         let (_id, _msg, parser) = register(&mut rpc, name, pid).unwrap();
         let err = parser.parse(badrpc_term(exit_badarg_reason())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReplyParseError::BadArg {
+                    call: "erlang:register/2",
+                    ..
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn register_badrpc_bare_badarg_classified() {
+        let mut rpc = test_rpc();
+        let name = Atom::from_utf8(b"my_server").unwrap();
+        let pid = make_pid();
+        let (_id, _msg, parser) = register(&mut rpc, name, pid).unwrap();
+        let reason = Term::Tuple(vec![atom_t("EXIT"), atom_t("badarg")]);
+        let err = parser.parse(badrpc_term(reason)).unwrap_err();
         assert!(
             matches!(
                 err,

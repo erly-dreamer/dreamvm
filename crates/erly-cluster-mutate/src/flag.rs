@@ -24,7 +24,9 @@ use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
-use crate::parsers::{expect_atom, expect_bool, expect_nonneg_integer, is_badrpc};
+use crate::parsers::{
+    expect_atom, expect_bool, expect_nonneg_integer, extract_exit_badarg, is_badrpc,
+};
 use crate::{DistMessage, ReplyParser};
 
 // ---------------------------------------------------------------------------
@@ -431,6 +433,9 @@ fn parse_set_flag_reply(
     call: &'static str,
 ) -> Result<ProcessFlag, ReplyParseError> {
     if let Some(reason) = is_badrpc(&t) {
+        if let Some(reason) = extract_exit_badarg(reason) {
+            return Err(ReplyParseError::BadArg { call, reason });
+        }
         return Err(ReplyParseError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
@@ -574,6 +579,12 @@ pub fn set_save_calls(
     );
     let parser = ReplyParser::new(|t| {
         if let Some(reason) = is_badrpc(&t) {
+            if let Some(reason) = extract_exit_badarg(reason) {
+                return Err(ReplyParseError::BadArg {
+                    call: "erlang:process_flag/3",
+                    reason,
+                });
+            }
             return Err(ReplyParseError::BadRpc {
                 call: "erlang:process_flag/3",
                 reason: Box::new(reason.clone()),
@@ -614,6 +625,13 @@ mod tests {
 
     fn badrpc_term(reason: Term) -> Term {
         Term::Tuple(vec![atom_t("badrpc"), reason])
+    }
+
+    fn exit_badarg_reason() -> Term {
+        Term::Tuple(vec![
+            atom_t("EXIT"),
+            Term::Tuple(vec![atom_t("badarg"), Term::Nil]),
+        ])
     }
 
     // --- set_flag ---
@@ -718,6 +736,23 @@ mod tests {
     }
 
     #[test]
+    fn set_flag_badrpc_badarg_classified() {
+        let mut rpc = test_rpc();
+        let (_id, _msg, parser) = set_flag(&mut rpc, ProcessFlag::TrapExit(true)).unwrap();
+        let err = parser.parse(badrpc_term(exit_badarg_reason())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReplyParseError::BadArg {
+                    call: "erlang:process_flag/2",
+                    ..
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
     fn set_flag_unexpected_shape() {
         let mut rpc = test_rpc();
         let (_id, _msg, parser) = set_flag(&mut rpc, ProcessFlag::TrapExit(true)).unwrap();
@@ -751,6 +786,24 @@ mod tests {
             matches!(
                 err,
                 ReplyParseError::BadRpc {
+                    call: "erlang:process_flag/3",
+                    ..
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn set_save_calls_badrpc_badarg_classified() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let (_id, _msg, parser) = set_save_calls(&mut rpc, pid, 100).unwrap();
+        let err = parser.parse(badrpc_term(exit_badarg_reason())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReplyParseError::BadArg {
                     call: "erlang:process_flag/3",
                     ..
                 }

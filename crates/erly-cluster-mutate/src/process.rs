@@ -33,7 +33,7 @@ use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
-use crate::parsers::{describe_term, is_badrpc};
+use crate::parsers::{describe_term, extract_exit_badarg, is_badrpc};
 use crate::{DistMessage, ReplyParser};
 
 // ---------------------------------------------------------------------------
@@ -209,6 +209,9 @@ fn parse_true_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> 
 /// we accept it defensively and surface as `NoSuchProcess`.
 fn parse_suspend1_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> {
     if let Some(reason) = is_badrpc(&t) {
+        if extract_exit_badarg(reason).is_some() {
+            return Err(ReplyParseError::NoSuchProcess { call });
+        }
         return Err(ReplyParseError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
@@ -234,6 +237,9 @@ fn parse_suspend1_reply(t: Term, call: &'static str) -> Result<(), ReplyParseErr
 /// exception in a `{badrpc, ...}` envelope, caught above).
 fn parse_suspend2_reply(t: Term, call: &'static str) -> Result<SuspendResult, ReplyParseError> {
     if let Some(reason) = is_badrpc(&t) {
+        if extract_exit_badarg(reason).is_some() {
+            return Err(ReplyParseError::NoSuchProcess { call });
+        }
         return Err(ReplyParseError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
@@ -380,6 +386,13 @@ mod tests {
         Term::Tuple(vec![atom_t("badrpc"), reason])
     }
 
+    fn exit_badarg_reason() -> Term {
+        Term::Tuple(vec![
+            atom_t("EXIT"),
+            Term::Tuple(vec![atom_t("badarg"), Term::Nil]),
+        ])
+    }
+
     fn make_pid() -> ErlPid {
         ErlPid::new(Atom::from_utf8(b"nonode@nohost").unwrap(), 0, 0, 1)
     }
@@ -495,6 +508,23 @@ mod tests {
     }
 
     #[test]
+    fn suspend_badrpc_badarg_classified_as_no_such_process() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let (_id, _msg, parser) = suspend(&mut rpc, pid).unwrap();
+        let err = parser.parse(badrpc_term(exit_badarg_reason())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReplyParseError::NoSuchProcess {
+                    call: "erlang:suspend_process/1"
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
     fn suspend_badarg_atom_classified_as_no_such_process() {
         // OTP wraps badarg via rex, but the parser also accepts a raw
         // `badarg` atom defensively (the doc-comment on parse_suspend1_reply
@@ -545,6 +575,23 @@ mod tests {
         let (_id, _msg, parser) = suspend_opts(&mut rpc, pid, opts).unwrap();
         let res = parser.parse(atom_t("false")).unwrap();
         assert_eq!(res, SuspendResult::AlreadySuspending);
+    }
+
+    #[test]
+    fn suspend_opts_badrpc_badarg_classified_as_no_such_process() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let (_id, _msg, parser) = suspend_opts(&mut rpc, pid, SuspendOpts::default()).unwrap();
+        let err = parser.parse(badrpc_term(exit_badarg_reason())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReplyParseError::NoSuchProcess {
+                    call: "erlang:suspend_process/2"
+                }
+            ),
+            "got: {err:?}"
+        );
     }
 
     #[test]
