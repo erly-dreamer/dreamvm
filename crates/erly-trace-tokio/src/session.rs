@@ -9,9 +9,15 @@ use erly_rpc::{LocalCaller, Rpc, is_badrpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use erly_trace_blocking::{_recipe_internals as recipe, Recipe, TraceClientError};
-use erly_tracer_client::{TraceEvent, TracerClient};
+use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
 
 use crate::error::TraceTokioClientError;
+
+type TraceReadResult = (
+    TracerClient<TcpStream>,
+    Result<Option<TraceEvent>, TracerError>,
+);
+type TraceReadTask = tokio::task::JoinHandle<TraceReadResult>;
 
 /// Map a `TraceClientError` from the blocking recipe encoders into the
 /// equivalent `TraceTokioClientError`.
@@ -176,6 +182,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             Ok(tracer_client) => Ok(TraceTokioSession {
                 client: &self.inner,
                 tracer: Some(tracer_client),
+                read_task: None,
                 limits: recipe::LimitTracker::new(recipe_cfg.limits),
                 stopped: false,
                 stop_reason: StopReason::UserStop,
@@ -243,6 +250,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
     tracer: Option<TracerClient<TcpStream>>,
+    read_task: Option<TraceReadTask>,
     limits: recipe::LimitTracker,
     stopped: bool,
     stop_reason: StopReason,
@@ -256,38 +264,65 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// async runtime is not blocked on the TCP read. Returns `Ok(None)` on
     /// clean stop (limit reached, remote closed, or session stopped);
     /// `Err(_)` on framing, transport, or RPC failure.
+    ///
+    /// Cancellation-safe: if this future is dropped while the blocking read
+    /// is in flight, the session retains the task. The next call resumes
+    /// awaiting the same read and yields its event or error.
     pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError> {
         if self.stopped {
             return Ok(None);
         }
 
-        // Enforce the wall-clock cap before each read. Mirrors the
-        // blocking sibling (`erly-trace-blocking` session.rs): a quiet
-        // stream that has already exceeded `max_duration` stops here
-        // rather than blocking on another read.
-        if let recipe::LimitDecision::StopMaxDuration = self.limits.check_duration() {
-            self.stopped = true;
-            self.stop_reason = StopReason::MaxDuration;
-            return Ok(None);
-        }
-
-        let tracer = match self.tracer.take() {
-            Some(t) => t,
-            None => {
+        if self.read_task.is_none() {
+            // Enforce the wall-clock cap before starting each read. Mirrors
+            // the blocking sibling (`erly-trace-blocking` session.rs): a
+            // quiet stream that has already exceeded `max_duration` stops
+            // here rather than blocking on another read. An in-flight read
+            // from a cancelled caller is resumed before checking a new
+            // operation's budget.
+            if let recipe::LimitDecision::StopMaxDuration = self.limits.check_duration() {
                 self.stopped = true;
-                self.stop_reason = StopReason::RemoteClosed;
+                self.stop_reason = StopReason::MaxDuration;
                 return Ok(None);
             }
-        };
 
-        // Drive the blocking `TracerClient::next_event` in a thread pool task.
-        let (tracer_back, event_result) = tokio::task::spawn_blocking(move || {
-            let mut t = tracer;
-            let event = t.next_event();
-            (t, event)
-        })
-        .await
-        .expect("spawn_blocking panicked in trace stream read");
+            let tracer = match self.tracer.take() {
+                Some(t) => t,
+                None => {
+                    self.stopped = true;
+                    self.stop_reason = StopReason::RemoteClosed;
+                    return Ok(None);
+                }
+            };
+
+            // Keep the join handle in the session before awaiting it. If the
+            // caller cancels `next_event`, the blocking read continues and a
+            // later call resumes awaiting this same task instead of losing
+            // the tracer stream.
+            self.read_task = Some(tokio::task::spawn_blocking(move || {
+                let mut t = tracer;
+                let event = t.next_event();
+                (t, event)
+            }));
+        }
+
+        let task_result = self
+            .read_task
+            .as_mut()
+            .expect("read task installed above")
+            .await;
+        self.read_task.take();
+
+        let (tracer_back, event_result) = match task_result {
+            Ok(result) => result,
+            Err(e) => {
+                self.stopped = true;
+                self.stop_reason = StopReason::Error;
+                return Err(TraceTokioClientError::TraceStream(TracerError::Io(
+                    std::io::Error::other(e),
+                )));
+            }
+        };
 
         match event_result {
             Ok(Some(event)) => {
@@ -555,6 +590,7 @@ mod tests {
         let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
             client: &client,
             tracer: None,
+            read_task: None,
             limits: recipe::LimitTracker::new(Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_millis(1)),
@@ -577,6 +613,50 @@ mod tests {
 
         // A stopped session stays stopped and keeps returning Ok(None).
         assert!(session.next_event().await.expect("still ok").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_next_event_preserves_in_flight_read() {
+        use std::io::Write;
+
+        use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
+        use erly_trace_blocking::Limits;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("listener address");
+        let writer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept tracer client");
+            std::thread::sleep(Duration::from_millis(100));
+            let mut frame = vec![1];
+            frame.extend_from_slice(&7u32.to_be_bytes());
+            stream.write_all(&frame).expect("write drop frame");
+        });
+        let stream = TcpStream::connect(addr).expect("connect tracer stream");
+
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let client = AsyncClient::spawn(adapter, mock_rpc());
+        let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
+            client: &client,
+            tracer: Some(TracerClient::new(stream)),
+            read_task: None,
+            limits: recipe::LimitTracker::new(Limits::default()),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), session.next_event()).await;
+        assert!(timed_out.is_err(), "first read should still be in flight");
+
+        let event = session
+            .next_event()
+            .await
+            .expect("resumed read should succeed");
+        assert!(
+            matches!(event, Some(TraceEvent::Drop(7))),
+            "cancellation must not discard the in-flight read; got {event:?}"
+        );
+        writer.join().expect("writer thread");
     }
 
     #[test]

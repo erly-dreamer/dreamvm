@@ -81,7 +81,8 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// Pull the next typed event. Awaits on a spawn_blocking-driven
     /// TcpStream. Returns `Ok(None)` on clean stop (`max_events` /
     /// `max_duration` reached, remote tracer closed, or `stop()`
-    /// called).
+    /// called). Cancellation-safe: dropping this future retains its
+    /// in-flight read, and the next call resumes awaiting that read.
     pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError>;
 
     /// Stop early. Issues `dbg:stop()` RPC and closes the
@@ -115,6 +116,15 @@ now enforces `Limits` client-side via the shared `LimitTracker`
 `events_seen` and `duration`), so independent definitions remain the
 honest shape; see *Out of scope* (`Deferred`) for the unification
 question.
+
+### Cancellation safety
+
+`TraceTokioSession::next_event` keeps its `spawn_blocking` join handle in
+the session before awaiting it. If a timeout or `tokio::select!` branch
+drops the future, the blocking socket read continues in the background;
+the next `next_event` call resumes that same read. Cancellation therefore
+does not discard the tracer stream, fabricate `RemoteClosed`, or skip the
+event that was already in flight.
 
 ### Error type
 
