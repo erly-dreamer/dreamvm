@@ -448,52 +448,69 @@ fn shifted_magnitude_byte(mag: &[u8], shift: u32, index: usize) -> u8 {
 // Lists
 // ---------------------------------------------------------------------------
 
-/// Split a `Term::List` into `(elements, tail)`; non-list terms are
-/// their own "improper tail" with no elements.
-fn as_list(t: &Term) -> (&[Term], &Term) {
-    match t {
-        Term::List { elements, tail } => (elements, tail),
-        other => (&[], other),
+struct ListCursor<'a> {
+    elements: &'a [Term],
+    index: usize,
+    tail: &'a Term,
+}
+
+impl<'a> ListCursor<'a> {
+    fn new(term: &'a Term) -> Self {
+        let Term::List { elements, tail } = term else {
+            unreachable!("ListCursor requires a list term");
+        };
+        Self {
+            elements,
+            index: 0,
+            tail,
+        }
+    }
+
+    /// Advance through list-valued tails after the current compact segment is
+    /// exhausted. ETF represents each segment as a vector, but its tail can
+    /// itself be another list term.
+    fn normalize(&mut self) {
+        while self.index == self.elements.len() {
+            let Term::List { elements, tail } = self.tail else {
+                break;
+            };
+            self.elements = elements;
+            self.index = 0;
+            self.tail = tail;
+        }
+    }
+
+    fn head(&self) -> Option<&'a Term> {
+        self.elements.get(self.index)
+    }
+
+    fn advance(&mut self) {
+        self.index += 1;
     }
 }
 
 fn cmp_list(a: &Term, b: &Term, exact: bool) -> Ordering {
-    let (ea, ta) = as_list(a);
-    let (eb, tb) = as_list(b);
-    let mut i = 0usize;
+    let mut a = ListCursor::new(a);
+    let mut b = ListCursor::new(b);
     loop {
-        match (i < ea.len(), i < eb.len()) {
-            (true, true) => {
-                let c = cmp(&ea[i], &eb[i], exact);
+        a.normalize();
+        b.normalize();
+        match (a.head(), b.head()) {
+            (Some(a_head), Some(b_head)) => {
+                let c = cmp(a_head, b_head, exact);
                 if c != Ordering::Equal {
                     return c;
                 }
-                i += 1;
+                a.advance();
+                b.advance();
             }
-            (false, false) => return cmp(ta, tb, exact),
-            (false, true) => {
-                // `a`'s elements are exhausted: its rest is the tail term
-                // `ta`; `b`'s rest is the cons of its remaining elements.
-                let b_rest = make_list(&eb[i..], tb);
-                return cmp(ta, &b_rest, exact);
-            }
-            (true, false) => {
-                let a_rest = make_list(&ea[i..], ta);
-                return cmp(&a_rest, tb, exact);
-            }
-        }
-    }
-}
-
-/// Reconstruct the list term for `elements ++ tail`. An empty element
-/// slice collapses to the tail term itself.
-fn make_list(elements: &[Term], tail: &Term) -> Term {
-    if elements.is_empty() {
-        tail.clone()
-    } else {
-        Term::List {
-            elements: elements.to_vec(),
-            tail: Box::new(tail.clone()),
+            (None, None) => return cmp(a.tail, b.tail, exact),
+            // `normalize` consumed every list-valued tail, so the exhausted
+            // side is a non-list tail while the other side remains a cons.
+            // Their cross-type rank decides the order without reconstructing
+            // and deep-cloning the remaining list suffix.
+            (None, Some(_)) => return type_rank(a.tail).cmp(&10),
+            (Some(_), None) => return 10.cmp(&type_rank(b.tail)),
         }
     }
 }
@@ -807,6 +824,17 @@ mod tests {
         // [1|2] vs [1] (== [1|[]]): after element 1, the integer tail 2
         // (a number) sorts before the nil tail [], so [1|2] < [1].
         lt(&improper, &short);
+
+        // Compact and nested-tail representations of the same cons sequence
+        // compare equally without rebuilding either suffix.
+        let nested = Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::List {
+                elements: vec![Term::SmallInteger(2)],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        eq(&long, &nested);
     }
 
     #[test]

@@ -411,7 +411,9 @@ sites `.map_err` to their own error type. Helpers:
     map, binary). Reference ID words decode in a fixed five-word stack
     buffer. Numeric ordering uses borrowed or inline magnitude views and
     virtual bit shifts rather than allocating temporary normalization
-    buffers. Atoms reuse `Arc<str>` from `erly-symbols`.
+    buffers. List ordering walks compact segments and list-valued tails with
+    borrowed cursors rather than cloning suffixes. Atoms reuse `Arc<str>` from
+    `erly-symbols`.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
   three input sizes (small term, 1 KB, 1 MB) for both decode and
   encode, plus an encode-only leaf term that guards the direct path
