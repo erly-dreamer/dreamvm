@@ -47,6 +47,10 @@ use tokio::runtime::Runtime;
 const NODE: &str = "dream@127.0.0.1";
 const PEER: &str = "peer@127.0.0.1";
 const NET_TICKTIME: u32 = 60;
+const CONNECT_A_CREATION: u32 = 21;
+const CONNECT_B_CREATION: u32 = 22;
+const NODE_EVENT_CREATION: u32 = 23;
+const STATE_QUERY_CREATION: u32 = 24;
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -68,8 +72,16 @@ fn runtime() -> Runtime {
 
 #[test]
 fn schedulers_isolate_connect_state_and_waiters() {
-    let sched_a = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let sched_b = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched_a = common::scheduler_on_node_creation(
+        AtomTable::default(),
+        BifTable::new(),
+        Some((NODE, CONNECT_A_CREATION)),
+    );
+    let sched_b = common::scheduler_on_node_creation(
+        AtomTable::default(),
+        BifTable::new(),
+        Some((NODE, CONNECT_B_CREATION)),
+    );
     let state_a = sched_a.connect_state();
     let state_b = sched_b.connect_state();
     assert!(!Arc::ptr_eq(&state_a, &state_b));
@@ -190,7 +202,11 @@ fn poll_for_node_message(
 #[test]
 fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     let rt = runtime();
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node_creation(
+        AtomTable::default(),
+        BifTable::new(),
+        Some((NODE, NODE_EVENT_CREATION)),
+    );
 
     // Spawn the supervisor RustProcess to get the pid net_kernel resolves to.
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
@@ -232,7 +248,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
 
     // --- Leg 1: {monitor_nodes, true} -> ok (host-layer subscribe) ---
-    let mref1 = ErlRef::new(atom(NODE), 0, &[1, 0, 0]).expect("ref");
+    let mref1 = ErlRef::new(atom(NODE), NODE_EVENT_CREATION, &[1, 0, 0]).expect("ref");
     sched
         .process_table_mut()
         .get_mut(&subscriber)
@@ -289,7 +305,11 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
 #[test]
 fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     let rt = runtime();
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = common::scheduler_on_node_creation(
+        AtomTable::default(),
+        BifTable::new(),
+        Some((NODE, STATE_QUERY_CREATION)),
+    );
 
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, mut host) =
@@ -320,7 +340,7 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         };
 
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
+    let mref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[9, 0, 0]).expect("ref");
     sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
     send_gen_call(
         &mut sched,
@@ -339,7 +359,7 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     // OTP's remote-shell handoff always synchronizes its local tick interval
     // with the target. The common equal-value case is a real net_kernel
     // operation, not an unsupported mutation.
-    let same_tick_ref = ErlRef::new(atom(NODE), 0, &[10, 0, 0]).expect("ref");
+    let same_tick_ref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[10, 0, 0]).expect("ref");
     sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
     send_gen_call(
         &mut sched,
@@ -362,7 +382,7 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     // A different value would require updating every live distribution
     // connection. Until that transport operation exists, fail visibly rather
     // than claiming the change happened while retaining the old deadline.
-    let changed_tick_ref = ErlRef::new(atom(NODE), 0, &[11, 0, 0]).expect("ref");
+    let changed_tick_ref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[11, 0, 0]).expect("ref");
     sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
     send_gen_call(
         &mut sched,
