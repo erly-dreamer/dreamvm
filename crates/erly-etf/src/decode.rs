@@ -772,11 +772,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
         let node = self.read_atom_term()?;
         let creation = self.read_u32()?;
-        let mut ids = Vec::with_capacity(len);
-        for _ in 0..len {
-            ids.push(self.read_u32()?);
+        let mut ids = [0_u32; 5];
+        for id in &mut ids[..len] {
+            *id = self.read_u32()?;
         }
-        map_construction(Ref::new(node, creation, &ids).map(Term::Reference))
+        map_construction(Ref::new(node, creation, &ids[..len]).map(Term::Reference))
     }
 
     fn decode_new_reference_ext(&mut self) -> Result<Term, DecodeError> {
@@ -795,18 +795,17 @@ impl<'a, 'b> Decoder<'a, 'b> {
             });
         }
         let creation = creation_byte as u32;
-        let mut ids = Vec::with_capacity(len);
-        for index in 0..len {
-            let id = self.read_u32()?;
-            if index == 0 && id >= (1 << 18) {
+        let mut ids = [0_u32; 5];
+        for (index, id) in ids[..len].iter_mut().enumerate() {
+            *id = self.read_u32()?;
+            if index == 0 && *id >= (1 << 18) {
                 return Err(DecodeError::InvalidLegacyReferenceFirstWord {
                     tag: tag::NEW_REFERENCE_EXT,
-                    value: id,
+                    value: *id,
                 });
             }
-            ids.push(id);
         }
-        map_construction(Ref::new(node, creation, &ids).map(Term::Reference))
+        map_construction(Ref::new(node, creation, &ids[..len]).map(Term::Reference))
     }
 
     fn decode_reference_ext(&mut self) -> Result<Term, DecodeError> {

@@ -594,6 +594,23 @@ fn newer_reference_ext() {
 }
 
 #[test]
+fn newer_reference_ext_accepts_five_id_words() {
+    let ids: [u32; 5] = [10, 20, 30, 40, 50];
+    let mut v = vec![90];
+    v.extend_from_slice(&5u16.to_be_bytes());
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&1u32.to_be_bytes());
+    for id in ids {
+        v.extend_from_slice(&id.to_be_bytes());
+    }
+    let r = Ref::new(Atom::known("nonode@nohost"), 1, &ids).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Reference(r)
+    );
+}
+
+#[test]
 fn newer_reference_ext_preserves_a_wide_first_word() {
     // NEWER_REFERENCE_EXT may carry an external reference whose first word
     // exceeds the 18-bit local-reference range. Only a VM-aware decoder can
@@ -635,6 +652,23 @@ fn new_reference_ext_widens() {
     v.push(2u8); // creation (u8, widens to u32)
     v.extend_from_slice(&77u32.to_be_bytes()); // id word
     let r = Ref::new(Atom::known("nonode@nohost"), 2, &[77]).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Reference(r)
+    );
+}
+
+#[test]
+fn new_reference_ext_accepts_five_id_words() {
+    let ids: [u32; 5] = [10, 20, 30, 40, 50];
+    let mut v = vec![114];
+    v.extend_from_slice(&5u16.to_be_bytes());
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.push(2u8);
+    for id in ids {
+        v.extend_from_slice(&id.to_be_bytes());
+    }
+    let r = Ref::new(Atom::known("nonode@nohost"), 2, &ids).unwrap();
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Reference(r)
