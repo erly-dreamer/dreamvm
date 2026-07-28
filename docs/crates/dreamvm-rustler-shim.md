@@ -4,7 +4,7 @@
 
 A `rustler`-named drop-in compatibility shim so an **unmodified** high-level
 Rustler 0.37.4 NIF crate compiles and runs on DREAM within the supported
-profile below. The remaining identity/ETF tails and permanent semantic
+profile below. The supported identity/ETF profile and permanent semantic
 boundaries are named explicitly. A DREAM build injects a Cargo
 `[patch.crates-io] rustler = { path = <this crate> }`, redirecting a crate that
 depends on `rustler` to the shim. The same native source then runs on stock
@@ -339,9 +339,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   synthesizes neither. Ordinary Rustler references use OTP's three-word
   counter mapping, while `ResourceArc` references add OTP's magic marker
   without introducing a second counter. This is a current packing/parity
-  guarantee, not ADR 0040's still-pending per-domain ownership or
-  Internal/External provenance. Rustler requires an `Env` for reference
-  creation, not a caller pid. Ordinary, admitted dirty, and initialization
+  guarantee built on ADR 0040's per-domain ownership and Internal/External
+  provenance. Rustler requires an `Env` for reference creation, not a caller
+  pid. Ordinary, admitted dirty, and initialization
   `Env::whereis_pid` reuse the
   existing node-global process registry, canonical-local-pid check, and live
   process observation. Direct local pids are returned without a liveness
@@ -458,36 +458,23 @@ user code can still block its scheduler. The complete path map, component
 instruments, and application comparison method are recorded in
 [`rustler-performance-isolation.md`](../perf/experiments/rustler-performance-isolation.md).
 
-Required but not yet shipped (each needs its named design or implementation
-proof, not a forced mapping):
+The high-level profile has no unresolved design gate. The shipped call
+capabilities cover scheduling, caller identity and liveness, atom operations,
+references, process-name lookup, local-pid NIF delivery, `error_tuple`,
+portable ETF, same-VM `LOCAL_EXT`, and weak live-resource recovery in the
+contexts itemized above. Exact-generation resource construction and codecs are
+supported in ordinary and dirty calls. `Term::in_env` and
+`Reference::in_env` retain Rustler's lifetime-generic source shape within one
+checked callback arena. A genuinely independent destination requires the
+permanently declined handleless environment family; raw environment
+construction and C arguments are permanent boundaries rather than unfinished
+verbs.
 
-- The remaining VM-local ETF consumers. The
-  shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
-  operations, the identity/root capability needed by direct Term pass-through,
-  fresh reference creation in ordinary, dirty, and initialization environments,
-  process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
-  ETF decoding in ordinary, dirty, and initialization environments.
-  Initialization is bound to the real load caller. Resource callback
-  environments are fresh, process-independent, and limited to exact-VM
-  atom/ref/ETF, liveness/name lookup, and no-sender local delivery.
-  VM-local `LOCAL_EXT` and weak resource recovery after ordinary reference ETF
-  are shipped. Same-source evidence covers safe and trusted ordinary decode,
-  dirty CPU and I/O decode, destructor and process-down callback environments,
-  expired bytes, and rejection by a replacement resource generation.
-  Exact-generation dirty resource construction and codecs are shipped.
-  `Term::in_env` and `Reference::in_env` expose Rustler's
-  lifetime-generic source shape and check the same callback arena. A genuinely
-  independent destination is unreachable without the permanently declined
-  handleless environment family, so it is a terminal boundary rather than
-  unfinished work. Raw Env construction and C arguments are likewise permanent
-  boundaries, not unfinished verbs.
-A design gate is an interim state, not a completion classification. At
-completion every public Rustler 0.37.4 item is either supported under the
+Every public Rustler 0.37.4 item is classified as supported under the
 same-source differential oracle, supported with a source-verified caveat for
 behavior Rustler leaves unspecified, or permanently declined with a
-compile-time rejection and migration recipe. No option or callback may be
-silently ignored, and no unresolved design gate may remain. This is the
-crate-level application of
+compile-time rejection and migration recipe. This is the crate-level
+application of
 [`scope and completeness`](../stewardship/scope-and-completeness.md).
 
 ## Non-goals

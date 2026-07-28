@@ -26,10 +26,10 @@ destructors are integrated. Resource monitoring/down callbacks and safe
 resource-backed binaries are complete in the current R3 slice. `LOCAL_EXT` is
 complete on the identity-provenance foundation, as are the terminal identity
 matrix and aggregate ordering differential. The retained-resource reload race
-is fixed and its focused multi-scheduler probe is stable; the next bounded
-restart point is the final integrated ported-NIF run. AOT and generated
-NIF-cost work are independent programs whose status is owned by their own
-plans.
+is fixed, its focused multi-scheduler probe is stable, and the final integrated
+ported-NIF run passes. Wider workspace-preflight follow-ups are core integration
+work rather than unclassified Rustler surface. AOT and generated NIF-cost work
+are independent programs whose status is owned by their own plans.
 
 ### Safe pause and restart checkpoint
 
@@ -709,8 +709,8 @@ plans.
     dirty run-to-completion remain unchanged.
 - [x] Remove every remaining `partial / design-gated` implementation row by
   supporting it or moving it to a source-verified permanent boundary.
-  Remaining unchecked rows below are differential and terminal certification,
-  not unclassified runtime behavior.
+  The certification rows below are checked; no unclassified runtime behavior
+  remains.
 
 ## Permanent boundaries
 

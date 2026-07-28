@@ -2130,9 +2130,9 @@ impl From<Error> for dreamvm_error::Exception {
     }
 }
 
-// Follow-up surface: the remaining `Env<'a>` verbs and call-arena consumers,
-// generated codecs and derives, iterators/builders that need new ownership
-// designs, and the resource lifecycle. See the crate scope doc.
+// The public high-level profile and its permanent boundaries are classified in
+// the crate scope document. Keep generated-only runtime glue below out of the
+// supported application facade.
 
 /// Hidden runtime glue used by the compatibility macros.
 ///

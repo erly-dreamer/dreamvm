@@ -1,6 +1,6 @@
 <!-- Maintainer-only internal record. Not part of the public learning path. -->
 
-# Rustler shim: roadmap for the remaining surface
+# Rustler shim compatibility surface ledger
 
 Maintainer-only internal record. Not part of the public learning path.
 
@@ -83,7 +83,7 @@ worker spawners, and private runtime crates outside supported application
 source. These are correctness and accidental-authority boundaries for trusted
 in-process Rust, not a sandbox claim.
 
-Every row uses one of three current states:
+The audit uses three status terms:
 
 - **supported** -- the upstream source shape compiles unchanged and the
   stock-BEAM/shimmed-DREAM oracle checks the observable behavior;
@@ -97,24 +97,27 @@ Every row uses one of three current states:
 "Landed" is not a fourth state. A method-level proof does not make its whole
 type, module, trait family, or Cargo feature supported. Design-gated rows must
 eventually become supported or permanently declined; the gate is only a
-current implementation status.
+current implementation status. The completed ledger contains no
+`partial / design-gated` row.
 
 ## Public module and root topology
 
 Upstream's root topology is defined by `rustler/src/lib.rs:26-86`; the type
 submodules and aliases are defined by `rustler/src/types/mod.rs:4-52`. DREAM
-currently exposes a deliberately small flat root plus `schedule` and hidden
-`__private`; source using an upstream module path can therefore fail even when
-a similarly named root item exists. `__private` is generated-code glue, not an
-application API: it exposes only the exact registration, dispatch, dirty-call,
-and load types emitted by the macros rather than whole DREAM implementation
-crates. Its raw `Term` type and full `EnvOps` trait are nevertheless technically
-reachable because generated external inventory callbacks must use DREAM's exact
-function-pointer signatures. Those doc-hidden names are unsupported for
-application code. Methods travel with types and trait operations travel with
-traits, so every public `Term` constructor and every `EnvOps` operation is
-technically nameable through this ABI; only a DREAM-created dispatch call
-supplies real runtime authority. The `NifExternalTermDecoder`,
+exposes the itemized high-level root plus upstream-shaped `dynamic`, `env`,
+`error`, `return`, `schedule`, `serde`, `thread`, and `types` paths where this
+ledger marks their contents supported. Source using a permanently declined raw
+path fails rather than finding an approximate replacement. `__private` is
+generated-code glue, not an application API: it exposes only the exact
+registration, dispatch, dirty-call, and load types emitted by the macros rather
+than whole DREAM implementation crates. Its raw `Term` type and full `EnvOps`
+trait are nevertheless technically reachable because generated external
+inventory callbacks must use DREAM's exact function-pointer signatures. Those
+doc-hidden names are unsupported for application code. Methods travel with
+types and trait operations travel with traits, so every public `Term`
+constructor and every `EnvOps` operation is technically nameable through this
+ABI; only a DREAM-created dispatch call supplies real runtime authority. The
+`NifExternalTermDecoder`,
 `NifReferenceMint`, and `NifLoadProcessEnv` trait names are likewise reachable
 only through the doc-hidden generated ABI because `init!` callback function
 pointers must name them. Application code can name or implement those traits,
@@ -194,7 +197,7 @@ both when neither appears (`rustler_codegen/src/context.rs:25-38,164-205`).
 
 | Surface | Upstream contract | Current state |
 | --- | --- | --- |
-| `#[rustler::nif]` | Options are `name = "..."` and `schedule` set to one of `Normal`, `DirtyCpu`, or `DirtyIo`; repeated values are overwritten by the final value; the final export name is non-control ASCII; a path type whose final segment is `Env` is accepted only as the first parameter and removed from BEAM arity. The macro decodes arguments, catches panics, and dispatches through semantic `NifReturnable`. Source: `rustler_codegen/src/nif.rs:11-218` and `rustler/src/codegen_runtime.rs:24-142`. | **supported for the itemized high-level type profile.** Normal calls use one raw-term Env pole. Dirty calls transport detached argv, create one worker-local Env arena, and borrow call-bounded exact-VM, exact loaded-resource, read-only process-query, and separate local-pid send capabilities. Both decode every argument through Rustler's `Decoder` and dispatch ordinary values, aliases, `NifResult`, `OwnedBinary`, application codecs, resources, and `Return` semantically. One boundary maps decode/body/encode/completion panic to exact `nif_panicked`. Option parsing, final-name validation, first-`Env` arity, normal/dirty selection, recursive dirty `Atom`/`LocalPid`, dirty resources/send, and all dirty `Error` outcomes are checked. Open type semantics remain named by their own rows. |
+| `#[rustler::nif]` | Options are `name = "..."` and `schedule` set to one of `Normal`, `DirtyCpu`, or `DirtyIo`; repeated values are overwritten by the final value; the final export name is non-control ASCII; a path type whose final segment is `Env` is accepted only as the first parameter and removed from BEAM arity. The macro decodes arguments, catches panics, and dispatches through semantic `NifReturnable`. Source: `rustler_codegen/src/nif.rs:11-218` and `rustler/src/codegen_runtime.rs:24-142`. | **supported for the itemized high-level type profile.** Normal calls use one raw-term Env pole. Dirty calls transport detached argv, create one worker-local Env arena, and borrow call-bounded exact-VM, exact loaded-resource, read-only process-query, and separate local-pid send capabilities. Both decode every argument through Rustler's `Decoder` and dispatch ordinary values, aliases, `NifResult`, `OwnedBinary`, application codecs, resources, and `Return` semantically. One boundary maps decode/body/encode/completion panic to exact `nif_panicked`. Option parsing, final-name validation, first-`Env` arity, normal/dirty selection, recursive dirty `Atom`/`LocalPid`, dirty resources/send, and all dirty `Error` outcomes are checked. Type-specific semantics remain named by their own rows. |
 | `rustler::init!` | First input is any `syn::Lit`; the common contract is a module string, optionally followed by the deprecated explicit function array and assignment options. The first `load = callback` is used; generated init registers all collected resources before invoking `fn(Env, Term) -> bool`; unknown assignments are parsed then ignored upstream. Source: `rustler_codegen/src/init.rs:8-142`. | **supported with loud diagnostic caveats.** DREAM accepts a string module, optional deprecated array with the upstream warning, and the first `load = callback`. Automatic registration precedes one callback with exact load info, a live timeslice, and a private process Env bound to the real `load_nif/2` caller. Caller/local-pid codecs and liveness, atoms, references, `whereis_pid`, `send`, `error_tuple`, portable ETF, and atom-bearing Serde are checked. False, panic, conflict, the registration cap, or an attempted resource allocation rolls staged registration back; already-performed BEAM side effects remain. Unknown assignments, malformed tails, and non-string modules are rejected rather than silently ignored. Normal-call resource values are supported; DREAM safely vetoes its load callback when allocation is attempted. |
 | `rustler::atoms!` | Accepts attributed identifiers with optional arbitrary string expressions, optional trailing comma; lazily initializes every sibling in one `OwnedEnv`, then returns `Copy` `Atom`s. Source: `rustler/src/types/atom.rs:201-242`. | **supported with a representation caveat.** DREAM uses env-free canonical atoms, but preserves expression evaluation once and in declaration order, shared caching, Latin-1/255-codepoint validation, panic timing, and whole-initializer retry. Accessors return the shim's deliberately `Clone`, non-`Copy` Atom. Focused tests and the stock/shim probe cover both success and failed initialization. |
 | `#[derive(NifMap)]` | Named or unit struct fields map to atom keys; `#[rustler(encode)]`/`decode` may select one direction. Source: `rustler_codegen/src/map.rs:8-128` and `rustler_codegen/src/context.rs:25-38`. | **supported.** Generic/lifetime bounds, raw identifiers, extra-key normalization, field failures, direction selection, and unit shape are compile- and differential-checked. |
@@ -301,7 +304,7 @@ must extend: a surface slice is "done" when the dual-run oracle covers it.
 | Piece | State | Where |
 | --- | --- | --- |
 | Package/[patch] identity, package `rustler` 0.37.4 | **supported** | `crates/dreamvm-rustler-shim/`; exact-pin compatibility is proven by the checked ported-NIF assembly. |
-| Bounded `#[nif]` / `init!` lowering to `#[bif]` | **supported for the itemized high-level type profile** | Normal and D2-VM dirty semantic argument/return/panic conversion, D2-process reads and local-pid send, D2-resource construction/codecs, registration-before-load-callback behavior, resource callbacks, monitoring, safe resource binaries, and the itemized VM-local ETF semantics are checked. Aggregate identity ordering is an active unchanged-input differential; post-teardown behavior is covered by the focused DREAM terminal matrix because stock Rustler cannot retain values beyond VM teardown. |
+| Bounded `#[nif]` / `init!` lowering to `#[bif]` | **supported for the itemized high-level type profile** | Normal and D2-VM dirty semantic argument/return/panic conversion, D2-process reads and local-pid send, D2-resource construction/codecs, registration-before-load-callback behavior, resource callbacks, monitoring, safe resource binaries, and the itemized VM-local ETF semantics are checked. Aggregate identity ordering is covered by the unchanged-input differential; post-teardown behavior is covered by the focused DREAM terminal matrix because stock Rustler cannot retain values beyond VM teardown. |
 | Module-keyed `load_nif` interception without `.so` | **supported** for owned linked functions, resources, or callbacks | Loaded state is per VM and exact pending/current/old generation; direct initial load, registration and callback rollback, stale finalization, reload, unsupported upgrade, old-code rejection, apply rejection, abort, delete, rollback, and purge are covered. Bare empty declarations remain unsupported. |
 | Rustler-local ordinary codec paths | **supported** | Checked examples cover application codecs plus primitives, containers, options/results, maps, ranges, paths, truthiness, Erlang options, binaries, and identities. Derives and feature modules remain itemized above. |
 | Safe `Binary<'a>` and `OwnedBinary` paths | **supported** | Direct/iodata input, whole-byte typed decode with exact partial-bitstring rejection, term/ownership conversion, mutation/resize/release, safe traits, and checked subbinary bounds/root retention are checked. Raw/unchecked paths remain declined or absent. |
