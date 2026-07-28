@@ -137,8 +137,9 @@ the shutdown fallback.
 
 - **Supervisor-shape check.** A branch is accepted as a supervisor return
   when its body resolves to `{ok, {SupFlags, ChildList}}` where the
-  `ChildList` position is a list-shaped node: a `c_literal` carrying
-  `Term::Nil` or `Term::List`, or a `Cerl::Cons` spine. A statically
+  inner tuple may be a `Cerl::Tuple` node or a `c_literal` carrying the
+  folded `Term::Tuple`. The `ChildList` position must be list-shaped: a
+  `c_literal` carrying `Term::Nil` or `Term::List`, or a `Cerl::Cons` spine. A statically
   non-list second element (`Term::Tuple`, `Term::Atom`, `Term::Integer`,
   etc. in a `c_literal`; or a `Cerl::Tuple` / `Cerl::Map` at the cerl
   level) is rejected: the branch is NOT counted as a supervisor, and the

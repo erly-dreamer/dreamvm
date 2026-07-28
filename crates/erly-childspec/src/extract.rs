@@ -224,6 +224,13 @@ impl ExtractCtx {
                         self.found_sup_shape = true;
                         self.extract_child_list(child_list_node, env);
                     }
+                    Cerl::Literal(CLiteral {
+                        val: Term::Tuple(inner),
+                        ..
+                    }) if inner.len() == 2 && is_list_term(&inner[1]) => {
+                        self.found_sup_shape = true;
+                        self.extract_child_list_from_term(&inner[1]);
+                    }
                     _ => {
                         // Not a supervisor shape (e.g. gen_server {ok, State}).
                     }
@@ -1070,6 +1077,23 @@ mod tests {
     #[test]
     fn empty_child_list_is_complete_supervisor_shape() {
         let node = literal_supervisor_return(Term::Nil);
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&node);
+
+        assert!(ctx.found_sup_shape);
+        assert!(ctx.specs.is_empty());
+        assert_eq!(ctx.completeness, Completeness::Complete);
+    }
+
+    #[test]
+    fn cerl_outer_tuple_accepts_literal_inner_supervisor_tuple() {
+        let node = Cerl::Tuple(CTuple {
+            anno: Vec::new(),
+            es: vec![
+                lit_atom("ok"),
+                lit_term(Term::Tuple(vec![Term::Map(Vec::new()), Term::Nil])),
+            ],
+        });
         let mut ctx = ExtractCtx::default();
         ctx.analyse_body(&node);
 
