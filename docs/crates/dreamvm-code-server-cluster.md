@@ -116,9 +116,9 @@ instance itself never self-stages -- it only tallies replies. Therefore:
   completion trigger).
 - `UpdateId` uniqueness is the coordinator/driver's obligation. The machine
   correlates replies by id; reusing an id could let a stale `prepared` count
-  toward a new update's tally. A monotonic counter satisfies this (it also stays
-  well under `i64::MAX`, the wire encoding's bound -- the id rides as
-  `Repr::Int`).
+  toward a new update's tally. A monotonic counter satisfies this. The wire
+  codec preserves the complete `u64` domain, using DREAM's ordinary integer
+  representation for small values and a BEAM bignum when necessary.
 
 ### Layer decision (9) and reasoning
 

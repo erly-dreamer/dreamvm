@@ -25,8 +25,8 @@
 //! `prepared` reply and abort reuse the forward `hot_reload_prepared` /
 //! `hot_reload_abort` shapes.
 //!
-//! - `UpdateId` is a small integer; the coordinator allocates it
-//!   per update so participants can correlate prepare/commit/abort.
+//! - `UpdateId` is a non-negative integer; the coordinator allocates it per
+//!   update so participants can correlate prepare/commit/abort.
 //! - `Module` is an atom (the module name); `Bytecode` is a binary (the raw
 //!   `.beam` bytes); `MigrationFn` is the migration-function name as an atom,
 //!   or `undefined` when none. It is threaded through to drive `code_change`
@@ -41,6 +41,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::{ReprView, Term};
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 
 use crate::machine::UpdateId;
 
@@ -385,18 +387,20 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
 
 /// Encode an [`UpdateId`] (u64) as a DREAM integer term.
 ///
-/// The wire form is `Repr::Int`, an i64, so an id above `i64::MAX` would wrap
-/// negative and fail [`decode_update_id`]'s non-negative check. This is a
-/// non-issue in practice: `UpdateId` is a coordinator-allocated monotonic
-/// counter (see [`UpdateId`]'s driver contract) that stays well under
-/// `i64::MAX`.
+/// DREAM canonicalizes values that fit its immediate-integer representation
+/// and retains larger values as bignums. This preserves the full public `u64`
+/// domain without imposing a hidden signed wire limit.
 fn update_id_term(id: UpdateId) -> Term {
-    Term::int(id as i64)
+    Term::bigint(BigInt::from(id))
 }
 
 fn decode_update_id(term: &Term, tag: &'static str) -> Result<UpdateId, MsgDecodeError> {
     match term.view() {
         ReprView::Int(n) if n >= 0 => Ok(n as UpdateId),
+        ReprView::BigInt(n) => n.to_u64().ok_or(MsgDecodeError::Malformed {
+            tag,
+            detail: "update id must be a non-negative integer no larger than u64::MAX",
+        }),
         _ => Err(MsgDecodeError::Malformed {
             tag,
             detail: "update id must be a non-negative integer",
@@ -513,6 +517,34 @@ mod tests {
     #[test]
     fn rollback_commit_roundtrips() {
         roundtrip(ClusterReloadMsg::RollbackCommit { update_id: 13 });
+    }
+
+    #[test]
+    fn update_ids_preserve_the_full_u64_domain() {
+        roundtrip(ClusterReloadMsg::Commit {
+            update_id: u64::MAX,
+        });
+    }
+
+    #[test]
+    fn update_ids_reject_negative_and_out_of_range_bignums() {
+        let table = at();
+        for update_id in [
+            Term::bigint(BigInt::from(-1)),
+            Term::bigint(BigInt::from(u64::MAX) + BigInt::from(1_u8)),
+        ] {
+            let term = Term::tuple(vec![
+                Term::atom_indexed(table.intern(TAG_COMMIT).unwrap()),
+                update_id,
+            ]);
+            assert!(matches!(
+                decode_message(&term),
+                Err(MsgDecodeError::Malformed {
+                    tag: TAG_COMMIT,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

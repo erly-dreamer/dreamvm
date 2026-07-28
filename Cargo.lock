@@ -1748,6 +1748,8 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",
+ "num-bigint",
+ "num-traits",
  "thiserror",
 ]
 
