@@ -82,10 +82,8 @@ impl ProcessRegistry {
     /// advances the counter on every invocation.
     ///
     /// Mirrors `ProcessRegistry::peek_or_synthetic_pid` in `erly-node-blocking`.
-    pub fn peek_or_synthetic_pid(&self, name: &erly_symbols::NodeName) -> Pid {
-        let node =
-            Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName already validated UTF-8");
-        Pid::new(node, 0, 0, self.creation)
+    pub fn peek_or_synthetic_pid(&self) -> Pid {
+        Pid::new(self.node.clone(), 0, 0, self.creation)
     }
 }
 

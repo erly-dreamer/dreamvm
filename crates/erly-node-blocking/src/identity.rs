@@ -67,10 +67,8 @@ impl ProcessRegistry {
     /// Used as the `from` field for node-originated dist messages (RegSend,
     /// AliasSend, Exit2) where a sender pid is required by the wire format.
     /// The pid is consistently id=0, serial=0 for the node atom + creation.
-    pub fn peek_or_synthetic_pid(&self, name: &erly_symbols::NodeName) -> Pid {
-        let node =
-            Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName already validated UTF-8");
-        Pid::new(node, 0, 0, self.creation)
+    pub fn peek_or_synthetic_pid(&self) -> Pid {
+        Pid::new(self.node.clone(), 0, 0, self.creation)
     }
 
     /// Allocate a monotonically increasing unlink sequence ID (OTP-23 unlink

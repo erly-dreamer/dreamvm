@@ -675,7 +675,7 @@ impl NodeCore {
             .is_some_and(|entry| entry.dflags.contains(DFlag::SendSender));
         let msg = if send_sender {
             DistMessage::SendSender {
-                from: self.process_registry.peek_or_synthetic_pid(&self.name),
+                from: self.process_registry.peek_or_synthetic_pid(),
                 to,
                 message,
                 trace_token: None,
@@ -717,7 +717,7 @@ impl NodeCore {
                 Ok(())
             }
             SendTarget::RemoteName { node, name } => {
-                let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                let self_pid = self.process_registry.peek_or_synthetic_pid();
                 let msg = erly_erldist::DistMessage::RegSend {
                     from: self_pid,
                     to_name: name,
@@ -731,7 +731,7 @@ impl NodeCore {
                 peer_node,
                 alias_ref,
             } => {
-                let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                let self_pid = self.process_registry.peek_or_synthetic_pid();
                 let msg = erly_erldist::DistMessage::AliasSend {
                     from: self_pid,
                     alias: alias_ref,
@@ -967,7 +967,7 @@ impl NodeCore {
                     tail: Box::new(Term::Reference(alias_ref.clone())),
                 };
                 let reply_msg = Term::Tuple(vec![alias_term, reply]);
-                let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                let self_pid = self.process_registry.peek_or_synthetic_pid();
                 let msg = DistMessage::AliasSend {
                     from: self_pid,
                     alias: alias_ref.clone(),
@@ -1160,7 +1160,7 @@ impl NodeCore {
     /// without a peer connection; silently dropped if not connected).
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
-            let from = self.process_registry.peek_or_synthetic_pid(&self.name);
+            let from = self.process_registry.peek_or_synthetic_pid();
             // Substrate `Node::exit` is a plain exit signal -- never sets the
             // per-signal NORMAL_KILLS flag (only exit/2 self-suicide does,
             // bif.c:1748-1763).
@@ -1168,7 +1168,7 @@ impl NodeCore {
         } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
             // Outbound Exit2: silently drop if not connected (Mode A).
             if self.peer_senders.contains_key(&node) {
-                let from_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                let from_pid = self.process_registry.peek_or_synthetic_pid();
                 let msg = DistMessage::Exit2 {
                     from: from_pid,
                     to,

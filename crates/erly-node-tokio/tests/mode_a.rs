@@ -370,7 +370,7 @@ async fn is_local_pid_accepts_matching_creation() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001 / F-0003: peek_or_synthetic_pid is stable across calls
+// peek_or_synthetic_pid is stable across calls
 // ---------------------------------------------------------------------------
 
 /// The synthetic from-pid returned by `peek_or_synthetic_pid` must be the
@@ -381,14 +381,12 @@ async fn is_local_pid_accepts_matching_creation() {
 #[test]
 fn synthetic_pid_is_stable() {
     use erly_node_tokio::identity::ProcessRegistry;
-    use erly_symbols::{Atom, NodeName};
+    use erly_symbols::Atom;
 
     let node_atom = Atom::from_utf8(b"stable@127.0.0.1").unwrap();
     let reg = ProcessRegistry::new(node_atom, 7);
-    let name = NodeName::parse("stable@127.0.0.1").unwrap();
-
-    let pid1 = reg.peek_or_synthetic_pid(&name);
-    let pid2 = reg.peek_or_synthetic_pid(&name);
+    let pid1 = reg.peek_or_synthetic_pid();
+    let pid2 = reg.peek_or_synthetic_pid();
 
     assert_eq!(
         pid1, pid2,
@@ -404,18 +402,16 @@ fn synthetic_pid_is_stable() {
 #[test]
 fn synthetic_pid_stable_after_real_allocations() {
     use erly_node_tokio::identity::ProcessRegistry;
-    use erly_symbols::{Atom, NodeName};
+    use erly_symbols::Atom;
 
     let node_atom = Atom::from_utf8(b"alloc@127.0.0.1").unwrap();
     let mut reg = ProcessRegistry::new(node_atom, 2);
-    let name = NodeName::parse("alloc@127.0.0.1").unwrap();
-
-    let before = reg.peek_or_synthetic_pid(&name);
+    let before = reg.peek_or_synthetic_pid();
     // Allocate several real pids to advance next_id.
     for _ in 0..10 {
         reg.allocate_pid();
     }
-    let after = reg.peek_or_synthetic_pid(&name);
+    let after = reg.peek_or_synthetic_pid();
 
     assert_eq!(
         before, after,

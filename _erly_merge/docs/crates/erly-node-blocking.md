@@ -2316,6 +2316,9 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   bind. Sub-second on a healthy host.
 - **Warm path.** Per-message dispatch microseconds; per-tick
   microseconds. Mailbox push is O(1) under the bounded queue.
+  Node-originated synthetic sender pids clone the process registry's
+  canonical atom rather than parsing and interning the node name for
+  each message.
   Per-peer poll cost is `erly-erldist-blocking::poll`'s cost
   plus the pool's bookkeeping.
 - **"Don't be embarrassing."** The node is not in any hot

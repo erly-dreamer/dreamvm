@@ -91,11 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Tokio pid-locality fast path.** The creation-aware locality check
-now compares a pid's canonical node atom directly with the process
-registry's atom instead of parsing and allocating a `NodeName` on
-every message-path check. Existing local, foreign, and stale-
-creation tests plus the workspace gate are green.
+**Canonical synthetic-pid identity.** Both node runtimes now build
+node-originated synthetic sender pids by cloning the process
+registry's canonical atom. Outbound send paths no longer reparse the
+node name or revisit the global atom pool for each message. Existing
+synthetic-pid and sender-identity tests plus the workspace gate are
+green.
 
 ## Recent discoveries
 

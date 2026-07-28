@@ -1024,7 +1024,7 @@ impl NodeCore {
                     // synthetic pid -- the same `from` the sibling RegSend /
                     // AliasSend arms already declare for node-originated sends.
                     let msg = if entry.dflags.contains(DFlag::SendSender) {
-                        let from = self.process_registry.peek_or_synthetic_pid(&self.name);
+                        let from = self.process_registry.peek_or_synthetic_pid();
                         DistMessage::SendSender {
                             from,
                             to: pid,
@@ -1045,7 +1045,7 @@ impl NodeCore {
             }
             SendTarget::RemoteName { node, name } => {
                 if let Some(entry) = self.peer_registry.get_mut(&node) {
-                    let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                    let self_pid = self.process_registry.peek_or_synthetic_pid();
                     let msg = DistMessage::RegSend {
                         from: self_pid,
                         to_name: name,
@@ -1062,7 +1062,7 @@ impl NodeCore {
                 alias_ref,
             } => {
                 if let Some(entry) = self.peer_registry.get_mut(&peer_node) {
-                    let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                    let self_pid = self.process_registry.peek_or_synthetic_pid();
                     let msg = DistMessage::AliasSend {
                         from: self_pid,
                         alias: alias_ref,
@@ -1098,7 +1098,7 @@ impl NodeCore {
                     // node's own synthetic pid, matching the AliasSend arm's
                     // `from`.
                     let msg = if entry.dflags.contains(DFlag::SendSender) {
-                        let from = self.process_registry.peek_or_synthetic_pid(&self.name);
+                        let from = self.process_registry.peek_or_synthetic_pid();
                         DistMessage::SendSender {
                             from,
                             to: envelope.from_pid.clone(),
@@ -1127,7 +1127,7 @@ impl NodeCore {
                 };
                 let reply_msg = Term::Tuple(vec![alias_term, reply]);
                 if let Some(entry) = self.peer_registry.get_mut(&from_node) {
-                    let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                    let self_pid = self.process_registry.peek_or_synthetic_pid();
                     let msg = DistMessage::AliasSend {
                         from: self_pid,
                         alias: alias_ref.clone(),
@@ -1342,7 +1342,7 @@ impl NodeCore {
         } else if let Some(node) = to.node_as_node_name()
             && let Some(entry) = self.peer_registry.get_mut(&node)
         {
-            let synthetic_from = self.process_registry.peek_or_synthetic_pid(&self.name);
+            let synthetic_from = self.process_registry.peek_or_synthetic_pid();
             // Mirror `propagate_exit_from_kill` (and OTP `erts_dsig_send_exit2`,
             // dist.c:1786-1802): send the payload variant `DOP_PAYLOAD_EXIT2`
             // (op 26) when the peer negotiated `DFLAG_EXIT_PAYLOAD`, otherwise
@@ -3234,7 +3234,7 @@ impl NodeCore {
         // Message: bare {init_connect_ack, OurNode, HisTag, MyTag} -- no
         // gen_cast envelope (OTP routes via handle_info).
         let message = Term::Tuple(vec![Term::Atom(ack_atom), our_node, his_tag, my_tag]);
-        let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+        let self_pid = self.process_registry.peek_or_synthetic_pid();
         if let Some(entry) = self.peer_registry.get_mut(peer) {
             let msg = DistMessage::RegSend {
                 from: self_pid,
@@ -3259,7 +3259,7 @@ impl NodeCore {
             Term::Atom(Atom::known("true")),
         ]);
         let message = Term::Tuple(vec![Term::Atom(gen_cast_atom), inner]);
-        let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+        let self_pid = self.process_registry.peek_or_synthetic_pid();
         if let Some(entry) = self.peer_registry.get_mut(peer) {
             let msg = DistMessage::RegSend {
                 from: self_pid,
@@ -3560,7 +3560,7 @@ impl NodeCore {
             }
             "group_leader" => {
                 // Pids allocated locally have the node's self pid as group_leader.
-                let gl = self.process_registry.peek_or_synthetic_pid(&self.name);
+                let gl = self.process_registry.peek_or_synthetic_pid();
                 Some(Term::Pid(gl))
             }
             "parent" => {
@@ -3729,8 +3729,7 @@ impl NodeCore {
         // Exit2 carries the node's self-process as `From` (and is what
         // `erly-node-tokio` does on the same path -- core.rs:1119).
         if trap && !is_kill {
-            let from_pid =
-                from.unwrap_or_else(|| self.process_registry.peek_or_synthetic_pid(&self.name));
+            let from_pid = from.unwrap_or_else(|| self.process_registry.peek_or_synthetic_pid());
             let event = MailboxEvent::Exit {
                 from: from_pid,
                 reason,
