@@ -31,6 +31,29 @@ pub enum TlsDistTokioError {
         name: String,
     },
 
+    /// DNS resolution of the peer hostname failed.
+    ///
+    /// Distinct from [`Self::Connect`] which carries a resolved `SocketAddr`.
+    #[error("DNS resolution of {host}:{port} failed: {source}")]
+    Resolve {
+        /// The hostname that was queried.
+        host: String,
+        /// The port that was appended to the hostname for resolution.
+        port: u16,
+        /// The underlying resolver error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// DNS resolution of the peer hostname exceeded `connect_timeout`.
+    #[error("DNS resolution of {host}:{port} timed out")]
+    ResolveTimeout {
+        /// The hostname that was queried.
+        host: String,
+        /// The port that was appended to the hostname for resolution.
+        port: u16,
+    },
+
     /// TCP connect to the peer failed.
     #[error("TCP connect to {addr} failed: {source}")]
     Connect {

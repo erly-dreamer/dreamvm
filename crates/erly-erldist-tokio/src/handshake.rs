@@ -110,26 +110,31 @@ pub async fn connect(
     let peer_port = node_reg.port;
 
     // Step 2: TCP connect.
-    let peer_addr: SocketAddr = format!("{}:{}", peer.host(), peer_port)
-        .parse()
-        .or_else(|_| {
-            // host may be a name, not an IP literal; resolve via std blocking.
-            // This is a one-time resolution at connect time, not on the hot path.
-            //
+    let peer_addr: SocketAddr = match format!("{}:{}", peer.host(), peer_port).parse() {
+        Ok(addr) => addr,
+        Err(_) => {
             // Family-pinned like OTP: `inet_tcp_dist` resolves through
             // `erl_epmd:address_please(Name, Host, inet)` (`inet_tcp:family()`
             // is `inet`), so a host whose unspecified-family lookup returns an
             // IPv6 (possibly link-local) address first must still connect over
-            // IPv4. No IPv4 address is a resolution failure, matching OTP's
-            // `?shutdown` on `inet_getaddr` failure.
-            use std::net::ToSocketAddrs;
-            (peer.host(), peer_port)
-                .to_socket_addrs()
-                .map_err(|e| DistTokioError::Resolve {
-                    host: peer.host().to_owned(),
-                    port: peer_port,
-                    source: e,
-                })?
+            // IPv4. Resolve through Tokio so hostname lookup does not block an
+            // executor worker.
+            let mut addrs = time::timeout(
+                options.connect_timeout,
+                tokio::net::lookup_host((peer.host(), peer_port)),
+            )
+            .await
+            .map_err(|_| DistTokioError::ResolveTimeout {
+                host: peer.host().to_owned(),
+                port: peer_port,
+            })?
+            .map_err(|source| DistTokioError::Resolve {
+                host: peer.host().to_owned(),
+                port: peer_port,
+                source,
+            })?;
+
+            addrs
                 .find(SocketAddr::is_ipv4)
                 .ok_or_else(|| DistTokioError::Resolve {
                     host: peer.host().to_owned(),
@@ -138,8 +143,9 @@ pub async fn connect(
                         std::io::ErrorKind::AddrNotAvailable,
                         format!("no IPv4 address found for {}:{}", peer.host(), peer_port),
                     ),
-                })
-        })?;
+                })?
+        }
+    };
 
     let stream = time::timeout(options.connect_timeout, TcpStream::connect(peer_addr))
         .await

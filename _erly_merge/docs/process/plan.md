@@ -91,17 +91,13 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**ETF decoder OTP-parity follow-up.** Iterative decode no longer
-imposes a 1,024-level nesting ceiling; valid, malformed, mixed,
-late-sibling, and atom-cache-resolution cases run 50,000 levels
-deep on a 128 KiB thread stack. `COMPRESSED` is outer-only, inflater
-output is bounded to `declared_size + 1`, and erly's 32 MiB policy
-is documented as stricter than OTP's slower large-output path.
-`NEW_FUN_EXT` rejects more than 255 free variables before allocation,
-legacy reference first words enforce OTP's 18-bit range, and the
-modern reference form remains distinct. Public rustdoc, the ETF
-scope contract, downstream trust notes, focused tests, doctests,
-clippy, and the full gate are current.
+**Async distribution hostname resolution.** Plain and TLS Tokio
+distribution initiators now resolve peer hostnames through Tokio
+under `connect_timeout`, rather than running blocking resolver calls
+on executor workers. TLS failures preserve the hostname and port in
+the same typed `Resolve` / `ResolveTimeout` shape as plaintext
+failures instead of fabricating a loopback connect target. Focused
+plain/TLS tests and the workspace gate are green.
 
 ## Recent discoveries
 

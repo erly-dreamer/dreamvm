@@ -84,35 +84,41 @@ pub async fn connect(
     let peer_port = node_reg.port;
 
     // Step 2: TCP connect.
-    let peer_addr: SocketAddr = format!("{}:{}", peer.host(), peer_port)
-        .parse()
-        .or_else(|_| {
+    let peer_addr: SocketAddr = match format!("{}:{}", peer.host(), peer_port).parse() {
+        Ok(addr) => addr,
+        Err(_) => {
             // Family-pinned like OTP's `inet_tls_dist` (which resolves the
             // `inet` family exactly like `inet_tcp_dist`); see the plain
-            // `erly-erldist-tokio` handshake for the full rationale.
-            use std::net::ToSocketAddrs;
-            (peer.host(), peer_port)
-                .to_socket_addrs()
-                .map_err(|e| TlsDistTokioError::Connect {
-                    addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
-                    source: e,
-                })?
+            // `erly-erldist-tokio` handshake for the full rationale. Resolve
+            // through Tokio so hostname lookup does not block an executor
+            // worker.
+            let mut addrs = time::timeout(
+                options.connect_timeout,
+                tokio::net::lookup_host((peer.host(), peer_port)),
+            )
+            .await
+            .map_err(|_| TlsDistTokioError::ResolveTimeout {
+                host: peer.host().to_owned(),
+                port: peer_port,
+            })?
+            .map_err(|source| TlsDistTokioError::Resolve {
+                host: peer.host().to_owned(),
+                port: peer_port,
+                source,
+            })?;
+
+            addrs
                 .find(SocketAddr::is_ipv4)
-                .ok_or_else(|| TlsDistTokioError::Connect {
-                    addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
+                .ok_or_else(|| TlsDistTokioError::Resolve {
+                    host: peer.host().to_owned(),
+                    port: peer_port,
                     source: std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,
                         format!("no IPv4 address found for {}:{}", peer.host(), peer_port),
                     ),
-                })
-        })
-        .map_err(|_| TlsDistTokioError::Connect {
-            addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
-            source: std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                format!("could not resolve {}:{}", peer.host(), peer_port),
-            ),
-        })?;
+                })?
+        }
+    };
 
     let tcp = time::timeout(options.connect_timeout, TcpStream::connect(peer_addr))
         .await

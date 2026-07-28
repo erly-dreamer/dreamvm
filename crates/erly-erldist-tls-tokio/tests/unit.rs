@@ -1679,6 +1679,59 @@ async fn try_flush_is_nonblocking_and_accumulates_on_a_stalled_tls_peer() {
     drop(_stuck_server);
 }
 
+#[tokio::test]
+async fn dns_failure_preserves_hostname_in_resolve_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mock_epmd = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock EPMD");
+    let mock_epmd_addr = mock_epmd.local_addr().expect("mock EPMD address");
+
+    tokio::spawn(async move {
+        let (mut stream, _) = mock_epmd.accept().await.expect("accept EPMD lookup");
+        let mut request = [0_u8; 64];
+        assert!(
+            stream.read(&mut request).await.expect("read EPMD lookup") > 0,
+            "expected a port_please request"
+        );
+
+        let name = b"peer";
+        let mut response = vec![119, 0];
+        response.extend_from_slice(&9999_u16.to_be_bytes());
+        response.extend_from_slice(&[77, 0]);
+        response.extend_from_slice(&6_u16.to_be_bytes());
+        response.extend_from_slice(&6_u16.to_be_bytes());
+        response.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        response.extend_from_slice(name);
+        response.extend_from_slice(&0_u16.to_be_bytes());
+        stream
+            .write_all(&response)
+            .await
+            .expect("write EPMD PORT2_RESP");
+    });
+
+    let local = local_identity("local@127.0.0.1");
+    let peer = NodeName::parse("peer@does-not-exist.invalid").expect("valid peer name");
+    let options = erly_erldist_tls_tokio::TlsConnectOptions {
+        epmd_address: mock_epmd_addr,
+        connect_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let error = erly_erldist_tls_tokio::connect(&local, &peer, COOKIE, &options)
+        .await
+        .expect_err("unresolvable hostname must fail");
+
+    match error {
+        TlsDistTokioError::Resolve { host, port, .. } => {
+            assert_eq!(host, "does-not-exist.invalid");
+            assert_eq!(port, 9999);
+        }
+        other => panic!("expected Resolve, got {other:?}"),
+    }
+}
+
 /// The TLS acceptor's `AcceptorUpPending` / `WaitPending` arm surfaces a typed
 /// `InternalInvariant` guard, not the misleading `InvalidConfig`.
 ///
