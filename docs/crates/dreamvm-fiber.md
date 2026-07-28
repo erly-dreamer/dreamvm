@@ -142,7 +142,9 @@ arms one typed OS-signal source; native-only runtimes return
 `ProcessEffectError::SignalUnsupported` instead of accepting a subscription
 that cannot deliver. A fiber answers a received call with `Fiber::reply`,
 preserving the fiber pid as the sender for tracing and sequential-trace
-propagation.
+propagation. Reply capabilities are checked against the VM scope installed for
+the poll. Low-level test plumbing that omits that scope receives a typed
+`ReplyScope(Unbound)` error rather than unwinding the fiber driver.
 `exit` is a successful no-op for a missing local pid and queues `DOP_EXIT2` for
 a remote pid on a named BEAM runtime. Native-only runtimes report
 `RemoteUnsupported`. A fatal self-exit does not resume the coroutine after its

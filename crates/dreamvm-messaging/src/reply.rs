@@ -104,8 +104,11 @@ impl ReplyTarget {
 /// Why a process-home reply capability could not be used with a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyScopeError {
-    /// The capability was parsed from a raw term rather than received through
-    /// a process context.
+    /// The capability or calling context is not bound to a VM.
+    ///
+    /// Raw-term parsing produces an unbound capability. Low-level runtime test
+    /// plumbing can also poll without installing the VM scope needed to use an
+    /// otherwise bound capability.
     Unbound,
     /// The capability belongs to a different VM runtime.
     ForeignVm,
@@ -114,7 +117,9 @@ pub enum ReplyScopeError {
 impl std::fmt::Display for ReplyScopeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unbound => f.write_str("reply capability is not bound to a VM"),
+            Self::Unbound => {
+                f.write_str("reply capability or calling context is not bound to a VM")
+            }
             Self::ForeignVm => f.write_str("reply capability belongs to another VM"),
         }
     }

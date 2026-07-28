@@ -37,8 +37,8 @@
 use corosensei::Yielder;
 use dreamvm_error::Exception;
 use dreamvm_messaging::{
-    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
-    Sig, classify, classify_scoped,
+    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyScopeError,
+    ReplyTo, Request, Sig, classify, classify_scoped,
 };
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
@@ -533,8 +533,10 @@ impl<'y> Fiber<'y> {
     /// # Errors
     ///
     /// A `ReplyTo` returned by this fiber's receive methods must belong to the
-    /// same VM. The result uses the shared process-effect error type so reply
-    /// code composes the same way across all process homes.
+    /// same VM. A VM-bound capability used through an unscoped test poll is
+    /// rejected as [`ReplyScopeError::Unbound`]. The result uses the shared
+    /// process-effect error type so reply code composes the same way across all
+    /// process homes.
     pub fn reply(&mut self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
         let (dest, msg) = match channel::reply_scope() {
             Some(scope) => to
@@ -542,7 +544,7 @@ impl<'y> Fiber<'y> {
                 .map_err(ProcessEffectError::ReplyScope)?,
             None => to
                 .into_unscoped_reply_message(value)
-                .expect("a fiber without a VM scope must have an unbound reply capability"),
+                .map_err(|_| ProcessEffectError::ReplyScope(ReplyScopeError::Unbound))?,
         };
         self.yield_send(Desire::Send { dest, msg })
     }
@@ -1528,6 +1530,36 @@ mod tests {
 
         let (p2, _) = poll_once(&mut fut, Resume::EffectDone);
         assert!(matches!(p2, Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn unscoped_poll_rejects_a_vm_bound_reply_without_panicking() {
+        let domain = VmIdentityDomain::new();
+        let scope = dreamvm_messaging::ReplyScope::from_domain(domain.clone());
+        let caller = domain.mint_pid(7, 0).expect("valid local caller");
+        let reference = domain.mint_ref([9, 0, 0]).expect("valid local ref");
+        let from = Term::tuple2(Term::pid(caller), Term::reference(reference));
+        let envelope = Term::tuple3(Term::atom(Atom::known("$gen_call")), from, Term::int(1));
+        let reply_to =
+            match classify_scoped::<i64>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY, &scope)
+            {
+                Delivery::Call { from, .. } => from,
+                other => panic!("expected a scoped call delivery, got {other:?}"),
+            };
+        let mut future = FiberFuture::from_body(build("unscoped-reply", None), move |fiber| {
+            assert!(matches!(
+                fiber.reply(reply_to, 42_i64),
+                Err(ProcessEffectError::ReplyScope(ReplyScopeError::Unbound))
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc");
+
+        // The low-level test poll deliberately has no VM scope. A scoped
+        // capability must return a typed error before recording a send.
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Ready(Ok(_))));
+        assert!(desire.is_none());
     }
 
     #[test]
