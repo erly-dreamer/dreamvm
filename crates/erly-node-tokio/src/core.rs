@@ -124,6 +124,11 @@ pub(crate) struct NodeCore {
     /// returned to the caller. `MonitorDown` events are fired here when
     /// a local pid is removed via `exit`.
     monitor_registry: HashMap<Ref, MonitorEntry>,
+    /// Reverse index for direct pid-targeted monitors.
+    ///
+    /// Process exit is a hot lifecycle path; indexing refs by target avoids
+    /// scanning every unrelated monitor before firing `DOWN`.
+    pid_targeted_by_pid: HashMap<Pid, Vec<Ref>>,
     /// Target node for named-remote monitors (`MonitorTarget::Name` entries
     /// established via [`NodeCore::monitor_named`] for the outbound
     /// `erlang:monitor(process, {Name, Node})` form). Keyed by the monitor
@@ -182,6 +187,7 @@ impl NodeCore {
             pending_events: VecDeque::new(),
             events_notify,
             monitor_registry: HashMap::new(),
+            pid_targeted_by_pid: HashMap::new(),
             named_target_node: HashMap::new(),
             name_targeted_by_pid: HashMap::new(),
             pending_spawn_requests: HashMap::new(),
@@ -410,8 +416,33 @@ impl NodeCore {
     ///
     /// Mirrors `erly-node-blocking`'s `MonitorRegistry::add`.
     pub(crate) fn record_inbound_monitor(&mut self, ref_: Ref, from: Pid, target: MonitorTarget) {
-        self.monitor_registry
-            .insert(ref_, MonitorEntry { from, target });
+        self.record_monitor(ref_, MonitorEntry { from, target });
+    }
+
+    fn record_monitor(&mut self, ref_: Ref, entry: MonitorEntry) {
+        if let MonitorTarget::Pid(target) = &entry.target {
+            self.pid_targeted_by_pid
+                .entry(target.clone())
+                .or_default()
+                .push(ref_.clone());
+        }
+        self.monitor_registry.insert(ref_, entry);
+    }
+
+    fn remove_monitor(&mut self, ref_: &Ref) -> Option<MonitorEntry> {
+        let entry = self.monitor_registry.remove(ref_)?;
+        if let MonitorTarget::Pid(target) = &entry.target {
+            let remove_bucket = if let Some(refs) = self.pid_targeted_by_pid.get_mut(target) {
+                refs.retain(|candidate| candidate != ref_);
+                refs.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.pid_targeted_by_pid.remove(target);
+            }
+        }
+        Some(entry)
     }
 
     /// Test seam: number of entries currently in the monitor registry.
@@ -432,6 +463,11 @@ impl NodeCore {
     /// `fire_monitor_down_for_pid`) do not leak entries.
     pub(crate) fn name_targeted_by_pid_len(&self) -> usize {
         self.name_targeted_by_pid.len()
+    }
+
+    /// Test seam: number of pids in the direct-monitor target index.
+    pub(crate) fn pid_targeted_by_pid_len(&self) -> usize {
+        self.pid_targeted_by_pid.len()
     }
 
     /// Test seam: number of distinct pids tracked by the link registry
@@ -479,7 +515,7 @@ impl NodeCore {
             .entry(resolved)
             .or_default()
             .push(ref_.clone());
-        self.monitor_registry.insert(
+        self.record_monitor(
             ref_,
             MonitorEntry {
                 from,
@@ -494,7 +530,7 @@ impl NodeCore {
     /// `name_targeted_by_pid` (for named entries). Mirrors
     /// `erly-node-blocking`'s `MonitorRegistry::remove`.
     pub(crate) fn remove_inbound_monitor(&mut self, ref_: &Ref) {
-        if let Some(entry) = self.monitor_registry.remove(ref_)
+        if let Some(entry) = self.remove_monitor(ref_)
             && matches!(entry.target, MonitorTarget::Name(_))
         {
             // Scan the reverse index for this ref and evict it.
@@ -587,7 +623,7 @@ impl NodeCore {
                     if NodeName::parse(p.node().as_str()).is_ok_and(|node| node == *peer) {
                         let from = entry.from.clone();
                         self.named_target_node.remove(&ref_);
-                        if let Some(entry) = self.monitor_registry.remove(&ref_)
+                        if let Some(entry) = self.remove_monitor(&ref_)
                             && self.is_local_pid(&from)
                         {
                             self.fire_local_monitor_down(
@@ -606,7 +642,7 @@ impl NodeCore {
                     if self.named_target_node.get(&ref_) == Some(peer) {
                         let from = entry.from.clone();
                         self.named_target_node.remove(&ref_);
-                        if let Some(entry) = self.monitor_registry.remove(&ref_)
+                        if let Some(entry) = self.remove_monitor(&ref_)
                             && self.is_local_pid(&from)
                         {
                             self.fire_local_monitor_down(
@@ -623,7 +659,7 @@ impl NodeCore {
                         // Case 3: inbound named monitor; clean up silently.
                         // Also evict from the name_targeted_by_pid reverse index.
                         self.named_target_node.remove(&ref_);
-                        self.monitor_registry.remove(&ref_);
+                        self.remove_monitor(&ref_);
                         let r = &ref_;
                         self.name_targeted_by_pid.retain(|_, refs| {
                             refs.retain(|x| x != r);
@@ -831,7 +867,7 @@ impl NodeCore {
         let (result, flags) = match &response {
             SpawnResponse::Accepted { pid } => {
                 if handle.monitor {
-                    self.monitor_registry.insert(
+                    self.record_monitor(
                         handle.request_id.clone(),
                         MonitorEntry {
                             from: handle.to.clone(),
@@ -1020,7 +1056,7 @@ impl NodeCore {
                         let _ = e;
                     }
                 }
-                self.monitor_registry.insert(
+                self.record_monitor(
                     ref_.clone(),
                     MonitorEntry {
                         from,
@@ -1078,7 +1114,7 @@ impl NodeCore {
         let _ = self.send_to_peer_tx(&target_node, msg);
         self.named_target_node
             .insert(ref_.clone(), target_node.clone());
-        self.monitor_registry.insert(
+        self.record_monitor(
             ref_.clone(),
             MonitorEntry {
                 from,
@@ -1110,7 +1146,7 @@ impl NodeCore {
         // `record_name_targeted_monitor`). The inner `refs.retain` evicts only
         // the specific globally-unique ref; sibling refs in the same bucket
         // (other watchers monitoring the same resolved pid by name) survive.
-        if let Some(entry) = self.monitor_registry.remove(&ref_) {
+        if let Some(entry) = self.remove_monitor(&ref_) {
             if matches!(entry.target, MonitorTarget::Name(_)) {
                 self.name_targeted_by_pid.retain(|_, refs| {
                     refs.retain(|r| r != &ref_);
@@ -1357,7 +1393,7 @@ impl NodeCore {
             self.fire_local_monitor_down(to, ref_.clone(), from, Some(peer), reason);
         }
         self.named_target_node.remove(&ref_);
-        self.monitor_registry.remove(&ref_);
+        self.remove_monitor(&ref_);
     }
 
     /// Terminate a locally-spawned process.
@@ -1615,12 +1651,10 @@ impl NodeCore {
     /// Fire monitor-down signals to all pids that were watching `exited_pid`.
     pub(crate) fn fire_monitor_down_for_pid(&mut self, exited_pid: &Pid, reason: Term) {
         // Collect refs watching exited_pid directly via a Pid target.
-        let mut firing: Vec<Ref> = self
-            .monitor_registry
-            .iter()
-            .filter(|(_, entry)| matches!(&entry.target, MonitorTarget::Pid(p) if p == exited_pid))
-            .map(|(r, _)| r.clone())
-            .collect();
+        let mut firing = self
+            .pid_targeted_by_pid
+            .remove(exited_pid)
+            .unwrap_or_default();
 
         // Also collect refs for inbound named monitors whose resolved pid is
         // exited_pid (recorded in name_targeted_by_pid by
@@ -1631,7 +1665,7 @@ impl NodeCore {
         }
 
         for ref_ in firing {
-            if let Some(entry) = self.monitor_registry.remove(&ref_) {
+            if let Some(entry) = self.remove_monitor(&ref_) {
                 if self.is_local_pid(&entry.from) {
                     self.fire_local_monitor_down(
                         &entry.from,

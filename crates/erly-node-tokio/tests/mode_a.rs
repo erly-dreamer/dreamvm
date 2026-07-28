@@ -514,6 +514,45 @@ async fn monitor_down_name_target_is_name_node_tuple() {
 // demonitor cleans the name_targeted_by_pid reverse index
 // ---------------------------------------------------------------------------
 
+/// Direct pid monitors are indexed by target so process exit does not scan the
+/// full monitor registry. Both explicit demonitor and target exit must retire
+/// the reverse-index bucket.
+#[tokio::test]
+async fn direct_pid_monitor_index_tracks_demonitor_and_exit() {
+    use erly_erldist::MonitorTarget;
+    use erly_etf::Term;
+
+    let node = Node::new(test_config("erly-direct-index@127.0.0.1")).unwrap();
+    let opts = || MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    };
+    let (watcher, _watcher_mailbox) = node.spawn_local(opts()).await;
+    let (target, _target_mailbox) = node.spawn_local(opts()).await;
+
+    let first = node
+        .monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
+        .await
+        .expect("direct monitor succeeds");
+    assert_eq!(node._test_pid_targeted_by_pid_len().await, 1);
+
+    node.demonitor(watcher.clone(), first)
+        .await
+        .expect("direct demonitor succeeds");
+    assert_eq!(node._test_pid_targeted_by_pid_len().await, 0);
+
+    node.monitor(watcher, MonitorTarget::Pid(target.clone()))
+        .await
+        .expect("second direct monitor succeeds");
+    assert_eq!(node._test_pid_targeted_by_pid_len().await, 1);
+
+    node.exit(target, Term::Atom(erly_symbols::Atom::known("shutdown")))
+        .await
+        .expect("target exit succeeds");
+    assert_eq!(node._test_pid_targeted_by_pid_len().await, 0);
+    assert_eq!(node._test_monitor_registry_len().await, 0);
+}
+
 /// A local watcher monitors a registered name. The name resolves to a local
 /// pid, so `record_name_targeted_monitor` populates `name_targeted_by_pid`
 /// (so a later exit on the resolved pid fires `DOWN`). When the watcher

@@ -476,6 +476,12 @@ impl Node {
         self.core.lock().await.name_targeted_by_pid_len()
     }
 
+    /// Test seam: number of pids in the direct-monitor target index.
+    #[doc(hidden)]
+    pub async fn _test_pid_targeted_by_pid_len(&self) -> usize {
+        self.core.lock().await.pid_targeted_by_pid_len()
+    }
+
     /// Test seam: number of distinct pids tracked by the link registry.
     ///
     /// Used to assert that inbound `DOP_LINK` to a dead local pid records

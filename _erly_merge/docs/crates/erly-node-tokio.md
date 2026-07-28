@@ -419,6 +419,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   structured `system` or `$gen_call` envelopes. Named-process
   teardown uses the registry's reverse index and is O(1); the
   registry enforces the one-name-per-pid invariant at registration.
+  Direct pid monitors are also reverse-indexed by target, so process
+  exit visits only monitors that can fire rather than scanning the
+  full registry.
   Outbound peer tasks check a per-connection atomic liveness flag
   before writing; they do not reacquire this mutex for every message.
 - **Warm path -- per-peer task.** Each peer drive task parks in
