@@ -55,7 +55,7 @@ work are independent programs whose status is owned by their own plans.
     `maps:update_with/3` with `&Native.dirty_vm_error/1`, so an atom-returning
     dirty Rustler body must retain the exact-VM handoff through the outer
     continuation. The core identity wrappers now retain exact per-VM
-    provenance; the still-open ADR 0040 collection and terminal evidence must
+    provenance; the still-open ADR 0040 terminal evidence must
     not be inferred from this Rustler-specific proof.
 - [ ] Resume the remaining Rustler program in this order, with a review and
   green integration boundary between capability families:
@@ -74,8 +74,9 @@ work are independent programs whose status is owned by their own plans.
      - [x] add the narrow on-demand owner lifecycle for
        `net_kernel:stop/0`, system-only worker reset, peer node-down, and
        same-name restart; and
-     - [ ] complete collection parity, connection-scoped retained state, and
-       the terminal lifecycle matrix through ADR 0040.
+     - [x] complete collection parity and connection-scoped retained state
+       through ADR 0040; and
+     - [ ] complete the remaining terminal lifecycle matrix.
   7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
      distribution stack-safety work.
   8. [x] Finish realistic ports and unchanged-dependency certification.
@@ -249,7 +250,7 @@ work are independent programs whose status is owned by their own plans.
   Internal/External wrappers and delete the recursive distribution/BIF
   normalization walks. `LOCAL_EXT` and terminal evidence remain separate
   unchecked work below.
-  - [ ] Pin mutable internal-pid ordering before choosing a DREAM collection
+  - [x] Pin mutable internal-pid ordering before choosing a DREAM collection
     policy. Run one compiled escript unchanged on pinned OTP and DREAM through
     a private EPMD; cover flat-map order, lookup, exact/coercing rebuild
     equality and mutation, plus ETS `ordered_set` traversal, internal/external
