@@ -397,13 +397,21 @@ work are independent programs whose status is owned by their own plans.
   - [x] Make ordinary ETF, `external_size`, iovec, Rust entry points, and
     distribution encode project from provenance; remove both recursive
     identity-rewrite walks after all entry points use the same policy.
-  - [ ] Preserve the one-word `Term`, boxed-payload size guard, allocation
-    posture, and same-domain key fast paths; add two-VM, stale-creation,
-    oversized-exact-current, fun-creator, deep-container, net-kernel restart,
-    live-creation collision across identity and peer/node carriers,
-    terminal-domain, and performance regression evidence. Run pinned-OTP
-    flat-map/ETS/registry/Mnesia probes before choosing collection policy; do
-    not silently repair OTP behavior under a parity claim.
+  - [ ] Preserve the representation and hot-path posture through the identity
+    cut, then record the measured regression review.
+    - [x] Keep the one-word `Term`, 48-byte boxed-payload guard, compact
+      pid/port/reference wrappers, and same-domain key fast paths.
+    - [x] Pin local pid/port/reference mint and wrapper clone at zero
+      allocations, boxed term copy at its existing one allocation, and direct
+      ETF encode at its fixed output-buffer allocation count.
+    - [x] Cover two VMs, stale creation, oversized exact-current identities,
+      fun creators, deep containers, net-kernel restart, live-creation
+      collision across identity and peer/node carriers, and terminal domains.
+    - [x] Run the pinned-OTP flat-map, ETS, registry, and Mnesia probes before
+      choosing collection policy; do not silently repair OTP behavior under a
+      parity claim.
+    - [ ] Run and record the focused before/after regression review using the
+      existing `live_set_contains`, `send_envelope`, and `dist_codec` rigs.
 - [x] Certify the completed ordinary Atom/Term leaf as one checked slice:
   built-in atoms and truthiness; one-way Atom/Term equality; exact expression
   `atoms!` evaluation, Latin-1 bounds, retry behavior, and per-VM admission;
@@ -718,7 +726,9 @@ behavior is supported.
 - [x] The roadmap ledger contains only supported rows, documented representation
   caveats where upstream leaves behavior unspecified, and permanent declines.
 - [ ] Every supported semantic row has a stock-Rustler/DREAM same-source oracle or
-  another explicitly justified differential proof.
+  another explicitly justified differential proof. The terminal and aggregate
+  identity rows are now active; final certification still waits for the
+  retained-resource reload oracle to pass reliably.
 - [x] Load and resource tests cover two independent VMs, generation transitions,
   load-callback order and rollback, duplicate and `register = false` behavior,
   resource-only modules, stale and cross-VM handles, and exactly-once drop.
@@ -797,5 +807,5 @@ behavior is supported.
   integrated program.
   - [x] The security/trust cut passes its full `just gate`, unchanged-source
     ported-NIF oracle, compatibility-report tests, and external-consumer check.
-  - [ ] Repeat the final integrated-program gate after the remaining
-    identity/ETF prerequisites and terminal ledger rows close.
+  - [ ] Repeat the final integrated-program gate after retained-resource
+    reload is stable and the focused identity performance review is recorded.
