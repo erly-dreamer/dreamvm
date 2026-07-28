@@ -131,6 +131,8 @@
 //!                              `oracles/atom/probe.erl` against the curated input set
 //!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`).
+//!   gen-identity-order-oracle  Regenerate the erly-symbols PID and port ordering
+//!                              oracle with the mise-pinned OTP.
 //!   gen-elixir-module-oracle   Regenerate the erly-symbols Elixir-module oracle by
 //!                              driving `oracles/elixir-module/probe.exs` against the
 //!                              curated input set in `oracles/elixir-module/inputs.toml`.
@@ -717,6 +719,7 @@ fn main() {
         Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
         Some("gen-app-runtime-oracle") => exit_on_err(oracle::gen_app_runtime_oracle()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
+        Some("gen-identity-order-oracle") => exit_on_err(oracle::gen_identity_order_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some("gen-elixir-dbgi-oracle") => exit_on_err(oracle::gen_elixir_dbgi_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
@@ -822,7 +825,8 @@ fn usage() {
          check-fixtures-compile, \
          sync-fixture-cache, \
          gen-app-runtime-oracle, \
-         gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
+         gen-atom-oracle, gen-identity-order-oracle, \
+         gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-etf-term-order-oracle, gen-beam-format-oracle, \
          gen-beam-disasm-oracle, gen-cookie-oracle, \
          gen-code-oracle, \

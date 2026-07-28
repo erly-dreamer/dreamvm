@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use crate::{Atom, ModuleRef};
+use crate::{Atom, ModuleRef, write_atom_name};
 
 /// A reference to a declared type in a module: `M:T/A`.
 ///
@@ -59,13 +59,21 @@ impl fmt::Display for TypeRef {
     /// (`module:name(Arg1, Arg2)`) lives; this layer carries only
     /// the identity form.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.module {
-            ModuleRef::Erlang(atom) => write!(f, "{}:{}/{}", atom, self.name, self.arity),
+        let module = match &self.module {
+            ModuleRef::Erlang(atom) => atom.clone(),
             ModuleRef::Elixir(_) | ModuleRef::Gleam(_) => match self.module.to_atom() {
-                Ok(atom) => write!(f, "{}:{}/{}", atom, self.name, self.arity),
-                Err(_) => write!(f, "?:{}/{}", self.name, self.arity),
+                Ok(atom) => atom,
+                Err(_) => {
+                    f.write_str("?:")?;
+                    write_atom_name(f, self.name.as_str())?;
+                    return write!(f, "/{}", self.arity);
+                }
             },
-        }
+        };
+        write_atom_name(f, module.as_str())?;
+        f.write_str(":")?;
+        write_atom_name(f, self.name.as_str())?;
+        write!(f, "/{}", self.arity)
     }
 }
 
@@ -121,6 +129,12 @@ mod tests {
     fn display_is_canonical_form_for_erlang() {
         let t = tr(erlang("orddict"), "orddict", 2);
         assert_eq!(t.to_string(), "orddict:orddict/2");
+    }
+
+    #[test]
+    fn display_quotes_erlang_module_and_type_atoms() {
+        let t = tr(erlang("my module"), "case", 1);
+        assert_eq!(t.to_string(), "'my module':'case'/1");
     }
 
     #[test]

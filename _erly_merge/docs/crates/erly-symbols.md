@@ -110,7 +110,8 @@ Identity types and their construction / conversion helpers:
   Accessors: `module() -> &ModuleRef`, `name() -> &Atom`,
   `arity() -> u8`. Derives `Debug + Clone + PartialEq + Eq + Hash
   + PartialOrd + Ord`; `Display` renders the canonical OTP MFA
-  form `module:name/arity`. `arity` is `u8` to match OTP's
+  form `module:name/arity`, including Erlang atom quoting. `arity`
+  is `u8` to match OTP's
   documented bound (`erlang:fun_info/2`'s `arity` field, 255 max).
 - **`MonitorTarget`** -- the canonical target of a monitor operation:
   `Pid(Pid)` for a direct process, `Name(Atom)` for a registered name.
@@ -159,7 +160,7 @@ per ADR 0004:
   twenty-nine-keyword set per `erl_scan.erl::reserved_word/1`.
 - `push_atom_name(out: &mut String, name: &str)` -- canonical
   source-form printer: bare if safe, otherwise single-quoted with
-  the standard `\\`, `\'`, `\n`, `\r`, `\t`, `\x{...}` escape
+  the standard named-control, octal, and hexadecimal escape
   sequences. Used by `erly-erl-ast`, `erly-erl-term`, `erly-spec`,
   and `erly-appup` (consolidated from per-crate copies that had
   drifted).
@@ -281,10 +282,10 @@ implemented or classified as out-of-domain above.
   Ord` to support that. Lexicographic ordering: variant order,
   then component-wise (atom or parts vector). Unit tests verify
   ordering stability and `BTreeMap` / `BTreeSet` membership.
-- `Pid` derives `PartialOrd + Ord` (lexicographic over node, id,
-  serial, creation) for `BTreeSet` membership in
-  `erly-code-server-model`'s `holders_of_old` set, enabling
-  deterministic iteration over holders.
+- `Pid` implements `PartialOrd + Ord` using OTP term order: serial,
+  id, node atom, then node creation. `Port` likewise follows OTP:
+  node atom, node creation, then id. This preserves deterministic
+  `BTreeSet` iteration without diverging from BEAM ordering.
 - `ModuleRef` variant construction bypasses are closed: `Elixir` and `Gleam`
   variants wrap their parts in `ModuleParts`, a public struct with a private
   constructor, so direct variant construction from outside the crate is
@@ -402,6 +403,11 @@ implemented or classified as out-of-domain above.
     asserted in `tests/elixir_module_oracle.rs`. Regenerate
     deliberately when the Elixir version in `mise.toml` changes;
     the file diff is the audit trail.
+  - `tests/fixtures/identity_order_oracle.toml` captures OTP PID
+    and port comparisons whose fields conflict under ordinary Rust
+    struct ordering. `cargo xtask gen-identity-order-oracle`
+    constructs external identity terms from ETF bytes under the
+    pinned OTP and records their standard-order results.
   - Gleam module-name encoding is currently anchored by the
     realfixture test against the committed Gleam BEAM
     (`cross_lang_calls_gleam.beam`); Gleam's encoding rule (parts

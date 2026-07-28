@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::{Atom, ModuleRef};
+use crate::{Atom, ModuleRef, write_atom_name};
 
 /// A reference to a function in a module: `M:F/A`.
 ///
@@ -56,17 +56,25 @@ impl FunctionRef {
 impl fmt::Display for FunctionRef {
     /// Display as `module:name/arity` (canonical OTP MFA form).
     ///
-    /// For `ModuleRef::Erlang(Atom("lists"))`, [`Atom`] prints `lists` --
-    /// no quoting unless the atom needs it. For Elixir / Gleam variants,
-    /// the BEAM-canonical atom form is used (`Elixir.Foo.Bar`, `mod@sub`).
+    /// Module and function atoms use Erlang source-form quoting when needed.
+    /// Elixir / Gleam variants use their BEAM-canonical atom forms
+    /// (`'Elixir.Foo.Bar'`, `mod@sub`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.module {
-            ModuleRef::Erlang(atom) => write!(f, "{}:{}/{}", atom, self.name, self.arity),
+        let module = match &self.module {
+            ModuleRef::Erlang(atom) => atom.clone(),
             ModuleRef::Elixir(_) | ModuleRef::Gleam(_) => match self.module.to_atom() {
-                Ok(atom) => write!(f, "{}:{}/{}", atom, self.name, self.arity),
-                Err(_) => write!(f, "?:{}/{}", self.name, self.arity),
+                Ok(atom) => atom,
+                Err(_) => {
+                    f.write_str("?:")?;
+                    write_atom_name(f, self.name.as_str())?;
+                    return write!(f, "/{}", self.arity);
+                }
             },
-        }
+        };
+        write_atom_name(f, module.as_str())?;
+        f.write_str(":")?;
+        write_atom_name(f, self.name.as_str())?;
+        write!(f, "/{}", self.arity)
     }
 }
 
@@ -145,13 +153,19 @@ mod tests {
     #[test]
     fn display_uses_canonical_beam_atom_for_elixir() {
         let f = fr(ModuleRef::elixir(&["Foo", "Bar"]), "baz", 0);
-        assert_eq!(f.to_string(), "Elixir.Foo.Bar:baz/0");
+        assert_eq!(f.to_string(), "'Elixir.Foo.Bar':baz/0");
     }
 
     #[test]
     fn display_uses_canonical_beam_atom_for_gleam() {
         let f = fr(ModuleRef::gleam(&["mod", "sub"]), "init", 1);
         assert_eq!(f.to_string(), "mod@sub:init/1");
+    }
+
+    #[test]
+    fn display_quotes_erlang_module_and_function_atoms() {
+        let f = fr(erlang("my module"), "case", 1);
+        assert_eq!(f.to_string(), "'my module':'case'/1");
     }
 
     #[test]

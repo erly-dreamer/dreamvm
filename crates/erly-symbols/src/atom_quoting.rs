@@ -115,9 +115,9 @@ pub fn is_reserved_word(s: &str) -> bool {
 
 /// Append `name` to `out` in source-level Erlang form: bare if safe per
 /// [`is_bare_atom_name`], otherwise single-quoted with the standard
-/// escape sequences (`\\`, `\'`, `\n`, `\r`, `\t`, plus OTP-compatible
-/// 3-digit octal `\NNN` for other control characters below 0x20 and the
-/// DEL / C1 range 0x7F..=0x9F).
+/// escape sequences (`\\`, `\'`, `\n`, `\r`, `\t`, `\v`, `\b`, `\f`,
+/// `\e`, `\d`, plus OTP-compatible 3-digit octal `\NNN` for other control
+/// characters below 0x20 and the C1 range 0x80..=0x9F).
 ///
 /// The octal form matches OTP's `io_lib:write_atom` output
 /// (`io_lib.erl:1118-1124`), so erly-emitted atoms round-trip through
@@ -153,6 +153,11 @@ pub fn write_atom_name<W: std::fmt::Write>(out: &mut W, name: &str) -> std::fmt:
             '\n' => out.write_str("\\n")?,
             '\r' => out.write_str("\\r")?,
             '\t' => out.write_str("\\t")?,
+            '\u{000b}' => out.write_str("\\v")?,
+            '\u{0008}' => out.write_str("\\b")?,
+            '\u{000c}' => out.write_str("\\f")?,
+            '\u{001b}' => out.write_str("\\e")?,
+            '\u{007f}' => out.write_str("\\d")?,
             c if (c as u32) < 0x20 || ((c as u32) >= 0x7F && (c as u32) < 0xA0) => {
                 write!(out, "\\{:03o}", c as u32)?;
             }
@@ -168,9 +173,10 @@ pub fn write_atom_name<W: std::fmt::Write>(out: &mut W, name: &str) -> std::fmt:
 ///
 /// Handles both bare and single-quoted forms. The escape sequences
 /// recognised inside quotes are:
-/// - `\\`, `\'`, `\n`, `\r`, `\t`
+/// - `\\`, `\'`, `\n`, `\r`, `\t`, `\v`, `\b`, `\f`, `\e`, `\s`, `\d`
 /// - `\NNN` -- 3-digit octal (OTP-standard, as emitted by [`push_atom_name`])
-/// - `\x{HH}` -- hex escape (back-compat with erly's prior emitter)
+/// - `\xHH` and `\x{HH...}` -- hexadecimal escapes
+/// - `\^X` -- control-character escape
 ///
 /// Returns `None` if `input` is empty or does not start with a valid atom.
 pub fn parse_atom_name(input: &str) -> Option<(String, &str)> {
@@ -229,26 +235,55 @@ fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
                     'n' => result.push('\n'),
                     'r' => result.push('\r'),
                     't' => result.push('\t'),
+                    'v' => result.push('\u{000b}'),
+                    'b' => result.push('\u{0008}'),
+                    'f' => result.push('\u{000c}'),
+                    'e' => result.push('\u{001b}'),
+                    's' => result.push(' '),
+                    'd' => result.push('\u{007f}'),
                     'x' => {
-                        // Hex escape: \x{HH...} (back-compat with prior erly emitter).
-                        let (_, open) = chars.next()?;
-                        if open != '{' {
-                            return None;
-                        }
-                        let mut hex = String::new();
-                        loop {
-                            let (_, hc) = chars.next()?;
-                            if hc == '}' {
-                                break;
+                        let (_, first) = chars.next()?;
+                        if first == '{' {
+                            // Braced hex escape: \x{HH...}.
+                            let mut hex = String::new();
+                            loop {
+                                let (_, hc) = chars.next()?;
+                                if hc == '}' {
+                                    break;
+                                }
+                                if !hc.is_ascii_hexdigit() {
+                                    return None;
+                                }
+                                hex.push(hc);
                             }
-                            if !hc.is_ascii_hexdigit() {
+                            if hex.is_empty() {
                                 return None;
                             }
-                            hex.push(hc);
+                            let codepoint = u32::from_str_radix(&hex, 16).ok()?;
+                            let ch = char::from_u32(codepoint)?;
+                            result.push(ch);
+                        } else {
+                            // Unbraced hex escape: exactly two hex digits.
+                            if !first.is_ascii_hexdigit() {
+                                return None;
+                            }
+                            let (_, second) = chars.next()?;
+                            if !second.is_ascii_hexdigit() {
+                                return None;
+                            }
+                            let codepoint =
+                                first.to_digit(16)?.checked_mul(16)? + second.to_digit(16)?;
+                            result.push(char::from_u32(codepoint)?);
                         }
-                        let codepoint = u32::from_str_radix(&hex, 16).ok()?;
-                        let ch = char::from_u32(codepoint)?;
-                        result.push(ch);
+                    }
+                    '^' => {
+                        let (_, control) = chars.next()?;
+                        let codepoint = match control {
+                            '?' => 0x7f,
+                            '@'..='_' | 'a'..='z' => (control as u32) & 0x1f,
+                            _ => return None,
+                        };
+                        result.push(char::from_u32(codepoint)?);
                     }
                     '0'..='7' => {
                         // Octal escape: \NNN (OTP-standard, up to 3 octal digits).
@@ -405,12 +440,10 @@ mod tests {
     }
 
     #[test]
-    fn push_atom_name_escapes_del() {
-        // OTP's io_lib:write_atom escapes DEL (0x7F) as octal \177
-        // (io_lib.erl:1118-1124). erly matches OTP's output.
+    fn push_atom_name_uses_otp_named_control_escapes() {
         let mut s = String::new();
-        push_atom_name(&mut s, "a\x7fb");
-        assert_eq!(s, "'a\\177b'");
+        push_atom_name(&mut s, "a\u{000b}b\u{0008}c\u{000c}d\u{001b}e\u{007f}f");
+        assert_eq!(s, "'a\\vb\\bc\\fd\\ee\\df'");
     }
 
     #[test]
@@ -424,27 +457,47 @@ mod tests {
 
     #[test]
     fn del_roundtrips_through_push_and_parse() {
-        // Exercises the octal emitter and octal parser together: DEL (0x7F)
+        // Exercises the named emitter and parser together: DEL (0x7F)
         // must survive a push_atom_name -> parse_atom_name round-trip.
-        // Without the parser octal arm the parse would return wrong chars.
         let name = "a\x7fb";
         let mut s = String::new();
         push_atom_name(&mut s, name);
-        // Emitted form must use OTP-standard octal.
-        assert_eq!(s, "'a\\177b'");
+        assert_eq!(s, "'a\\db'");
         let (parsed, rest) = parse_atom_name(&s).expect("parses");
         assert_eq!(rest, "");
         assert_eq!(parsed, name);
     }
 
     #[test]
-    fn parser_accepts_legacy_hex_escape_form() {
-        // Back-compat: \x{HH} was the prior erly emitter form. The parser
-        // must still accept it so committed fixtures and external callers
-        // using the old form round-trip cleanly.
+    fn parser_accepts_braced_hex_escape_form() {
         let (parsed, rest) = parse_atom_name("'a\\x{1}b'").expect("parses hex escape");
         assert_eq!(rest, "");
         assert_eq!(parsed, "a\x01b");
+    }
+
+    #[test]
+    fn parser_accepts_two_digit_hex_escape_form() {
+        let (parsed, rest) = parse_atom_name("'a\\x1fb'").expect("parses hex escape");
+        assert_eq!(rest, "");
+        assert_eq!(parsed, "a\x1fb");
+    }
+
+    #[test]
+    fn parser_accepts_named_and_caret_control_escapes() {
+        let (parsed, rest) =
+            parse_atom_name("'\\b\\d\\e\\f\\v\\s\\^@\\^?\\^z'").expect("parses controls");
+        assert_eq!(rest, "");
+        assert_eq!(
+            parsed,
+            "\u{0008}\u{007f}\u{001b}\u{000c}\u{000b} \0\u{007f}\u{001a}"
+        );
+    }
+
+    #[test]
+    fn parser_rejects_malformed_hex_and_caret_escapes() {
+        assert!(parse_atom_name("'\\x1'").is_none());
+        assert!(parse_atom_name("'\\x{}'").is_none());
+        assert!(parse_atom_name("'\\^!'").is_none());
     }
 
     #[test]

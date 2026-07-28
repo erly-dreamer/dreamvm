@@ -1,0 +1,60 @@
+# identity_order_oracle.toml -- committed differential oracle for
+# erly_symbols PID and port ordering.
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-identity-order-oracle
+#
+# OTP release: 29
+# Probe:       crates/xtask/oracles/identity-order/probe.erl
+#
+# `left` and `right` carry node,id,serial,creation for pids and
+# node,id,creation for ports.
+
+[[entry]]
+description = "pid serial precedes all other fields"
+kind = "pid"
+left = "zzz@host,4294967295,0,4294967295"
+right = "aaa@host,0,1,0"
+ordering = "lt"
+
+[[entry]]
+description = "pid id follows serial"
+kind = "pid"
+left = "zzz@host,1,0,4294967295"
+right = "aaa@host,2,0,0"
+ordering = "lt"
+
+[[entry]]
+description = "pid node follows serial and id"
+kind = "pid"
+left = "aaa@host,1,0,4294967295"
+right = "bbb@host,1,0,0"
+ordering = "lt"
+
+[[entry]]
+description = "pid creation follows node"
+kind = "pid"
+left = "same@host,1,0,1"
+right = "same@host,1,0,2"
+ordering = "lt"
+
+[[entry]]
+description = "port node precedes creation and id"
+kind = "port"
+left = "aaa@host,18446744073709551615,4294967295"
+right = "bbb@host,0,0"
+ordering = "lt"
+
+[[entry]]
+description = "port creation precedes id"
+kind = "port"
+left = "same@host,18446744073709551615,1"
+right = "same@host,0,2"
+ordering = "lt"
+
+[[entry]]
+description = "port id follows node creation"
+kind = "port"
+left = "same@host,1,1"
+right = "same@host,2,1"
+ordering = "lt"

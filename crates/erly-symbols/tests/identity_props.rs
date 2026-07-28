@@ -63,34 +63,33 @@ proptest! {
     }
 }
 
-// Pid ordering is lexicographic over (node, id, serial, creation).
-// Verify that the derived Ord is stable and consistent with field comparison.
+// OTP compares pid serial, id, then the node's atom and creation.
 #[test]
-fn pid_ord_by_node_first() {
-    let a = Pid::new(Atom::known("aaa@host"), 1, 0, 1);
-    let b = Pid::new(Atom::known("bbb@host"), 0, 0, 1);
-    assert!(a < b, "node atom dominates ordering");
+fn pid_ord_by_serial_first() {
+    let a = Pid::new(Atom::known("zzz@host"), u32::MAX, 0, u32::MAX);
+    let b = Pid::new(Atom::known("aaa@host"), 0, 1, 0);
+    assert!(a < b, "serial dominates ordering");
 }
 
 #[test]
-fn pid_ord_by_id_second() {
-    let a = Pid::new(Atom::known("same@host"), 1, 0, 1);
-    let b = Pid::new(Atom::known("same@host"), 2, 0, 1);
-    assert!(a < b, "id is second ordering key");
+fn pid_ord_by_id_after_serial() {
+    let a = Pid::new(Atom::known("zzz@host"), 1, 0, u32::MAX);
+    let b = Pid::new(Atom::known("aaa@host"), 2, 0, 0);
+    assert!(a < b, "id is the second ordering key");
 }
 
 #[test]
-fn pid_ord_by_serial_third() {
-    let a = Pid::new(Atom::known("same@host"), 1, 0, 1);
-    let b = Pid::new(Atom::known("same@host"), 1, 1, 1);
-    assert!(a < b, "serial is third ordering key");
+fn pid_ord_by_node_after_serial_and_id() {
+    let a = Pid::new(Atom::known("aaa@host"), 1, 0, u32::MAX);
+    let b = Pid::new(Atom::known("bbb@host"), 1, 0, 0);
+    assert!(a < b, "node atom is the third ordering key");
 }
 
 #[test]
-fn pid_ord_by_creation_fourth() {
+fn pid_ord_by_creation_last() {
     let a = Pid::new(Atom::known("same@host"), 1, 0, 1);
     let b = Pid::new(Atom::known("same@host"), 1, 0, 2);
-    assert!(a < b, "creation is fourth ordering key");
+    assert!(a < b, "node creation is the final ordering key");
 }
 
 #[test]
@@ -227,15 +226,14 @@ proptest! {
     }
 }
 
-/// Port must implement `Ord` so it can be used as a `BTreeMap` key or
-/// `BTreeSet` member -- the same pattern `Pid` already supports.
+/// OTP compares a port's node atom and creation before its id.
 #[test]
-fn port_is_ord() {
-    let a = Port::new(Atom::known("a@host"), 1, 0);
-    let b = Port::new(Atom::known("a@host"), 2, 0);
+fn port_order_matches_otp_node_then_id_order() {
+    let a = Port::new(Atom::known("a@host"), u64::MAX, 1);
+    let b = Port::new(Atom::known("a@host"), 0, 2);
     let c = Port::new(Atom::known("b@host"), 0, 0);
-    assert!(a < b);
-    assert!(b < c);
+    assert!(a < b, "node creation precedes id");
+    assert!(b < c, "node atom precedes creation and id");
     let mut set = std::collections::BTreeSet::new();
     set.insert(c.clone());
     set.insert(a.clone());
@@ -602,7 +600,7 @@ fn ref_all_zero_padded_keeps_length() {
 
 proptest! {
     #[test]
-    fn ref_display_fromstr_roundtrip(
+fn ref_display_fromstr_roundtrip(
         creation in arb_creation(),
         ids in proptest::collection::vec(any::<u32>(), 1..=REF_MAX_IDS),
     ) {
@@ -617,6 +615,17 @@ proptest! {
         prop_assert_eq!(parsed.node(), &node);
         prop_assert_eq!(parsed.ids(), ids.as_slice());
     }
+}
+
+#[test]
+fn ref_display_fromstr_roundtrip_with_dotted_node() {
+    let node = Atom::known("node@127.0.0.1");
+    let reference = Ref::new(node.clone(), 7, &[42, 100]).expect("valid");
+    let displayed = reference.to_string();
+    assert_eq!(displayed, "#Ref<'node@127.0.0.1'.42.100>");
+    let parsed: Ref = displayed.parse().expect("quoted node parses");
+    assert_eq!(parsed.node(), &node);
+    assert_eq!(parsed.ids(), &[42, 100]);
 }
 
 // ---------------------------------------------------------------------------

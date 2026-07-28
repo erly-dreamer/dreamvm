@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use crate::ConstructionError;
-use crate::{Atom, AtomError};
+use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
 
 /// Maximum number of `id` words a [`Ref`] can carry.
 ///
@@ -225,7 +225,8 @@ impl fmt::Debug for Ref {
 impl fmt::Display for Ref {
     /// Display as `#Ref<node.id0.id1...>` -- analogous to the Erlang shell format.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#Ref<{}", self.node)?;
+        f.write_str("#Ref<")?;
+        write_atom_name(f, self.node.as_str())?;
         for word in self.ids() {
             write!(f, ".{word}")?;
         }
@@ -277,10 +278,9 @@ impl std::error::Error for RefParseError {
 /// The `creation` field is not preserved in the display form; the parsed
 /// [`Ref`] carries `creation = 0`.
 ///
-/// The id words are parsed from right to left: starting from the rightmost
-/// dot-separated segment, consecutive numeric segments (parseable as `u32`)
-/// are collected as ids. The first non-numeric segment (and everything to its
-/// left) is treated as the node atom string.
+/// The node is parsed as an Erlang source-form atom. Quoting therefore makes
+/// dotted node names unambiguous: `#Ref<'node@127.0.0.1'.42>` preserves the
+/// complete node atom rather than treating address octets as id words.
 impl FromStr for Ref {
     type Err = RefParseError;
 
@@ -295,45 +295,15 @@ impl FromStr for Ref {
             return Err(RefParseError::Format);
         }
 
-        // Split from the right into dot-segments. Collect trailing numeric
-        // segments as id words; stop at the first non-numeric segment (which
-        // is the rightmost part of the node atom).
-        let parts: Vec<&str> = inner.split('.').collect();
-        if parts.len() < 2 {
-            // Need at least node + one id segment.
-            return Err(RefParseError::Format);
-        }
-
-        // Identify the split point: work from the right, collecting numeric parts.
-        let mut ids: Vec<u32> = Vec::new();
-        let mut split = parts.len();
-        for i in (0..parts.len()).rev() {
-            let part = parts[i];
-            if ids.len() >= REF_MAX_IDS {
-                // Have the maximum number of ids; stop regardless.
-                break;
-            }
-            match part.parse::<u32>() {
-                Ok(v) => {
-                    ids.push(v);
-                    split = i;
-                }
-                Err(_) => break,
-            }
-        }
-
-        if ids.is_empty() {
-            return Err(RefParseError::Format);
-        }
-
-        // Remaining left parts form the node atom string.
-        let node_str = parts[..split].join(".");
-        if node_str.is_empty() {
-            return Err(RefParseError::Format);
-        }
-
-        // ids were collected right-to-left; reverse to restore original order.
-        ids.reverse();
+        let (node_str, remainder) = parse_atom_name(inner).ok_or(RefParseError::Format)?;
+        let ids_str = remainder
+            .strip_prefix('.')
+            .filter(|ids| !ids.is_empty())
+            .ok_or(RefParseError::Format)?;
+        let ids = ids_str
+            .split('.')
+            .map(|word| word.parse::<u32>().map_err(RefParseError::InvalidId))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let node: Atom = node_str.parse().map_err(RefParseError::InvalidNode)?;
         Ref::new(node, 0, &ids).map_err(RefParseError::InvalidLen)

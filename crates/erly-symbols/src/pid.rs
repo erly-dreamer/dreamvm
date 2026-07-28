@@ -1,5 +1,6 @@
 //! Erlang process identifier.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
@@ -23,8 +24,11 @@ use crate::Atom;
 ///   non-distributed nodes; rejecting it would recast a valid
 ///   wire-format value as corruption. Callers that care about
 ///   the distinction can inspect `pid.creation() == 0`.
+///
+/// Ordering matches OTP term order: serial, id, node atom, then
+/// node creation.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Pid {
     /// The originating node's atom.
     node: Atom,
@@ -34,6 +38,22 @@ pub struct Pid {
     serial: u32,
     /// 32-bit big-endian unsigned creation. Zero is valid.
     creation: u32,
+}
+
+impl PartialOrd for Pid {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Pid {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.serial
+            .cmp(&other.serial)
+            .then_with(|| self.id.cmp(&other.id))
+            .then_with(|| self.node.cmp(&other.node))
+            .then_with(|| self.creation.cmp(&other.creation))
+    }
 }
 
 impl Pid {

@@ -1,5 +1,6 @@
 //! Erlang port identifier.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
@@ -16,8 +17,11 @@ use crate::Atom;
 /// - `creation` is `u32`; any value is accepted. OTP emits
 ///   `creation = 0` for local-encoding fast paths; rejecting
 ///   it would recast a valid wire-format value as corruption.
+///
+/// Ordering matches OTP term order: node atom, node creation,
+/// then port id.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Port {
     /// The originating node's atom.
     node: Atom,
@@ -25,6 +29,21 @@ pub struct Port {
     id: u64,
     /// 32-bit big-endian unsigned creation. Zero is valid.
     creation: u32,
+}
+
+impl PartialOrd for Port {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Port {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.node
+            .cmp(&other.node)
+            .then_with(|| self.creation.cmp(&other.creation))
+            .then_with(|| self.id.cmp(&other.id))
+    }
 }
 
 impl Port {
