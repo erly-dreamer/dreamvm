@@ -717,7 +717,7 @@ fn inbound_map_keeps_last_duplicate_and_leaf_bytes_are_owned() {
 }
 
 #[test]
-fn local_fun_creator_identity_is_preserved_while_its_node_is_admitted() {
+fn local_fun_creator_is_validated_then_normalized_to_the_init_pid() {
     let creator = Pid::new(atom("creator@host"), 3, 4, 5);
     let term = EtfTerm::NewFun(NewFun {
         size: 0,
@@ -736,5 +736,8 @@ fn local_fun_creator_identity_is_preserved_while_its_node_is_admitted() {
         dreamvm_term::ReprView::Fun(fun) => fun.creator.as_ref().expect("creator"),
         other => panic!("expected fun, got {other:?}"),
     };
-    assert_eq!(dream_creator, &DreamPid::external(creator));
+    assert_eq!(dream_creator.id(), 0);
+    assert_eq!(dream_creator.serial(), 0);
+    assert_eq!(dream_creator.node_atom(), creator.node().clone());
+    assert_eq!(dream_creator.creation(), creator.creation());
 }

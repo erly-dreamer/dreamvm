@@ -428,16 +428,18 @@ pub struct FunClosure {
     /// Drives `fun_info/2` `type`, Display, and term ordering / `=:=`. See
     /// [`FunKind`]. OTP source: the `is_external_fun` header-word macro.
     pub kind: FunKind,
-    /// Pid of the process that created this closure.
+    /// VM identity used to emit the init pid in `NEW_FUN_EXT`.
     ///
-    /// OTP's NEW_FUN_EXT (local funs) carries the creating process's pid,
-    /// stamped at `make_fun` runtime, not compile time. DREAM populates it in
-    /// the `make_fun3` interpreter arm from the running process's pid. It is
-    /// `None` for funs that have not (yet) been created by a running process:
-    /// compile-time `Export` literals (external funs, EXPORT_EXT, which carry
-    /// no creator) and funs built by `erlang:make_fun/3`. ETF NEW_FUN_EXT
-    /// encoding requires this pid, so a `None` creator means the fun cannot be
-    /// encoded without synthesising one.
+    /// OTP does not retain the process that formed a local closure. Its
+    /// encoder writes the VM-local init pid and its decoder validates, then
+    /// discards, the wire creator. DREAM keeps this provenance-bearing init
+    /// identity so ordinary ETF, `LOCAL_EXT`, and distribution can project the
+    /// right node incarnation without an ambient VM lookup. Encoders normalize
+    /// the numeric fields to `(0, 0)`.
+    ///
+    /// `None` is used by external `fun M:F/A` values and by incomplete
+    /// hand-constructed local closures. A local fun without this VM identity
+    /// cannot be ETF-encoded.
     pub creator: Option<Pid>,
 }
 

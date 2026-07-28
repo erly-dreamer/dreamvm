@@ -30,13 +30,13 @@ It also loses the source VM when two DREAM VMs in one host process mint the
 same visible fields, duplicates recursive whole-term walks, and leaves
 different entry points with different coverage. The distribution walker covers
 pid, port, and reference values recursively, while the BIF-side ordinary ETF
-rewrite has historically covered only part of that set. Fun creators and
-nested identities make a value-pattern fix particularly fragile.
+rewrite has historically covered only part of that set. Fun init-pid anchors
+and nested identities make a value-pattern fix particularly fragile.
 
 This is not only a `LOCAL_EXT` problem. Ordinary ETF, distribution, local term
-minting, retained Rustler `LocalPid` values, magic references, fun creators,
-and cross-VM delivery all need to know whether node identity is implicit in the
-source VM or already explicit in the canonical value.
+minting, retained Rustler `LocalPid` values, magic references, fun init-pid
+anchors, and cross-VM delivery all need to know whether node identity is
+implicit in the source VM or already explicit in the canonical value.
 
 ### OTP evidence
 
@@ -170,9 +170,9 @@ routing authority. Before binding
 `Distributed { node, creation }`, it applies OTP's rule: raise requested
 creations below `4` to `4`, then increment until no live External identity and
 no other live domain retains that exact `(node, creation)`. Pids, ports,
-references, fun creators, and live distribution peer/node entries all hold the
-same external-node lease. Releasing one value cannot free the pair while
-another carrier still refers to it. Activation publishes the chosen
+references, source-erased fun init-pid anchors, and live distribution peer/node
+entries all hold the same external-node lease. Releasing one value cannot free
+the pair while another carrier still refers to it. Activation publishes the chosen
 collision-free state atomically with the lease; it never exposes the requested
 colliding creation transiently.
 
@@ -180,9 +180,9 @@ The lifecycle and collision registry cover active and Terminal VM domains,
 established distribution connections, and every Internal/External identity
 carrier. Each `PeerConnection` retains one lease for its peer's exact pair,
 whether it is standalone or stored by a client, server, or node pool. Pids,
-ports, references, and fun creators retain the same lease through their
-private wrappers, so a pair cannot be reused while any carrier still makes it
-observable.
+ports, references, and source-erased fun init-pid anchors retain the same lease
+through their private wrappers, so a pair cannot be reused while any carrier
+still makes it observable.
 
 A new domain begins in the non-distributed state and projects
 `nonode@nohost`/creation `0`. The VM-wide distribution lifecycle may move it to
@@ -227,7 +227,7 @@ Local minting constructs `Internal` values directly. This includes:
 - `make_ref`, monitor, timer, alias, socket/request, and other VM reference
   sources;
 - magic/resource references; and
-- creator pids stored in local fun values.
+- the init-pid provenance anchor stored in local fun values.
 
 The allocators in `VmIdentityDomain` preserve OTP's numeric representation:
 counter bits 0 through 17 occupy reference word zero, bits 18 through 31
@@ -240,12 +240,16 @@ no owning VM and therefore construct `External` values unless the caller
 supplies an explicit VM-bound classifier.
 
 The raw `dreamvm-etf` decode APIs remain deterministic and context-free. They
-decode pid, port, reference, and fun-creator identities as `External`. VM-bound
-decode entry points add an identity-classification policy beside their existing
-atom/export policies. They convert an exact current `(node name, creation)` to
-`Internal`; a foreign node or stale creation remains `External`. If an
-exact-current value exceeds OTP's internal numeric limits, decoding fails as
-malformed rather than silently retaining it as external.
+decode pid, port, and reference identities as `External`. For a
+`NEW_FUN_EXT` creator they first validate the pid, then discard its numeric
+identity as OTP does, retaining only an External node-incarnation anchor with
+init numbers `(0, 0)`. VM-bound decode entry points add an
+identity-classification policy beside their existing atom/export policies.
+They convert an exact current `(node name, creation)` to `Internal`; a foreign
+node or stale creation remains `External`. A decoded local fun then retains the
+receiving VM's Internal init-pid anchor regardless of the valid wire creator.
+If an exact-current identity exceeds OTP's internal numeric limits, decoding
+fails as malformed rather than silently retaining it as external.
 
 The same policy applies to both the direct codec and the generic
 `erly_etf::Term` conversion path. `LOCAL_EXT` may build on it later, but
@@ -397,7 +401,8 @@ Implementation evidence must include:
 - deep-term tests proving encoding and distribution do not regain a recursive
   normalization walk; and
 - repeated live external-node collision tests across pid, port, reference,
-  fun-creator, peer/node entry, last-carrier drop, and terminal-domain leases;
+  source-erased fun anchors, peer/node entry, last-carrier drop, and
+  terminal-domain leases;
 - known-source two-VM routing tests where equal visible node/creation fields
   must remain External, plus teardown tests over every terminal-domain
   operation; and
@@ -415,8 +420,9 @@ The implementation is ordered so no boundary guesses provenance during the
 transition:
 
 1. Add differential fixtures for internal/external pid, port, reference, and
-   fun-creator values, including exact-current, stale-creation, foreign-node,
-   oversized exact-current, and two-VM cases. First pin distribution-lifecycle
+   `NEW_FUN_EXT` creator validation and erasure, including exact-current,
+   stale-creation, foreign-node, oversized exact-current, and two-VM cases.
+   First pin distribution-lifecycle
    effects on flat maps, ETS `ordered_set`, registries, and Mnesia; those probes
    precede any implementation-policy choice and are not rewritten to make OTP
    appear cleaner.
@@ -431,8 +437,8 @@ transition:
    representation-independent Eq/Ord/Hash; migrate every `new`, `inner`, and
    conversion caller; delete the ambiguous old constructors and do not add a
    deprecated alias or fallback heuristic.
-4. Move every local pid, port, reference, magic-reference, and fun-creator
-   minting site to explicit Internal construction.
+4. Move every local pid, port, reference, magic-reference, and fun init-pid
+   anchor minting site to explicit Internal construction.
 5. Add VM-context classification to direct and generic ETF decode; keep raw
    codec APIs External. Route `binary_to_term`, Rustler initialization/normal
    Envs, and distribution ingress through the owning VM policy. Restrict

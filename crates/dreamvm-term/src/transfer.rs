@@ -105,6 +105,12 @@ impl TransferContext<'_> {
         Ok(pid.into_externalized_with(lease))
     }
 
+    fn new_fun_creator(&self) -> Result<Pid, TermTransferError> {
+        self.destination
+            .mint_pid(0, 0)
+            .map_err(|_| TermTransferError::DestinationTerminal)
+    }
+
     fn needs_transfer(
         &mut self,
         source: Option<&VmIdentityDomain>,
@@ -174,7 +180,7 @@ impl TransferContext<'_> {
                 }
                 ReprView::Fun(closure) => {
                     if let Some(creator) = closure.creator.as_ref() {
-                        changed |= self.needs_transfer(creator.internal_domain())?;
+                        changed |= creator.local_parts(self.destination) != Some((0, 0));
                     }
                     work.extend(&closure.env);
                 }
@@ -192,8 +198,10 @@ impl TransferContext<'_> {
 ///
 /// Same-VM Internal identities and all External identities retain their
 /// provenance. Every foreign Internal identity is projected once per source
-/// domain through one atomic wire+lease snapshot and rebuilt as External. The
-/// explicit worklist covers every compound position without Rust recursion.
+/// domain through one atomic wire+lease snapshot and rebuilt as External. A
+/// local fun is the exception: OTP discards its wire creator, so destination
+/// admission replaces that field with the destination VM's init-pid anchor.
+/// The explicit worklist covers every compound position without Rust recursion.
 ///
 /// A borrowed preflight avoids rebuilding an unchanged value and returns the
 /// owned input root verbatim. When conversion is needed, one consuming
@@ -280,8 +288,8 @@ fn transfer_term_to_vm(
                     ReprOwned::Fun(mut closure) => {
                         let env = std::mem::take(&mut closure.env);
                         let env_len = env.len();
-                        if let Some(creator) = closure.creator.take() {
-                            closure.creator = Some(context.pid(creator)?);
+                        if closure.creator.is_some() {
+                            closure.creator = Some(context.new_fun_creator()?);
                         }
                         work.push(Work::FinishFun { closure, env_len });
                         work.extend(env.into_iter().rev().map(Work::Visit));
@@ -454,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn transfer_externalizes_every_compound_identity_position() {
+    fn transfer_externalizes_values_and_rebinds_the_fun_init_anchor() {
         let source = VmIdentityDomain::new();
         let _source_owner = VmIdentityRuntimeOwner::new(source.clone());
         activate(&source, "source@transfer.test", 77);
@@ -538,10 +546,11 @@ mod tests {
         let ReprView::Fun(fun) = fields[3].view() else {
             panic!("fun");
         };
-        assert!(
+        assert_eq!(
             fun.creator
                 .as_ref()
-                .is_some_and(|creator| creator.local_parts(&source).is_none())
+                .and_then(|creator| creator.local_parts(&destination)),
+            Some((0, 0))
         );
         assert_external(&fun.env[0], &source);
         let ReprView::NativeRecord(record) = fields[4].view() else {

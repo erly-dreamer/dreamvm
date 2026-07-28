@@ -138,6 +138,22 @@ impl Pid {
         })
     }
 
+    /// Return this identity space's init-process pid.
+    ///
+    /// OTP uses the VM-local init pid, not the process that formed a closure,
+    /// in `NEW_FUN_EXT` and `fun_info(Fun, pid)`. This projection preserves the
+    /// internal VM domain or external node-incarnation lease while replacing
+    /// the numeric fields with the reserved init pair `(0, 0)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn init_process(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            id: 0,
+            serial: 0,
+        }
+    }
+
     pub(crate) fn internal_domain(&self) -> Option<&VmIdentityDomain> {
         self.origin.internal_domain()
     }

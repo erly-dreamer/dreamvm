@@ -186,11 +186,13 @@ The identity transport regression uses the real shared distribution codec in
 both of its negotiated wire forms: cache-disabled pass-through and a warmed
 distribution-header atom cache. It carries current, stale, and foreign pid,
 port, and reference values through tuples, improper lists, map keys and
-values, closure creators and environments, native records, and deep
-containers. The same matrix also crosses the direct plain and compressed ETF
-decoder. Separate rows prove that known-source cross-VM transfer externalizes
-before encoding, and that stop, same-name restart, collision leases, and final
-VM teardown do not let an old incarnation regain local authority.
+values, closure init-pid anchors and environments, native records, and deep
+containers. A closure's wire creator numbers are always `(0, 0)`, following
+OTP; only its VM provenance participates in this transport matrix. The same
+matrix also crosses the direct plain and compressed ETF decoder. Separate rows
+prove that known-source cross-VM transfer externalizes before encoding, and
+that stop, same-name restart, collision leases, and final VM teardown do not
+let an old incarnation regain local authority.
 
 ### Flow control and accounting
 

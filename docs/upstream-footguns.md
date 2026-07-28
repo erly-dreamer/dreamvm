@@ -83,11 +83,11 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   increments past every referenced external `(node, creation)`. That prevents
   activation from changing equality as well as order. DREAM must hold the same
   live external-node lease across retained pid, port, and reference carriers as
-  well as live distribution peer/node entries. DREAM's current `FunClosure`
-  retains a creator pid, so its eventual provenance representation must not
-  release a lease prematurely. Do not infer that retention from OTP's
-  `NEW_FUN_EXT` decoder, however: as described below, OTP validates and discards
-  that wire field.
+  well as live distribution peer/node entries. DREAM's `FunClosure` retains a
+  normalized init-pid provenance anchor, so that anchor must not release a
+  lease prematurely. Do not infer the retained numbers from OTP's
+  `NEW_FUN_EXT` decoder: as described below, OTP validates and discards that
+  wire field.
 - **Mitigation and proof:**
   `dream_identity_order_lifecycle_diff` runs one compiled escript against the
   pinned runtime with a private EPMD and projects runtime identities and
@@ -142,11 +142,12 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `badarg`, because `dec_pid` applies internal pid bounds before the field is
   discarded.
 - **DREAM behavior:** ADR 0040's Internal/External pid, port, and reference
-  wrappers and exact-current classification are implemented. Compatibility
-  logic does not claim OTP makes the NEW_FUN_EXT field part of fun equality,
-  ordering, hashing, or retained node-table lifetime. Encoder and `fun_info`
-  parity still need review when the retained `FunClosure::creator`
-  representation changes.
+  wrappers and exact-current classification are implemented. Local closures
+  retain only a provenance-bearing init-pid anchor. Direct and generic
+  encoders normalize its numbers to `(0, 0)`; VM-bound decoders validate the
+  supplied pid before replacing it with the receiving VM's init identity.
+  `fun_info(Fun, pid)` reports the same init pid. The discarded wire field does
+  not participate in fun equality, ordering, or hashing.
 - **Mitigation and proof:** `dream_identity_provenance_lifecycle_diff` runs a
   compiled companion escript against pinned OTP 29.0.1. Alongside pid, port,
   and reference exact-current/stale/foreign cases, it proves creator erasure and

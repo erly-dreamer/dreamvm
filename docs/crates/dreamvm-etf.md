@@ -73,10 +73,15 @@ remains live. This applies to both the direct codec and the generic
 distribution bridge. Raw, stale, or foreign decode remains an ordinary
 reference; bytes and generic trees never own the payload.
 
-Local closures require their creator pid and 16-byte `uniq`. Missing identity
-data is an error; the encoder never invents it. Counts and byte lengths that do
-not fit their ETF wire fields also return an error rather than truncating or
-panicking.
+Local closures require a VM identity anchor and 16-byte `uniq`. The encoder
+uses that anchor's node incarnation but always writes the init pid numbers
+`(0, 0)`, matching OTP rather than exposing the process that formed the
+closure. Decode recursively validates the wire creator as a pid, including
+exact-current numeric bounds, then replaces it with the receiving VM's init
+identity. A source-erased decode keeps only the wire node incarnation and the
+normalized init numbers. Missing identity data is an error; counts and byte
+lengths that do not fit their ETF wire fields also return an error rather than
+truncating or panicking.
 
 OTP accepts a non-negative integer in an `EXPORT_EXT` arity field through the
 largest small integer. It retains the value truncated to `u32` for the MFA and

@@ -652,7 +652,7 @@ impl Encoder<'_> {
                 self.write_atom(closure.module.atom());
                 self.write_integer_field(old_index);
                 self.write_integer_field(old_uniq);
-                self.write_pid(creator)?;
+                self.write_pid(&creator.init_process())?;
                 pending.push(EncodeFrame::FinishNewFun { body_start });
                 pending.push(EncodeFrame::Terms {
                     terms: &closure.env,
@@ -921,6 +921,23 @@ mod tests {
         // NEW_FUN_EXT's size counts its own four-byte size field through the
         // end of every environment child.
         assert_eq!(declared, encoded.len() - 2);
+    }
+
+    #[test]
+    fn new_fun_wire_creator_is_the_init_pid() {
+        let encoded = term_to_binary(&local_fun(Vec::new()), MinorVersion::V2).unwrap();
+        let erly_etf::Term::NewFun(ref fun) =
+            erly_etf::decode_with_prefix(&encoded).expect("decode NEW_FUN_EXT")
+        else {
+            panic!("local fun must encode as NEW_FUN_EXT");
+        };
+
+        // OTP 29 external.c enc_term writes `erts_init_process_id` here,
+        // regardless of the process that formed the closure.
+        assert_eq!(fun.pid.id(), 0);
+        assert_eq!(fun.pid.serial(), 0);
+        assert_eq!(fun.pid.node().as_str(), "nonode@nohost");
+        assert_eq!(fun.pid.creation(), 0);
     }
 
     #[test]

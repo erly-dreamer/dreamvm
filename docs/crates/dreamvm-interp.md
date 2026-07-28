@@ -141,6 +141,12 @@ close to `ProcessImpl` because they coordinate several pieces of live execution
 state. Split them only when there is a clearer ownership boundary, not merely to
 make `lib.rs` shorter.
 
+`MakeFun3` retains the current VM's init-pid provenance anchor, not the pid of
+the process executing the instruction. OTP uses `erts_init_process_id` for
+every local fun in both `NEW_FUN_EXT` and `fun_info(Fun, pid)`. The ETF layer
+normalizes the numeric fields and validates then discards an inbound wire
+creator.
+
 `AllocateHeap` and `TestHeap` are GC handoff points. Their handlers record the
 live X-register extent and ask `dreamvm-gc` whether the requested heap words fit
 before advancing. On a shortfall in a scheduler slot, the handler yields at its

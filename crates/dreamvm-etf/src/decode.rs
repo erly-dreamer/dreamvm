@@ -882,13 +882,17 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                         NewFunStage::Creator
                     }
                     NewFunStage::Creator => {
-                        creator = Some(match value.term.view() {
+                        let decoded = match value.term.view() {
                             ReprView::Pid(pid) => pid.clone(),
                             _ => {
                                 return Err(EtfError::Decode(DecodeError::NewFunPidExpected {
                                     observed_tag: value.root_tag,
                                 }));
                             }
+                        };
+                        creator = Some(match self.identity_domain {
+                            Some(domain) => domain.mint_pid(0, 0)?,
+                            None => decoded.init_process(),
                         });
                         if num_free == 0 {
                             return Ok(FrameStep::Value(DecodedValue {

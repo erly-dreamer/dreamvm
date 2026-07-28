@@ -27463,11 +27463,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             new_uniq,
             // `make_fun3` builds a local closure (NEW_FUN_EXT).
             kind: dreamvm_term::FunKind::Local,
-            // OTP stamps the creating self.process's pid into the
-            // `ErlFunThing` at make_fun time (`external.c` enc_term
-            // NEW_FUN_EXT reads it back). Capture it here so a later
-            // term_to_binary / distribution send round-trips faithfully.
-            creator: Some(self.process.pid.clone()),
+            // OTP does not retain the process that formed the closure.
+            // NEW_FUN_EXT and fun_info/2 use `erts_init_process_id` for every
+            // local fun, so preserve this VM's provenance with pid (0, 0).
+            creator: Some(self.process.pid.init_process()),
         };
         let fun_term = Term::fun(closure);
         // Route the destination write through `store_register` so a high X

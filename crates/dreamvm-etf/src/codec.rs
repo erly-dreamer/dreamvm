@@ -1355,7 +1355,7 @@ mod tests {
                 fun.creator
                     .as_ref()
                     .and_then(|pid| pid.local_parts(&domain)),
-                Some((41, 2))
+                Some((0, 0))
             );
             assert!(matches!(
                 fun.env[0].view(),

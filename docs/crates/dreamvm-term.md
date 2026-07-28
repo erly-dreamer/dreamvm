@@ -109,6 +109,17 @@ routing validates the wrapper's domain and derives a typed local key before
 any canonical projection. Wire, display, and observability boundaries project
 back to `erly_symbols`. `NodeName` is re-exported directly.
 
+A local `FunClosure` keeps an init-pid identity only as a VM provenance anchor.
+OTP does not expose or serialize the process that formed the closure:
+`NEW_FUN_EXT` always carries that VM's reserved pid `(0, 0)`, and decode
+validates then discards the supplied creator numbers. DREAM preserves the
+Internal or External identity space needed by later wire projection while
+normalizing those numbers to the init pair.
+Destination-aware cross-VM transfer likewise replaces a local fun's anchor
+with the receiving VM's init pid, matching the effect of an OTP
+`NEW_FUN_EXT` decode. Identities captured in the fun environment still follow
+the ordinary Internal-to-External transfer rule.
+
 Atoms are immediate words backed by the process-wide immutable atom registry.
 Pids, ports, and references are boxed. Their private wrappers fit the guarded
 48-byte boxed payload without a second allocation; retained Internal values

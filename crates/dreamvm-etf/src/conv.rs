@@ -133,6 +133,20 @@ impl IdentityDecode<'_> {
         }
     }
 
+    fn new_fun_creator(self, value: erly_symbols::Pid) -> Result<DreamPid, EtfError> {
+        // Validate and classify the wire child first: OTP recursively decodes
+        // the creator and therefore still rejects malformed/oversized pids.
+        let decoded = self.pid(value)?;
+        match self.domain {
+            // OTP then discards that child and associates the local fun with
+            // the receiving VM's init pid.
+            Some(domain) => Ok(domain.mint_pid(0, 0)?),
+            // A source-erased conversion has no receiving VM. Preserve only
+            // the wire identity space while erasing the discarded numbers.
+            None => Ok(decoded.init_process()),
+        }
+    }
+
     fn port(self, value: erly_symbols::Port) -> Result<DreamPort, EtfError> {
         match self.domain {
             Some(domain) => Ok(domain.classify_port(value, self.peer_lease)?),
@@ -348,7 +362,7 @@ fn etf_to_dream_with(
                     old_uniq: fun.old_uniq as u32,
                     new_uniq: Some(Box::new(fun.uniq)),
                     kind: FunKind::Local,
-                    creator: Some(identity.pid(fun.pid.clone())?),
+                    creator: Some(identity.new_fun_creator(fun.pid.clone())?),
                 }));
             }
             EtfToDreamWork::FinishNativeRecord {
@@ -475,7 +489,7 @@ fn new_fun_header(fun: &FunClosure) -> Result<DreamNewFunHeader, &'static str> {
         module: fun.module.atom().clone(),
         old_index: i32::try_from(fun.index).unwrap_or(0),
         old_uniq: fun.old_uniq as i32,
-        pid: creator.to_erly(),
+        pid: creator.init_process().to_erly(),
     })
 }
 
@@ -563,7 +577,7 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
                             module: fun.module.atom().clone(),
                             old_index: i32::try_from(fun.index).unwrap_or(0),
                             old_uniq: fun.old_uniq as i32,
-                            pid: creator.to_erly(),
+                            pid: creator.init_process().to_erly(),
                         }
                         .finish(Vec::new())
                     } else {
@@ -1187,7 +1201,7 @@ mod tests {
             fun.creator
                 .as_ref()
                 .and_then(|pid| pid.local_parts(&domain)),
-            Some((31, 4))
+            Some((0, 0))
         );
         assert!(matches!(
             fun.env[0].view(),
@@ -1576,7 +1590,7 @@ mod tests {
     }
 
     /// Local closure round-trips via NEW_FUN_EXT (tag 112) when it carries the
-    /// 16-byte MD5 `uniq` and the creator pid.
+    /// 16-byte MD5 `uniq` and a VM identity anchor for the init pid.
     ///
     /// OTP source: `erts/emulator/beam/external.c` `enc_term` / `dec_term`
     /// NEW_FUN_EXT arms.
@@ -1604,7 +1618,11 @@ mod tests {
         });
 
         let etf = dream_to_etf(&dream_in).unwrap();
-        assert!(matches!(etf, EtfTerm::NewFun(_)), "got {etf:?}");
+        let EtfTerm::NewFun(ref wire_fun) = etf else {
+            panic!("got {etf:?}");
+        };
+        assert_eq!(wire_fun.pid.id(), 0);
+        assert_eq!(wire_fun.pid.serial(), 0);
         let dream_out = etf_to_dream(&etf, &at).unwrap();
         let ReprView::Fun(c) = dream_out.view() else {
             panic!("expected Repr::Fun, got {dream_out:?}");
@@ -1615,6 +1633,8 @@ mod tests {
         assert_eq!(c.kind, FunKind::Local);
         assert_eq!(c.new_uniq.as_deref(), Some(&[0xABu8; 16]));
         assert_eq!(c.env, vec![Term::from(42i64)]);
+        assert_eq!(c.creator.as_ref().map(DreamPid::id), Some(0));
+        assert_eq!(c.creator.as_ref().map(DreamPid::serial), Some(0));
     }
 
     /// A local closure missing its MD5 `uniq` cannot be encoded: NEW_FUN_EXT
