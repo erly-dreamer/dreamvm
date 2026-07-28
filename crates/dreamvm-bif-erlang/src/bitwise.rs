@@ -166,30 +166,37 @@ fn shift(a: Term, b: Term, right_shift: bool) -> Result<Term, Exception> {
         }
     };
 
-    let effective_left = if right_shift {
-        -signed_count
-    } else {
-        signed_count
-    };
-
-    if effective_left == 0 {
+    if signed_count == 0 {
         return Ok(Term::bigint_or_int(value));
     }
-    if effective_left > 0 {
+    let shifts_left = if right_shift {
+        signed_count < 0
+    } else {
+        signed_count > 0
+    };
+    let amount = signed_count.unsigned_abs();
+
+    if shifts_left {
         // Left shift -- guard against absurd allocations.
         if value.bits() == 0 {
             return Ok(Term::from(0_i64));
         }
-        if effective_left > MAX_SHIFT_BITS {
+        if amount > MAX_SHIFT_BITS as u64 {
             return Err(Exception::system_limit_no_interner());
         }
-        Ok(Term::bigint_or_int(value << effective_left as usize))
+        Ok(Term::bigint_or_int(value << amount as usize))
     } else {
-        // Right shift -- magnitude bound only matters when shifting all
-        // bits away; `num_bigint` handles that naturally (returns 0 / -1
-        // for arithmetic shift on negatives).
-        let amount = (-effective_left) as usize;
-        Ok(Term::bigint_or_int(value >> amount))
+        // Collapse a shift that removes every value bit before converting the
+        // count to usize. In particular, `i64::MIN.unsigned_abs()` represents
+        // 2^63 without overflowing a signed negation.
+        if amount >= value.bits().saturating_add(1) {
+            return Ok(if value.sign() == num_bigint::Sign::Minus {
+                Term::from(-1_i64)
+            } else {
+                Term::from(0_i64)
+            });
+        }
+        Ok(Term::bigint_or_int(value >> amount as usize))
     }
 }
 
@@ -249,6 +256,19 @@ mod tests {
         assert_eq!(bif_bsr_inner(int(256), int(4)).unwrap(), int(16));
         // bsr of a negative integer is an arithmetic shift (sign-preserving).
         assert_eq!(bif_bsr_inner(int(-8), int(2)).unwrap(), int(-2));
+    }
+
+    #[test]
+    fn minimum_small_shift_count_matches_otp_without_overflowing() {
+        assert_eq!(bif_bsl_inner(int(1), int(i64::MIN)).unwrap(), int(0));
+        assert_eq!(bif_bsl_inner(int(-1), int(i64::MIN)).unwrap(), int(-1));
+        assert_eq!(bif_bsr_inner(int(0), int(i64::MIN)).unwrap(), int(0));
+        let err = bif_bsr_inner(int(1), int(i64::MIN)).unwrap_err();
+        assert!(
+            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "system_limit"),
+            "expected system_limit, got {:?}",
+            err.value,
+        );
     }
 
     #[test]
