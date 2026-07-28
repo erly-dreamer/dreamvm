@@ -5219,11 +5219,51 @@ mod tests {
         Arc::clone(INBOX.get_or_init(|| Arc::new(dreamvm_resources::NativeMessageInbox::new())))
     }
 
+    /// The identity-bearing registries a production VM constructs from one
+    /// [`VmIdentityDomain`](dreamvm_term::VmIdentityDomain).
+    ///
+    /// Active-delivery registration accepts only a controlling pid from its
+    /// own VM. Socket-monitor tests mint their pids through the inet monitor
+    /// registry, so installing independently-created fallback registries would
+    /// make a valid test owner foreign at the active-delivery boundary. Keep
+    /// the direct-BIF fixture faithful to `Environment::new`: both registries
+    /// share one domain, while the fixture itself remains per test thread.
+    struct TestIdentityRegistries {
+        socket_delivery: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        inet_monitor: Arc<crate::monitor::InetMonitorRegistry>,
+    }
+
+    fn install_test_identity_registries() {
+        thread_local! {
+            static REGISTRIES: TestIdentityRegistries = {
+                let identity_domain = dreamvm_term::VmIdentityDomain::new();
+                TestIdentityRegistries {
+                    socket_delivery: Arc::new(
+                        dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                            identity_domain.clone(),
+                        ),
+                    ),
+                    inet_monitor: Arc::new(crate::monitor::InetMonitorRegistry::new_in_domain(
+                        identity_domain,
+                    )),
+                }
+            };
+        }
+
+        REGISTRIES.with(|registries| {
+            dreamvm_resources::socket_delivery::set_current_registry(Arc::clone(
+                &registries.socket_delivery,
+            ));
+            crate::monitor::set_current_monitor_registry(Arc::clone(&registries.inet_monitor));
+        });
+    }
+
     fn rt() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         let rt = RT.get_or_init(|| {
             tokio::runtime::Runtime::new().expect("test tokio multi-thread runtime")
         });
+        install_test_identity_registries();
         // Install the shared inbox on the calling (test body) thread so the
         // BIF body's on-thread capture and the test's drain resolve to one
         // inbox. The accept task captures this same `Arc` before spawning, so

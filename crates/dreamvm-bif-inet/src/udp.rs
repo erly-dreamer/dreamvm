@@ -3078,9 +3078,44 @@ mod tests {
 
     use super::*;
 
+    /// Keep the identity-bearing direct-BIF fixtures aligned with production:
+    /// one VM identity domain backs both active delivery and inet monitors.
+    struct TestIdentityRegistries {
+        socket_delivery: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        inet_monitor: Arc<crate::monitor::InetMonitorRegistry>,
+    }
+
+    fn install_test_identity_registries() {
+        thread_local! {
+            static REGISTRIES: TestIdentityRegistries = {
+                let identity_domain = dreamvm_term::VmIdentityDomain::new();
+                TestIdentityRegistries {
+                    socket_delivery: Arc::new(
+                        dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                            identity_domain.clone(),
+                        ),
+                    ),
+                    inet_monitor: Arc::new(crate::monitor::InetMonitorRegistry::new_in_domain(
+                        identity_domain,
+                    )),
+                }
+            };
+        }
+
+        REGISTRIES.with(|registries| {
+            dreamvm_resources::socket_delivery::set_current_registry(Arc::clone(
+                &registries.socket_delivery,
+            ));
+            crate::monitor::set_current_monitor_registry(Arc::clone(&registries.inet_monitor));
+        });
+    }
+
     fn rt() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"))
+        let runtime =
+            RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"));
+        install_test_identity_registries();
+        runtime
     }
 
     fn int(n: i64) -> Term {
@@ -3497,8 +3532,10 @@ mod tests {
     }
 
     fn pid_at(n: u32) -> Pid {
-        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
-        Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
+        crate::monitor::current_or_standalone_monitor_registry()
+            .identity_domain()
+            .mint_pid(n, 0)
+            .expect("valid local test pid")
     }
 
     /// OTP's `udp_controlling_process/2` rejects a transfer by a process that
