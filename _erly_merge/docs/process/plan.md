@@ -91,11 +91,11 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Buffered live-trace streams.** Both blocking and Tokio live-trace
-clients now place their tracer-port TCP socket behind `BufReader`.
-The framing reader's small header and body reads are coalesced into
-buffered socket reads, while Tokio still offloads both connection and
-stream work from runtime workers. Focused client tests plus the
+**Demand-driven compressed ETF inflation.** The decoder now grows its
+inflated output buffer only as zlib produces bytes, with explicit growth
+capped at the declared-size sentinel. A tiny malformed stream can no
+longer turn a spoofed 32 MiB declaration into an immediate 32 MiB
+allocation. The full `erly-etf` suite, OTP oracles, doctests, and the
 workspace gate are green.
 
 ## Recent discoveries

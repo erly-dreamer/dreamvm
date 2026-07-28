@@ -1449,6 +1449,30 @@ fn compressed_size_exceeds_cap() {
 }
 
 #[test]
+fn compressed_size_at_cap_with_tiny_stream_is_bounded() {
+    // A maximum in-policy declaration must not be treated as an up-front
+    // allocation request. This tiny valid stream inflates to one byte and
+    // then fails the exact-size check.
+    use std::io::Write as _;
+
+    let mut compressed = Vec::new();
+    {
+        let mut enc =
+            flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+        enc.write_all(&[97]).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let mut v = vec![80];
+    v.extend_from_slice(&(32_u32 * 1024 * 1024).to_be_bytes());
+    v.extend_from_slice(&compressed);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::Truncated,
+    );
+}
+
+#[test]
 fn compressed_declared_size_larger_than_inflated() {
     // Build a valid zlib stream for a small term, but lie about the
     // uncompressed size (declare more than what inflates).

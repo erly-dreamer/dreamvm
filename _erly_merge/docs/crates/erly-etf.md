@@ -109,11 +109,13 @@ covering the OTP-29 tag set we need:
   byte; nested wrappers and the no-version decode entry points reject
   it. Decoder inflates through a `declared_size + 1` read bound before
   checking the exact declared size, so a false small declaration cannot
-  drive unbounded output growth. Erly caps the declared payload at
-  32 MiB as a format-layer resource policy. That cap is intentionally
-  stricter than OTP, which can take a slower sizing path for larger
-  declarations. Encoder emits only uncompressed forms in v0.1; a
-  compressed-encode opt-in is deferred (see Out of scope).
+  drive unbounded output growth. The output buffer grows in small,
+  explicitly bounded steps as zlib produces bytes; the declaration is
+  not trusted as an up-front allocation request. Erly caps the declared
+  payload at 32 MiB as a format-layer resource policy. That cap is
+  intentionally stricter than OTP, which can take a slower sizing path
+  for larger declarations. Encoder emits only uncompressed forms in
+  v0.1; a compressed-encode opt-in is deferred (see Out of scope).
 
 One format-identification entry point:
 
@@ -169,9 +171,11 @@ stack as well. Tuple elements, list elements and tail, map keys and
 values, native-record values, and new-fun environment values are read in
 wire order without recursive Rust calls. There is no nesting-depth ceiling.
 An outer compressed wrapper is inflated under the 32 MiB declared-size
-policy and decoded with a fresh inner decoder, so distribution atom-table
-state does not leak into standalone compressed input. As in OTP, unread
-bytes after the first term in the inflated buffer are accepted.
+policy. Inflation capacity follows produced output instead of the
+untrusted size declaration. The result is decoded with a fresh inner
+decoder, so distribution atom-table state does not leak into standalone
+compressed input. As in OTP, unread bytes after the first term in the
+inflated buffer are accepted.
 
 The ordinary encoder uses an explicit continuation stack too. Tuple
 elements, list elements and tail, map keys and values, native-record

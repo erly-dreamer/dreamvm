@@ -22,6 +22,10 @@ const VERSION_BYTE: u8 = 131;
 // making unbounded allocations.
 const MAX_COMPRESSED_DECODED: usize = 32 * 1024 * 1024;
 
+// Inflate through a small stack buffer so the declared size does not become
+// an allocation request before the compressed stream has produced anything.
+const COMPRESSED_DECODE_CHUNK: usize = 8 * 1024;
+
 // Maximum LARGE_BIG_EXT digit-byte count, matching OTP's
 // `n > BIG_ARITY_MAX*sizeof(ErtsDigit)` cap in `external.c::decoded_size`
 // (external.c:6115-6121). On 64-bit BEAM: BIG_ARITY_MAX = (1 << 16) - 1
@@ -517,17 +521,37 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if uncompressed_size > MAX_COMPRESSED_DECODED {
             return Err(DecodeError::CompressedTooLarge);
         }
-        // Reserve the one-byte over-inflation sentinel too. Otherwise a
-        // malformed stream that reaches the `declared_size + 1` read bound
-        // could force Vec's geometric growth near the 32 MiB policy cap.
-        let mut inflated = Vec::with_capacity(uncompressed_size + 1);
+        // Grow with produced output rather than trusting the declared size as
+        // an allocation request. Explicitly capped growth also prevents Vec's
+        // geometric policy from overshooting the one-byte sentinel bound.
+        let output_limit = uncompressed_size + 1;
+        let mut inflated = Vec::new();
         let consumed = {
             let remaining = self.current_remaining();
             let mut decoder = flate2::read::ZlibDecoder::new(remaining);
-            (&mut decoder)
-                .take(declared_size as u64 + 1)
-                .read_to_end(&mut inflated)
-                .map_err(|e| DecodeError::Decompress(e.to_string()))?;
+            let mut chunk = [0_u8; COMPRESSED_DECODE_CHUNK];
+            while inflated.len() < output_limit {
+                let readable = (output_limit - inflated.len()).min(chunk.len());
+                let produced = decoder
+                    .read(&mut chunk[..readable])
+                    .map_err(|e| DecodeError::Decompress(e.to_string()))?;
+                if produced == 0 {
+                    break;
+                }
+
+                let needed = inflated.len() + produced;
+                if needed > inflated.capacity() {
+                    let target = if inflated.capacity() == 0 {
+                        COMPRESSED_DECODE_CHUNK
+                    } else {
+                        inflated.capacity().saturating_mul(2)
+                    }
+                    .min(output_limit)
+                    .max(needed);
+                    inflated.reserve_exact(target - inflated.len());
+                }
+                inflated.extend_from_slice(&chunk[..produced]);
+            }
             decoder.total_in() as usize
         };
         self.pos += consumed;
