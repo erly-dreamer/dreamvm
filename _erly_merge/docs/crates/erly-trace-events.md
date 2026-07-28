@@ -858,6 +858,10 @@ exposed via `TraceEvent::Drop(N)` with the count.
 - Budget: linear in file size. Bounded by `erly-etf`'s decode
   throughput; the typed-projection pass over a decoded `Term`
   is O(arity-of-tuple) and dwarfed by the ETF decode itself.
+  Projection consumes the decoded tree: message bodies, MFA
+  argument lists, sequential-trace payloads, exception values,
+  and GC proplist values move into the typed event rather than
+  being recursively cloned.
   Target: under 1.5 seconds per GB of trace-file input on a
   modern machine for `events()` end-to-end.
 - Benchmarks: deferred (ADR 0015). The multi-GB workload is

@@ -263,6 +263,37 @@ fn happy_send() {
     );
 }
 
+#[test]
+fn send_moves_owned_binary_payload_into_event() {
+    let payload = vec![0x5a; 4096];
+    let original_ptr = payload.as_ptr();
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        Term::Binary(payload),
+        pid_term(),
+    ]);
+
+    let ev = parse_event(t).unwrap();
+    let TraceEvent::Trace(message) = ev else {
+        panic!("expected trace event");
+    };
+    let TraceEventKind::Send {
+        message: Term::Binary(payload),
+        ..
+    } = &message.event
+    else {
+        panic!("expected send with binary payload");
+    };
+
+    assert_eq!(
+        payload.as_ptr(),
+        original_ptr,
+        "owned binary allocation should move into the parsed event"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Receive: ReceiveMessage variants
 // ---------------------------------------------------------------------------

@@ -91,12 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Allocation-free backpressure polling.** The blocking mailbox
-manager now takes ownership of a peer's paused-pid vector and filters
-it in place during release checks. Poll ticks no longer clone the
-vector and every contained pid while preserving live-release and
-dead-only cleanup semantics. Focused policy tests plus the workspace
-gate are green.
+**Owned trace-event projection.** `erly-trace-events` now moves
+retained payloads out of its owned decoded tuple instead of
+recursively cloning message, argument, exception, sequential-trace,
+and GC term trees. Receive and sequential-trace tag discrimination
+also avoids per-event atom/string construction. The differential
+oracle, property tests, unit suite, and workspace gate are green.
 
 ## Recent discoveries
 
