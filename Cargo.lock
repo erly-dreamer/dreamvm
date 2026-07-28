@@ -1790,6 +1790,7 @@ dependencies = [
  "erly-erldist-tokio",
  "erly-etf",
  "erly-symbols",
+ "flate2",
  "num-bigint",
  "rcgen",
  "rustls",

@@ -182,6 +182,16 @@ another owner still keeps it live. Bytes and generic ETF trees are not owners;
 expired, stale-incarnation, foreign, and context-free decodes remain ordinary
 references, and terminal VM identity is rejected.
 
+The identity transport regression uses the real shared distribution codec in
+both of its negotiated wire forms: cache-disabled pass-through and a warmed
+distribution-header atom cache. It carries current, stale, and foreign pid,
+port, and reference values through tuples, improper lists, map keys and
+values, closure creators and environments, native records, and deep
+containers. The same matrix also crosses the direct plain and compressed ETF
+decoder. Separate rows prove that known-source cross-VM transfer externalizes
+before encoding, and that stop, same-name restart, collision leases, and final
+VM teardown do not let an old incarnation regain local authority.
+
 ### Flow control and accounting
 
 Each peer owns a `DistOutQueue`. It tracks queued wire bytes against the

@@ -51,6 +51,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # Used by the etf_cross_version_roundtrip test to build bignum fixtures; the
 # crate's own source no longer touches num-bigint after the term_conv dedup.
 num-bigint = { workspace = true }
+flate2 = { workspace = true }
 # v0.5 C5: in-test self-signed cert/CA generation for the TLS dist round-trip
 # and bad-cert rejection tests (no committed cert bytes).
 rcgen = { workspace = true }
