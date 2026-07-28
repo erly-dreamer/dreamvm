@@ -14948,34 +14948,31 @@ mod tests {
     // two-node `.beam` exercise of this path uses the acceptance cluster.
     // -----------------------------------------------------------------------
 
-    /// Construct the source-erased wire shape for `r` with the supplied
-    /// creation, preserving its node atom and reference words.
-    fn wire_round_trip_ref(r: &Term, creation: u32) -> Term {
+    /// Construct and classify the source-erased wire shape for `r`, preserving
+    /// its node atom and reference words.
+    fn wire_round_trip_ref(
+        r: &Term,
+        creation: u32,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Term {
         let ReprView::Ref(wrapped) = r.view() else {
             panic!("expected a Ref term, got {r:?}");
         };
         let inner = wrapped.to_erly();
         let stamped = erly_symbols::Ref::new(inner.node().clone(), creation, inner.ids())
             .expect("re-minting with the same id words must succeed");
-        Term::reference(external_ref(stamped))
-    }
-
-    /// Install a fresh per-test VM registry seeded with `creation`, mirroring
-    /// the daemon's `seed_node_creation` after `DreamNode::listen()`. The
-    /// thread-local install keeps the seed from bleeding into sibling tests
-    /// (libtest runs each test on its own thread).
-    fn install_vm_with_creation(creation: u32) {
-        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
-        crate::lifecycle::seed_node_creation(&vm, creation);
-        crate::vm_registries::set_current_vm(vm);
+        Term::reference(
+            domain
+                .classify_ref(stamped, None)
+                .expect("the wire reference shape must be valid"),
+        )
     }
 
     /// An exact-current timer ref echoed through distribution must be
     /// classified as Internal and still cancel the local timer.
     #[test]
     fn cancel_timer_accepts_wire_round_tripped_ref() {
-        install_vm_with_creation(3);
-        let mut pt = make_named_table("n1@127.0.0.1");
+        let mut pt = make_named_table_with_creation("n1@127.0.0.1", 4);
         let caller = make_pid();
         let r = bif_start_timer_3_inner(
             &caller,
@@ -14986,7 +14983,7 @@ mod tests {
         )
         .unwrap();
 
-        let bounced = wire_round_trip_ref(&r, 3);
+        let bounced = wire_round_trip_ref(&r, 4, pt.identity_domain());
         let cancelled = ret(bif_cancel_timer_1_inner(&caller, bounced, &mut pt).unwrap());
         assert!(
             matches!(cancelled.view(), ReprView::Int(_)),
@@ -15001,7 +14998,6 @@ mod tests {
 
     #[test]
     fn cancel_timer_accepts_an_exact_current_source_erased_ref() {
-        install_vm_with_creation(7);
         let mut pt = make_named_table_with_creation("embedded@host", 7);
         let caller = make_pid();
         let timer_ref = bif_start_timer_3_inner(
@@ -15033,8 +15029,7 @@ mod tests {
     /// (non-destructive peek).
     #[test]
     fn read_timer_accepts_wire_round_tripped_ref() {
-        install_vm_with_creation(5);
-        let mut pt = make_named_table("n2@127.0.0.1");
+        let mut pt = make_named_table_with_creation("n2@127.0.0.1", 5);
         let caller = make_pid();
         let r = bif_start_timer_3_inner(
             &caller,
@@ -15045,7 +15040,7 @@ mod tests {
         )
         .unwrap();
 
-        let bounced = wire_round_trip_ref(&r, 5);
+        let bounced = wire_round_trip_ref(&r, 5, pt.identity_domain());
         let read = ret(bif_read_timer_1_inner(&caller, bounced, &mut pt).unwrap());
         assert!(
             matches!(read.view(), ReprView::Int(_)),
@@ -15067,8 +15062,7 @@ mod tests {
     /// external, and `cancel_timer` returns `false`.
     #[test]
     fn cancel_timer_rejects_stale_incarnation_ref() {
-        install_vm_with_creation(3);
-        let mut pt = make_named_table("n3@127.0.0.1");
+        let mut pt = make_named_table_with_creation("n3@127.0.0.1", 6);
         let caller = make_pid();
         let r = bif_start_timer_3_inner(
             &caller,
@@ -15080,7 +15074,7 @@ mod tests {
         .unwrap();
 
         // Same node name + id words, but a creation from an older incarnation.
-        let stale = wire_round_trip_ref(&r, 2);
+        let stale = wire_round_trip_ref(&r, 5, pt.identity_domain());
         let cancelled = ret(bif_cancel_timer_1_inner(&caller, stale, &mut pt).unwrap());
         assert!(
             is_atom_named(&cancelled, "false"),
