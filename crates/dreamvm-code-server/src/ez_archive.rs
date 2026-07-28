@@ -72,54 +72,6 @@ pub(crate) fn read_entry_from_bytes(archive_bytes: &[u8], entry_path: &str) -> O
     Some(buf)
 }
 
-/// Split a path at the first `.ez` component boundary.
-///
-/// Returns `(archive_path, in_archive_path)` when an `.ez` boundary is found.
-/// `archive_path` is the real filesystem path to the `.ez` file;
-/// `in_archive_path` is the remaining path inside the archive (may be empty if
-/// the path ends exactly at `.ez`).
-///
-/// Returns `None` if the path contains no `.ez` component.
-///
-/// # Examples
-///
-/// ```text
-/// "/lib/myapp-1.0.ez/myapp-1.0/ebin"
-///   -> Some(("/lib/myapp-1.0.ez", "myapp-1.0/ebin"))
-///
-/// "/lib/myapp-1.0.ez"
-///   -> Some(("/lib/myapp-1.0.ez", ""))
-///
-/// "/lib/myapp-1.0/ebin"
-///   -> None
-/// ```
-///
-/// OTP reference: `erl_prim_loader:archive_split/3`, which splits a path at
-/// the first occurrence of the archive extension.
-pub(crate) fn split_at_archive(path: &Path) -> Option<(PathBuf, String)> {
-    // Find the boundary: the path segment ending in `.ez` that is an
-    // actual file on disk. We scan component-by-component so we don't
-    // confuse a `.ez` in a directory name with the archive boundary.
-    let mut accumulated = PathBuf::new();
-    let components: Vec<std::path::Component> = path.components().collect();
-
-    for (i, component) in components.iter().enumerate() {
-        let seg = component.as_os_str().to_string_lossy();
-        accumulated.push(&*seg);
-        if seg.ends_with(ARCHIVE_EXTENSION) && accumulated.is_file() {
-            // Build the remaining path from components after i.
-            let after: Vec<&str> = components[i + 1..]
-                .iter()
-                .map(|c| c.as_os_str().to_str().unwrap_or(""))
-                .collect();
-            let in_archive = after.join("/");
-            return Some((accumulated, in_archive));
-        }
-    }
-
-    None
-}
-
 /// Resolve a module from a direct or virtual `.ez` path without collapsing
 /// archive and I/O failures into a clean miss. The result retains the concrete
 /// in-archive filename selected by a direct top-level scan.
@@ -319,7 +271,7 @@ pub(crate) fn where_is_file_in_archive(dir: &Path, filename: &str) -> Option<Str
     // Case 2: the dir contains a .ez component in it.
     if (dir_str.contains(&format!("{}/", ARCHIVE_EXTENSION))
         || dir_str.contains(&format!("{}\\", ARCHIVE_EXTENSION)))
-        && let Some((archive, prefix)) = split_at_archive(dir)
+        && let Some((archive, prefix)) = split_at_archive_syntactic(dir)
     {
         let entry = format!("{}/{}", prefix.trim_end_matches('/'), filename);
         // Confirm the entry exists before reporting it.
@@ -465,6 +417,29 @@ pub(crate) mod tests {
         assert_eq!(
             result.filename,
             archive_path.join("pkg-0.1/ebin/pkg_module.beam")
+        );
+    }
+
+    #[test]
+    fn syntactic_archive_split_does_not_require_a_filesystem_entry() {
+        let path = Path::new("/virtual/lib/pkg.ez/pkg/ebin");
+        assert_eq!(
+            split_at_archive_syntactic(path),
+            Some((PathBuf::from("/virtual/lib/pkg.ez"), "pkg/ebin".to_owned()))
+        );
+    }
+
+    #[test]
+    fn where_is_file_resolves_a_virtual_subpath_inside_an_archive() {
+        let ez_bytes = make_ez_bytes("pkg-0.1", "pkg_module", b"BEAM");
+        let tmpdir = tempfile::tempdir().expect("tempdir");
+        let archive_path = tmpdir.path().join("pkg-0.1.ez");
+        std::fs::write(&archive_path, ez_bytes).expect("write archive");
+
+        let virtual_dir = archive_path.join("pkg-0.1/ebin");
+        assert_eq!(
+            where_is_file_in_archive(&virtual_dir, "pkg_module.beam"),
+            Some("pkg-0.1/ebin/pkg_module.beam".to_owned())
         );
     }
 }

@@ -92,7 +92,10 @@ ERTS preloaded modules are current before OTP starts the code server. DREAM
 registers their loaded-state and decoded export metadata during runtime setup,
 so `code:is_loaded/1`, `code:all_loaded/0`, and `function_exported/3` see them
 immediately. Executable Erlang wrapper bodies remain lazily lowered on first
-dispatch; native BIFs do not need those bodies.
+dispatch; native BIFs do not need those bodies. Installing such a wrapper
+without a more specific loaded filename does not hide the module's `preloaded`
+identity from `code:is_loaded/1` or `code:which/1`. An explicitly recorded path
+or atom still takes precedence.
 
 ## Purge and `on_load`
 
@@ -142,8 +145,11 @@ inside `.ez` archives, an escript primary archive, and registered embedded
 archives. `resolve_module` returns the selected virtual or real filename and
 its bytes from one traversal. Clean misses are `Ok(None)`; operational source
 failures are retained while later entries are tried, so a later success wins
-and otherwise the first failure is reported. `which`, `resolve_module`, and
-`where_is_file` use the same precedence. The embedded facade also exposes file reads, directory listings,
+and otherwise the first failure is reported. Like OTP's primitive loader,
+virtual `.ez` paths split syntactically at their first archive-extension
+component; the subsequent archive read determines whether the container and
+entry exist instead of a separate metadata probe. `which`, `resolve_module`,
+and `where_is_file` use the same precedence. The embedded facade also exposes file reads, directory listings,
 metadata, ownership checks, and VM-owned host-path materialization for
 `erl_prim_loader` and the BEAM file APIs. Materialization is lazy, concurrent
 opens of unchanged content reuse one file, and replacement content gets a new

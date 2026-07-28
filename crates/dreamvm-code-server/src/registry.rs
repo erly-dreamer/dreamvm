@@ -1620,21 +1620,26 @@ impl CodeServer {
     ///
     /// Used by `code:is_loaded/1` and `code:which/1` to return the OTP-shaped
     /// `{file, Filename}` / `Filename` response. Returns `None` if the module is
-    /// not loaded or if no filename was recorded (a boot-preloaded module with a
-    /// `curr` entry, which callers interpret as the atom `preloaded`).
+    /// not loaded or if no filename was recorded for an ordinary in-memory
+    /// module.
     ///
-    /// For ERTS preloaded modules (in `preloaded_set`) that have no `curr`
-    /// entry, returns `Some(LoadedFilename::Atom("preloaded"))` so callers
-    /// surface the correct OTP term `{file, preloaded}`.
+    /// ERTS preloaded modules (in `preloaded_set`) surface as
+    /// `Some(LoadedFilename::Atom("preloaded"))` when their current generation
+    /// has no more specific recorded filename. A path or atom recorded for the
+    /// current generation takes precedence.
     pub fn source_path(&self, name: &Atom) -> Option<&LoadedFilename> {
-        // A module with a `curr` entry: return its recorded filename (or None
-        // for in-memory-only loads, which callers interpret as `preloaded`).
-        if let Some(entry) = self.modules.get(name).filter(|e| e.curr.is_some()) {
-            return entry.source_path.as_ref();
+        if let Some(filename) = self
+            .modules
+            .get(name)
+            .filter(|entry| entry.curr.is_some())
+            .and_then(|entry| entry.source_path.as_ref())
+        {
+            return Some(filename);
         }
-        // An ERTS preloaded module with no `curr` entry surfaces as `preloaded`.
-        // We return a reference to a static value because the borrow must outlive
-        // the returned reference. Callers that need an owned value reconstruct it.
+
+        // We return a reference to a static value because the borrow must
+        // outlive the returned reference. Callers that need an owned value
+        // reconstruct it.
         if self.preloaded_set.contains(name) {
             return Some(LoadedFilename::preloaded_ref());
         }
@@ -1648,9 +1653,6 @@ impl CodeServer {
     /// DREAM intercepts their BIFs natively without loading a `.beam`, so they
     /// are never passed through `load_module/2`. Registering them here makes
     /// `code:is_loaded/1` and `code:all_loaded/0` report them correctly.
-    ///
-    /// Calling this for a module that already has a `curr` entry is a no-op
-    /// (the real loaded entry takes precedence).
     pub fn register_preloaded(&mut self, name: Atom) {
         self.preloaded_set.insert(name);
     }
@@ -2032,6 +2034,29 @@ mod tests {
         ));
         assert_eq!(cs.source_path(&name), Some(&path));
         assert_eq!(cs.module_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn preloaded_source_path_is_the_fallback_for_an_installed_generation() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("preloaded_module");
+        cs.register_preloaded(name.clone());
+
+        let (module, info) = make_module("preloaded_module");
+        assert_eq!(cs.load_module(module, info), LoadResult::Loaded);
+        assert_eq!(
+            cs.source_path(&name),
+            Some(LoadedFilename::preloaded_ref()),
+            "an installed wrapper generation does not hide the preloaded identity"
+        );
+
+        let recorded = LoadedFilename::Atom("cover_compiled".to_owned());
+        cs.set_loaded_filename(&name, recorded.clone());
+        assert_eq!(
+            cs.source_path(&name),
+            Some(&recorded),
+            "an explicit current-generation filename takes precedence"
+        );
     }
 
     #[test]
