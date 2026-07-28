@@ -27,6 +27,12 @@ pub enum EtfError {
     #[error("invalid exact-current identity: {0}")]
     IdentityClassification(#[from] dreamvm_term::IdentityClassificationError),
 
+    /// A payload-bearing reference could not publish its weak same-VM
+    /// recovery association before serialization.
+    #[doc(hidden)]
+    #[error("could not save magic-reference payload: {0}")]
+    MagicReferenceSave(#[from] dreamvm_term::MagicReferenceSaveError),
+
     /// A legacy `REFERENCE_EXT` or `NEW_REFERENCE_EXT` carried a first id word
     /// wider than OTP's 18-bit legacy field.
     ///

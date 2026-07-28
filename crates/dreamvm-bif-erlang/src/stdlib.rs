@@ -476,10 +476,9 @@ pub fn bif_make_tuple3(
 /// OTP source: `erts/preloaded/src/erlang.erl:2680-2684` (spec; BIF in C).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "external_size", arity = 1, cost = 1)]
 pub fn bif_external_size_1(term: Term) -> Result<Term, Exception> {
-    // `dreamvm_etf::term_to_binary` returns the full 131-prefixed encoding.
-    // OTP's external_size/1 equals byte_size(term_to_binary(Term)).
-    let bytes = dreamvm_etf::term_to_binary(&term).map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::from(bytes.len() as i64))
+    let size = dreamvm_etf::external_size_opts(&term, dreamvm_etf::MinorVersion::default())
+        .map_err(|_| Exception::badarg_no_interner())?;
+    Ok(Term::from(size as i64))
 }
 
 /// `erlang:external_size/2` -- return the byte size of the external term
@@ -507,14 +506,12 @@ pub fn bif_external_size_2(term: Term, opts: Term) -> Result<Term, Exception> {
     // Reuse `term_to_binary/2`'s canonical option parser so the accepted
     // surface (compressed, {compressed,L}, {minor_version,V}, deterministic,
     // local, and the deterministic/local mutual-exclusion) stays in lockstep.
-    let mut parsed = crate::term_to_binary::parse_t2b_option_list(&opts)?;
-    // OTP sizes the UNCOMPRESSED encoding regardless of the compression
-    // option; force compression off before encoding so we count the same
-    // bytes OTP would. `minor_version` is preserved -- it changes the size.
-    parsed.compression = None;
-    let bytes = crate::term_to_binary::encode_term(&term, &parsed)
+    let parsed = crate::term_to_binary::parse_t2b_option_list(&opts)?;
+    // OTP sizes the UNCOMPRESSED encoding regardless of the accepted
+    // compression option. `minor_version` is preserved -- it changes size.
+    let size = dreamvm_etf::external_size_opts(&term, parsed.minor_version)
         .map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::from(bytes.len() as i64))
+    Ok(Term::from(size as i64))
 }
 
 // ---------------------------------------------------------------------------

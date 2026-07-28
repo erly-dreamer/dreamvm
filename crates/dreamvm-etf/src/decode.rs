@@ -1168,7 +1168,14 @@ impl<'input> Decoder<'input, '_, '_, '_> {
             Some(domain) => domain.classify_ref(value, self.peer_lease)?,
             None => dreamvm_term::Ref::external(value),
         };
-        Ok(Term::reference(reference))
+        if let Some(payload) = self
+            .identity_domain
+            .and_then(|domain| domain.recover_magic_reference(&reference))
+        {
+            Ok(Term::magic_reference(reference, payload))
+        } else {
+            Ok(Term::reference(reference))
+        }
     }
 
     /// Read a 1-byte creation and reject values outside 0..=3, the

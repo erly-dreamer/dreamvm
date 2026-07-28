@@ -30,6 +30,47 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::Ref;
+
+/// Failure while exposing a magic reference through a representation from
+/// which this VM may later recover its opaque payload.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagicReferenceSaveError {
+    /// The payload was paired with a reference other than its stable identity.
+    IdentityMismatch,
+    /// Another live payload already owns the same reference identity.
+    IdentityCollision,
+}
+
+impl fmt::Display for MagicReferenceSaveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IdentityMismatch => {
+                formatter.write_str("magic payload does not own this reference identity")
+            }
+            Self::IdentityCollision => {
+                formatter.write_str("magic reference identity is already owned")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MagicReferenceSaveError {}
+
+/// VM-owned weak recovery service for payload-bearing references.
+///
+/// The identity domain retains only a [`Weak`] trait object. Consequently,
+/// serialized reference bytes never retain either the service or its payload.
+#[doc(hidden)]
+pub trait MagicReferenceRecovery: Send + Sync {
+    /// Recover a currently live payload for this exact VM-local reference.
+    fn recover_magic_reference(&self, reference: &Ref) -> Option<MagicPayload>;
+}
+
+type MagicReferenceSaveHook =
+    fn(&Arc<dyn Any + Send + Sync>, &Ref) -> Result<(), MagicReferenceSaveError>;
+
 /// The opaque compiled program a magic reference carries.
 ///
 /// A type-erased `Arc` over the concrete program (`CompiledRegex`,
@@ -37,24 +78,52 @@ use std::sync::Arc;
 /// is as movable across schedulers as any other `Term`. Cloning is an `Arc`
 /// refcount bump; the program frees when the last magic ref carrying it drops.
 #[derive(Clone)]
-pub struct MagicPayload(Arc<dyn Any + Send + Sync>);
+pub struct MagicPayload {
+    opaque: Arc<dyn Any + Send + Sync>,
+    save_hook: Option<MagicReferenceSaveHook>,
+}
 
 impl MagicPayload {
     /// Wrap a concrete compiled program as an opaque magic payload.
     pub fn new<T: Any + Send + Sync>(program: Arc<T>) -> Self {
-        Self(program)
+        Self {
+            opaque: program,
+            save_hook: None,
+        }
+    }
+
+    /// Wrap a payload that must publish a weak same-VM recovery association
+    /// when its reference identity is serialized.
+    #[doc(hidden)]
+    pub fn with_save_hook<T: Any + Send + Sync>(
+        program: Arc<T>,
+        save_hook: MagicReferenceSaveHook,
+    ) -> Self {
+        Self {
+            opaque: program,
+            save_hook: Some(save_hook),
+        }
+    }
+
+    /// Publish this payload's weak recovery association, when it has one.
+    #[doc(hidden)]
+    pub fn save_reference(&self, reference: &Ref) -> Result<(), MagicReferenceSaveError> {
+        match self.save_hook {
+            Some(save) => save(&self.opaque, reference),
+            None => Ok(()),
+        }
     }
 
     /// Borrow the program as `&T`, or `None` if it is not a `T`.
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        self.0.downcast_ref::<T>()
+        self.opaque.downcast_ref::<T>()
     }
 
     /// Clone out the program's `Arc<T>`, or `None` if it is not a `T`. The clone
     /// is an `Arc` refcount bump; the returned handle keeps the program alive
     /// independent of the magic ref it came from.
     pub fn downcast_arc<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        Arc::clone(&self.0).downcast::<T>().ok()
+        Arc::clone(&self.opaque).downcast::<T>().ok()
     }
 }
 

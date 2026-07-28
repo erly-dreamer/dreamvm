@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::native_resource::{
-    ErasedNativeResourceAllocation, NativeResourceAllocationKey, NativeResourceDownJob,
+    ErasedNativeResource, ErasedNativeResourceAllocation, NativeResourceAllocationKey,
+    NativeResourceDownJob,
 };
 
 /// Hard correctness bound for resource types owned by one module generation.
@@ -313,6 +314,8 @@ impl std::error::Error for NativeResourceRegistrationError {}
 #[doc(hidden)]
 pub struct NativeResourceDomain {
     searchable: Mutex<HashMap<(&'static str, &'static str), Weak<NativeResourceSet>>>,
+    magic_references:
+        Mutex<HashMap<dreamvm_term::LocalRefIdentityKey, NativeResourceMagicReferenceEntry>>,
     finalizers: Mutex<NativeResourceFinalizerState>,
     finalizers_pending: AtomicBool,
     monitors_active: AtomicBool,
@@ -326,9 +329,77 @@ impl NativeResourceDomain {
     pub fn new() -> Self {
         Self {
             searchable: Mutex::new(HashMap::new()),
+            magic_references: Mutex::new(HashMap::new()),
             finalizers: Mutex::new(NativeResourceFinalizerState::default()),
             finalizers_pending: AtomicBool::new(false),
             monitors_active: AtomicBool::new(false),
+        }
+    }
+
+    /// Make this VM's identity classifier aware of the domain's weak resource
+    /// recovery table.
+    #[doc(hidden)]
+    pub fn bind_identity_domain(
+        self: &Arc<Self>,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) {
+        let recovery: Arc<dyn dreamvm_term::MagicReferenceRecovery> = self.clone();
+        identity_domain.bind_magic_reference_recovery(Arc::downgrade(&recovery));
+    }
+
+    pub(crate) fn save_magic_reference(
+        &self,
+        resource: &ErasedNativeResource,
+        reference: &dreamvm_term::Ref,
+    ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+        let Some(key) = reference.exact_local_identity_key() else {
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
+        };
+        if resource.reference().exact_local_identity_key().as_ref() != Some(&key) {
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
+        }
+
+        let allocation = resource.allocation();
+        let allocation_key = allocation.allocation_key();
+        let mut entries = self
+            .magic_references
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get(&key)
+            && let Some(existing_allocation) = existing.allocation.upgrade()
+        {
+            if Arc::ptr_eq(&existing_allocation, allocation) {
+                return Ok(());
+            }
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityCollision);
+        }
+        entries.insert(
+            key,
+            NativeResourceMagicReferenceEntry {
+                allocation: Arc::downgrade(allocation),
+                allocation_key,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn remove_magic_reference(
+        &self,
+        reference: &dreamvm_term::Ref,
+        allocation_key: NativeResourceAllocationKey,
+    ) {
+        let Some(key) = reference.exact_local_identity_key() else {
+            return;
+        };
+        let mut entries = self
+            .magic_references
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(&key)
+            .is_some_and(|entry| entry.allocation_key == allocation_key)
+        {
+            entries.remove(&key);
         }
     }
 
@@ -740,6 +811,27 @@ impl NativeResourceDomain {
     }
 }
 
+impl dreamvm_term::MagicReferenceRecovery for NativeResourceDomain {
+    fn recover_magic_reference(
+        &self,
+        reference: &dreamvm_term::Ref,
+    ) -> Option<dreamvm_term::MagicPayload> {
+        let key = reference.exact_local_identity_key()?;
+        let allocation = {
+            let mut entries = self
+                .magic_references
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let allocation = entries.get(&key)?.allocation.upgrade();
+            if allocation.is_none() {
+                entries.remove(&key);
+            }
+            allocation
+        }?;
+        Some(ErasedNativeResource::from_allocation(allocation).magic_payload())
+    }
+}
+
 impl std::fmt::Debug for NativeResourceDomain {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self
@@ -807,6 +899,11 @@ struct NativeResourceMonitorEntry {
     target: dreamvm_term::Pid,
     target_key: LocalNativeResourcePid,
     pid_domain: dreamvm_bif_traits::LocalPidDomain,
+}
+
+struct NativeResourceMagicReferenceEntry {
+    allocation: Weak<dyn ErasedNativeResourceAllocation>,
+    allocation_key: NativeResourceAllocationKey,
 }
 
 enum NativeResourceAuxJob {
@@ -1206,6 +1303,12 @@ impl NativeResourceSet {
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
+    }
+
+    pub(crate) fn domain(&self) -> &Arc<NativeResourceDomain> {
+        self.domain
+            .as_ref()
+            .expect("a loaded resource set is bound to one VM domain")
     }
 
     /// Bind staged metadata to the exact VM that committed it.

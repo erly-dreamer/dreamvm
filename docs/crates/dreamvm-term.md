@@ -170,6 +170,12 @@ text parsing and future resource lookup; this crate owns only the validated
 Internal identity.
 
 Both ordinary and magic references project through the reference variant.
+Payloads may carry a hidden save hook for operations that actually expose a
+recoverable reference identity. A VM identity domain retains a deduplicated
+weak set of recovery services and consults them only for exact three-word
+local magic identities; ordinary, pid, foreign, and expired references remain
+ordinary terms. The term layer defines this dependency-inversion seam but
+knows nothing about Rustler allocations or resource registries.
 Legacy `ResourceRef` values keep a separate representation because they have
 DREAM-native explicit-close and tombstone semantics, but their BEAM-visible
 type still mirrors OTP NIF resources: `Term::is_reference()` remains true

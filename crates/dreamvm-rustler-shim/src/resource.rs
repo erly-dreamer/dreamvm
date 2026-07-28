@@ -1,19 +1,22 @@
 //! Rustler resource values backed by DREAM's immutable native allocations.
 
 use std::ops::Deref;
+#[cfg(test)]
 use std::sync::Arc;
 
 use dreamvm_resources::{
     ErasedNativeResource, LoadedResourceCallCapability, NativeResourceArc,
     current_loaded_resource_call,
 };
-use dreamvm_term::{MagicPayload, Term as RawTerm};
+#[cfg(test)]
+use dreamvm_term::MagicPayload;
+use dreamvm_term::Term as RawTerm;
 
 use crate::{Decoder, Encoder, Env, Error, LocalPid, Monitor, NifResult, Resource, Term};
 
 /// A shared Rust resource that can also be owned by BEAM terms.
 ///
-/// `ResourceArc<T>` behaves like an immutable [`Arc`]: cloning the handle does
+/// `ResourceArc<T>` behaves like an immutable [`std::sync::Arc`]: cloning the handle does
 /// not clone `T`, and [`Deref`] lends `&T`. Put a `Mutex`, `RwLock`, or atomic
 /// inside `T` when the resource needs mutation.
 ///
@@ -178,12 +181,12 @@ where
                 .belongs_to_domain(capability.resources()),
             "rustler::ResourceArc cannot be encoded into another DREAM VM"
         );
-        let owner = Arc::new(NativeResourceTermOwner(self.allocation.erase()));
+        let resource = self.allocation.erase();
         Term::from_raw(
             env,
             RawTerm::magic_reference(
                 self.allocation.reference().clone(),
-                MagicPayload::new(owner),
+                resource.magic_payload(),
             ),
         )
     }
@@ -334,21 +337,15 @@ fn expected_resource_lease<T: Resource>() -> Option<dreamvm_resources::NativeRes
 }
 
 fn magic_resource(term: Term<'_>) -> Option<&ErasedNativeResource> {
-    Some(
-        &term
-            .raw()
-            .magic_payload()?
-            .downcast_ref::<NativeResourceTermOwner>()?
-            .0,
-    )
+    term.raw()
+        .magic_payload()?
+        .downcast_ref::<ErasedNativeResource>()
 }
 
 fn current_capability(operation: &str) -> LoadedResourceCallCapability {
     current_loaded_resource_call()
         .unwrap_or_else(|| panic!("{operation} requires a scoped loaded-resource NIF call"))
 }
-
-struct NativeResourceTermOwner(ErasedNativeResource);
 
 #[cfg(test)]
 mod tests {
@@ -809,6 +806,78 @@ mod tests {
                 11
             );
         });
+    }
+
+    #[test]
+    fn direct_etf_round_trip_recovers_only_a_live_same_vm_resource() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let call = capability(
+            "resource_mod",
+            bound_set::<Counter>(&domain, "resource_mod", "counter"),
+        );
+        let resource = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(Counter {
+                value: AtomicUsize::new(17),
+            })
+        });
+        let raw = encode(&call, &resource);
+        let bytes = dreamvm_etf::term_to_binary(&raw).unwrap();
+        drop(raw);
+
+        let recovered =
+            dreamvm_etf::binary_to_term_in_domain(&bytes, call.identity_domain(), None).unwrap();
+        let recovered_resource = RefCell::new(None);
+        inspect(&call, recovered.clone(), |term| {
+            recovered_resource.replace(Some(ResourceArc::<Counter>::decode(term).unwrap()));
+        });
+        let recovered_resource = recovered_resource.into_inner().unwrap();
+        assert!(
+            resource
+                .allocation
+                .same_allocation(&recovered_resource.allocation)
+        );
+        assert_eq!(recovered_resource.value.load(Ordering::SeqCst), 17);
+
+        let foreign_identity = dreamvm_term::VmIdentityDomain::new();
+        let foreign =
+            dreamvm_etf::binary_to_term_in_domain(&bytes, &foreign_identity, None).unwrap();
+        assert!(
+            foreign.magic_payload().is_none(),
+            "an independently constructed VM cannot recover the allocation"
+        );
+
+        drop(recovered_resource);
+        drop(recovered);
+        drop(resource);
+
+        let expired =
+            dreamvm_etf::binary_to_term_in_domain(&bytes, call.identity_domain(), None).unwrap();
+        assert!(
+            expired.magic_payload().is_none(),
+            "ETF bytes retain identity but must not retain or resurrect the allocation"
+        );
+
+        let unsaved = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(Counter {
+                value: AtomicUsize::new(23),
+            })
+        });
+        let unsaved_raw = encode(&call, &unsaved);
+        let plain_identity = RawTerm::reference(unsaved.allocation.reference().clone());
+        let unsaved_bytes = dreamvm_etf::term_to_binary(&plain_identity).unwrap();
+        let measured =
+            dreamvm_etf::external_size_opts(&unsaved_raw, dreamvm_etf::MinorVersion::default())
+                .unwrap();
+        assert_eq!(measured, unsaved_bytes.len());
+        drop(unsaved_raw);
+        drop(unsaved);
+        let after_sizing =
+            dreamvm_etf::binary_to_term_in_domain(&unsaved_bytes, call.identity_domain(), None)
+                .unwrap();
+        assert!(
+            after_sizing.magic_payload().is_none(),
+            "external_size must not publish a recovery association"
+        );
     }
 
     #[test]

@@ -432,9 +432,13 @@ work are independent programs whose status is owned by their own plans.
   must build on the now-complete ADR 0040 wrapper foundation, while ordinary
   `NEWER_REFERENCE_EXT` decode does not yet recover a Rustler resource
   allocation from its weak magic-reference association. Own that
-  payload-recovery work after
-  D2-resource establishes the retained generation/lease path; do not infer a
-  payload from reference identity alone.
+  payload-recovery work now has its weak resource-domain table and direct ETF
+  encode/decode path: live same-VM allocations recover, expired and foreign
+  identities stay ordinary, encoded bytes are not owners, and sizing does not
+  publish an association. Generic distribution conversion, textual
+  `ref_to_list`/`list_to_ref`, callback fan-out, and the complete same-source
+  differential matrix remain; no path may infer a payload from reference
+  identity alone.
   - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.

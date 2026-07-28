@@ -609,6 +609,16 @@ pub fn term_to_binary_opts(term: &Term, minor_version: MinorVersion) -> Result<V
     crate::encode::term_to_binary(term, minor_version)
 }
 
+/// Return the uncompressed ETF byte size without publishing recoverable magic
+/// payload state.
+///
+/// OTP's sizing pass does not call its magic-reference save hook; only an
+/// operation that actually exposes the encoded identity does.
+#[doc(hidden)]
+pub fn external_size_opts(term: &Term, minor_version: MinorVersion) -> Result<usize, EtfError> {
+    crate::encode::external_size(term, minor_version)
+}
+
 /// Decode one 131-prefixed ETF term from `bytes`, allowing trailing bytes.
 ///
 /// OTP's `binary_to_term/1,2` silently ignores any bytes that follow the

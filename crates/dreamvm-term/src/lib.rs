@@ -145,7 +145,7 @@ pub use identity::{
     LocalPidIdentityKey, LocalRefIdentityKey, NodeName, Pid, Port, Ref, magic_ref_counter_words,
     next_ref_counter, ref_counter_words, ref_counter_words_with_thread_id,
 };
-pub use magic::MagicPayload;
+pub use magic::{MagicPayload, MagicReferenceRecovery, MagicReferenceSaveError};
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
 pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};

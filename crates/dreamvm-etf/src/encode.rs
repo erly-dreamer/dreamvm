@@ -50,11 +50,25 @@ pub(crate) fn term_to_binary(
     term: &Term,
     minor_version: MinorVersion,
 ) -> Result<Vec<u8>, EtfError> {
+    encode(term, minor_version, true)
+}
+
+/// Measure the direct encoding without publishing magic-reference payloads.
+pub(crate) fn external_size(term: &Term, minor_version: MinorVersion) -> Result<usize, EtfError> {
+    encode(term, minor_version, false).map(|bytes| bytes.len())
+}
+
+fn encode(
+    term: &Term,
+    minor_version: MinorVersion,
+    save_magic_references: bool,
+) -> Result<Vec<u8>, EtfError> {
     let mut out = Vec::new();
     out.push(VERSION_BYTE);
     let mut enc = Encoder {
         out: &mut out,
         minor_version,
+        save_magic_references,
     };
     enc.write_term(term)?;
     Ok(out)
@@ -63,6 +77,7 @@ pub(crate) fn term_to_binary(
 struct Encoder<'a> {
     out: &'a mut Vec<u8>,
     minor_version: MinorVersion,
+    save_magic_references: bool,
 }
 
 /// Work left by the direct encoder. Cursor frames visit compound children in
@@ -261,6 +276,11 @@ impl Encoder<'_> {
             }
 
             ReprView::Ref(r) => {
+                if self.save_magic_references
+                    && let Some(payload) = term.magic_payload()
+                {
+                    payload.save_reference(r)?;
+                }
                 r.with_erly_parts(|node, creation, ids| {
                     self.push_u8(TAG_NEWER_REFERENCE_EXT);
                     self.push_u16_be(ids.len() as u16);

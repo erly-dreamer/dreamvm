@@ -62,6 +62,7 @@ impl LoadedResourceCallCapability {
         resources: Arc<NativeResourceSet>,
         identity_domain: VmIdentityDomain,
     ) -> Self {
+        resources.domain().bind_identity_domain(&identity_domain);
         Self {
             module,
             resources,
@@ -80,6 +81,7 @@ impl LoadedResourceCallCapability {
         allocation_gate: NativeResourceTypeLease,
     ) -> Self {
         debug_assert!(Arc::ptr_eq(allocation_gate.resource_set(), &resources));
+        resources.domain().bind_identity_domain(&identity_domain);
         Self {
             module,
             resources,
@@ -96,6 +98,12 @@ impl LoadedResourceCallCapability {
     /// Exact committed generation set available to this call.
     pub fn resources(&self) -> &Arc<NativeResourceSet> {
         &self.resources
+    }
+
+    /// Exact VM identity domain used for resource-reference classification.
+    #[doc(hidden)]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
     }
 
     /// Mint one resource magic reference owned by this exact VM.

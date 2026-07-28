@@ -60,8 +60,10 @@
 //! This crate is synchronous and performs no I/O; it transforms terms and
 //! scans byte slices only. Malformed or truncated input returns [`EtfError`]
 //! rather than panicking. DREAM-native resource records and internal sentinels
-//! are not serialisable: a Rustler resource projects as a magic reference that
-//! preserves reference identity but not the opaque payload. `LOCAL_EXT`
+//! are not serialisable: a Rustler resource projects as a magic reference. An
+//! actual encode publishes only a weak same-VM association, so a live
+//! allocation can be recovered after decoding in that VM while portable bytes
+//! never own or resurrect it. `LOCAL_EXT`
 //! (tag 121) is not supported, since it requires VM-local identity
 //! reconstruction rather than a portable-tag fallback.
 
@@ -85,7 +87,7 @@ pub use codec::{
 #[doc(hidden)]
 pub use codec::{
     binary_to_term_used_structurally_validated_trusted_with_hooks,
-    binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain,
+    binary_to_term_used_structurally_validated_trusted_with_hooks_in_domain, external_size_opts,
     external_term_prefix_len_with_opts,
 };
 pub use conv::{

@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use arc_swap::ArcSwap;
 use erly_symbols::{Atom, NodeName};
 
-use crate::{Pid, Port, Ref};
+use crate::{MagicPayload, MagicReferenceRecovery, Pid, Port, Ref};
 
 /// One atomically observed wire identity for a DREAM VM.
 ///
@@ -705,6 +705,7 @@ struct VmIdentityState {
     lifecycle: ArcSwap<VmIdentityLifecycle>,
     transition: Mutex<()>,
     runtime_owner: Arc<VmIdentityRuntimeOwnerGroup>,
+    magic_reference_recovery: Mutex<Vec<Weak<dyn MagicReferenceRecovery>>>,
 }
 
 #[derive(Debug)]
@@ -762,6 +763,7 @@ impl VmIdentityDomain {
                     closed: false,
                 }),
             }),
+            magic_reference_recovery: Mutex::new(Vec::new()),
         }))
     }
 
@@ -769,6 +771,60 @@ impl VmIdentityDomain {
     #[must_use]
     pub fn same_vm(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Bind this VM identity to its weak magic-reference recovery service.
+    ///
+    /// Rebinding the same service is harmless. Multiple independently owned
+    /// native-resource domains may coexist in one VM, so the identity domain
+    /// keeps a deduplicated set of weak services.
+    #[doc(hidden)]
+    pub fn bind_magic_reference_recovery(&self, recovery: Weak<dyn MagicReferenceRecovery>) {
+        let incoming = recovery
+            .upgrade()
+            .expect("a bound magic-reference recovery service must be live");
+        let mut bound = self
+            .0
+            .magic_reference_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bound.retain(|existing| existing.strong_count() != 0);
+        if bound
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|existing| Arc::ptr_eq(&existing, &incoming))
+        {
+            return;
+        }
+        bound.push(recovery);
+    }
+
+    /// Recover a live payload for one canonical three-word magic reference.
+    ///
+    /// Missing, expired, foreign, ordinary, and pid-reference identities all
+    /// remain ordinary reference terms.
+    #[doc(hidden)]
+    pub fn recover_magic_reference(&self, reference: &Ref) -> Option<MagicPayload> {
+        const PID_MARKER: u32 = 1 << 16;
+        const MAGIC_MARKER: u32 = 1 << 17;
+        let [_, marker, _] = reference.local_parts(self)? else {
+            return None;
+        };
+        if marker & MAGIC_MARKER == 0 || marker & PID_MARKER != 0 {
+            return None;
+        }
+        let recovery = {
+            let mut bound = self
+                .0
+                .magic_reference_recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            bound.retain(|service| service.strong_count() != 0);
+            bound.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+        };
+        recovery
+            .into_iter()
+            .find_map(|service| service.recover_magic_reference(reference))
     }
 
     /// Read the current node and creation as one consistent snapshot.

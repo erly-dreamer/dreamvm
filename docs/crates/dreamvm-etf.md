@@ -61,8 +61,11 @@ The codec supports the DREAM representations of integers, floats, atoms,
 pids, ports, references, tuples, proper and improper lists, binaries,
 bitstrings, maps, big integers, external funs, local closures, and native
 records. DREAM-native resource records and internal sentinels are not
-serializable. A Rustler resource projects as a magic reference: ordinary ETF
-currently preserves its reference identity but not the opaque payload.
+serializable. A Rustler resource projects as a magic reference. The direct
+encoder publishes a weak association before exposing its identity and a
+VM-bound direct decoder recovers the payload only while the original
+allocation remains live. Raw or foreign decode remains an ordinary reference;
+the bytes never own the payload.
 
 Local closures require their creator pid and 16-byte `uniq`. Missing identity
 data is an error; the encoder never invents it. Counts and byte lengths that do
@@ -154,10 +157,12 @@ table.
 `LOCAL_EXT` remains unsupported by the DREAM term codec. OTP tag 121 carries a
 hash over the local block and compresses nested local node identities. Support
 therefore requires VM-local validation and reconstruction rather than a
-portable-tag fallback. Magic-resource recovery is a separate runtime concern:
-OTP saves and looks up the weak payload association while encoding and decoding
-ordinary `NEWER_REFERENCE_EXT`, whether or not `LOCAL_EXT` is used. The parity
-register tracks the two slices separately.
+portable-tag fallback. Magic-resource recovery is a separate runtime concern.
+The direct codec saves and looks up the weak payload association around
+ordinary `NEWER_REFERENCE_EXT`, whether or not `LOCAL_EXT` is used; its sizing
+path does not save. Generic distribution conversion and textual reference
+projection still need the same hook. The parity register tracks those slices
+separately.
 
 ## Map encoding
 

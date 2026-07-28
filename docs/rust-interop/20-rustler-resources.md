@@ -414,17 +414,13 @@ already holds from the same DREAM VM. This narrow operation does not grant
 allocation or general resource decoding. A resource from another VM is
 rejected before the selector runs.
 
-The following remains separate work:
-
-- recovering a live resource payload after ordinary ETF encoding and decoding.
-
-For the last item, DREAM currently decodes the reference identity but not its
-opaque in-memory payload, so a later resource decode returns `badarg`. This is
-separate from ETF's `[local]` option and `LOCAL_EXT` tag. Stock BEAM uses the
-ordinary `NEWER_REFERENCE_EXT` representation and keeps a weak, VM-local
+Direct ordinary ETF encoding and VM-bound decoding now preserve a live
+resource payload in the same VM. This is separate from ETF's `[local]` option
+and `LOCAL_EXT` tag. Like stock BEAM, DREAM writes the ordinary
+`NEWER_REFERENCE_EXT` representation and keeps only a weak, VM-local
 association from that identity to the magic resource payload.
 
-That weak association creates three useful cases:
+The weak association creates three useful cases:
 
 - decoding in the same VM while another owner keeps the resource alive
   recovers the original payload;
@@ -433,10 +429,13 @@ That weak association creates three useful cases:
 - decoding the bytes in another VM never grants access to the originating
   VM's Rust value.
 
-The encoded binary is not an owner and must not keep the resource alive.
-Until DREAM implements and differentially checks those semantics, do not use
-ETF as a local resource cache. Pass the original term between local processes
-instead.
+The encoded binary is not an owner and does not keep the resource alive.
+`external_size/1,2` only measures the representation and does not publish an
+association. Recovery currently covers the direct `term_to_binary` /
+VM-bound `binary_to_term` path, including Rustler's ordinary environment
+codec. Distribution's generic conversion path and textual
+`ref_to_list`/`list_to_ref` recovery remain follow-on work; do not use those
+paths as a local resource cache yet.
 
 During graceful shutdown, DREAM cancels active resource monitors that have not
 yet been claimed by target exit and drains already-queued callbacks and

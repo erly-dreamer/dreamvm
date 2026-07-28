@@ -76,6 +76,11 @@ impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResource
 
 impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
     fn drop(&mut self) {
+        self.lease.domain().remove_magic_reference(
+            &self.reference,
+            NativeResourceAllocationKey(self as *const Self as usize),
+        );
+
         // Once Arc's strong count reaches zero, a racing target exit can no
         // longer upgrade this allocation's monitor weak pointer. Remove every
         // still-active monitor before transferring the payload to its
@@ -516,6 +521,23 @@ pub struct ErasedNativeResource {
 }
 
 impl ErasedNativeResource {
+    pub(crate) fn from_allocation(allocation: Arc<dyn ErasedNativeResourceAllocation>) -> Self {
+        Self { allocation }
+    }
+
+    pub(crate) fn allocation(&self) -> &Arc<dyn ErasedNativeResourceAllocation> {
+        &self.allocation
+    }
+
+    /// Build the magic payload carried by this allocation's BEAM reference.
+    #[doc(hidden)]
+    pub fn magic_payload(&self) -> dreamvm_term::MagicPayload {
+        dreamvm_term::MagicPayload::with_save_hook(
+            Arc::new(self.clone()),
+            save_native_resource_reference,
+        )
+    }
+
     /// Exact committed resource-type lease retained by this allocation.
     pub fn lease(&self) -> &NativeResourceTypeLease {
         self.allocation.lease()
@@ -597,6 +619,19 @@ impl ErasedNativeResource {
                 .ok_or_else(|| NativeResourceTypeMismatch::new::<T>(actual)),
         )
     }
+}
+
+fn save_native_resource_reference(
+    opaque: &Arc<dyn std::any::Any + Send + Sync>,
+    reference: &dreamvm_term::Ref,
+) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+    let resource = opaque
+        .downcast_ref::<ErasedNativeResource>()
+        .expect("native resource magic payload must retain its erased allocation");
+    resource
+        .lease()
+        .domain()
+        .save_magic_reference(resource, reference)
 }
 
 impl Clone for ErasedNativeResource {
