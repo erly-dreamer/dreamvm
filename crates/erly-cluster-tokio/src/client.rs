@@ -29,6 +29,30 @@ struct Inner<A> {
     rpc: Rpc,
 }
 
+/// Cancels an allocated RPC entry when an async drive future is dropped.
+///
+/// Async cancellation drops this guard before releasing the surrounding
+/// `Inner` mutex guard, so the pending entry is removed while the `Rpc` state
+/// machine is still exclusively borrowed. Calling `cancel` after a completed
+/// or disconnected request is harmless: those paths have already removed the
+/// entry.
+struct PendingCall<'a> {
+    rpc: &'a mut Rpc,
+    id: PendingId,
+}
+
+impl<'a> PendingCall<'a> {
+    fn new(rpc: &'a mut Rpc, id: PendingId) -> Self {
+        Self { rpc, id }
+    }
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.rpc.cancel(self.id);
+    }
+}
+
 /// A connection-owning async client for BEAM-cluster introspection.
 ///
 /// Wraps the cluster codec (`erly-cluster`) and drives it with an async
@@ -39,6 +63,11 @@ struct Inner<A> {
 /// Methods take `&self` -- the adapter and rpc are wrapped in a
 /// `tokio::sync::Mutex` so concurrent calls are sound (though in practice the
 /// BEAM RPC model is request-reply and calls are sequential).
+///
+/// Dropping a method future cancels its local [`Rpc`] entry before releasing
+/// the mutex. This does not retract work already sent to the peer, but any
+/// eventual reply is ignored instead of accumulating retained correlation
+/// state.
 ///
 /// Generic over the dist-adapter `A` so tests can substitute a mock.
 /// Production code uses [`erly_erldist_tokio::DistConnection`] via
@@ -186,14 +215,15 @@ where
     where
         T: Send + 'static,
     {
+        let Inner { adapter, rpc } = inner;
+        let pending = PendingCall::new(rpc, pending_id);
+
         // Short-circuit on a once-closed connection.
-        if inner.rpc.close_reason().is_some() {
-            inner.rpc.cancel(pending_id);
+        if pending.rpc.close_reason().is_some() {
             return Err(ClusterTokioClientError::NodeDown { call, reason: None });
         }
 
-        inner
-            .adapter
+        adapter
             .send(msg)
             .await
             .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
@@ -201,33 +231,28 @@ where
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                inner.rpc.cancel(pending_id);
                 return Err(ClusterTokioClientError::RpcTimeout { call });
             }
 
-            let events = tokio::time::timeout(remaining, inner.adapter.poll())
+            let events = tokio::time::timeout(remaining, adapter.poll())
                 .await
-                .map_err(|_| {
-                    inner.rpc.cancel(pending_id);
-                    ClusterTokioClientError::RpcTimeout { call }
-                })?
+                .map_err(|_| ClusterTokioClientError::RpcTimeout { call })?
                 .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
 
             // Capture the close reason before on_event purges the pending
             // entry (which is what turns the next poll into Status::Unknown).
             let close_reason = observe_close_reason(&events);
             for event in &events {
-                inner.rpc.on_event(event);
+                pending.rpc.on_event(event);
             }
-            while let Some(out) = inner.rpc.take_outbound() {
-                inner
-                    .adapter
+            while let Some(out) = pending.rpc.take_outbound() {
+                adapter
                     .send(out)
                     .await
                     .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
             }
 
-            match inner.rpc.poll(pending_id) {
+            match pending.rpc.poll(pending_id) {
                 Status::Ready(reply) => {
                     if let Some(reason) = is_badrpc(&reply) {
                         return Err(map_session_error(
@@ -241,7 +266,6 @@ where
                 }
                 Status::Pending => {
                     if Instant::now() >= deadline {
-                        inner.rpc.cancel(pending_id);
                         return Err(ClusterTokioClientError::RpcTimeout { call });
                     }
                 }
@@ -279,14 +303,14 @@ where
         let mut inner = self.inner.lock().await;
 
         let (pending_id, msg) = inner.rpc.call(module, function, args);
+        let Inner { adapter, rpc } = &mut *inner;
+        let pending = PendingCall::new(rpc, pending_id);
 
-        if inner.rpc.close_reason().is_some() {
-            inner.rpc.cancel(pending_id);
+        if pending.rpc.close_reason().is_some() {
             return Err(ClusterTokioClientError::NodeDown { call, reason: None });
         }
 
-        inner
-            .adapter
+        adapter
             .send(msg)
             .await
             .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
@@ -294,33 +318,28 @@ where
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                inner.rpc.cancel(pending_id);
                 return Err(ClusterTokioClientError::RpcTimeout { call });
             }
 
-            let events = tokio::time::timeout(remaining, inner.adapter.poll())
+            let events = tokio::time::timeout(remaining, adapter.poll())
                 .await
-                .map_err(|_| {
-                    inner.rpc.cancel(pending_id);
-                    ClusterTokioClientError::RpcTimeout { call }
-                })?
+                .map_err(|_| ClusterTokioClientError::RpcTimeout { call })?
                 .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
 
             // Capture the close reason before on_event purges the pending
             // entry (which is what turns the next poll into Status::Unknown).
             let close_reason = observe_close_reason(&events);
             for event in &events {
-                inner.rpc.on_event(event);
+                pending.rpc.on_event(event);
             }
-            while let Some(out) = inner.rpc.take_outbound() {
-                inner
-                    .adapter
+            while let Some(out) = pending.rpc.take_outbound() {
+                adapter
                     .send(out)
                     .await
                     .map_err(|e| map_session_error(SessionError::Adapter(e), call))?;
             }
 
-            match inner.rpc.poll(pending_id) {
+            match pending.rpc.poll(pending_id) {
                 Status::Ready(reply) => {
                     if let Some(reason) = is_badrpc(&reply) {
                         return Err(map_session_error(
@@ -334,7 +353,6 @@ where
                 }
                 Status::Pending => {
                     if Instant::now() >= deadline {
-                        inner.rpc.cancel(pending_id);
                         return Err(ClusterTokioClientError::RpcTimeout { call });
                     }
                 }
@@ -984,4 +1002,24 @@ fn observe_close_reason(events: &[DistEvent]) -> Option<NodeDownReason> {
         DistEvent::Closed { reason } => Some(reason.clone()),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use erly_otp_harness::mock_async::mock_rpc;
+
+    use super::*;
+
+    #[test]
+    fn dropping_pending_call_cancels_rpc_entry() {
+        let mut rpc = mock_rpc();
+        let (pending_id, _) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+        assert_eq!(rpc.debug_pending_variant(pending_id), Some("Awaiting"));
+
+        {
+            let _pending = PendingCall::new(&mut rpc, pending_id);
+        }
+
+        assert_eq!(rpc.debug_pending_variant(pending_id), None);
+    }
 }

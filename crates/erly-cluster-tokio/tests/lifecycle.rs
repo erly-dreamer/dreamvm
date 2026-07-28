@@ -10,8 +10,8 @@
 //! - Channel close after send surfaces as `NodeDown`.
 //! - `set_timeout` is callable (compile-time check).
 //! - Drive-loop deadline (timeout) path: sub-millisecond timeout fires `RpcTimeout`.
-//! - Cancellation-safety: dropping the drive future mid-await leaves state
-//!   consistent and the client usable for a subsequent call.
+//! - Cancellation-safety: dropping the drive future mid-await releases the
+//!   lock; the drive-loop guard separately unit-tests pending-entry cleanup.
 //! - `drive_codec`-routed methods: happy-path + bad-reply error path for
 //!   all five methods (`net_kernel_state`, `net_ticktime`, `peer_node_name`,
 //!   `globally_registered_names`, `whereis_globally`).
@@ -445,39 +445,62 @@ async fn drive_codec_deadline_fires_rpc_timeout() {
 /// `Mutex<Inner<A>>` in a consistent state: the lock can be re-acquired
 /// immediately after the cancel without deadlock.
 ///
-/// The cancellation-safety contract is "lock is released, future state is
-/// consistent" -- observable as "the lock can be re-acquired by a subsequent
-/// caller".  We verify this by calling `try_lock_inner_for_test()` on the
-/// original client immediately after the `select!` drops the probe future.
+/// The cancellation-safety contract includes releasing the lock so another
+/// caller can proceed. The private drive-loop guard's unit test pins the
+/// complementary pending-entry cleanup invariant.
 ///
-/// The test races `probe()` against a zero-duration sleep.  The sleep wins
-/// on the first `select!` iteration (tokio futures are polled in declaration
-/// order; `tokio::time::sleep(ZERO)` completes on its first poll after the
-/// timer fires, which happens immediately).  The dropped future cancels
-/// cleanly -- the `Mutex` guard is dropped by Rust's async cancellation
-/// mechanism, which unwinds the future's stack and drops all held guards.
+/// An adapter with no queued reply keeps `probe()` in its drive loop. An
+/// independent short timeout then drops that in-flight future after the
+/// request has been sent. Rust drops the pending-call guard first and the
+/// mutex guard afterwards while unwinding the future's state.
 #[tokio::test]
 async fn cancelled_drive_future_leaves_state_consistent() {
-    let (adapter, _sent) = MockAsyncAdapter::new(vec![probe_reply()]);
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
     let live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
 
-    // Race probe() against an immediately-ready timer.
-    tokio::select! {
-        _ = live.probe() => {
-            // probe completed before the sleep fired -- no cancellation, but
-            // the test is still valid: the lock was released normally.
-        }
-        _ = tokio::time::sleep(std::time::Duration::ZERO) => {
-            // probe() future was dropped mid-await.
-        }
-    }
+    let cancelled = tokio::time::timeout(std::time::Duration::from_millis(10), live.probe()).await;
+    assert!(
+        cancelled.is_err(),
+        "the no-reply adapter must keep probe pending until the outer timeout cancels it"
+    );
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        1,
+        "probe must allocate and send its request before cancellation"
+    );
 
-    // After the cancel (or completion), the original client's mutex must be
-    // acquirable -- no deadlock, no poisoned state.  `try_lock` succeeds
-    // instantly if and only if the mutex is not held.
+    // After cancellation, the original client's mutex must be acquirable.
+    // `try_lock` succeeds instantly if and only if the guard was released.
     assert!(
         live.try_lock_inner_for_test(),
         "inner mutex must be released after a cancelled probe(); original client has a deadlock or leaked guard"
+    );
+}
+
+/// Codec-delegated verbs use a separate drive loop, so cancellation must
+/// release its mutex guard and run the same pending-entry guard there too.
+#[tokio::test]
+async fn cancelled_drive_codec_future_leaves_state_consistent() {
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(10),
+        live.net_kernel_state(),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the no-reply adapter must keep net_kernel_state pending until cancellation"
+    );
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        1,
+        "net_kernel_state must send its request before cancellation"
+    );
+    assert!(
+        live.try_lock_inner_for_test(),
+        "inner mutex must be released after a cancelled codec-delegated call"
     );
 }
 

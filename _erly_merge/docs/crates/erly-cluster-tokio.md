@@ -299,8 +299,9 @@ present:
 - `close()` drains `take_outbound` before dropping the adapter.
   `close_graceful()` additionally flushes the TCP write buffer via
   `DistConnection::close`.
-- Cancellation-state-safe: dropping a drive future releases the mutex;
-  pending entries may leak from `Rpc` state but no panic and no UB.
+- Cancellation-state-safe: dropping a drive future cancels its allocated
+  `Rpc` entry before releasing the mutex. A late reply is therefore ignored
+  as belonging to a request the caller no longer observes.
 - No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
 - Mock-adapter unit tests (`tests/lifecycle.rs`) covering:
   lifecycle invariants (`peer`, `close`, `set_timeout`);
@@ -311,7 +312,7 @@ present:
   BadRpc);
   `close()` outbound drain;
   drive-loop deadline for both `drive_inner` and `drive_codec` paths;
-  cancellation safety;
+  cancellation safety for both `drive_inner` and `drive_codec`;
   all five `drive_codec` methods (net_kernel_state, net_ticktime,
   peer_node_name, globally_registered_names, whereis_globally) --
   happy-path + bad-reply error path;
@@ -342,8 +343,9 @@ total call latency on a localhost peer.
 
 - **Mock-async-adapter tests** (`tests/lifecycle.rs`): lifecycle
   invariants, round-trip calls, outbound-drain verification, all error paths,
-  all five `drive_codec` methods, deadline path, cancellation safety, and the
-  blocking-parity verbs (`code_which`, `ets_first_keys`, `nodes_connected`).
+  all five `drive_codec` methods, deadline and cancellation paths for both
+  drive loops, and the blocking-parity verbs (`code_which`, `ets_first_keys`,
+  `nodes_connected`).
   Uses `erly_otp_harness::mock_async::MockAsyncAdapter`.
 - **No oracle file.** Per ADR 0016 (adapter-crate carve-out); inherits
   oracle from `erly-cluster` and `erly-etf`.
