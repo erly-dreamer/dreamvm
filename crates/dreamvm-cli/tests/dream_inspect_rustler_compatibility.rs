@@ -44,6 +44,23 @@ fn plain_cli_reports_the_fixed_profile_without_claiming_manifest_coverage() {
             "{section} must remain an explicit ledger"
         );
     }
+    let supported = report["supported"].as_array().unwrap();
+    assert!(
+        supported
+            .iter()
+            .any(|entry| entry["id"] == "vm-local-etf-and-resource-recovery")
+    );
+    let caveats = report["caveats"].as_array().unwrap();
+    assert!(!caveats.iter().any(|entry| {
+        matches!(
+            entry["id"].as_str(),
+            Some("identity-provenance-open" | "resource-etf-recovery-open")
+        )
+    }));
+    assert_eq!(
+        report["ledger_scope"],
+        "coarse profile summary; executable inventory and limitations, not terminal conformance certification"
+    );
     assert!(
         report["coverage_gaps"]
             .as_array()

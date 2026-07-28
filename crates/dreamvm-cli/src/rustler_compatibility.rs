@@ -420,8 +420,13 @@ fn supported_ledger() -> Vec<LedgerItem> {
         },
         LedgerItem {
             id: "bounded-env-capabilities",
-            summary: "Documented atom, reference, local-pid query/send, portable ETF, and initialization operations use explicit call or VM authority.",
+            summary: "Documented atom, reference, local-pid query/send, portable and same-VM local ETF, and initialization operations use explicit call or VM authority.",
             guidance: "Use DREAM-native handles when new code needs capabilities outside the compatibility profile.",
+        },
+        LedgerItem {
+            id: "vm-local-etf-and-resource-recovery",
+            summary: "Hash-validated same-VM LOCAL_EXT and weak recovery of live Rustler resources from encoded or textual references use the exact VM identity domain.",
+            guidance: "ETF bytes and reference text carry identity only: retain a resource owner while recovery is required, and expect expired or foreign identities to remain ordinary references.",
         },
     ]
 }
@@ -432,16 +437,6 @@ fn caveat_ledger() -> Vec<LedgerItem> {
             id: "profile-not-complete-rustler",
             summary: "This is a high-level Rustler 0.37.4 source profile, not an implementation of every upstream API or the C NIF ABI.",
             guidance: "Check the Rustler compatibility reference before adopting an untested dependency.",
-        },
-        LedgerItem {
-            id: "identity-provenance-open",
-            summary: "LOCAL_EXT, restart-safe internal/external identity provenance, and retained cross-environment Term/Reference movement are not yet certified.",
-            guidance: "Keep values inside the documented call and VM scopes until those rows are complete.",
-        },
-        LedgerItem {
-            id: "resource-etf-recovery-open",
-            summary: "ETF and copied binaries preserve bytes but do not currently recover Rustler resource identity.",
-            guidance: "Retain the resource term or a resource-backed binary when later calls must decode ResourceArc<T>.",
         },
         LedgerItem {
             id: "map-order-unspecified",

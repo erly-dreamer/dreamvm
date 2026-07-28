@@ -71,12 +71,11 @@ Supported profile-family IDs:
 - `scheduler-aware-dispatch`
 - `module-load-and-resources`
 - `bounded-env-capabilities`
+- `vm-local-etf-and-resource-recovery`
 
 Caveat IDs:
 
 - `profile-not-complete-rustler`
-- `identity-provenance-open`
-- `resource-etf-recovery-open`
 - `map-order-unspecified`
 - `cost-is-report-only`
 
@@ -92,6 +91,12 @@ Each emitted item includes a plain-language summary and migration guidance.
 For example, `handleless-owned-env` points new code toward explicit VM or
 process handles because DREAM can host more than one VM in a process and
 cannot safely guess which VM an ambient environment means.
+
+`vm-local-etf-and-resource-recovery` means the exact VM can validate its own
+`LOCAL_EXT` values and weakly recover a still-live Rustler resource allocation
+from an encoded or textual reference. The bytes or reference text are not
+resource owners: after the final allocation owner is released, the same
+identity decodes as an ordinary reference. A foreign VM cannot recover it.
 
 ## JSON schema version 1
 

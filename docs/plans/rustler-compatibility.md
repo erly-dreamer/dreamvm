@@ -138,7 +138,7 @@ work are independent programs whose status is owned by their own plans.
   cursor laws while treating pair order as upstream-unspecified.
 - [x] Ship `schedule::consume_timeslice` with checked normal-call accounting and
   dirty-call no-op semantics matching the upstream boundary.
-- [ ] Complete the remaining safe `Env` identity/ETF tails. Caller
+- [x] Complete the remaining safe `Env` identity/ETF tails. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
   atom text conversion, fresh reference creation, process-name lookup,
   `error_tuple`, and local-pid `send` are shipped for their documented normal,
@@ -154,7 +154,9 @@ work are independent programs whose status is owned by their own plans.
   Resource-down callbacks use that same bounded no-caller profile.
   VM-bound `LOCAL_EXT` now works through Rustler safe/trusted decoding.
   Resource-payload recovery now covers direct ETF, generic distribution,
-  textual references, and terminal behavior. `Term::in_env` and
+  textual references, and terminal behavior. The complete same-source matrix
+  remains an R4 certification row rather than an unfinished Env behavior.
+  `Term::in_env` and
   `Reference::in_env` have
   Rustler's lifetime-generic signature and checked same-callback behavior.
   A distinct environment requires Rustler's handleless environment owner and
@@ -642,10 +644,15 @@ work are independent programs whose status is owned by their own plans.
     scoped `Env`, Atom/map metadata, `whereis_pid`/liveness/send chain, and
     normalize the log tuple observed by Elixir across stock Rustler and DREAM.
     Do not call its process-global panic-hook initializer in this first proof.
-- [ ] Publish an assembly compatibility report whose remaining rows are either
-  supported with evidence or named permanent declines.
-- [ ] Remove every remaining `partial / design-gated` ledger row by supporting
-  it or moving it to a source-verified permanent boundary.
+- [x] Publish the schema-v1 assembly compatibility report with deterministic
+  executable/build provenance, linked modules/NIFs/resources, a coarse
+  supported/caveated/permanent-decline ledger, and explicit coverage gaps. Its
+  `ledger_scope` states that static inventory is not terminal conformance
+  certification.
+- [x] Remove every remaining `partial / design-gated` implementation row by
+  supporting it or moving it to a source-verified permanent boundary.
+  Remaining unchecked rows below are differential and terminal certification,
+  not unclassified runtime behavior.
 
 ## Permanent boundaries
 
