@@ -11773,7 +11773,7 @@ mod tests {
     #[test]
     fn send_2_enqueues_message_and_returns_msg() {
         let mut pt = make_table();
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
         let target_erl_pid = pt.spawn(SpawnOpts::default());
         let target_term = Term::pid(target_erl_pid.clone());
         let msg = Term::from(42i64);
@@ -11788,7 +11788,7 @@ mod tests {
     #[test]
     fn send_2_to_dead_pid_returns_msg_silently() {
         let mut pt = make_table();
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
         let ghost_pid = make_pid();
         let ghost_term = Term::pid(ghost_pid.clone());
         let msg = Term::from(99i64);
@@ -11812,7 +11812,7 @@ mod tests {
         //   erlang:send(no_such_name, hi) -> error:badarg.
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
         let target_term = atom_term(&at, "no_such_registered_name_xyz");
         let msg = Term::from(1i64);
 
@@ -11831,7 +11831,7 @@ mod tests {
     #[test]
     fn send_2_non_pid_target_raises_badarg() {
         let mut pt = make_table();
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
         let non_pid = Term::from(123i64);
         let msg = Term::from(1i64);
         let err = bif_send_inner(&caller, non_pid, msg, &mut pt).unwrap_err();
@@ -11842,7 +11842,7 @@ mod tests {
     fn send_2_to_remote_pid_enqueues_pending_dist_send() {
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
 
         let remote_node: erly_symbols::Atom = "n2@host".parse().unwrap();
         let remote_pid = erly_symbols::Pid::new(remote_node, 42, 0, 1);
@@ -11872,7 +11872,7 @@ mod tests {
     fn send_2_to_remote_reg_name_tuple_enqueues_pending_dist_send() {
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
 
         let name_idx = at.intern("phoenix_pubsub").unwrap();
         let node_idx = at.intern("n2@host").unwrap();
@@ -11904,7 +11904,7 @@ mod tests {
         let at = Arc::new(AtomTable::default());
         let node_idx = at.intern("nonode@nohost").unwrap();
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
 
         let target_erl = pt.spawn(SpawnOpts::default());
         let name_idx = at.intern("registered_local").unwrap();
@@ -11937,7 +11937,7 @@ mod tests {
     fn send_3_with_noconnect_delivers_and_returns_ok() {
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let target_term = Term::pid(target_erl.clone());
         let msg = Term::from(7i64);
@@ -11953,7 +11953,7 @@ mod tests {
     fn send_3_unknown_option_raises_badarg() {
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
         let target_erl = pt.spawn(SpawnOpts::default());
         let target_term = Term::pid(target_erl.clone());
         let msg = Term::from(1i64);
@@ -11971,7 +11971,7 @@ mod tests {
         // ok-return. Verified differentially vs OTP 29.0.1.
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
+        let caller = pt.spawn(SpawnOpts::default());
         let target_term = atom_term(&at, "no_such_registered_name_xyz");
         let msg = Term::from(1i64);
 
