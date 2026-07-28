@@ -104,6 +104,11 @@ File positions and bulk-transfer byte counts stay in the host's unsigned
 positive BEAM bignums, matching OTP's unsigned NIF constructors and Erlang-side
 copy accumulation.
 
+Every typed `FileInfo` field keeps erly's optionality at the BEAM boundary.
+An absent value becomes OTP's `undefined` atom, while a present value retains
+its exact type and magnitude. DREAM does not invent zero, a timestamp, or an
+enum value for metadata the host did not report.
+
 Write-side iodata is flattened with an explicit heap work stack. Deeply nested
 lists therefore do not consume one native stack frame per cons cell. Byte
 integers are accepted only in list-head positions; binaries and improper

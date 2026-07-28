@@ -53,6 +53,7 @@ atom_const!(atom_write, "write");
 atom_const!(atom_read_write, "read_write");
 atom_const!(atom_none, "none");
 atom_const!(atom_no_translation, "no_translation");
+atom_const!(atom_undefined, "undefined");
 
 #[inline]
 fn term_atom(a: Atom) -> Term {
@@ -359,20 +360,26 @@ fn proper_list(items: Vec<Term>) -> Term {
 fn file_info_to_record(info: FileInfo) -> Term {
     Term::tuple(vec![
         term_atom(atom_file_info()),
-        u64_term(info.size),
-        file_type_atom(info.file_type),
-        access_atom(info.access),
-        file_time_term(info.atime),
-        file_time_term(info.mtime),
-        file_time_term(info.ctime),
-        Term::from(info.mode),
-        Term::from(info.links),
-        u64_term(info.major_device),
-        u64_term(info.minor_device),
-        u64_term(info.inode),
-        Term::from(info.uid),
-        Term::from(info.gid),
+        optional_term(info.size, u64_term),
+        optional_term(info.file_type, file_type_atom),
+        optional_term(info.access, access_atom),
+        optional_term(info.atime, file_time_term),
+        optional_term(info.mtime, file_time_term),
+        optional_term(info.ctime, file_time_term),
+        optional_term(info.mode, Term::from),
+        optional_term(info.links, Term::from),
+        optional_term(info.major_device, u64_term),
+        optional_term(info.minor_device, u64_term),
+        optional_term(info.inode, u64_term),
+        optional_term(info.uid, Term::from),
+        optional_term(info.gid, Term::from),
     ])
+}
+
+/// Preserve OTP's `undefined` marker when erly reports an absent metadata
+/// field, otherwise encode the field's exact typed value.
+fn optional_term<T>(value: Option<T>, encode: impl FnOnce(T) -> Term) -> Term {
+    value.map_or_else(|| term_atom(atom_undefined()), encode)
 }
 
 /// Build an integer `Term` from a `u64`, promoting to `Repr::BigInt` when
@@ -448,6 +455,104 @@ fn file_time_term(t: FileTime) -> Term {
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
+
+    fn all_undefined_file_info() -> FileInfo {
+        FileInfo {
+            size: None,
+            file_type: None,
+            access: None,
+            atime: None,
+            mtime: None,
+            ctime: None,
+            mode: None,
+            links: None,
+            major_device: None,
+            minor_device: None,
+            inode: None,
+            uid: None,
+            gid: None,
+        }
+    }
+
+    #[test]
+    fn file_info_record_preserves_all_undefined_fields() {
+        let record = file_info_to_record(all_undefined_file_info());
+        let ReprView::Tuple(fields) = record.view() else {
+            panic!("file_info record must be a tuple")
+        };
+
+        assert_eq!(fields.len(), 14);
+        assert_eq!(fields[0], term_atom(atom_file_info()));
+        let undefined = term_atom(atom_undefined());
+        assert!(
+            fields[1..].iter().all(|field| field == &undefined),
+            "every absent field must remain undefined"
+        );
+    }
+
+    #[test]
+    fn file_info_record_preserves_mixed_defined_and_undefined_fields() {
+        let record = file_info_to_record(FileInfo {
+            size: Some(u64::MAX),
+            file_type: Some(FileType::Regular),
+            access: Some(Access::ReadWrite),
+            atime: None,
+            mtime: Some(FileTime::Posix { seconds: -5 }),
+            ctime: Some(FileTime::Calendar {
+                year: 2026,
+                month: 7,
+                day: 28,
+                hour: 23,
+                minute: 59,
+                second: 58,
+            }),
+            mode: None,
+            links: Some(3),
+            major_device: None,
+            minor_device: Some(u64::MAX),
+            inode: Some(99),
+            uid: None,
+            gid: Some(42),
+        });
+        let ReprView::Tuple(fields) = record.view() else {
+            panic!("file_info record must be a tuple")
+        };
+
+        assert_eq!(fields.len(), 14);
+        assert!(matches!(
+            fields[1].view(),
+            ReprView::BigInt(value) if value == &BigInt::from(u64::MAX)
+        ));
+        assert_eq!(fields[2], term_atom(atom_regular()));
+        assert_eq!(fields[3], term_atom(atom_read_write()));
+        assert_eq!(fields[4], term_atom(atom_undefined()));
+        assert_eq!(fields[5], Term::from(-5i64));
+        assert_eq!(
+            fields[6],
+            Term::tuple(vec![
+                Term::tuple(vec![
+                    Term::from(2026i64),
+                    Term::from(7i64),
+                    Term::from(28i64),
+                ]),
+                Term::tuple(vec![
+                    Term::from(23i64),
+                    Term::from(59i64),
+                    Term::from(58i64),
+                ]),
+            ])
+        );
+        assert_eq!(fields[7], term_atom(atom_undefined()));
+        assert_eq!(fields[8], Term::from(3u32));
+        assert_eq!(fields[9], term_atom(atom_undefined()));
+        assert!(matches!(
+            fields[10].view(),
+            ReprView::BigInt(value) if value == &BigInt::from(u64::MAX)
+        ));
+        assert_eq!(fields[11], Term::from(99i64));
+        assert_eq!(fields[12], term_atom(atom_undefined()));
+        assert_eq!(fields[13], Term::from(42u32));
+    }
 
     #[test]
     fn unsigned_success_reply_promotes_without_sign_flipping() {
