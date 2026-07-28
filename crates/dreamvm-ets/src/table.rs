@@ -2178,17 +2178,19 @@ impl Table {
                     }
                 }
             }
-            // ordered_set (BTree + ShardedBTree): return objects in ascending
-            // key order. For ShardedBTree the shards' AVL trees are each
-            // key-sorted but the shards are hash-partitioned, so concatenate +
-            // sort by OrderedKey for the global order (see `range_objects`).
+            // ordered_set (BTree + ShardedBTree): a single OTP-style AVL must
+            // retain its physical in-order traversal when a stored identity's
+            // visible ordering changes. ShardedBTree still needs a global
+            // merge because its trees are hash-partitioned.
             // The copy-out runs INSIDE `with_all_btree_read` so the borrows into
             // the maps do not outlive the read guards.
             _ => {
                 let ordered: Vec<Term> = self.storage.with_all_btree_read(|view| {
                     let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
                         view.maps().iter().flat_map(|m| m.iter()).collect();
-                    entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+                    if view.maps().len() > 1 {
+                        entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+                    }
                     let mut acc = Vec::new();
                     for (_, v) in entries {
                         for o in v {
