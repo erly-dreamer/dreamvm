@@ -191,36 +191,37 @@ fn route_events(peer_name: &NodeName, events: Vec<DistEvent>, core: &mut NodeCor
 
 /// Deliver a message term to a local pid, intercepting well-known shapes.
 ///
-/// - `{system, {FromPid, Tag}, Request}`: deliver as `SysCall` when the pid has
-///   a subscribed mailbox; otherwise drop silently (the tokio node has no
-///   node-level `SystemMessageHandler`).
-/// - `{'$gen_call', {FromPid, Tag}, Request}`: deliver as `GenCall` when
-///   subscribed; otherwise fall through to raw `Message`.
-/// - Everything else: deliver as `Message`.
+/// Messages for pids without a subscribed mailbox are dropped before their
+/// shape is decoded. For live pids:
+///
+/// - `{system, {FromPid, Tag}, Request}` is delivered as `SysCall`.
+/// - `{'$gen_call', {FromPid, Tag}, Request}` is delivered as `GenCall`.
+/// - Everything else is delivered as `Message`.
 ///
 /// Mirrors the logic of `NodeCore::dispatch_send_message` in
 /// `erly-node-blocking`.
 fn route_pid_message(core: &mut NodeCore, to: ErlPid, message: Term) {
-    // {system, ...}: prefer SysCall for subscribed pids.
-    if let Some(env) = try_decode_system_message(&message) {
-        if core.mailbox_manager.contains(&to) {
-            let sys_msg = classify_system_message(env.request);
-            core.deliver_local(
-                &to,
-                MailboxEvent::SysCall {
-                    from_pid: env.from_pid,
-                    tag: env.tag,
-                    message: sys_msg,
-                },
-            );
-        }
-        // No subscription and no SystemMessageHandler on the tokio node: drop.
+    // Match `deliver_local`'s dead-target semantics before decoding structured
+    // envelopes, whose conversion clones their request payload.
+    if !core.mailbox_manager.contains(&to) {
         return;
     }
-    // {'$gen_call', ...}: enrich for subscribed pids.
-    if let Some(envelope) = GenCallEnvelope::try_from_term(&message)
-        && core.mailbox_manager.contains(&to)
-    {
+
+    // {system, ...}: enrich for live pids.
+    if let Some(env) = try_decode_system_message(&message) {
+        let sys_msg = classify_system_message(env.request);
+        core.deliver_local(
+            &to,
+            MailboxEvent::SysCall {
+                from_pid: env.from_pid,
+                tag: env.tag,
+                message: sys_msg,
+            },
+        );
+        return;
+    }
+    // {'$gen_call', ...}: enrich for live pids.
+    if let Some(envelope) = GenCallEnvelope::try_from_term(&message) {
         core.deliver_local(&to, MailboxEvent::GenCall { envelope });
         return;
     }

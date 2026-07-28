@@ -412,7 +412,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   node atom and creation directly; they do not parse or allocate a
   `NodeName` on the message path. Node-originated synthetic sender
   pids likewise clone the registry's canonical atom instead of
-  parsing and interning the node name for each message.
+  parsing and interning the node name for each message. Inbound
+  messages check that their target mailbox is live before decoding
+  structured `system` or `$gen_call` envelopes.
 - **Warm path -- per-peer task.** Each peer drive task parks in
   `tokio::select!` between the outbound MPSC channel and
   `AsyncAdapter::poll().await`. Idle CPU is proportional to

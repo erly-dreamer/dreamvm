@@ -91,12 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Canonical synthetic-pid identity.** Both node runtimes now build
-node-originated synthetic sender pids by cloning the process
-registry's canonical atom. Outbound send paths no longer reparse the
-node name or revisit the global atom pool for each message. Existing
-synthetic-pid and sender-identity tests plus the workspace gate are
-green.
+**Tokio dead-target routing fast path.** Inbound pid-targeted
+messages now check for a live mailbox before decoding structured
+`system` and `$gen_call` envelopes. Dead-target traffic is discarded
+without cloning request payload trees, while live-target routing
+retains the same structured mailbox events. Decode-hook tests plus
+the workspace gate are green.
 
 ## Recent discoveries
 
