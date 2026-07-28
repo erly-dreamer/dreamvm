@@ -3266,7 +3266,14 @@ mod tests {
             "a handle created before activation observes the same complete snapshot"
         );
         assert_eq!(before.node().as_str(), "nonode@nohost");
-        assert_eq!(before.mint_alias().node_atom().as_str(), assigned.as_str());
+        assert_eq!(
+            before
+                .mint_alias()
+                .expect("mint live eval alias")
+                .node_atom()
+                .as_str(),
+            assigned.as_str()
+        );
     }
 
     #[test]

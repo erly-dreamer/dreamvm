@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_messaging::ReplyScope;
 use dreamvm_process::CompletionSender;
 use dreamvm_term::{
-    OffHeapTerm, Pid, Ref, Term as DreamTerm, TermTransferError, VmIdentityDomain,
+    OffHeapTerm, Pid, Ref, Term as DreamTerm, TermTransferError, VmIdentityDomain, VmIdentityError,
     next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
 };
 use erly_symbols::{Atom, NodeName};
@@ -226,10 +226,22 @@ impl EvalHandle {
     /// refs share the node-wide counter) keeps the process table's internal
     /// local node. A VM named after construction resolves it through the same
     /// wire alias as existing pids and refs.
-    pub fn mint_alias(&self) -> Ref {
-        self.vm_identity_domain()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] when final VM teardown
+    /// terminalized the retained handle's identity domain.
+    pub fn mint_alias(&self) -> Result<Ref, EvalDispatchError> {
+        match self
+            .vm_identity_domain()
             .mint_ref(ref_counter_words(next_ref_counter()))
-            .expect("a live eval handle mints a valid ordinary reference")
+        {
+            Ok(alias) => Ok(alias),
+            Err(VmIdentityError::Terminal) => Err(EvalDispatchError::SchedulerGone),
+            Err(error) => {
+                unreachable!("the generated channel alias is always a valid ordinary ref: {error}")
+            }
+        }
     }
 
     /// Deposit `reply` under `alias`, then queue the eval, waiting for channel
@@ -662,7 +674,7 @@ mod cancellation_guard_tests {
     #[test]
     fn explicit_cancel_disarms_drop_and_queues_once() {
         let (handle, cleanup_rx) = handle();
-        let alias = handle.mint_alias();
+        let alias = handle.mint_alias().expect("mint live alias");
         let mut guard = handle.cancel_on_drop(alias.clone());
 
         guard.cancel();
@@ -682,7 +694,7 @@ mod cancellation_guard_tests {
     #[test]
     fn normal_completion_disarms_drop_without_cleanup() {
         let (handle, cleanup_rx) = handle();
-        let mut guard = handle.cancel_on_drop(handle.mint_alias());
+        let mut guard = handle.cancel_on_drop(handle.mint_alias().expect("mint live alias"));
 
         guard.disarm();
         drop(guard);
@@ -691,5 +703,17 @@ mod cancellation_guard_tests {
             cleanup_rx.try_recv().is_err(),
             "a terminal reply must leave no destructor cleanup"
         );
+    }
+
+    #[test]
+    fn terminal_vm_rejects_alias_minting_without_panicking() {
+        let (handle, _cleanup_rx) = handle();
+        let owner = dreamvm_term::VmIdentityRuntimeOwner::new(handle.vm_identity_domain().clone());
+        drop(owner);
+
+        assert!(matches!(
+            handle.mint_alias(),
+            Err(EvalDispatchError::SchedulerGone)
+        ));
     }
 }

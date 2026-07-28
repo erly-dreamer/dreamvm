@@ -773,7 +773,7 @@ impl ProcessHandle {
     /// target process.
     pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
         let eval = self.node.eval.clone();
-        let alias = eval.mint_alias();
+        let alias = eval.mint_alias().map_err(|_| WaitError::VmStopped)?;
         let mut cancellation = eval.cancel_on_drop(alias.clone());
         let (sender, rx) = monitored_completion_channel();
         if eval
@@ -827,7 +827,7 @@ impl ProcessHandle {
     pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
         crate::blocking::run(|| {
             let eval = self.node.eval.clone();
-            let alias = eval.mint_alias();
+            let alias = eval.mint_alias().map_err(|_| WaitError::VmStopped)?;
             let mut cancellation = eval.cancel_on_drop(alias.clone());
             let (sender, rx) = blocking_monitored_completion_channel();
             if eval
@@ -869,7 +869,7 @@ impl ProcessHandle {
         crate::blocking::run(|| {
             let deadline = BlockingDeadline::new(timeout);
             let eval = self.node.eval.clone();
-            let alias = eval.mint_alias();
+            let alias = eval.mint_alias().map_err(|_| WaitError::VmStopped)?;
             let mut cancellation = eval.cancel_on_drop(alias.clone());
             let (sender, rx) = blocking_monitored_completion_channel();
             match deadline.run(eval.request_wait(alias, sender, self.identity.clone())) {
@@ -1694,7 +1694,7 @@ impl Node {
         timeout: Duration,
     ) -> Result<Term, EvalError> {
         let deadline = AsyncDeadline::new(timeout);
-        let alias = self.eval.mint_alias();
+        let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = completion_channel();
         match deadline
@@ -1877,7 +1877,7 @@ impl Node {
         args: Vec<OffHeapTerm>,
         deadline: BlockingDeadline,
     ) -> Result<Term, EvalError> {
-        let alias = self.eval.mint_alias();
+        let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = blocking_completion_channel();
         match deadline.run(self.eval.request(alias, sender, module, function, args)) {
@@ -2135,11 +2135,18 @@ impl Node {
         deadline: AsyncDeadline,
     ) -> impl Future<Output = Result<T, CallError>> + Send {
         let eval = self.eval.clone();
-        let alias = eval.mint_alias();
-        let mut cancellation = eval.cancel_on_drop(alias.clone());
-        let envelope = OffHeapTerm::detach(&build_gen_call_envelope(eval.caller(), &alias, req));
-        let (sender, rx) = monitored_completion_channel();
+        let prepared = eval
+            .mint_alias()
+            .map_err(|_| CallError::VmStopped)
+            .map(|alias| {
+                let cancellation = eval.cancel_on_drop(alias.clone());
+                let envelope =
+                    OffHeapTerm::detach(&build_gen_call_envelope(eval.caller(), &alias, req));
+                let (sender, rx) = monitored_completion_channel();
+                (alias, cancellation, envelope, sender, rx)
+            });
         async move {
+            let (alias, mut cancellation, envelope, sender, rx) = prepared?;
             match deadline
                 .run(eval.request_call(alias.clone(), sender, dest, envelope))
                 .await
@@ -2198,7 +2205,7 @@ impl Node {
             let dest = self
                 .resolve_dest_blocking(to.into_node_dest(), deadline)
                 .map_err(call_resolution_error)?;
-            let alias = self.eval.mint_alias();
+            let alias = self.eval.mint_alias().map_err(|_| CallError::VmStopped)?;
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope =
                 build_gen_call_envelope(self.eval.caller(), &alias, encode_owned_to_term(req));
@@ -2347,7 +2354,13 @@ impl Node {
                     continue;
                 }
             };
-            let alias = self.eval.mint_alias();
+            let alias = match self.eval.mint_alias() {
+                Ok(alias) => alias,
+                Err(_) => {
+                    slot.result = Some(Err(CallError::VmStopped));
+                    continue;
+                }
+            };
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope =
                 build_gen_call_envelope(self.eval.caller(), &alias, req.borrow().raw().clone());

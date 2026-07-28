@@ -132,7 +132,7 @@ fn pump_until_term(
 /// `{Ref, Outcome}` reply arrives.
 fn eval(sched: &mut Scheduler, function: &str, args: Vec<Term>) -> Term {
     let handle = sched.eval_handle();
-    let alias = handle.mint_alias();
+    let alias = handle.mint_alias().expect("mint live eval alias");
     let (sender, rx) = reply_channel();
     handle
         .try_request(
@@ -289,7 +289,7 @@ fn eval_timeout_kills_a_stuck_runner_and_closes_the_reply_channel() {
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
     let handle = sched.eval_handle();
-    let alias = handle.mint_alias();
+    let alias = handle.mint_alias().expect("mint live eval alias");
     let (sender, mut rx) = reply_channel();
     handle
         .try_request(
@@ -340,7 +340,7 @@ fn cancel_racing_ahead_of_the_eval_drain_drops_silently() {
     // registers no alias, and spawns no runner. A late reply has nowhere to go --
     // it drops silently, BEAM-faithful reply-to-a-spent-alias hygiene.
     let handle = sched.eval_handle();
-    let alias = handle.mint_alias();
+    let alias = handle.mint_alias().expect("mint live eval alias");
     let (sender, mut rx) = reply_channel();
     handle
         .try_request(

@@ -333,7 +333,10 @@ fn host_name_send_reaches_a_sibling_owned_process() {
 #[test]
 fn host_alias_send_reaches_a_sibling_owned_process() {
     let (mut schedulers, sender, receiver) = pinned_pair();
-    let alias = schedulers[SENDER_SCHED].eval_handle().mint_alias();
+    let alias = schedulers[SENDER_SCHED]
+        .eval_handle()
+        .mint_alias()
+        .expect("mint live eval alias");
     schedulers[SENDER_SCHED]
         .process_table_mut()
         .insert_alias(alias.clone(), receiver.clone());

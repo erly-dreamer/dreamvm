@@ -77,7 +77,7 @@ fn eval_runner_stays_with_its_completion_route_during_migration() {
     );
 
     let eval = schedulers[OWNER].eval_handle();
-    let alias = eval.mint_alias();
+    let alias = eval.mint_alias().expect("mint live eval alias");
     let (tx, mut rx) = oneshot::channel();
     eval.try_request(
         alias.clone(),

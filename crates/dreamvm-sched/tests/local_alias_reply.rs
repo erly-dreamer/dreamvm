@@ -52,7 +52,10 @@ fn send_to_local_alias(sched: &mut Scheduler, alias: DreamRef, msg: Term) {
 #[test]
 fn local_alias_reply_reaches_an_off_vm_channel_caller() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let alias = sched.eval_handle().mint_alias();
+    let alias = sched
+        .eval_handle()
+        .mint_alias()
+        .expect("mint live eval alias");
 
     // The off-VM caller's channel alias (what Node::call registers).
     let (sender, mut rx) = reply_channel();
@@ -75,7 +78,10 @@ fn local_alias_reply_reaches_an_off_vm_channel_caller() {
 #[test]
 fn local_alias_reply_after_timeout_unregister_drops_silently() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let alias = sched.eval_handle().mint_alias();
+    let alias = sched
+        .eval_handle()
+        .mint_alias()
+        .expect("mint live eval alias");
 
     let (sender, mut rx) = reply_channel();
     sched

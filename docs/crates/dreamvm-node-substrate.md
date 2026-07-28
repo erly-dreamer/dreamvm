@@ -206,7 +206,10 @@ before startup returns. Provenance-bearing internal pids, references, and
 ports follow that lifecycle without recursive rewriting. Host-operation and
 query routing use the wrappers' domain-local keys. Raw canonical identities
 are projected only for Erlang-facing traits, ETF and wire data, diagnostics,
-and observability.
+and observability. Retained handles remain projectable after final teardown,
+but alias minting then returns `EvalDispatchError::SchedulerGone`; public eval,
+call, and wait APIs translate that terminal state into their typed
+`VmStopped` errors.
 
 ## Failure and ordering contracts
 
