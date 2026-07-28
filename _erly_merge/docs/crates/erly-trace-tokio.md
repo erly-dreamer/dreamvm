@@ -32,6 +32,11 @@ The component pieces:
   `dbg` trace port.
 - `erly-trace-events` provides the typed `TraceEvent` output.
 
+Receive-enabled recipes install the sender-discriminator receive match
+spec for every session. The call is idempotent, and reinstalling is
+required because `dbg:stop()` clears send/receive trace patterns before
+the next session begins.
+
 References:
 
 - `~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`:

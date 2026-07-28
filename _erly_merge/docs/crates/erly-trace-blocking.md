@@ -451,9 +451,10 @@ AND-Msg condition rules out `time_offset` monitor messages, which
 also originate from clock_service but carry a 5-tuple `'CHANGE'`
 payload, not a bare `timeout` atom.
 
-The match spec is global per node and idempotent; it is installed
-at most once per `TraceClient` regardless of how many sequential
-sessions enable the `recv` flag.
+The match spec is global per node and idempotent. It is installed
+for every receive-enabled session because `dbg:stop()` clears
+send/receive patterns; caching installation across sequential
+sessions would leave later sessions without the discriminator.
 
 The motivation and OTP-level verification are in
 `docs/upstream-issues.md` (receive-trace timeout-path

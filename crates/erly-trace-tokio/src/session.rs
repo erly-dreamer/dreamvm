@@ -46,9 +46,6 @@ fn map_recipe_error(e: TraceClientError) -> TraceTokioClientError {
 pub struct TraceTokioClient<A: AsyncAdapter + Send + 'static> {
     inner: AsyncClient<A, TraceTokioClientError>,
     peer_info: PeerInfo,
-    /// Whether the sender-discriminator receive match spec has already
-    /// been installed on the remote node for this session.
-    recv_match_spec_installed: bool,
 }
 
 impl TraceTokioClient<erly_erldist_tokio::DistConnection> {
@@ -66,11 +63,7 @@ impl TraceTokioClient<erly_erldist_tokio::DistConnection> {
         let lc = LocalCaller::try_from(local).map_err(TraceTokioClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         let inner = AsyncClient::spawn(conn, rpc);
-        Ok(Self {
-            inner,
-            peer_info,
-            recv_match_spec_installed: false,
-        })
+        Ok(Self { inner, peer_info })
     }
 }
 
@@ -89,7 +82,6 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
         Self {
             inner: AsyncClient::spawn(adapter, rpc),
             peer_info,
-            recv_match_spec_installed: false,
         }
     }
 
@@ -211,14 +203,15 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             parse_listen_port_reply(&reply)?
         };
 
-        // Step 4a: install the receive match spec when needed and not yet done.
-        if recipe_cfg.flags.recv && !self.recv_match_spec_installed {
+        // Step 4a: install the receive match spec for every receive-enabled
+        // session. `dbg:stop()` clears send/receive patterns, so a cached
+        // per-client success would be stale after the first session.
+        if recipe_cfg.flags.recv {
             let reply = self
                 .inner
                 .run_rpc(recipe::encode_receive_match_spec_call())
                 .await?;
             check_trace_pattern_reply(&reply)?;
-            self.recv_match_spec_installed = true;
         }
 
         // Step 4b: install patterns and process flags.

@@ -33,12 +33,6 @@ pub struct TraceClient<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
-    /// Whether the sender-discriminator receive match spec has already
-    /// been installed on the remote node for this session. The match
-    /// spec is global per node and idempotent, so we install it at
-    /// most once per `TraceClient` regardless of how many sequential
-    /// `TraceSession`s enable the `recv` flag.
-    recv_match_spec_installed: bool,
 }
 
 impl TraceClient<DistConnection> {
@@ -62,7 +56,6 @@ impl TraceClient<DistConnection> {
             adapter: conn,
             rpc,
             peer_info,
-            recv_match_spec_installed: false,
         })
     }
 }
@@ -83,7 +76,6 @@ impl<A: Adapter> TraceClient<A> {
             adapter,
             rpc,
             peer_info,
-            recv_match_spec_installed: false,
         }
     }
 
@@ -253,19 +245,14 @@ impl<A: Adapter> TraceClient<A> {
             parse_listen_port_reply(&reply)?
         };
 
-        // Step 4a: install the sender-discriminator receive match spec
-        // when the recipe enables the 'receive' flag and we have not
-        // already done so for this TraceClient. The match spec is global
-        // per node (not per-process) and idempotent, so installing it
-        // once per TraceClient is sufficient even across multiple
-        // sequential sessions. See docs/upstream-issues.md
-        // (receive-trace timeout-path disambiguation) for the
-        // motivation.
-        if recipe.flags.recv && !self.recv_match_spec_installed {
+        // Step 4a: install the sender-discriminator receive match spec for
+        // every session that enables the 'receive' flag. `dbg:stop()` clears
+        // send/receive patterns, so a cached per-client success would be stale
+        // after the first session. The operation is idempotent.
+        if recipe.flags.recv {
             let env = encode_receive_match_spec_call();
             let reply = self.run_rpc(env)?;
             check_trace_pattern_reply(&reply)?;
-            self.recv_match_spec_installed = true;
         }
 
         // Step 4b: install patterns and process flags.
