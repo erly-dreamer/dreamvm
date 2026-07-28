@@ -256,6 +256,61 @@ both_layouts!(
     }
 );
 
+async fn assert_remove_while_connecting_emits_no_peer_transition(layout: PoolLayout) {
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let pool = Pool::with_connector(no_reconnect_config(), test_local_caller(), layout, {
+        let started = std::sync::Arc::clone(&started);
+        let release = std::sync::Arc::clone(&release);
+        move |_node| {
+            let started = std::sync::Arc::clone(&started);
+            let release = std::sync::Arc::clone(&release);
+            async move {
+                started.notify_one();
+                release.notified().await;
+                let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                Ok::<MockAsyncAdapter, ConnectError>(adapter)
+            }
+        }
+    });
+    let node = test_node("cancelled-connect@localhost");
+
+    pool.add_peer(node.clone()).await;
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("connector did not start");
+    pool.remove_peer(&node).await;
+    release.notify_one();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let events = pool.poll_events(Duration::from_millis(20)).await;
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            PoolEvent::PeerUp { node: event_node, .. }
+                | PoolEvent::PeerDown {
+                    node: event_node, ..
+                } if event_node == &node
+        )),
+        "a peer removed before publication has no up/down transition: {events:?}"
+    );
+    assert_eq!(pool.peer_count(), 0);
+    let _ = pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn remove_while_connecting_emits_no_peer_transition_task_per_peer() {
+    assert_remove_while_connecting_emits_no_peer_transition(PoolLayout::TaskPerPeer).await;
+}
+
+#[tokio::test]
+async fn remove_while_connecting_emits_no_peer_transition_multiplexed() {
+    assert_remove_while_connecting_emits_no_peer_transition(PoolLayout::Multiplexed {
+        peers_per_task: std::num::NonZeroUsize::new(4).unwrap(),
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Regression (F-0009): the shutdown signal must reach the actor even when its
 // bounded command channel is saturated. The actor is busy running a closure

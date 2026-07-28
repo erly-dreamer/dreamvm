@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -199,10 +199,10 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
 ///
 /// `reason: None` means the actor exited cleanly because it observed the
 /// `shutdown` notify armed by `remove_peer` / `shutdown` (or, secondarily,
-/// because its command channel was dropped). In that case the supervisor
-/// takes no state-transition action -- the originator has already removed
-/// the entry -- but still emits a `PeerDown { Disconnect }` for callers
-/// (subject to the epoch guard in [`run_supervisor`]).
+/// because its command channel was dropped). `was_up` distinguishes a
+/// published peer removed from `Up` from an actor whose peer entry was
+/// cancelled while still connecting. Only the former emits
+/// `PeerDown { Disconnect }`.
 ///
 /// `reason: Some(_)` means the actor exited because of adapter close,
 /// adapter error, or a caught panic. The supervisor transitions the entry
@@ -216,6 +216,9 @@ pub(crate) struct ExitNotice {
     /// discards the notice if they differ (stale: the original `Up` was
     /// removed and a fresh one took its place before this notice landed).
     pub(crate) epoch: u64,
+    /// Whether this actor generation was installed as `Up` and published via
+    /// `PeerUp` before it exited.
+    pub(crate) was_up: bool,
     pub(crate) reason: Option<PeerDownReason>,
 }
 
@@ -1076,6 +1079,7 @@ async fn spawn_peer_task_inner<A>(
     // the bounded command-channel capacity, so the signal cannot be dropped
     // under a `with_peer` backlog.
     let shutdown = Arc::new(tokio::sync::Notify::new());
+    let was_up = Arc::new(AtomicBool::new(false));
 
     // Build the per-peer body future once. Both layouts use the same wrapper
     // so panic-to-event and completion-signal semantics are identical
@@ -1089,6 +1093,7 @@ async fn spawn_peer_task_inner<A>(
         actor,
         cmd_rx,
         Arc::clone(&shutdown),
+        Arc::clone(&was_up),
         exit_tx,
     );
 
@@ -1112,6 +1117,11 @@ async fn spawn_peer_task_inner<A>(
     let now = Instant::now();
     let mut inner_g = inner.lock().unwrap();
     if let Some(entry) = inner_g.peers.get_mut(&node) {
+        // Publish the generation before moving its command sender into the
+        // entry. If the peer was removed while connecting, this stays false;
+        // dropping the local sender then stops the unpublished actor without
+        // fabricating a PeerDown event.
+        was_up.store(true, Ordering::Release);
         entry.state = PeerInternalState::Up {
             cmd_tx,
             shutdown,
@@ -1432,6 +1442,7 @@ async fn run_supervisor<A>(
     while let Some(ExitNotice {
         node,
         epoch,
+        was_up,
         reason,
     }) = exit_rx.recv().await
     {
@@ -1459,13 +1470,11 @@ async fn run_supervisor<A>(
             // `PeerDown` for that freshly-healthy peer -- a caller
             // mirroring state would mark a live peer as down.
             //
-            // Suppress only when the current entry is `Up` under a
-            // *different* generation than the one this notice belongs to.
-            // The clean-removal case (entry absent) and the still-connecting
-            // re-add (entry present but not yet `Up`) both legitimately
-            // describe the removed generation's departure, so they still
-            // emit -- the matching `PeerUp` for the re-add follows on its
-            // own when the fresh generation reaches `Up`.
+            // Suppress actors that were never published as `Up` (a peer
+            // removed while its connector was still running) and notices
+            // whose slot is already held by a different `Up` generation.
+            // A published generation with no current entry, or with a fresh
+            // re-add still connecting, still describes a real departure.
             let now = Instant::now();
             let mut inner = inner_arc.lock().unwrap();
             let current_up_epoch = match inner.peers.get(&node) {
@@ -1475,7 +1484,7 @@ async fn run_supervisor<A>(
                 }) => Some(*e),
                 _ => None,
             };
-            if emit_clean_disconnect(current_up_epoch, epoch) {
+            if emit_clean_disconnect(was_up, current_up_epoch, epoch) {
                 inner.push_event(PoolEvent::PeerDown {
                     node,
                     reason: PeerDownReason::Disconnect,
@@ -1587,20 +1596,22 @@ fn skip_reason<A: AsyncAdapter>(entry: &PeerEntry<A>) -> SkipReason {
 /// Decide whether a clean-shutdown [`ExitNotice`] (`reason: None`) should
 /// still emit a `PoolEvent::PeerDown { reason: Disconnect }`.
 ///
+/// `was_up` records whether this actor generation was installed and published
+/// via `PeerUp`. An actor created after its connecting entry was removed was
+/// never visible as healthy and therefore cannot have a down transition.
+///
 /// `current_up_epoch` is `Some(epoch)` when an entry for the node currently
 /// exists *and* is `Up` (carrying that generation's epoch); `None` when the
 /// node has no entry or its entry is not yet `Up` (e.g. a re-add still
 /// `Connecting`). `notice_epoch` is the epoch the clean-shutdown notice
 /// belongs to.
 ///
-/// Suppress the event only when a *different* `Up` generation already holds
-/// the slot: that is the `remove_peer` + `add_peer` race where the fresh
-/// connection is healthy, and a `PeerDown` would mark a live peer as down.
-/// Every other case (no entry, still connecting, or -- defensively -- the
-/// same generation still `Up`) emits, describing the removed generation's
-/// departure. See the call site in [`run_supervisor`] for the full rationale.
-fn emit_clean_disconnect(current_up_epoch: Option<u64>, notice_epoch: u64) -> bool {
-    !matches!(current_up_epoch, Some(e) if e != notice_epoch)
+/// Published generations are also suppressed when a *different* `Up`
+/// generation already holds the slot: that is the `remove_peer` + `add_peer`
+/// race where a `PeerDown` would mark the fresh connection down. See the call
+/// site in [`run_supervisor`] for the full rationale.
+fn emit_clean_disconnect(was_up: bool, current_up_epoch: Option<u64>, notice_epoch: u64) -> bool {
+    was_up && !matches!(current_up_epoch, Some(e) if e != notice_epoch)
 }
 
 /// Classification of a peer during the `fan_out_wait_connecting` poll loop.
@@ -1718,6 +1729,7 @@ fn build_peer_body<A>(
     actor: PeerActor<A>,
     cmd_rx: mpsc::Receiver<ActorRequest<A>>,
     shutdown: Arc<tokio::sync::Notify>,
+    was_up: Arc<AtomicBool>,
     exit_tx: mpsc::UnboundedSender<ExitNotice>,
 ) -> (BoxFuture<'static, ()>, oneshot::Receiver<()>)
 where
@@ -1751,6 +1763,7 @@ where
         let _ = exit_tx.send(ExitNotice {
             node,
             epoch,
+            was_up: was_up.load(Ordering::Acquire),
             reason,
         });
     });
@@ -1839,7 +1852,14 @@ mod tests {
     /// notice is processed, so the departure is emitted.
     #[test]
     fn clean_disconnect_emits_when_no_current_up_entry() {
-        assert!(emit_clean_disconnect(None, 7));
+        assert!(emit_clean_disconnect(true, None, 7));
+    }
+
+    /// A connector that completes after its peer was removed creates an
+    /// unpublished actor generation. Its clean exit is not a down transition.
+    #[test]
+    fn clean_disconnect_suppressed_for_unpublished_generation() {
+        assert!(!emit_clean_disconnect(false, None, 7));
     }
 
     /// The `remove_peer` + `add_peer` race where the fresh connection has
@@ -1847,14 +1867,14 @@ mod tests {
     /// suppressed so the live peer is not marked down.
     #[test]
     fn clean_disconnect_suppressed_when_fresh_up_generation_present() {
-        assert!(!emit_clean_disconnect(Some(8), 7));
+        assert!(!emit_clean_disconnect(true, Some(8), 7));
     }
 
     /// Defensive: a same-generation `Up` entry still emits (the notice
     /// describes that exact generation's clean shutdown).
     #[test]
     fn clean_disconnect_emits_when_same_generation_still_up() {
-        assert!(emit_clean_disconnect(Some(7), 7));
+        assert!(emit_clean_disconnect(true, Some(7), 7));
     }
 
     #[test]
