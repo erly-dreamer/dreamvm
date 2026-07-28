@@ -205,6 +205,11 @@ authentication failure, and unavailable backends do not all use the same OTP
 error. Preserve the pinned runtime's distinction between `badarg`, `notsup`, a
 boolean result, the atom `error`, and structured tuples.
 
+BEAM integers are one semantic type even though DREAM stores small values and
+bignums differently. Crypto range operations accept any mixture of those
+representations without narrowing. `bytes_to_integer/1` also preserves OTP's
+`undefined` sentinel for optional key material.
+
 Tests that merely assert "some error" are not enough for this crate. The class,
 reason, and validation order can be application-visible, especially when OTP
 wrappers catch one shape and let another escape.

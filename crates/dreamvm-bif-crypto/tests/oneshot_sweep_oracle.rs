@@ -19,6 +19,10 @@
 //! - `crypto:mod_pow/3` -- zero-result encodes as `<<>>` (not `<<0>>`), and a
 //!   zero modulus raises `error:badarg` (not the atom `error`). Both probed
 //!   live against OTP 29.0.1.
+//! - `crypto:bytes_to_integer/1` preserves the `undefined` sentinel used for
+//!   optional key material.
+//! - `crypto:rand_uniform/2` accepts mixed small-integer and bignum bounds
+//!   without narrowing either endpoint.
 //! - AEAD decrypt tag mismatch returns the atom `error` as a value (the
 //!   `DecryptResult :: OutPlainText | error` contract) -- the GCM/ChaCha20-
 //!   Poly1305 bad-tag value cases live in `cipher_oracle.rs` / `oracle.rs`.
@@ -27,6 +31,7 @@ use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
+use num_bigint::BigInt;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -585,5 +590,53 @@ fn rand_uniform_contract_matches_otp() {
         error_reason(&err2),
         "badarg",
         "lo == hi must be error:badarg"
+    );
+}
+
+/// OTP 29.0.1 treats small integers and bignums as the same integer domain.
+/// These mixed bounds were probed live against the pinned runtime.
+#[test]
+fn rand_uniform_mixed_full_width_bounds_match_otp() {
+    let table = BifTable::new();
+    let hi: BigInt = BigInt::from(1u8) << 256usize;
+    let positive = call(
+        &table,
+        "rand_uniform",
+        &[Term::int(0), Term::bigint_or_int(hi.clone())],
+    )
+    .expect("mixed smallint/bignum range");
+    let positive = match positive.view() {
+        ReprView::Int(value) => BigInt::from(value),
+        ReprView::BigInt(value) => value.clone(),
+        other => panic!("expected integer, got {other:?}"),
+    };
+    assert!(positive >= BigInt::from(0));
+    assert!(positive < hi);
+
+    let lo: BigInt = -(BigInt::from(1u8) << 192usize);
+    let negative = call(
+        &table,
+        "rand_uniform",
+        &[Term::bigint_or_int(lo.clone()), Term::int(1)],
+    )
+    .expect("mixed bignum/smallint range");
+    let negative = match negative.view() {
+        ReprView::Int(value) => BigInt::from(value),
+        ReprView::BigInt(value) => value.clone(),
+        other => panic!("expected integer, got {other:?}"),
+    };
+    assert!(negative >= lo);
+    assert!(negative < BigInt::from(1));
+}
+
+/// OTP 29.0.1 returns the absent-key sentinel unchanged.
+#[test]
+fn bytes_to_integer_preserves_undefined_like_otp() {
+    let table = BifTable::new();
+    let undefined = atom("undefined");
+    assert_eq!(
+        call(&table, "bytes_to_integer", std::slice::from_ref(&undefined))
+            .expect("undefined is valid optional key material"),
+        undefined
     );
 }

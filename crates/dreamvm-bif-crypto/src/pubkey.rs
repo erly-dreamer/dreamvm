@@ -186,7 +186,7 @@ pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, 
     Ok(biguint_to_term(&result))
 }
 
-/// `crypto:bytes_to_integer(Bin) -> integer()`
+/// `crypto:bytes_to_integer(Bin | undefined) -> integer() | undefined`
 ///
 /// Interpret a binary as a big-endian *unsigned* integer. OTP:
 /// `lib/crypto/src/crypto.erl:4486` -- `bin_to_int(Bin)` does
@@ -198,12 +198,15 @@ pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, 
 /// secret into the kex integer `K`; without it the SSH key exchange fails with
 /// `error:undef`.
 ///
-/// Returns a small integer when the value fits, else a bignum (DREAM's
-/// `bigint_or_int` normalisation, matching OTP's small/big representation).
+/// Returns `undefined` unchanged because OTP uses it for absent optional key
+/// material. A binary returns a small integer when the value fits, else a
+/// bignum (DREAM's `bigint_or_int` normalisation, matching OTP's small/big
+/// representation).
 #[dreamvm_bif_macro::bif(module = "crypto", name = "bytes_to_integer", arity = 1, cost = 5)]
 pub fn bif_bytes_to_integer_1(bin: Term) -> Result<Term, Exception> {
     let bytes = match bin.view() {
         ReprView::Binary(b) => b.to_vec(),
+        ReprView::Atom(atom) if atom.atom().as_str() == "undefined" => return Ok(bin),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     // Big-endian unsigned: an empty binary is 0 (OTP `<<>>` -> 0).
@@ -214,6 +217,7 @@ pub fn bif_bytes_to_integer_1(bin: Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod bytes_to_integer_tests {
     use super::*;
+    use erly_symbols::Atom;
 
     /// `crypto:bytes_to_integer(<<1,2,3,4>>) =:= 16909060` (OTP 29 differential).
     /// Big-endian unsigned: 0x01020304.
@@ -249,6 +253,15 @@ mod bytes_to_integer_tests {
     fn bytes_to_integer_empty_is_zero() {
         let out = bif_bytes_to_integer_1_inner(Term::binary(Vec::new())).expect("ok");
         assert!(matches!(out.view(), ReprView::Int(0)), "got {out:?}");
+    }
+
+    #[test]
+    fn bytes_to_integer_preserves_undefined() {
+        let undefined = Term::atom(Atom::from_utf8(b"undefined").expect("valid atom"));
+        assert_eq!(
+            bif_bytes_to_integer_1_inner(undefined.clone()).expect("undefined is accepted"),
+            undefined
+        );
     }
 }
 

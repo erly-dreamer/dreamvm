@@ -62,7 +62,7 @@
 
 use std::sync::OnceLock;
 
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 use num_traits::Zero;
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -265,39 +265,10 @@ pub fn bif_strong_rand_range_1(range: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "crypto", name = "rand_uniform", arity = 2, cost = 15)]
 pub fn bif_rand_uniform_2(lo_term: Term, hi_term: Term) -> Result<Term, Exception> {
     match (lo_term.view(), hi_term.view()) {
-        // Integer form: both integers (small or bigint).
-        (ReprView::Int(lo), ReprView::Int(hi)) => rand_uniform_integers(lo, hi),
-        (ReprView::Int(lo), _) => {
-            // hi might be a bigint
-            if let ReprView::BigInt(hi_big) = hi_term.view() {
-                let hi_i = bigint_to_i128(hi_big).ok_or_else(badarg_err)?;
-                rand_uniform_integers(lo, hi_i as i64)
-            } else {
-                Err(badarg_err())
-            }
-        }
-        (_, ReprView::Int(hi)) => {
-            if let ReprView::BigInt(lo_big) = lo_term.view() {
-                let lo_i = bigint_to_i128(lo_big).ok_or_else(badarg_err)?;
-                rand_uniform_integers(lo_i as i64, hi)
-            } else {
-                Err(badarg_err())
-            }
-        }
-        (ReprView::BigInt(lo_big), ReprView::BigInt(hi_big)) => {
-            // Both bignums: convert to BigInt arithmetic.
-            let lo_bi =
-                num_bigint::BigInt::from_bytes_be(sign_of_bigint(lo_big), &lo_big.to_bytes_be().1);
-            let hi_bi =
-                num_bigint::BigInt::from_bytes_be(sign_of_bigint(hi_big), &hi_big.to_bytes_be().1);
-            if lo_bi >= hi_bi {
-                return Err(badarg_err());
-            }
-            let range_uint = (hi_bi - &lo_bi).to_biguint().expect("positive range");
-            let offset = rand_below(&range_uint)?;
-            let offset_bi = num_bigint::BigInt::from(offset);
-            let result = offset_bi + lo_bi;
-            Ok(Term::bigint_or_int(result))
+        // Integer form: BEAM small integers and bignums are one semantic type,
+        // so mixed representations must retain the full bignum range.
+        (ReprView::Int(_) | ReprView::BigInt(_), ReprView::Int(_) | ReprView::BigInt(_)) => {
+            rand_uniform_integers(term_to_bigint(&lo_term)?, term_to_bigint(&hi_term)?)
         }
         // Binary mpint form: <<Len:32/big, Bytes/binary>>
         (ReprView::Binary(lo_b), ReprView::Binary(hi_b)) => rand_uniform_mpint(lo_b, hi_b),
@@ -313,34 +284,28 @@ fn badarg_err() -> Exception {
     Exception::error(Term::atom(atom_badarg().clone()))
 }
 
-fn bigint_to_i128(b: &num_bigint::BigInt) -> Option<i128> {
-    use num_traits::ToPrimitive;
-    b.to_i128()
+fn term_to_bigint(term: &Term) -> Result<BigInt, Exception> {
+    match term.view() {
+        ReprView::Int(value) => Ok(BigInt::from(value)),
+        ReprView::BigInt(value) => Ok(value.clone()),
+        _ => Err(badarg_err()),
+    }
 }
 
-fn sign_of_bigint(b: &num_bigint::BigInt) -> num_bigint::Sign {
-    let (sign, _) = b.to_u32_digits();
-    sign
-}
-
-/// Integer form of rand_uniform: [lo, hi) where lo, hi are i64.
+/// Integer form of rand_uniform: [lo, hi) over the full BEAM integer domain.
 ///
 /// OTP handles negative lo by computing rand_uniform_pos(0, hi - lo) + lo.
 /// That is exactly what this function does -- compute a range of (hi - lo),
 /// generate a random in [0, range), then add lo.
-fn rand_uniform_integers(lo: i64, hi: i64) -> Result<Term, Exception> {
+fn rand_uniform_integers(lo: BigInt, hi: BigInt) -> Result<Term, Exception> {
     if lo >= hi {
         return Err(badarg_err());
     }
-    // Range = hi - lo (always positive, fits u64 since i64 range is 2^63-1).
-    // Use i128 to handle lo = i64::MIN, hi = i64::MAX without overflow.
-    let range = (hi as i128 - lo as i128) as u64;
-    let bound = BigUint::from(range);
+    let bound = (&hi - &lo)
+        .to_biguint()
+        .expect("strictly ordered integers have a positive range");
     let offset = rand_below(&bound)?;
-    // offset fits in u64 (< range); lo + offset fits in i128.
-    let result_i128 = lo as i128 + offset.to_u64_digits().first().copied().unwrap_or(0) as i128;
-    let result_bi = num_bigint::BigInt::from(result_i128);
-    Ok(Term::bigint_or_int(result_bi))
+    Ok(Term::bigint_or_int(lo + BigInt::from(offset)))
 }
 
 /// Binary mpint form of rand_uniform: both Lo and Hi are mpints.
@@ -514,6 +479,27 @@ mod tests {
                 v >= *lo && v < *hi,
                 "rand_uniform({lo}, {hi}) = {v}, expected [{lo}, {hi})"
             );
+        }
+    }
+
+    #[test]
+    fn rand_uniform_accepts_mixed_full_width_integer_bounds() {
+        let hi: BigInt = BigInt::from(1u8) << 256usize;
+        for _ in 0..16 {
+            let result = bif_rand_uniform_2_inner(Term::int(0), Term::bigint_or_int(hi.clone()))
+                .expect("mixed smallint/bignum range");
+            let result = term_to_bigint(&result).expect("integer result");
+            assert!(result >= BigInt::ZERO);
+            assert!(result < hi);
+        }
+
+        let lo: BigInt = -(BigInt::from(1u8) << 192usize);
+        for _ in 0..16 {
+            let result = bif_rand_uniform_2_inner(Term::bigint_or_int(lo.clone()), Term::int(1))
+                .expect("mixed bignum/smallint range");
+            let result = term_to_bigint(&result).expect("integer result");
+            assert!(result >= lo);
+            assert!(result < BigInt::from(1));
         }
     }
 
