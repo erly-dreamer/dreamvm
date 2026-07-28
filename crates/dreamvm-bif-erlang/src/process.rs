@@ -17244,11 +17244,9 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let gl_erl = pt.spawn(SpawnOpts::default());
         let caller = caller_erl;
-        let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
-        let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
 
         let gl_term = Term::pid(gl_erl);
-        let dead_term = Term::pid(internal_pid(dead_erl));
+        let dead_term = Term::pid(make_pid());
 
         let result =
             bif_erts_internal_group_leader_2_inner(&caller, gl_term, dead_term, &mut pt).unwrap();
@@ -18011,9 +18009,7 @@ mod tests {
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = caller_erl;
-        let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
-        let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
-        let dead_term = Term::pid(internal_pid(dead_erl));
+        let dead_term = Term::pid(make_pid());
 
         let result = bif_erts_internal_process_flag_3_inner(
             &caller,
@@ -18221,9 +18217,7 @@ mod tests {
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = caller_erl.clone();
-        let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
-        let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
-        let dead_term = Term::pid(internal_pid(dead_erl));
+        let dead_term = Term::pid(make_pid());
 
         let r = fresh_ref(&pt);
         let ref_term = Term::reference(r.clone());
