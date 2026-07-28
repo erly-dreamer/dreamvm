@@ -77,8 +77,9 @@ work are independent programs whose status is owned by their own plans.
      - [x] complete collection parity and connection-scoped retained state
        through ADR 0040; and
      - [ ] complete the remaining terminal lifecycle matrix.
-  7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
-     distribution stack-safety work.
+  7. [ ] Complete `LOCAL_EXT` and the remaining distribution stack-safety
+     work. The standalone erly and DREAM decoders are already
+     default-unbounded.
   8. [x] Finish realistic ports and unchanged-dependency certification.
   9. [ ] Close the terminal compatibility ledger after its named identity/ETF
      prerequisites. The independent certification audits are complete:
@@ -436,15 +437,15 @@ work are independent programs whose status is owned by their own plans.
     code-index promotion seam without coupling visibility to callability.
   - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary on ADR 0040's
     completed identity-provenance wrapper foundation.
-  - [ ] Complete the default-unbounded ETF stack-safety program before removing
-    the remaining default depth ceilings. The
+  - [x] Complete the default-unbounded ETF stack-safety program and remove
+    the decoder default depth ceilings. The
     structural scanner, direct decoder mechanics, deep `Term` destruction,
     exact equality/ordering/hashing, flat sizing, structural clone/copy, direct
     encoding, safe-export walking, generic conversion, and the display-only
     DREAM-to-erly formatting bridge are iterative. The identity rewrite walks
-    are gone; `LOCAL_EXT`, the separate erly/distribution decoder ceiling, and
-    terminal identity evidence remain under their explicit rows. Do not treat
-    direct-codec completion as completing those programs.
+    are gone. `LOCAL_EXT`, cache-on/off distribution identity replay, and
+    terminal identity evidence remain under their explicit rows; they are not
+    decoder depth ceilings.
     - [x] Replace recursive direct ETF container construction with explicit
       build frames while retaining the public legacy construction ceiling.
     - [x] Make deep `Term` destruction, exact equality/ordering/hashing, and flat
@@ -471,8 +472,16 @@ work are independent programs whose status is owned by their own plans.
       ceiling while retaining explicit caller-selected depth and size bounds.
       This direct codec already uses boundary projection rather than an
       identity-rewrite walk.
-    - [ ] Remove the separate erly/distribution decoder ceiling now that
-      VM-local identity provenance and rewrite-walk removal are complete.
+    - [x] Remove the separate erly decoder ceiling. Erly's public decode entry
+      points now use one iterative frame engine with no default nesting limit.
+      Focused evidence covers 50,000-level valid unary and mixed containers,
+      malformed leaves, late-sibling cleanup, and atom-cache resolution on a
+      128 KiB native stack. Adjacent parity checks reject nested compression,
+      bound over-inflation to the declared size plus one byte, reject
+      `NEW_FUN_EXT` environments above 255 entries before allocation, and
+      enforce the 18-bit first-word limit only on the two legacy reference
+      tags. The erly crate rustdoc and scope contract describe the same
+      behavior.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,
