@@ -769,8 +769,6 @@ mod context_tests {
     use erly_symbols::Atom;
     use std::sync::mpsc;
 
-    const NODE: &str = "callback@host";
-
     fn atom(name: &str) -> Atom {
         Atom::from_utf8(name.as_bytes()).expect("valid atom")
     }
@@ -809,13 +807,12 @@ mod context_tests {
         (router, rx)
     }
 
-    fn router() -> (ReplyRouter, mpsc::Receiver<HostOp>) {
-        router_on(NODE)
-    }
-
+    // Keep distributed test nodes distinct: the nested-payload regression
+    // deliberately classifies the next creation as external, which must be
+    // allowed to win over a concurrent pending reservation for that pair.
     #[test]
     fn effects_queue_in_callback_order() {
-        let (router, rx) = router();
+        let (router, rx) = router_on("raw-effects@host");
         let mut context = Context::new(&router);
         let destination = EtfTerm::Pid(context.self_pid().clone());
 
@@ -863,7 +860,7 @@ mod context_tests {
 
     #[test]
     fn callback_etf_payloads_recover_nested_exact_current_identity() {
-        let (router, rx) = router();
+        let (router, rx) = router_on("raw-payloads@host");
         let domain = router.host_op_tx.identity_domain().clone();
         let mut context = Context::new(&router);
         let exact = local_pid(&router, 41);
@@ -907,7 +904,7 @@ mod context_tests {
 
     #[test]
     fn invalid_values_and_closed_vm_return_typed_errors_without_queueing() {
-        let (router, rx) = router();
+        let (router, rx) = router_on("raw-invalid@host");
         let mut context = Context::new(&router);
         let invalid = EtfTerm::Binary(b"not a destination".to_vec());
 

@@ -1563,7 +1563,7 @@ mod context_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn monitor_and_demonitor_queue_without_acknowledgement() {
-        let (router, rx) = router_on("callback@host");
+        let (router, rx) = router_on("typed-monitor@host");
         let mut context = ServiceContext::new(&router);
         let target = router
             .host_op_tx
