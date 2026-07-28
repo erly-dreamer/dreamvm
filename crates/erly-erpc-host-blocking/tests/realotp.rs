@@ -155,7 +155,7 @@ fn rpc_call(
 /// Returns the number of erpc results drained this turn.
 fn pump_host(node: &mut Node, host: &mut ErpcHost) -> usize {
     let events = node.poll(Duration::from_millis(20));
-    host.handle_node_events(&events, node)
+    host.handle_node_events(events, node)
         .expect("handle node events");
     host.drain_results(node).expect("drain results")
 }

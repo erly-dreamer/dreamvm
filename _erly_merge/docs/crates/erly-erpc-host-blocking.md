@@ -82,9 +82,11 @@ stable across the supported range.
   - There is no shared pending map: the decode + decide + reply all happen in
     one place (the event model removed the `Arc<Mutex<SharedState>>` the old
     synchronous handler shared with the drive loop).
-- `ErpcHost::handle_node_events(&[NodeEvent], &mut Node) -> Result<Vec<ErpcEvent>, ErpcHostError<NodeError>>`
+- `ErpcHost::handle_node_events(Vec<NodeEvent>, &mut Node) -> Result<Vec<ErpcEvent>, ErpcHostError<NodeError>>`
   -- the concrete blocking convenience: bridges each `NodeEvent::SpawnRequest`
   into a `SubstrateEvent::SpawnRequest` and threads it through `handle_event`.
+  It consumes the event vector so decoded request payloads move into the
+  handler path rather than being copied.
 - `ErpcHost::drain_results<S: NodeSubstrate>(&mut S) -> Result<usize, ErpcHostError<S::Error>>` --
   drains completed `(pid, result_term)` pairs from the results channel and
   delivers each via `substrate.exit(pid, result_term)`. Returns the count.
@@ -233,6 +235,9 @@ v0.1 ships:
   bounded crossbeam channel (256 work slots, 1024 result slots) provides
   back-pressure. Worker contention scales with `worker_threads`; tune to
   match the caller's CPU budget.
+- Node events and decoded request arguments move through the bridge, removing
+  extra deep copies before work is queued. The worker still retains call
+  context for OTP-compatible outcome encoding.
 - Deferred benchmarks per ADR 0015.
 
 ---

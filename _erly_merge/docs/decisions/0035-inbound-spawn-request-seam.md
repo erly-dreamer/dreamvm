@@ -76,7 +76,7 @@ old drop-guard, which assumed a consumer-held handle, is gone).
 `handle_event::<S: NodeSubstrate>` (generic) -- refuse a non-`erpc:execute_call/4`
 MFA, else allocate a pid, dispatch to the crossbeam pool, reply `Accepted`.
 `drain_results::<S>` delivers via `substrate.exit`. The concrete
-`handle_node_events(&[NodeEvent], &mut Node)` bridges `NodeEvent::SpawnRequest`
+`handle_node_events(Vec<NodeEvent>, &mut Node)` bridges `NodeEvent::SpawnRequest`
 to the generic path. The event model also simplified the host: the
 `Arc<Mutex<SharedState>>` pending map that the old synchronous handler
 shared with the drive loop is gone -- decode and dispatch now happen in one

@@ -170,20 +170,17 @@ impl ErpcHost {
     /// [`SubstrateEvent::SpawnRequest`] and threads it through the
     /// substrate-neutral [`handle_event`](Self::handle_event). The substrate
     /// is the `NodeSubstrateGuard` returned by `Node::substrate().await`; keep
-    /// the guard's lifetime short and release it between calls.
+    /// the guard's lifetime short and release it between calls. The event
+    /// vector is consumed so request payloads move into dispatch without a
+    /// deep clone.
     pub fn handle_node_events<S: NodeSubstrate>(
         &mut self,
-        events: &[erly_node_tokio::NodeEvent],
+        events: Vec<erly_node_tokio::NodeEvent>,
         substrate: &mut S,
     ) -> Result<(), SubErr<S>> {
         for event in events {
             if let erly_node_tokio::NodeEvent::SpawnRequest { request } = event {
-                self.handle_event(
-                    substrate,
-                    SubstrateEvent::SpawnRequest {
-                        request: Box::new(request.as_ref().clone()),
-                    },
-                )?;
+                self.handle_event(substrate, SubstrateEvent::SpawnRequest { request })?;
             }
         }
         Ok(())
@@ -221,12 +218,14 @@ impl ErpcHost {
         // the OTP caller sees a diagnostic atom that matches what a real OTP node
         // would send (erts_internal.erl:1065 and spawn_request BIF in
         // erl_process.c).
-        match decode_erpc_request(&request) {
+        let request_ref = request.ref_.clone();
+        let request_from = request.from.clone();
+        match decode_erpc_request(request) {
             DecodedRequest::Refuse { reason } => {
                 substrate
                     .reply_spawn_request(
-                        &request.ref_,
-                        &request.from,
+                        &request_ref,
+                        &request_from,
                         SpawnResponse::refused(reason),
                     )
                     .map_err(ErpcHostError::Substrate)?;
@@ -264,7 +263,7 @@ impl ErpcHost {
                 });
 
                 substrate
-                    .reply_spawn_request(&request.ref_, &request.from, SpawnResponse::accepted(pid))
+                    .reply_spawn_request(&request_ref, &request_from, SpawnResponse::accepted(pid))
                     .map_err(ErpcHostError::Substrate)?;
             }
             DecodedRequest::Cast { call } => {
@@ -320,7 +319,7 @@ enum DecodedRequest {
 ///     cannot be decoded (non-list, wrong element count, non-Reference `Ref`
 ///     element, non-Atom module/function). Canonical OTP atom from
 ///     `erts_internal.erl:1065`.
-fn decode_erpc_request(request: &SpawnRequest) -> DecodedRequest {
+fn decode_erpc_request(request: SpawnRequest) -> DecodedRequest {
     let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
     if request.mfa.module != erpc_atom {
         return DecodedRequest::Refuse {
@@ -347,34 +346,36 @@ fn arg_decode_failure() -> DecodedRequest {
 }
 
 /// Decode the `[Ref, M, F, ArgList]` argument list of `erpc:execute_call/4`.
-fn decode_call_args(request: &SpawnRequest) -> DecodedRequest {
-    let elements = match &request.args {
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
+fn decode_call_args(mut request: SpawnRequest) -> DecodedRequest {
+    let elements = match &mut request.args {
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => return arg_decode_failure(),
     };
-    if elements.len() != 4 {
-        return arg_decode_failure();
-    }
-    let ref_ = match &elements[0] {
+    let [ref_term, module_term, function_term, args] = match <[Term; 4]>::try_from(elements) {
+        Ok(elements) => elements,
+        Err(_) => return arg_decode_failure(),
+    };
+    let ref_ = match &ref_term {
         Term::Reference(r) => r.clone(),
         _ => return arg_decode_failure(),
     };
-    let module = match &elements[1] {
+    let module = match &module_term {
         Term::Atom(a) => a.clone(),
         _ => return arg_decode_failure(),
     };
-    let function = match &elements[2] {
+    let function = match &function_term {
         Term::Atom(a) => a.clone(),
         _ => return arg_decode_failure(),
     };
-    let args = elements[3].clone();
     DecodedRequest::Call {
         call: ErpcCall {
             ref_: Some(ref_.clone()),
             module,
             function,
             args,
-            from: request.from.clone(),
+            from: request.from,
         },
         reply_ref: ref_,
     }
@@ -384,30 +385,32 @@ fn decode_call_args(request: &SpawnRequest) -> DecodedRequest {
 ///
 /// A cast carries no correlation reference, so the decoded [`ErpcCall`] has
 /// `ref_ == None` (`erpc.erl::execute_cast/3` lines 1284-1298).
-fn decode_cast_args(request: &SpawnRequest) -> DecodedRequest {
-    let elements = match &request.args {
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
+fn decode_cast_args(mut request: SpawnRequest) -> DecodedRequest {
+    let elements = match &mut request.args {
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => return arg_decode_failure(),
     };
-    if elements.len() != 3 {
-        return arg_decode_failure();
-    }
-    let module = match &elements[0] {
+    let [module_term, function_term, args] = match <[Term; 3]>::try_from(elements) {
+        Ok(elements) => elements,
+        Err(_) => return arg_decode_failure(),
+    };
+    let module = match &module_term {
         Term::Atom(a) => a.clone(),
         _ => return arg_decode_failure(),
     };
-    let function = match &elements[1] {
+    let function = match &function_term {
         Term::Atom(a) => a.clone(),
         _ => return arg_decode_failure(),
     };
-    let args = elements[2].clone();
     DecodedRequest::Cast {
         call: ErpcCall {
             ref_: None,
             module,
             function,
             args,
-            from: request.from.clone(),
+            from: request.from,
         },
     }
 }
@@ -789,7 +792,7 @@ mod tests {
         }
     }
 
-    fn expect_refuse(req: &SpawnRequest) -> String {
+    fn expect_refuse(req: SpawnRequest) -> String {
         match decode_erpc_request(req) {
             DecodedRequest::Refuse { reason } => reason.as_str().to_owned(),
             DecodedRequest::Call { .. } => panic!("expected Refuse, got Call"),
@@ -802,13 +805,13 @@ mod tests {
     fn non_erpc_module_refuses_with_system_limit() {
         let mut req = call_spawn_request();
         req.mfa.module = Atom::known("rpc");
-        assert_eq!(expect_refuse(&req), "system_limit");
+        assert_eq!(expect_refuse(req), "system_limit");
     }
 
     /// A well-formed `erpc:execute_call/4` decodes to a `Call` with a ref.
     #[test]
     fn valid_call_request_decodes_to_call() {
-        match decode_erpc_request(&call_spawn_request()) {
+        match decode_erpc_request(call_spawn_request()) {
             DecodedRequest::Call { call, reply_ref } => {
                 assert_eq!(call.module.as_str(), "mymod");
                 assert_eq!(call.function.as_str(), "my_func");
@@ -818,10 +821,31 @@ mod tests {
         }
     }
 
+    /// Decoding consumes the request and moves the potentially large argument
+    /// payload into the handler call.
+    #[test]
+    fn call_request_decode_moves_argument_payload() {
+        let payload = vec![7_u8; 8 * 1024];
+        let payload_ptr = payload.as_ptr();
+        let mut request = call_spawn_request();
+        let Term::List { elements, .. } = &mut request.args else {
+            panic!("call request args must be a list");
+        };
+        elements[3] = Term::Binary(payload);
+
+        match decode_erpc_request(request) {
+            DecodedRequest::Call { call, .. } => match &call.args {
+                Term::Binary(bytes) => assert_eq!(bytes.as_ptr(), payload_ptr),
+                other => panic!("expected binary argument payload, got {other:?}"),
+            },
+            _ => panic!("expected Call"),
+        }
+    }
+
     /// A well-formed `erpc:execute_cast/3` decodes to a `Cast` with no ref.
     #[test]
     fn valid_cast_request_decodes_to_cast() {
-        match decode_erpc_request(&cast_spawn_request()) {
+        match decode_erpc_request(cast_spawn_request()) {
             DecodedRequest::Cast { call } => {
                 assert_eq!(call.module.as_str(), "castmod");
                 assert_eq!(call.function.as_str(), "cast_func");
@@ -836,7 +860,7 @@ mod tests {
     fn cast_wrong_arity_refuses_with_system_limit() {
         let mut req = cast_spawn_request();
         req.mfa.arity = 4;
-        assert_eq!(expect_refuse(&req), "system_limit");
+        assert_eq!(expect_refuse(req), "system_limit");
     }
 
     /// A cast whose arg list has the wrong element count yields
@@ -848,7 +872,7 @@ mod tests {
             elements: vec![Term::Atom(Atom::known("m")), Term::Atom(Atom::known("f"))],
             tail: Box::new(Term::Nil),
         };
-        assert_eq!(expect_refuse(&req), "argument_list_decode_failure");
+        assert_eq!(expect_refuse(req), "argument_list_decode_failure");
     }
 
     /// F-0003: wrong element count in the call arg list yields
@@ -864,7 +888,7 @@ mod tests {
             ],
             tail: Box::new(Term::Nil),
         };
-        assert_eq!(expect_refuse(&req), "argument_list_decode_failure");
+        assert_eq!(expect_refuse(req), "argument_list_decode_failure");
     }
 
     /// F-0003: non-list call args yields `argument_list_decode_failure`.
@@ -872,7 +896,7 @@ mod tests {
     fn non_list_args_refuses_with_argument_list_decode_failure() {
         let mut req = call_spawn_request();
         req.args = Term::Atom(Atom::known("not_a_list"));
-        assert_eq!(expect_refuse(&req), "argument_list_decode_failure");
+        assert_eq!(expect_refuse(req), "argument_list_decode_failure");
     }
 
     /// F-0003: non-Ref first element yields `argument_list_decode_failure`.
@@ -888,6 +912,6 @@ mod tests {
             ],
             tail: Box::new(Term::Nil),
         };
-        assert_eq!(expect_refuse(&req), "argument_list_decode_failure");
+        assert_eq!(expect_refuse(req), "argument_list_decode_failure");
     }
 }

@@ -33,7 +33,7 @@
 //!     let events = node.take_pending_events().await;
 //!     {
 //!         let mut sub = node.substrate().await;
-//!         host.handle_node_events(&events, &mut sub)?;
+//!         host.handle_node_events(events, &mut sub)?;
 //!         host.drain_results(&mut sub)?;
 //!     }
 //!     notified.await;

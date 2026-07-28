@@ -27,7 +27,7 @@
 //!
 //! loop {
 //!     let events = node.poll(Duration::from_millis(100));
-//!     host.handle_node_events(&events, &mut node)?;
+//!     host.handle_node_events(events, &mut node)?;
 //!     host.drain_results(&mut node)?;
 //! }
 //! ```

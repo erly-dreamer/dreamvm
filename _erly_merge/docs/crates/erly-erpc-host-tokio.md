@@ -62,9 +62,11 @@ for the protocol contract.
     (the `&request.from` requester is OTP's `DOP_SPAWN_REPLY` `To`).
   - There is no shared pending map: decode + decide + reply all happen in one
     place.
-- `ErpcHost::handle_node_events<S: NodeSubstrate>(&mut self, events: &[NodeEvent], substrate: &mut S) -> Result<(), ErpcHostError<S::Error>>`
+- `ErpcHost::handle_node_events<S: NodeSubstrate>(&mut self, events: Vec<NodeEvent>, substrate: &mut S) -> Result<(), ErpcHostError<S::Error>>`
   -- the concrete async convenience: bridges each `NodeEvent::SpawnRequest`
   into a `SubstrateEvent::SpawnRequest` and threads it through `handle_event`.
+  It consumes the event vector so decoded request payloads move into the
+  handler path rather than being copied.
 - `ErpcHost::drain_results<S: NodeSubstrate>(&mut self, substrate: &mut S) -> Result<usize, ErpcHostError<S::Error>>`
   -- drains completed `(pid, result_term)` pairs from the results channel and
   delivers each via `substrate.exit(pid, result_term)`. Returns the count.
@@ -180,7 +182,9 @@ v0.1 ships:
 ## Performance budget
 
 Same as the blocking sibling: moderate request rate, dispatch dominated by
-user code. Deferred benchmarks per ADR 0015.
+user code. Node events and decoded request arguments move through the bridge,
+removing extra deep copies before task dispatch. The task still retains call
+context for OTP-compatible outcome encoding. Deferred benchmarks per ADR 0015.
 
 ## Test strategy
 

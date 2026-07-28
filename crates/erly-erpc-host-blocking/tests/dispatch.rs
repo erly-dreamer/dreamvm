@@ -323,7 +323,7 @@ fn handle_node_events_bridges_node_event() {
 
     let events = host
         .handle_node_events(
-            &[NodeEvent::SpawnRequest {
+            vec![NodeEvent::SpawnRequest {
                 request: Box::new(erpc_spawn_request()),
             }],
             &mut node,

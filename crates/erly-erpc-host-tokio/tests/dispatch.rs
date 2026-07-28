@@ -312,7 +312,7 @@ async fn handle_node_events_bridges_node_event() {
     let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Atom(Atom::known("ok")) });
 
     host.handle_node_events(
-        &[NodeEvent::SpawnRequest {
+        vec![NodeEvent::SpawnRequest {
             request: Box::new(erpc_spawn_request()),
         }],
         &mut stub,

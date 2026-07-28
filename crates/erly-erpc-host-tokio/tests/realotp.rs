@@ -142,7 +142,7 @@ async fn drive_host_until_registered(
         let events = node.take_pending_events().await;
         {
             let mut sub = node.substrate().await;
-            host.handle_node_events(&events, &mut sub)
+            host.handle_node_events(events, &mut sub)
                 .expect("handle node events");
         }
         {
