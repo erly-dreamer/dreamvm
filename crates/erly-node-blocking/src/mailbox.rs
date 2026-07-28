@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use erly_etf::Term;
@@ -60,12 +60,31 @@ impl MailboxSlot {
     }
 }
 
+/// A mailbox's guarded state plus the signal used to wake a blocked receiver.
+pub(crate) struct MailboxSlotCell {
+    state: Mutex<MailboxSlot>,
+    ready: Condvar,
+}
+
+impl MailboxSlotCell {
+    fn new(slot: MailboxSlot) -> Self {
+        Self {
+            state: Mutex::new(slot),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, MailboxSlot>> {
+        self.state.lock()
+    }
+}
+
 /// Handle to a per-pid message queue. Obtained via `Node::subscribe`.
 ///
 /// `Mailbox` is `Send` but not `Sync`: only one caller drives a mailbox.
 pub struct Mailbox {
     pub(crate) pid: Pid,
-    pub(crate) slot: Arc<Mutex<MailboxSlot>>,
+    pub(crate) slot: Arc<MailboxSlotCell>,
 }
 
 impl Mailbox {
@@ -81,21 +100,25 @@ impl Mailbox {
     /// subscription was terminated.
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<MailboxEvent>, MailboxError> {
         let deadline = Instant::now() + timeout;
+        let mut slot = self.slot.lock().expect("mailbox slot lock poisoned");
         loop {
-            {
-                let mut slot = self.slot.lock().expect("mailbox slot lock poisoned");
-                if let Some(reason) = slot.killed_reason.clone() {
-                    return Err(MailboxError::Killed { reason });
-                }
-                if let Some(event) = slot.queue.pop_front() {
-                    return Ok(Some(event));
-                }
+            if let Some(reason) = slot.killed_reason.clone() {
+                return Err(MailboxError::Killed { reason });
             }
+            if let Some(event) = slot.queue.pop_front() {
+                return Ok(Some(event));
+            }
+
             let now = Instant::now();
             if now >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            let (guard, _) = self
+                .slot
+                .ready
+                .wait_timeout(slot, deadline - now)
+                .expect("mailbox slot lock poisoned");
+            slot = guard;
         }
     }
 
@@ -214,10 +237,10 @@ pub(crate) enum EnqueueOutcome {
 
 /// Manages all per-pid mailbox slots owned by this node.
 ///
-/// Each slot is an `Arc<Mutex<MailboxSlot>>` shared with the `Mailbox` handle
+/// Each slot is an `Arc<MailboxSlotCell>` shared with the `Mailbox` handle
 /// given to the caller. All operations are O(1) amortised.
 pub(crate) struct MailboxManager {
-    slots: HashMap<Pid, Arc<Mutex<MailboxSlot>>>,
+    slots: HashMap<Pid, Arc<MailboxSlotCell>>,
     /// Tracks which pids have `Backpressure` policy and are currently paused
     /// (above high_water), keyed by the peer node they receive from.
     backpressure_paused: HashMap<NodeName, Vec<Pid>>,
@@ -237,8 +260,8 @@ impl MailboxManager {
         &mut self,
         pid: Pid,
         options: MailboxOptions,
-    ) -> (Arc<Mutex<MailboxSlot>>, Mailbox) {
-        let slot = Arc::new(Mutex::new(MailboxSlot::new(
+    ) -> (Arc<MailboxSlotCell>, Mailbox) {
+        let slot = Arc::new(MailboxSlotCell::new(MailboxSlot::new(
             options.policy,
             options.trap_exit,
         )));
@@ -292,8 +315,8 @@ impl MailboxManager {
         slot.queue.push_back(event);
         let len = slot.queue.len();
 
-        match &slot.policy {
-            MailboxOverflowPolicy::Unbounded => Some(EnqueueOutcome::Ok),
+        let outcome = match &slot.policy {
+            MailboxOverflowPolicy::Unbounded => EnqueueOutcome::Ok,
 
             MailboxOverflowPolicy::Backpressure { high_water, .. } => {
                 let hw = *high_water;
@@ -304,24 +327,35 @@ impl MailboxManager {
                         let paused = self.backpressure_paused.entry(peer.clone()).or_default();
                         if !paused.contains(pid) {
                             paused.push(pid.clone());
-                            return Some(EnqueueOutcome::BackpressureEngaged);
+                            EnqueueOutcome::BackpressureEngaged
+                        } else {
+                            EnqueueOutcome::Ok
                         }
+                    } else {
+                        EnqueueOutcome::Ok
                     }
-                    Some(EnqueueOutcome::Ok)
                 } else {
-                    Some(EnqueueOutcome::Ok)
+                    EnqueueOutcome::Ok
                 }
             }
 
             MailboxOverflowPolicy::KillSubscription { max, reason } => {
                 if len > *max {
                     slot.killed_reason = Some(reason.clone());
-                    Some(EnqueueOutcome::Killed)
+                    EnqueueOutcome::Killed
                 } else {
-                    Some(EnqueueOutcome::Ok)
+                    EnqueueOutcome::Ok
                 }
             }
+        };
+        let killed = matches!(outcome, EnqueueOutcome::Killed);
+        drop(slot);
+        if killed {
+            arc.ready.notify_all();
+        } else {
+            arc.ready.notify_one();
         }
+        Some(outcome)
     }
 
     /// Kill a slot directly (e.g., from EXIT propagation when trap_exit=false).
@@ -333,6 +367,8 @@ impl MailboxManager {
             return None;
         }
         slot.killed_reason = Some(reason.clone());
+        drop(slot);
+        arc.ready.notify_all();
         Some(reason)
     }
 
@@ -394,9 +430,8 @@ impl MailboxManager {
         }
     }
 
-    /// Get a clone of the Arc for direct operations (e.g., push an EXIT into
-    /// the slot regardless of policy when trap_exit=true).
-    pub(crate) fn slot_arc(&self, pid: &Pid) -> Option<Arc<Mutex<MailboxSlot>>> {
+    /// Get a clone of the shared slot for direct state inspection.
+    pub(crate) fn slot_arc(&self, pid: &Pid) -> Option<Arc<MailboxSlotCell>> {
         self.slots.get(pid).cloned()
     }
 
@@ -410,6 +445,8 @@ impl MailboxManager {
 mod backpressure_tests {
     use super::*;
     use erly_symbols::Atom;
+    use std::sync::mpsc;
+    use std::thread;
 
     fn node(s: &str) -> NodeName {
         NodeName::parse(s).expect("valid node name")
@@ -417,6 +454,61 @@ mod backpressure_tests {
 
     fn pid(id: u32) -> Pid {
         Pid::new(Atom::known("n@h"), id, 0, 1)
+    }
+
+    #[test]
+    fn blocked_receiver_wakes_on_enqueue() {
+        let p = pid(1);
+        let mut mgr = MailboxManager::new();
+        let (_, mut mailbox) = mgr.subscribe(
+            p.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let receiver = thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            mailbox.recv(Duration::from_secs(5))
+        });
+
+        waiting_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        mgr.enqueue(&p, msg(), None);
+
+        assert!(matches!(
+            receiver.join().unwrap(),
+            Ok(Some(MailboxEvent::Message(_)))
+        ));
+    }
+
+    #[test]
+    fn blocked_receiver_wakes_when_mailbox_is_killed() {
+        let p = pid(2);
+        let mut mgr = MailboxManager::new();
+        let (_, mut mailbox) = mgr.subscribe(
+            p.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let receiver = thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            mailbox.recv(Duration::from_secs(5))
+        });
+
+        waiting_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        let reason = Term::Atom(Atom::known("shutdown"));
+        mgr.kill_slot(&p, reason.clone());
+
+        assert!(matches!(
+            receiver.join().unwrap(),
+            Err(MailboxError::Killed { reason: observed }) if observed == reason
+        ));
     }
 
     fn bp_policy(high_water: usize, low_water: usize) -> MailboxOverflowPolicy {

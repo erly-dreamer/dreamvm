@@ -91,12 +91,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Payload-free gen_call reply routing.** Sync and Tokio gen_server
-dispatch now retain only the caller PID and reply tag before moving the
-original request envelope into the callback. Reply outcomes carry an
-explicitly payload-free envelope, eliminating the unconditional deep
-request clone from every Rust-side gen_server call. Both focused crate
-suites and the workspace gate are green.
+**Signal-driven blocking mailboxes.** `Mailbox::recv` now parks on a
+per-slot condition variable and wakes directly on enqueue or kill.
+Timeout and dead-letter behavior are unchanged, while idle receivers no
+longer wake every millisecond or impose a polling latency floor. Wakeup
+regressions, the full blocking-node suite including real OTP/TLS tests,
+and the workspace gate are green.
 
 ## Recent discoveries
 

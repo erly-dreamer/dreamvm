@@ -2324,6 +2324,9 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   lookup rather than sorting the complete name table. Backpressure
   release checks temporarily take ownership of their paused-pid
   vector and filter it in place rather than cloning it per poll.
+  An idle `Mailbox::recv` parks on its slot's condition variable;
+  enqueue and kill transitions wake it directly, with no sleep-poll
+  loop or fixed latency floor.
   Per-peer poll cost is `erly-erldist-blocking::poll`'s cost
   plus the pool's bookkeeping.
 - **"Don't be embarrassing."** The node is not in any hot
