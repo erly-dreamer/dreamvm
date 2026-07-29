@@ -8,6 +8,7 @@
 //!   `file`, `generated`, `record`, `text`, `end_location`.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// Source-position annotation. Always carries a line; other fields
 /// are populated when the source compiler retained them.
@@ -23,13 +24,13 @@ pub struct Anno {
     /// File path when the annotation diverges from the enclosing
     /// module's `-file` (re-set by `-file` directives or `-include`
     /// boundaries).
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
     /// Compiler-generated form marker.
     pub generated: bool,
     /// Record-origin marker (Dialyzer leans on this).
     pub record: bool,
     /// Original token text when preserved.
-    pub text: Option<String>,
+    pub text: Option<Arc<str>>,
 }
 
 /// End-of-form location: end-line plus optional end-column.
@@ -77,7 +78,7 @@ impl Anno {
 
     /// Set the file path.
     pub fn with_file(mut self, file: String) -> Self {
-        self.file = Some(file);
+        self.file = Some(file.into());
         self
     }
 
@@ -96,7 +97,7 @@ impl Anno {
 
     /// Set the original token text.
     pub fn with_text(mut self, text: String) -> Self {
-        self.text = Some(text);
+        self.text = Some(text.into());
         self
     }
 }
@@ -163,3 +164,25 @@ impl fmt::Display for AnnoError {
 }
 
 impl std::error::Error for AnnoError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_shares_file_and_text_storage() {
+        let original = Anno::new(12)
+            .with_file("src/example.erl".to_owned())
+            .with_text("example_token".to_owned());
+        let cloned = original.clone();
+
+        assert!(Arc::ptr_eq(
+            original.file.as_ref().expect("file"),
+            cloned.file.as_ref().expect("file")
+        ));
+        assert!(Arc::ptr_eq(
+            original.text.as_ref().expect("text"),
+            cloned.text.as_ref().expect("text")
+        ));
+    }
+}

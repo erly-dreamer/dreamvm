@@ -322,12 +322,12 @@ A single `Anno` type, opaque-ish, carrying:
   introduced in OTP 28; `EndLocation { line: u32, column:
   Option<u32> }` is a public type exported at the crate root;
   absent for older compilers).
-- `file: Option<String>` -- when an inner form's annotation
+- `file: Option<Arc<str>>` -- when an inner form's annotation
   diverges from the enclosing module's `-file` (re-set by
   `-file` directives or `-include` boundaries).
 - `generated: bool` -- compiler-generated forms.
 - `record: bool` -- the `record` annotation Dialyzer leans on.
-- `text: Option<String>` -- the original token text when the
+- `text: Option<Arc<str>>` -- the original token text when the
   source compiler preserved it.
 
 Construction goes through `Anno::new(line)` plus chainable
@@ -640,7 +640,9 @@ or carry explicit engineering-bounded deferral:
     of parse cost.
   - Allocation: one `Vec` per compound shape (clause body,
     tuple, list, type union, ...). Atoms reuse `Arc<str>` from
-    `erly-symbols`. No interning beyond what the ETF crate
+    `erly-symbols`. Annotation file paths and source-token text
+    also use immutable `Arc<str>` storage so AST clones share
+    those payloads. No interning beyond what the ETF crate
     already paid for.
 - Benchmarks: deferred -- see Open questions. Per ADR 0015
   shape 2 (hot-path crate, deferred with trigger): v0.1
