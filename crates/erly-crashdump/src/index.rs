@@ -229,6 +229,30 @@ const TERM_SECTION_TAGS: &[&str] = &[
     "literals",
 ];
 
+fn finish_section<'a>(
+    source: &'a [u8],
+    sections: &mut Vec<SectionRef<'a>>,
+    by_tag: &mut HashMap<&'a str, Vec<SectionRef<'a>>>,
+    atom_hints: &mut AtomHints,
+    (tag, id, body_start): (&'a str, Option<&'a str>, usize),
+    body_end: usize,
+) {
+    let body_len = body_end.saturating_sub(body_start);
+
+    if TERM_SECTION_TAGS.contains(&tag) {
+        atom_hints.scan_section(body_start, &source[body_start..body_start + body_len]);
+    }
+
+    let section = SectionRef {
+        tag,
+        id,
+        body_offset: body_start,
+        body_len,
+    };
+    by_tag.entry(tag).or_default().push(section);
+    sections.push(section);
+}
+
 /// Build the section index from a validated UTF-8 string.
 ///
 /// Returns the index, whether `=end` was found (the complement of
@@ -246,12 +270,11 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
     //
     // We track byte offsets by walking the source as bytes while using the
     // already-validated UTF-8 slice for line iteration.
-
-    // Collect (byte_offset_of_line_start, line_content) for every line.
-    let mut line_offsets: Vec<(usize, &'a str)> = Vec::new();
+    let mut open_section: Option<(&'a str, Option<&'a str>, usize)> = None;
     let mut pos = 0usize;
     for line in text.lines() {
-        line_offsets.push((pos, line));
+        let line_start = pos;
+
         // Advance past the line content plus the newline. `lines()` strips
         // the trailing `\n` (and `\r\n`); we need to account for both.
         pos += line.len();
@@ -263,26 +286,25 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
                 pos += 1;
             }
         }
-    }
-    let total_len = source.len();
 
-    // Find all `=tag` lines and their byte positions.
-    let mut tag_starts: Vec<(usize, usize)> = Vec::new(); // (index_in_line_offsets, byte_offset)
-    for (idx, (byte_off, line)) in line_offsets.iter().enumerate() {
-        if line.starts_with('=') {
-            tag_starts.push((idx, *byte_off));
+        if !line.starts_with('=') {
+            continue;
         }
-    }
 
-    // For each tag line, compute body range = next line's byte offset to
-    // (start of next tag line or total_len).
-    for i in 0..tag_starts.len() {
-        let (tag_line_idx, _tag_byte_off) = tag_starts[i];
-        let tag_line = line_offsets[tag_line_idx].1;
+        if let Some(section) = open_section.take() {
+            finish_section(
+                source,
+                &mut sections,
+                &mut by_tag,
+                &mut atom_hints,
+                section,
+                line_start,
+            );
+        }
 
         // Parse `=tag` or `=tag:id` from the line (strip leading `=`).
         // Slices borrow from `text`, which has lifetime `'a`.
-        let rest = &tag_line[1..]; // after the '='
+        let rest = &line[1..]; // after the '='
         let (tag, id) = if let Some(colon_pos) = rest.find(':') {
             let tag_part = &rest[..colon_pos];
             let id_part = &rest[colon_pos + 1..];
@@ -306,38 +328,18 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
             continue;
         }
 
-        // Body starts at the first byte of the line after the tag line.
-        let body_start = if tag_line_idx + 1 < line_offsets.len() {
-            line_offsets[tag_line_idx + 1].0
-        } else {
-            total_len
-        };
+        open_section = Some((tag, id, pos));
+    }
 
-        // Body ends just before the next tag line (or at total_len).
-        let body_end = if i + 1 < tag_starts.len() {
-            let (_next_tag_line_idx, next_tag_byte_off) = tag_starts[i + 1];
-            next_tag_byte_off
-        } else {
-            total_len
-        };
-
-        let body_len = body_end.saturating_sub(body_start);
-
-        if TERM_SECTION_TAGS.contains(&tag) {
-            atom_hints.scan_section(body_start, &source[body_start..body_start + body_len]);
-        }
-
-        let section = SectionRef {
-            tag,
-            id,
-            body_offset: body_start,
-            body_len,
-        };
-        // Populate the secondary tag index. `tag` borrows from `text`
-        // which has lifetime `'a`, so the HashMap key is valid for the
-        // lifetime of the index.
-        by_tag.entry(tag).or_default().push(section);
-        sections.push(section);
+    if let Some(section) = open_section {
+        finish_section(
+            source,
+            &mut sections,
+            &mut by_tag,
+            &mut atom_hints,
+            section,
+            source.len(),
+        );
     }
 
     (
@@ -489,6 +491,20 @@ mod tests {
             1,
             "=end must not appear in the section list"
         );
+    }
+
+    /// Streaming finalization preserves CRLF offsets and empty bodies.
+    #[test]
+    fn build_index_crlf_and_consecutive_sections() {
+        let src = b"=first\r\n=second:id\r\nbody\r\n=end\r\n";
+        let text = std::str::from_utf8(src).unwrap();
+        let (index, found_end, _hints) = build_index(src, text);
+
+        assert!(found_end);
+        assert_eq!(index.sections.len(), 2);
+        assert_eq!(index.body_at(&index.sections[0]), b"");
+        assert_eq!(index.sections[1].id, Some("id"));
+        assert_eq!(index.body_at(&index.sections[1]), b"body\r\n");
     }
 
     /// Section with a colon id: tag and id are parsed correctly.

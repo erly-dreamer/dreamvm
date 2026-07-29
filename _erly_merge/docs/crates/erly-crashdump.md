@@ -813,9 +813,11 @@ via `is_truncated()`.
 - Workload: per-crash-dump-file. Sizes range from a few hundred
   KB (small library application crash) to multiple GB (large
   production node with millions of processes / large heaps).
-  The parser is single-pass over the bytes; allocation is
-  one `Vec` per typed projection plus a `SectionIndex` of
-  borrows.
+  The section index scans the bytes once and retains only the
+  current open section while walking body lines; its auxiliary
+  memory scales with section count, not source line count.
+  Allocation is one `Vec` per typed projection plus a
+  `SectionIndex` of borrows.
 - Budget: linear in file size, under 2 seconds per GB on a
   modern machine for the typed-projection pipeline. The
   section-index build is the hot path; per-line parsing of
