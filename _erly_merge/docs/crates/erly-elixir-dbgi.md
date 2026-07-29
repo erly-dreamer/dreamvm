@@ -364,7 +364,8 @@ existing caps provide.
   borrowed bytes before allocating their owned result. Top-level
   metadata values move out of the owned map pair list, including
   the complete definitions tree, rather than being deep-cloned
-  before decoding.
+  before decoding. Each struct field descriptor extracts its
+  name, default, and required flag in one pair traversal.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that processes hundreds of modules per second.
 

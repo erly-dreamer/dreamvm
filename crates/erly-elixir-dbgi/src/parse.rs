@@ -297,28 +297,14 @@ fn decode_struct_def(term: Term) -> Result<StructDef, DbgiError> {
     let mut enforce_keys: Vec<Atom> = Vec::new();
 
     for entry in entries {
-        match &entry {
-            Term::Map(pairs) => {
-                let field_name = extract_atom_from_pairs(pairs, "field", "struct field:field")?;
-                let default = extract_term_from_pairs(pairs, "default")
-                    .ok_or(DbgiError::MissingKey { key: "default" })?;
-                let required = extract_bool_from_pairs(pairs, "required")?;
-
-                if required {
-                    enforce_keys.push(field_name.clone());
-                }
-                fields.push(StructField {
-                    name: field_name,
-                    default,
-                });
-            }
-            other => {
-                return Err(DbgiError::UnexpectedShape {
-                    reason: "struct field descriptor",
-                    payload: describe(other),
-                });
-            }
+        let (field_name, default, required) = decode_struct_field(entry)?;
+        if required {
+            enforce_keys.push(field_name.clone());
         }
+        fields.push(StructField {
+            name: field_name,
+            default,
+        });
     }
 
     Ok(StructDef {
@@ -327,67 +313,52 @@ fn decode_struct_def(term: Term) -> Result<StructDef, DbgiError> {
     })
 }
 
-/// Extract an atom-valued key from a map pair list.
-fn extract_atom_from_pairs(
-    pairs: &[(Term, Term)],
-    key: &'static str,
-    context: &'static str,
-) -> Result<Atom, DbgiError> {
-    for (k, v) in pairs {
-        if let Term::Atom(a) = k
-            && a.as_str() == key
-        {
-            return match v {
-                Term::Atom(name) => Ok(name.clone()),
-                other => Err(DbgiError::UnexpectedShape {
-                    reason: context,
-                    payload: describe(other),
-                }),
-            };
+/// Decode one struct field descriptor with a single map-pair traversal.
+///
+/// `required` defaults to false when absent. Present non-boolean values remain
+/// typed errors rather than being silently treated as non-required.
+fn decode_struct_field(entry: Term) -> Result<(Atom, Term, bool), DbgiError> {
+    let pairs = expect_map(entry, "struct field descriptor")?;
+    let mut field_name = None;
+    let mut default = None;
+    let mut required = None;
+
+    for (key, value) in pairs {
+        let Term::Atom(key) = &key else {
+            continue;
+        };
+        match key.as_str() {
+            "field" if field_name.is_none() => match &value {
+                Term::Atom(name) => field_name = Some(name.clone()),
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "struct field:field",
+                        payload: describe(other),
+                    });
+                }
+            },
+            "default" if default.is_none() => default = Some(value),
+            "required" if required.is_none() => {
+                required = Some(match &value {
+                    Term::Atom(value) if value.as_str() == "true" => true,
+                    Term::Atom(value) if value.as_str() == "false" => false,
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "boolean field: expected atom true or false",
+                            payload: describe(other),
+                        });
+                    }
+                });
+            }
+            _ => {}
         }
     }
-    Err(DbgiError::MissingKey { key })
-}
 
-/// Extract an arbitrary-term value from a map pair list.
-fn extract_term_from_pairs(pairs: &[(Term, Term)], key: &str) -> Option<Term> {
-    pairs.iter().find_map(|(k, v)| {
-        if let Term::Atom(a) = k
-            && a.as_str() == key
-        {
-            Some(v.clone())
-        } else {
-            None
-        }
-    })
-}
-
-/// Extract a boolean atom from a map pair list.
-///
-/// - Key absent: `Ok(false)` (the default for fields not in `@enforce_keys`).
-/// - Key present, value atom `true`: `Ok(true)`.
-/// - Key present, value atom `false`: `Ok(false)`.
-/// - Key present, value is not `true` or `false` atom: `Err(UnexpectedShape)`.
-///
-/// A non-boolean value surfaces as a typed error rather than being coerced
-/// to `false`, so malformed struct field descriptors are not silently
-/// treated as non-required.
-fn extract_bool_from_pairs(pairs: &[(Term, Term)], key: &'static str) -> Result<bool, DbgiError> {
-    for (k, v) in pairs {
-        if let Term::Atom(a) = k
-            && a.as_str() == key
-        {
-            return match v {
-                Term::Atom(b) if b.as_str() == "true" => Ok(true),
-                Term::Atom(b) if b.as_str() == "false" => Ok(false),
-                other => Err(DbgiError::UnexpectedShape {
-                    reason: "boolean field: expected atom true or false",
-                    payload: describe(other),
-                }),
-            };
-        }
-    }
-    Ok(false)
+    Ok((
+        field_name.ok_or(DbgiError::MissingKey { key: "field" })?,
+        default.ok_or(DbgiError::MissingKey { key: "default" })?,
+        required.unwrap_or(false),
+    ))
 }
 
 // ---------------------------------------------------------------------------
