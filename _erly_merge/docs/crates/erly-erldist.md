@@ -1366,11 +1366,12 @@ crate does.
     a `Send` carrying a 100-byte ETF payload under 5
     microseconds per message on the validation host
     (commodity x86_64 Linux).
-- **Allocation posture.** `Connection::feed_bytes` reuses a
-  single internal buffer. Complete frame bodies borrow from that
-  buffer, and a batch of frames advances a cursor before compacting
-  any unread suffix once, rather than allocating and shifting the
-  accumulator per frame. `Connection::send` appends the length
+- **Allocation posture.** `Handshake::feed_bytes` and
+  `Connection::feed_bytes` each reuse a single internal buffer.
+  Complete frame bodies borrow from that buffer, and a batch of
+  frames advances a cursor before compacting any unread suffix once,
+  rather than allocating and shifting the accumulator per frame.
+  `Connection::send` appends the length
   prefix, distribution header, control term, and payload directly
   into the returned wire buffer; fragmented messages use one
   concatenated output buffer rather than a temporary vector per

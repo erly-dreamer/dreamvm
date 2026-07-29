@@ -699,19 +699,26 @@ impl Handshake {
     /// parsed; any trailing bytes beyond the last complete packet are
     /// retained in the internal buffer.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<HandshakeEvent> {
-        self.buffer.extend_from_slice(bytes);
+        // Keep the accumulator local so handlers can mutate the handshake
+        // while frame bodies borrow directly from it. Advance a cursor across
+        // complete frames and compact any unread suffix once before returning.
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
+        let mut consumed = 0;
 
         loop {
             if self.state.is_terminal() || self.state.is_paused() {
                 break;
             }
+            let unread = &buffer[consumed..];
+
             // AwaitingAliveReply: the acceptor has sent "alive" and is waiting
             // for the initiator's reply frame. Process it inline (not paused;
             // the reply arrives as a normal framed packet).
             if self.state.is_awaiting_alive_reply() {
                 let prefix = self.framing.prefix_len();
-                let frame_len = match self.framing.decode_len(&self.buffer) {
+                let frame_len = match self.framing.decode_len(unread) {
                     Some(n) => n,
                     None => break,
                 };
@@ -722,18 +729,19 @@ impl Handshake {
                     }));
                     break;
                 }
-                if self.buffer.len() < prefix + frame_len {
+                if unread.len() < prefix + frame_len {
                     break;
                 }
-                let body: Vec<u8> = self.buffer[prefix..prefix + frame_len].to_vec();
-                self.buffer.drain(..prefix + frame_len);
-                let new_events = self.handle_alive_reply(&body);
+                let frame_end = consumed + prefix + frame_len;
+                let body = &buffer[consumed + prefix..frame_end];
+                consumed = frame_end;
+                let new_events = self.handle_alive_reply(body);
                 events.extend(new_events);
                 continue;
             }
             let prefix = self.framing.prefix_len();
             // Need at least `prefix` bytes for the length header.
-            let frame_len = match self.framing.decode_len(&self.buffer) {
+            let frame_len = match self.framing.decode_len(unread) {
                 Some(n) => n,
                 None => break,
             };
@@ -748,13 +756,13 @@ impl Handshake {
                 break;
             }
             // Need length prefix + frame body.
-            if self.buffer.len() < prefix + frame_len {
+            if unread.len() < prefix + frame_len {
                 break;
             }
 
-            // Slice the frame body and advance buffer.
-            let body: Vec<u8> = self.buffer[prefix..prefix + frame_len].to_vec();
-            self.buffer.drain(..prefix + frame_len);
+            let frame_end = consumed + prefix + frame_len;
+            let body = &buffer[consumed + prefix..frame_end];
+            consumed = frame_end;
 
             if body.is_empty() {
                 // Zero-length handshake frame is unexpected; treat as bad message.
@@ -770,6 +778,14 @@ impl Handshake {
             events.extend(new_events);
         }
 
+        if consumed == buffer.len() {
+            buffer.clear();
+        } else if consumed != 0 {
+            let remaining = buffer.len() - consumed;
+            buffer.copy_within(consumed.., 0);
+            buffer.truncate(remaining);
+        }
+        self.buffer = buffer;
         events
     }
 

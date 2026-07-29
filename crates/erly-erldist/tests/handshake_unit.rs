@@ -1155,6 +1155,30 @@ fn feed_bytes_handles_two_frames_in_one_call() {
     assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
 }
 
+#[test]
+fn complete_frame_before_partial_frame_preserves_only_the_unread_suffix() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    let challenge = build_send_challenge(DFlags::default().bits(), 88, 2, "peer@host");
+    let split = challenge.len() - 1;
+    let mut first_read = build_status(b"ok");
+    first_read.extend_from_slice(&challenge[..split]);
+
+    let first_events = hs.feed_bytes(&first_read);
+    assert!(first_events.is_empty());
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallenge));
+
+    let final_events = hs.feed_bytes(&challenge[split..]);
+    assert_eq!(final_events.len(), 1);
+    assert!(matches!(final_events[0], HandshakeEvent::WriteBytes(_)));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
+}
+
 // ---------------------------------------------------------------------------
 // into_connection
 // ---------------------------------------------------------------------------
