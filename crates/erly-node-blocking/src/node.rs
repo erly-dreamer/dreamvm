@@ -1498,18 +1498,18 @@ impl NodeCore {
     /// `MailboxBackpressureReleased` events and skipped peers that remain
     /// paused. Called under a `borrow_mut` that ends before any socket read.
     fn pollable_peers(&mut self) -> Vec<NodeName> {
-        let mut pollable = Vec::new();
-        for name in self.peer_registry.names_sorted() {
-            if self.mailbox_manager.is_paused_for_peer(&name) {
-                if self.mailbox_manager.check_backpressure_release(&name) {
+        let mut pollable = self.peer_registry.names_sorted();
+        pollable.retain(|name| {
+            if self.mailbox_manager.is_paused_for_peer(name) {
+                if self.mailbox_manager.check_backpressure_release(name) {
                     self.pending_events
                         .push_back(NodeEvent::MailboxBackpressureReleased { peer: name.clone() });
                 } else {
-                    continue;
+                    return false;
                 }
             }
-            pollable.push(name);
-        }
+            true
+        });
         pollable
     }
 
