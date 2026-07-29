@@ -740,12 +740,18 @@ impl FileIoDevice {
             ReadMode::Binary => READ_SIZE_BINARY,
             ReadMode::List => READ_SIZE_LIST,
         };
-        let mut tmp = vec![0u8; chunk];
-        let n = self.file.read(&mut tmp)?;
-        if n == 0 {
-            self.eof = true;
-        } else {
-            self.buf.extend_from_slice(&tmp[..n]);
+        let buffered = self.buf.len();
+        self.buf.resize(buffered + chunk, 0);
+        match self.file.read(&mut self.buf[buffered..]) {
+            Ok(0) => {
+                self.buf.truncate(buffered);
+                self.eof = true;
+            }
+            Ok(n) => self.buf.truncate(buffered + n),
+            Err(error) => {
+                self.buf.truncate(buffered);
+                return Err(error);
+            }
         }
         Ok(())
     }

@@ -480,8 +480,10 @@ v0.1 ships:
 **Workload.** Boot-path file reads (one `.app` per application, `.beam` reads
 on demand), occasional `list_dir` / `read_file_info`. Realistic N:
 tens-to-hundreds per boot. **Budget:** "don't be embarrassing" -- file I/O is
-dominated by the OS, not the host plumbing. No benchmark at v0.1
-(ADR 0015 cold-path deferral).
+dominated by the OS, not the host plumbing. Streaming reads append directly
+into the device's retained buffer so repeated fills reuse capacity rather than
+allocating and copying through a temporary chunk. No benchmark at v0.1 (ADR
+0015 cold-path deferral).
 
 ## Runtime stance
 
