@@ -127,19 +127,14 @@ impl PartitionView {
         }
 
         // all_views_union: every node that appears in any normalised view.
-        let mut all_views_union: BTreeSet<NodeName> = BTreeSet::new();
-        for view in normalised.values() {
-            for n in view {
-                all_views_union.insert(n.clone());
-            }
-        }
+        let all_views_union: BTreeSet<&NodeName> = normalised.values().flatten().collect();
 
         // disagreement: for each (observer, normalised view), for each n in
         // all_views_union absent from view, push (n, observer). Self-pairs
         // cannot occur because each normalised view contains its observer.
         let mut disagreement: Vec<(NodeName, NodeName)> = Vec::new();
         for (observer, view) in &normalised {
-            for n in &all_views_union {
+            for &n in &all_views_union {
                 if !view.contains(n) {
                     disagreement.push((n.clone(), observer.clone()));
                 }
