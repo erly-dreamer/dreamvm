@@ -380,7 +380,9 @@ surface as typed `EtsSnapshotError` without panicking.
   Sizes range from a few KB (small lookup table) to a few
   GB (large analytic dump).
 - Budget: linear in input bytes; per-item ETF decode
-  dominates. Memory is O(objects).
+  dominates. Memory is O(objects). Object and MD5-range
+  vectors reserve from the declared header size, bounded by
+  the maximum framed terms the input bytes can contain.
 - "Don't be embarrassing": a 100MB snapshot with 1M
   objects parses in well under 30 seconds on a modern
   host. Cold path; benchmarks deferred per the

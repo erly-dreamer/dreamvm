@@ -20,6 +20,9 @@ use erly_symbols::Atom;
 use crate::error::EtsSnapshotError;
 use crate::types::{EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, EtsSnapshot, EtsTrailer};
 
+const DISK_LOG_HEADER_BYTES: usize = 8;
+const MIN_FRAMED_TERM_BYTES: usize = 10;
+
 /// Parse ETS snapshot bytes (sans-io entry point).
 pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError> {
     // Step 1: validate disk_log framing.
@@ -62,9 +65,10 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
     // each object, in file order. The trailer entry is excluded per the
     // OTP MD5 formula (ets.erl lines 2958-2963).
     let expects_trailer = !header.extended_info.is_empty();
-    let mut objects: Vec<Term> = Vec::new();
+    let object_capacity = declared_object_capacity(header.size, bytes.len());
+    let mut objects: Vec<Term> = Vec::with_capacity(object_capacity);
     let mut trailer: Option<EtsTrailer> = None;
-    let mut item_ranges: Vec<(u64, u32)> = Vec::new();
+    let mut item_ranges: Vec<(u64, u32)> = Vec::with_capacity(object_capacity.saturating_add(1));
     item_ranges.push(header_range);
 
     // item_index tracks the item number across the whole file (header = 0).
@@ -105,6 +109,12 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
         raw_bytes: bytes.to_vec(),
         item_ranges,
     })
+}
+
+fn declared_object_capacity(declared: u64, input_len: usize) -> usize {
+    let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+    let physical_max = input_len.saturating_sub(DISK_LOG_HEADER_BYTES) / MIN_FRAMED_TERM_BYTES;
+    declared.min(physical_max)
 }
 
 /// Map a `DiskLogError` from an entry iterator to an `EtsSnapshotError`.
@@ -476,4 +486,20 @@ fn decode_extended_info(mut term: Term) -> Result<Vec<EtsExtendedInfo>, EtsSnaps
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::declared_object_capacity;
+
+    #[test]
+    fn declared_capacity_uses_header_size_when_input_can_hold_it() {
+        assert_eq!(declared_object_capacity(5, 1_000), 5);
+    }
+
+    #[test]
+    fn declared_capacity_is_bounded_by_input_framing() {
+        assert_eq!(declared_object_capacity(u64::MAX, 108), 10);
+        assert_eq!(declared_object_capacity(1, 8), 0);
+    }
 }
