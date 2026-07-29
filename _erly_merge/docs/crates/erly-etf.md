@@ -2,7 +2,8 @@
 
 Status: ready
 Release: v0.1
-Layer: 2 (see xtask layer map; depends on `erly-symbols`)
+Layer: 2 (see xtask layer map; depends on `erly-symbols` and
+`erly-term-hash`)
 
 ## What this crate is
 
@@ -15,7 +16,8 @@ This crate is the format leg of the BEAM toolbox: every BEAM chunk
 that carries a term payload (Dbgi, Attr, Docs), every distribution
 message, and every `erlang:term_to_binary/1` capture passes through
 it. Per ADR 0001 it sits at layer 2 and depends only on
-`erly-symbols` plus `flate2` for compressed-term decoding.
+`erly-symbols`, the zero-dependency `erly-term-hash` algorithm
+core, plus `flate2` for compressed-term decoding.
 
 ## Scope
 
@@ -147,6 +149,24 @@ Two encode entry points mirroring decode:
 - `encode_with_prefix(&Term) -> Vec<u8>` -- prepends `131`.
 - `encode_term(&Term, &mut Vec<u8>)` -- appends without prefix; used
   by chained encoders and the distribution layer.
+
+Portable hashing entry points live under `portable_hash`:
+
+- `make_hash2(&Term) -> Result<HashOutcome, HashError>` returns OTP's
+  full 32-bit core plus the number of nodes visited.
+- `phash2(&Term)` and `phash2_range(&Term, Range)` apply the
+  `erlang:phash2/1,2` result rules.
+- `make_hash(&Term)` and `phash_range(&Term, Range)` expose the
+  distinct legacy algorithm behind `erlang:phash/2`.
+
+These functions borrow the ETF graph; they do not encode it or clone it.
+The constants and traversal live in `erly-term-hash`, while this crate
+supplies only the structural adapter. Empty and single-field native records
+hash exactly. A multi-field native record returns
+`HashError::NonPortableNativeRecordOrder`: OTP walks its values in a
+VM-local atom-table-index order that `RECORD_EXT` does not carry. Legacy
+`phash` returns `HashError::LegacyNativeRecord` for native records rather
+than inventing a value.
 
 The `DecodeError` enum surfaces specific failure modes: unknown tag,
 truncated input, invalid UTF-8 in atom, invalid float, non-finite

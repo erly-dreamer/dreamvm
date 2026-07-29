@@ -1,0 +1,1225 @@
+//! Representation-neutral OTP-compatible portable term hashing.
+//!
+//! [`make_hash2`] implements the 32-bit core behind
+//! `erlang:phash2/1,2`; [`make_hash`] implements the distinct legacy core
+//! behind `erlang:phash/2`. Concrete term representations implement the
+//! borrowed [`TermSource`] adapter instead of converting their graph into an
+//! owned interchange type.
+//!
+//! The algorithms and constants are transcribed from OTP 29
+//! `erts/emulator/beam/erl_term_hashing.c`. Compound values are walked with
+//! explicit work stacks, so term depth consumes heap space rather than the
+//! Rust call stack.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::borrow::Cow;
+use std::fmt;
+
+/// A value-normalized arbitrary-precision integer.
+///
+/// `magnitude_le` is the absolute value in little-endian base-256. Leading
+/// zero bytes are accepted and ignored by the core. A negative zero is
+/// normalized to integer zero.
+#[derive(Debug, Clone)]
+pub struct BigInteger<'a> {
+    /// Whether the mathematical value is negative.
+    pub negative: bool,
+    /// Absolute-value bytes, least-significant byte first.
+    pub magnitude_le: Cow<'a, [u8]>,
+}
+
+/// A canonical bitstring view.
+///
+/// Bits are MSB-first within each byte, matching ETF and OTP heap bitstrings.
+/// `bit_len` may end within the final byte; unused low bits are ignored.
+#[derive(Debug, Clone)]
+pub struct BitString<'a> {
+    /// Canonical bytes beginning at bit offset zero.
+    pub bytes: Cow<'a, [u8]>,
+    /// Number of significant bits.
+    pub bit_len: usize,
+}
+
+/// The information an adapter has about native-record value storage order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordValueOrder {
+    /// Values are already in definition order.
+    ///
+    /// This is sufficient only for empty and single-field records because OTP
+    /// reorders larger instances by atom-table index.
+    Definition,
+    /// The adapter can provide each field atom's VM table index.
+    AtomTableIndex,
+    /// The source representation does not preserve OTP's value order.
+    Unavailable,
+}
+
+/// One field of a native record.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordField<'a, N> {
+    /// Field-name atom bytes.
+    pub name: &'a [u8],
+    /// VM atom-table index, when preserved by the source.
+    pub atom_table_index: Option<u32>,
+    /// Field value node.
+    pub value: N,
+}
+
+/// A borrowed structural projection of one BEAM term node.
+///
+/// Compound child nodes are obtained through [`TermSource`]'s indexed
+/// accessors. Keeping the projection small avoids allocating a temporary
+/// child vector for tuples, maps, funs, or native records.
+#[derive(Debug, Clone)]
+pub enum TermView<'a, N> {
+    /// An integer carried in a signed machine word.
+    Integer(i64),
+    /// An arbitrary-precision integer.
+    BigInteger(BigInteger<'a>),
+    /// An IEEE-754 double.
+    Float(f64),
+    /// An atom's UTF-8 name bytes.
+    Atom(&'a [u8]),
+    /// The empty list.
+    Nil,
+    /// A process identifier; only the numeric id participates in OTP hashes.
+    Pid(u32),
+    /// A port identifier.
+    Port(u64),
+    /// A reference; only its first id word participates in OTP hashes.
+    Reference(u32),
+    /// A tuple with the supplied arity.
+    Tuple {
+        /// Number of elements.
+        arity: usize,
+    },
+    /// One list cell.
+    Cons {
+        /// Head node.
+        head: N,
+        /// Tail node.
+        tail: N,
+    },
+    /// A map with the supplied pair count.
+    Map {
+        /// Number of key/value pairs.
+        size: usize,
+    },
+    /// A byte-aligned binary.
+    Binary(&'a [u8]),
+    /// A possibly sub-byte bitstring.
+    BitString(BitString<'a>),
+    /// A local fun and its captured environment.
+    LocalFun {
+        /// Defining module atom bytes.
+        module: &'a [u8],
+        /// Function-table index.
+        index: u32,
+        /// Legacy uniqueness word.
+        old_uniq: u32,
+        /// Number of captured terms.
+        env_len: usize,
+    },
+    /// An external `fun M:F/A`.
+    ExternalFun {
+        /// Module atom bytes.
+        module: &'a [u8],
+        /// Function atom bytes.
+        function: &'a [u8],
+        /// Arity.
+        arity: u32,
+    },
+    /// An OTP 29 native-record instance.
+    NativeRecord {
+        /// Defining module atom bytes.
+        module: &'a [u8],
+        /// Record-name atom bytes.
+        name: &'a [u8],
+        /// Whether the definition is exported.
+        exported: bool,
+        /// Number of fields.
+        field_count: usize,
+        /// Information available about instance value order.
+        value_order: RecordValueOrder,
+    },
+}
+
+/// Typed failures from portable hashing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashError {
+    /// A concrete runtime exposed an additive or internal non-BEAM value.
+    UnsupportedTerm {
+        /// Stable human-readable term-family name.
+        kind: &'static str,
+    },
+    /// A multi-field `RECORD_EXT` lacks OTP's VM-local atom-index order.
+    NonPortableNativeRecordOrder {
+        /// Number of fields whose value order cannot be reconstructed.
+        field_count: usize,
+    },
+    /// Legacy `phash` cannot reconstruct OTP 29's internal record definition.
+    LegacyNativeRecord,
+    /// A `TermSource` returned a compound shape without the promised child.
+    InvalidSource {
+        /// Adapter contract that was violated.
+        detail: &'static str,
+    },
+}
+
+impl fmt::Display for HashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedTerm { kind } => {
+                write!(f, "term family `{kind}` has no OTP portable hash")
+            }
+            Self::NonPortableNativeRecordOrder { field_count } => write!(
+                f,
+                "the {field_count}-field native record does not preserve OTP atom-table value order"
+            ),
+            Self::LegacyNativeRecord => f.write_str(
+                "legacy phash for native records requires OTP's internal record-definition layout",
+            ),
+            Self::InvalidSource { detail } => {
+                write!(f, "term-source adapter invariant violated: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HashError {}
+
+/// Full hash result plus the amount of term-graph work performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashOutcome {
+    /// Full 32-bit OTP hash word.
+    pub hash: u32,
+    /// Saturating count of term nodes visited.
+    pub nodes: u32,
+}
+
+/// Borrowed adapter from a concrete term graph to the portable hash core.
+///
+/// The associated [`Node`](TermSource::Node) should be a small `Copy` handle,
+/// normally a reference or a reference-plus-index cursor. The hash engine
+/// stores these handles on its explicit work stack and never clones the
+/// source's term graph.
+pub trait TermSource<'a> {
+    /// A borrowed handle to one term node.
+    type Node: Copy;
+
+    /// Return the graph's root node.
+    fn root(&'a self) -> Self::Node;
+
+    /// Project one node into its immediate or compound shape.
+    fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError>;
+
+    /// Return tuple element `index`.
+    fn tuple_element(&'a self, _node: Self::Node, _index: usize) -> Option<Self::Node> {
+        None
+    }
+
+    /// Return map pair `index`.
+    fn map_pair(&'a self, _node: Self::Node, _index: usize) -> Option<(Self::Node, Self::Node)> {
+        None
+    }
+
+    /// Return local-fun environment element `index`.
+    fn fun_environment(&'a self, _node: Self::Node, _index: usize) -> Option<Self::Node> {
+        None
+    }
+
+    /// Return native-record field `index` in definition order.
+    fn record_field(
+        &'a self,
+        _node: Self::Node,
+        _index: usize,
+    ) -> Option<RecordField<'a, Self::Node>> {
+        None
+    }
+}
+
+const HCONST: u32 = 0x9e37_79b9;
+const HCONST_2: u32 = 0x3c6e_f372;
+const HCONST_3: u32 = 0xdaa6_6d2b;
+const HCONST_4: u32 = 0x78dd_e6e4;
+const HCONST_5: u32 = 0x1715_609d;
+const HCONST_6: u32 = 0xb54c_da56;
+const HCONST_7: u32 = 0x5384_540f;
+const HCONST_9: u32 = 0x8ff3_4781;
+const HCONST_10: u32 = 0x2e2a_c13a;
+const HCONST_11: u32 = 0xcc62_3af3;
+const HCONST_12: u32 = 0x6a99_b4ac;
+const HCONST_13: u32 = 0x08d1_2e65;
+const HCONST_14: u32 = 0xa708_a81e;
+const HCONST_15: u32 = 0x4540_21d7;
+const HCONST_16: u32 = 0xe377_9b90;
+const HCONST_19: u32 = 0xbe1e_08bb;
+const HCONST_23: u32 = HCONST.wrapping_mul(23);
+const NIL_SEED: u32 = 3_468_870_702;
+const NIL_DEF: u32 = 0x02;
+const MAX_SMALL: i64 = (1i64 << 59) - 1;
+const MIN_SMALL: i64 = -(1i64 << 59);
+
+#[inline]
+#[allow(clippy::many_single_char_names)]
+fn mix(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
+    a = a.wrapping_sub(b);
+    a = a.wrapping_sub(c);
+    a ^= c >> 13;
+    b = b.wrapping_sub(c);
+    b = b.wrapping_sub(a);
+    b ^= a << 8;
+    c = c.wrapping_sub(a);
+    c = c.wrapping_sub(b);
+    c ^= b >> 13;
+    a = a.wrapping_sub(b);
+    a = a.wrapping_sub(c);
+    a ^= c >> 12;
+    b = b.wrapping_sub(c);
+    b = b.wrapping_sub(a);
+    b ^= a << 16;
+    c = c.wrapping_sub(a);
+    c = c.wrapping_sub(b);
+    c ^= b >> 5;
+    a = a.wrapping_sub(b);
+    a = a.wrapping_sub(c);
+    a ^= c >> 3;
+    b = b.wrapping_sub(c);
+    b = b.wrapping_sub(a);
+    b ^= a << 10;
+    c = c.wrapping_sub(a);
+    c = c.wrapping_sub(b);
+    c ^= b >> 15;
+    (a, b, c)
+}
+
+struct Hash2Accumulator {
+    hash: u32,
+}
+
+impl Hash2Accumulator {
+    fn new() -> Self {
+        Self { hash: 0 }
+    }
+
+    #[inline]
+    fn uint32_hash_2(&mut self, e1: u32, e2: u32, aconst: u32) {
+        let a = aconst.wrapping_add(e1);
+        let b = aconst.wrapping_add(e2);
+        let (_, _, c) = mix(a, b, self.hash);
+        self.hash = c;
+    }
+
+    #[inline]
+    fn uint32_hash(&mut self, value: u32, aconst: u32) {
+        self.uint32_hash_2(value, 0, aconst);
+    }
+
+    #[inline]
+    fn sint32_hash(&mut self, value: i32, aconst: u32) {
+        if value < 0 {
+            self.uint32_hash((value as i64).unsigned_abs() as u32, aconst);
+        }
+        self.uint32_hash(value as u32, aconst);
+    }
+}
+
+/// OTP's atom-name hash (`erts/emulator/beam/atom.c::atom_hash`).
+///
+/// This is public for adapters that cache the same source-derived atom word;
+/// normal callers use [`make_hash2`] or [`make_hash`].
+pub fn atom_hash(name: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    let mut index = 0;
+    while index < name.len() {
+        let mut value = u32::from(name[index]);
+        if index + 1 < name.len() && (value & 0xfe) == 0xc2 && (name[index + 1] & 0xc0) == 0x80 {
+            value = ((value << 6) | (u32::from(name[index + 1]) & 0x3f)) & 0xff;
+            index += 2;
+        } else {
+            index += 1;
+        }
+        hash = (hash << 4).wrapping_add(value);
+        let high = hash & 0xf000_0000;
+        if high != 0 {
+            hash ^= high >> 24;
+            hash ^= high;
+        }
+    }
+    hash
+}
+
+const BLOCK_HASH_BYTES_PER_ITER: usize = 12;
+
+fn block_hash(block: &[u8], initval: u32) -> u32 {
+    let mut a = HCONST;
+    let mut b = HCONST;
+    let mut c = initval;
+    let remainder = block.len() % BLOCK_HASH_BYTES_PER_ITER;
+    let loop_end = block.len() - remainder;
+    let mut index = 0;
+
+    while index < loop_end {
+        a = a.wrapping_add(
+            u32::from(block[index])
+                + (u32::from(block[index + 1]) << 8)
+                + (u32::from(block[index + 2]) << 16)
+                + (u32::from(block[index + 3]) << 24),
+        );
+        b = b.wrapping_add(
+            u32::from(block[index + 4])
+                + (u32::from(block[index + 5]) << 8)
+                + (u32::from(block[index + 6]) << 16)
+                + (u32::from(block[index + 7]) << 24),
+        );
+        c = c.wrapping_add(
+            u32::from(block[index + 8])
+                + (u32::from(block[index + 9]) << 8)
+                + (u32::from(block[index + 10]) << 16)
+                + (u32::from(block[index + 11]) << 24),
+        );
+        (a, b, c) = mix(a, b, c);
+        index += BLOCK_HASH_BYTES_PER_ITER;
+    }
+
+    let tail = &block[loop_end..];
+    c = c.wrapping_add(block.len() as u32);
+    if tail.len() >= 11 {
+        c = c.wrapping_add(u32::from(tail[10]) << 24);
+    }
+    if tail.len() >= 10 {
+        c = c.wrapping_add(u32::from(tail[9]) << 16);
+    }
+    if tail.len() >= 9 {
+        c = c.wrapping_add(u32::from(tail[8]) << 8);
+    }
+    if tail.len() >= 8 {
+        b = b.wrapping_add(u32::from(tail[7]) << 24);
+    }
+    if tail.len() >= 7 {
+        b = b.wrapping_add(u32::from(tail[6]) << 16);
+    }
+    if tail.len() >= 6 {
+        b = b.wrapping_add(u32::from(tail[5]) << 8);
+    }
+    if tail.len() >= 5 {
+        b = b.wrapping_add(u32::from(tail[4]));
+    }
+    if tail.len() >= 4 {
+        a = a.wrapping_add(u32::from(tail[3]) << 24);
+    }
+    if tail.len() >= 3 {
+        a = a.wrapping_add(u32::from(tail[2]) << 16);
+    }
+    if tail.len() >= 2 {
+        a = a.wrapping_add(u32::from(tail[1]) << 8);
+    }
+    if !tail.is_empty() {
+        a = a.wrapping_add(u32::from(tail[0]));
+    }
+    mix(a, b, c).2
+}
+
+fn is_otp_small(value: i64) -> bool {
+    (MIN_SMALL..=MAX_SMALL).contains(&value)
+}
+
+fn is_ssmall28(value: i64) -> bool {
+    ((value >> 27).wrapping_add(1) as u64) < 2
+}
+
+fn hash_small_integer(hash: &mut Hash2Accumulator, value: i64) {
+    if is_ssmall28(value) {
+        hash.sint32_hash(value as i32, HCONST);
+    } else {
+        let (constant, magnitude) = if value < 0 {
+            (HCONST_10, value.unsigned_abs())
+        } else {
+            (HCONST_11, value as u64)
+        };
+        hash.uint32_hash_2(magnitude as u32, (magnitude >> 32) as u32, constant);
+    }
+}
+
+fn normalized_magnitude(bytes: &[u8]) -> &[u8] {
+    let len = bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |index| index + 1);
+    &bytes[..len]
+}
+
+fn magnitude_as_small(bytes: &[u8], negative: bool) -> Option<i64> {
+    let bytes = normalized_magnitude(bytes);
+    if bytes.len() > 8 {
+        return None;
+    }
+    let mut magnitude = 0u64;
+    for (index, byte) in bytes.iter().enumerate() {
+        magnitude |= u64::from(*byte) << (index * 8);
+    }
+    if negative {
+        if magnitude > (1u64 << 59) {
+            return None;
+        }
+        Some(-(magnitude as i64))
+    } else if magnitude <= MAX_SMALL as u64 {
+        Some(magnitude as i64)
+    } else {
+        None
+    }
+}
+
+fn hash_big_integer(hash: &mut Hash2Accumulator, integer: &BigInteger<'_>) {
+    let bytes = normalized_magnitude(&integer.magnitude_le);
+    let constant = if integer.negative {
+        HCONST_10
+    } else {
+        HCONST_11
+    };
+    if bytes.is_empty() {
+        hash.uint32_hash_2(0, 0, constant);
+        return;
+    }
+    for chunk in bytes.chunks(8) {
+        let mut digit = 0u64;
+        for (index, byte) in chunk.iter().enumerate() {
+            digit |= u64::from(*byte) << (index * 8);
+        }
+        hash.uint32_hash_2(digit as u32, (digit >> 32) as u32, constant);
+    }
+}
+
+fn hash_float(hash: &mut Hash2Accumulator, value: f64) {
+    let value = if value == 0.0 { 0.0 } else { value };
+    let bits = value.to_bits();
+    hash.uint32_hash_2((bits >> 32) as u32, bits as u32, HCONST_12);
+}
+
+fn hash_atom(hash: &mut Hash2Accumulator, name: &[u8]) {
+    let value = atom_hash(name);
+    if hash.hash == 0 {
+        hash.hash = value;
+    } else {
+        hash.uint32_hash(value, HCONST_3);
+    }
+}
+
+enum Hash2Work<N> {
+    Term(N),
+    MapPair,
+    MapTail { saved_hash: u32, saved_xor: u32 },
+}
+
+/// Compute the full 32-bit OTP `make_hash2` word.
+pub fn make_hash2<'a, S>(source: &'a S) -> Result<HashOutcome, HashError>
+where
+    S: TermSource<'a>,
+{
+    make_hash2_node(source, source.root())
+}
+
+/// Compute `erlang:phash2/1`, the low 27 bits of [`make_hash2`].
+pub fn phash2<'a, S>(source: &'a S) -> Result<u32, HashError>
+where
+    S: TermSource<'a>,
+{
+    Ok(make_hash2(source)?.hash & ((1u32 << 27) - 1))
+}
+
+/// Compute `erlang:phash2/2` for a caller-supplied range.
+///
+/// Returns `Ok(None)` when `range` is outside `1..=2^32`. The `2^32`
+/// special case returns the unreduced full hash.
+pub fn phash2_range<'a, S>(source: &'a S, range: u64) -> Result<Option<u32>, HashError>
+where
+    S: TermSource<'a>,
+{
+    if range == 0 || range > (1u64 << 32) {
+        return Ok(None);
+    }
+    let hash = u64::from(make_hash2(source)?.hash);
+    Ok(Some(if range == (1u64 << 32) {
+        hash as u32
+    } else {
+        (hash % range) as u32
+    }))
+}
+
+fn make_hash2_node<'a, S>(source: &'a S, root: S::Node) -> Result<HashOutcome, HashError>
+where
+    S: TermSource<'a>,
+{
+    let mut hash = Hash2Accumulator::new();
+    let mut xor_pairs = 0u32;
+    let mut stack = Vec::new();
+    let mut current = Some(root);
+    let mut nodes = 0u32;
+
+    loop {
+        if let Some(node) = current.take() {
+            nodes = nodes.saturating_add(1);
+            hash2_one(
+                source,
+                &mut hash,
+                &mut xor_pairs,
+                &mut stack,
+                &mut nodes,
+                node,
+            )?;
+        }
+
+        loop {
+            match stack.pop() {
+                None => {
+                    return Ok(HashOutcome {
+                        hash: hash.hash,
+                        nodes,
+                    });
+                }
+                Some(Hash2Work::Term(node)) => {
+                    current = Some(node);
+                    break;
+                }
+                Some(Hash2Work::MapPair) => {
+                    xor_pairs ^= hash.hash;
+                    hash.hash = 0;
+                }
+                Some(Hash2Work::MapTail {
+                    saved_hash,
+                    saved_xor,
+                }) => {
+                    hash.hash = saved_hash;
+                    hash.uint32_hash(xor_pairs, HCONST_19);
+                    xor_pairs = saved_xor;
+                }
+            }
+        }
+    }
+}
+
+fn invalid(detail: &'static str) -> HashError {
+    HashError::InvalidSource { detail }
+}
+
+fn hash2_one<'a, S>(
+    source: &'a S,
+    hash: &mut Hash2Accumulator,
+    xor_pairs: &mut u32,
+    stack: &mut Vec<Hash2Work<S::Node>>,
+    nodes: &mut u32,
+    node: S::Node,
+) -> Result<(), HashError>
+where
+    S: TermSource<'a>,
+{
+    match source.view(node)? {
+        TermView::Integer(value) => {
+            if is_otp_small(value) {
+                hash_small_integer(hash, value);
+            } else {
+                let integer = BigInteger {
+                    negative: value < 0,
+                    magnitude_le: Cow::Owned(
+                        value
+                            .unsigned_abs()
+                            .to_le_bytes()
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                    ),
+                };
+                hash_big_integer(hash, &integer);
+            }
+        }
+        TermView::BigInteger(integer) => {
+            if let Some(value) = magnitude_as_small(&integer.magnitude_le, integer.negative) {
+                hash_small_integer(hash, value);
+            } else {
+                hash_big_integer(hash, &integer);
+            }
+        }
+        TermView::Float(value) => hash_float(hash, value),
+        TermView::Atom(name) => hash_atom(hash, name),
+        TermView::Nil => {
+            if hash.hash == 0 {
+                hash.hash = NIL_SEED;
+            } else {
+                hash.uint32_hash(NIL_DEF, HCONST_2);
+            }
+        }
+        TermView::Pid(number) => hash.uint32_hash(number, HCONST_5),
+        TermView::Port(number) => {
+            hash.uint32_hash_2(number as u32, (number >> 32) as u32, HCONST_6);
+        }
+        TermView::Reference(first) => hash.uint32_hash(first, HCONST_7),
+        TermView::Tuple { arity } => {
+            hash.uint32_hash(arity as u32, HCONST_9);
+            for index in (0..arity).rev() {
+                let child = source
+                    .tuple_element(node, index)
+                    .ok_or_else(|| invalid("tuple element missing"))?;
+                stack.push(Hash2Work::Term(child));
+            }
+        }
+        TermView::Cons { .. } => {
+            hash2_list(source, hash, stack, nodes, node)?;
+        }
+        TermView::Map { size } => {
+            hash.uint32_hash(size as u32, HCONST_16);
+            if size == 0 {
+                return Ok(());
+            }
+            stack.push(Hash2Work::MapTail {
+                saved_hash: hash.hash,
+                saved_xor: *xor_pairs,
+            });
+            hash.hash = 0;
+            *xor_pairs = 0;
+            for index in (0..size).rev() {
+                let (key, value) = source
+                    .map_pair(node, index)
+                    .ok_or_else(|| invalid("map pair missing"))?;
+                stack.push(Hash2Work::MapPair);
+                stack.push(Hash2Work::Term(value));
+                stack.push(Hash2Work::Term(key));
+            }
+        }
+        TermView::Binary(bytes) => hash2_bitstring(
+            hash,
+            &BitString {
+                bytes: Cow::Borrowed(bytes),
+                bit_len: bytes.len().saturating_mul(8),
+            },
+        )?,
+        TermView::BitString(bits) => hash2_bitstring(hash, &bits)?,
+        TermView::LocalFun {
+            module,
+            index,
+            old_uniq,
+            env_len,
+        } => {
+            hash.uint32_hash_2(env_len as u32, atom_hash(module), HCONST);
+            hash.uint32_hash_2(index, old_uniq, HCONST);
+            for env_index in (0..env_len).rev() {
+                let child = source
+                    .fun_environment(node, env_index)
+                    .ok_or_else(|| invalid("fun environment element missing"))?;
+                stack.push(Hash2Work::Term(child));
+            }
+        }
+        TermView::ExternalFun {
+            module,
+            function,
+            arity,
+        } => {
+            hash.uint32_hash_2(arity, atom_hash(module), HCONST);
+            hash.uint32_hash(atom_hash(function), HCONST_14);
+        }
+        TermView::NativeRecord {
+            module,
+            name,
+            exported,
+            field_count,
+            value_order,
+        } => {
+            hash2_native_record(
+                source,
+                hash,
+                stack,
+                nodes,
+                node,
+                module,
+                name,
+                exported,
+                field_count,
+                value_order,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn hash2_bitstring(hash: &mut Hash2Accumulator, bits: &BitString<'_>) -> Result<(), HashError> {
+    if bits.bit_len > bits.bytes.len().saturating_mul(8) {
+        return Err(invalid("bit length exceeds supplied bytes"));
+    }
+    // `make_hash2_helper` deliberately truncates the complete-byte count to
+    // 32 bits on 64-bit hosts for compatibility with older OTP releases.
+    let full_len = (bits.bit_len / 8) & 0xffff_ffff;
+    let tail_bits = bits.bit_len % 8;
+    let constant = HCONST_13.wrapping_add(hash.hash);
+    if full_len == 0 && tail_bits == 0 {
+        hash.hash = constant;
+        return Ok(());
+    }
+    hash.hash = block_hash(&bits.bytes[..full_len], constant);
+    if tail_bits != 0 {
+        let last = bits.bytes[full_len] >> (8 - tail_bits);
+        hash.uint32_hash_2(tail_bits as u32, u32::from(last), HCONST_15);
+    }
+    Ok(())
+}
+
+fn node_as_byte<'a, S>(source: &'a S, node: S::Node) -> Result<Option<u8>, HashError>
+where
+    S: TermSource<'a>,
+{
+    Ok(match source.view(node)? {
+        TermView::Integer(value) if (0..=255).contains(&value) => Some(value as u8),
+        TermView::BigInteger(integer) => {
+            magnitude_as_small(&integer.magnitude_le, integer.negative)
+                .filter(|value| (0..=255).contains(value))
+                .map(|value| value as u8)
+        }
+        _ => None,
+    })
+}
+
+fn hash2_list<'a, S>(
+    source: &'a S,
+    hash: &mut Hash2Accumulator,
+    stack: &mut Vec<Hash2Work<S::Node>>,
+    nodes: &mut u32,
+    first: S::Node,
+) -> Result<(), HashError>
+where
+    S: TermSource<'a>,
+{
+    let mut packed = 0u32;
+    let mut count = 0u32;
+    let mut current = first;
+    let mut is_first = true;
+
+    loop {
+        let TermView::Cons { head, tail } = source.view(current)? else {
+            if count > 0 {
+                hash.uint32_hash(packed, HCONST_4);
+            }
+            stack.push(Hash2Work::Term(current));
+            return Ok(());
+        };
+        if !is_first {
+            *nodes = nodes.saturating_add(1);
+        }
+        is_first = false;
+
+        if let Some(byte) = node_as_byte(source, head)? {
+            packed = (packed << 8).wrapping_add(u32::from(byte));
+            if count == 3 {
+                hash.uint32_hash(packed, HCONST_4);
+                count = 0;
+                packed = 0;
+            } else {
+                count += 1;
+            }
+            if matches!(source.view(tail)?, TermView::Cons { .. }) {
+                current = tail;
+                continue;
+            }
+            if count > 0 {
+                hash.uint32_hash(packed, HCONST_4);
+            }
+            stack.push(Hash2Work::Term(tail));
+            return Ok(());
+        }
+
+        if count > 0 {
+            hash.uint32_hash(packed, HCONST_4);
+        }
+        stack.push(Hash2Work::Term(tail));
+        stack.push(Hash2Work::Term(head));
+        return Ok(());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash2_native_record<'a, S>(
+    source: &'a S,
+    hash: &mut Hash2Accumulator,
+    stack: &mut Vec<Hash2Work<S::Node>>,
+    nodes: &mut u32,
+    node: S::Node,
+    module: &[u8],
+    name: &[u8],
+    exported: bool,
+    field_count: usize,
+    value_order: RecordValueOrder,
+) -> Result<(), HashError>
+where
+    S: TermSource<'a>,
+{
+    let mut definition = Hash2Accumulator::new();
+    definition.uint32_hash((field_count + 3) as u32, HCONST_9);
+    hash_atom(&mut definition, module);
+    hash_atom(&mut definition, name);
+    hash_atom(&mut definition, if exported { b"true" } else { b"false" });
+
+    let mut fields = Vec::with_capacity(field_count);
+    for index in 0..field_count {
+        let field = source
+            .record_field(node, index)
+            .ok_or_else(|| invalid("native-record field missing"))?;
+        hash_atom(&mut definition, field.name);
+        fields.push(field);
+    }
+    *nodes = nodes.saturating_add((field_count + 3) as u32);
+    hash.uint32_hash_2(field_count as u32, definition.hash, HCONST_23);
+
+    match value_order {
+        RecordValueOrder::Definition if field_count <= 1 => {
+            for field in fields.into_iter().rev() {
+                stack.push(Hash2Work::Term(field.value));
+            }
+        }
+        RecordValueOrder::Definition | RecordValueOrder::Unavailable => {
+            return Err(HashError::NonPortableNativeRecordOrder { field_count });
+        }
+        RecordValueOrder::AtomTableIndex => {
+            let mut ordered = Vec::with_capacity(field_count);
+            for field in fields {
+                let atom_index = field
+                    .atom_table_index
+                    .ok_or_else(|| invalid("native-record atom-table index missing"))?;
+                ordered.push((atom_index, field.value));
+            }
+            ordered.sort_unstable_by_key(|(atom_index, _)| *atom_index);
+            if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(invalid("native-record atom-table indexes are not unique"));
+            }
+            for (_, value) in ordered.into_iter().rev() {
+                stack.push(Hash2Work::Term(value));
+            }
+        }
+    }
+    Ok(())
+}
+
+const FUNNY_NUMBER1: u32 = 268_440_163;
+const FUNNY_NUMBER2: u32 = 268_439_161;
+const FUNNY_NUMBER3: u32 = 268_435_459;
+const FUNNY_NUMBER4: u32 = 268_436_141;
+const FUNNY_NUMBER5: u32 = 268_438_633;
+const FUNNY_NUMBER6: u32 = 268_437_017;
+const FUNNY_NUMBER8: u32 = 268_437_511;
+const FUNNY_NUMBER9: u32 = 268_439_627;
+const FUNNY_NUMBER10: u32 = 268_440_479;
+const FUNNY_NUMBER11: u32 = 268_440_577;
+const FUNNY_NUMBER12: u32 = 268_440_581;
+const FUNNY_NUMBER13: u32 = 268_440_593;
+const FUNNY_NUMBER14: u32 = 268_440_611;
+
+struct LegacyAccumulator {
+    hash: u32,
+}
+
+impl LegacyAccumulator {
+    fn new() -> Self {
+        Self { hash: 0 }
+    }
+
+    fn uint32_hash_step(&mut self, value: u32, prime: u32) {
+        for shift in [0, 8, 16, 24] {
+            self.hash = self
+                .hash
+                .wrapping_mul(prime)
+                .wrapping_add((value >> shift) & 0xff);
+        }
+    }
+
+    fn uint32_hash_ret(&mut self, value: u32, prime1: u32, prime2: u32) {
+        self.uint32_hash_step(value, prime1);
+        self.hash = self.hash.wrapping_mul(prime2);
+    }
+}
+
+enum LegacyWork<N> {
+    Term(N),
+    TupleArity(u32),
+    CdrPre(N),
+    ListPost,
+}
+
+/// Compute the full 32-bit OTP legacy `make_hash` word.
+pub fn make_hash<'a, S>(source: &'a S) -> Result<u32, HashError>
+where
+    S: TermSource<'a>,
+{
+    make_hash_node(source, source.root())
+}
+
+/// Compute `erlang:phash/2` for a caller-supplied range.
+///
+/// The result is one-based and may equal `2^32`. Returns `Ok(None)` when
+/// `range` is outside `1..=2^32`.
+pub fn phash_range<'a, S>(source: &'a S, range: u64) -> Result<Option<u64>, HashError>
+where
+    S: TermSource<'a>,
+{
+    if range == 0 || range > (1u64 << 32) {
+        return Ok(None);
+    }
+    let hash = u64::from(make_hash(source)?);
+    Ok(Some(1 + hash % range))
+}
+
+fn make_hash_node<'a, S>(source: &'a S, root: S::Node) -> Result<u32, HashError>
+where
+    S: TermSource<'a>,
+{
+    let mut hash = LegacyAccumulator::new();
+    let mut stack = Vec::new();
+    let mut current = Some(root);
+
+    loop {
+        if let Some(node) = current.take() {
+            make_hash_one(source, &mut hash, &mut stack, node)?;
+        }
+        match stack.pop() {
+            None => return Ok(hash.hash),
+            Some(LegacyWork::Term(node)) => current = Some(node),
+            Some(LegacyWork::TupleArity(arity)) => {
+                hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER9).wrapping_add(arity);
+            }
+            Some(LegacyWork::CdrPre(node)) => {
+                if matches!(source.view(node)?, TermView::Cons { .. }) {
+                    make_hash_list(source, &mut hash, &mut stack, node)?;
+                } else {
+                    stack.push(LegacyWork::ListPost);
+                    current = Some(node);
+                }
+            }
+            Some(LegacyWork::ListPost) => {
+                hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER8);
+            }
+        }
+    }
+}
+
+fn make_hash_one<'a, S>(
+    source: &'a S,
+    hash: &mut LegacyAccumulator,
+    stack: &mut Vec<LegacyWork<S::Node>>,
+    node: S::Node,
+) -> Result<(), HashError>
+where
+    S: TermSource<'a>,
+{
+    match source.view(node)? {
+        TermView::Nil => {
+            hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER3).wrapping_add(1);
+        }
+        TermView::Atom(name) => {
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER1)
+                .wrapping_add(atom_hash(name));
+        }
+        TermView::Integer(value) => legacy_hash_integer(hash, value),
+        TermView::BigInteger(integer) => {
+            if let Some(value) = magnitude_as_small(&integer.magnitude_le, integer.negative) {
+                legacy_hash_integer(hash, value);
+            } else {
+                legacy_hash_big_integer(hash, &integer);
+            }
+        }
+        TermView::Float(value) => {
+            let value = if value == 0.0 { 0.0 } else { value };
+            let bits = value.to_bits();
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER6)
+                .wrapping_add(bits as u32 ^ (bits >> 32) as u32);
+        }
+        TermView::Pid(number) => {
+            hash.uint32_hash_ret(number, FUNNY_NUMBER5, FUNNY_NUMBER6);
+        }
+        TermView::Port(number) => {
+            let high = (number >> 32) as u32;
+            if high != 0 {
+                hash.uint32_hash_step(high, FUNNY_NUMBER11);
+            }
+            hash.uint32_hash_ret(number as u32, FUNNY_NUMBER9, FUNNY_NUMBER10);
+        }
+        TermView::Reference(first) => {
+            hash.uint32_hash_ret(first, FUNNY_NUMBER9, FUNNY_NUMBER10);
+        }
+        TermView::Tuple { arity } => {
+            stack.push(LegacyWork::TupleArity(arity as u32));
+            for index in (0..arity).rev() {
+                let child = source
+                    .tuple_element(node, index)
+                    .ok_or_else(|| invalid("tuple element missing"))?;
+                stack.push(LegacyWork::Term(child));
+            }
+        }
+        TermView::Cons { .. } => make_hash_list(source, hash, stack, node)?,
+        TermView::Binary(bytes) => legacy_hash_bitstring(
+            hash,
+            &BitString {
+                bytes: Cow::Borrowed(bytes),
+                bit_len: bytes.len().saturating_mul(8),
+            },
+        )?,
+        TermView::BitString(bits) => legacy_hash_bitstring(hash, &bits)?,
+        TermView::Map { .. } => {
+            let hash2 = make_hash2_node(source, node)?.hash;
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER13)
+                .wrapping_add(FUNNY_NUMBER14)
+                .wrapping_add(hash2);
+        }
+        TermView::LocalFun {
+            module,
+            index,
+            old_uniq,
+            env_len,
+        } => {
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER10)
+                .wrapping_add(env_len as u32);
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER1)
+                .wrapping_add(atom_hash(module));
+            hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER2).wrapping_add(index);
+            hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER2).wrapping_add(old_uniq);
+            for env_index in (0..env_len).rev() {
+                let child = source
+                    .fun_environment(node, env_index)
+                    .ok_or_else(|| invalid("fun environment element missing"))?;
+                stack.push(LegacyWork::Term(child));
+            }
+        }
+        TermView::ExternalFun {
+            module,
+            function,
+            arity,
+        } => {
+            hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER11).wrapping_add(arity);
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER1)
+                .wrapping_add(atom_hash(module));
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER1)
+                .wrapping_add(atom_hash(function));
+        }
+        TermView::NativeRecord { .. } => return Err(HashError::LegacyNativeRecord),
+    }
+    Ok(())
+}
+
+fn legacy_hash_integer(hash: &mut LegacyAccumulator, value: i64) {
+    let magnitude = value.unsigned_abs();
+    hash.uint32_hash_step(magnitude as u32, FUNNY_NUMBER2);
+    if magnitude >> 32 != 0 {
+        hash.uint32_hash_step((magnitude >> 32) as u32, FUNNY_NUMBER2);
+    }
+    hash.hash = hash.hash.wrapping_mul(if value < 0 {
+        FUNNY_NUMBER4
+    } else {
+        FUNNY_NUMBER3
+    });
+}
+
+fn legacy_hash_big_integer(hash: &mut LegacyAccumulator, integer: &BigInteger<'_>) {
+    let bytes = normalized_magnitude(&integer.magnitude_le);
+    if bytes.is_empty() {
+        for _ in 0..4 {
+            hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER2);
+        }
+    } else {
+        let chunks = bytes.len().div_ceil(8);
+        for (chunk_index, chunk) in bytes.chunks(8).enumerate() {
+            let last = chunk_index + 1 == chunks;
+            let byte_count = if last && chunk.len() <= 4 { 4 } else { 8 };
+            for index in 0..byte_count {
+                let byte = chunk.get(index).copied().unwrap_or(0);
+                hash.hash = hash
+                    .hash
+                    .wrapping_mul(FUNNY_NUMBER2)
+                    .wrapping_add(u32::from(byte));
+            }
+        }
+    }
+    hash.hash = hash.hash.wrapping_mul(if integer.negative {
+        FUNNY_NUMBER4
+    } else {
+        FUNNY_NUMBER3
+    });
+}
+
+fn legacy_hash_bitstring(
+    hash: &mut LegacyAccumulator,
+    bits: &BitString<'_>,
+) -> Result<(), HashError> {
+    if bits.bit_len > bits.bytes.len().saturating_mul(8) {
+        return Err(invalid("bit length exceeds supplied bytes"));
+    }
+    let full_len = bits.bit_len / 8;
+    let tail_bits = bits.bit_len % 8;
+    for byte in &bits.bytes[..full_len] {
+        hash.hash = hash
+            .hash
+            .wrapping_mul(FUNNY_NUMBER1)
+            .wrapping_add(u32::from(*byte));
+    }
+    if tail_bits != 0 {
+        let last = u32::from(bits.bytes[full_len] >> (8 - tail_bits));
+        hash.hash = hash
+            .hash
+            .wrapping_mul(FUNNY_NUMBER1)
+            .wrapping_add(last)
+            .wrapping_mul(FUNNY_NUMBER12)
+            .wrapping_add(tail_bits as u32);
+    }
+    // OTP `hash_binary_bytes` sets `bytesize = BYTE_SIZE(size)`, where
+    // BYTE_SIZE is the count of complete bytes. The partial byte is folded
+    // above but is not included in this final word.
+    let byte_size = full_len as u32;
+    hash.hash = hash
+        .hash
+        .wrapping_mul(FUNNY_NUMBER4)
+        .wrapping_add(byte_size);
+    Ok(())
+}
+
+fn make_hash_list<'a, S>(
+    source: &'a S,
+    hash: &mut LegacyAccumulator,
+    stack: &mut Vec<LegacyWork<S::Node>>,
+    first: S::Node,
+) -> Result<(), HashError>
+where
+    S: TermSource<'a>,
+{
+    let mut current = first;
+    loop {
+        let TermView::Cons { head, tail } = source.view(current)? else {
+            stack.push(LegacyWork::ListPost);
+            stack.push(LegacyWork::Term(current));
+            return Ok(());
+        };
+        if let Some(byte) = node_as_byte(source, head)? {
+            hash.hash = hash
+                .hash
+                .wrapping_mul(FUNNY_NUMBER2)
+                .wrapping_add(u32::from(byte));
+            if matches!(source.view(tail)?, TermView::Cons { .. }) {
+                current = tail;
+                continue;
+            }
+            stack.push(LegacyWork::ListPost);
+            stack.push(LegacyWork::Term(tail));
+            return Ok(());
+        }
+        stack.push(LegacyWork::CdrPre(tail));
+        stack.push(LegacyWork::Term(head));
+        return Ok(());
+    }
+}

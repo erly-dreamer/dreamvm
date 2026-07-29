@@ -70,7 +70,8 @@ agnostic; consumers configure the participation level explicitly.
 ## Layered structure (planned)
 
 ```
-erly-symbols                                       <- layer 1: identity foundation
+erly-symbols   erly-term-hash                     <- layer 1: identity / pure
+   |                    |                                      term foundations
    |
    v
 erly-etf      erly-cookie       erly-erl-term    <- layer 2: smallest format /

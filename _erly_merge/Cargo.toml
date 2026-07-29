@@ -8,6 +8,7 @@ members = [
     "crates/erly-appup",
     "crates/erly-relup",
     "crates/erly-symbols",
+    "crates/erly-term-hash",
     "crates/erly-etf",
     "crates/erly-beam-format",
     "crates/erly-boot-script",

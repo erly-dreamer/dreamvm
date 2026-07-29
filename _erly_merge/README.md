@@ -62,6 +62,9 @@ higher layers add runtime choice (blocking, tokio) and composition.
 - **Identity types** (`erly-symbols`). Atoms, pids, ports, references,
   node names. Every other crate uses these, so a `Pid` in `erly-etf` is
   the same `Pid` you pass to `erly-supervisor-blocking`.
+- **Pure term algorithms** (`erly-term-hash`). OTP-exact `phash2` and
+  legacy `phash` over a borrowed adapter, shared by wire terms and VMs
+  without converting either representation.
 - **Format parsers** (`erly-etf`, `erly-beam-format`, `erly-crashdump`,
   `erly-dets`, `erly-disk-log`, `erly-ets-snapshot`, `erly-mnesia`,
   `erly-cover`, `erly-fprof`, ...). Read bytes, return typed values.

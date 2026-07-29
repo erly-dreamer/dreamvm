@@ -2605,8 +2605,11 @@ fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
 /// (sharing a layer number) rather than introducing sub-layers.
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
-        // Layer 1: identity foundation.
+        // Layer 1: identity and pure term-algorithm foundations.
         ("erly-symbols", 1),
+        // Zero-dependency, representation-neutral OTP phash/phash2 core.
+        // Concrete term crates implement its borrowed TermSource adapter.
+        ("erly-term-hash", 1),
         // Layer 2: format / auth readers and shared data models
         // (same-layer DAGs allowed per ADR 0009;
         // erly-beam-format consumes erly-etf).

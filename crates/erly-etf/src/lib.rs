@@ -136,6 +136,15 @@
 //! shapes; use [`EncodeOpts`] with [`MinorVersion::V0`] or
 //! [`MinorVersion::V1`] to produce legacy-compatible bytes that match
 //! `erlang:term_to_binary/2`'s `{minor_version, 0 | 1}` option.
+//!
+//! ## Portable term hashes
+//!
+//! [`portable_hash`] computes OTP-exact `phash2` and legacy `phash` values
+//! directly over a borrowed [`Term`]. The traversal is iterative and does not
+//! clone the term graph. Multi-field OTP 29 native records return a typed
+//! error because `RECORD_EXT` does not preserve the VM atom-table order that
+//! OTP includes in their value hash; empty and single-field records remain
+//! portable.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -144,6 +153,7 @@ mod decode;
 mod encode;
 mod error;
 mod order;
+pub mod portable_hash;
 mod probe;
 mod term;
 mod term_shape;

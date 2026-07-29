@@ -95,10 +95,12 @@ below it.
 The roadmap (`02-roadmap.md`) is the authoritative inventory and
 sequencing. The tier sketch below is for orientation.
 
-### Tier 1: identity foundation
+### Tier 1: identity and pure term foundations
 
 - `erly-symbols`: atoms, module refs, pids / refs / ports,
   node names.
+- `erly-term-hash`: representation-neutral OTP `phash2` and
+  legacy `phash` over borrowed term adapters.
 
 ### Tier 2: format readers
 

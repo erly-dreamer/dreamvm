@@ -250,10 +250,9 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
 
   **Format parsers:**
   - `erly-dets`: the by-key `lookup` surface ships as an exact
-    linear scan. Hash-slot narrowing is queued behind the reusable
-    OTP-exact `erly-phash2` roadmap item and deprecated `phash`
-    handling; detail and the differential completion boundary live
-    in `docs/crates/erly-dets.md`.
+    linear scan. The reusable OTP-exact `erly-term-hash` core now
+    exists; target-slot integration, collision filtering, and
+    corruption-locality coverage remain in `docs/crates/erly-dets.md`.
   - `erly-erl-term`: utf16/utf32, non-byte-aligned binary sizes,
     signed/little/native segment specifiers (one deferral reason
     was factually wrong; BitBinary already models sub-byte bits).

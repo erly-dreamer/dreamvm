@@ -1475,7 +1475,9 @@ version = "0.1.0"
 dependencies = [
  "criterion 0.5.1",
  "erly-symbols",
+ "erly-term-hash",
  "flate2",
+ "num-bigint",
  "proptest",
  "serde",
  "serde_json",
@@ -2569,6 +2571,10 @@ dependencies = [
  "thiserror",
  "tokio",
 ]
+
+[[package]]
+name = "erly-term-hash"
+version = "0.1.0"
 
 [[package]]
 name = "erly-test-epmd"

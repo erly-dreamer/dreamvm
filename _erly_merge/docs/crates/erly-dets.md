@@ -501,11 +501,13 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   files and deprecated `erlang:phash/2` for v9 files upgraded
   from older releases. Rust's `Hash` and a hash of ETF bytes
   are not substitutes; either can select the wrong slot for a
-  valid key.
+  valid key. That prerequisite now exists in `erly-term-hash`;
+  the DETS pointer integration and its corruption-locality
+  oracle remain the work tracked here.
 
-  Once that primitive exists, this crate already retains the
-  segment-array, segment, and slot pointers needed for a bounded
-  implementation. Derive the linear-hash slot using OTP's `m` /
+  This crate already retains the segment-array, segment, and slot
+  pointers needed for a bounded implementation. Derive the
+  linear-hash slot using OTP's `m` /
   `n` split rule, decode only that slot's single object
   collection, and retain exact-key filtering for collisions.
   Corruption in the selected slot is an error; corruption in an
