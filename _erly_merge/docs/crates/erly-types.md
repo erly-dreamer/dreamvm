@@ -44,6 +44,12 @@ atom, if_in, if_out }` deciding membership in a per-kind atom. Per-kind
 emptiness (the satisfiability check at each `True` leaf path) covers all
 the kinds below.
 
+Context forks use persistent snapshot layers. Existing arena nodes,
+hash-cons entries, computed results, and type bodies become immutable state
+shared by the source and child without cloning their contents. Each context
+then appends to independent local overlays, preserving the rule that types
+minted after a fork are meaningful only in the context that minted them.
+
 ## Scope
 
 ### Type kinds
@@ -340,7 +346,8 @@ first changed child. A changed map shape copies its other owned vectors
 to build the new atom, but an entirely unchanged tuple, function, map,
 user type, or opaque allocates no second replacement payload and does
 not re-intern the branch. Criterion benchmarks for the BDD operations
-(union / intersection / emptiness / substitution) are **required for
+(union / intersection / emptiness / substitution / populated-context
+fork) are **required for
 v0.1** here (not deferred per ADR 0015): this is the one crate whose
 performance is a stated product driver, so it ships measured. Port
 prior-art BDD bench as the starting point.
@@ -351,6 +358,13 @@ canonical assumption atom, and BDD traversal snapshots the same named atom.
 Both operations retain the existing payload rather than allocating another
 argument vector. Empty arguments remain allocation-free; this avoids
 regressing the common zero-arity alias and opaque case.
+
+Forking a populated context moves its current local stores into immutable
+snapshot layers and shares those layers by `Rc`; it does not clone arena
+nodes or hash-map entries. Repeated forks from an unchanged template only
+clone the snapshot handles. A fork that grows adds nodes and map entries to
+its own overlays, so divergent analysis work does not mutate the template or
+sibling forks.
 
 The emptiness walk keeps one mutable positive/negative constraint
 line. Its explicit heap continuation stores the two pre-branch

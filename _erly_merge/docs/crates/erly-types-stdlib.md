@@ -153,7 +153,9 @@ pub fn fresh_ctx_with_widening(widening: WideningParams) -> TypeCtx;
 
 These are convenience wrappers over `TypeCtx::fork()` / `TypeCtx::fork_with_widening()`;
 the per-thread template is initialised lazily on first call and reused
-for all subsequent `fresh_ctx` calls on the same thread.
+for all subsequent `fresh_ctx` calls on the same thread. Forks share the
+template's immutable arena and table snapshots while keeping independent
+local overlays, so repeated calls do not clone the generated corpus state.
 
 ### Generation (no fabrication)
 

@@ -8,11 +8,9 @@
 //! [`TypeCtx`](crate::ctx::TypeCtx); the ctx threads itself through the
 //! algebra, so body resolution is a direct map lookup.
 
-use std::collections::HashMap;
-
 use erly_symbols::TypeRef;
 
-use crate::ctx::Type;
+use crate::ctx::{SnapshotMap, Type};
 
 /// Side-table mapping `(TypeRef, arity)` to the resolved body of a
 /// `-type` declaration.
@@ -25,18 +23,33 @@ use crate::ctx::Type;
 ///   returns: the underlying body of an opaque type, used by
 ///   `substitute_in_module_opaques` to expand opaque references inside
 ///   the defining module (in-module opaque transparency).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct TypeBodyTable {
-    bodies: HashMap<TypeBodyKey, Type>,
-    opaque_bodies: HashMap<TypeBodyKey, Type>,
+    bodies: SnapshotMap<TypeBodyKey, Type>,
+    opaque_bodies: SnapshotMap<TypeBodyKey, Type>,
 }
 
 impl TypeBodyTable {
     pub fn new() -> Self {
         TypeBodyTable {
-            bodies: HashMap::new(),
-            opaque_bodies: HashMap::new(),
+            bodies: SnapshotMap::new(),
+            opaque_bodies: SnapshotMap::new(),
         }
+    }
+
+    pub fn fork(&mut self) -> Self {
+        Self {
+            bodies: self.bodies.fork(),
+            opaque_bodies: self.opaque_bodies.fork(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_snapshot_with(&self, other: &Self) -> bool {
+        self.bodies.shares_snapshot_with(&other.bodies)
+            && self
+                .opaque_bodies
+                .shares_snapshot_with(&other.opaque_bodies)
     }
 
     /// Register a `-type` body. Replaces any existing entry under the

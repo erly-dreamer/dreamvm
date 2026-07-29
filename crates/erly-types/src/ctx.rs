@@ -12,6 +12,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::rc::Rc;
 
 use erly_symbols::{Atom, TypeRef};
 
@@ -42,19 +44,180 @@ pub(crate) enum BinOp {
     And,
 }
 
+#[derive(Debug)]
+struct MapSnapshot<K, V> {
+    parent: Option<Rc<MapSnapshot<K, V>>>,
+    entries: HashMap<K, V>,
+}
+
+/// A hash map whose existing entries become immutable shared state at a fork.
+///
+/// Each ctx writes into its own local overlay. Forking moves that overlay into
+/// an immutable snapshot layer shared by the source and child, so no keys or
+/// values are cloned.
+#[derive(Debug)]
+pub(crate) struct SnapshotMap<K, V> {
+    snapshot: Option<Rc<MapSnapshot<K, V>>>,
+    local: HashMap<K, V>,
+}
+
+impl<K, V> Default for SnapshotMap<K, V> {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            local: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> SnapshotMap<K, V> {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        if let Some(value) = self.local.get(key) {
+            return Some(value);
+        }
+
+        let mut snapshot = self.snapshot.as_deref();
+        while let Some(layer) = snapshot {
+            if let Some(value) = layer.entries.get(key) {
+                return Some(value);
+            }
+            snapshot = layer.parent.as_deref();
+        }
+        None
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        self.local.insert(key, value);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.snapshot = None;
+        self.local.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.snapshot.is_none()
+    }
+
+    pub(crate) fn fork(&mut self) -> Self {
+        if !self.local.is_empty() {
+            self.snapshot = Some(Rc::new(MapSnapshot {
+                parent: self.snapshot.take(),
+                entries: std::mem::take(&mut self.local),
+            }));
+        }
+
+        Self {
+            snapshot: self.snapshot.clone(),
+            local: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_snapshot_with(&self, other: &Self) -> bool {
+        match (&self.snapshot, &other.snapshot) {
+            (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NodeSnapshot {
+    parent: Option<Rc<NodeSnapshot>>,
+    start: usize,
+    nodes: Vec<BddNode>,
+}
+
+#[derive(Debug)]
+struct NodeArena {
+    snapshot: Option<Rc<NodeSnapshot>>,
+    snapshot_len: usize,
+    local: Vec<BddNode>,
+}
+
+impl NodeArena {
+    fn seeded() -> Self {
+        let mut local = Vec::with_capacity(64);
+        local.push(BddNode::False);
+        local.push(BddNode::True);
+        Self {
+            snapshot: None,
+            snapshot_len: 0,
+            local,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.snapshot_len + self.local.len()
+    }
+
+    fn push(&mut self, node: BddNode) {
+        self.local.push(node);
+    }
+
+    fn get(&self, index: usize) -> &BddNode {
+        if index >= self.snapshot_len {
+            return &self.local[index - self.snapshot_len];
+        }
+
+        let mut snapshot = self.snapshot.as_deref();
+        while let Some(layer) = snapshot {
+            if index >= layer.start {
+                return &layer.nodes[index - layer.start];
+            }
+            snapshot = layer.parent.as_deref();
+        }
+        unreachable!("type index must refer to a node in this context")
+    }
+
+    fn fork(&mut self) -> Self {
+        if !self.local.is_empty() {
+            let start = self.snapshot_len;
+            let nodes = std::mem::take(&mut self.local);
+            self.snapshot_len += nodes.len();
+            self.snapshot = Some(Rc::new(NodeSnapshot {
+                parent: self.snapshot.take(),
+                start,
+                nodes,
+            }));
+        }
+
+        Self {
+            snapshot: self.snapshot.clone(),
+            snapshot_len: self.snapshot_len,
+            local: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn shares_snapshot_with(&self, other: &Self) -> bool {
+        match (&self.snapshot, &other.snapshot) {
+            (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// The arena BDD manager. Owns the unique-table (hash-cons), the
 /// computed-table (memoised apply results), the user-type / opaque body
 /// table, and the bounded expand-limit state. Pass it by shared
 /// reference; interior mutability handles the rest.
 pub struct TypeCtx {
     /// The node arena. `nodes[i]` is the `BddNode` for `Type(i)`.
-    nodes: RefCell<Vec<BddNode>>,
+    nodes: RefCell<NodeArena>,
     /// Hash-cons table: `BddNode -> Type`.
-    unique: RefCell<HashMap<BddNode, Type>>,
+    unique: RefCell<SnapshotMap<BddNode, Type>>,
     /// Cross-call apply memoisation for `sup` / `inf`.
-    computed_bin: RefCell<HashMap<(BinOp, Type, Type), Type>>,
+    computed_bin: RefCell<SnapshotMap<(BinOp, Type, Type), Type>>,
     /// Cross-call apply memoisation for `negate`.
-    computed_not: RefCell<HashMap<Type, Type>>,
+    computed_not: RefCell<SnapshotMap<Type, Type>>,
     /// User-type / opaque body resolution table.
     body: RefCell<TypeBodyTable>,
     /// Convergence + expand-limit configuration the ctx was built with.
@@ -83,17 +246,14 @@ impl TypeCtx {
 
     /// Build an empty ctx with explicit widening parameters.
     pub fn with_widening(widening: WideningParams) -> Self {
-        let mut nodes = Vec::with_capacity(64);
-        nodes.push(BddNode::False);
-        nodes.push(BddNode::True);
-        let mut unique = HashMap::with_capacity(64);
+        let mut unique = SnapshotMap::new();
         unique.insert(BddNode::False, FALSE);
         unique.insert(BddNode::True, TRUE);
         TypeCtx {
-            nodes: RefCell::new(nodes),
+            nodes: RefCell::new(NodeArena::seeded()),
             unique: RefCell::new(unique),
-            computed_bin: RefCell::new(HashMap::new()),
-            computed_not: RefCell::new(HashMap::new()),
+            computed_bin: RefCell::new(SnapshotMap::new()),
+            computed_not: RefCell::new(SnapshotMap::new()),
             body: RefCell::new(TypeBodyTable::new()),
             widening,
             expand_depth: Cell::new(0),
@@ -116,19 +276,27 @@ impl TypeCtx {
     /// `erly_types_stdlib::register_stdlib_types`, which costs ~2ms
     /// per call as 403 lattice constructions) across many short-lived
     /// per-SCC or per-module ctxs. Build the template once, fork per
-    /// caller; each fork is a few cheap `RefCell` clones.
+    /// caller. Forking freezes each local store into an immutable snapshot
+    /// layer shared by the source and child; no arena nodes or map entries
+    /// are cloned. Each ctx then grows through independent local overlays.
     ///
     /// `Type` indices minted in the template remain valid in the
     /// fork: both ctxs see the same arena layout. Indices minted in
     /// the fork are NOT valid against the template (the fork's arena
     /// grows independently).
     pub fn fork(&self) -> Self {
+        let nodes = self.nodes.borrow_mut().fork();
+        let unique = self.unique.borrow_mut().fork();
+        let computed_bin = self.computed_bin.borrow_mut().fork();
+        let computed_not = self.computed_not.borrow_mut().fork();
+        let body = self.body.borrow_mut().fork();
+
         TypeCtx {
-            nodes: self.nodes.clone(),
-            unique: self.unique.clone(),
-            computed_bin: self.computed_bin.clone(),
-            computed_not: self.computed_not.clone(),
-            body: self.body.clone(),
+            nodes: RefCell::new(nodes),
+            unique: RefCell::new(unique),
+            computed_bin: RefCell::new(computed_bin),
+            computed_not: RefCell::new(computed_not),
+            body: RefCell::new(body),
             widening: self.widening,
             expand_depth: Cell::new(0),
             bdd_node_count: Cell::new(0),
@@ -175,7 +343,7 @@ impl TypeCtx {
     /// The `BddNode` backing a [`Type`]. Clones the node out of the arena
     /// so the borrow does not outlive the call; nodes are small.
     pub(crate) fn node(&self, t: Type) -> BddNode {
-        self.nodes.borrow()[t.0 as usize].clone()
+        self.nodes.borrow().get(t.0 as usize).clone()
     }
 
     /// `true` if `t` is the `True` (`any()`) constant.
@@ -650,6 +818,82 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn fork_shares_frozen_storage_without_cloning_entries() {
+        let template = TypeCtx::new();
+        let integer = template.integer();
+        let float = template.float();
+        let union = template.union(vec![integer, float]);
+        let _ = template.negation(union);
+
+        let reference = TypeRef::new(
+            erly_symbols::ModuleRef::Erlang("snapshot".parse().unwrap()),
+            "body".parse().unwrap(),
+            0,
+        );
+        template.define_body(&reference, 0, integer);
+
+        let forked = template.fork();
+
+        assert!(
+            template
+                .nodes
+                .borrow()
+                .shares_snapshot_with(&forked.nodes.borrow())
+        );
+        assert!(
+            template
+                .unique
+                .borrow()
+                .shares_snapshot_with(&forked.unique.borrow())
+        );
+        assert!(
+            template
+                .computed_bin
+                .borrow()
+                .shares_snapshot_with(&forked.computed_bin.borrow())
+        );
+        assert!(
+            template
+                .computed_not
+                .borrow()
+                .shares_snapshot_with(&forked.computed_not.borrow())
+        );
+        assert!(
+            template
+                .body
+                .borrow()
+                .shares_snapshot_with(&forked.body.borrow())
+        );
+    }
+
+    #[test]
+    fn nested_forks_read_shared_layers_and_isolate_local_nodes() {
+        let template = TypeCtx::new();
+        let root = template.atom_lit("root".parse().unwrap());
+        let first = template.fork();
+        let first_only = first.atom_lit("first".parse().unwrap());
+        let second = first.fork();
+
+        assert_eq!(second.atom_lit("root".parse().unwrap()), root);
+        assert_eq!(second.atom_lit("first".parse().unwrap()), first_only);
+
+        let first_divergent = first.atom_lit("left".parse().unwrap());
+        let second_divergent = second.atom_lit("right".parse().unwrap());
+        assert_eq!(
+            first_divergent, second_divergent,
+            "independent arenas may reuse the same local index"
+        );
+        assert_eq!(
+            first.kind(first_divergent),
+            TypeKind::Atom(AtomKind::AtomLit("left".parse().unwrap()))
+        );
+        assert_eq!(
+            second.kind(second_divergent),
+            TypeKind::Atom(AtomKind::AtomLit("right".parse().unwrap()))
+        );
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]

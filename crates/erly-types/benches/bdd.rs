@@ -25,6 +25,8 @@
 //!   unaffected named-type atoms (the copy-on-change workload).
 //! - `recursive_named_type_emptiness`: repeated expansion of a parameterized
 //!   recursive alias whose immutable argument payload crosses BDD snapshots.
+//! - `fork_populated_ctx`: repeated isolated forks of a populated template,
+//!   exercising the snapshot-sharing path used by `fresh_ctx`.
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use erly_symbols::{Atom, ModuleRef, TypeRef};
@@ -282,6 +284,31 @@ fn bench_recursive_parameterized_named_type_emptiness(c: &mut Criterion) {
     });
 }
 
+fn bench_fork_populated_ctx(c: &mut Criterion) {
+    let template = TypeCtx::new();
+    for index in 0..4_096 {
+        let atom = template.atom_lit(
+            format!("fork_atom_{index}")
+                .parse()
+                .expect("benchmark atom is valid"),
+        );
+        let reference = TypeRef::new(
+            ModuleRef::erlang("benchmark_types"),
+            Atom::known(&format!("fork_type_{index}")),
+            0,
+        );
+        template.define_body(&reference, 0, atom);
+    }
+
+    // Freeze the populated local stores before measurement. This is the
+    // steady-state path used when a cached template serves repeated forks.
+    drop(template.fork());
+
+    c.bench_function("fork_populated_ctx_4096_entries", |b| {
+        b.iter(|| black_box(template.fork()));
+    });
+}
+
 criterion_group!(
     benches,
     bench_bdd_union_atoms,
@@ -296,5 +323,6 @@ criterion_group!(
     bench_empty_substitution,
     bench_sparse_compound_substitution,
     bench_recursive_parameterized_named_type_emptiness,
+    bench_fork_populated_ctx,
 );
 criterion_main!(benches);
