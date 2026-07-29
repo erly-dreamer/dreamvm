@@ -263,6 +263,38 @@ fn err_source_parse_empty() {
     );
 }
 
+#[test]
+fn duplicate_recognised_properties_keep_the_first_value() {
+    let term = app_tuple(
+        "foo",
+        vec![
+            kv("description", charlist("first")),
+            kv("description", atom("ignored_bad_shape")),
+            kv("modules", atom_list(&["first_module"])),
+            kv("modules", atom("ignored_bad_shape")),
+            kv("maxP", Term::SmallInteger(7)),
+            kv("maxP", atom("ignored_bad_shape")),
+            kv("vendor", Term::SmallInteger(1)),
+            kv("vendor", Term::SmallInteger(2)),
+        ],
+    );
+
+    let app = from_term(&term).expect("later recognised duplicates are ignored");
+    assert_eq!(app.description.as_deref(), Some("first"));
+    assert_eq!(
+        app.modules.iter().map(Atom::as_str).collect::<Vec<_>>(),
+        ["first_module"]
+    );
+    assert_eq!(app.max_p, Some(MaxLimit::Limit(7)));
+    assert_eq!(
+        app.other,
+        vec![
+            (Atom::from_utf8(b"vendor").unwrap(), Term::SmallInteger(1)),
+            (Atom::from_utf8(b"vendor").unwrap(), Term::SmallInteger(2)),
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Happy-path: minimal app with empty property list
 // ---------------------------------------------------------------------------

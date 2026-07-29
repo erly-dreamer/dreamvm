@@ -71,6 +71,12 @@ through `from_term`. Source-level parse failures surface as
 `AppResourceError::SourceParse { source: erly_erl_term::ParseError }`
 carrying the underlying parser's typed diagnostic.
 
+Recognized duplicate properties follow OTP's left-to-right
+`lists:keyfind` semantics: the first occurrence supplies the typed
+field and later occurrences are ignored. Unrecognized properties,
+including duplicate vendor keys, remain in `App::other` in source
+order.
+
 ### Output shape
 
 ```text

@@ -4,6 +4,8 @@
 //! from OTP's `file:consult/1`) into a typed [`App`]. Recognised property keys
 //! are decoded into typed fields; everything else flows into `App::other`.
 
+use std::collections::HashSet;
+
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -79,6 +81,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
     let mut max_t: Option<MaxLimit> = None;
     let mut runtime_dependencies: Vec<String> = Vec::new();
     let mut other: Vec<(Atom, Term)> = Vec::new();
+    let mut seen = HashSet::new();
 
     for prop in props {
         let kv = as_tuple(prop).ok_or(AppResourceError::PropertyNotKeyValue)?;
@@ -93,7 +96,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
         let val = &kv[1];
 
         match key.as_str() {
-            "description" => {
+            "description" if seen.insert("description") => {
                 let s =
                     parse_charlist(val).ok_or_else(|| AppResourceError::PropertyValueShape {
                         property: "description",
@@ -101,7 +104,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
                     })?;
                 description = Some(s);
             }
-            "id" => {
+            "id" if seen.insert("id") => {
                 let s =
                     parse_charlist(val).ok_or_else(|| AppResourceError::PropertyValueShape {
                         property: "id",
@@ -109,42 +112,56 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
                     })?;
                 id = Some(s);
             }
-            "vsn" => {
+            "vsn" if seen.insert("vsn") => {
                 vsn = Some(parse_vsn(val)?);
             }
-            "modules" => {
+            "modules" if seen.insert("modules") => {
                 modules = parse_atom_list(val, "modules")?;
             }
-            "registered" => {
+            "registered" if seen.insert("registered") => {
                 registered = parse_atom_list(val, "registered")?;
             }
-            "applications" => {
+            "applications" if seen.insert("applications") => {
                 applications = parse_atom_list(val, "applications")?;
             }
-            "optional_applications" => {
+            "optional_applications" if seen.insert("optional_applications") => {
                 optional_applications = parse_atom_list(val, "optional_applications")?;
             }
-            "env" => {
+            "env" if seen.insert("env") => {
                 env = parse_proplist(val, "env")?;
             }
-            "mod" => {
+            "mod" if seen.insert("mod") => {
                 mod_callback = parse_mod_callback(val)?;
             }
-            "start_phases" => {
+            "start_phases" if seen.insert("start_phases") => {
                 start_phases = parse_start_phases(val)?;
             }
-            "included_applications" => {
+            "included_applications" if seen.insert("included_applications") => {
                 included_applications = parse_atom_list(val, "included_applications")?;
             }
-            "maxP" => {
+            "maxP" if seen.insert("maxP") => {
                 max_p = Some(parse_max_limit(val, "maxP")?);
             }
-            "maxT" => {
+            "maxT" if seen.insert("maxT") => {
                 max_t = Some(parse_max_limit(val, "maxT")?);
             }
-            "runtime_dependencies" => {
+            "runtime_dependencies" if seen.insert("runtime_dependencies") => {
                 runtime_dependencies = parse_charlist_list(val, "runtime_dependencies")?;
             }
+            "description"
+            | "id"
+            | "vsn"
+            | "modules"
+            | "registered"
+            | "applications"
+            | "optional_applications"
+            | "env"
+            | "mod"
+            | "start_phases"
+            | "included_applications"
+            | "maxP"
+            | "maxT"
+            | "runtime_dependencies" => {}
             _ => {
                 other.push((key, val.clone()));
             }
