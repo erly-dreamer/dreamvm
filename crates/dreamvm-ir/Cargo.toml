@@ -15,14 +15,20 @@ erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 rustc-hash = { workspace = true }
+hashbrown = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-beam-format = { workspace = true }
+
+[[bench]]
+name = "function_resolution"
+harness = false
 
 [lints]
 workspace = true

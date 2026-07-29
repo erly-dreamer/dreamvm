@@ -1660,6 +1660,7 @@ dependencies = [
  "erly-beam-disasm",
  "erly-etf",
  "erly-symbols",
+ "hashbrown 0.17.1",
  "num-bigint",
  "rustc-hash",
  "thiserror",

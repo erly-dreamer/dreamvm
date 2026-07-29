@@ -102,6 +102,11 @@ Function resolution has two deliberately different paths:
 Using the local resolver for a cross-module call would make private functions
 callable and diverge from BEAM semantics.
 
+Both indexes retain owned canonical `(AtomIndex, arity)` keys but accept a
+borrowed lookup probe. Dispatch therefore preserves `AtomIndex`'s
+canonical-atom hash and equality semantics, including independently packed
+identities, without cloning the Arc-backed atom on every resolution.
+
 Module-local caches are derived from immutable module data:
 
 - function, exported-function, and lambda indexes are built lazily;

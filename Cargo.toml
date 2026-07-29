@@ -199,6 +199,10 @@ thiserror = "2.0"
 # trusted (atom table, etc.). Not a DoS-resistant hasher; the consuming crates
 # are single-tenant with bounded inputs.
 rustc-hash = "2.0"
+# Heterogeneous lookup for internal compound keys. `dreamvm-ir` uses this to
+# probe `(AtomIndex, arity)` function indexes without cloning the Arc-backed
+# atom merely to construct a temporary tuple.
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

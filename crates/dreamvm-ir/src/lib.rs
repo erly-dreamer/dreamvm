@@ -79,7 +79,7 @@ use std::sync::{Arc, OnceLock};
 
 use dreamvm_term::{AtomIndex, BifRef, OffHeapTerm, Term};
 use erly_symbols::Atom;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 /// Whether live policy permits compiler type facts from this source `Type`
 /// chunk version.
@@ -2927,6 +2927,36 @@ impl Default for ModuleMetadata {
     }
 }
 
+/// Stored function-resolution index.
+///
+/// `hashbrown` accepts an [`Equivalent`](hashbrown::Equivalent) borrowed query,
+/// allowing the hot resolver to hash `&AtomIndex` and `u32` directly while the
+/// map continues to own its canonical atom keys.
+type FunctionIndex = hashbrown::HashMap<(AtomIndex, u32), usize, FxBuildHasher>;
+
+/// Borrowed `(name, arity)` probe for [`FunctionIndex`].
+///
+/// Its hash stream deliberately matches Rust's tuple hash stream: canonical
+/// `AtomIndex` identity followed by arity. Equivalence delegates to
+/// `AtomIndex`, so packed fields never become identity.
+struct FunctionLookup<'a> {
+    name: &'a AtomIndex,
+    arity: u32,
+}
+
+impl std::hash::Hash for FunctionLookup<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.name, state);
+        std::hash::Hash::hash(&self.arity, state);
+    }
+}
+
+impl hashbrown::Equivalent<(AtomIndex, u32)> for FunctionLookup<'_> {
+    fn equivalent(&self, key: &(AtomIndex, u32)) -> bool {
+        self.arity == key.1 && self.name == &key.0
+    }
+}
+
 /// The post-lowering in-memory module.
 ///
 /// Produced by [`lower`]. Contains all instructions in code order plus
@@ -2997,7 +3027,7 @@ pub struct DreamModule {
     /// there is no per-call lookup at all. DREAM keeps module-local IPs, so
     /// the first call into a module pays the build, every subsequent call
     /// is a single hash probe.
-    function_index: OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
+    function_index: OnceLock<FunctionIndex>,
     /// Lazily-built `(fun_index, arity) -> (function, fun_label)` resolution
     /// map for this module's local closures (`FunT` lambdas).
     ///
@@ -3043,7 +3073,7 @@ pub struct DreamModule {
     /// This map is the export-gated sibling: it holds only the
     /// `metadata.exports` subset. See
     /// [`DreamModule::resolve_exported_function`].
-    exported_function_index: OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
+    exported_function_index: OnceLock<FunctionIndex>,
     /// Per-instruction export-entry cache for static external user calls.
     ///
     /// OTP's external-call path reaches an export entry instead of resolving an
@@ -3376,9 +3406,9 @@ impl DreamModule {
     ///
     /// O(1) after the first call into this module: the first invocation
     /// builds the private `function_index` cache (O(n) over `functions`,
-    /// paid once); every later call is a single hash probe. Returns `None`
-    /// when no function with that name/arity exists or its entry label is
-    /// absent from `label_offsets`.
+    /// paid once); every later call is a single borrowed hash probe that does
+    /// not clone the Arc-backed atom. Returns `None` when no function with that
+    /// name/arity exists or its entry label is absent from `label_offsets`.
     ///
     /// This is the single resolution point for all call dispatch in the
     /// interpreter (`call`, `call_only`, `call_ext`, `call_ext_only`,
@@ -3387,8 +3417,8 @@ impl DreamModule {
     /// wins, matching `Iterator::find`.
     pub fn resolve_function(&self, name: &AtomIndex, arity: u32) -> Option<usize> {
         let index = self.function_index.get_or_init(|| {
-            let mut map: FxHashMap<(AtomIndex, u32), usize> = FxHashMap::default();
-            map.reserve(self.functions.len());
+            let mut map =
+                FunctionIndex::with_capacity_and_hasher(self.functions.len(), FxBuildHasher);
             for func in &self.functions {
                 if let Some(&entry_ip) = self.label_offsets.get(&func.entry) {
                     // `entry_or_insert`-style: keep the FIRST function with a
@@ -3401,7 +3431,7 @@ impl DreamModule {
             }
             map
         });
-        index.get(&(name.clone(), arity)).copied()
+        index.get(&FunctionLookup { name, arity }).copied()
     }
 
     /// Resolve a target `(name, arity)` to its entry offset, gated on the
@@ -3418,7 +3448,9 @@ impl DreamModule {
     /// from BEAM semantics.
     ///
     /// O(1) after the first cross-module call into the module: the first
-    /// invocation builds the export-gated index (O(exports), paid once).
+    /// invocation builds the export-gated index (O(exports), paid once), and
+    /// later calls use the same clone-free borrowed probe as
+    /// [`resolve_function`](Self::resolve_function).
     ///
     /// Fallback: a module with an EMPTY `metadata.exports` is treated as
     /// "export metadata not preserved" and resolves against the full table.
@@ -3434,8 +3466,8 @@ impl DreamModule {
         let index = self.exported_function_index.get_or_init(|| {
             let exported: FxHashSet<(AtomIndex, u32)> =
                 self.metadata.exports.iter().cloned().collect();
-            let mut map: FxHashMap<(AtomIndex, u32), usize> = FxHashMap::default();
-            map.reserve(self.metadata.exports.len());
+            let mut map =
+                FunctionIndex::with_capacity_and_hasher(self.metadata.exports.len(), FxBuildHasher);
             for func in &self.functions {
                 let key = (func.name.clone(), func.arity);
                 if exported.contains(&key)
@@ -3447,7 +3479,7 @@ impl DreamModule {
             }
             map
         });
-        index.get(&(name.clone(), arity)).copied()
+        index.get(&FunctionLookup { name, arity }).copied()
     }
 
     /// Resolve a wire-decoded local closure to its loaded `(function, fun_label)`.
@@ -4034,13 +4066,45 @@ mod tests {
     }
 
     #[test]
-    fn exported_resolution_is_canonical_not_packed() {
+    fn borrowed_function_lookup_matches_owned_tuple_hash_and_equality() {
+        use std::hash::{Hash, Hasher};
+
+        use rustc_hash::FxHasher;
+
+        let owned = (
+            AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 2, 0),
+            3,
+        );
+        let lookup_name = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 99, 7);
+        let lookup = FunctionLookup {
+            name: &lookup_name,
+            arity: 3,
+        };
+
+        let mut owned_hash = FxHasher::default();
+        owned.hash(&mut owned_hash);
+        let mut borrowed_hash = FxHasher::default();
+        lookup.hash(&mut borrowed_hash);
+        assert_eq!(borrowed_hash.finish(), owned_hash.finish());
+        assert!(hashbrown::Equivalent::equivalent(&lookup, &owned));
+
+        let wrong_arity = FunctionLookup {
+            name: &lookup_name,
+            arity: 4,
+        };
+        assert!(!hashbrown::Equivalent::equivalent(&wrong_arity, &owned));
+    }
+
+    #[test]
+    fn function_resolution_is_canonical_not_packed_or_arc_identity() {
         let module_atom: Atom = "m".parse().expect("valid atom");
-        let function_atom: Atom = "f".parse().expect("valid atom");
         let module = AtomIndex::pack(module_atom, 1, 0);
-        let function_in_code = AtomIndex::pack(function_atom.clone(), 2, 0);
-        let function_in_exports = AtomIndex::pack(function_atom.clone(), 99, 7);
-        let function_at_lookup = AtomIndex::pack(function_atom, 123, 9);
+        // Parse the name independently for every identity. Each Atom therefore
+        // owns a distinct Arc allocation; resolution must use canonical
+        // content, not Arc or packed identity.
+        let function_in_code = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 2, 0);
+        let function_in_exports = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 99, 7);
+        let function_at_lookup = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 123, 9);
 
         assert_eq!(function_in_code, function_in_exports);
         assert_eq!(function_in_code, function_at_lookup);
@@ -4064,9 +4128,15 @@ mod tests {
         );
         module.metadata.exports = vec![(function_in_exports, 2)];
 
+        assert_eq!(module.resolve_function(&function_at_lookup, 2), Some(3));
         assert_eq!(
             module.resolve_exported_function(&function_at_lookup, 2),
             Some(3)
+        );
+        assert_eq!(module.resolve_function(&function_at_lookup, 3), None);
+        assert_eq!(
+            module.resolve_exported_function(&function_at_lookup, 3),
+            None
         );
     }
 
