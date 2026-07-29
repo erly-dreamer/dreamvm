@@ -30,10 +30,12 @@
 //! `bdd_and`, per-kind merging fuses them into a single merged atom rather
 //! than building a two-level branch, keeping the BDD shallow.
 //!
-//! The per-call `cache` is the standard Bryant apply table that avoids
-//! exponential re-visits of shared sub-DAG vertices within one recursive
-//! walk. Cross-call memoisation is the ctx computed-table, applied at the
-//! `ops` entry points.
+//! The per-call apply table avoids exponential re-visits of shared
+//! sub-DAG vertices within one recursive walk. The same walk also owns
+//! one restriction scratch table: `mk_branch` clears it between distinct
+//! outer-atom constraints but retains its allocation across branch
+//! reductions. Cross-call memoisation is the ctx computed-table, applied
+//! at the `ops` entry points.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -47,33 +49,48 @@ use crate::kind::{AtomKind, IntBound, IntRange, MapShape};
 type ApplyCacheBin = HashMap<(Type, Type), Type>;
 type ApplyCacheUn = HashMap<Type, Type>;
 
+#[derive(Default)]
+struct BranchReducer {
+    restrict_cache: ApplyCacheUn,
+}
+
+impl BranchReducer {
+    fn mk_branch(&mut self, ctx: &TypeCtx, atom: AtomKind, if_in: Type, if_out: Type) -> Type {
+        self.restrict_cache.clear();
+        let simplified_in = restrict_under_atom(ctx, if_in, &atom, true, &mut self.restrict_cache);
+        self.restrict_cache.clear();
+        let simplified_out =
+            restrict_under_atom(ctx, if_out, &atom, false, &mut self.restrict_cache);
+        finish_branch(ctx, atom, simplified_in, simplified_out)
+    }
+}
+
 /// Build (or look up) a BDD branch with reduction and simplification.
 pub fn mk_branch(ctx: &TypeCtx, atom: AtomKind, if_in: Type, if_out: Type) -> Type {
-    let mut cache_in: ApplyCacheUn = HashMap::new();
-    let simplified_in = restrict_under_atom(ctx, if_in, &atom, true, &mut cache_in);
-    let mut cache_out: ApplyCacheUn = HashMap::new();
-    let simplified_out = restrict_under_atom(ctx, if_out, &atom, false, &mut cache_out);
+    BranchReducer::default().mk_branch(ctx, atom, if_in, if_out)
+}
+
+fn finish_branch(ctx: &TypeCtx, atom: AtomKind, if_in: Type, if_out: Type) -> Type {
     // Reduction 1: Bryant -- both children equal, no decision needed.
-    if simplified_in == simplified_out {
-        return simplified_in;
+    if if_in == if_out {
+        return if_in;
     }
     // Reduction 3: `if_out == False` => branch encodes `atom AND if_in`.
     // When every positive-chain atom in `if_in` already implies `atom`,
     // the outer atom adds no constraint: return `if_in` directly.
-    if ctx.is_false(simplified_out) && positive_chain_implies_atom(ctx, simplified_in, &atom) {
-        return simplified_in;
+    if ctx.is_false(if_out) && positive_chain_implies_atom(ctx, if_in, &atom) {
+        return if_in;
     }
     // Reduction 4: `if_in == False` => branch encodes `~atom AND if_out`.
     // When every positive-chain atom in `if_out` is disjoint from `atom`,
     // the `~atom` guard is vacuous: return `if_out` directly.
-    if ctx.is_false(simplified_in) && positive_chain_disjoint_from_atom(ctx, simplified_out, &atom)
-    {
-        return simplified_out;
+    if ctx.is_false(if_in) && positive_chain_disjoint_from_atom(ctx, if_out, &atom) {
+        return if_out;
     }
     ctx.intern(BddNode::Branch {
         atom,
-        if_in: simplified_in,
-        if_out: simplified_out,
+        if_in,
+        if_out,
     })
 }
 
@@ -145,6 +162,9 @@ fn restrict_under_atom(
     polarity: bool,
     cache: &mut ApplyCacheUn,
 ) -> Type {
+    if ctx.is_true(t) || ctx.is_false(t) {
+        return t;
+    }
     if let Some(&hit) = cache.get(&t) {
         return hit;
     }
@@ -366,10 +386,17 @@ fn bound_lt(a: IntBound, b: IntBound) -> bool {
 /// `any()` is applied by the caller in `ops::sup`.
 pub fn bdd_or(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     let mut cache: ApplyCacheBin = HashMap::new();
-    bdd_or_inner(ctx, a, b, &mut cache)
+    let mut branch_reducer = BranchReducer::default();
+    bdd_or_inner(ctx, a, b, &mut cache, &mut branch_reducer)
 }
 
-fn bdd_or_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> Type {
+fn bdd_or_inner(
+    ctx: &TypeCtx,
+    a: Type,
+    b: Type,
+    cache: &mut ApplyCacheBin,
+    branch_reducer: &mut BranchReducer,
+) -> Type {
     if a == b {
         return a;
     }
@@ -397,19 +424,19 @@ fn bdd_or_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> T
             },
         ) => match cmp_atom(&atom_a, &atom_b) {
             Ordering::Less => {
-                let new_in = bdd_or_inner(ctx, in_a, b, cache);
-                let new_out = bdd_or_inner(ctx, out_a, b, cache);
-                mk_branch(ctx, atom_a, new_in, new_out)
+                let new_in = bdd_or_inner(ctx, in_a, b, cache, branch_reducer);
+                let new_out = bdd_or_inner(ctx, out_a, b, cache, branch_reducer);
+                branch_reducer.mk_branch(ctx, atom_a, new_in, new_out)
             }
             Ordering::Greater => {
-                let new_in = bdd_or_inner(ctx, a, in_b, cache);
-                let new_out = bdd_or_inner(ctx, a, out_b, cache);
-                mk_branch(ctx, atom_b, new_in, new_out)
+                let new_in = bdd_or_inner(ctx, a, in_b, cache, branch_reducer);
+                let new_out = bdd_or_inner(ctx, a, out_b, cache, branch_reducer);
+                branch_reducer.mk_branch(ctx, atom_b, new_in, new_out)
             }
             Ordering::Equal => {
-                let new_in = bdd_or_inner(ctx, in_a, in_b, cache);
-                let new_out = bdd_or_inner(ctx, out_a, out_b, cache);
-                mk_branch(ctx, atom_a, new_in, new_out)
+                let new_in = bdd_or_inner(ctx, in_a, in_b, cache, branch_reducer);
+                let new_out = bdd_or_inner(ctx, out_a, out_b, cache, branch_reducer);
+                branch_reducer.mk_branch(ctx, atom_a, new_in, new_out)
             }
         },
     };
@@ -420,10 +447,17 @@ fn bdd_or_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> T
 /// Intersection of two BDDs.
 pub fn bdd_and(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     let mut cache: ApplyCacheBin = HashMap::new();
-    bdd_and_inner(ctx, a, b, &mut cache)
+    let mut branch_reducer = BranchReducer::default();
+    bdd_and_inner(ctx, a, b, &mut cache, &mut branch_reducer)
 }
 
-fn bdd_and_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> Type {
+fn bdd_and_inner(
+    ctx: &TypeCtx,
+    a: Type,
+    b: Type,
+    cache: &mut ApplyCacheBin,
+    branch_reducer: &mut BranchReducer,
+) -> Type {
     if a == b {
         return a;
     }
@@ -464,19 +498,19 @@ fn bdd_and_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> 
             }
             match cmp_atom(&atom_a, &atom_b) {
                 Ordering::Less => {
-                    let new_in = bdd_and_inner(ctx, in_a, b, cache);
-                    let new_out = bdd_and_inner(ctx, out_a, b, cache);
-                    mk_branch(ctx, atom_a, new_in, new_out)
+                    let new_in = bdd_and_inner(ctx, in_a, b, cache, branch_reducer);
+                    let new_out = bdd_and_inner(ctx, out_a, b, cache, branch_reducer);
+                    branch_reducer.mk_branch(ctx, atom_a, new_in, new_out)
                 }
                 Ordering::Greater => {
-                    let new_in = bdd_and_inner(ctx, a, in_b, cache);
-                    let new_out = bdd_and_inner(ctx, a, out_b, cache);
-                    mk_branch(ctx, atom_b, new_in, new_out)
+                    let new_in = bdd_and_inner(ctx, a, in_b, cache, branch_reducer);
+                    let new_out = bdd_and_inner(ctx, a, out_b, cache, branch_reducer);
+                    branch_reducer.mk_branch(ctx, atom_b, new_in, new_out)
                 }
                 Ordering::Equal => {
-                    let new_in = bdd_and_inner(ctx, in_a, in_b, cache);
-                    let new_out = bdd_and_inner(ctx, out_a, out_b, cache);
-                    mk_branch(ctx, atom_a, new_in, new_out)
+                    let new_in = bdd_and_inner(ctx, in_a, in_b, cache, branch_reducer);
+                    let new_out = bdd_and_inner(ctx, out_a, out_b, cache, branch_reducer);
+                    branch_reducer.mk_branch(ctx, atom_a, new_in, new_out)
                 }
             }
         }
@@ -488,10 +522,16 @@ fn bdd_and_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> 
 /// Complement of a BDD.
 pub fn bdd_not(ctx: &TypeCtx, a: Type) -> Type {
     let mut cache: ApplyCacheUn = HashMap::new();
-    bdd_not_inner(ctx, a, &mut cache)
+    let mut branch_reducer = BranchReducer::default();
+    bdd_not_inner(ctx, a, &mut cache, &mut branch_reducer)
 }
 
-fn bdd_not_inner(ctx: &TypeCtx, a: Type, cache: &mut ApplyCacheUn) -> Type {
+fn bdd_not_inner(
+    ctx: &TypeCtx,
+    a: Type,
+    cache: &mut ApplyCacheUn,
+    branch_reducer: &mut BranchReducer,
+) -> Type {
     if let Some(&hit) = cache.get(&a) {
         return hit;
     }
@@ -503,9 +543,9 @@ fn bdd_not_inner(ctx: &TypeCtx, a: Type, cache: &mut ApplyCacheUn) -> Type {
             if_in,
             if_out,
         } => {
-            let new_in = bdd_not_inner(ctx, if_in, cache);
-            let new_out = bdd_not_inner(ctx, if_out, cache);
-            mk_branch(ctx, atom, new_in, new_out)
+            let new_in = bdd_not_inner(ctx, if_in, cache, branch_reducer);
+            let new_out = bdd_not_inner(ctx, if_out, cache, branch_reducer);
+            branch_reducer.mk_branch(ctx, atom, new_in, new_out)
         }
     };
     cache.insert(a, result);
@@ -736,5 +776,119 @@ fn min_bound(a: IntBound, b: IntBound) -> IntBound {
         (NegInf, _) | (_, NegInf) => NegInf,
         (PosInf, x) | (x, PosInf) => x,
         (Value(x), Value(y)) => Value(x.min(y)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn reused_restriction_scratch_matches_fresh_tables(
+            graph in prop::collection::vec(
+                (0u8..5, any::<u16>(), any::<u16>()),
+                0..64,
+            ),
+            reductions in prop::collection::vec(
+                (0u8..5, any::<u16>(), any::<u16>()),
+                1..64,
+            ),
+        ) {
+            let ctx = TypeCtx::new();
+            let mut nodes = shared_bdd(&ctx, &graph);
+            let mut reducer = BranchReducer::default();
+
+            for (atom, if_in, if_out) in reductions {
+                let atom = test_atom(atom);
+                let if_in = nodes[usize::from(if_in) % nodes.len()];
+                let if_out = nodes[usize::from(if_out) % nodes.len()];
+
+                let expected =
+                    mk_branch_fresh_tables_reference(&ctx, atom.clone(), if_in, if_out);
+                let actual = reducer.mk_branch(&ctx, atom, if_in, if_out);
+
+                prop_assert_eq!(actual, expected);
+                nodes.push(actual);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_children_do_not_allocate_restriction_scratch() {
+        let ctx = TypeCtx::new();
+        let mut reducer = BranchReducer::default();
+
+        for selector in 0..5 {
+            reducer.mk_branch(&ctx, test_atom(selector), ctx.any(), ctx.none());
+        }
+
+        assert_eq!(reducer.restrict_cache.capacity(), 0);
+    }
+
+    #[test]
+    fn branch_reductions_reuse_restriction_scratch_capacity() {
+        let ctx = TypeCtx::new();
+        let child = ctx.intern(BddNode::Branch {
+            atom: AtomKind::TupleAny,
+            if_in: ctx.any(),
+            if_out: ctx.none(),
+        });
+        let mut reducer = BranchReducer::default();
+
+        reducer.mk_branch(&ctx, AtomKind::AtomAny, child, child);
+        let initial_capacity = reducer.restrict_cache.capacity();
+        assert!(initial_capacity > 0);
+
+        for _ in 0..128 {
+            reducer.mk_branch(&ctx, AtomKind::AtomAny, child, child);
+            assert_eq!(reducer.restrict_cache.capacity(), initial_capacity);
+        }
+    }
+
+    fn shared_bdd(ctx: &TypeCtx, specs: &[(u8, u16, u16)]) -> Vec<Type> {
+        let mut nodes = vec![ctx.none(), ctx.any()];
+        for (atom, if_in, if_out) in specs {
+            let if_in = nodes[usize::from(*if_in) % nodes.len()];
+            let if_out = nodes[usize::from(*if_out) % nodes.len()];
+            nodes.push(ctx.intern(BddNode::Branch {
+                atom: test_atom(*atom),
+                if_in,
+                if_out,
+            }));
+        }
+        nodes
+    }
+
+    fn test_atom(selector: u8) -> AtomKind {
+        match selector {
+            0 => AtomKind::AtomAny,
+            1 => AtomKind::IntRange(IntRange {
+                low: IntBound::Value(-4),
+                high: IntBound::Value(4),
+            }),
+            2 => AtomKind::TupleAny,
+            3 => AtomKind::FunctionAny,
+            _ => AtomKind::Pid,
+        }
+    }
+
+    /// The former `mk_branch` cache lifecycle: two fresh restriction
+    /// tables for every branch reduction.
+    fn mk_branch_fresh_tables_reference(
+        ctx: &TypeCtx,
+        atom: AtomKind,
+        if_in: Type,
+        if_out: Type,
+    ) -> Type {
+        let mut cache_in = ApplyCacheUn::new();
+        let simplified_in = restrict_under_atom(ctx, if_in, &atom, true, &mut cache_in);
+        let mut cache_out = ApplyCacheUn::new();
+        let simplified_out = restrict_under_atom(ctx, if_out, &atom, false, &mut cache_out);
+        finish_branch(ctx, atom, simplified_in, simplified_out)
     }
 }

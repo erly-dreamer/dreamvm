@@ -334,6 +334,14 @@ to negative before visiting out. Traversal state is `O(BDD depth)`
 and remains iterative for deeply nested diagrams, without cloning
 both accumulated constraint vectors at every branch.
 
+Each top-level union, intersection, or complement walk owns one
+restriction scratch table for branch canonicalisation. The table is
+cleared between distinct outer-atom constraints, so results cannot
+leak across reductions, while its allocation is retained across every
+`mk_branch` reached by that apply walk. Terminal children bypass the
+table entirely. Standalone branch construction gets an operation-local
+table with the same no-stale-cache boundary.
+
 Function-arrow emptiness uses the canonical Frisch subset rule, whose
 worst-case time is exponential in the number of live positive arrows.
 The existing 24-arrow cap remains the precision bound: above it the
@@ -382,7 +390,11 @@ separate.
   pruning at the cap. The general BDD path walk is property-checked
   against its former snapshot walker for exact path order, polarity,
   and short-circuiting over generated shared diagrams; a 20,000-deep
-  regression keeps the continuation stack on the heap.
+  regression keeps the continuation stack on the heap. Generated
+  branch-reduction sequences compare the reused restriction scratch
+  table with the former fresh-table lifecycle; capacity regressions
+  cover allocation-free terminal children and allocation reuse across
+  repeated non-terminal reductions.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget).
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 
