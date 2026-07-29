@@ -28,7 +28,7 @@ use erly_symbols::Atom;
 
 use crate::error::RewriteError;
 use crate::pass::Pass;
-use crate::walk::walk_module_bodies_no_guards;
+use crate::walk::walk_form_bodies_no_guards;
 
 /// Renames the module `from` to `to`, updating the `-module` attribute
 /// and every same-module reference in a module position.
@@ -52,25 +52,22 @@ impl Pass for RenameModule {
             return Ok(module);
         }
 
-        // 1. Attribute-level rename: the `Module` struct name and the
-        //    `-module` form.
         let name = if module.name == self.from {
             self.to.clone()
         } else {
             module.name
         };
+
+        // Fuse form-level renaming with the expression walk so the module's
+        // form vector is collected once.
+        let mut rename_expr = |expr| Ok(self.rename_expr(expr));
         let forms = module
             .forms
             .into_iter()
-            .map(|form| self.rename_form(form))
-            .collect::<Vec<_>>();
-        let module = Module { name, forms };
+            .map(|form| walk_form_bodies_no_guards(self.rename_form(form), &mut rename_expr))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        // 2. Expression-level rename: qualified self-calls and fun refs
-        //    in function-clause bodies. Guards are skipped (a self-call
-        //    is not a legal guard test) and pattern positions carry no
-        //    module-qualified references.
-        walk_module_bodies_no_guards(module, &mut |expr| Ok(self.rename_expr(expr)))
+        Ok(Module { name, forms })
     }
 }
 

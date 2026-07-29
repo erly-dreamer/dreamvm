@@ -77,6 +77,17 @@ pub fn walk_module_bodies_no_guards(
     })
 }
 
+/// Walk the expression positions in one form while preserving guard contexts.
+///
+/// This lets passes combine their form-level transformation with the body
+/// walk in one module-form collection.
+pub(crate) fn walk_form_bodies_no_guards(
+    form: Form,
+    f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+) -> Result<Form, RewriteError> {
+    walk_form(form, f, FilterMode::SkipGuardTests)
+}
+
 // ---------------------------------------------------------------------------
 // Form-level walker
 // ---------------------------------------------------------------------------
