@@ -333,7 +333,7 @@ hardening per ADR's foundation-tier trust posture.
   and repeated-gap sentinel pointer identity.
 - **Criterion benchmark.** `benches/parse.rs` parses synthetic
   2,000-declaration source files for all three grammars.
-- **Safety tests** (`tests/error_snippet.rs`, 3 tests):
+- **Safety tests** (`tests/error_snippet.rs`, 4 tests):
   `ParseError::message` safe truncation at UTF-8 codepoint
   boundaries -- covers the multi-byte character near the 40-byte
   truncation limit path that syntactically-clean fixtures do not

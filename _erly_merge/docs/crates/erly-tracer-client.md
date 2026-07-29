@@ -266,7 +266,7 @@ request gigabytes. Above the cap returns
 
 ## Test strategy
 
-- **`tests/framing.rs`** (12 tests). Cursor-based unit tests feeding
+- **`tests/framing.rs`** (15 tests). Cursor-based unit tests feeding
   bytes from existing `erly-trace-events` fixtures; per-error-variant
   paths (truncated header, truncated body, oversized frame, unknown
   op, clean EOF at frame boundary, iterator stops after error).

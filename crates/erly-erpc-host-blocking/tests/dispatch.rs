@@ -403,10 +403,10 @@ fn cast_request_produces_no_reply_and_no_exit() {
         "a cast must not produce a SPAWN_REPLY"
     );
 
-    // Give the worker time to run the handler, then confirm nothing was ever
-    // enqueued for exit delivery.
+    // Give the worker time to run the handler and discard its converted
+    // outcome, then confirm nothing was ever enqueued for exit delivery.
     for _ in 0..25 {
-        if ran.load(std::sync::atomic::Ordering::SeqCst) {
+        if converted.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));

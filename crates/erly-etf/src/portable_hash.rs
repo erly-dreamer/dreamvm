@@ -1,4 +1,4 @@
-//! OTP-compatible portable hashing for [`Term`](crate::Term).
+//! OTP-compatible portable hashing for [`Term`].
 //!
 //! This module is the ergonomic `erly-etf` entry point. The algorithms,
 //! constants, and traversal schedules live once in `erly-term-hash`; this
