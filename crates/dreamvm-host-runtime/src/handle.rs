@@ -729,6 +729,7 @@ fn host_node_config(name: NodeName, creation: u32, cookie: String) -> NodeConfig
         epmd_address: "127.0.0.1:4369".parse().expect("static placeholder addr"),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: std::time::Duration::from_secs(60),
+        outbound_queue_capacity: 64,
         spawn_defer_timeout: None,
     }
 }
