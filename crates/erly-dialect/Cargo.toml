@@ -21,6 +21,7 @@ serde = ["dep:serde", "erly-symbols/serde", "erly-etf/serde"]
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }
+num-bigint = { workspace = true }
 # Optional, gated by the `serde` feature per ADR 0014.
 serde = { workspace = true, optional = true }
 

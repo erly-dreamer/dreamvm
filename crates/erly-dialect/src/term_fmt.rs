@@ -4,6 +4,7 @@ use std::fmt;
 
 use erly_etf::Term;
 use erly_symbols::push_atom_name;
+use num_bigint::BigUint;
 
 use crate::{Dialect, MAX_TERM_DEPTH, atom_fmt, node_fmt};
 
@@ -43,11 +44,8 @@ pub(crate) fn fmt_term(
                 }
                 write!(f, "{sign_str}{val}")
             } else {
-                // Arbitrary-precision decimal via repeated divmod by 10.
-                // Work on a mutable copy of the digits (big-endian for
-                // long division, then convert back).
-                let decimal_str = bigint_to_decimal(b.digits.as_slice());
-                write!(f, "{sign_str}{decimal_str}")
+                f.write_str(sign_str)?;
+                fmt_biguint_decimal(f, b.digits.as_slice())
             }
         }
         Term::Float(ef) => {
@@ -174,43 +172,19 @@ pub(crate) fn fmt_term(
     }
 }
 
-/// Convert a little-endian base-256 byte slice to a decimal string.
+/// Write a little-endian base-256 byte slice as decimal digits.
 ///
-/// Used for BigInt values wider than 16 bytes (> u128 range). Implements
-/// repeated divide-by-10 (long division in base 256) to extract decimal
-/// digits from least-significant to most-significant, then reverses them.
-/// Matches OTP shell output which always renders integers in decimal.
-fn bigint_to_decimal(digits_le: &[u8]) -> String {
-    if digits_le.is_empty() {
-        return "0".to_string();
+/// `num-bigint` batches base conversion into machine-word chunks and uses
+/// larger divisors for very large values. Its digit API lets this formatter
+/// reuse one output vector instead of constructing a second decimal String.
+fn fmt_biguint_decimal(f: &mut fmt::Formatter<'_>, digits_le: &[u8]) -> fmt::Result {
+    let value = BigUint::from_bytes_le(digits_le);
+    let mut decimal_digits = value.to_radix_be(10);
+    for digit in &mut decimal_digits {
+        *digit += b'0';
     }
-    // Work with a big-endian copy so that long division is left-to-right.
-    let mut num: Vec<u8> = digits_le.iter().rev().copied().collect();
-    let mut decimal_digits: Vec<u8> = Vec::new();
-
-    // Repeat: divide num by 10, collect the remainder as the next decimal digit.
-    loop {
-        let mut remainder: u32 = 0;
-        let mut all_zero = true;
-        for byte in num.iter_mut() {
-            let cur = remainder * 256 + *byte as u32;
-            *byte = (cur / 10) as u8;
-            remainder = cur % 10;
-            if *byte != 0 {
-                all_zero = false;
-            }
-        }
-        decimal_digits.push(remainder as u8);
-        if all_zero {
-            break;
-        }
-    }
-    // Digits are least-significant first; reverse and convert to chars.
-    decimal_digits
-        .iter()
-        .rev()
-        .map(|&d| (b'0' + d) as char)
-        .collect()
+    let decimal = std::str::from_utf8(&decimal_digits).map_err(|_| fmt::Error)?;
+    f.write_str(decimal)
 }
 
 /// Render a binary as Erlang/Elixir `<<...>>`.

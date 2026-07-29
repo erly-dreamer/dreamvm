@@ -472,6 +472,19 @@ fn erlang_term_bigint_large_decimal() {
     );
 }
 
+#[test]
+fn erlang_term_bigint_very_large_negative_decimal() {
+    let mut digits = vec![0u8; 512];
+    digits.push(1);
+    let expected = format!("-{}", num_bigint::BigUint::from_bytes_le(&digits));
+    let b = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits,
+    });
+
+    assert_eq!(erl().term(&b).to_string(), expected);
+}
+
 // ---------------------------------------------------------------------------
 // Non-ASCII atom rendering
 // ---------------------------------------------------------------------------

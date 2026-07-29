@@ -153,11 +153,13 @@ Notes:
   spells the module.
 - **BigInt decimal rendering.** Values with up to 16 bytes are accumulated into
   a `u128` and rendered with Rust's built-in decimal formatter. Values wider
-  than 16 bytes use repeated divmod-by-10 (schoolbook long division on the
-  base-256 digit array) to produce a decimal string without external crates.
-  Both paths produce the same output as the OTP shell (`io:format("~w", [N])`).
-  The previous hex fallback (`0x...`) for large integers is removed; tool output
-  now matches OTP shell output for all integer sizes.
+  than 16 bytes use the workspace `num-bigint` policy. Its radix conversion
+  batches work into machine-word chunks and switches to larger divisors for
+  very large values; decimal digits then write directly into the supplied
+  formatter. Both paths produce the same output as the OTP shell
+  (`io:format("~w", [N])`). The previous hex fallback (`0x...`) for large
+  integers is removed; tool output now matches OTP shell output for all
+  integer sizes.
 - **NativeRecord rendering is a diagnostic shape**, not parseable source. All
   three dialects emit `records:create(Module, Name, [{Field, Value}, ...],
   #{is_exported => Bool})`. The wrapper text (`records:create`, the option-map
@@ -260,8 +262,9 @@ Notes:
   bounded and transient: wrapper types hold borrows (no cloning of identity
   types), and module paths write their parts directly into the output
   formatter when quoting is unnecessary. BEAM-atom quoting still uses one
-  capacity-sized joined string plus atom-quoting scratch; large-BigInt decimal
-  conversion also allocates. The
+  capacity-sized joined string plus atom-quoting scratch. Large-BigInt decimal
+  conversion allocates the arbitrary-precision value and its output digit
+  vector, but does not construct an intermediate decimal `String`. The
   `Display` target's own buffer is always externally supplied. "Don't be
   embarrassing" is the v0.1 bar per ADR 0015.
 - Benchmarks: deferred per ADR 0015; trigger is a hot-path profile from a
