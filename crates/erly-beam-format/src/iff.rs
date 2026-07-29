@@ -523,7 +523,7 @@ pub fn module_md5_from_chunks(chunks: &[RawChunk<'_>]) -> [u8; 16] {
                 // BEAMs on disk may not.
                 // FunT layout: <<NumLambdas:32, entries:...>>, each entry 24
                 // bytes: <<Important:20/binary, OldUniq:32, ...>>.
-                h.update(funt_for_md5(chunk.data));
+                update_funt_md5(&mut h, chunk.data);
             } else {
                 h.update(chunk.data);
             }
@@ -532,8 +532,8 @@ pub fn module_md5_from_chunks(chunks: &[RawChunk<'_>]) -> [u8; 16] {
     h.finalize().into()
 }
 
-/// Return the FunT payload with each OldUniq field zeroed, as
-/// `beam_lib:filter_funtab/1` does before hashing.
+/// Feed a FunT payload into the module digest with each OldUniq field
+/// replaced by zero, as `beam_lib:filter_funtab/1` does before hashing.
 ///
 /// Layout: leading 4-byte `NumLambdas` word, then N * 24-byte entries.
 /// Each entry: 20 bytes of identifying fields, 4 bytes of `OldUniq`.
@@ -541,26 +541,21 @@ pub fn module_md5_from_chunks(chunks: &[RawChunk<'_>]) -> [u8; 16] {
 /// zeroed. If the payload is shorter than the declared entry count
 /// allows, the trailing partial entry is passed through unchanged
 /// (mirrors beam_lib's `filter_funtab_1` catch-all on tail).
-fn funt_for_md5(data: &[u8]) -> Vec<u8> {
+fn update_funt_md5(hasher: &mut Md5, data: &[u8]) {
     if data.len() < 4 {
-        return data.to_vec();
+        hasher.update(data);
+        return;
     }
-    let mut out = Vec::with_capacity(data.len());
-    // The 4-byte count header is copied verbatim.
-    out.extend_from_slice(&data[..4]);
+    hasher.update(&data[..4]);
     let mut pos = 4;
     while pos + 24 <= data.len() {
-        // Important: first 20 bytes of the entry.
-        out.extend_from_slice(&data[pos..pos + 20]);
-        // OldUniq: zeroed.
-        out.extend_from_slice(&[0u8; 4]);
+        hasher.update(&data[pos..pos + 20]);
+        hasher.update([0u8; 4]);
         pos += 24;
     }
-    // Trailing partial entry (if any) copied verbatim.
     if pos < data.len() {
-        out.extend_from_slice(&data[pos..]);
+        hasher.update(&data[pos..]);
     }
-    out
 }
 
 /// Decode the atom table from the chunk index.
@@ -794,5 +789,23 @@ mod tests {
             ),
             "expected BadChunkSize for overflowing data_end, got: {err}"
         );
+    }
+
+    #[test]
+    fn module_md5_zeroes_funt_olduniq_without_losing_partial_tail() {
+        let mut data = vec![0, 0, 0, 1];
+        data.extend(0u8..20);
+        data.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        data.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+        let chunk = RawChunk {
+            id: *b"FunT",
+            data: &data,
+        };
+
+        let mut normalized = data.clone();
+        normalized[24..28].fill(0);
+        let expected: [u8; 16] = Md5::digest(normalized).into();
+
+        assert_eq!(module_md5_from_chunks(&[chunk]), expected);
     }
 }

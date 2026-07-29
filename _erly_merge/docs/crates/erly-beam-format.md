@@ -376,6 +376,9 @@ the functional surface is complete without them.
   - Per-chunk structural decoders (`ExpT`, `ImpT`, `LocT`,
     `Line`): bounded linear in entry count. Hundreds of
     nanoseconds per entry.
+  - Module MD5 streams `FunT` identifying fields and zeroed
+    `OldUniq` words into the digest without allocating a
+    normalized chunk copy.
 - **Benchmarks deferred** -- see Open questions. The
   v0.1 work prioritised correctness (every wire branch
   exercised by tests, every chunk decoder cross-checked against
