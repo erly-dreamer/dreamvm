@@ -616,8 +616,9 @@ Same-access caveat: a user walking their own release.
   `<App>.app` slices through the typed accessors, plus hand-built
   tarballs for the `sys.config` and `vm.args` accessors; covers the
   `None` (absent-entry) arms and typed-parse-error surfaces.
-- **`tests/unit_walk_errors.rs`** (22 tests). Per-`ReleaseError`-
-  variant paths from hand-constructed malformed tarballs.
+- **`tests/unit_walk_errors.rs`** (23 tests). Per-`ReleaseError`-
+  variant paths from hand-constructed malformed tarballs, plus
+  auxiliary `releases/` subdirectory classification.
 - **`tests/unit_path_traversal.rs`** (7 tests). Path traversal
   rejection tests (`../`, absolute paths).
 - **`tests/rel_source_bytes.rs`** (4 tests). `from_rel_source_bytes`

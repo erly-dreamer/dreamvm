@@ -116,6 +116,8 @@ pub enum Instruction {
     AddApplication(AddApplicationInstruction),
     RemoveApplication { application: Atom },
     RestartApplication { application: Atom },
+    Restart,
+    Reboot,
 
     // Low-level (post-systools-translation forms; release_handler-1 forms)
     LoadObjectCode { application: Atom, vsn: Version, modules: Vec<Atom> },
@@ -198,9 +200,12 @@ expansion and materialises as `static`, `default`, `{advanced,
 sees a fully-populated `UpdateInstruction`, never a "this field
 is Default and you have to know what that means" sentinel.
 
-`PointOfNoReturn`, `RestartNewEmulator`, `RestartEmulator` are
-bare atoms in the appup source (not tuples); the variants take
-no fields.
+`Restart`, `Reboot`, `PointOfNoReturn`, `RestartNewEmulator`,
+and `RestartEmulator` are bare atoms in the appup source (not
+tuples); the variants take no fields. OTP's
+`systools_rc:check_op/1` accepts `restart` and `reboot` as
+action-level instructions even though they are not valid
+low-level relup script instructions.
 
 ### Pretty-printer
 
@@ -339,8 +344,8 @@ callers pattern-match programmatically.
 
 - `from_term` implemented; total over the documented term
   shape (`update` accepts 2-, 3-, 4-, 6-, 7-, and 8-tuple
-  forms; other instructions accept 1–5-element tuples per
-  their OTP wire shapes; 7 high-level + 14 low-level
+  forms; other instructions accept 1-5-element tuples per
+  their OTP wire shapes; 9 high-level + 14 low-level
   instruction tags). Unsupported tags surface as
   `AppupError::UnknownInstructionTag`.
 - All `AppupError` variants reachable; each has a unit test

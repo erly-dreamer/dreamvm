@@ -162,9 +162,9 @@ pub enum RelupError {
     MalformedVersion { side: VersionSide, detail: String },
     MalformedScriptEntry { side: VersionSide, detail: String },
     UnknownInstructionTag { tag: String },
-    /// A recognised action-level instruction tag (`restart`, `reboot`)
-    /// appeared in a relup script. These are accepted at the
-    /// `install_release/2` level but are not evaluated by
+    /// A recognised action-level instruction atom (`restart`, `reboot`)
+    /// appeared in a relup script. These are accepted by
+    /// `systools_rc:check_op/1` but are not evaluated by
     /// `release_handler_1:eval/2`. Distinct from `UnknownInstructionTag`
     /// so callers can distinguish "wrong layer" from "unknown tag".
     UnsupportedInScript { tag: String, reason: &'static str },

@@ -108,6 +108,12 @@ pub enum Instruction {
         application: Atom,
     },
 
+    /// `restart`, a bare action-level atom accepted by `systools_rc`.
+    Restart,
+
+    /// `reboot`, a bare action-level atom accepted by `systools_rc`.
+    Reboot,
+
     // ---- Low-level instructions -----------------------------------------
     /// `{load_object_code, {App, Vsn, [Mod]}}`.
     LoadObjectCode {

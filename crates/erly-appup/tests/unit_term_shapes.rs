@@ -86,6 +86,18 @@ fn test_restart_emulator() {
     assert_eq!(first_upgrade(&t), Instruction::RestartEmulator);
 }
 
+#[test]
+fn test_restart() {
+    let t = appup_with_upgrade(atom("restart"));
+    assert_eq!(first_upgrade(&t), Instruction::Restart);
+}
+
+#[test]
+fn test_reboot() {
+    let t = appup_with_upgrade(atom("reboot"));
+    assert_eq!(first_upgrade(&t), Instruction::Reboot);
+}
+
 // ---------------------------------------------------------------------------
 // update -- all seven wire forms
 // ---------------------------------------------------------------------------

@@ -104,6 +104,8 @@ fn change_term(c: &Change) -> Term {
 /// consumed. This is the inverse of `parse_instruction`.
 fn instruction_to_term(instr: &Instruction) -> Term {
     match instr {
+        Instruction::Restart => atom_term("restart"),
+        Instruction::Reboot => atom_term("reboot"),
         Instruction::PointOfNoReturn => atom_term("point_of_no_return"),
         Instruction::RestartNewEmulator => atom_term("restart_new_emulator"),
         Instruction::RestartEmulator => atom_term("restart_emulator"),
@@ -427,6 +429,8 @@ fn arb_app_start_type() -> impl Strategy<Value = ApplicationStartType> {
 fn arb_instruction() -> impl Strategy<Value = Instruction> {
     prop_oneof![
         // Bare atoms
+        Just(Instruction::Restart),
+        Just(Instruction::Reboot),
         Just(Instruction::PointOfNoReturn),
         Just(Instruction::RestartNewEmulator),
         Just(Instruction::RestartEmulator),
@@ -622,6 +626,8 @@ proptest! {
 #[test]
 fn test_print_parse_bare_atom_instructions() {
     for instr in &[
+        Instruction::Restart,
+        Instruction::Reboot,
         Instruction::PointOfNoReturn,
         Instruction::RestartNewEmulator,
         Instruction::RestartEmulator,
@@ -640,6 +646,8 @@ fn test_print_parse_bare_atom_instructions() {
             "printed {instr:?} is not ASCII: {printed:?}"
         );
     }
+    assert_eq!(print_instruction(&Instruction::Restart), "restart");
+    assert_eq!(print_instruction(&Instruction::Reboot), "reboot");
 }
 
 #[test]

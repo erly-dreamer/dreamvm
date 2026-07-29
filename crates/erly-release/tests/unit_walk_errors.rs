@@ -341,6 +341,27 @@ fn test_ambiguous_release_vsn() {
     );
 }
 
+#[test]
+fn test_auxiliary_releases_subdirectories_remain_extras() {
+    let rel = minimal_rel_source();
+    let tar = build_tar(&[
+        ("releases/hooks/pre_start.sh", b"#!/bin/sh\n"),
+        ("releases/plugins/custom.beam", b"plugin"),
+        ("releases/1.0/myapp.rel", &rel),
+    ]);
+
+    let release = from_tarball_bytes(&tar).expect("auxiliary paths must not claim a version");
+    assert_eq!(release.vsn, "1.0");
+    assert_eq!(
+        release.extras.get("releases/hooks/pre_start.sh"),
+        Some(&b"#!/bin/sh\n".as_slice())
+    );
+    assert_eq!(
+        release.extras.get("releases/plugins/custom.beam"),
+        Some(&b"plugin".as_slice())
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ReleaseError::DuplicatePath (same role, two entries)
 // ---------------------------------------------------------------------------

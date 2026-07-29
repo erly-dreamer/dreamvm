@@ -204,6 +204,12 @@ fn parse_instruction(term: &Term) -> Result<LowLevelInstruction, RelupError> {
 
 fn parse_bare_atom_instruction(atom: &Atom) -> Result<LowLevelInstruction, RelupError> {
     match atom.as_str() {
+        "restart" | "reboot" => Err(RelupError::UnsupportedInScript {
+            tag: atom.as_str().to_string(),
+            reason: "tag is accepted by systools_rc:check_op/1 but cannot appear in a relup \
+                     script per release_handler_1:eval/2. Use restart_emulator or \
+                     restart_new_emulator for script-level emulator restarts",
+        }),
         "point_of_no_return" => Ok(LowLevelInstruction::PointOfNoReturn),
         "restart_new_emulator" => Ok(LowLevelInstruction::RestartNewEmulator),
         "restart_emulator" => Ok(LowLevelInstruction::RestartEmulator),
@@ -238,19 +244,6 @@ fn dispatch_tuple_instruction(
         });
     }
     match tag {
-        // `restart` and `reboot` are recognised by systools_rc:check_op/1
-        // (sasl/src/systools_rc.erl:801-802) as valid action-level tags, but
-        // release_handler_1:eval/2 (sasl/src/release_handler_1.erl:466-469)
-        // only handles `restart_emulator` and `restart_new_emulator` via
-        // script eval. `restart`/`reboot` belong at the install_release/2
-        // second-arg (action) level, not in the instruction script.
-        "restart" | "reboot" => Err(RelupError::UnsupportedInScript {
-            tag: tag.to_string(),
-            reason: "tag is a valid action-level instruction (install_release/2 second arg, \
-                     accepted by systools_rc:check_op/1) but cannot appear in a relup script \
-                     per release_handler_1:eval/2 -- use restart_emulator or \
-                     restart_new_emulator for script-level emulator restarts",
-        }),
         "load_object_code" => parse_load_object_code(elems),
         "load" => parse_load_low(elems),
         "remove" => parse_remove_low(elems),

@@ -201,6 +201,8 @@ pub(crate) fn parse_instruction(term: &Term) -> Result<Instruction, AppupError> 
 
 fn parse_bare_atom_instruction(atom: &Atom) -> Result<Instruction, AppupError> {
     match atom.as_str() {
+        "restart" => Ok(Instruction::Restart),
+        "reboot" => Ok(Instruction::Reboot),
         "point_of_no_return" => Ok(Instruction::PointOfNoReturn),
         "restart_new_emulator" => Ok(Instruction::RestartNewEmulator),
         "restart_emulator" => Ok(Instruction::RestartEmulator),

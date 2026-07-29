@@ -142,6 +142,8 @@ fn push_instruction(out: &mut String, instr: &Instruction) {
             push_atom(out, application);
             out.push('}');
         }
+        Instruction::Restart => out.push_str("restart"),
+        Instruction::Reboot => out.push_str("reboot"),
         Instruction::LoadObjectCode {
             application,
             vsn,

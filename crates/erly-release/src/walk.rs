@@ -314,10 +314,6 @@ impl TarWalker {
         offset: usize,
         len: usize,
     ) -> Result<(), ReleaseError> {
-        // Track which release version we have seen.
-        // Check ambiguity: if we already have a vsn and it differs, reject.
-        // Exception: the rel file can also appear at `releases/<Name>.rel`
-        // (not under a <Vsn> subdirectory) -- those go to extras.
         if rest.is_empty() {
             // releases/<Name>.rel at the top of releases/ (systools puts it here too).
             // Surface as extras rather than the canonical .rel.
@@ -325,7 +321,24 @@ impl TarWalker {
             return Ok(());
         }
 
-        // We have releases/<vsn>/<something>.
+        let is_release_artifact = matches!(
+            rest,
+            [filename]
+                if filename.ends_with(".rel")
+                    || filename.ends_with(".script")
+                    || filename.ends_with(".boot")
+                    || *filename == "relup"
+                    || *filename == "sys.config"
+                    || *filename == "sys.config.src"
+                    || *filename == "vm.args"
+        );
+        if !is_release_artifact {
+            self.extras.push((full_path.to_owned(), offset, len));
+            return Ok(());
+        }
+
+        // Only canonical artifacts establish the release version. Auxiliary
+        // directories such as releases/hooks remain extras.
         match &self.rel_vsn {
             None => {
                 self.rel_vsn = Some(vsn.to_owned());
@@ -395,10 +408,7 @@ impl TarWalker {
                 }
                 self.vm_args_entry = Some((full_path.to_owned(), offset, len));
             }
-            _ => {
-                // Anything else under releases/ (COOKIE, start_erl.data, etc.)
-                self.extras.push((full_path.to_owned(), offset, len));
-            }
+            _ => unreachable!("release artifact classification is exhaustive"),
         }
 
         Ok(())
