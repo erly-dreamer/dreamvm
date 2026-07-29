@@ -38,6 +38,7 @@
 use erly_fprof::{FprofAnalysis, FprofEvent, FprofMfaArgs};
 use erly_symbols::{Atom, Mfa, Pid};
 use erly_trace_events::Timestamp;
+use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1053,4 +1054,62 @@ fn trace_call_multilevel_catchall_with_cp_undefined_unwinds_acc() {
     assert_eq!(bar_t.acc, 20, "bar acc (catch-all unwind at T=30)");
     assert_eq!(baz_t.acc, 10, "baz acc (catch-all unwind at T=30)");
     assert_eq!(qux_t.acc, 10, "qux acc (final ReturnTo unwind at T=40)");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn generated_nested_chains_match_independent_timing(
+        depth in 1usize..24,
+        deltas in prop::collection::vec(1u32..100, 48),
+    ) {
+        let functions: Vec<Mfa> = (0..depth)
+            .map(|index| mfa("generated", &format!("f{index}"), 0))
+            .collect();
+        let mut events = Vec::with_capacity(depth * 2);
+        let mut call_times = Vec::with_capacity(depth);
+        let mut return_times = vec![0u32; depth];
+        let mut now = 0u32;
+        let mut delta_index = 0;
+
+        events.push(call(functions[0].clone(), None, now));
+        call_times.push(now);
+        for index in 1..depth {
+            now += deltas[delta_index];
+            delta_index += 1;
+            events.push(call(
+                functions[index].clone(),
+                Some(functions[index - 1].clone()),
+                now,
+            ));
+            call_times.push(now);
+        }
+        for index in (0..depth).rev() {
+            now += deltas[delta_index];
+            delta_index += 1;
+            return_times[index] = now;
+            let target = index.checked_sub(1).map(|parent| functions[parent].clone());
+            events.push(return_to(target, now));
+        }
+
+        let analysis = FprofAnalysis::compute(&events)
+            .expect("generated nested calls and returns are well formed");
+        for index in 0..depth {
+            let timing = analysis
+                .mfa(&functions[index])
+                .expect("every generated function was called");
+            let expected_acc = i64::from(return_times[index] - call_times[index]);
+            let expected_own = if index + 1 == depth {
+                expected_acc
+            } else {
+                i64::from(call_times[index + 1] - call_times[index])
+                    + i64::from(return_times[index] - return_times[index + 1])
+            };
+
+            prop_assert_eq!(timing.cnt, 1);
+            prop_assert_eq!(timing.acc, expected_acc);
+            prop_assert_eq!(timing.own, expected_own);
+        }
+    }
 }

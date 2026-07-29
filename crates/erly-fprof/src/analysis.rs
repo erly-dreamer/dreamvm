@@ -161,6 +161,12 @@ impl StackEntry {
 type Level = Vec<(StackEntry, Timestamp)>;
 type Stack = Vec<Level>;
 
+struct StackSlot {
+    key: Pid,
+    stack: Stack,
+    was_present: bool,
+}
+
 /// Return type for the `rtt2` / `unwind_to` helpers.
 ///
 /// Mirrors the `{undefined, Charged}` / `{Stack, Charged}` return from
@@ -181,13 +187,6 @@ struct AnalysisState {
     stacks: HashMap<Pid, Stack>,
     /// Accumulated clock data (keyed by StackEntry).
     clocks: HashMap<StackEntry, RawClocks>,
-    /// Last seen timestamp per Pid, for end-of-trace finalization.
-    ///
-    /// `fprof`'s `end_of_trace` handler calls `trace_exit(Table, Pid, LastTS)`
-    /// for every open stack (fprof.erl:2273-2284). We mirror this: when
-    /// `into_analysis` runs, any open stacks are unwound with their per-pid
-    /// last timestamp so their ACC/OWN contributions are included.
-    last_ts: HashMap<Pid, Timestamp>,
     /// Single global last-seen timestamp (the ts of the last trace message),
     /// used to close all open stacks at end-of-trace. fprof maintains one
     /// global `last_ts` and calls `end_of_trace` with it for every stack.
@@ -211,13 +210,36 @@ struct RawClocks {
 }
 
 impl AnalysisState {
-    /// Record the last-seen timestamp for a pid.  Called for every timed event
-    /// so that `into_analysis` can close open stacks with the per-pid last TS.
-    fn record_ts(&mut self, pid: &Pid, ts: &Timestamp) {
-        self.last_ts.insert(pid.clone(), ts.clone());
+    /// Record the global last-seen timestamp. Called for every timed event
+    /// so `into_analysis` can close every open stack at the same trace-end
+    /// timestamp, matching fprof's single `last_ts`.
+    fn record_ts(&mut self, ts: &Timestamp) {
         // Trace messages are time-ordered, so the last one seen carries the
         // global trace-end timestamp (mirrors fprof's single global last_ts).
         self.global_last_ts = Some(ts.clone());
+    }
+
+    /// Temporarily own a process's map key and stack so event handlers can
+    /// mutate the stack while also updating the other analysis tables. An
+    /// existing key and every nested Vec allocation move out intact; a pid is
+    /// cloned only when this is its first stack event.
+    fn take_stack(&mut self, pid: &Pid) -> StackSlot {
+        match self.stacks.remove_entry(pid) {
+            Some((key, stack)) => StackSlot {
+                key,
+                stack,
+                was_present: true,
+            },
+            None => StackSlot {
+                key: pid.clone(),
+                stack: Vec::new(),
+                was_present: false,
+            },
+        }
+    }
+
+    fn put_stack(&mut self, slot: StackSlot) {
+        self.stacks.insert(slot.key, slot.stack);
     }
 
     fn handle(&mut self, ev: &FprofEvent) -> Result<(), FprofAnalysisError> {
@@ -228,7 +250,7 @@ impl AnalysisState {
                 caller,
                 timestamp,
             } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 self.trace_call(pid, callee, caller.as_ref(), timestamp)?;
             }
             FprofEvent::ReturnTo {
@@ -236,7 +258,7 @@ impl AnalysisState {
                 target,
                 timestamp,
             } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 self.trace_return_to(pid, target.as_ref(), timestamp)?;
             }
             FprofEvent::Out {
@@ -244,7 +266,7 @@ impl AnalysisState {
                 timestamp,
                 mfa,
             } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 self.trace_out(pid, mfa.as_ref(), timestamp);
             }
             FprofEvent::In {
@@ -252,15 +274,15 @@ impl AnalysisState {
                 timestamp,
                 mfa,
             } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 self.trace_in(pid, mfa.as_ref(), timestamp)?;
             }
             FprofEvent::GcStart { pid, timestamp, .. } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 self.trace_gc_start(pid, timestamp);
             }
             FprofEvent::GcEnd { pid, timestamp, .. } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 self.trace_gc_end(pid, timestamp)?;
             }
             FprofEvent::ExceptionFrom {
@@ -269,7 +291,7 @@ impl AnalysisState {
                 timestamp,
                 ..
             } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 // `exception_from` has no handler in OTP's fprof.erl (the
                 // catch-all at line 2547 throws {incorrect_trace_data} for any
                 // unrecognised tag, including exception_from).  fprof's own
@@ -286,7 +308,7 @@ impl AnalysisState {
                 self.trace_exception(pid, mfa, timestamp)?;
             }
             FprofEvent::Exit { pid, timestamp, .. } => {
-                self.record_ts(pid, timestamp);
+                self.record_ts(timestamp);
                 self.trace_exit(pid, timestamp);
             }
             FprofEvent::Spawned { pid, .. } => {
@@ -357,9 +379,14 @@ impl AnalysisState {
         let cp = caller.cloned().map(StackEntry::Mfa);
         let new_entry = StackEntry::Mfa(callee.clone());
 
-        // We need the current stack to decide push vs. shove.
-        // Clone the snapshot to avoid borrow issues.
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        // Own the current stack while updating clocks and init state. This
+        // avoids cloning every nested level merely to satisfy disjoint field
+        // borrows.
+        let StackSlot {
+            key: stack_key,
+            stack: stack_snapshot,
+            ..
+        } = self.take_stack(pid);
 
         // OTP throws {inconsistent_trace_data} when a Call arrives while the
         // pid's stack top is `suspend` or `garbage_collect`
@@ -397,14 +424,15 @@ impl AnalysisState {
         }
         let init_cnt = self.proc_init_cnt.get(pid).copied().unwrap_or(0);
 
-        match &stack_snapshot[..] {
+        let updated_stack = match &stack_snapshot[..] {
             // Empty stack: push CP as bottom, then push callee.
             [] => {
                 let mut old_stack: Stack = match &cp {
                     None => vec![],
                     Some(cp_entry) => vec![vec![(cp_entry.clone(), ts.clone())]],
                 };
-                self.call_push(pid, new_entry, ts, &mut old_stack);
+                self.call_push(new_entry, ts, &mut old_stack);
+                old_stack
             }
 
             // [[{Func, FirstInTS}]] when init_cnt == 2 (after decrement == 1):
@@ -426,7 +454,8 @@ impl AnalysisState {
                     None => vec![],
                     Some(cp_entry) => vec![vec![(cp_entry.clone(), first_in_ts.clone())]],
                 };
-                self.call_push(pid, new_entry, first_in_ts, &mut old_stack);
+                self.call_push(new_entry, first_in_ts, &mut old_stack);
+                old_stack
             }
 
             // [[{CP,_}|_], [{CP,_}|_] | _] -- CP already at top AND second level:
@@ -452,7 +481,8 @@ impl AnalysisState {
                         .unwrap_or(false) =>
             {
                 let mut s = stack_snapshot;
-                self.call_shove(pid, new_entry, ts, &mut s);
+                self.call_shove(new_entry, ts, &mut s);
+                s
             }
 
             // [[{CP,_}|_] | _] -- CP at top of stack: normal push.
@@ -468,7 +498,8 @@ impl AnalysisState {
                     .unwrap_or(false) =>
             {
                 let mut s = stack_snapshot;
-                self.call_push(pid, new_entry, ts, &mut s);
+                self.call_push(new_entry, ts, &mut s);
+                s
             }
 
             // [_, [{CP,_}|_] | _] -- CP at second level: tail-recursive call.
@@ -484,7 +515,8 @@ impl AnalysisState {
                     .unwrap_or(false) =>
             {
                 let mut s = stack_snapshot;
-                self.call_shove(pid, new_entry, ts, &mut s);
+                self.call_shove(new_entry, ts, &mut s);
+                s
             }
 
             // [[{Func0,_}|_], [{Func0,_}|_], [{CP,_}|_] | _]
@@ -513,7 +545,8 @@ impl AnalysisState {
                 let s = stack_snapshot;
                 self.clock_own(ts, &s);
                 let mut unwound = self.unwind_to(ts, s, Some(&func0_entry));
-                self.call_shove(pid, new_entry, ts, &mut unwound);
+                self.call_shove(new_entry, ts, &mut unwound);
+                unwound
             }
 
             // Any other case: mirrors fprof.erl:2665-2696.
@@ -540,7 +573,8 @@ impl AnalysisState {
                             .unwrap_or_else(|| ts.clone());
                         s.push(vec![(cp_entry.clone(), ts0)]);
                     }
-                    self.call_shove(pid, new_entry, ts, &mut s);
+                    self.call_shove(new_entry, ts, &mut s);
+                    s
                 } else {
                     // Multi-level case (fprof.erl:2676-2696).
                     let cp_in_stack = cp
@@ -550,7 +584,8 @@ impl AnalysisState {
 
                     if cp_in_stack {
                         // CP found deep in stack: tail recursive, shove.
-                        self.call_shove(pid, new_entry, ts, &mut s);
+                        self.call_shove(new_entry, ts, &mut s);
+                        s
                     } else if let Some(cp_entry) = &cp {
                         // CP not found anywhere; shove CP into current level
                         // first (fprof.erl:2689-2692), then push callee.
@@ -565,8 +600,9 @@ impl AnalysisState {
                         {
                             *n -= 1;
                         }
-                        self.call_shove(pid, cp_entry.clone(), ts, &mut s);
-                        self.call_push(pid, new_entry, ts, &mut s);
+                        self.call_shove(cp_entry.clone(), ts, &mut s);
+                        self.call_push(new_entry, ts, &mut s);
+                        s
                     } else {
                         // CP undefined in this weird multi-level state
                         // (fprof.erl:2680-2685 -- "Assume that CP is unknown
@@ -596,16 +632,18 @@ impl AnalysisState {
                         // event that would have unwound the frame.
                         self.clock_own(ts, &s);
                         let mut old_stack = self.unwind_to(ts, s, None);
-                        self.call_push(pid, new_entry, ts, &mut old_stack);
+                        self.call_push(new_entry, ts, &mut old_stack);
+                        old_stack
                     }
                 }
             }
-        }
+        };
+        self.stacks.insert(stack_key, updated_stack);
         Ok(())
     }
 
     /// Normal stack push (trace_call_push in fprof.erl:2701-2710).
-    fn call_push(&mut self, pid: &Pid, entry: StackEntry, ts: &Timestamp, stack: &mut Stack) {
+    fn call_push(&mut self, entry: StackEntry, ts: &Timestamp, stack: &mut Stack) {
         // Clock OWN for the current stack top before pushing.
         if !stack.is_empty() {
             self.clock_own(ts, stack);
@@ -614,8 +652,6 @@ impl AnalysisState {
         stack.insert(0, vec![(entry.clone(), ts.clone())]);
         // CNT += 1 for the new function.
         self.clocks.entry(entry).or_default().cnt += 1;
-        // Store updated stack.
-        self.stacks.insert(pid.clone(), stack.clone());
     }
 
     /// Tail-recursive shove (trace_call_shove in fprof.erl:2713-2724).
@@ -625,10 +661,9 @@ impl AnalysisState {
     /// Mirrors the exact OTP idiom:
     ///   `[[_ | NewLevel0] | NewStack1] = [collapse([{Func,TS}|Level0])|Stack1]`
     ///   `NewStack = [[{Func,TS} | NewLevel0] | NewStack1]`
-    fn call_shove(&mut self, pid: &Pid, entry: StackEntry, ts: &Timestamp, stack: &mut Stack) {
+    fn call_shove(&mut self, entry: StackEntry, ts: &Timestamp, stack: &mut Stack) {
         // Clock OWN for current stack state.
-        let snap = stack.clone();
-        self.clock_own(ts, &snap);
+        self.clock_own(ts, stack);
 
         if stack.is_empty() {
             // No current level: create one.
@@ -651,8 +686,6 @@ impl AnalysisState {
         }
         // CNT += 1.
         self.clocks.entry(entry).or_default().cnt += 1;
-        // Store.
-        self.stacks.insert(pid.clone(), stack.clone());
     }
 
     /// Collapse a tail-recursive level to prevent unbounded growth.
@@ -764,12 +797,15 @@ impl AnalysisState {
         ts: &Timestamp,
     ) -> Result<(), FprofAnalysisError> {
         let target_entry = target.cloned().map(StackEntry::Mfa);
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        let mut slot = self.take_stack(pid);
 
-        if stack_snapshot.is_empty() {
+        if slot.stack.is_empty() {
             // Nothing to do.
             if let Some(t) = target_entry {
-                self.stacks.insert(pid.clone(), vec![vec![(t, ts.clone())]]);
+                slot.stack = vec![vec![(t, ts.clone())]];
+                self.put_stack(slot);
+            } else if slot.was_present {
+                self.put_stack(slot);
             }
             return Ok(());
         }
@@ -777,7 +813,7 @@ impl AnalysisState {
         // OTP throws {inconsistent_trace_data} when a ReturnTo arrives while
         // the pid's stack top is `suspend` or `garbage_collect`
         // (fprof.erl:2777-2781).
-        if let Some(top_level) = stack_snapshot.first()
+        if let Some(top_level) = slot.stack.first()
             && let Some((top_entry, _)) = top_level.first()
         {
             if top_entry.is_suspend() {
@@ -797,12 +833,12 @@ impl AnalysisState {
         }
 
         // Clock OWN for the current top (what we just returned FROM).
-        self.clock_own(ts, &stack_snapshot);
+        self.clock_own(ts, &slot.stack);
 
         // Unwind the stack, charging ACC to each function we pass through,
         // until we find the target. Each function gets ACC at most once.
-        let new_stack = self.unwind_to(ts, stack_snapshot, target_entry.as_ref());
-        self.stacks.insert(pid.clone(), new_stack);
+        slot.stack = self.unwind_to(ts, slot.stack, target_entry.as_ref());
+        self.put_stack(slot);
         Ok(())
     }
 
@@ -969,9 +1005,9 @@ impl AnalysisState {
     fn trace_out(&mut self, pid: &Pid, mfa: Option<&Mfa>, ts: &Timestamp) {
         // Mirrors `trace_out(Table, Pid, Func, TS)` in fprof.erl:2900-2916,
         // which has three cases keyed on the current stack.
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        let mut slot = self.take_stack(pid);
 
-        if stack_snapshot.is_empty() {
+        if slot.stack.is_empty() {
             // Empty stack (fprof.erl:2903-2910): a process already running when
             // tracing started, whose first event is `Out`. OTP seeds the stack
             // with the scheduled-out function `[[{Func,TS}]]` (when known) BELOW
@@ -979,31 +1015,32 @@ impl AnalysisState {
             // subsequent `In` can return to it. When `Func` is undefined the
             // seed is `[]`. Previously this `mfa` was discarded, so a process
             // first seen as `Out` lost its running function entirely.
-            let mut s: Stack = match mfa {
+            slot.stack = match mfa {
                 Some(m) => vec![vec![(StackEntry::Mfa(m.clone()), ts.clone())]],
                 None => Vec::new(),
             };
-            self.call_push(pid, StackEntry::Suspend, ts, &mut s);
+            self.call_push(StackEntry::Suspend, ts, &mut slot.stack);
+            self.put_stack(slot);
             return;
         }
 
         // Suspend-on-suspend (fprof.erl:2911-2913): the top level is already a
         // suspend marker. OTP prepends a fresh suspend level WITHOUT a stats
         // update (no `trace_call_push`), leaving the existing stack intact.
-        let top_is_suspend = stack_snapshot[0]
+        let top_is_suspend = slot.stack[0]
             .first()
             .map(|(e, _)| e.is_suspend())
             .unwrap_or(false);
         if top_is_suspend {
-            let mut s = stack_snapshot;
-            s.insert(0, vec![(StackEntry::Suspend, ts.clone())]);
-            self.stacks.insert(pid.clone(), s);
+            slot.stack
+                .insert(0, vec![(StackEntry::Suspend, ts.clone())]);
+            self.put_stack(slot);
             return;
         }
 
         // Otherwise (fprof.erl:2914-2915): push suspend onto the live stack.
-        let mut s = stack_snapshot;
-        self.call_push(pid, StackEntry::Suspend, ts, &mut s);
+        self.call_push(StackEntry::Suspend, ts, &mut slot.stack);
+        self.put_stack(slot);
     }
 
     fn trace_in(
@@ -1022,18 +1059,20 @@ impl AnalysisState {
         // this step the subsequent `Call` event creates a CP-anchored entry
         // with the wrong (later) timestamp, losing the elapsed time between
         // the `In` and the first `Call`.
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
-        if stack_snapshot.is_empty() {
+        let mut slot = self.take_stack(pid);
+        if slot.stack.is_empty() {
             if let Some(m) = mfa {
                 let entry = StackEntry::Mfa(m.clone());
-                self.stacks
-                    .insert(pid.clone(), vec![vec![(entry, ts.clone())]]);
+                slot.stack = vec![vec![(entry, ts.clone())]];
+                self.put_stack(slot);
+            } else if slot.was_present {
+                self.put_stack(slot);
             }
             return Ok(());
         }
 
         // Check if top is suspend.
-        let top_is_suspend = stack_snapshot[0]
+        let top_is_suspend = slot.stack[0]
             .first()
             .map(|(e, _)| e.is_suspend())
             .unwrap_or(false);
@@ -1043,7 +1082,7 @@ impl AnalysisState {
         // (fprof.erl:2940-2942).  A non-empty stack whose top is not `suspend`
         // means an `In` event arrived without a prior matching `Out`.
         if !top_is_suspend {
-            let top_name = stack_snapshot[0]
+            let top_name = slot.stack[0]
                 .first()
                 .map(|(e, _)| match e {
                     StackEntry::Suspend => "suspend",
@@ -1069,7 +1108,8 @@ impl AnalysisState {
         // The `[_ | _]=NewStack` binding means the second element is itself a
         // non-empty list, i.e. there is at least one more level after the outer
         // suspend, AND that second level's front entry is also a suspend.
-        let second_is_suspend = stack_snapshot
+        let second_is_suspend = slot
+            .stack
             .get(1)
             .and_then(|level| level.first())
             .map(|(e, _)| e.is_suspend())
@@ -1077,8 +1117,8 @@ impl AnalysisState {
 
         if second_is_suspend {
             // Only pop the outer suspend; keep the inner suspend + the rest.
-            let new_stack = stack_snapshot[1..].to_vec();
-            self.stacks.insert(pid.clone(), new_stack);
+            slot.stack.remove(0);
+            self.put_stack(slot);
             return Ok(());
         }
 
@@ -1090,14 +1130,14 @@ impl AnalysisState {
         // that by calling clock_own + unwind_to directly, bypassing the guard
         // in our public trace_return_to which would incorrectly reject a
         // suspend-topped stack.
-        let below_entry: Option<StackEntry> = if stack_snapshot.len() > 1 {
-            stack_snapshot[1].first().map(|(e, _)| e.clone())
+        let below_entry: Option<StackEntry> = if slot.stack.len() > 1 {
+            slot.stack[1].first().map(|(e, _)| e.clone())
         } else {
             None
         };
-        self.clock_own(ts, &stack_snapshot);
-        let new_stack = self.unwind_to(ts, stack_snapshot, below_entry.as_ref());
-        self.stacks.insert(pid.clone(), new_stack);
+        self.clock_own(ts, &slot.stack);
+        slot.stack = self.unwind_to(ts, slot.stack, below_entry.as_ref());
+        self.put_stack(slot);
         Ok(())
     }
 
@@ -1106,9 +1146,9 @@ impl AnalysisState {
     // ------------------------------------------------------------------
 
     fn trace_gc_start(&mut self, pid: &Pid, ts: &Timestamp) {
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
-        let mut s = stack_snapshot;
-        self.call_push(pid, StackEntry::GarbageCollect, ts, &mut s);
+        let mut slot = self.take_stack(pid);
+        self.call_push(StackEntry::GarbageCollect, ts, &mut slot.stack);
+        self.put_stack(slot);
     }
 
     fn trace_gc_end(&mut self, pid: &Pid, ts: &Timestamp) -> Result<(), FprofAnalysisError> {
@@ -1120,22 +1160,21 @@ impl AnalysisState {
         //   [[{garbage_collect,_}]]          -> trace_return_to_int(undefined)
         //   [[{garbage_collect,_}],[{F,_}|_]|_] -> trace_return_to_int(F)
         //   _          -> throw({inconsistent_trace_data,...})
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
-        if stack_snapshot.is_empty() {
+        let mut slot = self.take_stack(pid);
+        if slot.stack.is_empty() {
             // OTP's `undefined` clause runs `put(Pid, [])` -- it installs an
             // empty stack so the pid appears in the process dictionary.
             // Mirror it so `self.stacks` carries the pid even on an unseen
             // gc_end. Observationally identical (into_analysis filters
             // empty stacks out), but the pid-set parity matters for
             // OTP-fidelity (AGENTS.md "Model OTP faithfully; no hand-waved
-            // shortcuts"). OTP's `[]` clause is a true no-op.
-            if !self.stacks.contains_key(pid) {
-                self.stacks.insert(pid.clone(), Vec::new());
-            }
+            // shortcuts"). Re-inserting an existing empty slot is equivalent
+            // to OTP's `[]` no-op.
+            self.put_stack(slot);
             return Ok(());
         }
 
-        let top_is_gc = stack_snapshot[0]
+        let top_is_gc = slot.stack[0]
             .first()
             .map(|(e, _)| e.is_gc())
             .unwrap_or(false);
@@ -1144,7 +1183,7 @@ impl AnalysisState {
         // non-empty and does not have garbage_collect at the top
         // (fprof.erl:2966-2968).
         if !top_is_gc {
-            let top_name = stack_snapshot[0]
+            let top_name = slot.stack[0]
                 .first()
                 .map(|(e, _)| match e {
                     StackEntry::Suspend => "suspend",
@@ -1159,8 +1198,8 @@ impl AnalysisState {
             });
         }
 
-        let below_entry = if stack_snapshot.len() > 1 {
-            stack_snapshot[1].first().map(|(e, _)| e.clone())
+        let below_entry = if slot.stack.len() > 1 {
+            slot.stack[1].first().map(|(e, _)| e.clone())
         } else {
             None
         };
@@ -1170,9 +1209,9 @@ impl AnalysisState {
         // clock_own + unwind_to directly, bypassing the guard in our public
         // trace_return_to. For gc, OWN == ACC; we handle that during
         // finalization in into_analysis.
-        self.clock_own(ts, &stack_snapshot);
-        let new_stack = self.unwind_to(ts, stack_snapshot, below_entry.as_ref());
-        self.stacks.insert(pid.clone(), new_stack);
+        self.clock_own(ts, &slot.stack);
+        slot.stack = self.unwind_to(ts, slot.stack, below_entry.as_ref());
+        self.put_stack(slot);
         Ok(())
     }
 
@@ -1190,19 +1229,21 @@ impl AnalysisState {
         // We simulate by popping `mfa` off the stack (return_to its caller).
         // The target is the function that called `mfa`, i.e. whatever is
         // below it on the stack.
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
-        if stack_snapshot.is_empty() {
+        let Some(stack) = self.stacks.get(pid) else {
+            return Ok(());
+        };
+        if stack.is_empty() {
             return Ok(());
         }
 
         // Find `mfa` in the stack and determine what's below it.
         let mfa_entry = StackEntry::Mfa(mfa.clone());
         let mut below: Option<Mfa> = None;
-        'outer: for (level_idx, level) in stack_snapshot.iter().enumerate() {
+        'outer: for (level_idx, level) in stack.iter().enumerate() {
             for (entry, _) in level.iter() {
                 if entry == &mfa_entry {
                     // Look for the function in the level below.
-                    if let Some(next_level) = stack_snapshot.get(level_idx + 1) {
+                    if let Some(next_level) = stack.get(level_idx + 1) {
                         below = next_level.first().and_then(|(e, _)| match e {
                             StackEntry::Mfa(m) => Some(m.clone()),
                             _ => None,
@@ -1218,16 +1259,16 @@ impl AnalysisState {
     }
 
     fn trace_exit(&mut self, pid: &Pid, ts: &Timestamp) {
-        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
-        if stack_snapshot.is_empty() {
-            self.stacks.remove(pid);
+        let Some((_key, stack)) = self.stacks.remove_entry(pid) else {
+            return;
+        };
+        if stack.is_empty() {
             return;
         }
         // Unwind entire stack to undefined (fprof.erl:2884-2896).
-        self.clock_own(ts, &stack_snapshot);
-        let new_stack = self.unwind_to(ts, stack_snapshot, None);
+        self.clock_own(ts, &stack);
+        let new_stack = self.unwind_to(ts, stack, None);
         let _ = new_stack; // stack is discarded for this pid
-        self.stacks.remove(pid);
     }
 
     // ------------------------------------------------------------------
@@ -1247,15 +1288,15 @@ impl AnalysisState {
         // the last trace message) for every open stack -- not each pid's own
         // last event. Using per-pid last-event ts leaves frames on a pid whose
         // last event preceded the global trace-end short by that tail gap.
-        if let Some(end_ts) = self.global_last_ts.clone() {
-            let open_pids: Vec<Pid> = self
-                .stacks
-                .keys()
-                .filter(|pid| !self.stacks[*pid].is_empty())
-                .cloned()
-                .collect();
-            for pid in open_pids {
-                self.trace_exit(&pid, &end_ts);
+        if let Some(end_ts) = self.global_last_ts.take() {
+            let open_stacks = std::mem::take(&mut self.stacks);
+            for (_pid, stack) in open_stacks {
+                if stack.is_empty() {
+                    continue;
+                }
+                self.clock_own(&end_ts, &stack);
+                let discarded = self.unwind_to(&end_ts, stack, None);
+                let _ = discarded;
             }
         }
 
@@ -1320,5 +1361,69 @@ trait LevelExt {
 impl LevelExt for Level {
     fn front_entry(&self) -> Option<&(StackEntry, Timestamp)> {
         self.first()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erly_symbols::Atom;
+
+    use super::*;
+
+    #[test]
+    fn stack_slot_moves_existing_nested_allocations_without_cloning() {
+        let pid = Pid::new(Atom::known("nonode@nohost"), 1, 0, 1);
+        let timestamp = Timestamp::NowStyle {
+            mega_seconds: 0,
+            seconds: 0,
+            micro_seconds: 1,
+        };
+        let entry = StackEntry::Mfa(Mfa {
+            module: Atom::known("m"),
+            function: Atom::known("f"),
+            arity: 0,
+        });
+        let mut stack = Vec::with_capacity(8);
+        let mut first_level = Vec::with_capacity(16);
+        first_level.push((entry.clone(), timestamp.clone()));
+        let mut second_level = Vec::with_capacity(4);
+        second_level.push((entry, timestamp));
+        stack.push(first_level);
+        stack.push(second_level);
+
+        let outer_ptr = stack.as_ptr();
+        let outer_capacity = stack.capacity();
+        let level_ptrs: Vec<_> = stack.iter().map(|level| level.as_ptr()).collect();
+        let level_capacities: Vec<_> = stack.iter().map(Vec::capacity).collect();
+
+        let mut state = AnalysisState::default();
+        state.stacks.insert(pid.clone(), stack);
+        let slot = state.take_stack(&pid);
+
+        assert!(slot.was_present);
+        assert_eq!(slot.stack.as_ptr(), outer_ptr);
+        assert_eq!(slot.stack.capacity(), outer_capacity);
+        assert_eq!(
+            slot.stack
+                .iter()
+                .map(|level| level.as_ptr())
+                .collect::<Vec<_>>(),
+            level_ptrs
+        );
+        assert_eq!(
+            slot.stack.iter().map(Vec::capacity).collect::<Vec<_>>(),
+            level_capacities
+        );
+
+        state.put_stack(slot);
+        let stored = state.stacks.get(&pid).expect("slot was reinserted");
+        assert_eq!(stored.as_ptr(), outer_ptr);
+        assert_eq!(
+            stored
+                .iter()
+                .map(|level| level.as_ptr())
+                .collect::<Vec<_>>(),
+            level_ptrs
+        );
     }
 }

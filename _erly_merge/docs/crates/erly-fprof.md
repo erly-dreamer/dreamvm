@@ -42,7 +42,9 @@ written; `do_analyse_1/2` at line 3117 -- the aggregation
 logic this crate does *not* replicate);
 `~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`
 (`read_term/2` at lines 2667-2693 -- the binary framing this
-crate inherits via `erly-trace-events::frames`).
+crate inherits via `erly-trace-events::frames`). The aggregation
+state machine is independently implemented and checked against
+`fprof:analyse/1`; it does not invoke OTP at runtime.
 
 Oracle posture follows ADR 0008 / 0010. Framing decode inherits
 `erly-trace-events`'s oracle. The new oracle pin covers the
@@ -609,6 +611,14 @@ model.
     dominates. Inherits framing performance from
     `erly-trace-events`.
   - Memory: O(total events) for the materialised Vec.
+  - Analysis: one stack per live pid, with memory proportional
+    to total active call depth. Event handlers temporarily move
+    the pid's existing map entry into owned local state, mutate
+    its nested Vecs in place, and reinsert it. The pid key and
+    stack buffers are therefore reused instead of deep-cloned
+    on every event. Stack-unwind code may still allocate when
+    preserving the original stack is required by OTP's
+    target-not-found semantics.
 - "Don't be embarrassing": a 100MB trace with ~500K events
   parses in well under 30 seconds on a modern host. Cold
   path; benchmarks deferred per the deferred-benchmark
@@ -632,10 +642,14 @@ model.
   per-tag counts plus per-MFA call counts; erly-fprof's
   parser output is collapsed the same way and compared.
 - **Analysis-tier differential.** `tests/analysis.rs`
-  (22 tests): per-MFA timing aggregation correctness,
+  (23 tests): per-MFA timing aggregation correctness,
   analysis state-machine edge cases (suspend /
   garbage_collect pseudo-functions, stack depth, timestamp
-  ordering). Covers the DoD requirement that
+  ordering), and a 512-case generated nested-call property
+  checked against independent CNT / ACC / OWN formulas. An
+  internal buffer-identity regression also verifies that taking
+  and replacing an existing process stack preserves the outer
+  and nested Vec allocations. Covers the DoD requirement that
   `FprofAnalysis::compute` reproduces `fprof:analyse/1`
   numbers exactly.
 - **Error-path tests.** `tests/error_paths.rs` (3 tests):

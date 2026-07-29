@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Allocation-free balanced lattice reduction.** `erly-types` now
-compacts union/intersection pair rounds in the caller-owned input
-buffer and routes internal two-operand constructors through private
-pair seams without changing reduction order or widening. Exact
-old-trace properties, capacity checks, constructor equivalence, and a
-30-atom criterion workload cover the change.
+**Owned fprof stack transitions.** `FprofAnalysis` now moves each
+existing pid key and nested stack allocation out of its map for an
+event, mutates it in place, and reinserts it without deep clones.
+The unused per-pid timestamp map is gone; a 512-case independent
+nested-trace property, buffer-identity regression, and OTP analysis
+oracle pin the semantics.
 
 ## Recent discoveries
 
