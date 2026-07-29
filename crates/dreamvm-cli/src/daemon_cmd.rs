@@ -7417,10 +7417,10 @@ fn shim_entries_to_mfas(
             }
             "-run" => {
                 // -run M [F [A1 A2 ...]] -- M:F(A1, A2, ...)
-                // OTP: init.erl run_args_to_mfa / bs2ss -> binary strings.
+                // OTP: init.erl run_args_to_mfa / bs2ss -> charlist strings.
                 // With zero args: -run M -> M:start()
                 // With one arg:   -run M F -> M:F()
-                // With 2+ args:   -run M F A1 A2 -> M:F([A1, A2]) as binaries
+                // With 2+ args:   -run M F A1 A2 -> M:F([A1, A2]) as charlists
                 mfas.push(run_flag_to_mfa(raw_args));
             }
             "-S" => {
@@ -7607,10 +7607,10 @@ fn s_flag_to_mfa(
 
 /// Build the OTP-faithful MFA for a `-run M [F [A1 A2...]]` entry.
 ///
-/// OTP `init.erl::bs2ss/1` keeps each argument as a binary string:
+/// OTP `init.erl::bs2ss/1` converts each argument to a charlist string:
 /// - `-run M`         -> `M:start()`        (no args at all)
 /// - `-run M F`       -> `M:F()`            (no args at all)
-/// - `-run M F A1...` -> `M:F([A1, A2, ...])` (args as binary list)
+/// - `-run M F A1...` -> `M:F([A1, A2, ...])` (args as charlist list)
 ///
 /// Reference: `init.erl::run_args_to_mfa/1` with `bs2ss/1`.
 fn run_flag_to_mfa(
@@ -7628,17 +7628,17 @@ fn run_flag_to_mfa(
         .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
         .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
 
-    // For `-run M F A1 A2 ...` the args are passed as a list of binaries.
+    // For `-run M F A1 A2 ...` the args are passed as a list of charlists.
     // For `-run M` / `-run M F`, there are no args (OTP calls M:start() / M:F()).
     let args: Vec<EtfTerm> = if raw_args.len() >= 3 {
-        let arg_binaries: Vec<EtfTerm> = raw_args
+        let arg_strings: Vec<EtfTerm> = raw_args
             .get(2..)
             .unwrap_or(&[])
             .iter()
-            .map(|s| EtfTerm::Binary(s.as_bytes().to_vec()))
+            .map(|value| etf_charlist(value))
             .collect();
         vec![EtfTerm::List {
-            elements: arg_binaries,
+            elements: arg_strings,
             tail: Box::new(EtfTerm::Nil),
         }]
     } else {
@@ -7646,6 +7646,25 @@ fn run_flag_to_mfa(
     };
 
     (module, function, args)
+}
+
+fn etf_charlist(value: &str) -> erly_etf::Term {
+    use erly_etf::Term as EtfTerm;
+
+    EtfTerm::List {
+        elements: value
+            .chars()
+            .map(|codepoint| {
+                let codepoint = codepoint as u32;
+                if codepoint <= u8::MAX as u32 {
+                    EtfTerm::SmallInteger(codepoint as u8)
+                } else {
+                    EtfTerm::Integer(codepoint as i32)
+                }
+            })
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
 /// Build the terminal command-line `-S M [F [A1 A2...]]` MFA.
@@ -7677,20 +7696,7 @@ fn terminal_s_flag_to_mfa(
             } else {
                 value.as_str()
             };
-            EtfTerm::List {
-                elements: value
-                    .chars()
-                    .map(|codepoint| {
-                        let codepoint = codepoint as u32;
-                        if codepoint <= u8::MAX as u32 {
-                            EtfTerm::SmallInteger(codepoint as u8)
-                        } else {
-                            EtfTerm::Integer(codepoint as i32)
-                        }
-                    })
-                    .collect(),
-                tail: Box::new(EtfTerm::Nil),
-            }
+            etf_charlist(value)
         })
         .collect();
 
@@ -15976,6 +15982,39 @@ mod tests {
         assert!(terminal_s_missing_module(&flags(&["-noshell", "++S"])));
         check_compat_flag_support("erl", &flags(&["-S", "runner"]))
             .expect("the implemented launcher mode is classified as supported");
+    }
+
+    #[test]
+    fn run_flag_mfa_receives_charlist_arguments() {
+        let (module, function, args) = run_flag_to_mfa(&flags(&["runner", "main", "one", "€!"]));
+        assert_eq!(module.as_str(), "runner");
+        assert_eq!(function.as_str(), "main");
+        assert_eq!(
+            args,
+            vec![erly_etf::Term::List {
+                elements: vec![
+                    erly_etf::Term::List {
+                        elements: b"one"
+                            .iter()
+                            .copied()
+                            .map(erly_etf::Term::SmallInteger)
+                            .collect(),
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                    erly_etf::Term::List {
+                        elements: vec![
+                            erly_etf::Term::Integer(0x20ac),
+                            erly_etf::Term::SmallInteger(b'!'),
+                        ],
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                ],
+                tail: Box::new(erly_etf::Term::Nil),
+            }]
+        );
+
+        let (_, _, args) = run_flag_to_mfa(&flags(&["runner", "main"]));
+        assert!(args.is_empty());
     }
 
     #[test]

@@ -354,6 +354,9 @@ do not delegate to a separately installed BEAM runtime. Accepted flags must be
 honored or rejected clearly. They must not be silently accepted and discarded.
 Compatibility tests compare help, version output, exit status, and stream
 selection with the pinned tools where those are part of the upstream contract.
+Erlang startup actions preserve OTP's argument types: `-s` converts extra
+arguments to atoms, while `-run` and terminal `-S` pass strings as Erlang
+charlists.
 
 On Unix, the public entries are relative symbolic links to the executable. On
 other platforms they use the platform executable suffix and contain the same
