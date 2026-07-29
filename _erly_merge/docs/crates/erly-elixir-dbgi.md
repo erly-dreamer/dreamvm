@@ -366,6 +366,8 @@ existing caps provide.
   the complete definitions tree, rather than being deep-cloned
   before decoding. Each struct field descriptor extracts its
   name, default, and required flag in one pair traversal.
+  Exported-type and optional-callback indexes reuse Arc-backed
+  atoms rather than allocating copied string keys.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that processes hundreds of modules per second.
 

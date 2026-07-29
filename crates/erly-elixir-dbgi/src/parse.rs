@@ -123,7 +123,7 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
 
     // Fix 4: cross-reference optional_callbacks into Callback.is_optional.
     for cb in &mut decoded_callbacks {
-        let key = (cb.name.as_str().to_owned(), cb.arity);
+        let key = (cb.name.clone(), cb.arity);
         if optional_set.contains(&key) {
             cb.is_optional = true;
         }
@@ -377,7 +377,7 @@ type DecodedSpecs = (
     Vec<Spec>,
     Vec<TypeDef>,
     Vec<Callback>,
-    std::collections::HashSet<(String, u32)>,
+    std::collections::HashSet<(Atom, u32)>,
 );
 
 /// Decode the `specs` term (a list of Erlang absform attribute forms).
@@ -410,9 +410,9 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
 
     // First pass: collect exported type {name, arity} pairs from export_type
     // forms, and optional_callbacks {name, arity} pairs.
-    let mut exported_types: std::collections::HashSet<(String, u32)> =
+    let mut exported_types: std::collections::HashSet<(Atom, u32)> =
         std::collections::HashSet::new();
-    let mut optional_callbacks: std::collections::HashSet<(String, u32)> =
+    let mut optional_callbacks: std::collections::HashSet<(Atom, u32)> =
         std::collections::HashSet::new();
     for form in &forms {
         if let Term::Tuple(elems) = form
@@ -472,12 +472,12 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
                 }
             };
             let kind = match &elems[2] {
-                Term::Atom(a) => a.as_str().to_owned(),
+                Term::Atom(a) => a.as_str(),
                 _ => continue,
             };
             let payload = elems[3].clone();
 
-            match kind.as_str() {
+            match kind {
                 "spec" => {
                     specs.push(decode_spec(payload, line)?);
                 }
@@ -519,7 +519,7 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
 fn collect_export_type_names(
     payload: &Term,
     context: &'static str,
-    out: &mut std::collections::HashSet<(String, u32)>,
+    out: &mut std::collections::HashSet<(Atom, u32)>,
 ) -> Result<(), DbgiError> {
     let (elements, tail) = match payload {
         Term::List { elements, tail } => (elements.as_slice(), tail.as_ref()),
@@ -571,7 +571,7 @@ fn collect_export_type_names(
                 });
             }
         };
-        out.insert((name.as_str().to_owned(), arity));
+        out.insert((name.clone(), arity));
     }
     Ok(())
 }
@@ -914,7 +914,7 @@ fn decode_type_vars(term: &Term, reason: &'static str) -> Result<Vec<Atom>, Dbgi
 fn decode_typedef(
     payload: Term,
     line: u32,
-    exported: &std::collections::HashSet<(String, u32)>,
+    exported: &std::collections::HashSet<(Atom, u32)>,
 ) -> Result<TypeDef, DbgiError> {
     match &payload {
         Term::Tuple(elems) if elems.len() == 3 => {
@@ -930,7 +930,7 @@ fn decode_typedef(
             // Element 2 is the declaration-order var list; preserve the names.
             let vars = decode_type_vars(&elems[2], "type vars")?;
             let arity = vars.len() as u32;
-            let is_exported = exported.contains(&(name.as_str().to_owned(), arity));
+            let is_exported = exported.contains(&(name.clone(), arity));
             let visibility = if is_exported {
                 TypeVisibility::Type
             } else {
