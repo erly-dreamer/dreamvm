@@ -432,14 +432,9 @@ fn integer_radix(
     let base = base_from_precision(spec.precision, control)?;
     let mut digits = render_radix(n, base, lowercase);
     if self_prefix.is_some() {
-        let prefix = format!("{base}#");
-        if let Some(stripped) = digits.strip_prefix('-') {
-            digits = format!("-{prefix}{stripped}");
-        } else {
-            digits = format!("{prefix}{digits}");
-        }
+        insert_base_prefix(&mut digits, base);
     }
-    out.push_str(&term_field_no_precision(&digits, spec));
+    push_term_field_no_precision(out, &digits, spec);
     Ok(())
 }
 
@@ -454,14 +449,34 @@ fn integer_with_prefix(
 ) -> Result<(), IoLibError> {
     let n = int_arg(arg, control)?;
     let base = base_from_precision(spec.precision, control)?;
-    let digits = render_radix(n, base, lowercase);
-    let s = if let Some(stripped) = digits.strip_prefix('-') {
-        format!("-{prefix}{stripped}")
-    } else {
-        format!("{prefix}{digits}")
-    };
-    out.push_str(&term_field_no_precision(&s, spec));
+    let mut digits = render_radix(n, base, lowercase);
+    insert_integer_prefix(&mut digits, prefix);
+    push_term_field_no_precision(out, &digits, spec);
     Ok(())
+}
+
+fn insert_base_prefix(digits: &mut String, base: u32) {
+    let mut bytes = [0_u8; 3];
+    let prefix = if base >= 10 {
+        bytes[0] = b'0' + (base / 10) as u8;
+        bytes[1] = b'0' + (base % 10) as u8;
+        bytes[2] = b'#';
+        &bytes[..3]
+    } else {
+        bytes[0] = b'0' + base as u8;
+        bytes[1] = b'#';
+        &bytes[..2]
+    };
+    insert_integer_prefix(
+        digits,
+        std::str::from_utf8(prefix).expect("base prefix is ASCII"),
+    );
+}
+
+fn insert_integer_prefix(digits: &mut String, prefix: &str) {
+    let sign_len = usize::from(digits.starts_with('-'));
+    digits.reserve(prefix.len());
+    digits.insert_str(sign_len, prefix);
 }
 
 fn base_from_precision(precision: Option<i32>, control: char) -> Result<u32, IoLibError> {
@@ -552,18 +567,20 @@ fn term_field(s: &str, spec: &Spec) -> String {
 /// Integer directives (`~b`/`~B`/`~x`/`~X`/`~#`/`~+`) consume the precision
 /// as the radix, so OTP's `unprefixed_integer`/`prefixed_integer` pass
 /// precision `none` to `term`. Only the field width pads.
-fn term_field_no_precision(s: &str, spec: &Spec) -> String {
+fn push_term_field_no_precision(out: &mut String, s: &str, spec: &Spec) {
     if spec.width.is_none() {
-        return s.to_owned();
+        out.push_str(s);
+        return;
     }
     let len = s.chars().count() as i32;
-    match spec.width {
+    let field = match spec.width {
         None => unreachable!("handled before length calculation"),
         Some(f) => {
             let p = f.min(len);
             term_pad(s, len, f, p, spec.pad, spec.adjust)
         }
-    }
+    };
+    out.push_str(&field);
 }
 
 fn term_pad(s: &str, len: i32, f: i32, p: i32, pad: char, adjust: Adjust) -> String {

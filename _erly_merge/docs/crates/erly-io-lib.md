@@ -167,6 +167,9 @@ quadratic traversal blowups. Big-integer decimal rendering uses
 base-256 long division and advances an active-prefix index after each
 decimal digit; it does not rescan the magnitude merely to detect
 termination. The arithmetic remains quadratic with integer width.
+Integer radix prefixes are inserted into the digit buffer in place,
+and unpadded integer fields append that buffer directly to the final
+output.
 Benchmark deferred with trigger per ADR 0015: revisit if a caller
 renders large terms on a hot path.
 
