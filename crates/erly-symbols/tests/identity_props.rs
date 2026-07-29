@@ -454,6 +454,14 @@ fn nodename_at_exactly_255_codepoints_accepted() {
 }
 
 #[test]
+fn nodename_at_cap_with_more_than_255_utf8_bytes_accepted() {
+    let input = format!("{}@host", "é".repeat(250));
+    assert_eq!(input.chars().count(), 255);
+    assert!(input.len() > 255);
+    assert!(NodeName::parse(&input).is_ok());
+}
+
+#[test]
 fn nodename_tab_rejected() {
     assert_eq!(
         NodeName::parse("foo@bar\tbaz"),

@@ -108,32 +108,33 @@ impl NodeName {
     ///
     /// See [`NodeNameError`] variants for the full set of failure modes.
     pub fn parse(input: &str) -> Result<Self, NodeNameError> {
-        // Reject whitespace first so we give a clear error rather than a
-        // confusing "bad @ count" for inputs like `"foo @bar"`.
-        if input
-            .bytes()
-            .any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            return Err(NodeNameError::Whitespace);
+        // Find the separator and reject whitespace in one byte pass. Keep
+        // scanning after a second `@` so whitespace retains error precedence.
+        let mut at_pos = None;
+        let mut multiple_at = false;
+        for (index, byte) in input.bytes().enumerate() {
+            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                return Err(NodeNameError::Whitespace);
+            }
+            if byte == b'@' {
+                if at_pos.is_some() {
+                    multiple_at = true;
+                } else {
+                    at_pos = Some(index);
+                }
+            }
         }
 
         // Cap at the OTP atom limit (255 codepoints). A node name that
         // exceeds this cannot be encoded as an atom, which downstream
-        // dist-protocol code requires.
-        if input.chars().count() > 255 {
+        // dist-protocol code requires. At most 255 bytes proves at most
+        // 255 codepoints; longer UTF-8 input only needs to find a 256th.
+        if input.len() > 255 && input.chars().nth(255).is_some() {
             return Err(NodeNameError::TooLong);
         }
 
-        let at_pos = match input
-            .bytes()
-            .enumerate()
-            .filter(|(_, b)| *b == b'@')
-            .count()
-        {
-            1 => input
-                .bytes()
-                .position(|b| b == b'@')
-                .expect("exactly one @"),
+        let at_pos = match (at_pos, multiple_at) {
+            (Some(at), false) => at,
             _ => return Err(NodeNameError::BadAtCount),
         };
 

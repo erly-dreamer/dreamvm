@@ -337,6 +337,10 @@ implemented or classified as out-of-domain above.
 - `ModuleRef` / `Pid` / `Port` / `Ref` / `NodeName` clone is also
   `O(1)`: each contains an `Atom` (which is `Arc<str>`) plus
   fixed-size scalars or another `Arc<str>`.
+- `NodeName::parse` finds its separator and validates whitespace in
+  one byte pass. Inputs no longer than 255 bytes need no separate
+  codepoint walk; longer UTF-8 inputs stop as soon as a 256th
+  codepoint proves the atom cap was exceeded.
 - Measured numbers (rustc 1.92.0, OTP 28, x86_64 Linux, 2026-05-07):
 
   | Operation          | short (10 B) | medium (50 B) | long (250 B) |
