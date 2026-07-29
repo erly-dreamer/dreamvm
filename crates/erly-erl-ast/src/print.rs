@@ -41,6 +41,53 @@ pub fn print_form(form: &Form) -> String {
     p.buf
 }
 
+/// Pretty-print a borrowed type declaration as a complete Erlang attribute.
+pub fn print_type_attribute(
+    kind: TypeKind,
+    name: &Atom,
+    params: &[Atom],
+    body: &TypeExpr,
+) -> String {
+    let mut p = Printer::new();
+    p.print_type_attribute(kind, name, params.iter(), body);
+    p.buf
+}
+
+/// Pretty-print a borrowed function specification as a complete attribute.
+///
+/// `module` supplies the qualifier for a remote `-spec`; `None` emits a
+/// local specification.
+pub fn print_spec_attribute(
+    module: Option<&Atom>,
+    name: &Atom,
+    clauses: &[FunctionType],
+) -> String {
+    let mut p = Printer::new();
+    p.print_spec_attribute(false, module, name, clauses);
+    p.buf
+}
+
+/// Pretty-print a borrowed callback declaration as a complete attribute.
+pub fn print_callback_attribute(name: &Atom, clauses: &[FunctionType]) -> String {
+    let mut p = Printer::new();
+    p.print_spec_attribute(true, None, name, clauses);
+    p.buf
+}
+
+/// Pretty-print a borrowed type expression without a surrounding attribute.
+pub fn print_type_expr(expr: &TypeExpr) -> String {
+    let mut p = Printer::new();
+    p.print_type_expr(expr);
+    p.buf
+}
+
+/// Pretty-print a borrowed function type without a name or trailing period.
+pub fn print_function_type(function_type: &FunctionType) -> String {
+    let mut p = Printer::new();
+    p.print_function_type_clause(function_type);
+    p.buf
+}
+
 // ---------------------------------------------------------------------------
 // Printer struct
 // ---------------------------------------------------------------------------
@@ -260,25 +307,7 @@ impl Printer {
                 body,
                 ..
             } => {
-                match kind {
-                    TypeKind::Type => self.push("-type "),
-                    TypeKind::Opaque => self.push("-opaque "),
-                    TypeKind::Nominal => self.push("-nominal "),
-                }
-                print_atom(self, name);
-                self.push_char('(');
-                for (i, tv) in params.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
-                    }
-                    // Type variable names are atoms that look like variables
-                    // (capitalised or `_`-prefixed). Print raw so `A` stays
-                    // `A` and does not become `'A'`.
-                    self.push(tv.name.as_str());
-                }
-                self.push(") :: ");
-                self.print_type_expr(body);
-                self.push(".\n");
+                self.print_type_attribute(*kind, name, params.iter().map(|tv| &tv.name), body);
             }
             Form::Spec {
                 target,
@@ -287,24 +316,16 @@ impl Printer {
                 clauses,
                 ..
             } => {
-                match target {
-                    SpecTarget::Callback => self.push("-callback "),
-                    _ => self.push("-spec "),
-                }
-                if let SpecTarget::Remote { module } = target {
-                    print_atom(self, module);
-                    self.push_char(':');
-                }
-                print_atom(self, name);
-                // Print each clause as name(Args) -> Result [when Constraints].
-                for (i, clause) in clauses.iter().enumerate() {
-                    if i > 0 {
-                        self.push(";\n      ");
-                        print_atom(self, name);
-                    }
-                    self.print_function_type_clause(clause);
-                }
-                self.push(".\n");
+                let module = match target {
+                    SpecTarget::Remote { module } => Some(module),
+                    _ => None,
+                };
+                self.print_spec_attribute(
+                    matches!(target, SpecTarget::Callback),
+                    module,
+                    name,
+                    clauses,
+                );
             }
             Form::Function { name, clauses, .. } => {
                 for (i, clause) in clauses.iter().enumerate() {
@@ -327,6 +348,57 @@ impl Printer {
                 // Eof is not printed -- it's a parser sentinel.
             }
         }
+    }
+
+    fn print_type_attribute<'a>(
+        &mut self,
+        kind: TypeKind,
+        name: &Atom,
+        params: impl IntoIterator<Item = &'a Atom>,
+        body: &TypeExpr,
+    ) {
+        match kind {
+            TypeKind::Type => self.push("-type "),
+            TypeKind::Opaque => self.push("-opaque "),
+            TypeKind::Nominal => self.push("-nominal "),
+        }
+        print_atom(self, name);
+        self.push_char('(');
+        for (i, name) in params.into_iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            // Type variable names are atoms that look like variables
+            // (capitalised or `_`-prefixed). Print raw so `A` stays
+            // `A` and does not become `'A'`.
+            self.push(name.as_str());
+        }
+        self.push(") :: ");
+        self.print_type_expr(body);
+        self.push(".\n");
+    }
+
+    fn print_spec_attribute(
+        &mut self,
+        callback: bool,
+        module: Option<&Atom>,
+        name: &Atom,
+        clauses: &[FunctionType],
+    ) {
+        self.push(if callback { "-callback " } else { "-spec " });
+        if let Some(module) = module {
+            print_atom(self, module);
+            self.push_char(':');
+        }
+        print_atom(self, name);
+        for (i, clause) in clauses.iter().enumerate() {
+            if i > 0 {
+                self.push(";\n      ");
+                print_atom(self, name);
+            }
+            self.print_function_type_clause(clause);
+        }
+        self.push(".\n");
     }
 
     fn print_fun_refs(&mut self, refs: &[FunRef]) {

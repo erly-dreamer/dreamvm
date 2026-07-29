@@ -168,7 +168,9 @@ re-parse is.
 The printer takes ownership of indentation (4 spaces per level),
 line-wrapping (target column 80, soft), and atom-quoting (atoms
 that need quoting per `erl_scan` get them; atoms that do not
-stay bare).
+stay bare). It delegates borrowed declaration and type-expression
+trees to `erly-erl-ast`; rendering does not clone indexed AST
+storage into synthetic forms.
 
 ### `SpecError`
 
@@ -366,7 +368,9 @@ surface as `SpecError`, not panics.
   deep cloning on the successful path.
 - Budget: under 1 ms per typical module on a warm cache. Pretty-
   printing a single `Spec` is microseconds; printing a full
-  `SpecDb` is a hundred microseconds at the upper end.
+  `SpecDb` is a hundred microseconds at the upper end. Printer
+  entry points borrow clauses, type bodies, and parameters from
+  the index while leaving unused annotations in place.
 - Benchmarks: not earned. The crate is not in any hot loop;
   callers build a `SpecDb` once per module per analysis pass.
   If a future incremental analyzer surfaces a performance concern,
@@ -410,15 +414,12 @@ no panics on user input.
 
 ## Open questions
 
-0. **Public `print_type_expr` / `print_function_type` in
-   `erly-erl-ast`.** erly-erl-ast's typed printer for these
-   sub-form shapes is currently private; erly-spec reuses
-   `print_form` via a synthetic-Form wrap-and-slice. This works
-   and is test-covered, but couples erly-spec to erly-erl-ast's
-   `print_form` output format. If a future caller (erly-spec-
-   diff, erly-types) wants direct access to those printers, the
-   extraction is justified by a second caller. Until then,
-   the synthetic-wrap approach is fine.
+0. **Public borrowed sub-form printers in `erly-erl-ast`.**
+   *Resolved.* `erly-spec` is the second caller that justifies
+   direct declaration, type-expression, and function-type
+   entry points. The shared printer now accepts borrowed AST
+   storage, so this crate does not construct synthetic forms or
+   depend on slicing wrappers from `print_form` output.
 1. **`FunctionRef` and `TypeRef` arity width.** v0.1 uses `u8`
    per OTP's documented 255 max. If a caller later wants to
    model the BIF arity space (some BIFs go higher in older OTP

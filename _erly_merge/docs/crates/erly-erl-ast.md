@@ -68,6 +68,11 @@ representation and our typed AST is mechanical.
   `erl_parse` yields a form list equivalent to ours under the
   equivalence relation defined in Definition of done. Whitespace
   and parenthesisation may differ.
+- Borrowed sub-form printers (`print_type_attribute`,
+  `print_spec_attribute`, `print_callback_attribute`,
+  `print_type_expr`, and `print_function_type`) reuse the same
+  rendering rules without requiring callers to construct owned
+  synthetic forms.
 - `pub fn for_equivalence(module: &Module) -> Module` --
   normalises a `Module` for structural-equivalence comparison:
   strips annotations from all forms and expressions, and
@@ -641,7 +646,9 @@ or carry explicit engineering-bounded deferral:
     `num-bigint` radix conversion and append one ASCII digit
     vector without repeated whole-byte zero scans. Other scalar
     values format directly into the printer buffer without
-    allocating temporary strings.
+    allocating temporary strings. Borrowed sub-form entry points
+    render declaration and type-expression trees without cloning
+    their AST storage.
   - Structural equivalence consumes each direct cons spine once
     and completes in linear time. Proper integer suffixes collapse
     to strings without rescanning every remaining tail.

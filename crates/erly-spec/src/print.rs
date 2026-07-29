@@ -7,15 +7,16 @@
 //!
 //! ## Reuse of erly-erl-ast's printer
 //!
-//! `erly-erl-ast` already prints the form variants this crate indexes
-//! (`-type`, `-opaque`, `-nominal`, `-spec`, `-callback`, and the
-//! `-export_type` / `-optional_callbacks` wild-attribute paths).
-//! Rather than duplicate the atom-quoting, type-expr, and
-//! function-type logic, this crate constructs synthetic `Form`s and
-//! calls `erly_erl_ast::print_form`. [`print_type_expr`] and
-//! [`print_function_type`] slice the wrapper off the result.
+//! `erly-erl-ast` already prints the declaration and expression
+//! shapes this crate indexes. This crate delegates borrowed values to
+//! those entry points so atom quoting, type expressions, and function
+//! types remain implemented once.
 
-use erly_erl_ast::{Anno, Form, FunctionType, SpecTarget, TypeExpr, TypeKind, TypeVar, print_form};
+use erly_erl_ast::{
+    FunctionType, TypeExpr, TypeKind, print_callback_attribute,
+    print_function_type as print_ast_function_type, print_spec_attribute, print_type_attribute,
+    print_type_expr as print_ast_type_expr,
+};
 use erly_symbols::{Atom, ModuleRef};
 
 use crate::types::{Callback, Spec, SpecDb, TypeDecl, TypeDeclKind};
@@ -87,13 +88,7 @@ pub fn print_spec_db(db: &SpecDb) -> String {
 /// another module renders as the module-qualified `-spec M:F(...) ->
 /// ...` form.
 pub fn print_spec(spec: &Spec) -> String {
-    print_form(&Form::Spec {
-        target: SpecTarget::Local,
-        name: spec.function.name().clone(),
-        arity: u32::from(spec.function.arity()),
-        clauses: spec.clauses.clone(),
-        anno: spec.anno.clone(),
-    })
+    print_spec_attribute(None, spec.function.name(), &spec.clauses)
 }
 
 /// Pretty-print a single [`Spec`] given the home module the declaration
@@ -109,105 +104,39 @@ pub fn print_spec(spec: &Spec) -> String {
 /// (`SpecDb::module` is `ModuleRef::Erlang`) keeps that branch unreached
 /// in practice.
 pub fn print_spec_in_module(spec: &Spec, home: &ModuleRef) -> String {
-    let target = if spec.function.module() == home {
-        SpecTarget::Local
+    let module = if spec.function.module() == home {
+        None
     } else {
         match spec.function.module() {
-            ModuleRef::Erlang(atom) => SpecTarget::Remote {
-                module: atom.clone(),
-            },
-            _ => SpecTarget::Local,
+            ModuleRef::Erlang(atom) => Some(atom),
+            _ => None,
         }
     };
-    print_form(&Form::Spec {
-        target,
-        name: spec.function.name().clone(),
-        arity: u32::from(spec.function.arity()),
-        clauses: spec.clauses.clone(),
-        anno: spec.anno.clone(),
-    })
+    print_spec_attribute(module, spec.function.name(), &spec.clauses)
 }
 
 /// Pretty-print a single [`TypeDecl`]. Output ends in `.\n`.
 pub fn print_type_decl(t: &TypeDecl) -> String {
-    print_form(&Form::Type {
-        kind: map_kind(t.kind),
-        name: t.type_ref.name().clone(),
-        params: t
-            .params
-            .iter()
-            .map(|name| TypeVar { name: name.clone() })
-            .collect(),
-        body: t.body.clone(),
-        anno: t.anno.clone(),
-    })
+    print_type_attribute(map_kind(t.kind), t.type_ref.name(), &t.params, &t.body)
 }
 
 /// Pretty-print a single [`Callback`]. Output ends in `.\n`.
 pub fn print_callback(c: &Callback) -> String {
-    print_form(&Form::Spec {
-        target: SpecTarget::Callback,
-        name: c.function.name().clone(),
-        arity: u32::from(c.function.arity()),
-        clauses: c.clauses.clone(),
-        anno: c.anno.clone(),
-    })
+    print_callback_attribute(c.function.name(), &c.clauses)
 }
 
 /// Pretty-print a [`TypeExpr`] standalone (no surrounding `-type`
 /// declaration).
 ///
-/// Implementation: wrap in a placeholder `-type _t() :: <body>.\n`
-/// form, slice off the wrapper. The wrapper is canonical so the slice
-/// is robust across erly-erl-ast print-format tweaks.
 pub fn print_type_expr(t: &TypeExpr) -> String {
-    let placeholder: Atom = "erly_spec_placeholder"
-        .parse()
-        .expect("placeholder atom is valid");
-    let synthetic = Form::Type {
-        kind: TypeKind::Type,
-        name: placeholder,
-        params: Vec::new(),
-        body: t.clone(),
-        anno: Anno::default(),
-    };
-    let printed = print_form(&synthetic);
-    // Format: "-type erly_spec_placeholder() :: <body>.\n"
-    let prefix = "-type erly_spec_placeholder() :: ";
-    let body_and_tail = printed
-        .strip_prefix(prefix)
-        .expect("erly-erl-ast Form::Type printer changed shape");
-    body_and_tail
-        .strip_suffix(".\n")
-        .expect("erly-erl-ast Form::Type printer changed shape")
-        .to_string()
+    print_ast_type_expr(t)
 }
 
 /// Pretty-print a [`FunctionType`] as `(Args) -> Result [when
 /// Constraints]`. No leading function name, no trailing `.\n`.
 ///
-/// Implementation: wrap in `-spec _f<clause>.\n`, strip the wrapper.
 pub fn print_function_type(ft: &FunctionType) -> String {
-    let placeholder: Atom = "erly_spec_placeholder"
-        .parse()
-        .expect("placeholder atom is valid");
-    let synthetic = Form::Spec {
-        target: SpecTarget::Local,
-        name: placeholder,
-        arity: ft.args.len() as u32,
-        clauses: vec![ft.clone()],
-        anno: Anno::default(),
-    };
-    let printed = print_form(&synthetic);
-    // Format: "-spec erly_spec_placeholder(Args) -> Result [when ...].\n"
-    let prefix = "-spec erly_spec_placeholder";
-    let body_and_tail = printed
-        .strip_prefix(prefix)
-        .expect("erly-erl-ast Form::Spec printer changed shape");
-    body_and_tail
-        .strip_suffix(".\n")
-        .expect("erly-erl-ast Form::Spec printer changed shape")
-        .to_string()
+    print_ast_function_type(ft)
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +164,7 @@ fn push_atom(out: &mut String, atom: &Atom) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_erl_ast::{FunctionType, FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
+    use erly_erl_ast::{Anno, FunctionType, FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
     use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 
     fn erlang_module(s: &str) -> ModuleRef {

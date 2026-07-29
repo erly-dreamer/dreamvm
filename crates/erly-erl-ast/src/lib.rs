@@ -60,8 +60,8 @@
 //! - [`Expr`] / [`Clause`] - expressions, patterns, and clauses.
 //! - [`TypeExpr`] / [`FunctionType`] - type expressions for `-type`,
 //!   `-opaque`, `-nominal`, and `-spec` forms.
-//! - [`print_module`] / [`print_form`] - pretty-print a parsed AST back
-//!   to Erlang source.
+//! - [`print_module`] / [`print_form`] and the borrowed sub-form
+//!   printers - pretty-print parsed AST values back to Erlang source.
 //! - [`for_equivalence`] - normalise a [`Module`] so a printed-then-
 //!   reparsed module compares equal to the original.
 //! - [`ParseError`] - typed errors for every malformed-form shape.
@@ -113,7 +113,10 @@ pub use form::{
     Form, FunRef, FunctionType, Module, RecordFieldDecl, SpecTarget, TypeKind, TypeVar,
 };
 pub use parse::{parse_form, parse_forms};
-pub use print::{print_form, print_module};
+pub use print::{
+    print_callback_attribute, print_form, print_function_type, print_module, print_spec_attribute,
+    print_type_attribute, print_type_expr,
+};
 pub use type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, TypeRecordName};
 
 // Re-exports for integration tests.  Not part of the stable API.
