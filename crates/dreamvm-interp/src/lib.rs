@@ -26819,18 +26819,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dreamvm_error::Exception::badarg_no_interner(),
                     ));
                 }
-                let mut new_elems = elems.to_vec();
+                let mut resolved = SmallVec::<[(usize, Term); 4]>::new();
                 for (offset, val_op) in updates {
                     let val = eval_operand(val_op, self.process)?;
                     // offset is 1-based (BEAM tuple field index).
                     let idx = (*offset as usize).saturating_sub(1);
-                    if idx < new_elems.len() {
-                        new_elems[idx] = val;
-                    } else {
+                    if idx >= elems.len() {
                         return Err(InterpError::Exception(
                             dreamvm_error::Exception::badarg_no_interner(),
                         ));
                     }
+                    resolved.push((idx, val));
+                }
+
+                let mut new_elems = elems.to_vec();
+                for (idx, val) in resolved {
+                    new_elems[idx] = val;
                 }
                 Term::tuple(new_elems)
             }
@@ -42786,6 +42790,28 @@ mod tests {
             }
             other => panic!("expected Tuple, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn update_record_stages_updates_before_copying_the_tuple() {
+        let bif_table = BifTable::new();
+        let src_tuple = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
+        let untouched = Term::from(77i64);
+        let module = minimal_module(vec![Instruction::UpdateRecord {
+            size: 2,
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(1),
+            updates: vec![(3, lit!(Term::from(99i64)))],
+        }]);
+        let mut process = make_process();
+        process.x_regs[0] = src_tuple.clone();
+        process.x_regs[1] = untouched.clone();
+
+        let result = run(&mut process, &module, &bif_table, None);
+
+        assert!(matches!(result, Err(InterpError::Exception(_))));
+        assert_eq!(process.x_regs[0], src_tuple);
+        assert_eq!(process.x_regs[1], untouched);
     }
 
     // Fixture-level tests: load real .beam files and run them
