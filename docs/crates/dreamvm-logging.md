@@ -32,6 +32,9 @@ conversion before that formatter uses an explicit worklist, including nested
 list heads and tails, maps, fun environments, and native-record fields, so an
 accepted deeply nested message does not consume native stack in the bridge.
 Display-only resource and diagnostic substitutions remain local to their leaf.
+Flattened metadata follows `logger_formatter`: printable Latin-1 list values
+are emitted as text, while non-printable lists and other terms retain their
+structural rendering.
 
 The crate provides the native `error_logger` accessors that need VM settings:
 `get_format_depth/0`, `limit_term/1`, and `warning_map/0`. Legacy report and

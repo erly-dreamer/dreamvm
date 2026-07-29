@@ -201,6 +201,42 @@ fn char_code_list(t: &Term) -> Option<String> {
     }
 }
 
+/// Render an OTP logger metadata value.
+///
+/// `logger_formatter:to_string/2` emits printable Latin-1 lists as their text
+/// while retaining term formatting for other values. This differs from
+/// message chardata: an empty or non-printable list must remain `[]` or its
+/// integer-list representation rather than becoming raw text.
+fn render_meta_value(t: &Term) -> String {
+    printable_latin1_char_code_list(t).unwrap_or_else(|| format!("{t}"))
+}
+
+fn printable_latin1_char_code_list(t: &Term) -> Option<String> {
+    let mut s = String::new();
+    let mut current = t;
+    let mut saw_character = false;
+    loop {
+        match current.view() {
+            ReprView::Nil => return saw_character.then_some(s),
+            ReprView::Cons(head, tail) => {
+                let ReprView::Int(codepoint) = head.view() else {
+                    return None;
+                };
+                let codepoint = u32::try_from(codepoint).ok()?;
+                if !matches!(codepoint, 0x20..=0x7E | 0xA0..=0xFF)
+                    && !matches!(codepoint, 0x08..=0x0D | 0x1B)
+                {
+                    return None;
+                }
+                s.push(char::from_u32(codepoint)?);
+                saw_character = true;
+                current = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Iterate the elements of a (possibly improper) Erlang list. Stops at the
 /// first non-cons tail; an improper tail is not yielded.
 fn iter_list(t: &Term) -> impl Iterator<Item = &Term> {
@@ -235,14 +271,14 @@ pub fn flatten_meta(meta: &Term) -> Vec<(String, String)> {
     match meta.view() {
         ReprView::Map(sm) => sm
             .iter()
-            .map(|(k, v)| (render_chardata(k), format!("{v}")))
+            .map(|(k, v)| (render_chardata(k), render_meta_value(v)))
             .collect(),
         ReprView::HamtMap(hamt) => {
             let mut pairs: Vec<_> = hamt.iter().collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
             pairs
                 .iter()
-                .map(|(k, v)| (render_chardata(k), format!("{v}")))
+                .map(|(k, v)| (render_chardata(k), render_meta_value(v)))
                 .collect()
         }
         _ => Vec::new(),
@@ -347,9 +383,21 @@ mod tests {
         let meta = Term::map_from_pairs(vec![
             (atom("mfa"), atom("foo")),
             (atom("line"), Term::int(10)),
+            (
+                atom("file"),
+                list(
+                    "src/foo.erl"
+                        .bytes()
+                        .map(|byte| Term::int(i64::from(byte)))
+                        .collect(),
+                ),
+            ),
+            (atom("nonprintable"), list(vec![Term::int(1), Term::int(2)])),
         ]);
         let flat = flatten_meta(&meta);
         assert!(flat.contains(&("mfa".to_string(), "foo".to_string())));
         assert!(flat.contains(&("line".to_string(), "10".to_string())));
+        assert!(flat.contains(&("file".to_string(), "src/foo.erl".to_string())));
+        assert!(flat.contains(&("nonprintable".to_string(), "[1,2]".to_string())));
     }
 }
