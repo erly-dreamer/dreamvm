@@ -318,11 +318,13 @@ Workload: the inner loop of signature inference -- millions of `sup` /
 `inf` / `is_subtype` calls over a project's functions. This is a **hot
 path**; it is the reason for the salsa-free arena design (ADR 0027).
 Budget: index equality, Vec-backed arena, computed-table hits on
-repeated apply pairs, no per-op allocation storms. Criterion benchmarks
-for the BDD operations (union / intersection / emptiness) are **required
-for v0.1** here (not deferred per ADR 0015): this is the one crate whose
-performance is a stated product driver, so it ships measured. Port
-prior-art BDD bench as the starting point.
+repeated apply pairs, no per-op allocation storms. Empty parameter
+substitutions are identity operations and return the original `Type`
+handle without walking or rebuilding its BDD. Criterion benchmarks for
+the BDD operations (union / intersection / emptiness / substitution)
+are **required for v0.1** here (not deferred per ADR 0015): this is the
+one crate whose performance is a stated product driver, so it ships
+measured. Port prior-art BDD bench as the starting point.
 
 ## Test strategy
 

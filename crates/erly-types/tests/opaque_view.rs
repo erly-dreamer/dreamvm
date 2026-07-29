@@ -117,3 +117,16 @@ fn substitute_params_public_api_instantiates_body() {
     let instantiated = erly_types::substitute_params(&ctx, param, &subst);
     assert_eq!(instantiated, int, "Param(0) := integer() yields integer()");
 }
+
+#[test]
+fn empty_parameter_substitutions_are_identity_operations() {
+    let ctx = TypeCtx::new();
+    let body = ctx.tuple(vec![ctx.param(0), ctx.proper_list(ctx.param(1))]);
+    let empty = std::collections::HashMap::new();
+
+    assert_eq!(erly_types::substitute_params(&ctx, body, &empty), body);
+    assert_eq!(
+        erly_types::substitute_params_at_indices(&ctx, body, &[]),
+        body
+    );
+}

@@ -248,7 +248,9 @@ in spirit), not an oracle gap.
 Pure, sans-io, no async, no salsa, no logging. Consumes typed AST + builds
 lattice types in a caller-supplied `TypeCtx`. Cold path relative to the
 inference inner loop (a spec is lowered once, then the lattice does the
-hot work). "Don't be embarrassing" budget; no benchmark gate at v0.1.
+hot work). Clauses without concrete `when` bounds finish after lowering;
+they do not traverse the resulting BDDs for a no-op parameter substitution.
+"Don't be embarrassing" budget; no benchmark gate at v0.1.
 `panic!` only on invariant violations, never on a malformed type form
 (forward-compat shapes lower to `any()`).
 

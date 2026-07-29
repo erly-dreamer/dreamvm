@@ -22,15 +22,24 @@ use crate::ctx::{Type, TypeCtx};
 use crate::kind::{AtomKind, ImproperListAtom, MapShape, ParamId};
 
 /// Substitute `Param` atoms in `t` according to `subst`. Parameter IDs not
-/// present in the map are preserved as-is.
+/// present in the map are preserved as-is. An empty map returns `t` directly.
 pub fn substitute_params(ctx: &TypeCtx, t: Type, subst: &HashMap<ParamId, Type>) -> Type {
+    if subst.is_empty() {
+        return t;
+    }
+
     let mut memo: HashMap<Type, Type> = HashMap::new();
     substitute_inner(ctx, t, subst, &mut memo)
 }
 
 /// Helper for the common case where a user-type body uses
-/// `Param(ParamId(i))` and the caller supplies arguments by position.
+/// `Param(ParamId(i))` and the caller supplies arguments by position. An
+/// empty argument slice returns `body` directly.
 pub fn substitute_params_at_indices(ctx: &TypeCtx, body: Type, args: &[Type]) -> Type {
+    if args.is_empty() {
+        return body;
+    }
+
     let subst: HashMap<ParamId, Type> = args
         .iter()
         .enumerate()

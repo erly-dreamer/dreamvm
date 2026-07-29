@@ -350,6 +350,10 @@ fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> Low
         .collect();
     let ret = lower_type_expr_in(ctx, &clause.result, &scope, local);
 
+    if map.is_empty() {
+        return LoweredClause { args, ret };
+    }
+
     // Pass 4: substitute bounds into args / return to a fixpoint. A single
     // `substitute_params` does one simultaneous replacement; chains
     // (`A :: [B], B :: integer()`) need iteration. Bounded by the number of

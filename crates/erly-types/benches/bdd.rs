@@ -128,6 +128,19 @@ fn bench_substitution(c: &mut Criterion) {
     });
 }
 
+fn bench_empty_substitution(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let body = (0..16u32)
+        .map(|i| ctx.param(i))
+        .reduce(|acc, t| ops::sup(&ctx, acc, t))
+        .unwrap_or_else(|| ctx.none());
+    let subst = HashMap::new();
+
+    c.bench_function("substitution_empty_map", |b| {
+        b.iter(|| substitute_params(&ctx, body, &subst));
+    });
+}
+
 criterion_group!(
     benches,
     bench_bdd_union_atoms,
@@ -136,5 +149,6 @@ criterion_group!(
     bench_emptiness_check_always_empty,
     bench_emptiness_check_self_negation,
     bench_substitution,
+    bench_empty_substitution,
 );
 criterion_main!(benches);
