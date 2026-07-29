@@ -1367,8 +1367,11 @@ crate does.
     microseconds per message on the validation host
     (commodity x86_64 Linux).
 - **Allocation posture.** `Connection::feed_bytes` reuses a
-  single internal buffer; per-message allocation is bounded
-  by the `Term` allocations `erly-etf` does at decode. We
+  single internal buffer. Complete frame bodies borrow from that
+  buffer, and a batch of frames advances a cursor before compacting
+  any unread suffix once, rather than allocating and shifting the
+  accumulator per frame. Per-message allocation is bounded by the
+  `Term` allocations `erly-etf` does at decode. We
   do *not* allocate a `Vec<DistEvent>` per call when only a
   single event surfaces -- the return shape is `Vec<DistEvent>`
   for ergonomic parity with `erly-epmd`'s decoder, and an

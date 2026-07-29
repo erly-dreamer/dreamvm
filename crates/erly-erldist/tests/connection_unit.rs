@@ -510,6 +510,31 @@ fn partial_body_buffered() {
     assert!(matches!(msg_of(&events[0]), DistMessage::Link { .. }));
 }
 
+#[test]
+fn complete_frame_before_partial_frame_preserves_only_the_unread_suffix() {
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(1),
+        Term::Pid(pid_a),
+        Term::Pid(pid_b),
+    ]);
+    let frame = make_frame(&control, None);
+    let split = frame.len() / 2;
+
+    let mut first_read = vec![0, 0, 0, 0];
+    first_read.extend_from_slice(&frame[..split]);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&first_read);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], DistEvent::Tick));
+
+    let events = conn.feed_bytes(&frame[split..]);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(msg_of(&events[0]), DistMessage::Link { .. }));
+}
+
 // ---------------------------------------------------------------------------
 // Tests: LINK (op 1)
 // ---------------------------------------------------------------------------

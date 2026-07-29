@@ -414,29 +414,32 @@ impl Connection {
             return vec![];
         }
 
-        self.buffer.extend_from_slice(bytes);
+        // Keep the accumulator local while parsing so frame bodies can borrow
+        // directly from it while the rest of the connection state is mutated.
+        // A cursor advances across complete frames; the unread suffix is
+        // compacted once before returning instead of shifting it after every
+        // frame.
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
+        let mut consumed = 0;
 
         loop {
             // Need 4 bytes for length prefix.
-            if self.buffer.len() < 4 {
+            let unread = &buffer[consumed..];
+            if unread.len() < 4 {
                 break;
             }
 
-            let len_u32 = u32::from_be_bytes([
-                self.buffer[0],
-                self.buffer[1],
-                self.buffer[2],
-                self.buffer[3],
-            ]);
+            let len_u32 = u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]]);
 
             if len_u32 == 0 {
                 // Tick frame: 4 bytes of zero.
                 if let Some(obs) = &self.observer {
-                    obs.on_inbound(&self.buffer[..4], &DistEvent::Tick);
+                    obs.on_inbound(&unread[..4], &DistEvent::Tick);
                 }
                 events.push(DistEvent::Tick);
-                self.buffer.drain(..4);
+                consumed += 4;
                 continue;
             }
 
@@ -452,6 +455,8 @@ impl Connection {
                     };
                     events.push(DistEvent::BadFrame { source: err });
                     self.failed = true;
+                    buffer.clear();
+                    self.buffer = buffer;
                     return events;
                 }
                 Err(_) => {
@@ -461,19 +466,22 @@ impl Connection {
                     };
                     events.push(DistEvent::BadFrame { source: err });
                     self.failed = true;
+                    buffer.clear();
+                    self.buffer = buffer;
                     return events;
                 }
             };
 
-            if self.buffer.len() < 4 + len {
+            if unread.len() < 4 + len {
                 // Not enough bytes yet; wait for more.
                 break;
             }
 
-            // Extract the body bytes.
-            let body = self.buffer[4..4 + len].to_vec();
+            let frame_end = consumed + 4 + len;
+            let frame = &buffer[consumed..frame_end];
+            let body = &frame[4..];
 
-            match parse_dist_frame(&body, self.atom_cache.as_mut()) {
+            match parse_dist_frame(body, self.atom_cache.as_mut()) {
                 Ok(DistEvent::FragmentFrame {
                     seq_id,
                     frag_id,
@@ -501,9 +509,9 @@ impl Connection {
                     // fatal connection error, never a silent drop.
                     let outcome = if is_header {
                         let useful = if body.len() > FRAG_ID_END {
-                            body[FRAG_ID_END..].to_vec()
+                            &body[FRAG_ID_END..]
                         } else {
-                            Vec::new()
+                            &[]
                         };
                         // OTP: `dist_seq_rbt_lookup_insert` returns non-NULL
                         // for an in-flight seq_id -> data_error
@@ -515,7 +523,7 @@ impl Connection {
                                 reason: "duplicate DIST_FRAG_HEADER for an in-flight sequence",
                             })
                         } else {
-                            match parse_dist_header_body(&useful, self.atom_cache.as_mut()) {
+                            match parse_dist_header_body(useful, self.atom_cache.as_mut()) {
                                 Err(e) => FragOutcome::Fatal(e),
                                 Ok((payload_start, attab)) => {
                                     let payload = payload_start.to_vec();
@@ -592,18 +600,19 @@ impl Connection {
                             match self.decode_reassembled(body, attab) {
                                 Ok(evt) => {
                                     if let Some(obs) = &self.observer {
-                                        obs.on_inbound(&self.buffer[..4 + len], &evt);
+                                        obs.on_inbound(frame, &evt);
                                     }
                                     events.push(evt);
                                 }
                                 Err(e) => {
                                     let bad = DistEvent::BadFrame { source: e };
                                     if let Some(obs) = &self.observer {
-                                        obs.on_inbound(&self.buffer[..4 + len], &bad);
+                                        obs.on_inbound(frame, &bad);
                                     }
                                     events.push(bad);
                                     self.failed = true;
-                                    self.buffer.drain(..4 + len);
+                                    buffer.clear();
+                                    self.buffer = buffer;
                                     return events;
                                 }
                             }
@@ -615,36 +624,46 @@ impl Connection {
                             self.fragment_bufs.remove(&seq_id);
                             let bad = DistEvent::BadFrame { source: e };
                             if let Some(obs) = &self.observer {
-                                obs.on_inbound(&self.buffer[..4 + len], &bad);
+                                obs.on_inbound(frame, &bad);
                             }
                             events.push(bad);
                             self.failed = true;
-                            self.buffer.drain(..4 + len);
+                            buffer.clear();
+                            self.buffer = buffer;
                             return events;
                         }
                     }
                 }
                 Ok(evt) => {
                     if let Some(obs) = &self.observer {
-                        obs.on_inbound(&self.buffer[..4 + len], &evt);
+                        obs.on_inbound(frame, &evt);
                     }
                     events.push(evt);
                 }
                 Err(e) => {
                     let bad = DistEvent::BadFrame { source: e };
                     if let Some(obs) = &self.observer {
-                        obs.on_inbound(&self.buffer[..4 + len], &bad);
+                        obs.on_inbound(frame, &bad);
                     }
                     events.push(bad);
                     self.failed = true;
-                    self.buffer.drain(..4 + len);
+                    buffer.clear();
+                    self.buffer = buffer;
                     return events;
                 }
             }
 
-            self.buffer.drain(..4 + len);
+            consumed = frame_end;
         }
 
+        if consumed == buffer.len() {
+            buffer.clear();
+        } else if consumed != 0 {
+            let remaining = buffer.len() - consumed;
+            buffer.copy_within(consumed.., 0);
+            buffer.truncate(remaining);
+        }
+        self.buffer = buffer;
         events
     }
 
