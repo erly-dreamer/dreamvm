@@ -50,6 +50,7 @@
 //! throughput, labelled as such. PubSub fan-out and Presence churn are driven
 //! as the separate sub-workloads above.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -238,8 +239,7 @@ async fn one_client(
     let deadline = Instant::now() + cfg.duration;
     let mut ref_id: u64 = 1;
     while Instant::now() < deadline {
-        let r = ref_id.to_string();
-        let msg = format!(r#"["{join_ref}","{r}","{topic}","ping",{{}}]"#);
+        let msg = format!(r#"["{join_ref}","{ref_id}","{topic}","ping",{{}}]"#);
         let t0 = Instant::now();
         ws.send_text(&msg).await?;
         // Read frames until OUR ref's phx_reply with pong arrives.
@@ -247,7 +247,7 @@ async fn one_client(
         for _ in 0..16 {
             let f = ws.read_frame(cfg.read_timeout).await?;
             let txt = f.text();
-            if txt.contains("\"phx_reply\"") && txt.contains(&format!("\"{r}\"")) {
+            if txt.contains("\"phx_reply\"") && phoenix_message_ref(&txt) == Some(ref_id) {
                 if !txt.contains("\"pong\":true") {
                     return Err(format!("ping reply missing pong: {txt}"));
                 }
@@ -467,17 +467,9 @@ async fn one_client_pipelined(
         if !(txt.contains("\"phx_reply\"") && txt.contains("\"pong\":true")) {
             continue;
         }
-        // Correlate by the largest outstanding ref whose quoted form is present.
-        // Refs are monotonic and replies are FIFO, so the oldest in-flight ref
-        // that matches the frame is the one that completed.
-        let mut done_ref: Option<u64> = None;
-        for &r in inflight.keys() {
-            if txt.contains(&format!("\"{r}\"")) {
-                done_ref = Some(r);
-                break;
-            }
-        }
-        let Some(r) = done_ref else { continue };
+        let Some(r) = phoenix_message_ref(&txt) else {
+            continue;
+        };
         if let Some(t0) = inflight.remove(&r) {
             samples.push(t0.elapsed().as_micros() as u64);
         }
@@ -632,12 +624,12 @@ pub async fn run_fanout(cfg: LoadConfig, bumps: u64) -> FanoutResult {
     // Fire the bumps, recording each publish instant.
     let started = Instant::now();
     let mut publish_at: Vec<Instant> = Vec::with_capacity(bumps as usize);
+    let event_ref = "evp";
+    let event_msg = format!(
+        r#"["{}","{}","{}","event",{{"type":"click","event":"increment","value":{{}}}}]"#,
+        publisher.join_ref, event_ref, publisher.topic
+    );
     for _ in 0..bumps {
-        let event_ref = "evp";
-        let event_msg = format!(
-            r#"["{}","{}","{}","event",{{"type":"click","event":"increment","value":{{}}}}]"#,
-            publisher.join_ref, event_ref, publisher.topic
-        );
         publish_at.push(Instant::now());
         if publisher.ws.send_text(&event_msg).await.is_err() {
             break;
@@ -736,7 +728,7 @@ async fn fanout_subscriber(
         // The PageLive diff carries the new count as a JSON string. The counter
         // is monotonic; advance through every value present in this frame (a
         // single diff can carry the latest count if bumps coalesced).
-        while next_count <= bumps && txt.contains(&format!("\"{next_count}\"")) {
+        while next_count <= bumps && contains_quoted_u64(&txt, next_count) {
             recv_instants.push(Instant::now());
             next_count += 1;
         }
@@ -1566,7 +1558,7 @@ async fn mount_lv(
     for _ in 0..16 {
         let frame = ws.read_frame(cfg.read_timeout).await?;
         let text = frame.text();
-        if text.contains("\"phx_reply\"") && text.contains(&format!("\"{channel_ref}\"")) {
+        if text.contains("\"phx_reply\"") && phoenix_message_ref(&text) == Some(1) {
             if text.contains("\"status\":\"ok\"") {
                 joined = true;
                 break;
@@ -1730,13 +1722,25 @@ struct WsFrame {
 }
 
 impl WsFrame {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.payload).into_owned()
+    fn text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.payload)
     }
+}
+
+fn phoenix_message_ref(text: &str) -> Option<u64> {
+    text.split('"').nth(3)?.parse().ok()
+}
+
+fn contains_quoted_u64(text: &str, expected: u64) -> bool {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .any(|field| field.parse() == Ok(expected))
 }
 
 struct WsClient {
     stream: TlsStream<tokio::net::TcpStream>,
+    masked_payload: Vec<u8>,
 }
 
 impl WsClient {
@@ -1745,32 +1749,35 @@ impl WsClient {
     }
 
     async fn send_frame(&mut self, opcode: WsOpcode, payload: &[u8]) -> Result<(), String> {
-        let mut header: Vec<u8> = Vec::with_capacity(14);
-        header.push(0x80 | opcode.to_byte());
+        let mut header = [0u8; 14];
+        header[0] = 0x80 | opcode.to_byte();
         let mask_bit = 0x80;
         let len = payload.len();
-        if len < 126 {
-            header.push(mask_bit | len as u8);
+        let header_len = if len < 126 {
+            header[1] = mask_bit | len as u8;
+            2
         } else if len <= u16::MAX as usize {
-            header.push(mask_bit | 126);
-            header.extend_from_slice(&(len as u16).to_be_bytes());
+            header[1] = mask_bit | 126;
+            header[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            4
         } else {
-            header.push(mask_bit | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
-        }
+            header[1] = mask_bit | 127;
+            header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+            10
+        };
         let mask: [u8; 4] = [0xA5, 0x5A, 0x3C, 0xC3];
-        header.extend_from_slice(&mask);
+        header[header_len..header_len + mask.len()].copy_from_slice(&mask);
         self.stream
-            .write_all(&header)
+            .write_all(&header[..header_len + mask.len()])
             .await
             .map_err(|e| format!("ws write header: {e}"))?;
-        let masked: Vec<u8> = payload
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ mask[i & 3])
-            .collect();
+        self.masked_payload.clear();
+        self.masked_payload.extend_from_slice(payload);
+        for (i, byte) in self.masked_payload.iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
         self.stream
-            .write_all(&masked)
+            .write_all(&self.masked_payload)
             .await
             .map_err(|e| format!("ws write payload: {e}"))?;
         self.stream
@@ -1904,7 +1911,10 @@ async fn ws_connect(
         if !status_line.contains(" 101 ") {
             return Err(format!("ws upgrade not accepted: {status_line:?}"));
         }
-        Ok::<WsClient, String>(WsClient { stream })
+        Ok::<WsClient, String>(WsClient {
+            stream,
+            masked_payload: Vec::new(),
+        })
     };
     match tokio::time::timeout(Duration::from_secs(15), attempt).await {
         Ok(res) => res,
@@ -1942,6 +1952,33 @@ async fn read_until_double_crlf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phoenix_message_ref_reads_the_wire_reference_field() {
+        let reply = r#"["join","42","ping:load","phx_reply",{"response":{"pong":true}}]"#;
+        assert_eq!(phoenix_message_ref(reply), Some(42));
+        assert_eq!(phoenix_message_ref("not-json"), None);
+        assert_eq!(
+            phoenix_message_ref(r#"["join","event","topic","phx_reply",{}]"#),
+            None
+        );
+    }
+
+    #[test]
+    fn quoted_integer_search_ignores_unquoted_numbers() {
+        let diff = r#"["join","ref","topic","diff",{"0":"17","count":18}]"#;
+        assert!(contains_quoted_u64(diff, 17));
+        assert!(!contains_quoted_u64(diff, 18));
+    }
+
+    #[test]
+    fn websocket_text_borrows_valid_utf8() {
+        let frame = WsFrame {
+            opcode: WsOpcode::Text,
+            payload: b"hello".to_vec(),
+        };
+        assert!(matches!(frame.text(), Cow::Borrowed("hello")));
+    }
 
     #[test]
     fn default_weights_are_the_real_app_gating_basket() {
