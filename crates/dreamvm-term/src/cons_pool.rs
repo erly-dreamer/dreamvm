@@ -267,11 +267,21 @@ struct Slab {
     live: usize,
 }
 
+/// Address-sorted slab range pointing back to the stable index in `Pool::slabs`.
+#[derive(Clone, Copy)]
+struct SlabRange {
+    start: usize,
+    end: usize,
+    slab_idx: usize,
+}
+
 /// A thread's cons-cell pool: its slabs (each `Arc`-shared with the registry),
 /// the intrusive free-list head, and the `Arc<Shared>` cross-thread frees route
 /// to.
 struct Pool {
     slabs: Vec<Slab>,
+    /// Slab address ranges sorted by `start` for ownership lookup.
+    slab_ranges: Vec<SlabRange>,
     /// Head of the free-list of recycled slots (LIFO; null = empty). Each slot's
     /// [`FreeLink`] carries the `next` link and the slot's owning slab index.
     free_head: *mut Slot,
@@ -282,6 +292,7 @@ impl Pool {
     fn new() -> Pool {
         Pool {
             slabs: Vec::new(),
+            slab_ranges: Vec::new(),
             free_head: std::ptr::null_mut(),
             shared: Arc::new(Shared {
                 has_remote: AtomicBool::new(false),
@@ -291,14 +302,16 @@ impl Pool {
     }
 
     /// Index in `self.slabs` of the slab whose range contains `addr`, if this
-    /// pool owns it (the local-ownership check: a handful of integer compares,
-    /// no lock). The same scan the first slice's `owns` did, now yielding the
-    /// index so the caller can touch the slab's `live` count.
+    /// pool owns it (the local-ownership check: a binary search over address
+    /// ranges, no lock).
     #[inline]
     fn slab_index_for(&self, addr: usize) -> Option<usize> {
-        self.slabs
-            .iter()
-            .position(|s| addr >= s.store.start && addr < s.store.end)
+        let candidate = self
+            .slab_ranges
+            .partition_point(|range| range.start <= addr)
+            .checked_sub(1)?;
+        let range = self.slab_ranges[candidate];
+        (addr < range.end).then_some(range.slab_idx)
     }
 
     /// Hand out a slot for a new cons cell, writing `head`/`tail` into it.
@@ -351,6 +364,18 @@ impl Pool {
         if need_new {
             let store = SlabStore::new();
             registry::register(Arc::clone(&store), Arc::clone(&self.shared));
+            let slab_idx = self.slabs.len();
+            let range_position = self
+                .slab_ranges
+                .partition_point(|range| range.start < store.start);
+            self.slab_ranges.insert(
+                range_position,
+                SlabRange {
+                    start: store.start,
+                    end: store.end,
+                    slab_idx,
+                },
+            );
             self.slabs.push(Slab {
                 store,
                 cursor: 0,
@@ -702,6 +727,27 @@ mod tests {
             drop(cell.head);
             drop(cell.tail);
         }
+    }
+
+    #[test]
+    fn slab_lookup_uses_address_order_without_reordering_slab_indices() {
+        let mut pool = Pool::new();
+        for expected_index in 0..4 {
+            let (_, slab_idx) = pool.bump_slot();
+            assert_eq!(slab_idx, expected_index);
+            pool.slabs[slab_idx].cursor = SLAB_CELLS;
+        }
+
+        assert!(
+            pool.slab_ranges
+                .windows(2)
+                .all(|ranges| ranges[0].start < ranges[1].start)
+        );
+        for (slab_idx, slab) in pool.slabs.iter().enumerate() {
+            assert_eq!(pool.slab_index_for(slab.store.start), Some(slab_idx));
+            assert_eq!(pool.slab_index_for(slab.store.end - 1), Some(slab_idx));
+        }
+        assert_eq!(pool.slab_index_for(0), None);
     }
 
     /// End-to-end RAII through the PUBLIC `Term` API under the pool: build a
