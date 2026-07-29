@@ -925,7 +925,9 @@ scope.
   + hot-load runs roughly 10ms-100ms per instrumented
   module depending on module size and BEAM-side compile
   cost. Steady-state survey cost matches the native path
-  (counter reads) once instrumentation is in place.
+  (counter reads) once instrumentation is in place. Count-list
+  decoding consumes the owned ETF reply and moves its element
+  vector into typed counts without cloning the reply tree.
 - **Cluster surveys.** Sequential fan-out at v0.1 per
   `erly-cluster-fanout`'s shape: total wall time
   ~`per_peer_cost * peer_count`. A 100-node cluster takes

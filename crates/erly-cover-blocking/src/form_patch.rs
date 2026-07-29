@@ -755,48 +755,60 @@ pub(crate) fn rpc_cover_read<A: erly_erldist::Adapter>(
             reason: Box::new(reason.clone()),
         });
     }
-    match &reply {
-        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
-            (Term::Atom(ok), list) if ok.as_str() == "ok" => {
-                parse_count_list(list, num_sites, module)
-            }
-            (Term::Atom(err), Term::Atom(reason))
-                if err.as_str() == "error" && reason.as_str() == "not_instrumented" =>
-            {
+    let reply_shape = erly_etf::describe_term(&reply);
+    let mut reply = reply;
+    let Term::Tuple(elems) = &mut reply else {
+        return Err(CoverClientError::UnexpectedReply {
+            context: "erly_companion:cover_read/2",
+            term: reply_shape,
+        });
+    };
+    if elems.len() != 2 {
+        return Err(CoverClientError::UnexpectedReply {
+            context: "erly_companion:cover_read/2",
+            term: reply_shape,
+        });
+    }
+    let mut elems = std::mem::take(elems).into_iter();
+    let status = elems.next().expect("two-element tuple has a status");
+    let payload = elems.next().expect("two-element tuple has a payload");
+
+    match &status {
+        Term::Atom(ok) if ok.as_str() == "ok" => parse_count_list(payload, num_sites, module),
+        Term::Atom(err) if err.as_str() == "error" => match &payload {
+            Term::Atom(reason) if reason.as_str() == "not_instrumented" => {
                 Err(CoverClientError::NotCovered {
                     module: module.clone(),
                 })
             }
-            (Term::Atom(err), reason) if err.as_str() == "error" => {
-                Err(CoverClientError::UnexpectedReply {
-                    context: "erly_companion:cover_read/2 error",
-                    term: erly_etf::describe_term(reason),
-                })
-            }
-            _ => Err(CoverClientError::UnexpectedReply {
-                context: "erly_companion:cover_read/2",
-                term: erly_etf::describe_term(&reply),
+            reason => Err(CoverClientError::UnexpectedReply {
+                context: "erly_companion:cover_read/2 error",
+                term: erly_etf::describe_term(reason),
             }),
         },
         _ => Err(CoverClientError::UnexpectedReply {
             context: "erly_companion:cover_read/2",
-            term: erly_etf::describe_term(&reply),
+            term: reply_shape,
         }),
     }
 }
 
 fn parse_count_list(
-    list: &Term,
+    list: Term,
     num_sites: u32,
     module: &Atom,
 ) -> Result<Vec<u64>, CoverClientError> {
-    let elems = match list {
+    let list_shape = erly_etf::describe_term(&list);
+    let mut list = list;
+    let elems = match &mut list {
         Term::Nil => vec![],
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(CoverClientError::UnexpectedReply {
                 context: "erly_companion:cover_read/2 count list",
-                term: erly_etf::describe_term(list),
+                term: list_shape,
             });
         }
     };
@@ -816,19 +828,17 @@ fn parse_count_list(
     }
 
     let mut counts = Vec::with_capacity(num_sites as usize);
-    for (i, elem) in elems.iter().enumerate().take(num_sites as usize) {
-        let n = match elem {
+    for elem in elems.into_iter().take(num_sites as usize) {
+        let n = match &elem {
             Term::SmallInteger(n) => *n as u64,
             Term::Integer(n) if *n >= 0 => *n as u64,
             _ => {
                 return Err(CoverClientError::UnexpectedReply {
                     context: "erly_companion:cover_read/2 count element",
-                    term: erly_etf::describe_term(elem),
+                    term: erly_etf::describe_term(&elem),
                 });
             }
         };
-        // counts[i] corresponds to counter slot i+1; site.index == i.
-        let _ = i; // consumed above
         counts.push(n);
     }
     Ok(counts)
@@ -1388,6 +1398,42 @@ mod tests {
                 },
             )
             .collect()
+    }
+
+    #[test]
+    fn parse_count_list_consumes_proper_list() {
+        let counts = parse_count_list(
+            Term::List {
+                elements: vec![Term::SmallInteger(3), Term::Integer(5)],
+                tail: Box::new(Term::Nil),
+            },
+            2,
+            &Atom::known("m"),
+        )
+        .unwrap();
+
+        assert_eq!(counts, vec![3, 5]);
+    }
+
+    #[test]
+    fn parse_count_list_rejects_improper_list() {
+        let error = parse_count_list(
+            Term::List {
+                elements: vec![Term::SmallInteger(3)],
+                tail: Box::new(Term::Atom(Atom::known("tail"))),
+            },
+            1,
+            &Atom::known("m"),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CoverClientError::UnexpectedReply {
+                context: "erly_companion:cover_read/2 count list",
+                ..
+            }
+        ));
     }
 
     // ---- Module AST builders (no OTP dependency) ----
