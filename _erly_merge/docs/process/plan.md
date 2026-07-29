@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Owned fprof stack transitions.** `FprofAnalysis` now moves each
-existing pid key and nested stack allocation out of its map for an
-event, mutates it in place, and reinserts it without deep clones.
-The unused per-pid timestamp map is gone; a 512-case independent
-nested-trace property, buffer-identity regression, and OTP analysis
-oracle pin the semantics.
+**Indexed TTB pid resolution.** `TtbSession` now builds one
+immutable last-wins pid-to-metadata-location index when it opens.
+Repeated event enrichment is expected O(1) without copying retained
+`PidInfo` values; generated old-vs-new precedence tests, an ownership
+regression, the OTP oracle, and a realistic comparison benchmark
+cover the change.
 
 ## Recent discoveries
 

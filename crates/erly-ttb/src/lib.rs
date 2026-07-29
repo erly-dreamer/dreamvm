@@ -69,7 +69,9 @@
 //! - [`TtbSession`]: the parsed session. Per-node reads
 //!   ([`TtbSession::read_node`]), a timestamp-merged stream
 //!   ([`TtbSession::read_merged`]), and pid-info lookup
-//!   ([`TtbSession::resolve_pid`]).
+//!   ([`TtbSession::resolve_pid`]). Pid lookup is indexed when the
+//!   session opens, so it is suitable for enriching every event in a
+//!   large trace.
 //! - [`parse_metadata`]: pure decoder for a `.ti` byte slice, no I/O.
 //!   Use directly when the sidecar bytes are already in hand.
 //! - [`TtbMetadata`] / [`PidInfo`]: the typed `.ti` content.

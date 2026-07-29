@@ -2,6 +2,7 @@
 //! per-node entries, and exposes a per-node + merged event
 //! reader.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +38,13 @@ pub struct TtbSession {
     root: PathBuf,
     nodes: Vec<NodeEntry>,
     integrity: SessionIntegrity,
+    pid_index: HashMap<Pid, PidLocation>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PidLocation {
+    node: usize,
+    entry: usize,
 }
 
 impl TtbSession {
@@ -79,6 +87,10 @@ impl TtbSession {
     /// before registration, or pids in trace events that were emitted
     /// outside the registered window.
     ///
+    /// Sessions build an immutable last-wins index when opened, so
+    /// enriching many trace events does not rescan every metadata
+    /// record for each pid.
+    ///
     /// The three [`PidInfo`] cases a caller may encounter:
     /// - [`PidInfo::Registered`] -- the pid held a registered name at
     ///   capture time (e.g. `init`, `kernel_sup`).
@@ -90,15 +102,8 @@ impl TtbSession {
     /// - [`PidInfo::Other`] -- a pid-info shape not covered by the
     ///   above; preserved verbatim for forward-compatibility.
     pub fn resolve_pid(&self, pid: &Pid) -> Option<&PidInfo> {
-        let mut found: Option<&PidInfo> = None;
-        for node in &self.nodes {
-            for (p, info) in &node.metadata.pid_info {
-                if p == pid {
-                    found = Some(info);
-                }
-            }
-        }
-        found
+        let location = self.pid_index.get(pid)?;
+        pid_info_at(&self.nodes, *location)
     }
 
     /// Read all events across all nodes, merged in timestamp
@@ -132,12 +137,44 @@ impl TtbSession {
             .iter()
             .filter_map(|n| n.entry.clone())
             .collect();
+        let pid_index = build_pid_index(&nodes);
         TtbSession {
             root,
             nodes,
             integrity,
+            pid_index,
         }
     }
+}
+
+/// Build the same last-wins table as `ttb:prepare/1`: later pid-info
+/// records replace earlier records, both within one metadata file and
+/// across files in session order. The index stores only locations;
+/// `PidInfo` remains owned once by the parsed node metadata.
+fn build_pid_index(nodes: &[NodeEntry]) -> HashMap<Pid, PidLocation> {
+    let record_count = nodes.iter().map(|node| node.metadata.pid_info.len()).sum();
+    let mut index = HashMap::with_capacity(record_count);
+    for (node_index, node) in nodes.iter().enumerate() {
+        for (entry_index, (pid, _)) in node.metadata.pid_info.iter().enumerate() {
+            index.insert(
+                pid.clone(),
+                PidLocation {
+                    node: node_index,
+                    entry: entry_index,
+                },
+            );
+        }
+    }
+    index
+}
+
+fn pid_info_at(nodes: &[NodeEntry], location: PidLocation) -> Option<&PidInfo> {
+    nodes
+        .get(location.node)?
+        .metadata
+        .pid_info
+        .get(location.entry)
+        .map(|(_, info)| info)
 }
 
 fn read_node_events(entry: &NodeEntry) -> Result<Vec<TraceEvent>, TtbError> {
@@ -238,10 +275,12 @@ pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
             _ => None,
         })
         .collect();
+    let pid_index = build_pid_index(&nodes);
     Ok(TtbSession {
         root,
         nodes,
         integrity,
+        pid_index,
     })
 }
 
@@ -299,6 +338,97 @@ fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
         | IntegrityIssue::OrphanTraceFile { .. }
         | IntegrityIssue::UnsupportedWrapSegment { .. } => {
             unreachable!("non-blocking issue reached strict-error map")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn pid(number: u32) -> Pid {
+        Pid::new(Atom::known("nonode@nohost"), number, 0, 1)
+    }
+
+    fn nodes_from_records(records: &[Vec<(u32, u8)>]) -> Vec<NodeEntry> {
+        records
+            .iter()
+            .enumerate()
+            .map(|(node_index, entries)| NodeEntry {
+                node: format!("node_{node_index}@host")
+                    .parse()
+                    .expect("generated node atom is valid"),
+                trace_path: PathBuf::from(format!("node_{node_index}.trace")),
+                metadata: TtbMetadata {
+                    config: Vec::new(),
+                    pid_info: entries
+                        .iter()
+                        .map(|(number, info)| {
+                            (
+                                pid(*number),
+                                PidInfo::Registered(
+                                    format!("info_{info}")
+                                        .parse()
+                                        .expect("generated info atom is valid"),
+                                ),
+                            )
+                        })
+                        .collect(),
+                },
+            })
+            .collect()
+    }
+
+    fn resolve_pid_linear<'a>(nodes: &'a [NodeEntry], pid: &Pid) -> Option<&'a PidInfo> {
+        let mut found = None;
+        for node in nodes {
+            for (candidate, info) in &node.metadata.pid_info {
+                if candidate == pid {
+                    found = Some(info);
+                }
+            }
+        }
+        found
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn pid_index_matches_last_wins_linear_reference(
+            records in prop::collection::vec(
+                prop::collection::vec((0u32..32, any::<u8>()), 0..64),
+                0..8,
+            ),
+        ) {
+            let nodes = nodes_from_records(&records);
+            let index = build_pid_index(&nodes);
+
+            for number in 0..40 {
+                let query = pid(number);
+                let indexed = index
+                    .get(&query)
+                    .and_then(|location| pid_info_at(&nodes, *location));
+                prop_assert_eq!(indexed, resolve_pid_linear(&nodes, &query));
+            }
+        }
+    }
+
+    #[test]
+    fn pid_index_points_into_retained_metadata_without_copying_info() {
+        let nodes = nodes_from_records(&[vec![(1, 10), (2, 20), (1, 11)], vec![(2, 21), (3, 30)]]);
+        let index = build_pid_index(&nodes);
+
+        assert_eq!(index.len(), 3);
+        for (query, expected_node, expected_entry) in [(1, 0, 2), (2, 1, 0), (3, 1, 1)] {
+            let location = index.get(&pid(query)).expect("pid was indexed");
+            assert_eq!(location.node, expected_node);
+            assert_eq!(location.entry, expected_entry);
+            let resolved = pid_info_at(&nodes, *location).expect("location is valid");
+            let retained = &nodes[expected_node].metadata.pid_info[expected_entry].1;
+            assert!(std::ptr::eq(resolved, retained));
         }
     }
 }

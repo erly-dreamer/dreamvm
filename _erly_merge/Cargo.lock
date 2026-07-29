@@ -2638,6 +2638,7 @@ dependencies = [
 name = "erly-ttb"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.8.2",
  "erly-etf",
  "erly-symbols",
  "erly-trace-events",
