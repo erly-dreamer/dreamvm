@@ -972,18 +972,17 @@ impl Supervisor {
     }
 
     fn forward_input(&mut self, bytes: &[u8]) -> Result<(), String> {
-        for segment in bytes.split_inclusive(|byte| *byte == 0x03) {
-            if segment.last() == Some(&0x03) {
-                if segment.len() > 1 {
-                    write_all(&self.master, &segment[..segment.len() - 1])?;
-                }
-                let _ = kill_process(self.child_pid, Signal::INT);
-            } else if !segment.is_empty() {
-                write_all(&self.master, segment)?;
-            }
+        if is_run_erl_interrupt(bytes) {
+            let _ = kill_process(self.child_pid, Signal::INT);
+        } else if !bytes.is_empty() {
+            write_all(&self.master, bytes)?;
         }
         Ok(())
     }
+}
+
+fn is_run_erl_interrupt(bytes: &[u8]) -> bool {
+    bytes == [0x03]
 }
 
 impl Drop for Supervisor {
@@ -1285,6 +1284,15 @@ mod tests {
                 ControlEvent::Input(b"hello".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn run_erl_interrupt_requires_a_single_ctrl_c_byte() {
+        assert!(is_run_erl_interrupt(b"\x03"));
+        assert!(!is_run_erl_interrupt(b"prefix\x03"));
+        assert!(!is_run_erl_interrupt(b"\x03suffix"));
+        assert!(!is_run_erl_interrupt(b"\x03\x03"));
+        assert!(!is_run_erl_interrupt(b""));
     }
 
     #[test]
