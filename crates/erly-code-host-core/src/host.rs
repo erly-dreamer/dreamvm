@@ -12,6 +12,7 @@
 //! registration, catch-all no-reply behaviour).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
@@ -19,6 +20,11 @@ use erly_symbols::{Atom, Pid};
 
 use crate::error::CodeHostError;
 use crate::module_table::ModuleEntry;
+
+static CODE_SERVER_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("code_server"));
+static ERROR_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("error"));
+static FALSE_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("false"));
+static FILE_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("file"));
 
 // ---------------------------------------------------------------------------
 // CodeHost
@@ -338,14 +344,10 @@ impl<M> CodeHost<M> {
     pub fn is_loaded(&self, module: &Atom) -> Term {
         match self.table.get(module) {
             Some(entry) => {
-                let file_atom = Atom::from_utf8(b"file").expect("static atom");
                 let filename = path_to_charlist(&entry.source_path);
-                Term::Tuple(vec![Term::Atom(file_atom), filename])
+                Term::Tuple(vec![Term::Atom(FILE_ATOM.clone()), filename])
             }
-            None => {
-                let false_atom = Atom::from_utf8(b"false").expect("static atom");
-                Term::Atom(false_atom)
-            }
+            None => Term::Atom(FALSE_ATOM.clone()),
         }
     }
 }
@@ -369,11 +371,11 @@ pub enum CodeHostEvent {
 // ---------------------------------------------------------------------------
 
 fn code_server_atom() -> Atom {
-    Atom::from_utf8(b"code_server").expect("static atom")
+    CODE_SERVER_ATOM.clone()
 }
 
 fn error_atom() -> Term {
-    Term::Atom(Atom::from_utf8(b"error").expect("static atom"))
+    Term::Atom(ERROR_ATOM.clone())
 }
 
 /// Encode a [`std::path::Path`] as an OTP charlist (list of byte integers).

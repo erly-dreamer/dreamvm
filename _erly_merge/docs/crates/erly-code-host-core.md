@@ -165,8 +165,9 @@ async-std dependency.
 - **Budget:** `O(1)` lookup via `HashMap<Atom, ModuleEntry>`; binary clone on
   every `get_object_code` hit (the wire shape requires it). Request dispatch
   borrows operation and module atoms, so unknown requests and lookup misses do
-  not allocate tag text or clone module handles. Cold path; "don't be
-  embarrassing" at v0.x.
+  not allocate tag text or clone module handles. Query, error, and registration
+  paths clone shared handles for cached protocol atoms rather than allocating
+  their text per call. Cold path; "don't be embarrassing" at v0.x.
 - Deferred benchmarks per ADR 0015 (trigger: profiling shows host dispatch on
   a measured-hot path).
 
