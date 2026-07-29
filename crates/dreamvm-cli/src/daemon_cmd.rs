@@ -6211,10 +6211,10 @@ fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
 /// name, both derived from `inet:gethostname/0` (`gethostname(2)`) plus, for
 /// long names, the resolver's domain (`lib/kernel/src/net_kernel.erl` /
 /// `inet_config`). DREAM mirrors the short-name case faithfully; the long-name
-/// case uses the same hostname (no `inet`-driver resolver is wired in the
-/// native dist path -- the box's `/proc` hostname is the resolvable identity),
-/// so a `-name` on a single host with no DNS domain qualifies identically to
-/// `-sname`. This is the OTP-observable behaviour on a domain-less host.
+/// case uses the full kernel hostname (no `inet`-driver resolver is wired in
+/// the native dist path, so the box's `/proc` hostname is the resolvable
+/// identity). The short-name case truncates that value at the first dot,
+/// matching `inet_config:set_hostname/1`.
 ///
 /// Source precedence for the hostname (all short-name-faithful):
 /// 1. `/proc/sys/kernel/hostname` -- the Linux kernel's live hostname, exactly
@@ -6225,26 +6225,30 @@ fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
 ///
 /// The leading whitespace/newline `/proc` appends is trimmed.
 fn local_hostname_for_node(erl_flags: &[String]) -> String {
-    // `-name` (longnames) vs `-sname` (shortnames): currently both resolve to
-    // the same `/proc` hostname on a domain-less host, but the flag is inspected
-    // so the long-name branch is an explicit, faithful seam if a resolver-driven
-    // FQDN is ever wired in. (OTP: `net_kernel` long names append the domain.)
-    let _long_names = erl_flags.iter().any(|f| f == "-name");
+    let long_names = erl_flags.iter().any(|f| f == "-name");
 
     let from_proc = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if let Some(h) = from_proc {
-        return h;
+    let hostname = from_proc
+        .or_else(|| {
+            std::env::var_os("HOSTNAME")
+                .map(|hostname| hostname.to_string_lossy().trim().to_string())
+                .filter(|hostname| !hostname.is_empty())
+        })
+        .unwrap_or_else(|| "localhost".to_owned());
+    hostname_for_name_mode(hostname, long_names)
+}
+
+fn hostname_for_name_mode(hostname: String, long_names: bool) -> String {
+    if long_names {
+        return hostname;
     }
-    if let Some(h) = std::env::var_os("HOSTNAME") {
-        let h = h.to_string_lossy().trim().to_string();
-        if !h.is_empty() {
-            return h;
-        }
+    match hostname.split_once('.') {
+        Some((short, _)) => short.to_owned(),
+        None => hostname,
     }
-    "localhost".to_string()
 }
 
 /// Reference: `lib/kernel/src/heart.erl::check_start_heart/0`.
@@ -15278,6 +15282,22 @@ mod tests {
 
     fn flags(tokens: &[&str]) -> Vec<String> {
         tokens.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn short_name_hostname_drops_the_domain_suffix() {
+        assert_eq!(
+            hostname_for_name_mode("host.example.test".to_owned(), false),
+            "host"
+        );
+    }
+
+    #[test]
+    fn long_name_hostname_preserves_the_domain_suffix() {
+        assert_eq!(
+            hostname_for_name_mode("host.example.test".to_owned(), true),
+            "host.example.test"
+        );
     }
 
     // -- configure_init_args: B-DIST dist-flag withholding --------------------
