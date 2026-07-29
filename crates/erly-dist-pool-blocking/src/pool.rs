@@ -855,6 +855,11 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// Pool-level errors (timeout, peer gone mid-dispatch) land in
     /// `failures` as [`FanOutError`] values. Closure results land in
     /// `successes`. Non-Up peers land in `skipped`.
+    ///
+    /// When [`PoolConfig::fan_out_wait_connecting`] is `true`, a peer that is
+    /// `Connecting` at snapshot time shares the call's `per_peer_timeout`
+    /// budget between reaching `Up` and running `op`. Peers that remain
+    /// unavailable at the deadline are reported in `skipped`.
     pub fn fan_out<F, R>(
         &mut self,
         op: F,
@@ -865,11 +870,14 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         R: Send + 'static,
     {
         self.drain_worker_events(Duration::ZERO);
+        let deadline = Instant::now() + per_peer_timeout;
+        let wait_connecting = self.config.fan_out_wait_connecting;
 
         let mut sorted: Vec<NodeName> = self.peer_order.clone();
         sorted.sort();
 
         let mut up_peers: Vec<NodeName> = Vec::new();
+        let mut connecting_peers: Vec<NodeName> = Vec::new();
         let mut skipped: Vec<(NodeName, SkipReason)> = Vec::new();
 
         for node in sorted {
@@ -878,6 +886,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             };
             if matches!(handle.snapshot.state, PeerState::Up) {
                 up_peers.push(node);
+            } else if wait_connecting && matches!(handle.snapshot.state, PeerState::Connecting) {
+                connecting_peers.push(node);
             } else {
                 let reason = skip_reason(&handle.snapshot);
                 skipped.push((node, reason));
@@ -888,34 +898,60 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         let mut reply_rxs: Vec<(NodeName, Receiver<R>)> = Vec::with_capacity(up_peers.len());
         let mut failures: Vec<(NodeName, FanOutError)> = Vec::new();
 
-        for node in &up_peers {
-            let handle = match self.peers.get_mut(node) {
-                Some(h) => h,
-                None => {
-                    failures.push((node.clone(), FanOutError::PeerGone));
-                    continue;
-                }
-            };
+        for node in up_peers {
+            self.dispatch_fan_out_peer(node, &op, &mut reply_rxs, &mut failures);
+        }
 
-            let (reply_tx, reply_rx) = bounded::<R>(1);
-            let op_clone = op.clone();
-            let node_clone = node.clone();
-            let cmd = PeerCmd::WithAdapter(Box::new(move |a: &mut A, rpc: &mut Rpc| {
-                let r = op_clone(&node_clone, a, rpc);
-                let _ = reply_tx.send(r);
-            }));
-
-            if handle.cmd_tx.send(cmd).is_err() {
-                failures.push((node.clone(), FanOutError::PeerGone));
-                continue;
+        // A worker publishes every connection-state transition through
+        // `event_rx`. Wait on that channel rather than polling: each event
+        // refreshes snapshots, after which newly-Up peers can be dispatched
+        // without waiting for unrelated connecting siblings.
+        while !connecting_peers.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            handle.wake();
-            reply_rxs.push((node.clone(), reply_rx));
+            self.drain_worker_events(remaining);
+
+            let mut still_connecting = Vec::new();
+            for node in connecting_peers {
+                let state = self
+                    .peers
+                    .get(&node)
+                    .map(|handle| handle.snapshot.state.clone());
+                match state {
+                    Some(PeerState::Up) => {
+                        self.dispatch_fan_out_peer(node, &op, &mut reply_rxs, &mut failures);
+                    }
+                    Some(PeerState::Connecting) => still_connecting.push(node),
+                    Some(_) => {
+                        let reason = self
+                            .peers
+                            .get(&node)
+                            .map(|handle| skip_reason(&handle.snapshot))
+                            .unwrap_or(SkipReason::Removed);
+                        skipped.push((node, reason));
+                    }
+                    None => skipped.push((node, SkipReason::Removed)),
+                }
+            }
+            connecting_peers = still_connecting;
+        }
+
+        // Anything still connecting when the deadline expires never received
+        // `op`. Re-read its current snapshot so a transition racing the final
+        // timeout is reported with the most accurate available reason.
+        for node in connecting_peers {
+            let reason = self
+                .peers
+                .get(&node)
+                .map(|handle| skip_reason(&handle.snapshot))
+                .unwrap_or(SkipReason::Removed);
+            skipped.push((node, reason));
         }
 
         // Collect results respecting per_peer_timeout.
         let mut successes: Vec<(NodeName, R)> = Vec::with_capacity(reply_rxs.len());
-        let deadline = Instant::now() + per_peer_timeout;
 
         for (node, rx) in reply_rxs {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -930,11 +966,46 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             }
         }
 
+        successes.sort_by(|(left, _), (right, _)| left.cmp(right));
+        failures.sort_by(|(left, _), (right, _)| left.cmp(right));
+        skipped.sort_by(|(left, _), (right, _)| left.cmp(right));
+
         FanOutResult {
             successes,
             failures,
             skipped,
         }
+    }
+
+    fn dispatch_fan_out_peer<F, R>(
+        &mut self,
+        node: NodeName,
+        op: &F,
+        reply_rxs: &mut Vec<(NodeName, Receiver<R>)>,
+        failures: &mut Vec<(NodeName, FanOutError)>,
+    ) where
+        F: Fn(&NodeName, &mut A, &mut Rpc) -> R + Send + Sync + Clone + 'static,
+        R: Send + 'static,
+    {
+        let Some(handle) = self.peers.get_mut(&node) else {
+            failures.push((node, FanOutError::PeerGone));
+            return;
+        };
+
+        let (reply_tx, reply_rx) = bounded::<R>(1);
+        let op = op.clone();
+        let closure_node = node.clone();
+        let cmd = PeerCmd::WithAdapter(Box::new(move |adapter: &mut A, rpc: &mut Rpc| {
+            let result = op(&closure_node, adapter, rpc);
+            let _ = reply_tx.send(result);
+        }));
+
+        if handle.cmd_tx.send(cmd).is_err() {
+            failures.push((node, FanOutError::PeerGone));
+            return;
+        }
+        handle.wake();
+        reply_rxs.push((node, reply_rx));
     }
 
     // -----------------------------------------------------------------------

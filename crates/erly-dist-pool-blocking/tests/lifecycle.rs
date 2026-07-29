@@ -8,7 +8,7 @@
 //! rather than `tick` (which no longer exists). The workers self-drive;
 //! the consumer observes them via `poll_events`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use erly_dist_pool_blocking::Pool;
@@ -258,6 +258,83 @@ fn fan_out_two_up_peers() {
     assert!(result.failures.is_empty());
     assert!(result.skipped.is_empty());
     assert!(result.successes.iter().all(|(_, v)| *v == 42));
+}
+
+#[test]
+fn fan_out_waits_for_connecting_peer_when_configured() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        fan_out_wait_connecting: true,
+        ..PoolConfig::default()
+    };
+    let mut pool = Pool::with_connector(config, mock_local_caller(), move |_node| {
+        started_tx.send(()).expect("signal connector start");
+        release_rx
+            .lock()
+            .unwrap()
+            .recv()
+            .expect("release connector");
+        Ok(healthy_adapter())
+    });
+    let peer = node("wait-connect@127.0.0.1");
+    pool.add_peer(peer.clone());
+    started_rx
+        .recv_timeout(BUDGET)
+        .expect("connector should start");
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        release_tx.send(()).expect("release connector");
+    });
+    let result = pool.fan_out(|_node, _adapter, _rpc| 42u32, Duration::from_secs(1));
+    releaser
+        .join()
+        .expect("connector releaser should not panic");
+
+    assert_eq!(result.successes, vec![(peer, 42)]);
+    assert!(result.failures.is_empty());
+    assert!(result.skipped.is_empty());
+}
+
+#[test]
+fn fan_out_skips_connecting_peer_when_wait_is_disabled() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        fan_out_wait_connecting: false,
+        ..PoolConfig::default()
+    };
+    let mut pool = Pool::with_connector(config, mock_local_caller(), move |_node| {
+        started_tx.send(()).expect("signal connector start");
+        release_rx
+            .lock()
+            .unwrap()
+            .recv()
+            .expect("release connector");
+        Ok(healthy_adapter())
+    });
+    let peer = node("skip-connect@127.0.0.1");
+    pool.add_peer(peer.clone());
+    started_rx
+        .recv_timeout(BUDGET)
+        .expect("connector should start");
+
+    let result = pool.fan_out(|_node, _adapter, _rpc| 42u32, Duration::from_secs(1));
+    assert!(result.successes.is_empty());
+    assert!(result.failures.is_empty());
+    assert_eq!(result.skipped, vec![(peer, SkipReason::Connecting)]);
+
+    release_tx.send(()).expect("release connector");
+    let events = wait_for_event(&mut pool, is_peer_up, BUDGET);
+    assert!(
+        events.iter().any(is_peer_up),
+        "released peer should finish connecting"
+    );
 }
 
 /// `fan_out` skips peers in `Failed` state.

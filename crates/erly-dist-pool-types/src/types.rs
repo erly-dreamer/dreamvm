@@ -87,9 +87,8 @@ pub struct PoolConfig {
     /// for `Connecting` peers to reach `Up` before invoking the closure on
     /// them. Default: `false`.
     ///
-    /// Read only by `erly-dist-pool-tokio`'s `fan_out`. The blocking
-    /// pool's thread-per-peer `fan_out` does not read this field and
-    /// never waits on `Connecting` peers.
+    /// Both runtime-specific pools share the per-peer deadline between
+    /// waiting for the connection and running the fan-out operation.
     pub fan_out_wait_connecting: bool,
 
     /// Seed for deterministic jitter in `ExponentialBackoff` tests.

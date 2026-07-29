@@ -51,8 +51,7 @@ pub struct PoolConfig {
     /// the thread-per-peer model internally.
     pub tick_interval: Duration,
     pub max_pending_events: usize,
-    /// Retained for API compatibility with the tokio sibling.
-    /// The blocking pool does not read this field.
+    /// Wait for Connecting peers within the fan-out deadline.
     pub fan_out_wait_connecting: bool,
     /// Seed for deterministic jitter in ExponentialBackoff tests.
     pub jitter_seed: Option<u64>,
@@ -305,10 +304,12 @@ seeing this re-query `peers()` to recover the current state.
 
 ### `fan_out_wait_connecting`
 
-Default `false`: peers in `Connecting` state are skipped. With `true`:
-`fan_out` is NOT currently more aggressive about waiting for connecting
-peers; the flag is retained in `PoolConfig` for API compatibility with
-the tokio sibling and as a config axis for a future follow-up.
+Default `false`: peers in `Connecting` state are skipped. With `true`,
+already-`Up` peers are dispatched immediately while `fan_out` waits on
+worker lifecycle events for connecting peers. Each peer shares the
+call's `per_peer_timeout` between reaching `Up` and running the
+operation. A peer that does not reach `Up` before the deadline is
+reported in `skipped` with its latest state.
 
 ### What's out of scope
 
@@ -332,14 +333,6 @@ the tokio sibling and as a config axis for a future follow-up.
   to the connector; surfacing it at the pool boundary is a
   minor API addition that waits for a caller that needs the
   flags at the event layer rather than inside the connector.
-- `fan_out_wait_connecting` active waiting -- the flag exists
-  for API compatibility with the tokio sibling but the impl
-  does not currently block on connecting peers (connecting
-  peers are skipped). Implementing active waiting would add a
-  rendezvous inside `fan_out` that delays the parallel dispatch
-  until connecting peers resolve; deferred until a concrete
-  use case makes the wait worthwhile.
-
 #### Out-of-domain (permanent)
 
 - **Async runtime support.** Handled by `erly-dist-pool-tokio`.
@@ -384,6 +377,9 @@ All items verified:
   on Up/Failed/empty pools, `with_peer` on Up/unknown peer,
   `poll_events(ZERO)` is non-blocking, `remove_peer` Disconnect
   event, peer_count tracking, nodedown-reason mapping.
+- [x] `fan_out_wait_connecting` dispatches peers that reach `Up`
+  within the operation deadline and skips them immediately when
+  disabled.
 - [x] Each peer `Rpc` receives the adapter's handshake-negotiated
   `DFLAG_SPAWN` capability, and reconnect replaces the prior
   connection's waker.
@@ -492,8 +488,5 @@ Only `Up` peers have a live connection being torn down.
 2. **First-class multi-cluster API**: not in v0.1. One pool per
    cluster is the design; cross-cluster semantics belong to a
    higher-level orchestration layer.
-3. **`fan_out_wait_connecting` active waiting**: not yet implemented.
-   The flag is inert; connecting peers are skipped. A concrete use
-   case would justify the rendezvous cost inside `fan_out`.
-4. **`fan_out` parallel benchmark workload**: deferred. Benchmark
+3. **`fan_out` parallel benchmark workload**: deferred. Benchmark
    verification waits for a realistic caller workload.
