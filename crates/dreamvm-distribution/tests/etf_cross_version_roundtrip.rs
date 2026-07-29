@@ -598,7 +598,7 @@ fn tag_native_record_is_record_ext_otp28_would_reject() {
 
     let module = ErlAtom::from_utf8(b"my_mod").unwrap();
     let name = ErlAtom::from_utf8(b"my_rec").unwrap();
-    let record = EtfTerm::NativeRecord(NativeRecord {
+    let record = EtfTerm::native_record(NativeRecord {
         module,
         name,
         is_exported: false,

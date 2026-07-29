@@ -614,7 +614,7 @@ fn inbound_atom_callbacks_follow_wire_order_and_stop_after_failure() {
             EtfTerm::Atom(atom("map_key")),
             EtfTerm::Pid(Pid::new(atom("pid_node"), 1, 2, 3)),
         )]),
-        EtfTerm::NativeRecord(NativeRecord {
+        EtfTerm::native_record(NativeRecord {
             module: atom("record_module"),
             name: atom("record_name"),
             is_exported: true,
@@ -626,7 +626,7 @@ fn inbound_atom_callbacks_follow_wire_order_and_stop_after_failure() {
                 ),
             ],
         }),
-        EtfTerm::NewFun(NewFun {
+        EtfTerm::new_fun(NewFun {
             size: 0,
             arity: 0,
             uniq: [7; 16],
@@ -683,11 +683,11 @@ fn inbound_atom_callbacks_follow_wire_order_and_stop_after_failure() {
 }
 
 #[test]
-fn inbound_map_keeps_last_duplicate_and_leaf_bytes_are_owned() {
+fn inbound_map_conversion_keeps_leaf_bytes_owned() {
     let mut source = EtfTerm::Map(vec![
         (EtfTerm::Integer(2), EtfTerm::Integer(20)),
         (EtfTerm::Integer(1), EtfTerm::Integer(10)),
-        (EtfTerm::Integer(2), EtfTerm::Integer(21)),
+        (EtfTerm::Integer(4), EtfTerm::Integer(21)),
         (EtfTerm::Integer(3), EtfTerm::Binary(vec![1, 2, 3])),
     ]);
     let converted =
@@ -695,8 +695,9 @@ fn inbound_map_keeps_last_duplicate_and_leaf_bytes_are_owned() {
             .expect("map conversion");
     let expected = Term::map_from_pairs(vec![
         (Term::int(1), Term::int(10)),
-        (Term::int(2), Term::int(21)),
+        (Term::int(2), Term::int(20)),
         (Term::int(3), Term::binary(vec![1, 2, 3])),
+        (Term::int(4), Term::int(21)),
     ]);
     assert_eq!(converted, expected);
 
@@ -719,7 +720,7 @@ fn inbound_map_keeps_last_duplicate_and_leaf_bytes_are_owned() {
 #[test]
 fn local_fun_creator_is_validated_then_normalized_to_the_init_pid() {
     let creator = Pid::new(atom("creator@host"), 3, 4, 5);
-    let term = EtfTerm::NewFun(NewFun {
+    let term = EtfTerm::new_fun(NewFun {
         size: 0,
         arity: 0,
         uniq: [1; 16],

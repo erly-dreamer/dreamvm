@@ -507,7 +507,7 @@ struct DreamNewFunHeader {
 
 impl DreamNewFunHeader {
     fn finish(self, free_vars: Vec<EtfTerm>) -> EtfTerm {
-        EtfTerm::NewFun(EtfNewFun {
+        EtfTerm::new_fun(EtfNewFun {
             size: 0,
             arity: self.arity,
             uniq: self.uniq,
@@ -651,7 +651,7 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
             unsupported_leaf(policy, "binary match context must never be serialised")?
         }
         ReprView::NativeRecord(record) if record.fields.is_empty() => {
-            EtfTerm::NativeRecord(EtfNativeRecord {
+            EtfTerm::native_record(EtfNativeRecord {
                 module: record.module.atom().clone(),
                 name: record.name.atom().clone(),
                 is_exported: record.is_exported,
@@ -929,7 +929,7 @@ fn scan_native_record(
             }
         }
     }
-    Ok(DreamToEtfStep::Complete(EtfTerm::NativeRecord(
+    Ok(DreamToEtfStep::Complete(EtfTerm::native_record(
         EtfNativeRecord {
             module: scan.module,
             name: scan.name,
@@ -1217,7 +1217,7 @@ mod tests {
             EtfTerm::Pid(exact_pid),
             EtfTerm::Pid(stale_pid.clone()),
             EtfTerm::Pid(foreign_pid.clone()),
-            EtfTerm::NewFun(fun),
+            EtfTerm::new_fun(fun),
         ]);
 
         let raw = etf_to_dream(&tree, &atoms).unwrap();
