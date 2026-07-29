@@ -8,6 +8,7 @@
 //!   including `gen_server:multi_call/4`'s
 //!   `[[alias | AliasRef] | MonitorRef]` tag
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::mpsc;
 
@@ -28,6 +29,15 @@ use crate::{DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SendDest,
 
 const NODE: &str = "dream@host";
 
+thread_local! {
+    /// The creation selected for the current test's identity domain.
+    ///
+    /// Tests run concurrently and deliberately use the same node name.
+    /// `NodeIdentityReservation::select` therefore advances past any live
+    /// `(node, creation)` pair instead of always selecting the requested floor.
+    static TEST_CREATION: Cell<u32> = const { Cell::new(4) };
+}
+
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
@@ -37,11 +47,12 @@ fn off(term: DreamTerm) -> OffHeapTerm {
 }
 
 fn test_pid(id: u32) -> ErlPid {
-    ErlPid::new(atom(NODE), id, 0, 0)
+    TEST_CREATION.with(|creation| ErlPid::new(atom(NODE), id, 0, creation.get()))
 }
 
 fn test_ref(id: u32) -> ErlRef {
-    ErlRef::new(atom(NODE), 0, &[id, 0, 0]).expect("valid ref")
+    TEST_CREATION
+        .with(|creation| ErlRef::new(atom(NODE), creation.get(), &[id, 0, 0]).expect("valid ref"))
 }
 
 fn alias_tag(alias_ref: &ErlRef) -> EtfTerm {
@@ -65,6 +76,7 @@ fn substrate() -> (DreamSubstrateTx, mpsc::Receiver<HostOp>) {
         erly_symbols::NodeName::parse(NODE).expect("valid test node"),
         0,
     );
+    TEST_CREATION.with(|creation| creation.set(reservation.wire_identity().creation()));
     identity_domain
         .activate_distribution(&incarnation, &mut reservation)
         .expect("activate substrate test identity");
@@ -582,7 +594,7 @@ fn send_classifies_nested_etf_identities_against_the_substrate_vm() {
 #[test]
 fn send_rejects_an_oversized_exact_current_identity_before_queueing() {
     let (mut sub, rx) = substrate();
-    let oversized = EtfTerm::Pid(ErlPid::new(atom(NODE), 1 << 28, 0, 0));
+    let oversized = EtfTerm::Pid(test_pid(1 << 28));
 
     let error = sub
         .send(SendTarget::LocalPid(test_pid(3)), oversized)
