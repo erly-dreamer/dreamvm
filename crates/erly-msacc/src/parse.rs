@@ -189,7 +189,7 @@ fn decode_counters(
                 detail: format!("counters map key is not an atom: {k:?}"),
             });
         };
-        let state = decode_state(key_atom.clone())?;
+        let state = decode_state(key_atom)?;
         let counter = match kind {
             MsaccKind::Data => decode_data_counter(v)?,
             MsaccKind::Stats => decode_stats_counter(v)?,
@@ -199,7 +199,7 @@ fn decode_counters(
     Ok(out)
 }
 
-fn decode_state(atom: Atom) -> Result<MsaccState, MsaccError> {
+fn decode_state(atom: &Atom) -> Result<MsaccState, MsaccError> {
     match atom.as_str() {
         "alloc" => Ok(MsaccState::Alloc),
         "aux" => Ok(MsaccState::Aux),
