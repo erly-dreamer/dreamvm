@@ -576,19 +576,18 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
     ));
     let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
 
-    let dream_out = stdout_of(
-        Command::new(dream_bin())
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("ERL_CRASH_DUMP", &crash_dump)
-            .env("RUST_LOG", "off")
-            .args([
-                "erl",
-                "-noshell",
-                "+S",
-                "2:2",
-                "-eval",
-                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+    let output = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("ERL_CRASH_DUMP", &crash_dump)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "+S",
+            "2:2",
+            "-eval",
+            "spawn(fun() -> timer:sleep(20000), halt(2) end), \
                  {ok,P1}=net_kernel:start([restartable,shortnames]), \
                  C1=erlang:system_info(creation), \
                  Nk=whereis(net_kernel), \
@@ -612,8 +611,16 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
                            [{P1=/=P2,C1=/=C2,OldControl,StaleControl,Stopped,Running, \
                              node(),is_alive(),whereis(net_kernel)}]), \
                  halt(0).",
-            ])
-            .stderr(Stdio::null()),
+        ])
+        .output()
+        .expect("spawn restartable DREAM node");
+    let dream_out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "restartable DREAM node failed; status={:?}, stdout={}, stderr={}",
+        output.status,
+        dream_out,
+        String::from_utf8_lossy(&output.stderr)
     );
     let result = tagged_line(&dream_out, "RESTART=")
         .unwrap_or_else(|| panic!("DREAM produced no RESTART= line; got {dream_out:?}"));
@@ -623,7 +630,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
              {restartable@"
         ) && result.ends_with(",true,[],true},nonode@nohost,false,undefined}"),
         "stop must reset every visible identity surface and permit a fresh \
-         multi-scheduler activation; got {result:?}"
+         multi-scheduler activation; got {result:?}; stdout={dream_out}"
     );
 }
 

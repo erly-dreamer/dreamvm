@@ -3893,10 +3893,15 @@ impl Scheduler {
 
         // `enabled(Tag, State, Tracee)` -- VM-term args, valid this slot.
         let enabled_fn = erly_symbols::Atom::from_utf8(b"enabled").expect("static atom");
-        let Some(tracee_term) = self.kernel.table.resident_pid(&tracee) else {
+        // The event was admitted while the tracee was live. Its exact pid
+        // remains callback data even if exit cleanup has since removed it.
+        if tracee
+            .local_parts(self.kernel.table.identity_domain())
+            .is_none()
+        {
             return;
-        };
-        let args = vec![tag, state, Term::pid(tracee_term)];
+        }
+        let args = vec![tag, state, Term::pid(tracee)];
         self.spawn_apply_trampoline(
             module,
             enabled_fn,
@@ -3924,13 +3929,19 @@ impl Scheduler {
         match verdict.as_str() {
             "trace" => {
                 let trace_fn = erly_symbols::Atom::from_utf8(b"trace").expect("static atom");
-                let Some(tracee_term) = self.kernel.table.resident_pid(&payload.tracee) else {
+                // `enabled/3` runs asynchronously, so residency cannot gate the
+                // already-admitted follow-on callback either.
+                if payload
+                    .tracee
+                    .local_parts(self.kernel.table.identity_domain())
+                    .is_none()
+                {
                     return;
-                };
+                }
                 let args = vec![
                     payload.tag.into_term(),
                     payload.state.into_term(),
-                    Term::pid(tracee_term),
+                    Term::pid(payload.tracee),
                     payload.term.into_term(),
                     payload.opts.into_term(),
                 ];
@@ -5003,12 +5014,26 @@ impl Scheduler {
                 }
 
                 DistEvent::Link { to, from } => {
-                    // `Signal::Link.from` is `dreamvm_term::Pid`.
-                    let signal = Signal::Link { from: from.clone() };
-                    if let Some(key) = self.local_pid_key(&to)
-                        && let Some(proc) = self.kernel.table.get_mut(&key)
-                    {
-                        proc.push_signal(signal);
+                    let routed_link = CrossSchedSignal::Link {
+                        target: to.clone(),
+                        from: from.clone(),
+                    };
+                    let routed = to
+                        .local_parts(self.kernel.table.identity_domain())
+                        .is_some()
+                        && self.kernel.table.inbox_owner(&to).is_some()
+                        && self
+                            .kernel
+                            .table
+                            .route_delivery_via_directory(routed_link);
+                    if routed {
+                        continue;
+                    }
+                    let local = self
+                        .local_pid_key(&to)
+                        .and_then(|key| self.kernel.table.get_mut(&key));
+                    if let Some(proc) = local {
+                        proc.push_signal(Signal::Link { from: from.clone() });
                         self.kernel.table.pending_wakeups.push(to.clone());
                     } else {
                         // OTP `dist.c`'s DOP_LINK arm replies with `noproc` when
@@ -5031,7 +5056,26 @@ impl Scheduler {
                     ref_,
                     by,
                 } => {
-                    if let Some(proc) = self.kernel.table.get_mut(&to) {
+                    let routed_monitor = CrossSchedSignal::Monitor {
+                        target: to.clone(),
+                        from: by.clone(),
+                        mref: ref_.clone(),
+                    };
+                    let routed = to
+                        .local_parts(self.kernel.table.identity_domain())
+                        .is_some()
+                        && self.kernel.table.inbox_owner(&to).is_some()
+                        && self
+                            .kernel
+                            .table
+                            .route_delivery_via_directory(routed_monitor);
+                    if routed {
+                        continue;
+                    }
+                    let local = self
+                        .local_pid_key(&to)
+                        .and_then(|key| self.kernel.table.get_mut(&key));
+                    if let Some(proc) = local {
                         // Live target: deliver Signal::Monitor.
                         let signal = Signal::Monitor {
                             ref_id: ref_.clone(),
@@ -5056,10 +5100,25 @@ impl Scheduler {
                 }
 
                 DistEvent::DemonitorP { to, ref_ } => {
-                    let Some(key) = self.local_pid_key(&to) else {
-                        continue;
+                    let routed_demonitor = CrossSchedSignal::Demonitor {
+                        target: to.clone(),
+                        mref: ref_.clone(),
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&key) {
+                    let routed = to
+                        .local_parts(self.kernel.table.identity_domain())
+                        .is_some()
+                        && self.kernel.table.inbox_owner(&to).is_some()
+                        && self
+                            .kernel
+                            .table
+                            .route_delivery_via_directory(routed_demonitor);
+                    if routed {
+                        continue;
+                    }
+                    let local = self
+                        .local_pid_key(&to)
+                        .and_then(|key| self.kernel.table.get_mut(&key));
+                    if let Some(proc) = local {
                         // Keep monitor and demonitor in the target's signal
                         // order. The monitor may still be queued even though
                         // its wire event was drained first; mutating

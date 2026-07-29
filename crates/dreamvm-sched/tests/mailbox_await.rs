@@ -21,7 +21,7 @@ use dreamvm_error::{MailboxAwait, NativeOutcome};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{AtomIndex, Ref as DreamRef, ReprView, Term};
 
 /// The test await BIF: `test_await:await/3(Ref1, Ref2, Deadline)`.
 ///
@@ -99,27 +99,39 @@ fn atom(s: &[u8]) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s).expect("atom"))
 }
 
-fn ref_n(n: u32) -> erly_symbols::Ref {
-    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-    erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
+fn mint_ref(sched: &Scheduler, n: u32) -> DreamRef {
+    sched
+        .vm_identity_domain()
+        .mint_ref([n, 0, 0])
+        .expect("the reference fits this scheduler VM")
 }
 
-fn ref_term(r: &erly_symbols::Ref) -> Term {
-    Term::reference(dreamvm_term::Ref::external(r.clone()))
+fn ref_term(r: &DreamRef) -> Term {
+    Term::reference(r.clone())
 }
 
 /// Spawn an awaiting process watching `[ref1, ref2]` (`ref2` may be `nil`) with
 /// `deadline` (a `Term`: an int ms or the atom `infinity`), and drive it to the
 /// `TrapWaiting` park. Returns the scheduler and the parked pid.
-fn spawn_awaiting(ref1: Term, ref2: Term, deadline: Term) -> (Scheduler, dreamvm_term::Pid) {
+fn spawn_awaiting(
+    ref1_n: u32,
+    ref2_n: Option<u32>,
+    deadline: Term,
+) -> (Scheduler, dreamvm_term::Pid, DreamRef, Option<DreamRef>) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table());
+    let ref1 = mint_ref(&sched, ref1_n);
+    let ref2 = ref2_n.map(|n| mint_ref(&sched, n));
     let atoms = AtomTable::default();
     let (module, fun) = await_module(&atoms);
     let pid = sched.spawn(
         module,
         EntryPoint {
             function: fun,
-            args: vec![ref1, ref2, deadline],
+            args: vec![
+                ref_term(&ref1),
+                ref2.as_ref().map_or_else(Term::nil, ref_term),
+                deadline,
+            ],
         },
         SpawnOpts::default(),
     );
@@ -144,7 +156,7 @@ fn spawn_awaiting(ref1: Term, ref2: Term, deadline: Term) -> (Scheduler, dreamvm
             .unwrap_or(false),
         "a mailbox-await park must set trap_wants_mailbox + install mailbox_await"
     );
-    (sched, pid)
+    (sched, pid, ref1, ref2)
 }
 
 /// Drive up to `slots` slots, returning the exit value of `pid` when it exits.
@@ -163,7 +175,7 @@ fn drive_until_exit(
     None
 }
 
-fn assert_ok_tuple_carrying(result: &Term, expect_ref: &erly_symbols::Ref) {
+fn assert_ok_tuple_carrying(result: &Term, expect_ref: &DreamRef) {
     match result.view() {
         ReprView::Tuple(t) if t.len() == 2 => {
             assert!(
@@ -176,7 +188,7 @@ fn assert_ok_tuple_carrying(result: &Term, expect_ref: &erly_symbols::Ref) {
             };
             let carries = msg
                 .iter()
-                .any(|e| matches!(e.view(), ReprView::Ref(r) if r.to_erly() == *expect_ref));
+                .any(|e| matches!(e.view(), ReprView::Ref(r) if r == expect_ref));
             assert!(carries, "ok Msg must carry the watched ref: {result:?}");
         }
         other => panic!("expected {{ok, Msg}}, got {other:?}"),
@@ -187,8 +199,7 @@ fn assert_ok_tuple_carrying(result: &Term, expect_ref: &erly_symbols::Ref) {
 
 #[test]
 fn plain_send_of_watched_reply_resolves_the_await() {
-    let reply_ref = ref_n(1);
-    let (mut sched, pid) = spawn_awaiting(ref_term(&reply_ref), atom(b"nil"), atom(b"infinity"));
+    let (mut sched, pid, reply_ref, _) = spawn_awaiting(1, None, atom(b"infinity"));
 
     // `{Ref, Reply}` -- the gen_call reply shape (ref at element 0).
     let msg = Term::tuple(vec![ref_term(&reply_ref), atom(b"pong")]);
@@ -216,8 +227,7 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
         .lock()
         .expect("seq trace guard");
 
-    let watched = ref_n(101);
-    let (mut sched, pid) = spawn_awaiting(ref_term(&watched), Term::nil(), atom(b"infinity"));
+    let (mut sched, pid, watched, _) = spawn_awaiting(101, None, atom(b"infinity"));
     let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
     let vm = sched.vm_registries();
     let previous = vm
@@ -303,11 +313,10 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
 /// WATCHED message resolves it.
 #[test]
 fn unwatched_message_does_not_resolve_reparks() {
-    let reply_ref = ref_n(2);
-    let (mut sched, pid) = spawn_awaiting(ref_term(&reply_ref), atom(b"nil"), atom(b"infinity"));
+    let (mut sched, pid, reply_ref, _) = spawn_awaiting(2, None, atom(b"infinity"));
 
     // An unrelated `{OtherRef, Reply}` -- a non-watched ref.
-    let other = ref_n(99);
+    let other = mint_ref(&sched, 99);
     let unrelated = Term::tuple(vec![ref_term(&other), atom(b"nope")]);
     assert!(
         sched
@@ -348,14 +357,14 @@ fn unwatched_message_does_not_resolve_reparks() {
 
 #[test]
 fn monitor_down_of_watched_ref_resolves_the_await() {
-    let mref = ref_n(42);
     // The await watches the monitor ref (`Ref2`); `Ref1` is an unrelated reply ref.
-    let (mut sched, pid) = spawn_awaiting(ref_term(&ref_n(7)), ref_term(&mref), atom(b"infinity"));
+    let (mut sched, pid, _, mref) = spawn_awaiting(7, Some(42), atom(b"infinity"));
+    let mref = mref.expect("the second watched reference was requested");
 
     let victim = sched.process_table_mut().spawn(SpawnOpts::default());
     sched
         .process_table_mut()
-        .monitor(&pid, &victim, dreamvm_term::Ref::external(mref.clone()))
+        .monitor(&pid, &victim, mref.clone())
         .expect("monitor must register");
     // Kill the victim: a DOWN signal lands in the awaiter's signal queue.
     sched
@@ -373,11 +382,7 @@ fn monitor_down_of_watched_ref_resolves_the_await() {
 
 #[test]
 fn await_timeout_resolves_with_timeout() {
-    let (mut sched, pid) = spawn_awaiting(
-        ref_term(&ref_n(3)),
-        atom(b"nil"),
-        Term::from(20i64), // 20ms deadline
-    );
+    let (mut sched, pid, _, _) = spawn_awaiting(3, None, Term::from(20i64));
     // No message arrives; the AwaitTimeout wheel entry fires and resolves `timeout`.
     let (reason, val) =
         drive_until_exit(&mut sched, &pid, 500).expect("await must resolve on its timeout");
@@ -458,7 +463,7 @@ fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
 
     let mut sched = Scheduler::new(AtomTable::default(), bif_table());
     sched.register_module(Arc::new(target));
-    let watched = ref_n(31);
+    let watched = mint_ref(&sched, 31);
     let pid = sched.spawn(
         entry,
         EntryPoint {
@@ -497,12 +502,7 @@ fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
 /// guard): the process has already exited with `{ok, Msg}`.
 #[test]
 fn message_before_deadline_wins_stale_timeout_is_inert() {
-    let reply_ref = ref_n(5);
-    let (mut sched, pid) = spawn_awaiting(
-        ref_term(&reply_ref),
-        atom(b"nil"),
-        Term::from(50i64), // 50ms deadline
-    );
+    let (mut sched, pid, reply_ref, _) = spawn_awaiting(5, None, Term::from(50i64));
     let msg = Term::tuple(vec![ref_term(&reply_ref), atom(b"early")]);
     assert!(sched.process_table_mut().deliver_routed(&pid, msg));
     let (reason, val) =
@@ -525,7 +525,7 @@ fn message_before_deadline_wins_stale_timeout_is_inert() {
 
 #[test]
 fn link_exit_terminates_the_awaiting_process() {
-    let (mut sched, pid) = spawn_awaiting(ref_term(&ref_n(11)), atom(b"nil"), atom(b"infinity"));
+    let (mut sched, pid, _, _) = spawn_awaiting(11, None, atom(b"infinity"));
 
     // A linked peer exits abnormally: the EXIT signal reaches the awaiting
     // (non-trapping) process. Link semantics reach the native await -- the
@@ -567,7 +567,7 @@ fn link_exit_terminates_the_awaiting_process() {
 /// `exit_process` enqueues a `Signal::Exit`, it is not synchronously converted.
 #[test]
 fn trap_exit_link_exit_interrupts_the_await() {
-    let (mut sched, pid) = spawn_awaiting(ref_term(&ref_n(13)), atom(b"nil"), atom(b"infinity"));
+    let (mut sched, pid, _, _) = spawn_awaiting(13, None, atom(b"infinity"));
 
     // The awaiter traps exits (a native supervisor-shaped process).
     sched

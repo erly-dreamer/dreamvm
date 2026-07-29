@@ -1814,15 +1814,15 @@ pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_ter
     let kill_term = Term::atom(Atom::known("kill"));
 
     for pid in pids_in_old {
-        let Some(target) = processes.get(pid).map(|process| process.pid.clone()) else {
+        if pid.local_parts(processes.identity_domain()).is_none() {
             continue;
-        };
+        }
         // The old-frame holder may live on another scheduler (or have migrated
         // since its CPC verdict). Route the exit through the same
         // directory-first delivery seam as linked exits before trying the
         // resident table.
         let routed = CrossSchedSignal::Exit {
-            target,
+            target: pid.clone(),
             from: from_pid.clone(),
             reason: OffHeapTerm::detach(&kill_term),
             link_exit: false,

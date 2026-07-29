@@ -294,7 +294,11 @@ largest_process_across_schedulers() ->
     memsup ! time_to_collect,
     Deadline = erlang:monotonic_time(millisecond) + 20000,
     ok = wait_for_worst_process(WorstPid, WorstBytes, Deadline),
-    lists:foreach(fun(Pid) -> Pid ! stop end, Workers),
+    ok = stop_placement_workers(Workers),
+    ok = application:stop(os_mon),
+    undefined = whereis(cpu_sup),
+    undefined = whereis(memsup),
+    undefined = whereis(disksup),
     ok.
 
 placement_worker(Parent) ->
@@ -344,6 +348,23 @@ grow_remote_candidate([{Pid, _ReadyScheduler} | Rest], Words) ->
             end
     after 30000 ->
         exit({placement_growth_timeout, Pid})
+    end.
+
+stop_placement_workers(Workers) ->
+    Monitors = [{Pid, monitor(process, Pid)} || Pid <- Workers],
+    lists:foreach(fun(Pid) -> Pid ! stop end, Workers),
+    wait_for_placement_workers(Monitors).
+
+wait_for_placement_workers([]) ->
+    ok;
+wait_for_placement_workers([{Pid, Ref} | Rest]) ->
+    receive
+        {'DOWN', Ref, process, Pid, normal} ->
+            wait_for_placement_workers(Rest);
+        {'DOWN', Ref, process, Pid, noproc} ->
+            wait_for_placement_workers(Rest)
+    after 10000 ->
+        exit({placement_stop_timeout, Pid})
     end.
 
 make_payload(0, Acc) ->

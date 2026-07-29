@@ -10549,6 +10549,37 @@ mod tests {
         }
     }
 
+    struct ActiveDeliveryFixture {
+        identity_domain: dreamvm_term::VmIdentityDomain,
+    }
+
+    impl ActiveDeliveryFixture {
+        fn install() -> Self {
+            let identity_domain = dreamvm_term::VmIdentityDomain::new();
+            let registry = Arc::new(
+                dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                    identity_domain.clone(),
+                ),
+            );
+            socket_delivery::set_current_registry(registry);
+            Self { identity_domain }
+        }
+
+        fn pid_term(&self, id: u32) -> Term {
+            Term::pid(
+                self.identity_domain
+                    .mint_pid(id, 0)
+                    .expect("local active-delivery pid"),
+            )
+        }
+    }
+
+    impl Drop for ActiveDeliveryFixture {
+        fn drop(&mut self) {
+            socket_delivery::clear_current_registry();
+        }
+    }
+
     /// Read the recorded controlling pid off a TLS socket resource term.
     fn owner_of(socket_term: &Term) -> Option<dreamvm_term::Pid> {
         let rref = match socket_term.view() {
@@ -10638,6 +10669,7 @@ mod tests {
         let _g = active_lock();
         let rt = rt();
         let _enter = rt.enter();
+        let active_delivery = ActiveDeliveryFixture::install();
 
         let opts = list(vec![
             Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
@@ -10669,7 +10701,7 @@ mod tests {
         // The client socket's owner is the connecting process; off-slot tests
         // record None. Set one directly so the scheduler-arm path has a delivery
         // target (controlling_process/2 would also arm, masking the path we test).
-        let worker = pid_term(4242);
+        let worker = active_delivery.pid_term(4242);
         let ReprView::Pid(worker_pid) = worker.view() else {
             unreachable!()
         };
@@ -11048,10 +11080,11 @@ mod tests {
         let _g = active_lock();
         let rt = rt();
         let _enter = rt.enter();
+        let active_delivery = ActiveDeliveryFixture::install();
 
         let (listener, server, data_tx) = tls_connected_server();
 
-        let worker = pid_term(909);
+        let worker = active_delivery.pid_term(909);
         let cp = bif_controlling_process_2_inner(server.clone(), worker.clone())
             .expect("controlling_process");
         assert!(
@@ -16543,11 +16576,12 @@ mod tests {
         let _g = active_lock();
         let rt = rt();
         let _enter = rt.enter();
+        let active_delivery = ActiveDeliveryFixture::install();
 
         let (listener, server, data_tx) = tls_connected_server();
 
         // Set owner so deliveries are tagged.
-        let worker = pid_term(91001);
+        let worker = active_delivery.pid_term(91001);
         bif_controlling_process_2_inner(server.clone(), worker.clone())
             .expect("controlling_process");
 

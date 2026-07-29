@@ -27,6 +27,7 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::port::TcpPortReservation;
@@ -35,6 +36,16 @@ use super::{otp_executable, require_otp};
 
 /// The shared cluster cookie every ClusterLab daemon + the probes use.
 pub const COOKIE: &str = "clusterlabcookie";
+
+fn transient_probe_name() -> String {
+    static NEXT_PROBE: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "clusterlab_probe_{}_{}@127.0.0.1",
+        std::process::id(),
+        sequence
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Toolchain and binary discovery
@@ -692,6 +703,7 @@ impl ClusterLab {
     /// `args` are SIMPLE term tokens (atoms / base-10 integers / `"strings"`);
     /// the verb parses them. Returns `Err` on a failed dial / non-zero exit.
     pub fn rpc(&self, node: &str, m: &str, f: &str, args: &[&str]) -> Result<String, String> {
+        let probe_name = transient_probe_name();
         let mut cmd = Command::new(&self.bin);
         cmd.arg("cluster")
             .arg("rpc")
@@ -699,7 +711,7 @@ impl ClusterLab {
             .arg(m)
             .arg(f)
             .arg("--name")
-            .arg("clusterlab_probe@127.0.0.1")
+            .arg(probe_name)
             .arg("--cookie")
             .arg(COOKIE)
             .arg("--epmd-address")
@@ -727,12 +739,13 @@ impl ClusterLab {
     /// `ping` a node via the fixed `cluster ping` verb. Returns `true` on
     /// `pong`, `false` otherwise (a failed dial is `pang`).
     pub fn ping(&self, node: &str) -> bool {
+        let probe_name = transient_probe_name();
         let out = Command::new(&self.bin)
             .arg("cluster")
             .arg("ping")
             .arg(node)
             .arg("--name")
-            .arg("clusterlab_probe@127.0.0.1")
+            .arg(probe_name)
             .arg("--cookie")
             .arg(COOKIE)
             .arg("--epmd-address")
@@ -753,12 +766,13 @@ impl ClusterLab {
     /// itself is connected to some `peer`, use [`Self::peer_connected`] (which
     /// queries `node`'s own `erlang:nodes()`).
     pub fn nodes(&self, node: &str) -> Vec<String> {
+        let probe_name = transient_probe_name();
         let out = Command::new(&self.bin)
             .arg("cluster")
             .arg("nodes")
             .arg(node)
             .arg("--name")
-            .arg("clusterlab_probe@127.0.0.1")
+            .arg(probe_name)
             .arg("--cookie")
             .arg(COOKIE)
             .arg("--epmd-address")
@@ -796,13 +810,14 @@ impl ClusterLab {
     /// `app-status` of `app` on `node` via the fixed `cluster app-status` verb:
     /// `running` / `loaded` / `absent`, or `None` on a failed dial.
     pub fn app_status(&self, app: &str, node: &str) -> Option<String> {
+        let probe_name = transient_probe_name();
         let out = Command::new(&self.bin)
             .arg("cluster")
             .arg("app-status")
             .arg(app)
             .arg(node)
             .arg("--name")
-            .arg("clusterlab_probe@127.0.0.1")
+            .arg(probe_name)
             .arg("--cookie")
             .arg(COOKIE)
             .arg("--epmd-address")

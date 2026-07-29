@@ -332,15 +332,54 @@ mod multi_scheduler_tests {
     fn exact_pid(scheduler: &Scheduler, pid: Pid) -> DreamPid {
         scheduler
             .vm_identity_domain()
-            .classify_pid(pid, None)
+            .mint_pid(pid.id(), pid.serial())
             .expect("test fixture pid is valid")
     }
 
     fn exact_ref(scheduler: &Scheduler, reference: Ref) -> dreamvm_term::Ref {
         scheduler
             .vm_identity_domain()
-            .classify_ref(reference, None)
+            .mint_ref_words(reference.ids())
             .expect("test fixture reference is valid")
+    }
+
+    fn spawn_suspended_scheduler_process(scheduler: &mut Scheduler) -> DreamPid {
+        let module_name = scheduler
+            .atom_table()
+            .intern("relationship_routing_probe")
+            .expect("probe module name is internable");
+        let function = scheduler
+            .atom_table()
+            .intern("run")
+            .expect("probe function name is internable");
+        let mut labels = LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        let pid = scheduler.spawn(
+            DreamModule::with_defaults(
+                module_name,
+                vec![FunctionIr {
+                    name: function.clone(),
+                    arity: 0,
+                    entry: Label(1),
+                }],
+                vec![
+                    Instruction::Label { n: 1 },
+                    Instruction::Jump { label: Label(1) },
+                ],
+                labels,
+            ),
+            EntryPoint {
+                function,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        scheduler
+            .process_table_mut()
+            .get_mut(&pid)
+            .expect("new relationship probe remains resident")
+            .status = ProcessStatus::Suspended;
+        pid
     }
 
     fn monitor_target(target: &DreamPid, watched_name: Option<&Atom>) -> DistMonitorTarget {
@@ -699,15 +738,8 @@ mod multi_scheduler_tests {
                 return;
             }
             if self.original.is_none() {
-                let original = scheduler.process_table_mut().spawn(SpawnOpts::default());
-                let replacement = scheduler.process_table_mut().spawn(SpawnOpts::default());
-                for pid in [&original, &replacement] {
-                    scheduler
-                        .process_table_mut()
-                        .get_mut(pid)
-                        .expect("new name-monitor target remains resident")
-                        .status = ProcessStatus::Suspended;
-                }
+                let original = spawn_suspended_scheduler_process(scheduler);
+                let replacement = spawn_suspended_scheduler_process(scheduler);
                 let name = scheduler
                     .atom_table()
                     .intern(self.name.as_str())
@@ -861,10 +893,12 @@ mod multi_scheduler_tests {
                 return;
             }
             self.sent = true;
-            let from = scheduler
-                .vm_identity_domain()
-                .mint_pid(17, 0)
-                .expect("test sender id is in range");
+            let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            scheduler
+                .process_table_mut()
+                .get_mut(&from)
+                .expect("new sender remains resident on its worker")
+                .status = ProcessStatus::Suspended;
             assert_eq!(
                 scheduler
                     .process_table()
@@ -1122,10 +1156,12 @@ mod multi_scheduler_tests {
                 return;
             }
             self.queued = true;
-            let from = scheduler
-                .vm_identity_domain()
-                .mint_pid(23, 0)
-                .expect("test sender id is in range");
+            let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            scheduler
+                .process_table_mut()
+                .get_mut(&from)
+                .expect("new exit sender remains resident on its worker")
+                .status = ProcessStatus::Suspended;
             let target_node = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             scheduler.process_table_mut().pending_dist_exits.extend([
                 PendingDistExit {
@@ -1188,8 +1224,8 @@ mod multi_scheduler_tests {
             }
 
             if self.unlinker.is_none() {
-                let unlinker = scheduler.process_table_mut().spawn(SpawnOpts::default());
-                let exit_receiver = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let unlinker = spawn_suspended_scheduler_process(scheduler);
+                let exit_receiver = spawn_suspended_scheduler_process(scheduler);
                 for (local, remote) in [
                     (&unlinker, &self.unlink_target),
                     (&exit_receiver, &self.exit_target),
@@ -1198,7 +1234,6 @@ mod multi_scheduler_tests {
                         .process_table_mut()
                         .get_mut(local)
                         .expect("new linker remains resident on scheduler 2");
-                    process.status = ProcessStatus::Suspended;
                     process.flags.trap_exit = true;
                     process.rare_mut().links.insert(remote.clone());
                     scheduler
@@ -1277,16 +1312,11 @@ mod multi_scheduler_tests {
                     .process_table()
                     .get(exit_receiver)
                     .is_some_and(|process| {
-                        let queued = process.inbox.signal_iter().any(|signal| {
-                            matches!(signal, Signal::Exit { from, reason: dreamvm_process::ExitReason::Abnormal(reason), link_exit: true, .. }
-                                    if from.node_atom() == self.exit_target.node_atom()
-                                        && from.id() == self.exit_target.id()
-                                    && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "peer_finished"))
-                        });
                         let applied = process
                             .rare_opt()
                             .is_some_and(|rare| !rare.links.contains(&self.exit_target));
-                        queued || applied
+                        process_has_link_exit(process, &self.exit_target, "peer_finished")
+                            || applied
                     })
             {
                 self.reported_exit = true;
@@ -1429,13 +1459,12 @@ mod multi_scheduler_tests {
                 return;
             }
             if self.owner.is_none() {
-                let owner = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let owner = spawn_suspended_scheduler_process(scheduler);
                 let monitor_ref = self.ref_.clone();
                 let process = scheduler
                     .process_table_mut()
                     .get_mut(&owner)
                     .expect("new relationship owner remains on scheduler 2");
-                process.status = ProcessStatus::Suspended;
                 process.flags.trap_exit = true;
                 process
                     .flags
@@ -2181,7 +2210,7 @@ mod multi_scheduler_tests {
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
         let target =
             DreamPid::external(Pid::new(PEER.parse().unwrap(), 99, 0, peer.node_creation()));
-        let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[51]).expect("valid ref");
+        let monitor_ref = Ref::new("nonode@nohost".parse().unwrap(), 0, &[51]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
         let (connected_tx, connected_rx) = mpsc::channel();
@@ -2271,7 +2300,7 @@ mod multi_scheduler_tests {
             0,
             1,
         ));
-        let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[61]).expect("valid ref");
+        let monitor_ref = Ref::new("nonode@nohost".parse().unwrap(), 0, &[61]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
         let (down_tx, down_rx) = mpsc::channel();
@@ -2331,7 +2360,7 @@ mod multi_scheduler_tests {
             1,
         ));
         let watched_name: Atom = "registered_worker".parse().unwrap();
-        let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[62]).expect("valid ref");
+        let monitor_ref = Ref::new("nonode@nohost".parse().unwrap(), 0, &[62]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
         let (down_tx, down_rx) = mpsc::channel();
@@ -3276,9 +3305,9 @@ mod multi_scheduler_tests {
         let epmd_address = unused_address();
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
         let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 99, 0, 1));
-        let public_node: Atom = NODE.parse().unwrap();
-        let completion_ref = Ref::new(public_node.clone(), 0, &[41]).expect("valid ref");
-        let cancel_ref = Ref::new(public_node, 0, &[42]).expect("valid ref");
+        let local_node: Atom = "nonode@nohost".parse().unwrap();
+        let completion_ref = Ref::new(local_node.clone(), 0, &[41]).expect("valid ref");
+        let cancel_ref = Ref::new(local_node, 0, &[42]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
@@ -3459,9 +3488,9 @@ mod multi_scheduler_tests {
         let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
         let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 0, 0, 1));
         let watched_name: Atom = "registered_worker".parse().unwrap();
-        let public_node: Atom = NODE.parse().unwrap();
-        let completion_ref = Ref::new(public_node.clone(), 0, &[43]).expect("valid ref");
-        let cancel_ref = Ref::new(public_node, 0, &[44]).expect("valid ref");
+        let local_node: Atom = "nonode@nohost".parse().unwrap();
+        let completion_ref = Ref::new(local_node.clone(), 0, &[43]).expect("valid ref");
+        let cancel_ref = Ref::new(local_node, 0, &[44]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let (setup_tx, setup_rx) = mpsc::channel();
@@ -4329,7 +4358,7 @@ mod multi_scheduler_tests {
             .expect("private EPMD starts");
         let epmd_address = epmd.address();
         let target = DreamPid::external(Pid::new(PEER.parse().unwrap(), 223, 0, 1));
-        let ref_ = Ref::new(NODE.parse().unwrap(), 0, &[109]).expect("valid ref");
+        let ref_ = Ref::new("nonode@nohost".parse().unwrap(), 0, &[109]).expect("valid ref");
         let trigger = Arc::new(AtomicBool::new(false));
         let evacuate = Arc::new(AtomicBool::new(false));
         let owner = Arc::new(Mutex::new(None));

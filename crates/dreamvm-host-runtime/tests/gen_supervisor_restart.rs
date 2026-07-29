@@ -197,9 +197,7 @@ fn one_for_one_supervisor_restarts_a_crashed_child() {
     // Crash the child: an untrappable kill reaps it and fires the supervisor's
     // monitor DOWN (the child gen_server traps exits, so `Kill` -- not a plain
     // abnormal reason -- is what actually takes it down).
-    sched
-        .process_table_mut()
-        .exit_process(&pid1, ExitReason::Kill);
+    sched.terminate_process(&pid1, ExitReason::Kill);
 
     // The supervisor observes the DOWN and restarts the child: a FRESH pid under
     // the same name (the observable restart).
@@ -264,9 +262,7 @@ fn supervisor_restarts_the_child_more_than_once() {
             let _ = sched.run_one();
             std::thread::sleep(Duration::from_millis(3));
         }
-        sched
-            .process_table_mut()
-            .exit_process(&prev, ExitReason::Kill);
+        sched.terminate_process(&prev, ExitReason::Kill);
         let next = poll_until_pid(
             &mut sched,
             "worker2",
@@ -443,9 +439,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
 
     // Crash it. The restart attempts all fail -> intensity exceeded -> the
     // supervisor exits.
-    sched
-        .process_table_mut()
-        .exit_process(&pid1, ExitReason::Kill);
+    sched.terminate_process(&pid1, ExitReason::Kill);
 
     let mut stopped = false;
     for _ in 0..400 {
@@ -607,9 +601,7 @@ fn auto_shutdown_terminates_surviving_children() {
         std::thread::sleep(Duration::from_millis(3));
     }
 
-    sched
-        .process_table_mut()
-        .exit_process(&trigger_pid, ExitReason::Normal);
+    sched.terminate_process(&trigger_pid, ExitReason::Normal);
 
     let mut stopped = false;
     for _ in 0..400 {
@@ -707,9 +699,7 @@ fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(3));
     }
-    sched
-        .process_table_mut()
-        .exit_process(&pid1, ExitReason::Kill);
+    sched.terminate_process(&pid1, ExitReason::Kill);
 
     // The scheduler thread must survive the panicking factory (caught in the
     // drain): if the panic escaped, this loop's run_one would abort the process.

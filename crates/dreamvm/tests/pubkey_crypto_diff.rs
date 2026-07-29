@@ -623,7 +623,11 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
             RunResult::Drained => {
                 sched.park_for_io_public(10);
                 consecutive_drains += 1;
-                if consecutive_drains > 500 {
+                // RSA key generation runs on an asynchronous worker and can
+                // exceed five seconds while the full workspace suite competes
+                // for CPU. Keep a bounded deadlock guard without treating
+                // ordinary worker latency as scheduler failure.
+                if consecutive_drains > 3_000 {
                     return Err("scheduler drained repeatedly; probe did not complete".into());
                 }
             }

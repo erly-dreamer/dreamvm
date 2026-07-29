@@ -31,7 +31,6 @@ use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
-use erly_symbols::{Atom, Port as ErlPort};
 
 fn make_scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
@@ -72,9 +71,12 @@ fn spawn_sender(sched: &mut Scheduler) -> DreamPid {
     )
 }
 
-fn dist_port(id: u64) -> DreamPort {
-    let node = "peer@host".parse::<Atom>().unwrap();
-    DreamPort::external(ErlPort::new(node, id, 0))
+fn dist_port(sched: &Scheduler, id: u64) -> DreamPort {
+    sched
+        .process_table()
+        .identity_domain()
+        .mint_port(id)
+        .expect("valid local distribution port")
 }
 
 fn status(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
@@ -93,7 +95,7 @@ fn status(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
 fn suspend_dist_sender_parks_then_resume_releases() {
     let mut sched = make_scheduler();
     let sender = spawn_sender(&mut sched);
-    let port = dist_port(7);
+    let port = dist_port(&sched, 7);
 
     // Freshly spawned: schedulable.
     assert_ne!(status(&sched, &sender), ProcessStatus::Suspended);
@@ -131,7 +133,7 @@ fn resume_dist_senders_wakes_all_parked_on_the_port() {
     let mut sched = make_scheduler();
     let a = spawn_sender(&mut sched);
     let b = spawn_sender(&mut sched);
-    let port = dist_port(9);
+    let port = dist_port(&sched, 9);
 
     sched.apply_dist_events(vec![
         DistEvent::SuspendDistSender {
@@ -159,8 +161,8 @@ fn resume_dist_senders_wakes_all_parked_on_the_port() {
 fn resume_of_another_port_leaves_the_sender_parked() {
     let mut sched = make_scheduler();
     let sender = spawn_sender(&mut sched);
-    let busy = dist_port(1);
-    let other = dist_port(2);
+    let busy = dist_port(&sched, 1);
+    let other = dist_port(&sched, 2);
 
     sched.apply_dist_events(vec![DistEvent::SuspendDistSender {
         sus_pid: sender.clone(),
@@ -180,10 +182,9 @@ fn resume_of_another_port_leaves_the_sender_parked() {
 fn no_suspend_event_leaves_the_sender_schedulable() {
     let mut sched = make_scheduler();
     let sender = spawn_sender(&mut sched);
+    let port = dist_port(&sched, 5);
     // A stray resume for a port with nothing parked is a harmless no-op.
-    sched.apply_dist_events(vec![DistEvent::ResumeDistSenders {
-        dist_port: dist_port(5),
-    }]);
+    sched.apply_dist_events(vec![DistEvent::ResumeDistSenders { dist_port: port }]);
     assert_ne!(
         status(&sched, &sender),
         ProcessStatus::Suspended,
@@ -209,7 +210,7 @@ fn async_dist_sender_is_not_suspended_by_busy_dist_port() {
     let mut sched = make_scheduler();
     let async_sender = spawn_sender(&mut sched);
     let plain_sender = spawn_sender(&mut sched);
-    let port = dist_port(11);
+    let port = dist_port(&sched, 11);
 
     // Opt `async_sender` out of busy back-pressure.
     sched

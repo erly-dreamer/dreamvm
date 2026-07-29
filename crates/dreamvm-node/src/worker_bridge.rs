@@ -1054,7 +1054,8 @@ mod tests {
                 .wire_identity()
                 .node()
                 .as_str(),
-            "nonode@nohost"
+            "dynamic@host",
+            "the endpoint reset drains scheduler state but cannot consume the runtime's identity authority"
         );
 
         let second_activation = bridge.activate(&runtime, &primary).unwrap();
@@ -1476,8 +1477,8 @@ mod tests {
     #[test]
     fn dropped_s2_endpoint_fails_activation_without_partial_state() {
         let (primary, worker, bridge, endpoint, runtime) = two_scheduler_bridge();
-        let transition = bridge.activate(&runtime, &primary).unwrap();
         drop((worker, endpoint));
+        let transition = bridge.activate(&runtime, &primary).unwrap();
         assert!(matches!(
             transition.wait(),
             Err(DistributionWorkerTransitionError::EndpointClosed {
@@ -1527,7 +1528,8 @@ mod tests {
                 .wire_identity()
                 .node()
                 .as_str(),
-            "nonode@nohost"
+            "dynamic@host",
+            "constructing the unbound runtime already activated this VM's exact identity"
         );
     }
 
@@ -1769,7 +1771,8 @@ mod tests {
                 .wire_identity()
                 .node()
                 .as_str(),
-            "nonode@nohost"
+            "dynamic@host",
+            "generation rejection cannot consume the runtime's identity authority"
         );
         assert_eq!(
             bridge

@@ -11401,10 +11401,6 @@ fn stop_on_demand_dist(
             "native net_kernel task fence timed out".to_owned(),
         );
     }
-    scheduler.terminate_process(
-        &distribution.net_kernel_pid,
-        dreamvm_process::ExitReason::Normal,
-    );
     let _ = vm_regs.connect_state.reset_distribution_incarnation();
     let _ = dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&vm_regs);
     let _ = dreamvm_bif_erlang::lifecycle::drain_node_flag_changes_on(&vm_regs);
@@ -11420,6 +11416,13 @@ fn stop_on_demand_dist(
         );
     }
     scheduler.reset_distribution_incarnation();
+    // The lifecycle fence above guarantees that every cancellation reply is
+    // now queued. Keep its native sender resident until the scheduler applies
+    // those final effects, then retire the old net_kernel incarnation.
+    scheduler.terminate_process(
+        &distribution.net_kernel_pid,
+        dreamvm_process::ExitReason::Normal,
+    );
 
     if let Some(workers) = distribution.workers.clone() {
         let transition = match workers.begin_incarnation_reset() {

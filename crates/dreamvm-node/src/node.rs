@@ -6022,10 +6022,11 @@ mod tests {
         // directly, then verify poll_all drains it correctly.  This decouples
         // the queue-drain behaviour from the pool-injection path (which requires
         // a live socket).
-        let local = dream_pid("dream@localhost", 1);
+        let mut pt = ProcessTable::new_in_domain(Arc::clone(&at), node.identity_domain().clone());
+        let local = pt.spawn(SpawnOpts::default());
         let remote_target = remote_pid("peer@host", 9);
         let monitor_target = dreamvm_term::Pid::external(remote_target.clone());
-        let ref_ = dream_ref("nonode@nohost", 0, 3);
+        let ref_ = pt.mint_ref();
 
         let mut link_table = DistLinkTable::new();
         link_table.insert(local.clone(), remote_target.clone());
@@ -6047,13 +6048,11 @@ mod tests {
         // We exercise it via a synchronous inbox drain (no live peers needed).
         {
             use dreamvm_distribution::apply_events_to_table;
-            use dreamvm_process::{ProcessTable, SpawnOpts};
             use dreamvm_resources::DistInbox;
 
-            let mut pt = ProcessTable::new(Arc::clone(&at));
             let watcher = pt.spawn(SpawnOpts::default());
 
-            let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+            let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
 
             node.drain_pending_restart_fanouts(&tx);
 

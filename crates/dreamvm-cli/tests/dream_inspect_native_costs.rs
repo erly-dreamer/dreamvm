@@ -79,7 +79,7 @@ fn plain_cli_emits_the_versioned_live_inventory() {
 #[test]
 fn hidden_subject_runs_only_an_exact_eligible_stateless_entry() {
     let report = census();
-    let eligible = report["entries"]
+    let mc_iterator = report["entries"]
         .as_array()
         .unwrap()
         .iter()
@@ -87,18 +87,30 @@ fn hidden_subject_runs_only_an_exact_eligible_stateless_entry() {
             entry["module"] == "erts_internal"
                 && entry["function"] == "mc_iterator"
                 && entry["arity"] == 1
-                && entry["disposition"] == "eligible-default-advisory"
         })
-        .expect("the stock executable carries the safe default-cost canary");
-    let identity = eligible["identity"].as_str().unwrap();
-    let fingerprint = eligible["fingerprint_sha256"].as_str().unwrap();
+        .expect("the stock executable carries the map-comprehension entry");
+    assert_eq!(
+        mc_iterator["disposition"], "body-continuation-intercept-report-only",
+        "continuation-owned map iteration must not become a measurement subject"
+    );
+    assert!(
+        !report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["disposition"] == "eligible-default-advisory"),
+        "the production executable intentionally carries no advisory measurement rows"
+    );
+
+    let identity = mc_iterator["identity"].as_str().unwrap();
+    let fingerprint = mc_iterator["fingerprint_sha256"].as_str().unwrap();
     let args = dreamvm_term::Term::cons(
         dreamvm_term::Term::map_from_pairs(Vec::new()),
         dreamvm_term::Term::nil(),
     );
     let args_hex = hex(&dreamvm_etf::term_to_binary(&args).unwrap());
 
-    let target = Command::cargo_bin("dreamvm")
+    let rejected = Command::cargo_bin("dreamvm")
         .unwrap()
         .args([
             "__native-cost-subject",
@@ -109,61 +121,16 @@ fn hidden_subject_runs_only_an_exact_eligible_stateless_entry() {
             "--args-etf-hex",
             &args_hex,
             "--iterations",
-            "3",
+            "1",
             "--mode",
             "target",
         ])
         .output()
-        .expect("target subject runs");
-    assert!(
-        target.status.success(),
-        "{}",
-        String::from_utf8_lossy(&target.stderr)
-    );
-    let target: serde_json::Value = serde_json::from_slice(&target.stdout).unwrap();
-    assert_eq!(
-        target["basis"],
-        "dreamvm.native-costs.measurement-subject.v1"
-    );
-    assert_eq!(
-        target["semantic_inventory_sha256"],
-        report["semantic_inventory_sha256"]
-    );
-    assert_eq!(target["identity"], identity);
-    assert_eq!(target["fingerprint_sha256"], fingerprint);
-    assert_eq!(target["mode"], "target");
-    assert_eq!(target["warmup_iterations"], 64);
-    assert_eq!(target["iterations"], 3);
-
-    let control = Command::cargo_bin("dreamvm")
-        .unwrap()
-        .args([
-            "__native-cost-subject",
-            "--identity",
-            identity,
-            "--fingerprint",
-            fingerprint,
-            "--args-etf-hex",
-            &args_hex,
-            "--iterations",
-            "3",
-            "--mode",
-            "control",
-        ])
-        .output()
-        .expect("control subject runs");
-    assert!(
-        control.status.success(),
-        "{}",
-        String::from_utf8_lossy(&control.stderr)
-    );
-    let control: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
-    assert_eq!(control["mode"], "control");
-    assert_eq!(control["args_etf_sha256"], target["args_etf_sha256"]);
-    assert_ne!(
-        control["outcome_etf_sha256"], target["outcome_etf_sha256"],
-        "the raw-Term no-op control must remain distinct from the target shim"
-    );
+        .expect("continuation-owned subject is rejected");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains(
+        "only normal stateless DREAM defaults with descriptor-owned charging are eligible"
+    ));
 
     let mut stale = fingerprint.to_owned();
     stale.replace_range(..1, if stale.starts_with('0') { "1" } else { "0" });

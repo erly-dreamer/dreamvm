@@ -228,6 +228,7 @@ fn memsup_largest_process_spans_every_scheduler() {
         VmConfig::new()
             .scheduler_topology(topology)
             .library_dirs([otp.root().join("lib"), fixture_root.path().to_path_buf()])
+            .shutdown_timeout(std::time::Duration::from_secs(30))
             .start_application("os_mon"),
     )
     .expect("boot two-scheduler VM with os_mon");

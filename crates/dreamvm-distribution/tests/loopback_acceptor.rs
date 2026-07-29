@@ -437,10 +437,8 @@ async fn spawn_request_round_trip() {
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
-    // A local process that represents the "requesting process" on the initiator
-    // side -- the one that would receive the {spawn_reply, Ref, ok, Pid} message
-    // in the real flow.
-    let requester_pid = proc_table.spawn(SpawnOpts::default());
+    let initiator_node = erly_symbols::Atom::from_utf8(b"peer_spawn@localhost").expect("static");
+    let requester_pid = ErlPid::new(initiator_node.clone(), 1, 0, 1);
 
     // DREAM acceptor.
     let mut server = DistServer::with_epmd(
@@ -477,18 +475,13 @@ async fn spawn_request_round_trip() {
     // Build the SPAWN_REQUEST: spawn erlang:node/0 with no args.
     let module_atom = erly_symbols::Atom::from_utf8(b"erlang").expect("static");
     let function_atom = erly_symbols::Atom::from_utf8(b"node").expect("static");
-    let request_ref = ErlRef::new(
-        erly_symbols::Atom::from_utf8(b"peer_spawn@localhost").expect("static"),
-        0,
-        &[1, 0, 0],
-    )
-    .expect("valid ref");
+    let request_ref = ErlRef::new(initiator_node, 1, &[1, 0, 0]).expect("valid ref");
 
     peer_conn
         .send(DistMessage::SpawnRequest {
             request_id: request_ref.clone(),
-            from: requester_pid.to_erly(),
-            group_leader: requester_pid.to_erly(),
+            from: requester_pid.clone(),
+            group_leader: requester_pid,
             module: module_atom,
             function: function_atom,
             arity: 0,

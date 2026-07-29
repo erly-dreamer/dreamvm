@@ -88,6 +88,8 @@ pub struct NetKernelHostInbound {
 /// Stopping rejects new connection-reply tasks, wakes the drive loop, and
 /// waits through each supervised task's panic/cancellation translation. Once
 /// [`Self::stop`] returns, this incarnation cannot enqueue another host op.
+/// The composition owner must drain those final effects while the
+/// `net_kernel` supervisor pid is still resident, then terminate that sender.
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct NetKernelHostLifecycle {
@@ -149,6 +151,10 @@ impl NetKernelHostLifecycle {
     }
 
     /// Stop task admission and wait until every task and watcher has settled.
+    ///
+    /// This fences production but does not apply already-enqueued host effects.
+    /// The scheduler-owning caller must drain them before terminating the
+    /// supervisor pid used as their sender.
     pub async fn stop(&self) {
         self.state.stopping.store(true, Ordering::Release);
         self.state.changed.notify_waiters();
@@ -458,6 +464,7 @@ async fn drive(
             }
         };
         let dream_term = dream_term.into_inner();
+        let reply_to = gen_call_reply_to(dream_term.as_term());
         // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
         // term that does not convert is dropped (a non-protocol info message
         // gets no reply).
@@ -483,13 +490,16 @@ async fn drive(
             // (mirrors the `dreamvm_internal:connect_node/1` BIF trap). The read-only
             // state queries below still answer synchronously.
             if let Some(node) = connect_request_node(&envelope.request) {
+                let Some(reply_to) = reply_to else {
+                    continue;
+                };
                 spawn_connect_reply(
                     &connect_state,
                     &host_op_tx,
                     &pid_gen,
                     &atom_table,
                     &supervisor_pid,
-                    &envelope,
+                    reply_to,
                     node,
                     &lifecycle,
                 );
@@ -502,6 +512,20 @@ async fn drive(
 
         // Anything else: a non-protocol info message; drop it silently.
     }
+}
+
+/// Preserve the exact local reply authority before crossing the source-erased
+/// ETF request seam.
+fn gen_call_reply_to(term: &DreamTerm) -> Option<dreamvm_messaging::ReplyTo> {
+    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
+        return None;
+    };
+    if elements.len() != 3
+        || elements[0].as_atom().map(|atom| atom.atom().as_str()) != Some("$gen_call")
+    {
+        return None;
+    }
+    dreamvm_messaging::runtime::reply_to_from_wire(&elements[1])
 }
 
 /// Decode a `{connect, _Type, Node}` net_kernel `'$gen_call'` into the target
@@ -548,7 +572,7 @@ fn spawn_connect_reply(
     pid_gen: &Arc<PidGenerator>,
     atom_table: &Arc<AtomTable>,
     supervisor_pid: &DreamPid,
-    envelope: &GenCallEnvelope,
+    reply_to: dreamvm_messaging::ReplyTo,
     node: NodeName,
     lifecycle: &NetKernelHostLifecycle,
 ) {
@@ -567,7 +591,6 @@ fn spawn_connect_reply(
     let pid_gen = Arc::clone(pid_gen);
     let atom_table = Arc::clone(atom_table);
     let supervisor_pid = supervisor_pid.clone();
-    let envelope = envelope.clone();
     let lifecycle = lifecycle.clone();
     let watcher = crate::supervise::spawn_supervised_tracked(
         &Handle::current(),
@@ -591,8 +614,8 @@ fn spawn_connect_reply(
                 atom_table,
                 supervisor_pid.to_erly(),
             );
-            let reply = atom(if connected { "true" } else { "false" });
-            let _ = tx.reply_gen_call(&envelope, reply);
+            let reply = DreamTerm::atom(Atom::known(if connected { "true" } else { "false" }));
+            let _ = tx.reply_term(reply_to, reply);
         },
     );
     Handle::current().spawn(async move {

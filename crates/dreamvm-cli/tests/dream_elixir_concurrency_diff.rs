@@ -718,6 +718,8 @@ end)
 
 #[test]
 fn elixir_concurrency_battery_matches_otp() {
+    const TEST_WALL: Duration = Duration::from_secs(350);
+
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -726,6 +728,7 @@ fn elixir_concurrency_battery_matches_otp() {
     };
 
     let script_path = support::tempfile("elixir-concurrency", ".exs", BATTERY);
+    let test_start = Instant::now();
 
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
@@ -749,12 +752,12 @@ fn elixir_concurrency_battery_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    // 32s isolated, ~103s under a saturated full-workspace sweep. The old 120s
-    // cap was only ~1.2x that contended worst-case (and ~3.7x isolation); a
-    // heavier box tripped it spuriously. Sized to ~10x isolation per the
-    // env-fragile cap class; the scoped nextest override keeps the harness cap
-    // above this bound. See .config/nextest.toml.
-    let actual = run_bounded(dream, Duration::from_secs(300));
+    // 32s isolated and previously ~103s under a saturated full-workspace
+    // sweep. The fixed 300s child cap still tripped on a more heavily loaded
+    // baseline even though the same binary completed alone. Give DREAM the
+    // remainder of one whole-test budget so a fast OTP oracle does not strand
+    // unused time. The scoped 360s nextest override remains the final watchdog.
+    let actual = run_bounded(dream, TEST_WALL.saturating_sub(test_start.elapsed()));
 
     assert!(
         !actual.timed_out,

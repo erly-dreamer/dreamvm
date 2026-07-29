@@ -5964,6 +5964,7 @@ mod tests {
 
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 71);
+        let watched_node = sched.process_table().local_node();
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -5984,7 +5985,7 @@ mod tests {
             matches!(
                 &replies[0].watched,
                 DistMonitorTarget::Name { node, name }
-                    if node.as_str() == "watcher@host"
+                    if node == &watched_node
                         && name.as_str() == "no_such_name"
             ),
             "name-target noproc reply must carry the watched name, not a pid"
@@ -6429,6 +6430,109 @@ mod tests {
             to: absent_local_pid(&sched, &dead),
             ref_,
         }]);
+    }
+
+    #[test]
+    fn direct_dist_monitor_routes_to_sibling_owner_via_directory() {
+        use dreamvm_process::signal_queue::Signal;
+
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let target = spawn_waiting_pid(&mut sibling);
+        let resident_target = resident_pid(&sibling, &target);
+        let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
+        let ref_ = make_local_ref(&primary, 86);
+
+        // Exercise the direct event arm rather than the initial dist-inbox
+        // owner selection. The process directory remains authoritative.
+        primary.io.dist_inbox_routes = None;
+        primary.apply_dist_events(vec![DistEvent::MonitorP {
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            to: resident_target.clone(),
+            ref_: ref_.clone(),
+            by: watcher.clone(),
+        }]);
+
+        sibling.process_table_mut().ingest(&resident_target);
+        let signal = sibling
+            .process_table_mut()
+            .get_mut(&resident_target)
+            .expect("sibling monitor target")
+            .next_signal()
+            .expect("monitor routed through the target producer");
+        assert!(matches!(
+            signal,
+            Signal::Monitor { ref_id, by } if ref_id == ref_ && by == watcher
+        ));
+        assert!(
+            primary.take_pending_dist_replies().is_empty(),
+            "a live sibling target must not produce noproc"
+        );
+    }
+
+    #[test]
+    fn direct_dist_link_routes_to_sibling_owner_via_directory() {
+        use dreamvm_process::signal_queue::Signal;
+
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let target = spawn_waiting_pid(&mut sibling);
+        let resident_target = resident_pid(&sibling, &target);
+        let linker = DreamPid::external(make_erl_pid_remote("linker@host"));
+
+        primary.io.dist_inbox_routes = None;
+        primary.apply_dist_events(vec![DistEvent::Link {
+            to: resident_target.clone(),
+            from: linker.clone(),
+        }]);
+
+        sibling.process_table_mut().ingest(&resident_target);
+        let signal = sibling
+            .process_table_mut()
+            .get_mut(&resident_target)
+            .expect("sibling link target")
+            .next_signal()
+            .expect("link routed through the target producer");
+        assert!(matches!(signal, Signal::Link { from } if from == linker));
+        assert!(
+            primary
+                .process_table_mut()
+                .take_pending_dist_relationship_noprocs()
+                .is_empty(),
+            "a live sibling target must not produce noproc"
+        );
+    }
+
+    #[test]
+    fn direct_dist_demonitor_routes_to_sibling_owner_via_directory() {
+        use dreamvm_process::signal_queue::Signal;
+
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let target = spawn_waiting_pid(&mut sibling);
+        let resident_target = resident_pid(&sibling, &target);
+        let ref_ = make_local_ref(&primary, 87);
+
+        primary.io.dist_inbox_routes = None;
+        primary.apply_dist_events(vec![DistEvent::DemonitorP {
+            to: resident_target.clone(),
+            ref_: ref_.clone(),
+        }]);
+
+        sibling.process_table_mut().ingest(&resident_target);
+        let signal = sibling
+            .process_table_mut()
+            .get_mut(&resident_target)
+            .expect("sibling demonitor target")
+            .next_signal()
+            .expect("demonitor routed through the target producer");
+        assert!(matches!(signal, Signal::Demonitor { ref_id } if ref_id == ref_));
     }
 
     /// `apply_dist_events` with `DistEvent::MonitorPExit` pushes a

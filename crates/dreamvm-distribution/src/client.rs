@@ -458,6 +458,16 @@ impl PeerConnection {
         };
         let identity = reservation.wire_identity();
         domain.activate_distribution(owner, reservation)?;
+        // NameMe assembly deliberately omits the local dist port while the
+        // exact identity reservation is pending. `Port::external` would acquire
+        // that same process-wide pair and displace the reservation before this
+        // commit. Activation is the first point where the domain can mint the
+        // controller port with exact local provenance.
+        let busy_limit = self.out_queue.shared().limit();
+        let dist_port = domain
+            .mint_port(self.peer_creation as u64)
+            .expect("an activated VM domain mints an in-range distribution port");
+        self.out_queue = DistOutQueue::new(busy_limit, Some(dist_port));
         self.pending_local_activation = None;
         Ok(Some(identity))
     }
@@ -2512,11 +2522,21 @@ impl DistClient {
             return Err(DistError::DynamicNameAdmissionMissing);
         }
 
+        // A NameMe connection must not synthesize an external local dist port
+        // before its retained reservation is committed. External construction
+        // acquires the exact node/creation pair in the process-wide registry,
+        // which would make the pending reservation lose its commit authority.
+        let dist_port_node = if reservation.is_some() {
+            None
+        } else {
+            local_node
+        };
+
         Ok(PeerConnection::assemble(
             conn,
             peer_creation,
             local_creation,
-            local_node,
+            dist_port_node,
             negotiated_flags,
             self.dist_buf_busy_limit,
         )
@@ -3055,7 +3075,7 @@ mod tests {
         let address = listener.local_addr();
         let atom_table = Arc::new(AtomTable::default());
         let client = DistClient::dynamic("127.0.0.1", COOKIE, Arc::clone(&atom_table)).unwrap();
-        let (_domain, owner) = dynamic_identity_owner();
+        let (domain, owner) = dynamic_identity_owner();
 
         let (accepted, connected) = tokio::join!(
             listener.accept(),
@@ -3084,7 +3104,33 @@ mod tests {
             Err(DistError::DynamicNameAdoptionPending)
         ));
 
+        peer.set_dist_buf_busy_limit(17);
+        assert_eq!(
+            peer.activate_pending_local_identity(&domain, &owner)
+                .expect("the retained NameMe reservation commits"),
+            Some(VmWireIdentity::new(assigned.clone(), 62))
+        );
+        assert!(peer.pending_local_identity().is_none());
+        assert_eq!(
+            peer.out_queue.shared().limit(),
+            17,
+            "activation preserves a limit changed while the peer was quarantined"
+        );
+
+        let sender = domain.mint_pid(1, 0).expect("active local sender");
+        peer.out_queue.note_frame_queued(Some(&sender), 17);
+        let suspends = peer.take_busy_dist_suspends();
+        assert_eq!(suspends.len(), 1);
+        assert_eq!(
+            suspends[0].1.local_parts(&domain),
+            Some(61),
+            "the post-commit dist port retains exact VM provenance"
+        );
+
         drop(peer);
+        domain
+            .finish_distribution_stop(owner)
+            .expect("test owner releases the adopted identity");
         assert!(NodeIdentityReservation::exact(assigned, 62).is_ok());
         drop(server_connection);
     }
@@ -3327,9 +3373,10 @@ mod tests {
         let (mut peer, server_connection) = connected_test_peer().await;
         let (inbox, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
         let atom_table = Arc::new(AtomTable::default());
-        let node: Atom = "client@127.0.0.1".parse().unwrap();
-        let local = ErlPid::new(node.clone(), 11, 0, 0);
-        let remote = ErlPid::new(node.clone(), 22, 0, 0);
+        let local_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
+        let local = ErlPid::new(local_node, 11, 0, 0);
+        let remote = ErlPid::new(remote_node, 22, 0, 0);
 
         // Close the server end, then drive the peer's socket until a write
         // genuinely fails (loopback RST after close), so the ack in
@@ -3740,7 +3787,7 @@ mod tests {
 
         let (mut peer, mut server_connection) = connected_test_peer().await;
         let atoms = Arc::new(AtomTable::default());
-        let domain = distributed_identity("client@127.0.0.1", 1);
+        let domain = distributed_identity("client@127.0.0.1", 3);
         let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
         let resident = table.spawn(Default::default());
         let stale = ErlPid::new(

@@ -1107,6 +1107,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
+ "pbkdf2",
  "pkcs8 0.10.2",
  "poly1305 0.9.0",
  "rand 0.8.6",
@@ -1265,6 +1266,8 @@ dependencies = [
  "erly-symbols",
  "imbl",
  "inventory",
+ "num-bigint",
+ "num-traits",
 ]
 
 [[package]]
@@ -1662,6 +1665,7 @@ dependencies = [
  "erly-beam-disasm",
  "erly-etf",
  "erly-symbols",
+ "hashbrown 0.17.1",
  "num-bigint",
  "rustc-hash",
  "thiserror",
@@ -1973,6 +1977,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "erly-symbols",
+ "erly-term-hash",
  "imbl",
  "num-bigint",
  "num-traits",
@@ -2240,6 +2245,7 @@ dependencies = [
 name = "erly-erldist-blocking"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-etf",
@@ -2297,6 +2303,7 @@ name = "erly-etf"
 version = "0.1.0"
 dependencies = [
  "erly-symbols",
+ "erly-term-hash",
  "flate2",
  "thiserror",
 ]
@@ -2477,6 +2484,10 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
+version = "0.1.0"
+
+[[package]]
+name = "erly-term-hash"
 version = "0.1.0"
 
 [[package]]

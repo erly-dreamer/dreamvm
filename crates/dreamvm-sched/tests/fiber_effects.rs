@@ -788,7 +788,7 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
     assert_eq!(reason, ExitReason::Normal);
 
     let table = sched.process_table();
-    assert_eq!(table.local_node().as_str(), "nonode@nohost");
+    assert_eq!(table.local_node().as_str(), "embedded@host");
     assert_eq!(table.pending_dist_links.len(), 1);
     assert_eq!(table.pending_dist_unlinks.len(), 1);
     assert_eq!(table.pending_dist_monitors.len(), 1);

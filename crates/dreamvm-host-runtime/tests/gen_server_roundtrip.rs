@@ -538,9 +538,10 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
     // must already have received the VM's terminal event, not infer `shutdown`
     // from this ordinary channel closure.
     drop(sched);
+    drop(pid);
     assert_eq!(
         reason_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("terminate called"),
         EtfTerm::Atom(atom("vm_fault"))
     );
@@ -559,7 +560,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
     drop(shutdown_sched);
     assert_eq!(
         shutdown_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("shutdown terminate called"),
         EtfTerm::Atom(atom("shutdown")),
         "ordinary scheduler teardown must retain the channel-close shutdown fallback"

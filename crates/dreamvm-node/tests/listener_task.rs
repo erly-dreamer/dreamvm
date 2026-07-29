@@ -96,11 +96,9 @@ async fn stopping_the_node_while_accepting_does_not_restore_the_listener() {
     assert!(listener.start(&mut node));
     node.stop_listening();
 
-    let event = tokio::time::timeout(Duration::from_secs(1), listener.settle_ready(&mut node))
+    tokio::time::timeout(Duration::from_secs(1), listener.shutdown(&mut node))
         .await
-        .expect("settlement cancels the stale listener task")
-        .expect("stopped task yields an event");
-    assert!(matches!(event, InboundListenerEvent::Stopped));
+        .expect("shutdown cancels the detached listener task");
     assert!(!listener.is_running());
     assert!(!node.is_listening());
 

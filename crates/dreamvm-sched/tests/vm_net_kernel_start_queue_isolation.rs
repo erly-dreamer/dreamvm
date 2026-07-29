@@ -8,7 +8,7 @@ use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 fn atom(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("atom"))
@@ -104,9 +104,21 @@ fn trapped_starts_and_replies_stay_with_their_exact_vm() {
         pid_b.to_erly(),
         "independent nonode raw pid spaces overlap"
     );
-    assert_ne!(
-        pid_a, pid_b,
-        "equal raw pid coordinates from independent VMs remain distinct identities"
+    assert!(
+        pid_a.local_parts(a.vm_identity_domain()).is_some(),
+        "VM A recognizes its own pid provenance"
+    );
+    assert!(
+        pid_a.local_parts(b.vm_identity_domain()).is_none(),
+        "VM B rejects VM A's colliding pid provenance"
+    );
+    assert!(
+        pid_b.local_parts(b.vm_identity_domain()).is_some(),
+        "VM B recognizes its own pid provenance"
+    );
+    assert!(
+        pid_b.local_parts(a.vm_identity_domain()).is_none(),
+        "VM A rejects VM B's colliding pid provenance"
     );
 
     let queue_a = a.net_kernel_start_queue();
@@ -126,8 +138,10 @@ fn trapped_starts_and_replies_stay_with_their_exact_vm() {
     assert!(queue_a.is_empty());
     assert_eq!(queue_b.len(), 1, "draining A must not consume B");
 
-    let node_a: Atom = "a@host".parse().expect("node A");
-    let reply_a = DreamPid::external(ErlPid::new(node_a, 101, 0, 0));
+    let reply_a = a
+        .vm_identity_domain()
+        .mint_pid(101, 0)
+        .expect("VM A reply pid");
     request_a.reply.send(Ok(reply_a.clone())).expect("A reply");
     assert_ok_pid(&drive_until_exit(&mut a, &pid_a), &reply_a);
     assert_eq!(
@@ -140,8 +154,10 @@ fn trapped_starts_and_replies_stay_with_their_exact_vm() {
         .pop()
         .expect("VM B request");
     assert_eq!(request_b.name, "b");
-    let node_b: Atom = "b@host".parse().expect("node B");
-    let reply_b = DreamPid::external(ErlPid::new(node_b, 202, 0, 0));
+    let reply_b = b
+        .vm_identity_domain()
+        .mint_pid(202, 0)
+        .expect("VM B reply pid");
     request_b.reply.send(Ok(reply_b.clone())).expect("B reply");
     assert_ok_pid(&drive_until_exit(&mut b, &pid_b), &reply_b);
 }

@@ -2277,9 +2277,9 @@ impl ProcessKernel {
                     }
                 }
                 Signal::Monitor { ref_id, by } => {
-                    if by.local_parts(self.table.identity_domain()).is_none() {
-                        continue;
-                    }
+                    // Distribution ingress has already classified remote
+                    // relationship sources. Retain that external provenance;
+                    // only the resident target needs this kernel's authority.
                     if let Some(process) = self.table.get_mut(pid) {
                         process.rare_mut().monitors_in.insert(ref_id, by);
                     }
@@ -2292,17 +2292,11 @@ impl ProcessKernel {
                     }
                 }
                 Signal::Link { from } => {
-                    if from.local_parts(self.table.identity_domain()).is_none() {
-                        continue;
-                    }
                     if let Some(process) = self.table.get_mut(pid) {
                         process.rare_mut().links.insert(from);
                     }
                 }
                 Signal::Unlink { from, id } => {
-                    if from.local_parts(self.table.identity_domain()).is_none() {
-                        continue;
-                    }
                     let unlinking_back = self.table.get(pid).is_some_and(|process| {
                         process
                             .rare_opt()
@@ -2337,9 +2331,6 @@ impl ProcessKernel {
                     }
                 }
                 Signal::UnlinkAck { from, id } => {
-                    if from.local_parts(self.table.identity_domain()).is_none() {
-                        continue;
-                    }
                     if let Some(process) = self.table.get_mut(pid) {
                         let pending_id = process
                             .rare_opt()
@@ -3268,7 +3259,7 @@ mod tests {
             after.vm_identity_domain().wire_identity(),
             "a handle created before activation observes the same complete snapshot"
         );
-        assert_eq!(before.node().as_str(), "nonode@nohost");
+        assert_eq!(before.node().as_str(), assigned.as_str());
         assert_eq!(
             before
                 .mint_alias()
@@ -3931,6 +3922,135 @@ mod tests {
                 .rare_opt()
                 .is_some_and(|rare| rare.links_unlinking.contains_key(&target))
         );
+    }
+
+    #[test]
+    fn native_signal_drain_retains_and_removes_external_monitor_authority_in_order() {
+        let mut kernel = ProcessKernel::new();
+        let target = kernel.table.spawn(SpawnOpts::default());
+        let remote_node = erly_symbols::Atom::known("peer@host");
+        let watcher = DreamPid::external(ErlPid::new(remote_node.clone(), 42, 0, 7));
+        let monitor_ref = DreamRef::external(
+            erly_symbols::Ref::new(remote_node, 7, &[91]).expect("valid remote monitor ref"),
+        );
+        assert!(
+            watcher
+                .local_parts(kernel.table.identity_domain())
+                .is_none(),
+            "the remote watcher must not acquire local VM authority"
+        );
+        assert!(
+            monitor_ref
+                .local_parts(kernel.table.identity_domain())
+                .is_none(),
+            "the remote monitor ref must not acquire local VM authority"
+        );
+
+        kernel
+            .table
+            .get_mut(&target)
+            .expect("target is alive")
+            .push_signal(Signal::Monitor {
+                ref_id: monitor_ref.clone(),
+                by: watcher.clone(),
+            });
+        assert!(kernel.drain_native_process_signals(&target));
+        assert_eq!(
+            kernel
+                .table
+                .get(&target)
+                .and_then(|process| process.rare_opt())
+                .and_then(|rare| rare.monitors_in.get(&monitor_ref)),
+            Some(&watcher),
+            "the hosted target retains the exact external watcher"
+        );
+
+        kernel
+            .table
+            .get_mut(&target)
+            .expect("target remains alive")
+            .push_signal(Signal::Demonitor {
+                ref_id: monitor_ref.clone(),
+            });
+        assert!(kernel.drain_native_process_signals(&target));
+        assert!(
+            !kernel
+                .table
+                .get(&target)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.monitors_in.contains_key(&monitor_ref)),
+            "the later exact demonitor removes the external relationship"
+        );
+    }
+
+    #[test]
+    fn native_signal_drain_applies_external_link_unlink_and_ack_in_order() {
+        let mut kernel = ProcessKernel::new();
+        let target = kernel.table.spawn(SpawnOpts::default());
+        let remote = DreamPid::external(ErlPid::new(
+            erly_symbols::Atom::known("peer@host"),
+            43,
+            0,
+            8,
+        ));
+        assert!(
+            remote.local_parts(kernel.table.identity_domain()).is_none(),
+            "the remote linker must not acquire local VM authority"
+        );
+
+        kernel
+            .table
+            .get_mut(&target)
+            .expect("target is alive")
+            .push_signal(Signal::Link {
+                from: remote.clone(),
+            });
+        assert!(kernel.drain_native_process_signals(&target));
+        assert!(
+            kernel
+                .table
+                .get(&target)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.links.contains(&remote)),
+            "the hosted target retains the exact external linker"
+        );
+
+        kernel
+            .table
+            .get_mut(&target)
+            .expect("target remains alive")
+            .push_signal(Signal::Unlink {
+                from: remote.clone(),
+                id: 71,
+            });
+        assert!(kernel.drain_native_process_signals(&target));
+        assert!(
+            !kernel
+                .table
+                .get(&target)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.links.contains(&remote)),
+            "the later external unlink removes the relationship"
+        );
+
+        {
+            let process = kernel.table.get_mut(&target).expect("target remains alive");
+            let rare = process.rare_mut();
+            rare.links.insert(remote.clone());
+            rare.links_unlinking.insert(remote.clone(), 72);
+            process.push_signal(Signal::UnlinkAck {
+                from: remote.clone(),
+                id: 72,
+            });
+        }
+        assert!(kernel.drain_native_process_signals(&target));
+        let rare = kernel
+            .table
+            .get(&target)
+            .and_then(|process| process.rare_opt())
+            .expect("relationship state remains materialized");
+        assert!(!rare.links.contains(&remote));
+        assert!(!rare.links_unlinking.contains_key(&remote));
     }
 
     #[test]
