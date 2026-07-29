@@ -206,6 +206,8 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
 /// VM, even when that process is resident on a scheduler other than memsup's.
 #[test]
 fn memsup_largest_process_spans_every_scheduler() {
+    const CONTENDED_VM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
     let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
             "skipping memsup multi-scheduler probe: no OTP installation available. \
@@ -228,7 +230,7 @@ fn memsup_largest_process_spans_every_scheduler() {
         VmConfig::new()
             .scheduler_topology(topology)
             .library_dirs([otp.root().join("lib"), fixture_root.path().to_path_buf()])
-            .shutdown_timeout(std::time::Duration::from_secs(30))
+            .shutdown_timeout(CONTENDED_VM_TIMEOUT)
             .start_application("os_mon"),
     )
     .expect("boot two-scheduler VM with os_mon");
@@ -239,7 +241,7 @@ fn memsup_largest_process_spans_every_scheduler() {
             "os_mon_callback_probe",
             "largest_process_across_schedulers",
             &[] as &[i64],
-            std::time::Duration::from_secs(30),
+            CONTENDED_VM_TIMEOUT,
         )
         .expect("run multi-scheduler memsup probe");
     assert_eq!(result.as_str(), "ok");

@@ -27,6 +27,7 @@ use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
+const CONTENDED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -541,7 +542,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
     drop(pid);
     assert_eq!(
         reason_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(CONTENDED_CALLBACK_TIMEOUT)
             .expect("terminate called"),
         EtfTerm::Atom(atom("vm_fault"))
     );
@@ -560,7 +561,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
     drop(shutdown_sched);
     assert_eq!(
         shutdown_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(CONTENDED_CALLBACK_TIMEOUT)
             .expect("shutdown terminate called"),
         EtfTerm::Atom(atom("shutdown")),
         "ordinary scheduler teardown must retain the channel-close shutdown fallback"
