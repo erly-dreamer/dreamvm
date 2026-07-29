@@ -266,22 +266,22 @@ fn non_tuple_reply_is_codec_error() {
 // (rpc.erl::execute_call/3 lines 306-323). A regression in is_badrpc or
 // in run_rpc reply routing would silently swallow the typed reason.
 // These tests construct the actual 2-tuple and route it through each
-// FileClient method to confirm FileError::BadRpc surfaces end-to-end.
+// FileClient method to confirm FileError::BadRpc is lifted end-to-end.
 // ---------------------------------------------------------------------------
 
 fn badrpc_reply(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
-/// `{badrpc, nodedown}` through `read_file` surfaces as `Codec(BadRpc)`.
+/// `{badrpc, nodedown}` through `read_file` surfaces as top-level `BadRpc`.
 /// The reason term (`nodedown` atom) is preserved in the BadRpc payload.
 #[test]
 fn read_file_badrpc_surfaces_typed_error() {
     let reply = badrpc_reply(atom_term("nodedown"));
     let mut live = build_live(vec![reply]);
     let err = live.read_file("/etc/hostname").unwrap_err();
-    let FileClientError::Codec(FileError::BadRpc { call, reason }) = err else {
-        panic!("expected Codec(BadRpc), got {err:?}");
+    let FileClientError::BadRpc { call, reason } = err else {
+        panic!("expected BadRpc, got {err:?}");
     };
     assert_eq!(call, "file:read_file/1");
     assert!(
@@ -290,14 +290,14 @@ fn read_file_badrpc_surfaces_typed_error() {
     );
 }
 
-/// `{badrpc, nodedown}` through `list_dir` surfaces as `Codec(BadRpc)`.
+/// `{badrpc, nodedown}` through `list_dir` surfaces as top-level `BadRpc`.
 #[test]
 fn list_dir_badrpc_surfaces_typed_error() {
     let reply = badrpc_reply(atom_term("nodedown"));
     let mut live = build_live(vec![reply]);
     let err = live.list_dir("/").unwrap_err();
-    let FileClientError::Codec(FileError::BadRpc { call, reason }) = err else {
-        panic!("expected Codec(BadRpc), got {err:?}");
+    let FileClientError::BadRpc { call, reason } = err else {
+        panic!("expected BadRpc, got {err:?}");
     };
     assert_eq!(call, "file:list_dir/1");
     assert!(
@@ -306,14 +306,15 @@ fn list_dir_badrpc_surfaces_typed_error() {
     );
 }
 
-/// `{badrpc, nodedown}` through `read_file_info` surfaces as `Codec(BadRpc)`.
+/// `{badrpc, nodedown}` through `read_file_info` surfaces as top-level
+/// `BadRpc`.
 #[test]
 fn read_file_info_badrpc_surfaces_typed_error() {
     let reply = badrpc_reply(atom_term("nodedown"));
     let mut live = build_live(vec![reply]);
     let err = live.read_file_info("/etc/hostname").unwrap_err();
-    let FileClientError::Codec(FileError::BadRpc { call, reason }) = err else {
-        panic!("expected Codec(BadRpc), got {err:?}");
+    let FileClientError::BadRpc { call, reason } = err else {
+        panic!("expected BadRpc, got {err:?}");
     };
     assert_eq!(call, "file:read_file_info/1");
     assert!(

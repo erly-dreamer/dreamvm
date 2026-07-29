@@ -25,9 +25,10 @@ this crate owns the connection-driving wrapper:
   `read_file_info`, `read_file_info_with_opts`. Each encodes its arguments
   via the sans-io sibling's encoder, drives the RPC round trip, and
   decodes the reply via the sibling's decoder.
-- `FileClientError` -- wraps `FileError` (the sans-io codec error) via
-  `#[from]` plus the live-only variants: `Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`, `ZeroCreation`.
+- `FileClientError` -- lifts `FileError::BadRpc` into a family-uniform
+  top-level `BadRpc` variant, wraps all other sans-io errors in `Codec`,
+  and adds the live-only variants: `Connect`, `Adapter`, `RpcTimeout`,
+  `NodeDown`, `ZeroCreation`.
 
 Per ADR 0017, the sans-io codec is `erly-file`. Tool builders that want
 only the encoders / decoders without the I/O stack compose against that
@@ -156,8 +157,9 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
   with `FileTimeFormat`; surfaces `Some(FileTime::Posix { seconds })` for
   defined posix times and `Some(FileTime::Calendar { .. })` for defined
   local/universal times.
-- [x] `FileClientError` variants cover all live-drive-loop failure modes
-  and wrap `FileError` via `#[from]`.
+- [x] `FileClientError` variants cover all live-drive-loop failure modes,
+  lift `FileError::BadRpc`, and explicitly map ordinary `FileError`
+  values to `Codec`.
 - [x] `tests/lifecycle.rs` -- sequential calls, drop-no-envelope,
   decode-error-recovery, send-failure, NodeDown-after-close,
   FileTooLarge cap, exact-fit cap OK, list_dir entry decoding.
@@ -216,7 +218,8 @@ OTP node: `read_file(/etc/hostname)`, `read_file(/nonexistent)`,
 `list_dir(/)`, `read_file_info(/etc/hostname)`. Verifies the complete
 encode -> dist -> OTP -> decode pipeline.
 
-**Inline error tests** (`src/error.rs`, 6 tests): per-`FileClientError`-
-variant `Display` and `From` impl coverage.
+**Inline error tests** (`src/error.rs`, 8 tests): per-`FileClientError`-
+variant `Display` coverage plus explicit `BadRpc` lifting and ordinary
+codec mapping.
 
 ## Open questions

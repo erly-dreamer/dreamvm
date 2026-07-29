@@ -2,11 +2,13 @@
 //!
 //! Wraps `erly_file::FileError` (the sans-io codec error) and adds the
 //! live-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
-//! `NodeDown`.
+//! `NodeDown`. `FileError::BadRpc` is lifted to a top-level `BadRpc`
+//! variant so capability clients expose a uniform remote-failure shape.
 
 use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
+use erly_etf::Term;
 use erly_file::FileError;
 
 // ---------------------------------------------------------------------------
@@ -27,10 +29,23 @@ pub enum FileClientError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
+    /// `erly_file::FileError::BadRpc`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
     /// Codec error from the sans-io decoder (unexpected reply shape,
     /// posix error, file-too-large, malformed file_info, etc.).
     #[error(transparent)]
-    Codec(#[from] FileError),
+    Codec(FileError),
 
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
@@ -71,6 +86,15 @@ impl erly_rpc_blocking::BlockingError for FileClientError {
     }
 }
 
+impl From<FileError> for FileClientError {
+    fn from(e: FileError) -> Self {
+        match e {
+            FileError::BadRpc { call, reason } => Self::BadRpc { call, reason },
+            other => Self::Codec(other),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -80,6 +104,7 @@ mod tests {
     use super::*;
     use erly_etf::TermDescription;
     use erly_file::PosixError;
+    use erly_otp_harness::mock::atom_term;
 
     #[test]
     fn rpc_timeout_displays_call_name() {
@@ -139,5 +164,40 @@ mod tests {
         let live_err: FileClientError = codec_err.into();
         let msg = live_err.to_string();
         assert!(msg.contains("file:list_dir/1"), "{msg}");
+    }
+
+    #[test]
+    fn from_file_error_lifts_bad_rpc() {
+        let codec_err = FileError::BadRpc {
+            call: "file:read_file/1",
+            reason: Box::new(atom_term("nodedown")),
+        };
+        let live_err: FileClientError = codec_err.into();
+        match live_err {
+            FileClientError::BadRpc { call, reason } => {
+                assert_eq!(call, "file:read_file/1");
+                assert_eq!(*reason, atom_term("nodedown"));
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_file_error_non_badrpc_goes_to_codec() {
+        let codec_err = FileError::Posix {
+            call: "file:list_dir/1",
+            reason: PosixError::Enoent,
+        };
+        let live_err: FileClientError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                FileClientError::Codec(FileError::Posix {
+                    call: "file:list_dir/1",
+                    reason: PosixError::Enoent,
+                })
+            ),
+            "expected Codec(Posix(Enoent)), got {live_err:?}"
+        );
     }
 }

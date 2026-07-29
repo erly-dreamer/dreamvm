@@ -196,7 +196,9 @@ where the decoder couldn't match an expected shape (`UnexpectedReply`,
 `WrongFieldType`, `UnexpectedErrorReason`); the remaining variants carry
 typed data (`PosixError`, `Term`, `usize`, `&[u8]`) appropriate to their
 case, or are tagged with the call name only.
-The live error type `FileClientError` wraps `FileError` via `#[from]`.
+The blocking client's `FileClientError` lifts `BadRpc` into its
+family-uniform top-level variant and wraps every other `FileError` in
+`Codec`.
 
 **`PosixError` enum**
 
