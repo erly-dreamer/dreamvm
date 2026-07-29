@@ -99,6 +99,10 @@ through a previously returned term.
 `{read_concurrency, true}` selects a 16-shard backend for both hash and ordered
 tables. Keyed operations route to one shard. Full-table operations visit all
 shards; ordered operations merge their views in BEAM key order.
+Ordered routing canonicalizes numeric aliases by mathematical value rather than
+by DREAM's immediate or boxed integer representation. Equal integer and float
+keys therefore share a shard at the tagged-integer and signed-64-bit boundaries
+as well as for ordinary small values.
 
 `write_concurrency` and `decentralized_counters` are parsed, retained, restored
 from snapshots, and reported by `ets:info`, but they do not currently select a

@@ -48,6 +48,7 @@ use std::sync::{Mutex, RwLock};
 use rustc_hash::FxHasher;
 
 use num_bigint::BigInt as NumBigInt;
+use num_traits::ToPrimitive;
 
 use dreamvm_term::{Arena, OffHeapTerm, Pid, ReprView, Term, VmIdentityDomain};
 #[cfg(test)]
@@ -791,20 +792,25 @@ fn route_hash(key: &Term) -> u64 {
             n.hash(&mut h);
         }
         ReprView::BigInt(n) => {
-            // Canonical with Int: under DREAM's eager-demote invariant a
-            // BigInt never holds an i64-range value, so this arm only fires for
-            // huge integers (no Int partner). It hashes consistently with the
-            // huge-integer-valued Float arm below.
-            0u8.hash(&mut h);
-            n.hash(&mut h);
+            // Values outside the tagged i61 immediate range are represented as
+            // BigInt even when they still fit in i64. Canonicalize by numeric
+            // range, not storage representation, so an equal integer-valued
+            // float takes the same route.
+            if let Some(n) = n.to_i64() {
+                (0u8, n).hash(&mut h);
+            } else {
+                (0u8, n).hash(&mut h);
+            }
         }
         ReprView::Float(f) => {
             if f.is_finite() && f.fract() == 0.0 {
                 // Integer-valued float: route with the equal Int / BigInt. The
                 // `f.fract() == 0.0` test also covers +0.0 / -0.0 (both route
                 // with Int(0)). Discriminant 0u8 matches the Int/BigInt arms.
+                // The signed lower bound is inclusive; positive 2^63 is the
+                // first integer outside i64 and therefore takes the BigInt arm.
                 let two_pow_63 = (1u64 << 63) as f64;
-                if f.abs() < two_pow_63 {
+                if f >= i64::MIN as f64 && f < two_pow_63 {
                     (0u8, f as i64).hash(&mut h);
                 } else {
                     // Huge integer-valued float: decompose to its exact BigInt
@@ -3114,15 +3120,9 @@ mod tests {
         Table::new(1, None, make_owner(), opts)
     }
 
-    /// Build a `set`/`bag`/`duplicate_bag` table with `read_concurrency: true`
-    /// -- exercising the `ShardedHash` backend (16 per-shard `RwLock<HashMap>`).
-    /// The functional-correctness tests below prove the sharded backend produces
-    /// results identical to the single-lock `Hash` backend for every op family.
+    /// Build a table with `read_concurrency: true`, selecting `ShardedHash` for
+    /// hash tables and `ShardedBTree` for `ordered_set`.
     fn make_table_rwc(ttype: TableType) -> Table {
-        assert!(
-            !ttype.is_ordered(),
-            "ordered_set stays on BTree (sharding not applied this increment)"
-        );
         let opts = TableOptions {
             table_type: ttype,
             read_concurrency: true,
@@ -3538,6 +3538,41 @@ mod tests {
         Term::float(n)
     }
 
+    fn ordered_numeric_alias_boundary_cases() -> Vec<(&'static str, Term, Term)> {
+        // Pinned OTP 29.0.1 keeps one row and returns the same replacement
+        // through either representation for each boundary below. Its ordered
+        // table compares keys through erl_db_tree.c::cmp_key_eq and CMP(...).
+        let two_pow_63 = NumBigInt::from(1u8) << 63;
+        vec![
+            ("immediate", Term::int(1), Term::float(1.0)),
+            (
+                "boxed i64 lower bound",
+                Term::int(i64::MIN),
+                Term::float(i64::MIN as f64),
+            ),
+            (
+                "boxed negative i64",
+                Term::int(-(1i64 << 62)),
+                Term::float(-(1i64 << 62) as f64),
+            ),
+            (
+                "boxed positive i64",
+                Term::int(1i64 << 60),
+                Term::float((1i64 << 60) as f64),
+            ),
+            (
+                "largest exactly representable i64 below 2^63",
+                Term::int(i64::MAX - 1023),
+                Term::float((i64::MAX - 1023) as f64),
+            ),
+            (
+                "first integer above i64",
+                Term::bigint(two_pow_63),
+                Term::float((1u64 << 63) as f64),
+            ),
+        ]
+    }
+
     // ordered_set key identity uses ETS term comparison (`==`), so a float and
     // an integer that are numerically equal alias to the SAME key, exactly as
     // OTP's AVL tree does (`erl_db_tree.c::cmp_key_eq`: `CMP(key, obj_key) == 0`).
@@ -3558,6 +3593,66 @@ mod tests {
         assert!(t.member(&key(1)));
         // The stored key representation follows the most recent insert.
         assert_eq!(t.first().unwrap(), float_key(1.0));
+    }
+
+    #[test]
+    fn ordered_set_route_hash_matches_numeric_aliases_at_integer_boundaries() {
+        let shards = BTreeShards::new();
+
+        for (label, integer, float) in ordered_numeric_alias_boundary_cases() {
+            assert!(
+                integer.cmp_equiv_eq(&float),
+                "{label}: test inputs must be equal ETS ordered_set keys"
+            );
+            assert_eq!(
+                route_hash(&integer),
+                route_hash(&float),
+                "{label}: equal ordered_set keys must have the same route hash"
+            );
+            assert_eq!(
+                shards.idx(&integer),
+                shards.idx(&float),
+                "{label}: equal ordered_set keys must route to the same shard"
+            );
+        }
+    }
+
+    #[test]
+    fn sharded_ordered_set_aliases_numeric_keys_at_integer_boundaries() {
+        let table = make_table_rwc(TableType::OrderedSet);
+        let cases = ordered_numeric_alias_boundary_cases();
+
+        for (index, (label, integer, float)) in cases.iter().enumerate() {
+            assert_eq!(
+                table
+                    .insert_one(keyed_obj(integer.clone(), index as i64))
+                    .unwrap(),
+                1,
+                "{label}: first representation must add one row"
+            );
+            let replacement = keyed_obj(float.clone(), index as i64 + 100);
+            assert_eq!(
+                table.insert_one(replacement.clone()).unwrap(),
+                0,
+                "{label}: equal float representation must replace the row"
+            );
+            assert_eq!(
+                table.lookup(integer),
+                vec![replacement.clone()],
+                "{label}: integer lookup must find the replacement"
+            );
+            assert_eq!(
+                table.lookup(float),
+                vec![replacement],
+                "{label}: float lookup must find the replacement"
+            );
+        }
+
+        assert_eq!(
+            table.item_count(),
+            cases.len() as u64,
+            "each numeric alias pair must occupy exactly one row"
+        );
     }
 
     // Distinct numeric keys (int and float) must still interleave by numeric
