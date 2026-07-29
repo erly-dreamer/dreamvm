@@ -1,10 +1,10 @@
-//! The `dreamvm crashdump <file>` subcommand: read a DREAM CBOR crashdump and
-//! print it as pretty JSON for operator consumption.
+//! The `dreamvm crashdump <file>` subcommand: read a DREAM CBOR crashdump or
+//! OTP `erl_crash.dump` text file and print it as pretty JSON for operators.
 //!
-//! The CBOR model, writer, reader, and JSON render all live in
-//! `dreamvm-logging`, so fault-time writers and this reader share the same
-//! schema and version checks. [`run`] keeps diagnostics on stderr and writes
-//! only the rendered dump to stdout.
+//! The CBOR model, writer, reader, and JSON render live in `dreamvm-logging`.
+//! OTP text parsing uses `erly-crashdump` directly so each format retains its
+//! native typed projection. [`run`] keeps diagnostics on stderr and writes only
+//! the rendered dump to stdout.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -21,12 +21,12 @@ const EXIT_BAD_DUMP: u8 = 3;
 /// Arguments for `dreamvm crashdump`.
 #[derive(clap::Args)]
 pub struct CrashdumpArgs {
-    /// Path to a DREAM CBOR crashdump file.
+    /// Path to a DREAM CBOR or OTP text crashdump file.
     pub file: std::path::PathBuf,
 }
 
-/// Read the crashdump at `path`, validate its magic + schema version, and print
-/// it as pretty JSON on stdout. Diagnostics go to stderr.
+/// Read the crashdump at `path`, validate its format, and print it as pretty
+/// JSON on stdout. Diagnostics go to stderr.
 pub fn run(path: &Path) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -35,6 +35,22 @@ pub fn run(path: &Path) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+
+    if erly_crashdump::probe(&bytes) {
+        return match render_otp_text_dump(&bytes) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::from(EXIT_SUCCESS)
+            }
+            Err(error) => {
+                eprintln!(
+                    "error: {} is not a usable OTP crashdump: {error}",
+                    path.display()
+                );
+                ExitCode::from(EXIT_BAD_DUMP)
+            }
+        };
+    }
 
     match read_crashdump(bytes.as_slice()) {
         Ok(dump) => {
@@ -52,5 +68,48 @@ pub fn run(path: &Path) -> ExitCode {
             eprintln!("error: {} could not be decoded: {e}", path.display());
             ExitCode::from(EXIT_BAD_DUMP)
         }
+    }
+}
+
+fn render_otp_text_dump(bytes: &[u8]) -> Result<String, String> {
+    let dump = erly_crashdump::from_bytes(bytes).map_err(|error| error.to_string())?;
+    serde_json::to_string_pretty(&dump).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OTP_TEXT_DUMP: &[u8] = b"=erl_crash_dump:0.5\n\
+Mon Jan  1 00:00:00 2025\n\
+Slogan: test crash\n\
+System version: Erlang/OTP 29 [erts-16.0]\n\
+Taints: \n\
+Atoms: 5\n\
+Calling Thread: scheduler:1\n\
+=no_distribution\n\
+=memory\n\
+total: 100000\n\
+processes: 20000\n\
+system: 80000\n\
+atom: 1000\n\
+binary: 500\n\
+code: 5000\n\
+ets: 2000\n\
+=atoms\n\
+nonode@nohost\n\
+erlang\n\
+init\n\
+test\n\
+crash\n\
+=end\n";
+
+    #[test]
+    fn otp_text_dump_renders_as_json() {
+        let rendered = render_otp_text_dump(OTP_TEXT_DUMP).expect("valid OTP crashdump");
+        let json: serde_json::Value = serde_json::from_str(&rendered).expect("JSON output");
+        assert_eq!(json["header"]["slogan"], "test crash");
+        assert_eq!(json["header"]["atom_count"], 5);
+        assert_eq!(json["atoms"]["atoms"][1], "erlang");
     }
 }

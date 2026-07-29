@@ -56,7 +56,7 @@ census row and canonical ETF sample as described in the
 | `inspect native-costs` | Report the native cost declarations linked into this exact executable without invoking their bodies. |
 | `daemon` | Start a long-lived VM, optionally as a distributed node, and own its process lifecycle. |
 | `erl` | Start the daemon path with the interactive Erlang shell enabled. |
-| `crashdump` | Decode a DREAM CBOR crashdump and print JSON. |
+| `crashdump` | Decode a DREAM CBOR or OTP text crashdump and print JSON. |
 | `cluster ping`, `nodes`, `status`, `app-status`, `global-converge`, `rpc` | Probe live nodes through real Erlang distribution connections. |
 | `doctor` | Check the selected runtime payload, build provenance, and local node prerequisites. |
 | `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Run the corresponding Erlang modules on DREAM. |
