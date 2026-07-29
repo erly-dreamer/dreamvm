@@ -93,7 +93,11 @@ update model.
 `pbkdf2_hmac/5` accepts the narrower SHA-1/SHA-2 digest set OTP marks eligible.
 Its password and salt arguments are binaries, not arbitrary iodata. Public API
 atoms also follow OTP exactly: SHA-1 is named `sha`; the atom `sha1` is not a
-public alias.
+public alias. OTP runs requests through 100 iterations and 64 output bytes
+directly, then moves larger work to a dirty CPU scheduler. DREAM uses the same
+threshold with its bounded blocking-trap pool. The worker fills one output
+allocation through RustCrypto's PBKDF2 implementation, and the resumed process
+constructs the BEAM binary; no digest-sized heap allocation occurs per round.
 
 `hash_equals/2` requires equal-length binaries and compares the full payload
 without an early content-dependent exit. A length mismatch is `badarg`, not
@@ -216,12 +220,13 @@ wrappers catch one shape and let another escape.
 
 ## Safety and runtime behavior
 
-Most crypto work is synchronous CPU work. CA-store loading and cached
-certificate reconstruction use the shared blocking-trap seam because
-filesystem access and deep decoding are unbounded at the BIF boundary. The
-crate does not own an async runtime. Expensive key generation and large KDF
-workloads must be charged honestly enough that a BEAM process cannot monopolize
-a scheduler unnoticed.
+Most bounded crypto work is synchronous CPU work. PBKDF2 requests above OTP's
+direct-call threshold, CA-store loading, and cached certificate reconstruction
+use the shared blocking-trap seam because their CPU, filesystem, or deep
+decoding work is unbounded at the BIF boundary. The crate does not own an async
+runtime. Expensive key generation and other large cryptographic workloads must
+be charged honestly enough that a BEAM process cannot monopolize a scheduler
+unnoticed.
 
 The crate forbids unsafe Rust. The optional OpenSSL crate contains its FFI
 behind its safe public API. Secret-bearing resources should avoid accidental
@@ -234,8 +239,9 @@ requires reviewing zeroization behavior.
   remains unsupported, matching the pinned OTP build.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
-  bytes, PBKDF2 iterations, or key-generation work. The crypto performance and
-  accounting sweep remains open.
+  bytes or key-generation work. PBKDF2 now follows OTP's direct/dirty
+  scheduling threshold; the wider crypto performance and accounting sweep
+  remains open.
 
 These are compatibility and ownership gaps, not permanent scope exclusions.
 The [backlog](../process/backlog.md) is authoritative for their repair.

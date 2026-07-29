@@ -784,6 +784,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
+ "pbkdf2",
  "pkcs8 0.10.2",
  "poly1305 0.9.1",
  "rand 0.8.7",

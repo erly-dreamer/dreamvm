@@ -19,7 +19,10 @@
 //! Additionally, the Erlang wrapper (`crypto:pbkdf2_hmac/5`) passes `Pass` and
 //! `Salt` STRAIGHT to the NIF with no `iolist_to_binary`, so a non-`binary()`
 //! Pass/Salt (charlist or iolist) raises `error:badarg` ("Not binary"). Only an
-//! actual binary is accepted (empty binary is fine).
+//! actual binary is accepted (empty binary is fine). The native entry first
+//! validates `Iter` and `KeyLen`, then the worker validates digest, password,
+//! and salt. OTP keeps requests through `100` iterations and `64` output bytes
+//! direct and schedules larger requests as dirty CPU work.
 //!
 //! DREAM uses the bare `badarg` / `notsup` atom rather than OTP's 3-tuple
 //! `{badarg, {File, Line}, Msg}` (the documented crate-wide convention; pure
@@ -50,7 +53,7 @@ fn call(table: &BifTable, args: &[Term]) -> Result<Term, Exception> {
         .expect("crypto:pbkdf2_hmac/5 must be registered");
     table.dispatch(bif_ref, args).map(|br| match br {
         NativeOutcome::Return(t) => t,
-        _ => unreachable!("crypto:pbkdf2_hmac/5 is synchronous, non-HO"),
+        _ => unreachable!("off-slot PBKDF2 dispatch must complete synchronously"),
     })
 }
 
@@ -342,5 +345,45 @@ fn pbkdf2_bad_iter_and_keylen_raise_badarg() {
     assert!(
         pbkdf2(&table, "sha256", b"p", b"s", 1, -1).is_err(),
         "keylen=-1"
+    );
+}
+
+/// OTP accepts an unsigned 64-bit iteration term at the NIF boundary, but its
+/// OpenSSL backend cannot execute `2^32` rounds and raises its ordinary
+/// low-level `error` result. DREAM preserves that distinction instead of
+/// narrowing the input to a misleading `badarg`.
+#[test]
+fn pbkdf2_iteration_above_backend_range_raises_error_like_otp() {
+    let table = BifTable::new();
+    let huge = Term::bigint(num_bigint::BigInt::from(1_u64 << 32));
+    let err = call(
+        &table,
+        &[atom("sha256"), bin(b"p"), bin(b"s"), huge, Term::int(1)],
+    )
+    .expect_err("the backend cannot represent 2^32 iterations");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert!(
+        matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+        "OTP's low-level failure maps to DREAM's bare error reason, got {:?}",
+        err.value
+    );
+}
+
+/// The pinned OTP/OpenSSL implementation validates a `uint64`, then narrows it
+/// to C `int`. On Linux `2^32 + 1` therefore executes one round. This is an
+/// awkward edge, but it is observable BEAM behavior and avoids silently
+/// changing the accepted integer domain.
+#[test]
+fn pbkdf2_uint64_iteration_preserves_otp_backend_narrowing() {
+    let table = BifTable::new();
+    let wrapped = Term::bigint(num_bigint::BigInt::from((1_u64 << 32) + 1));
+    let got = call(
+        &table,
+        &[atom("sha"), bin(b"p"), bin(b"s"), wrapped, Term::int(1)],
+    )
+    .expect("OTP narrows 2^32+1 to one iteration");
+    assert!(
+        matches!(got.view(), ReprView::Binary(bytes) if bytes == [0x84]),
+        "OTP 29.0.1 returns <<132>>, got {got:?}"
     );
 }

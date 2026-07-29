@@ -28,6 +28,12 @@
 //!
 //! Truncated to `Length` bytes.
 //!
+//! OTP keeps only small requests (`Iterations =< 100` and `Length =< 64`) on
+//! the ordinary scheduler. Larger requests run as dirty CPU work. DREAM uses
+//! the same threshold: larger derivations park the BEAM process and run on the
+//! VM's bounded blocking-worker pool. The worker returns plain bytes and the
+//! resumed process constructs the binary term.
+//!
 //! ## Digest eligibility (OTP-29 contract)
 //!
 //! OTP's `pbkdf2_hmac` NIF gates the digest on the `PBKDF2_ELIGIBLE_DIGEST`
@@ -52,16 +58,27 @@
 //!
 //! - `error:badarg` for a non-eligible or unknown `HashAlgo` (including `sha1`),
 //!   a non-`binary()` `Password` or `Salt`, non-positive `Iterations`, or
-//!   zero/negative `Length`. OTP uses `error:badarg` throughout; there is
-//!   no `notsup` path in `pbkdf2_hmac`.
+//!   zero/negative `Length`. There is no `notsup` path in `pbkdf2_hmac`.
+//! - `error:error` when a positive `uint64` cannot be executed by OpenSSL's
+//!   narrower iteration parameter or the output binary cannot be allocated.
+//!
+//! OTP validates `Iterations` and `Length` before the digest, password, and
+//! salt. DREAM preserves that order. Its RustCrypto backend fills one output
+//! allocation in place; it does not allocate a digest-sized `Vec` per round.
 
-use hmac::{Hmac, Mac as HmacTrait};
+use num_traits::ToPrimitive;
+use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::CancelToken;
 use dreamvm_term::{ReprView, Term};
 
 use crate::hash::atom_badarg;
+
+/// OTP's direct-call ceiling from `lib/crypto/c_src/pbkdf2_hmac.c`.
+const DIRECT_ITERATIONS_MAX: u64 = 100;
+const DIRECT_KEY_LENGTH_MAX: u64 = 64;
 
 /// `crypto:pbkdf2_hmac(HashAlgo, Password, Salt, Iterations, Length) -> binary()`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "pbkdf2_hmac", arity = 5, cost = 100)]
@@ -71,44 +88,62 @@ pub fn bif_pbkdf2_hmac_5(
     salt: Term,
     iterations: Term,
     length: Term,
-) -> Result<Term, Exception> {
-    // OTP validates the digest FIRST (ahead of Pass/Salt), then requires
-    // actual binaries for Pass and Salt. Mirror that order so the error a
-    // caller sees matches OTP for a multiply-bad call.
-    let algo = match hash_algo.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+) -> Result<NativeOutcome, Exception> {
+    // `pbkdf2_hmac_nif/5` validates these two scalar arguments before it
+    // chooses the direct or dirty-CPU path. OTP's native body then validates
+    // digest, password, and salt in that order; DREAM preserves the observable
+    // order before scheduling so invalid calls never consume worker capacity.
+    let iter_count = positive_u64(&iterations).ok_or_else(badarg)?;
+    let out_len = positive_u64(&length).ok_or_else(badarg)?;
+    let digest = match hash_algo.view() {
+        ReprView::Atom(a) => Digest::public(a.atom().as_str()).ok_or_else(badarg)?,
+        _ => return Err(badarg()),
     };
-    if !is_eligible_digest(&algo) {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-
     let pw = binary_bytes(&password)?;
     let salt_bytes = binary_bytes(&salt)?;
-    let iter_count: u32 = match iterations.view() {
-        ReprView::Int(n) if n > 0 && n <= u32::MAX as i64 => n as u32,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-    let out_len: usize = match length.view() {
-        ReprView::Int(n) if n > 0 => n as usize,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
+    // The worker needs owned bytes after this call frame returns. Passwords and
+    // salts are ordinarily small; preserving the existing one-time copies is
+    // proportionate here. The unbounded cost fixed below is the iteration loop,
+    // not an elaborate cross-thread transport for two binary arguments.
 
-    let dk = pbkdf2_hmac(&algo, &pw, &salt_bytes, iter_count, out_len)?;
-    Ok(Term::binary(dk))
+    let work = move |cancel| derive_key(digest, &pw, &salt_bytes, iter_count, out_len, &cancel);
+    if !needs_blocking_worker(iter_count, out_len) {
+        return finish_work(work(CancelToken::never())).map(NativeOutcome::Return);
+    }
+
+    dreamvm_resources::native_trap::trap_blocking_with(work, finish_work, rust_panic_dead)
 }
 
-/// OTP-29's `PBKDF2_ELIGIBLE_DIGEST` set: the SHA-1 + SHA-2 family only.
-///
-/// The canonical SHA-1 atom is `sha`; the `sha1` alias is NOT accepted by
-/// `pbkdf2_hmac` (OTP's C digest decoder only registers `sha`). Every other
-/// digest raises `error:badarg` "Not eligible digest type".
-/// Source: `lib/crypto/c_src/digest.c` (the `PBKDF2_ELIGIBLE_DIGEST` rows).
-fn is_eligible_digest(algo: &str) -> bool {
-    matches!(
-        algo,
-        "sha" | "sha224" | "sha256" | "sha384" | "sha512" | "sha512_224" | "sha512_256"
-    )
+fn needs_blocking_worker(iterations: u64, out_len: u64) -> bool {
+    iterations > DIRECT_ITERATIONS_MAX || out_len > DIRECT_KEY_LENGTH_MAX
+}
+
+fn badarg() -> Exception {
+    Exception::error(Term::atom(atom_badarg().clone()))
+}
+
+fn error_atom_exception() -> Exception {
+    let atom = erly_symbols::Atom::from_utf8(b"error").expect("static atom");
+    Exception::error(Term::atom(atom))
+}
+
+fn rust_panic_exception() -> Exception {
+    let atom = erly_symbols::Atom::from_utf8(b"rust_panic").expect("static atom");
+    Exception::error(Term::atom(atom))
+}
+
+fn rust_panic_dead() -> Result<Term, Exception> {
+    Err(rust_panic_exception())
+}
+
+/// Decode the positive unsigned integer contract enforced by
+/// `enif_get_uint64`.
+fn positive_u64(term: &Term) -> Option<u64> {
+    match term.view() {
+        ReprView::Int(value) if value > 0 => Some(value as u64),
+        ReprView::BigInt(value) => value.to_u64().filter(|value| *value > 0),
+        _ => None,
+    }
 }
 
 /// Extract the bytes of an actual `binary()` term, raising `badarg` otherwise.
@@ -119,19 +154,134 @@ fn is_eligible_digest(algo: &str) -> bool {
 fn binary_bytes(term: &Term) -> Result<Vec<u8>, Exception> {
     match term.view() {
         ReprView::Binary(v) => Ok(v.to_vec()),
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => Err(badarg()),
     }
 }
 
-/// Per-algorithm HMAC helper: builds the PRF closure used by [`pbkdf2_generic`].
+/// The SHA-1 + SHA-2 digests OTP marks as PBKDF2-eligible.
+#[derive(Clone, Copy, Debug)]
+enum Digest {
+    Sha1,
+    Sha224,
+    Sha256,
+    Sha384,
+    Sha512,
+    Sha512_224,
+    Sha512_256,
+}
+
+impl Digest {
+    /// Parse the public OTP digest atom. `sha1` is deliberately not an alias.
+    fn public(name: &str) -> Option<Self> {
+        match name {
+            "sha" => Some(Self::Sha1),
+            "sha224" => Some(Self::Sha224),
+            "sha256" => Some(Self::Sha256),
+            "sha384" => Some(Self::Sha384),
+            "sha512" => Some(Self::Sha512),
+            "sha512_224" => Some(Self::Sha512_224),
+            "sha512_256" => Some(Self::Sha512_256),
+            _ => None,
+        }
+    }
+
+    /// Parse the internal PBES2 spelling, where `sha1` names the default PRF.
+    fn internal(name: &str) -> Option<Self> {
+        if name == "sha1" {
+            Some(Self::Sha1)
+        } else {
+            Self::public(name)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkError {
+    /// OpenSSL reports a low-level failure when its signed iteration parameter
+    /// cannot represent the validated `uint64`.
+    LowLevel,
+    /// The requested output binary cannot be allocated on this host.
+    Allocation,
+    /// The parked caller disappeared before or during the uninterruptible
+    /// cryptographic primitive.
+    Cancelled,
+}
+
+type WorkResult = Result<Vec<u8>, WorkError>;
+
+fn finish_work(result: WorkResult) -> Result<Term, Exception> {
+    result.map(Term::binary).map_err(work_error_exception)
+}
+
+fn work_error_exception(error: WorkError) -> Exception {
+    match error {
+        WorkError::LowLevel | WorkError::Allocation => error_atom_exception(),
+        WorkError::Cancelled => rust_panic_exception(),
+    }
+}
+
+/// Fill the derived key in one allocation.
+///
+/// RustCrypto's implementation keeps each HMAC digest in fixed-size generic
+/// arrays, eliminating the former per-round `Vec` allocation. The primitive
+/// itself is not interruptible, so cancellation is checked immediately before
+/// and after it, matching the crate's other wrapped cryptographic library
+/// calls.
+fn derive_key(
+    digest: Digest,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u64,
+    out_len: u64,
+    cancel: &CancelToken,
+) -> WorkResult {
+    if cancel.is_cancelled() {
+        return Err(WorkError::Cancelled);
+    }
+
+    // OTP validates an ErlNifUInt64, then passes it to OpenSSL's signed C
+    // `int` parameter. Preserve the pinned Linux build's low-32-bit narrowing:
+    // a non-positive narrowed value is a low-level failure, while (for example)
+    // 2^32+1 executes one round.
+    let rounds = iterations as u32 as i32;
+    if rounds <= 0 {
+        return Err(WorkError::LowLevel);
+    }
+    let rounds = rounds as u32;
+    let out_len = usize::try_from(out_len).map_err(|_| WorkError::Allocation)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(out_len)
+        .map_err(|_| WorkError::Allocation)?;
+    output.resize(out_len, 0);
+
+    match digest {
+        Digest::Sha1 => pbkdf2::pbkdf2_hmac::<Sha1>(password, salt, rounds, &mut output),
+        Digest::Sha224 => pbkdf2::pbkdf2_hmac::<Sha224>(password, salt, rounds, &mut output),
+        Digest::Sha256 => pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, rounds, &mut output),
+        Digest::Sha384 => pbkdf2::pbkdf2_hmac::<Sha384>(password, salt, rounds, &mut output),
+        Digest::Sha512 => pbkdf2::pbkdf2_hmac::<Sha512>(password, salt, rounds, &mut output),
+        Digest::Sha512_224 => {
+            pbkdf2::pbkdf2_hmac::<Sha512_224>(password, salt, rounds, &mut output)
+        }
+        Digest::Sha512_256 => {
+            pbkdf2::pbkdf2_hmac::<Sha512_256>(password, salt, rounds, &mut output)
+        }
+    }
+
+    if cancel.is_cancelled() {
+        Err(WorkError::Cancelled)
+    } else {
+        Ok(output)
+    }
+}
+
+/// Per-algorithm PBKDF2 helper used by the public BIF and PBES2.
 ///
 /// Only the SHA-1 + SHA-2 family is wired -- the exact set OTP's
-/// `pbkdf2_hmac` NIF accepts ([`is_eligible_digest`]). SHA-1 routes through
-/// ring like `mac.rs` does, since ring's SHA-1 does not implement the
-/// RustCrypto digest trait. The `sha1` alias is accepted *here* because the
+/// `pbkdf2_hmac` NIF accepts. The `sha1` alias is accepted *here* because the
 /// internal PBES2 caller (`pki.rs`) uses it as the RFC-8018 default PRF; the
-/// public `crypto:pbkdf2_hmac/5` BIF body rejects `sha1` before reaching this
-/// helper, matching OTP (see [`is_eligible_digest`]).
+/// public BIF parser rejects that alias.
 pub(crate) fn pbkdf2_hmac(
     algo: &str,
     pw: &[u8],
@@ -139,90 +289,41 @@ pub(crate) fn pbkdf2_hmac(
     iter: u32,
     out_len: usize,
 ) -> Result<Vec<u8>, Exception> {
-    macro_rules! pbkdf2_with {
-        ($prf:expr) => {
-            Ok(pbkdf2_generic(out_len, $prf, pw, salt, iter))
-        };
-    }
-    match algo {
-        "sha" | "sha1" => pbkdf2_with!(|key, msg| {
-            let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-            ring::hmac::sign(&k, msg).as_ref().to_vec()
-        }),
-        "sha224" => pbkdf2_with!(|key, msg| {
-            let mut mac =
-                <Hmac<Sha224> as HmacTrait>::new_from_slice(key).expect("HMAC any key length");
-            mac.update(msg);
-            mac.finalize().into_bytes().to_vec()
-        }),
-        "sha256" => pbkdf2_with!(|key, msg| {
-            let mut mac =
-                <Hmac<Sha256> as HmacTrait>::new_from_slice(key).expect("HMAC any key length");
-            mac.update(msg);
-            mac.finalize().into_bytes().to_vec()
-        }),
-        "sha384" => pbkdf2_with!(|key, msg| {
-            let mut mac =
-                <Hmac<Sha384> as HmacTrait>::new_from_slice(key).expect("HMAC any key length");
-            mac.update(msg);
-            mac.finalize().into_bytes().to_vec()
-        }),
-        "sha512" => pbkdf2_with!(|key, msg| {
-            let mut mac =
-                <Hmac<Sha512> as HmacTrait>::new_from_slice(key).expect("HMAC any key length");
-            mac.update(msg);
-            mac.finalize().into_bytes().to_vec()
-        }),
-        "sha512_224" => pbkdf2_with!(|key, msg| {
-            let mut mac =
-                <Hmac<Sha512_224> as HmacTrait>::new_from_slice(key).expect("HMAC any key length");
-            mac.update(msg);
-            mac.finalize().into_bytes().to_vec()
-        }),
-        "sha512_256" => pbkdf2_with!(|key, msg| {
-            let mut mac =
-                <Hmac<Sha512_256> as HmacTrait>::new_from_slice(key).expect("HMAC any key length");
-            mac.update(msg);
-            mac.finalize().into_bytes().to_vec()
-        }),
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    }
-}
-
-/// PBKDF2 main loop, parameterised over the PRF.
-fn pbkdf2_generic<F>(out_len: usize, prf: F, password: &[u8], salt: &[u8], iter: u32) -> Vec<u8>
-where
-    F: Fn(&[u8], &[u8]) -> Vec<u8>,
-{
-    let mut output = Vec::with_capacity(out_len);
-    let mut block_index: u32 = 1;
-    while output.len() < out_len {
-        // U_1 = HMAC(P, S || INT(i))
-        let mut msg = Vec::with_capacity(salt.len() + 4);
-        msg.extend_from_slice(salt);
-        msg.extend_from_slice(&block_index.to_be_bytes());
-        let u1 = prf(password, &msg);
-
-        // F = U_1 XOR U_2 XOR ... XOR U_c
-        let mut t = u1.clone();
-        let mut u_prev = u1;
-        for _ in 1..iter {
-            let u_next = prf(password, &u_prev);
-            for (a, b) in t.iter_mut().zip(u_next.iter()) {
-                *a ^= *b;
-            }
-            u_prev = u_next;
-        }
-        output.extend_from_slice(&t);
-        block_index += 1;
-    }
-    output.truncate(out_len);
-    output
+    let digest = Digest::internal(algo).ok_or_else(badarg)?;
+    derive_key(
+        digest,
+        pw,
+        salt,
+        u64::from(iter),
+        out_len as u64,
+        &CancelToken::never(),
+    )
+    .map_err(work_error_exception)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use dreamvm_resources::{async_bif, blocking_pool};
+
     use super::*;
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    fn public_call(iterations: i64, length: i64) -> Result<NativeOutcome, Exception> {
+        bif_pbkdf2_hmac_5_inner(
+            Term::atom(erly_symbols::Atom::from_utf8(b"sha256").unwrap()),
+            Term::binary(b"password".to_vec()),
+            Term::binary(b"salt".to_vec()),
+            Term::int(iterations),
+            Term::int(length),
+        )
+    }
 
     /// RFC 6070 test vector 1 for PBKDF2-HMAC-SHA1.
     #[test]
@@ -255,6 +356,56 @@ mod tests {
         let expected_hex = "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783";
         let actual_hex: String = dk.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(actual_hex, expected_hex);
+    }
+
+    /// Match OTP's `pbkdf2_hmac.c` direct/dirty threshold and prove that the
+    /// dirty arm returns before doing the derivation on a scheduler thread.
+    #[test]
+    fn attributed_large_request_traps_and_small_request_stays_direct() {
+        assert!(!needs_blocking_worker(100, 64));
+        assert!(needs_blocking_worker(101, 64));
+        assert!(needs_blocking_worker(100, 65));
+
+        let accounting = std::sync::Arc::new(
+            blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+
+        let small = public_call(100, 64).expect("small PBKDF2 request");
+        assert!(
+            matches!(small, NativeOutcome::Return(_)),
+            "OTP keeps iter<=100 and keylen<=64 on the ordinary scheduler"
+        );
+
+        let large = public_call(101, 32).expect("large PBKDF2 admission");
+        async_bif::clear_current_pid();
+        blocking_pool::clear_current();
+
+        let NativeOutcome::Trap(mut trap) = large else {
+            panic!("scheduler-attributed PBKDF2 above OTP's threshold must trap");
+        };
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            match trap.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.expect("PBKDF2 completion"),
+                Poll::Pending if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Poll::Pending => panic!("PBKDF2 trap did not complete"),
+            }
+        };
+        assert!(
+            matches!(result.view(), ReprView::Binary(bytes) if bytes.len() == 32),
+            "resumed call must build the requested binary"
+        );
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "blocking-pool accounting must drain after completion"
+        );
     }
 
     #[test]

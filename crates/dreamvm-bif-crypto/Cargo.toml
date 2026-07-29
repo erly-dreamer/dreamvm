@@ -38,6 +38,7 @@ ripemd = { workspace = true }
 sm3 = { workspace = true }
 hmac = { workspace = true }
 digest = { workspace = true }
+pbkdf2 = { workspace = true }
 # v0.6 crypto sweep additions.
 blake2 = { workspace = true }
 aes-gcm = { workspace = true }

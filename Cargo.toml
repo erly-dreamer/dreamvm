@@ -324,6 +324,10 @@ ripemd = "0.1"
 sm3 = "0.4"
 hmac = "0.12"
 digest = "0.10"
+# PBKDF2's allocation-free inner loop. Already present transitively through
+# `scrypt`; promoted so `dreamvm-bif-crypto` can use the audited RustCrypto
+# implementation directly instead of allocating one digest Vec per round.
+pbkdf2 = "0.12"
 # v0.6 crypto sweep: blake2, aes-gcm, chacha20poly1305, poly1305, aes (CTR mode),
 # num-bigint bignum (already present), rsa (RSA), p256/p384 (ECDSA), crc32fast,
 # adler (adler32), cmac (AES-CMAC).

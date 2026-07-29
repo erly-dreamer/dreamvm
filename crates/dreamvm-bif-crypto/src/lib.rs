@@ -54,10 +54,13 @@
 //!
 //! ## Runtime stance and features
 //!
-//! Most work here is synchronous CPU computation charged through reduction
-//! costs. CA-store loading and deep certificate decoding use the shared
-//! blocking-trap seam, because filesystem access and ASN.1 decoding are
-//! unbounded at the BIF boundary; the crate owns no async runtime of its own.
+//! Most bounded work here is synchronous CPU computation charged through
+//! reduction costs. PBKDF2 follows OTP's own scheduling threshold: requests
+//! above 100 iterations or 64 output bytes use the shared bounded blocking-trap
+//! seam and build the result binary after resume. CA-store loading and deep
+//! certificate decoding use the same seam because filesystem access and ASN.1
+//! decoding are unbounded at the BIF boundary; the crate owns no async runtime
+//! of its own.
 //!
 //! The crate forbids unsafe Rust. The default build links no C and needs no C
 //! toolchain: every algorithm it advertises is backed by `ring` or a

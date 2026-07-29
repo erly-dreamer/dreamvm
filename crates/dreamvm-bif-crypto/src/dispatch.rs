@@ -89,10 +89,9 @@ const CRYPTO_RAND_COST: u32 = 15;
 /// Baseline cost for `supports/0` and `supports/1`. Discovery; cheap.
 const CRYPTO_SUPPORTS_COST: u32 = 3;
 
-/// Baseline cost for `pbkdf2_hmac/5`. The loop is `iterations` HMAC
-/// invocations per output block; charging a flat cost since the per-call
-/// overhead dwarfs the loop body for typical key sizes (Phoenix.Token
-/// uses 1000 iter / 32-byte key).
+/// Admission cost for `pbkdf2_hmac/5`. OTP-sized small requests run directly;
+/// requests above 100 iterations or 64 output bytes park on the bounded
+/// blocking-worker pool, so their CPU time no longer monopolizes a scheduler.
 const CRYPTO_PBKDF2_HMAC_COST: u32 = 100;
 
 /// Baseline cost for `crypto_init/{3,4}` (state allocation + key schedule).
