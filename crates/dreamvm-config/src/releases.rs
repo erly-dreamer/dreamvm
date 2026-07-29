@@ -504,7 +504,17 @@ fn string_to_charlist(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
     }
-    let elems: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
+    let elems = s
+        .chars()
+        .map(|character| {
+            let codepoint = character as u32;
+            if codepoint <= u8::MAX.into() {
+                Term::SmallInteger(codepoint as u8)
+            } else {
+                Term::Integer(codepoint as i32)
+            }
+        })
+        .collect();
     Term::List {
         elements: elems,
         tail: Box::new(Term::Nil),
@@ -590,6 +600,32 @@ permanent}].\n";
         Releases::write(dir.path(), &entries).expect("write should succeed");
         let got = Releases::read(dir.path()).expect("read should succeed");
         assert_eq!(got, entries, "round-trip must preserve all fields exactly");
+    }
+
+    #[test]
+    fn round_trip_preserves_non_latin1_release_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let releases_dir = dir.path().join("releases");
+        std::fs::create_dir_all(&releases_dir).unwrap();
+
+        let entries = vec![ReleaseEntry {
+            name: "acme €".to_owned(),
+            vsn: "版本 1".to_owned(),
+            erts_vsn: "17.0".to_owned(),
+            apps: vec![AppEntry {
+                name: "kernel".to_owned(),
+                vsn: "版本 1".to_owned(),
+                lib_dir: "lib/应用-1".to_owned(),
+            }],
+            status: ReleaseStatus::Permanent,
+        }];
+
+        Releases::write(dir.path(), &entries).expect("write should succeed");
+        let got = Releases::read(dir.path()).expect("read should succeed");
+        assert_eq!(
+            got, entries,
+            "Unicode metadata must preserve its codepoints"
+        );
     }
 
     // -----------------------------------------------------------------------
