@@ -19,7 +19,7 @@ use erly_symbols::{Atom, Pid};
 pub struct NodeEntry {
     pub node: Atom,
     pub trace_path: PathBuf,
-    pub metadata: TtbMetadata,
+    pub metadata: Arc<TtbMetadata>,
 }
 
 /// One trace event tagged with its source node.
@@ -360,7 +360,7 @@ mod tests {
                     .parse()
                     .expect("generated node atom is valid"),
                 trace_path: PathBuf::from(format!("node_{node_index}.trace")),
-                metadata: TtbMetadata {
+                metadata: Arc::new(TtbMetadata {
                     config: Vec::new(),
                     pid_info: entries
                         .iter()
@@ -375,7 +375,7 @@ mod tests {
                             )
                         })
                         .collect(),
-                },
+                }),
             })
             .collect()
     }

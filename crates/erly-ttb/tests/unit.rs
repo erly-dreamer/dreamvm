@@ -1,6 +1,7 @@
 //! Per-error-variant + per-shape unit tests for erly-ttb.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
@@ -471,6 +472,26 @@ fn open_best_effort_includes_readable_nodes_when_others_broken() {
         !session.integrity().is_complete(),
         "integrity should not be complete when one node is broken"
     );
+    let session_node = &session.nodes()[0];
+    let integrity_node = session
+        .integrity()
+        .nodes
+        .iter()
+        .find(|node| node.node.as_ref() == Some(&session_node.node))
+        .expect("readable node remains in integrity report");
+    let integrity_metadata = integrity_node
+        .metadata
+        .as_ref()
+        .expect("readable node retains metadata");
+    let integrity_entry = integrity_node
+        .entry
+        .as_ref()
+        .expect("readable node retains complete entry");
+    assert!(Arc::ptr_eq(&session_node.metadata, integrity_metadata));
+    assert!(Arc::ptr_eq(
+        &session_node.metadata,
+        &integrity_entry.metadata
+    ));
 }
 
 #[test]

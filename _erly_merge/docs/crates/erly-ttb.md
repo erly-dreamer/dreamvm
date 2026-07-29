@@ -158,7 +158,7 @@ pub struct NodeIntegrity {
     /// Cached at inspect time -- no per-call filesystem stat.
     pub trace_present: bool,
     pub node: Option<Atom>,
-    pub metadata: Option<TtbMetadata>,
+    pub metadata: Option<Arc<TtbMetadata>>,
     /// Some only when both node key and trace file are present.
     pub entry: Option<NodeEntry>,
     pub issues: Vec<IntegrityIssue>,
@@ -185,7 +185,7 @@ pub struct NodeEntry {
     /// (erly-trace-events shape).
     pub trace_path: PathBuf,
     /// Parsed metadata (config keys plus pid info).
-    pub metadata: TtbMetadata,
+    pub metadata: Arc<TtbMetadata>,
 }
 
 /// One trace event tagged with its source node, used by the

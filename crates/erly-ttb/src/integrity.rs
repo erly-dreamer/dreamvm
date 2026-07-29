@@ -94,7 +94,7 @@ pub struct NodeIntegrity {
     /// The `node` atom from the `.ti` file, if successfully extracted.
     pub node: Option<Atom>,
     /// The parsed `.ti` metadata, if the file was readable.
-    pub metadata: Option<TtbMetadata>,
+    pub metadata: Option<Arc<TtbMetadata>>,
     /// A complete, usable `NodeEntry` -- `Some` only when both `node`
     /// and the trace file are present.
     pub entry: Option<NodeEntry>,
@@ -234,7 +234,7 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
     };
 
     let metadata = match parse_metadata(&bytes) {
-        Ok(m) => m,
+        Ok(m) => Arc::new(m),
         Err(e) => {
             issues.push(IntegrityIssue::MetadataParseFailed {
                 path: ti_path.clone(),
@@ -269,7 +269,7 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
         (Some(n), true) => Some(NodeEntry {
             node: n.clone(),
             trace_path: trace_path.clone(),
-            metadata: metadata.clone(),
+            metadata: Arc::clone(&metadata),
         }),
         _ => None,
     };
