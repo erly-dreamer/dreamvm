@@ -44,7 +44,7 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     {
         let cur_file = read_u32(bytes, 6);
         if cur_file > 0 && cur_file < MAX_FILES {
-            let mut file_counters = Vec::new();
+            let mut file_counters = Vec::with_capacity((bytes.len() - 10) / 8);
             let mut cursor = 10usize;
             while cursor + 8 <= bytes.len() {
                 file_counters.push(read_u64(bytes, cursor));
@@ -79,7 +79,7 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     if bytes.len() >= 5 && bytes[0] == 0 {
         let cur_file = read_u32(bytes, 1);
         if cur_file > 0 && cur_file < MAX_FILES {
-            let mut file_counters = Vec::new();
+            let mut file_counters = Vec::with_capacity((bytes.len() - 5) / 4);
             let mut cursor = 5usize;
             while cursor + 4 <= bytes.len() {
                 file_counters.push(u64::from(read_u32(bytes, cursor)));
@@ -108,7 +108,7 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     // correct regardless of ordering.
     if !bytes.is_empty() && bytes[0] != 0 {
         let cur_file = u32::from(bytes[0]);
-        let mut file_counters = Vec::new();
+        let mut file_counters = Vec::with_capacity((bytes.len() - 1) / 4);
         let mut cursor = 1usize;
         while cursor + 4 <= bytes.len() {
             file_counters.push(u64::from(read_u32(bytes, cursor)));
