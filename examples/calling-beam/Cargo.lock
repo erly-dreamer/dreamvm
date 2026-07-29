@@ -1560,6 +1560,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "erly-symbols",
+ "erly-term-hash",
  "imbl",
  "num-bigint",
  "num-traits",
@@ -1867,6 +1868,7 @@ name = "erly-etf"
 version = "0.1.0"
 dependencies = [
  "erly-symbols",
+ "erly-term-hash",
  "flate2",
  "thiserror",
 ]
@@ -2006,6 +2008,10 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
+version = "0.1.0"
+
+[[package]]
+name = "erly-term-hash"
 version = "0.1.0"
 
 [[package]]

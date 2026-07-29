@@ -164,8 +164,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `Term::to_binary` returns a fresh `OwnedBinary` containing the option-free,
   version-prefixed external term format. Decoding round-trips the same value;
   raw bytes are not cross-runtime canonical for large maps because OTP may
-  emit HAMT order while DREAM emits BEAM term order. `hash_phash2` is the exact portable
-  `erlang:phash2/1` value; `hash_internal` and Rust's `Hash` remain VM-local
+  emit HAMT order while DREAM emits BEAM term order. `hash_phash2` is the exact
+  portable `erlang:phash2/1` value; resource values participate through their
+  minted magic-reference identity, never an allocation address. `hash_internal`
+  and Rust's `Hash` remain VM-local
   implementation hashes and must not be persisted or compared across DREAM
   and ERTS. `Debug` is likewise a DREAM representation diagnostic. DREAM ordering exact-tiebreaks values such
   as integer `1` and float `1.0`, where Rustler's coercing comparison reports a

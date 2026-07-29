@@ -2404,6 +2404,7 @@ dependencies = [
  "bytes",
  "criterion",
  "erly-symbols",
+ "erly-term-hash",
  "imbl",
  "num-bigint",
  "num-traits",

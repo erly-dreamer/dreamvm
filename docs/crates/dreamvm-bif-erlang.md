@@ -92,6 +92,9 @@ OTP's file layout exactly:
   on both direct-BIF and interpreter-guard paths.
 - `stdlib`, `binary_mod`, `unicode`, `term_to_binary`, `checksum`, `phash2`,
   `math_mod`, and `time_calendar` implement term and standard runtime helpers.
+  The hash BIF module owns range validation, `badarg`, and reduction charging;
+  `dreamvm-term` supplies the borrowed representation adapter and
+  `erly-term-hash` owns the single OTP algorithm and oracle corpus.
   Text-to-integer conversion accepts the complete BEAM integer domain but
   retains OTP's architecture-sized bignum ceiling: oversized list and binary
   representations raise `system_limit` after sign and leading-zero handling.
@@ -134,6 +137,10 @@ OTP's file layout exactly:
 The public Rust facade in `dreamvm-native` re-exports only application-facing
 term services such as `phash2` and external-term encoding. Most exports from
 this crate are scheduler integration seams, not an application SDK.
+Portable hashing accepts ordinary BEAM terms, including Rustler resources
+represented by magic references. DREAM's legacy pointer-identity
+`ResourceRef` extension is deliberately rejected with `badarg`; it has no
+stable cross-runtime value to call portable.
 
 ### Rustler NIF external-term decoding
 

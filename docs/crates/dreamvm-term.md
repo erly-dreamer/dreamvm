@@ -32,6 +32,8 @@ The main public types are:
   types, which implement the term-level part of BEAM bit syntax;
 - `ResourceRef`, `ErasedResource`, and `MagicPayload`, which carry opaque Rust
   resources and magic-reference payloads through BEAM terms; and
+- `portable_hash`, the borrowed adapter from `Term` to the canonical
+  `erly-term-hash` implementation of OTP's `phash2` and legacy `phash`; and
 - `BifRef`, `BifResolver`, and `BifSymbolizer`, the compact BIF operand handle
   plus its stable MFA binding seams used by the IR and interpreter.
 
@@ -197,6 +199,10 @@ DREAM-native explicit-close and tombstone semantics, but their BEAM-visible
 type still mirrors OTP NIF resources: `Term::is_reference()` remains true
 before and after close. `is_resource()` identifies the representation and
 lifecycle; it does not define a competing BEAM term category.
+That pointer-identity extension has no portable OTP hash: `phash2` and `phash`
+reject it with `badarg`, including when nested. Rustler resources use ordinary
+magic-reference terms instead and therefore hash through their reference
+identity like they do on ERTS.
 
 `BifRef` is similarly process-local but is not a portable identity. A registry
 assigns its numeric dispatch slot at VM construction. `BifSymbolizer` maps a
@@ -347,6 +353,15 @@ exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin
 both laws because Rustler's VM-local term hash relies on the foundation
 `Eq`/`Hash` contract even though its numeric result is not portable.
+The separate OTP `phash2` algorithm hashes native-record definitions in
+definition order but instance values in VM atom-table-index order. DREAM's
+borrowed portable-hash adapter uses each `AtomIndex::index()` to reproduce that
+runtime order. Consequently, as on ERTS, a multi-field record's numeric
+`phash2` is exact within a VM but is not a cross-VM persistence format when
+atom admission order differs. Empty and single-field records have no such
+ordering ambiguity. Legacy `phash` for OTP 29 records remains an explicit
+`badarg` boundary because DREAM's self-describing representation does not
+retain the internal record-definition layout that algorithm consumes.
 
 BEAM-observable behavior is tested against the OTP version pinned in
 `mise.toml`. The representation is private so allocator, arena, and packing
@@ -354,10 +369,10 @@ changes may not alter equality, ordering, display, hashing, or ETF behavior.
 
 ## Dependencies and non-goals
 
-The crate depends only on foundation libraries: `erly-symbols`, `num-bigint`,
-`num-traits`, `imbl`, and `smallvec`. It performs no I/O and owns no VM,
-scheduler, process table, exception state, atom quota, ETF codec, or BIF
-registry.
+The crate depends only on foundation libraries: `erly-symbols`,
+`erly-term-hash`, `num-bigint`, `num-traits`, `imbl`, and `smallvec`. It
+performs no I/O and owns no VM, scheduler, process table, exception state,
+atom quota, ETF codec, or BIF registry.
 
 Do not add scheduler or application policy here. Add a term representation or
 projection only when the VM needs it, keep canonical identity in

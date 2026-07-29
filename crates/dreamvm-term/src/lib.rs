@@ -36,6 +36,8 @@
 //!   [`VmIdentityDomain`].
 //! - [`BinaryBuilder`] and [`BinaryMatchContext`] implement BEAM bit syntax.
 //! - [`ResourceRef`] is the type-erased resource handle stored in a term.
+//! - [`portable_hash`] adapts this representation to OTP's `phash2` and
+//!   legacy `phash` algorithms without cloning the term graph.
 //!
 //! This foundation crate performs no I/O and owns no scheduler or VM instance.
 //! ETF encoding, exception handling, atom-table policy, and BIF registration
@@ -89,6 +91,7 @@ mod magic;
 pub mod match_context;
 #[allow(unsafe_code)]
 mod off_heap;
+pub mod portable_hash;
 mod repr_view;
 pub mod resource;
 #[allow(unsafe_code)]

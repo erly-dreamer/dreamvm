@@ -51,7 +51,7 @@
 //! - [`VmRegistries`] owns mutable per-VM state shared by scheduler threads
 //!   (prepared code, spawn defaults, cookies, tracing sessions, and more).
 //! - [`phash2`] and [`term_to_external`] are the Rust-callable twins of
-//!   `erlang:phash2/2` and external-term encoding.
+//!   `erlang:phash2/1` and external-term encoding.
 //!
 //! ## Related crates
 //!

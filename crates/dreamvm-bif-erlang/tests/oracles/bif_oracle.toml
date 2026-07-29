@@ -788,9 +788,9 @@ expected_value = "3"
 # boundary invariant (K2): phash2 classifies integers by value, not by
 # storage. Pinned at the OTP small/big boundaries -- 2^31, 2^59
 # (576460752303423488), 2^63 -- and just below 2^59, so any drift in the
-# bignum-vs-small hash classification is caught. The full 32-bit hash and the
-# masked 27-bit hash are both exercised in tests/phash2_oracle.rs; here the
-# masked phash2/1 values lock the boundary through the oracle TOML path too.
+# bignum-vs-small hash classification is caught. The canonical full-word
+# corpus lives in erly-term-hash's portable_hash_oracle; these BIF entries lock
+# the masked wrapper and DREAM term adapter at the same boundaries.
 #
 # Verified against OTP 29.0.1:
 #   phash2(42)                  -> 30328728

@@ -138,6 +138,7 @@ rust-version = "1.85"
 # add the runtime-tier crates per `~/projects/dreamvm-docs/erly-consumption-map/`.
 erly-symbols = { path = "../erly/crates/erly-symbols" }
 erly-etf = { path = "../erly/crates/erly-etf" }
+erly-term-hash = { path = "../erly/crates/erly-term-hash" }
 # Distribution cookie reader: reads ~/.erlang.cookie (OTP auth.erl semantics)
 # and creates one on first use via ensure_default. Consumed by dreamvm-cli
 # daemon to fall back when no cookie is configured explicitly.

@@ -850,8 +850,6 @@ trigger.
 - **Per-BIF allocation budgets.** Add only for a concrete single-tenant
   resilience need. OTP also allows a large BIF allocation to run until its own
   allocation point. See `reduction-cost-model.md`.
-- **Resource hashing.** Replace the stable zero `phash2` for DREAM resources
-  when a consumer demonstrates harmful collisions.
 - **JSON map ordering.** Revisit atom-keyed map encoding only for a consumer;
   DREAM's term order differs from OTP's non-portable atom-table order. Binary
   and integer keys already match.
