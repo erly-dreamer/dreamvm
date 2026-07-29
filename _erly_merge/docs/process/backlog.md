@@ -249,10 +249,6 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   `erly-net-kernel` `setopts`. Remaining below.
 
   **Format parsers:**
-  - `erly-dets`: the by-key `lookup` surface ships as an exact
-    linear scan. The reusable OTP-exact `erly-term-hash` core now
-    exists; target-slot integration, collision filtering, and
-    corruption-locality coverage remain in `docs/crates/erly-dets.md`.
   - `erly-erl-term`: utf16/utf32, non-byte-aligned binary sizes,
     signed/little/native segment specifiers (one deferral reason
     was factually wrong; BitBinary already models sub-byte bits).

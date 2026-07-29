@@ -2,9 +2,9 @@
 //! points, and the `DetsObject` shape produced by iteration.
 
 use crate::error::DetsError;
-use crate::header::{ClosedStatus, DetsHeader, parse_header, read_trailer};
+use crate::header::{ClosedStatus, DetsHeader, HashMethod, parse_header, read_trailer};
 use crate::iter::ObjectIter;
-use erly_etf::Term;
+use erly_etf::{Term, portable_hash};
 use md5::{Digest as _, Md5};
 
 // Constants from dets.hrl. ?HEADSZ = 56 + 28*4 + 16 + 4 = 188;
@@ -13,6 +13,8 @@ use md5::{Digest as _, Md5};
 // Span start: 12; length: 188 - 16 - 4 - 12 = 156.
 const MD5_DIGEST_SPAN_START: usize = 12;
 const MD5_DIGEST_SPAN_LEN: usize = 156; // HEADSZ(188) - MD5SZ(16) - FL_BASE(4) - 12
+/// OTP `dets_v9.erl`'s `?BIG`, the range passed to legacy `phash/2`.
+const LEGACY_DETS_PHASH_RANGE: u64 = 0x03ff_ffff;
 
 /// One DETS object plus its key. The key is the tuple element at
 /// `header.keypos` (1-indexed).
@@ -64,26 +66,44 @@ impl<'a> DetsFile<'a> {
     /// order), so this is a plain `==` on the extracted key term --
     /// there is no term-ordering comparison involved.
     ///
-    /// Results preserve slot order. For a `set` table at most one
+    /// Results preserve collection order. For a `set` table at most one
     /// object can match; for `bag` / `duplicate_bag` several may, and
     /// all are returned in the order [`DetsFile::objects`] yields
     /// them. A key that is absent returns an empty vector.
     ///
-    /// This is a linear scan over [`DetsFile::objects`]; it does not
-    /// consult the on-disk hash slot for the key. That is adequate
-    /// for a forensic reader and keeps the traversal identical to the
-    /// full-file walk callers already trust.
+    /// Lookup reproduces OTP's v9 linear-hash slot calculation and decodes
+    /// only the selected collection. Hash collisions are filtered by the
+    /// exact key comparison above. ETF does not preserve enough VM-local
+    /// information to hash a multi-field native record, and legacy `phash`
+    /// cannot reconstruct any native-record definition. Those intrinsic
+    /// portability boundaries retain the exact full-file scan.
     ///
     /// # Errors
     ///
-    /// Surfaces the first object-level decode error encountered while
-    /// scanning, exactly as [`DetsFile::objects`] would. A malformed
-    /// record is not skipped: it might carry the requested key, so
-    /// treating it as a miss would fabricate a negative answer.
+    /// Surfaces corruption in the selected slot. Corruption in an unrelated
+    /// slot is not consulted, matching OTP point lookup. The exact fallback
+    /// for nonportable native-record keys surfaces the first error encountered
+    /// by [`DetsFile::objects`], because any slot might carry the requested
+    /// key.
     /// Returns the same variants as iteration ([`DetsError::Etf`],
     /// [`DetsError::ObjectNotTuple`], [`DetsError::KeyposOutOfRange`],
     /// and the structural pointer / overflow errors).
     pub fn lookup(&self, key: &Term) -> Result<Vec<DetsObject>, DetsError> {
+        let Some(slot) = self.lookup_slot(key)? else {
+            return self.lookup_linear(key);
+        };
+
+        let mut hits = Vec::new();
+        for object in ObjectIter::for_slot(self, slot) {
+            let object = object?;
+            if &object.key == key {
+                hits.push(object);
+            }
+        }
+        Ok(hits)
+    }
+
+    fn lookup_linear(&self, key: &Term) -> Result<Vec<DetsObject>, DetsError> {
         let mut hits = Vec::new();
         for object in self.objects() {
             let object = object?;
@@ -92,6 +112,57 @@ impl<'a> DetsFile<'a> {
             }
         }
         Ok(hits)
+    }
+
+    /// Return `None` only when portable hashing is intrinsically unavailable
+    /// for this key shape and exact linear fallback is required.
+    fn lookup_slot(&self, key: &Term) -> Result<Option<u32>, DetsError> {
+        let header = &self.header;
+        let Some(m2) = header.m.checked_mul(2) else {
+            return Err(invalid_hash_state(header));
+        };
+        if header.m < 256
+            || !header.m.is_power_of_two()
+            || !header.n.is_multiple_of(256)
+            || !header.next.is_multiple_of(256)
+            || header.n >= header.m
+            // OTP starts at next=m,n=0, advances next and n together
+            // for each split, then doubles m and resets n at rollover.
+            || header.next != header.m + header.n
+        {
+            return Err(invalid_hash_state(header));
+        }
+
+        let hash = match self.header.hash_method {
+            HashMethod::Phash2 => match portable_hash::phash2(key) {
+                Ok(hash) => u64::from(hash),
+                Err(error) if hash_requires_linear_fallback(&error) => return Ok(None),
+                Err(source) => return Err(DetsError::PortableHash { source }),
+            },
+            HashMethod::Phash => match portable_hash::phash_range(key, LEGACY_DETS_PHASH_RANGE) {
+                Ok(Some(one_based)) => one_based - 1,
+                Ok(None) => unreachable!("the DETS legacy phash range is a valid constant"),
+                Err(error) if hash_requires_linear_fallback(&error) => return Ok(None),
+                Err(source) => return Err(DetsError::PortableHash { source }),
+            },
+        };
+
+        let base = match header.hash_method {
+            HashMethod::Phash2 => (hash as u32) & (header.m - 1),
+            HashMethod::Phash => (hash % u64::from(header.m)) as u32,
+        };
+        let slot = if base < header.n {
+            match header.hash_method {
+                HashMethod::Phash2 => (hash as u32) & (m2 - 1),
+                HashMethod::Phash => (hash % u64::from(m2)) as u32,
+            }
+        } else {
+            base
+        };
+        if slot >= header.next {
+            return Err(invalid_hash_state(header));
+        }
+        Ok(Some(slot))
     }
 
     /// Verify the v9(c) header MD5 digest.
@@ -128,6 +199,22 @@ impl<'a> DetsFile<'a> {
         } else {
             Err(DetsError::Md5Mismatch { stored, computed })
         }
+    }
+}
+
+fn hash_requires_linear_fallback(error: &portable_hash::HashError) -> bool {
+    matches!(
+        error,
+        portable_hash::HashError::NonPortableNativeRecordOrder { .. }
+            | portable_hash::HashError::LegacyNativeRecord
+    )
+}
+
+fn invalid_hash_state(header: &DetsHeader) -> DetsError {
+    DetsError::InvalidHashState {
+        m: header.m,
+        n: header.n,
+        next: header.next,
     }
 }
 

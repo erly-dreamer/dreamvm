@@ -48,6 +48,16 @@ pub enum DetsError {
         /// The observed hash-method code.
         code: u32,
     },
+    /// The linear-hash header fields cannot describe a valid target slot.
+    #[error("invalid DETS linear-hash state (m={m}, n={n}, next={next})")]
+    InvalidHashState {
+        /// Current base modulus.
+        m: u32,
+        /// Number of completed splits in the current round.
+        n: u32,
+        /// Number of allocated slots.
+        next: u32,
+    },
     /// `closed_properly` flag was neither 0 nor 1. OTP rejects this
     /// as a corrupt header rather than an unclosed file.
     #[error("invalid DETS closed_properly code {code} (must be 0 or 1)")]
@@ -135,5 +145,16 @@ pub enum DetsError {
         stored: [u8; 16],
         /// The 16-byte digest recomputed over the digested header span.
         computed: [u8; 16],
+    },
+    /// The ETF adapter violated the portable-hash source contract.
+    ///
+    /// Intrinsically nonportable term shapes use exact linear lookup instead;
+    /// this variant is reserved for adapter invariants and future hash errors
+    /// that would make a narrowed answer unsafe.
+    #[error("portable hash failed: {source}")]
+    PortableHash {
+        /// The canonical portable-hash failure.
+        #[source]
+        source: erly_etf::portable_hash::HashError,
     },
 }

@@ -44,10 +44,8 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**DREAM R5 handoff.** The requested erly deep-term substrate and
-ETF decoder parity follow-up are complete. No further erly
-implementation slice is active; DREAM owns the runtime-side
-erly-to-DREAM and DREAM-to-erly conversion work.
+No erly implementation slice is active. The parent PM owns the
+next Audrey finding and the DREAM-side OTP-parity queue.
 
 ## Up next
 
@@ -91,13 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Lock-free stale-peer checks on outbound sends.** Tokio peer tasks now
-check a per-connection atomic liveness flag before socket writes.
-Replacement, deregistration, and shutdown invalidate the flag before
-aborting or dropping the task, preserving stale-connection safety
-without reacquiring the central `NodeCore` mutex for every outbound
-message. The full Tokio-node suite, real OTP tests, and workspace gate
-are green.
+**OTP-indexed DETS lookup.** `erly-dets` now reproduces both v9
+hash methods and the `m` / `n` split schedule, decodes only the
+selected collection, and filters collisions by exact equality.
+Real OTP fixtures cover current and legacy hashes, grown tables,
+compound and identity keys, native-record fallback, and
+target-versus-unrelated corruption locality.
 
 ## Recent discoveries
 

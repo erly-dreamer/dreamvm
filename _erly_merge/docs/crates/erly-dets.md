@@ -124,10 +124,12 @@ impl<'a> DetsFile<'a> {
     /// float `1.0`. Results preserve slot order: a `set` table
     /// returns at most one object, `bag` / `duplicate_bag`
     /// possibly several. An absent key returns an empty vector.
-    /// Linear scan over `objects()`; does not consult the on-disk
-    /// hash slot. Surfaces the first object-level decode error
-    /// exactly as `objects()` would (a malformed record is not
-    /// skipped -- it might carry the requested key).
+    /// Reproduces OTP's phash2 / legacy phash linear-hash slot
+    /// calculation, decodes only the target collection, and
+    /// filters collisions by exact key equality. Native-record
+    /// keys whose VM-local field order is absent from ETF retain
+    /// the exact linear fallback. Surfaces typed corruption in
+    /// the target slot; unrelated-slot corruption is not read.
     pub fn lookup(&self, key: &erly_etf::Term)
         -> Result<Vec<DetsObject>, DetsError>;
 }
@@ -209,12 +211,10 @@ pub enum TableType {
     DuplicateBag,
 }
 
-/// Hash function recorded in the file header. Surfaced as a
-/// raw field; the crate does not implement the hash. Lookup by
-/// key ([`DetsFile::lookup`]) uses a linear scan rather than
-/// hash-slot derivation, so reproducing the hash is only needed
-/// for the optional slot-narrowing optimization (see Known
-/// gaps).
+/// Hash function recorded in the file header.
+/// [`DetsFile::lookup`] reproduces both methods exactly through
+/// the canonical `erly-term-hash` implementation exposed by
+/// `erly-etf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashMethod {
     /// `0`. R8 / R9 portable-hash. Deprecated; rare in modern
@@ -265,6 +265,10 @@ pub enum DetsError {
     /// Hash-method byte was not 0 or 1.
     #[error("invalid DETS hash-method code {code}")]
     InvalidHashMethod { code: u32 },
+    /// `m`, `n`, and `next` cannot describe a valid OTP
+    /// linear-hash split state.
+    #[error("invalid DETS linear-hash state (m={m}, n={n}, next={next})")]
+    InvalidHashState { m: u32, n: u32, next: u32 },
     /// `closed_properly` flag was neither 0 nor 1. OTP rejects
     /// this as `not_a_dets_file` (header corruption); we follow.
     #[error("invalid DETS closed_properly code {code} (must be 0 or 1)")]
@@ -315,6 +319,14 @@ pub enum DetsError {
     /// digest) never trigger this.
     #[error("DETS header MD5 mismatch")]
     Md5Mismatch { stored: [u8; 16], computed: [u8; 16] },
+    /// The ETF-to-portable-hash adapter violated its source
+    /// contract. Intrinsically nonportable native-record shapes
+    /// take the exact linear fallback instead.
+    #[error("portable hash failed: {source}")]
+    PortableHash {
+        #[source]
+        source: erly_etf::portable_hash::HashError,
+    },
 }
 ```
 
@@ -369,7 +381,7 @@ HEADEND+1024   ...                    Variable region:
                                       collections, interleaved.
 ```
 
-A slot index `s` (`0 <= s < m`) maps to a disk offset by:
+A slot index `s` (`0 <= s < next`) maps to a disk offset by:
 
 1. `seg_no = s >> 8` (each segment holds 256 slots).
 2. `part_no = seg_no >> 9` (each part holds 512 segment
@@ -382,9 +394,35 @@ A slot index `s` (`0 <= s < m`) maps to a disk offset by:
    there: a 4-byte size and a 4-byte pointer to the object
    collection (zero pointer = empty slot).
 
-For pure traversal (the v0.1 capability), we walk slots `0..m`
+For pure traversal, we walk slots `0..next`
 in order, skip zero pointers, and parse each pointed-to
 collection.
+
+**Indexed lookup.** OTP's persisted linear-hash state obeys
+`next = m + n`, where `m` is a power of two at least 256,
+`0 <= n < m`, and all three values are multiples of OTP's
+256-slot segment size.
+New tables start at `next = m, n = 0`; each split increments
+`next` and `n` together, and round completion doubles `m` while
+resetting `n` to zero. `lookup` validates that state before
+hashing.
+
+For `phash2`, let `h = erlang:phash2(key)`. The base slot is
+`h band (m - 1)`; when that slot is below `n`, the split slot is
+`h band (2*m - 1)`. Legacy `phash` uses
+`h = erlang:phash(key, 0x03ffffff) - 1`, modulo `m` and `2*m`
+at the same decision points. These are OTP
+`dets_v9.erl::db_hash/2` semantics, not Rust's `Hash` and not a
+hash of serialized ETF bytes.
+
+Only the selected collection is decoded, followed by exact key
+comparison to filter same-slot collisions. Multi-field native
+records are the deliberate exception: ETF preserves the record
+and its fields but not the VM-local declaration order needed by
+`phash2`; legacy `phash` cannot reconstruct native-record
+definitions at all. Those keys take the exact full traversal.
+Other hash adapter failures remain typed errors rather than
+silently widening the fallback.
 
 **Object collection.** At the pointed-to offset:
 
@@ -491,34 +529,6 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   budget is conservative and named. Benchmarks verify the
   claim but the claim stands without them for a cold path.
 
-## Known gaps
-
-- **Hash-slot-narrowed lookup (optional optimization).**
-  [`DetsFile::lookup`] ships as a linear scan over `objects()`,
-  which is correct for every table type and adequate for a
-  forensic reader. Indexed lookup first requires a reusable,
-  OTP-exact portable-term hash: `erlang:phash2/1` for current
-  files and deprecated `erlang:phash/2` for v9 files upgraded
-  from older releases. Rust's `Hash` and a hash of ETF bytes
-  are not substitutes; either can select the wrong slot for a
-  valid key. That prerequisite now exists in `erly-term-hash`;
-  the DETS pointer integration and its corruption-locality
-  oracle remain the work tracked here.
-
-  This crate already retains the segment-array, segment, and slot
-  pointers needed for a bounded implementation. Derive the
-  linear-hash slot using OTP's `m` /
-  `n` split rule, decode only that slot's single object
-  collection, and retain exact-key filtering for collisions.
-  Corruption in the selected slot is an error; corruption in an
-  unrelated slot is not consulted, matching OTP point lookup.
-  Differential coverage must include hit and miss, bag ordering,
-  same-slot collisions, a grown table where `next > m`,
-  compound and identity keys, and target-versus-unrelated-slot
-  corruption. Until the complete term domain is supported,
-  `lookup` remains the exact linear fallback rather than
-  silently narrowing only familiar key shapes.
-
 ## Definition of done for v0.1
 
 - `parse`, `parse_permissive`, `DetsFile`, `DetsObject`,
@@ -529,13 +539,22 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   (in strict mode) `NotProperlyClosed`.
 - Slot-table walk + collection decode for `set`, `bag`, and
   `duplicate_bag`.
-- Real-fixture corpus: four committed binary
+- Real-fixture corpus: six committed binary
   files under `crates/erly-dets/tests/fixtures/`:
   - **set-typical.dets**: a `set` table with 15 entries
     using a mix of tuple sizes and value shapes.
   - **set-grown.dets**: a `set` table large enough to enter a
     linear-hash split round (`next > m`), proving traversal
-    includes slots beyond the current base modulus.
+    and point lookup include slots beyond the current base
+    modulus.
+  - **set-indexed-phash2.dets**: an OTP-written current-hash
+    set covering a collision, compound and identity keys, and
+    an OTP-persisted native-record key.
+  - **set-indexed-phash.dets**: the same indexed corpus written
+    through OTP's retained legacy-phash v9 path. The generator
+    compiles the pinned OTP `dets_v9.erl` with only new-file
+    hash selection changed, then creates, closes, and reopens
+    the file through OTP's public DETS API.
   - **bag-typical.dets**: a `bag` table with multiple objects
     per key.
   - **duplicate-bag-typical.dets**: a `duplicate_bag` table
@@ -569,7 +588,7 @@ checked; every dereferenced segment / part / slot pointer is
 bounds-checked against the slice length; declared collection
 and object sizes are bounds-checked against their containers.
 A maliciously crafted segment graph cannot induce unbounded
-recursion (the slot walk is `0..m` linear; collection decode
+recursion (the slot walk is `0..next` linear; collection decode
 is bounded by declared sizes; ETF decoding uses explicit
 heap continuations rather than recursive descent).
 
@@ -583,8 +602,12 @@ heap continuations rather than recursive descent).
   - Header parse: O(1), well under 1 microsecond.
   - Iteration: linear in `no_objects`. Per-object cost is
     dominated by ETF decode, which `erly-etf` measures.
-    Slot-table walk overhead is O(m) reads of 8 bytes each
+    Slot-table walk overhead is O(next) reads of 8 bytes each
     plus a small constant.
+  - Portable-key lookup: O(1) slot-table reads plus decode of
+    one target collection; exact equality filters collisions.
+    Native-record keys whose portable field order cannot be
+    reconstructed from ETF fall back to O(no_objects).
   - Memory: O(1) per object during iteration; the `DetsFile`
     value itself borrows the input slice (no copies).
 - "Don't be embarrassing" target: traversal of a 100MB DETS
@@ -595,9 +618,14 @@ heap continuations rather than recursive descent).
 
 - **Unit tests.** Per-error-variant tests for each
   `DetsError` variant using hand-corrupted minimal headers.
-- **Real fixtures.** Three committed binary files (see DoD)
-  generated by `oracles/dets/probe.erl` against the OTP
-  toolchain pinned in `mise.toml`.
+- **Real fixtures.** Six committed binary files (see DoD)
+  generated by `oracles/dets/gen.erl` against the OTP
+  toolchain pinned in `mise.toml`. Indexed fixtures cover both
+  v9 hash methods, same-slot collisions, compound / identity /
+  native-record keys, and a grown split table.
+- **Lookup locality.** Tests mutate target and unrelated slot
+  pointers in a real OTP fixture. The target produces a typed
+  pointer error; the unrelated corruption is not consulted.
 - **Differential oracle.** Per ADR 0008. Probe drives
   `dets:open_file/2` + `dets:traverse/2` and emits a TOML
   digest pinning (table_type, keypos, no_objects, no_keys,
@@ -670,9 +698,9 @@ Four load-bearing decisions:
   the tuples". Repair, write, and bchunk are write-shape
   concerns or live-node concerns that don't fit a sans-io
   reader. The crate ships full traversal (`objects()`) and
-  by-key lookup (`lookup()`, a linear scan); only the optional
-  hash-slot-narrowing optimization remains deferred (see Known
-  gaps above).
+  OTP-indexed by-key lookup (`lookup()`). Exact linear fallback
+  is reserved for native-record keys whose VM-local field order
+  is not present in ETF.
 - **Pair `(key, object)` instead of raw tuples.** DETS's
   on-disk model already separates the key-prefixed
   collection from the per-object body; surfacing the pair

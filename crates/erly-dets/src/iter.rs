@@ -57,6 +57,30 @@ impl<'a> ObjectIter<'a> {
         }
     }
 
+    /// Build an iterator bounded to one hash slot.
+    ///
+    /// A slot beyond the allocated range is represented as an empty
+    /// iterator. Valid DETS hash state should never select one, but keeping
+    /// this constructor total preserves the iterator's malformed-input
+    /// posture.
+    pub(crate) fn for_slot(file: &DetsFile<'a>, slot: u32) -> Self {
+        let (next_slot, slot_count) = if slot < file.header.next {
+            (slot, slot + 1)
+        } else {
+            (file.header.next, file.header.next)
+        };
+        Self {
+            bytes: file.bytes,
+            table_type: file.header.table_type,
+            keypos: file.header.keypos,
+            slot_count,
+            next_slot,
+            pending: Vec::new().into_iter(),
+            cached_part: None,
+            cached_seg: None,
+        }
+    }
+
     fn slot_offset(&mut self, slot: u32) -> Result<u32, DetsError> {
         let seg_no = slot / SLOTS_PER_SEGMENT;
         let part_no = seg_no / SEGS_PER_PART;

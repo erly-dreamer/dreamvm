@@ -2,8 +2,8 @@
 //!
 //! Two commands, one consumer-facing flow:
 //!
-//!   gen-dets-fixtures -- runs `erl -noshell` to produce four .dets files
-//!                         (two set shapes, bag, duplicate_bag) under
+//!   gen-dets-fixtures -- runs OTP to produce DETS files covering ordinary
+//!                         and grown sets, bags, and both v9 hash methods under
 //!                         crates/erly-dets/tests/fixtures/.
 //!   gen-dets-oracle   -- runs oracles/dets/probe.erl over those fixtures
 //!                         and writes dets_oracle.toml.
@@ -29,6 +29,8 @@ const DETS_ORACLE_REL: &str = "../erly-dets/tests/fixtures/dets_oracle.toml";
 const DETS_FIXTURE_NAMES: &[&str] = &[
     "set-typical.dets",
     "set-grown.dets",
+    "set-indexed-phash2.dets",
+    "set-indexed-phash.dets",
     "bag-typical.dets",
     "duplicate-bag-typical.dets",
 ];
@@ -37,7 +39,7 @@ const DETS_FIXTURE_NAMES: &[&str] = &[
 /// invocation. `argv[0]` selects the scenario; `argv[1]` is the output path.
 const DETS_GEN_ERL: &str = include_str!("../../oracles/dets/gen.erl");
 
-/// Generate all four DETS fixture files.
+/// Generate the DETS fixture files.
 pub fn gen_dets_fixtures() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -62,6 +64,8 @@ pub fn gen_dets_fixtures() -> Result<(), String> {
     let scenarios: &[(&str, &str)] = &[
         ("set_typical", "set-typical.dets"),
         ("set_grown", "set-grown.dets"),
+        ("set_indexed_phash2", "set-indexed-phash2.dets"),
+        ("set_indexed_phash", "set-indexed-phash.dets"),
         ("bag_typical", "bag-typical.dets"),
         ("duplicate_bag_typical", "duplicate-bag-typical.dets"),
     ];

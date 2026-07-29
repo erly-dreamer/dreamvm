@@ -67,6 +67,9 @@
 //! - [`DetsFile::objects`] - lazy iterator over [`DetsObject`]
 //!   pairs in slot order. Object-level decode errors surface as
 //!   `Err` items without stopping iteration.
+//! - [`DetsFile::lookup`] - indexed point lookup using the OTP v9
+//!   hash method and linear-split state recorded in the header.
+//!   Hash collisions are filtered with exact term equality.
 //! - [`DetsHeader`] - the surfaced header fields (table type,
 //!   keypos, slot counts, MD5 digest, ...).
 //! - [`DetsError`] - typed errors for each failure mode.
@@ -74,8 +77,9 @@
 //! ## Related crates
 //!
 //! - [`erly_etf`] - decodes the ETF-encoded tuples stored inside
-//!   each DETS object. The [`erly_etf::Term`] values yielded by
-//!   iteration come from this crate.
+//!   each DETS object and adapts those terms to the canonical OTP
+//!   portable hash used by indexed lookup. The [`erly_etf::Term`]
+//!   values yielded by iteration come from this crate.
 //! - `erly-disk-log` - the sibling format for mnesia `.DCL`
 //!   transaction-log files, which use `disk_log` rather than DETS.
 //!
