@@ -89,11 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Static source kind names.** `ParsedSource` now stores
-tree-sitter's grammar-owned `&'static str` kind names and one static
-`"$gap"` sentinel instead of allocating a `String` per CST entry.
-Exact former-owned sequences, static pointer identity, every grammar
-suite, and a 2,000-declaration multi-language benchmark cover it.
+**Direct supervisor monitor ownership.** Each running `ChildEntry`
+now owns its monitor Ref; the map remains only for constant-time DOWN
+dispatch, eliminating reverse scans without disturbing OTP child
+order. Randomized lifecycle invariants, a 64-child mixed group
+restart, stale-DOWN handling, and monitor-missing pump coverage pin
+both directions. Ordered Vec removal and its index shift remain O(n).
 
 ## Recent discoveries
 

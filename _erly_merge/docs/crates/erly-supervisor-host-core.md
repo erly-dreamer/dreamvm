@@ -451,6 +451,12 @@ by `rest_for_one_restarts_rest`.
 - **Workload:** small supervisor trees (2-20 children), millisecond-scale
   restart latency. Dispatch is `O(n)` over child count for `OneForAll` /
   `RestForOne` -- acceptable at this scale.
+- Each live child owns its monitor Ref for constant-time shutdown and
+  completion lookup; the Ref-to-index map remains the constant-time DOWN
+  dispatch path. Removing a child from the ordered Vec is still O(n), and
+  the map's later indices shift in the same pass-order. A stable-slot arena
+  would complicate OTP restart ordering without changing the declared
+  small-tree workload enough to earn it.
 - Deferred benchmarks per ADR 0015 (trigger: profiling shows supervisor
   dispatch on a measured-hot path).
 
@@ -472,6 +478,15 @@ by `rest_for_one_restarts_rest`.
 - `MailboxEvent::Killed`-vs-Exit intercept documented and handled in bridges.
 - Cross-substrate state-machine tests over `StubSubstrate` (no concrete
   Node, no mailbox, no clock).
+- A 64-child mixed permanent/temporary group-restart regression covers
+  monitor cleanup, ordered survivor restart, repeated Vec removals/index
+  shifts, and rejection of a late stale DOWN.
+- A deterministic randomized lifecycle regression repeatedly terminates,
+  removes or retains, and replaces monitors across temporary and permanent
+  children while checking the bidirectional child-Ref/index invariant after
+  every step. A monitor-missing pump regression pins the consistent
+  already-demonitored path; a direct-Exit regression pins idempotent map
+  cleanup and rejection of a later stale DOWN.
 - `is_clean_shutdown` truth table pinned by table-driven unit tests
   (hand-port from `supervisor.erl:1609-1657`).
 - `next_pending_start` / `apply_start_result` queue protocol for

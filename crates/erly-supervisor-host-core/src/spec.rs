@@ -10,6 +10,7 @@
 //! committing to a single closure-call shape (the blocking bridge calls a sync
 //! closure; the tokio bridge awaits an async one).
 
+use erly_symbols::Ref;
 use erly_symbols::{Atom, Pid};
 
 /// The restart type for a child process.
@@ -149,6 +150,9 @@ pub(crate) struct ChildEntry {
     pub spec: ChildSpec,
     /// The currently running pid, if the child is alive.
     pub pid: Option<Pid>,
+    /// Monitor installed for the current pid. Stored alongside the child so
+    /// shutdown paths do not reverse-scan the Ref-to-index dispatch map.
+    pub mon_ref: Option<Ref>,
     /// `true` when a (re-)start failed and a deferred `try_again_restart` is
     /// pending for this child (OTP's `{restarting, _}` child-record state,
     /// `supervisor.erl:1556-1561`). The pid is `None` while restarting; the

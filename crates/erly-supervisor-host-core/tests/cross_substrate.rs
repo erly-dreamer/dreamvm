@@ -210,6 +210,71 @@ fn group_restart_runs_over_foreign_substrate() {
 }
 
 #[test]
+fn mass_group_restart_removes_temporaries_and_ignores_stale_downs() {
+    let mut stub = StubSubstrate::new("sup@stub");
+    let mut sup =
+        Sup::with_substrate(&mut stub, RestartStrategy::OneForAll, 100, 60).expect("supervisor");
+    let mut starters = Starters::new();
+    let starts = Arc::new(Mutex::new(0u32));
+    let mut original = Vec::new();
+
+    for index in 0..64 {
+        let id = format!("child_{index}");
+        let mut child_spec = spec(&id, Shutdown::BrutalKill);
+        if index != 0 && index % 2 == 0 {
+            child_spec.restart_type = RestartType::Temporary;
+        }
+        let pid = start_child(
+            &mut sup,
+            &mut starters,
+            &mut stub,
+            child_spec,
+            counting_start_fn(Arc::clone(&starts)),
+        )
+        .expect("start mass child");
+        let mon_ref = stub.monitor_ref(&pid).expect("child is monitored");
+        original.push((pid, mon_ref));
+    }
+    let _ = sup.take_events();
+
+    sup.handle_event(
+        &mut stub,
+        SubstrateEvent::Exit {
+            from: original[0].0.clone(),
+            reason: atom_term("crash"),
+        },
+    )
+    .expect("start mass group restart");
+    assert_eq!(drain_pending_downs(&mut sup, &starters, &mut stub), 63);
+
+    let expected_ids: Vec<_> = (0..64)
+        .filter(|index| *index == 0 || index % 2 == 1)
+        .map(|index| Atom::known(&format!("child_{index}")))
+        .collect();
+    let actual_ids: Vec<_> = sup
+        .which_children()
+        .into_iter()
+        .map(|child| child.id)
+        .collect();
+    assert_eq!(actual_ids, expected_ids);
+    assert_eq!(sup.count_children().specs, 33);
+    assert_eq!(sup.count_children().active, 33);
+    assert_eq!(*starts.lock().unwrap(), 97);
+
+    let active_before = sup.count_children().active;
+    sup.handle_event(
+        &mut stub,
+        SubstrateEvent::MonitorDown {
+            ref_: original[63].1.clone(),
+            target: erly_node_substrate::MonitorDownTarget::Pid(original[63].0.clone()),
+            reason: atom_term("late_stale_down"),
+        },
+    )
+    .expect("stale DOWN is ignored");
+    assert_eq!(sup.count_children().active, active_before);
+}
+
+#[test]
 fn terminate_child_escalation_over_foreign_substrate() {
     let mut stub = StubSubstrate::new("sup@stub");
     let mut sup =

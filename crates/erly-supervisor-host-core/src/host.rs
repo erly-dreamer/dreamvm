@@ -377,6 +377,7 @@ impl<M> SupervisorHost<M> {
         self.children.push(ChildEntry {
             spec,
             pid: Some(pid.clone()),
+            mon_ref: Some(ref_.clone()),
             restarting: false,
         });
         self.monitor_map.insert(ref_, idx);
@@ -513,6 +514,7 @@ impl<M> SupervisorHost<M> {
             .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
             .map_err(SupervisorHostError::Substrate)?;
         self.children[idx].pid = Some(pid.clone());
+        self.children[idx].mon_ref = Some(ref_.clone());
         self.monitor_map.insert(ref_, idx);
         self.events.push(SupervisorEvent::ChildStarted {
             id: id.clone(),
@@ -710,6 +712,7 @@ impl<M> SupervisorHost<M> {
                     .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
                     .map_err(SupervisorHostError::Substrate)?;
                 self.children[idx].pid = Some(pid.clone());
+                self.children[idx].mon_ref = Some(ref_.clone());
                 self.children[idx].restarting = false;
                 self.monitor_map.insert(ref_, idx);
                 self.events
@@ -815,6 +818,7 @@ impl<M> SupervisorHost<M> {
                 self.children.push(ChildEntry {
                     spec,
                     pid: None,
+                    mon_ref: None,
                     restarting: false,
                 });
             }
@@ -1011,11 +1015,7 @@ impl<M> SupervisorHost<M> {
     where
         S: NodeSubstrate<Mailbox = M>,
     {
-        let demonitor_ref = self
-            .monitor_map
-            .iter()
-            .find(|&(_, &i)| i == idx)
-            .map(|(r, _)| r.clone());
+        let demonitor_ref = self.children[idx].mon_ref.take();
         if let Some(ref_) = demonitor_ref {
             self.monitor_map.remove(&ref_);
             let _ = substrate.demonitor(self.self_pid.clone(), ref_);
@@ -1043,10 +1043,22 @@ impl<M> SupervisorHost<M> {
 
     /// The monitor ref currently registered for the child at `idx`, if any.
     fn monitor_ref_for(&self, idx: usize) -> Option<Ref> {
-        self.monitor_map
-            .iter()
-            .find(|&(_, &i)| i == idx)
-            .map(|(r, _)| r.clone())
+        self.children.get(idx)?.mon_ref.clone()
+    }
+
+    #[cfg(test)]
+    fn monitor_index_is_consistent(&self) -> bool {
+        self.children.iter().enumerate().all(|(idx, child)| {
+            child
+                .mon_ref
+                .as_ref()
+                .is_none_or(|ref_| self.monitor_map.get(ref_) == Some(&idx))
+        }) && self.monitor_map.iter().all(|(ref_, idx)| {
+            self.children
+                .get(*idx)
+                .and_then(|child| child.mon_ref.as_ref())
+                == Some(ref_)
+        })
     }
 
     /// Advance an in-flight termination after the awaited child's DOWN arrives.
@@ -1081,6 +1093,7 @@ impl<M> SupervisorHost<M> {
 
         self.monitor_map.remove(&mon_ref);
         self.children[idx].pid = None;
+        self.children[idx].mon_ref = None;
 
         if let Some(pt) = self.pending_termination.as_mut() {
             pt.awaiting = None;
@@ -1171,11 +1184,7 @@ impl<M> SupervisorHost<M> {
                 // restarting flag. The child is now visible as NotRunning in
                 // which_children (OTP del_child/2, supervisor.erl:1835:
                 // `Child#child{pid=undefined}`).
-                let demonitor_ref = self
-                    .monitor_map
-                    .iter()
-                    .find(|&(_, &i)| i == idx)
-                    .map(|(r, _)| r.clone());
+                let demonitor_ref = self.children[idx].mon_ref.take();
                 if let Some(ref_) = demonitor_ref {
                     self.monitor_map.remove(&ref_);
                     let _ = substrate.demonitor(self.self_pid.clone(), ref_);
@@ -1240,8 +1249,11 @@ impl<M> SupervisorHost<M> {
         let child_pid = self.children[idx].pid.clone();
 
         self.children[idx].pid = None;
-        if let Some(stale) = self.monitor_ref_for(idx) {
-            self.monitor_map.remove(&stale);
+        if let Some(stale_ref) = self.children[idx].mon_ref.take() {
+            // `MonitorDown` dispatch already removed this key; a direct Exit
+            // event did not. Idempotent removal keeps both event paths in the
+            // same child↔monitor state before restart decisions.
+            self.monitor_map.remove(&stale_ref);
         }
 
         let should_restart = self.should_restart(idx, &reason);
@@ -1508,6 +1520,9 @@ fn is_clean_shutdown(reason: &Term, shutdown: Shutdown, is_permanent: bool) -> b
 
 #[cfg(test)]
 mod clean_shutdown_tests {
+    use erly_node_substrate::{MonitorDownTarget, SubstrateEvent};
+    use erly_node_substrate_conformance::StubSubstrate;
+
     use super::*;
 
     fn atom(s: &str) -> Term {
@@ -1516,6 +1531,17 @@ mod clean_shutdown_tests {
 
     fn shutdown_tuple() -> Term {
         Term::Tuple(vec![atom("shutdown"), atom("graceful")])
+    }
+
+    fn child_spec(id: Atom, restart_type: RestartType) -> ChildSpec {
+        ChildSpec {
+            id,
+            restart_type,
+            shutdown: Shutdown::BrutalKill,
+            child_type: ChildType::Worker,
+            modules: Modules::Dynamic,
+            significant: false,
+        }
     }
 
     #[test]
@@ -1554,5 +1580,151 @@ mod clean_shutdown_tests {
             assert!(!is_clean_shutdown(&atom("killed"), shutdown, true));
             assert!(!is_clean_shutdown(&atom("bang"), shutdown, false));
         }
+    }
+
+    #[test]
+    fn monitor_index_stays_bidirectional_across_randomized_lifecycles() {
+        let mut substrate = StubSubstrate::new("sup@stub");
+        let mut supervisor =
+            SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 200, 60)
+                .expect("supervisor");
+        let ids: Vec<_> = (0..12)
+            .map(|index| Atom::known(&format!("child_{index}")))
+            .collect();
+        for (index, id) in ids.iter().enumerate() {
+            let pid = substrate.local_pid();
+            let restart_type = if index.is_multiple_of(3) {
+                RestartType::Temporary
+            } else {
+                RestartType::Permanent
+            };
+            supervisor
+                .register_started_child(&mut substrate, child_spec(id.clone(), restart_type), pid)
+                .expect("register child");
+            assert!(supervisor.monitor_index_is_consistent());
+        }
+
+        let mut random = 0x5eed_u64;
+        for _ in 0..96 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let id_index = (random as usize) % ids.len();
+            let id = &ids[id_index];
+            supervisor
+                .request_terminate_child(&mut substrate, id)
+                .expect("request termination");
+            let awaited = supervisor
+                .pending_await()
+                .expect("running child is awaited");
+            let old_ref = awaited.mon_ref.clone();
+            supervisor
+                .handle_event(
+                    &mut substrate,
+                    SubstrateEvent::MonitorDown {
+                        ref_: awaited.mon_ref,
+                        target: MonitorDownTarget::Pid(awaited.pid),
+                        reason: atom("killed"),
+                    },
+                )
+                .expect("complete termination");
+            assert!(supervisor.monitor_index_is_consistent());
+
+            let new_pid = substrate.local_pid();
+            if id_index.is_multiple_of(3) {
+                supervisor
+                    .register_started_child(
+                        &mut substrate,
+                        child_spec(id.clone(), RestartType::Temporary),
+                        new_pid.clone(),
+                    )
+                    .expect("re-add temporary child");
+            } else {
+                supervisor
+                    .register_restarted_child(&mut substrate, id, new_pid.clone())
+                    .expect("restart retained child");
+            }
+            assert_ne!(
+                substrate
+                    .monitor_ref(&new_pid)
+                    .expect("replacement monitor"),
+                old_ref
+            );
+            assert!(supervisor.monitor_index_is_consistent());
+        }
+    }
+
+    #[test]
+    fn pump_skips_running_entry_whose_monitor_was_consistently_removed() {
+        let mut substrate = StubSubstrate::new("sup@stub");
+        let mut supervisor =
+            SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 10, 60)
+                .expect("supervisor");
+        let id = Atom::known("unmonitored");
+        let pid = substrate.local_pid();
+        supervisor
+            .register_started_child(
+                &mut substrate,
+                child_spec(id.clone(), RestartType::Permanent),
+                pid,
+            )
+            .expect("register child");
+        let ref_ = supervisor.children[0]
+            .mon_ref
+            .take()
+            .expect("monitor exists");
+        supervisor.monitor_map.remove(&ref_);
+        assert!(supervisor.monitor_index_is_consistent());
+
+        supervisor
+            .request_terminate_child(&mut substrate, &id)
+            .expect("missing monitor is treated as already down");
+
+        assert!(!supervisor.has_pending_termination());
+        assert!(supervisor.children[0].pid.is_none());
+        assert!(supervisor.monitor_index_is_consistent());
+    }
+
+    #[test]
+    fn direct_exit_clears_monitor_map_and_late_down_is_ignored() {
+        let mut substrate = StubSubstrate::new("sup@stub");
+        let mut supervisor =
+            SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 10, 60)
+                .expect("supervisor");
+        let id = Atom::known("direct_exit");
+        let pid = substrate.local_pid();
+        supervisor
+            .register_started_child(
+                &mut substrate,
+                child_spec(id, RestartType::Permanent),
+                pid.clone(),
+            )
+            .expect("register child");
+        let ref_ = substrate.monitor_ref(&pid).expect("monitor exists");
+
+        supervisor
+            .handle_event(
+                &mut substrate,
+                SubstrateEvent::Exit {
+                    from: pid.clone(),
+                    reason: atom("crash"),
+                },
+            )
+            .expect("direct exit");
+        assert!(supervisor.monitor_index_is_consistent());
+        assert!(!supervisor.monitor_map.contains_key(&ref_));
+
+        supervisor
+            .handle_event(
+                &mut substrate,
+                SubstrateEvent::MonitorDown {
+                    ref_,
+                    target: MonitorDownTarget::Pid(pid),
+                    reason: atom("late"),
+                },
+            )
+            .expect("late DOWN is ignored");
+        assert!(supervisor.monitor_index_is_consistent());
+        assert_eq!(supervisor.count_children().active, 0);
     }
 }
