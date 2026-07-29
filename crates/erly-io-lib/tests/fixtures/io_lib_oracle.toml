@@ -772,6 +772,41 @@ output_hex = "302E303030303030"
 args_etf_hex = "836C000000014600000000000000006A"
 
 [[entry]]
+description = "e: rounding carries across the mantissa"
+kind = "format"
+format = "~.3e"
+output_hex = "312E3030652B31"
+args_etf_hex = "836C00000001464023FF7CED9168736A"
+
+[[entry]]
+description = "f: rounding carries across the decimal point"
+kind = "format"
+format = "~.2f"
+output_hex = "3130302E3030"
+args_etf_hex = "836C00000001464058FFAE147AE1486A"
+
+[[entry]]
+description = "f: exact half rounds away from zero"
+kind = "format"
+format = "~.2f"
+output_hex = "312E3133"
+args_etf_hex = "836C00000001463FF20000000000006A"
+
+[[entry]]
+description = "e: negative zero keeps its sign"
+kind = "format"
+format = "~.3e"
+output_hex = "2D302E3030652B30"
+args_etf_hex = "836C000000014680000000000000006A"
+
+[[entry]]
+description = "g: negative zero keeps its sign at minimum precision"
+kind = "format"
+format = "~.1g"
+output_hex = "2D302E30652B30"
+args_etf_hex = "836C000000014680000000000000006A"
+
+[[entry]]
 description = "b: hex via precision"
 kind = "format"
 format = "~.16b"

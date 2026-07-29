@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**BDD restriction scratch reuse.** Each `erly-types` union,
-intersection, or complement walk now reuses one restriction table
-across its branch reductions, clearing it at every atom/polarity
-boundary so cached results cannot leak. Terminal children allocate
-nothing; a generated fresh-table equivalence property and capacity
-regressions cover semantics and allocation reuse.
+**Linear fixed-precision float mantissas.** `erly-io-lib` now
+preallocates one mantissa buffer, fills it iteratively, and propagates
+OTP's half-up rounding carry backwards in place instead of rebuilding
+a vector per digit. Exhaustive recursive-reference coverage and five
+new live-OTP oracle rows pin ties, carry chains, modes, and negative
+zero.
 
 ## Recent discoveries
 

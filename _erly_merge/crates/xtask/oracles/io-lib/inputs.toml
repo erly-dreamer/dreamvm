@@ -714,6 +714,36 @@ kind = "format"
 format = "~f"
 args_source = "[0.0]"
 
+[[input]]
+description = "e: rounding carries across the mantissa"
+kind = "format"
+format = "~.3e"
+args_source = "[9.999]"
+
+[[input]]
+description = "f: rounding carries across the decimal point"
+kind = "format"
+format = "~.2f"
+args_source = "[99.995]"
+
+[[input]]
+description = "f: exact half rounds away from zero"
+kind = "format"
+format = "~.2f"
+args_source = "[1.125]"
+
+[[input]]
+description = "e: negative zero keeps its sign"
+kind = "format"
+format = "~.3e"
+args_source = "[-0.0]"
+
+[[input]]
+description = "g: negative zero keeps its sign at minimum precision"
+kind = "format"
+format = "~.1g"
+args_source = "[-0.0]"
+
 # ---------------------------------------------------------------------------
 # ~b / ~B / ~x / ~X / ~# / ~+ integer radix
 # ---------------------------------------------------------------------------

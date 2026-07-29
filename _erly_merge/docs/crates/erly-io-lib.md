@@ -154,9 +154,12 @@ records whose children are leaves render directly without an
 O(width) frame allocation. Printable-list and printable-binary
 detection scan in place. The explicit `k` map-order modifier is the
 one intentional O(width) side allocation because sorting requires an
-entry index. No quadratic traversal blowups. Benchmark deferred with
-trigger per ADR 0015: revisit if a caller renders large terms on a
-hot path.
+entry index. Fixed-precision float mantissas preallocate their exact
+digit-and-decimal-point buffer, fill it once, and propagate rounding
+carry backwards in place; formatting is O(precision) with one
+mantissa allocation rather than rebuilding a vector per digit. No
+quadratic traversal blowups. Benchmark deferred with trigger per ADR
+0015: revisit if a caller renders large terms on a hot path.
 
 The public surface returns an owned `String`; it does not expose a
 caller-supplied writer. There is therefore no fallible-writer state
@@ -250,7 +253,7 @@ because the whole risk in that pair is drawing the line one case
 wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (145 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (150 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte
 equality with the OTP-produced reference output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
@@ -261,8 +264,11 @@ rendering via `write`/`~w`/`~p`, the field-width-against-precision
 cases that neighbour `FieldWidthBelowPrecision`, and the
 shortest-round-trip float path behind `~w`/`~p`/`write` -- the
 fixed-vs-scientific notation boundaries, negative zero, and the
-subnormal and finite extremes. Generated nested-tuples pin unlimited
-`write`, `~w`, and single-line `~p` traversal to OTP output. Explicit
+subnormal and finite extremes. Fixed-precision float rows cover
+half-up ties, carry across the decimal point and whole mantissa, and
+negative zero in exponent and general modes. Generated nested-tuples
+pin unlimited `write`, `~w`, and single-line `~p` traversal to OTP
+output. Explicit
 depth-boundary rows distinguish printable list/binary truncation and
 pin the printable-binary four-bytes-per-depth boundary alongside the
 prefix-versus-numeric decision at every bad-byte threshold and the
@@ -282,6 +288,10 @@ tuple guards the width-constant fast path.
 The oracle cannot cover the error side of any of this: the probe
 captures what OTP rendered, and a `badarg` renders nothing. Those
 cases live in `tests/api.rs` against OTP source clauses instead.
+The private fixed-precision mantissa test exhaustively compares the
+iterative buffer against the direct recursive OTP port over 488,275
+small digit/count combinations, including padding, 4/5 ties, 9-runs,
+and decimal-point carry.
 
 A port has no Erlang source literal, so the port inputs build their
 term from V4_PORT_EXT bytes via `binary_to_term/1`; the probe

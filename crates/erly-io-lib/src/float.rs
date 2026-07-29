@@ -242,64 +242,46 @@ fn abs_float_f(ds: &[u8], e: i32, p: i32) -> String {
 /// `float_man(Ds, I, Dc)`: integer-part form. `I` digits before the dot,
 /// `Dc` decimals. Returns `(chars, carry)`.
 fn float_man_i(ds: &[u8], i: i32, dc: i32) -> (Vec<u8>, bool) {
-    if i == 0 {
-        let (cs, c) = float_man_d(ds, dc);
-        let mut v = vec![b'.'];
-        v.extend_from_slice(&cs);
-        return (v, c);
-    }
-    match ds.split_first() {
-        Some((&d, rest)) => {
-            let (cs, carry) = float_man_i(rest, i - 1, dc);
-            apply_carry(d, cs, carry)
-        }
-        None => {
-            // Pad with 0's: duplicate(I, $0) ++ [$.|duplicate(Dc, $0)]
-            let mut v = vec![b'0'; i as usize];
-            v.push(b'.');
-            v.extend(std::iter::repeat_n(b'0', dc.max(0) as usize));
-            (v, false)
-        }
-    }
-}
+    let integer_digits = usize::try_from(i).expect("float mantissa integer count is non-negative");
+    let decimal_digits = usize::try_from(dc).expect("float mantissa precision is non-negative");
+    let kept_digits = integer_digits
+        .checked_add(decimal_digits)
+        .expect("float mantissa length fits usize");
+    let output_len = kept_digits
+        .checked_add(1)
+        .expect("float mantissa plus decimal point fits usize");
+    let mut out = Vec::with_capacity(output_len);
 
-/// `float_man(Ds, Dc)`: decimals-only form. Returns `(chars, carry)`.
-fn float_man_d(ds: &[u8], dc: i32) -> (Vec<u8>, bool) {
-    if dc == 0 {
-        return match ds.first() {
-            Some(&d) if d >= b'5' => (Vec::new(), true),
-            Some(_) => (Vec::new(), false),
-            None => (Vec::new(), false),
-        };
-    }
-    match ds.split_first() {
-        Some((&d, rest)) => {
-            let (cs, carry) = float_man_d(rest, dc - 1);
-            apply_carry(d, cs, carry)
+    for digit_index in 0..kept_digits {
+        if digit_index == integer_digits {
+            out.push(b'.');
         }
-        None => (vec![b'0'; dc.max(0) as usize], false),
+        out.push(ds.get(digit_index).copied().unwrap_or(b'0'));
     }
-}
+    if integer_digits == kept_digits {
+        out.push(b'.');
+    }
 
-/// Shared carry-propagation: `{Cs,true} when D=$9 -> {[$0|Cs],true}`;
-/// `{Cs,true} -> {[D+1|Cs],false}`; `{Cs,false} -> {[D|Cs],false}`.
-fn apply_carry(d: u8, cs: Vec<u8>, carry: bool) -> (Vec<u8>, bool) {
-    let mut v = Vec::with_capacity(cs.len() + 1);
+    // OTP rounds half-up from the first discarded digit only. Propagate
+    // that carry backwards in place, skipping the decimal point. If every
+    // retained digit was 9, leave them as zeroes and report the final carry
+    // to abs_float_e/abs_float_f, exactly as float_man/3 does.
+    let mut carry = ds.get(kept_digits).is_some_and(|digit| *digit >= b'5');
     if carry {
-        if d == b'9' {
-            v.push(b'0');
-            v.extend_from_slice(&cs);
-            (v, true)
-        } else {
-            v.push(d + 1);
-            v.extend_from_slice(&cs);
-            (v, false)
+        for byte in out.iter_mut().rev() {
+            if *byte == b'.' {
+                continue;
+            }
+            if *byte == b'9' {
+                *byte = b'0';
+            } else {
+                *byte += 1;
+                carry = false;
+                break;
+            }
         }
-    } else {
-        v.push(d);
-        v.extend_from_slice(&cs);
-        (v, false)
     }
+    (out, carry)
 }
 
 /// `float_exp(E)`: `"e+N"` for `E >= 0`, `"eN"` (with embedded minus) for
@@ -341,5 +323,109 @@ pub(crate) fn float_g(f: f64, p: i32) -> String {
         float_e(f, 2)
     } else {
         float_e(f, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iterative_mantissa_matches_recursive_otp_port() {
+        const DIGITS: &[u8] = b"04589";
+
+        for len in 0usize..=6 {
+            let cases = DIGITS.len().pow(len as u32);
+            for mut encoded in 0..cases {
+                let mut ds = vec![b'0'; len];
+                for digit in &mut ds {
+                    *digit = DIGITS[encoded % DIGITS.len()];
+                    encoded /= DIGITS.len();
+                }
+                for integer_digits in 0..=4 {
+                    for decimal_digits in 0..=4 {
+                        assert_eq!(
+                            float_man_i(&ds, integer_digits, decimal_digits),
+                            float_man_i_recursive_reference(&ds, integer_digits, decimal_digits,),
+                            "digits={:?}, integer_digits={integer_digits}, \
+                             decimal_digits={decimal_digits}",
+                            String::from_utf8_lossy(&ds),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mantissa_rounding_boundaries_match_otp() {
+        assert_eq!(float_man_i(b"125", 1, 1), (b"1.3".to_vec(), false));
+        assert_eq!(float_man_i(b"124", 1, 1), (b"1.2".to_vec(), false));
+        assert_eq!(float_man_i(b"9995", 1, 2), (b"0.00".to_vec(), true));
+        assert_eq!(float_man_i(b"1295", 1, 2), (b"1.30".to_vec(), false));
+        assert_eq!(float_man_i(b"12", 4, 3), (b"1200.000".to_vec(), false));
+    }
+
+    #[test]
+    fn fixed_precision_modes_match_otp_carry_and_sign_boundaries() {
+        assert_eq!(float_e(9.999, 3), "1.00e+1");
+        assert_eq!(float_f(99.995, 2), "100.00");
+        assert_eq!(float_f(1.125, 2), "1.13");
+        assert_eq!(float_f(-0.0, 2), "-0.00");
+        assert_eq!(float_e(-0.0, 3), "-0.00e+0");
+        assert_eq!(float_g(-0.0, 1), "-0.0e+0");
+    }
+
+    /// The direct recursive port of OTP 29.0.1 `float_man/3`, retained
+    /// only as an exhaustive small-input equivalence oracle.
+    fn float_man_i_recursive_reference(ds: &[u8], i: i32, dc: i32) -> (Vec<u8>, bool) {
+        if i == 0 {
+            let (cs, carry) = float_man_d_recursive_reference(ds, dc);
+            let mut out = vec![b'.'];
+            out.extend_from_slice(&cs);
+            return (out, carry);
+        }
+        match ds.split_first() {
+            Some((&digit, rest)) => {
+                let (suffix, carry) = float_man_i_recursive_reference(rest, i - 1, dc);
+                apply_carry_recursive_reference(digit, suffix, carry)
+            }
+            None => {
+                let mut out = vec![b'0'; i as usize];
+                out.push(b'.');
+                out.extend(std::iter::repeat_n(b'0', dc.max(0) as usize));
+                (out, false)
+            }
+        }
+    }
+
+    fn float_man_d_recursive_reference(ds: &[u8], dc: i32) -> (Vec<u8>, bool) {
+        if dc == 0 {
+            return (Vec::new(), ds.first().is_some_and(|digit| *digit >= b'5'));
+        }
+        match ds.split_first() {
+            Some((&digit, rest)) => {
+                let (suffix, carry) = float_man_d_recursive_reference(rest, dc - 1);
+                apply_carry_recursive_reference(digit, suffix, carry)
+            }
+            None => (vec![b'0'; dc.max(0) as usize], false),
+        }
+    }
+
+    fn apply_carry_recursive_reference(digit: u8, suffix: Vec<u8>, carry: bool) -> (Vec<u8>, bool) {
+        let mut out = Vec::with_capacity(suffix.len() + 1);
+        if carry && digit == b'9' {
+            out.push(b'0');
+            out.extend_from_slice(&suffix);
+            (out, true)
+        } else if carry {
+            out.push(digit + 1);
+            out.extend_from_slice(&suffix);
+            (out, false)
+        } else {
+            out.push(digit);
+            out.extend_from_slice(&suffix);
+            (out, false)
+        }
     }
 }
