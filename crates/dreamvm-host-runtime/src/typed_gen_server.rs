@@ -47,8 +47,8 @@ use dreamvm_sched::Scheduler;
 
 use crate::HibernateAfter;
 use crate::gen_server_host::{
-    ContinueControl, HostedDriver, HostedHibernateDriver, ReceiveTimeout, Served,
-    begin_hosted_exit_term, complete_hosted_exit_term,
+    ContinueControl, HostedDriver, HostedHibernateDriver, ReceiveTimeout, ReceiveTimeoutArm,
+    Served, begin_hosted_exit_term, complete_hosted_exit_term,
 };
 use crate::hibernate::Hibernate;
 
@@ -1436,8 +1436,13 @@ fn apply_call_dispatch<T: TypedGenServer>(
             if let Some((context, reply)) = reply {
                 let _ = tx.reply_term(context.reply_to, reply);
             }
-            if let Some(after) = timeout {
-                timer.arm(tx, pid, after);
+            if let Some(after) = timeout
+                && timer.arm(tx, pid, after) == ReceiveTimeoutArm::SubstrateClosed
+            {
+                return Served::SubstrateClosed(TypedState {
+                    service: state,
+                    reply_router,
+                });
             }
             let state = TypedState {
                 service: state,
@@ -1495,11 +1500,14 @@ fn apply_action<T: TypedGenServer>(
             reply_router,
         }),
         TypedAction::ContinueTimeout { after } => {
-            timer.arm(tx, pid, after);
-            Served::Continue(TypedState {
+            let state = TypedState {
                 service,
                 reply_router,
-            })
+            };
+            match timer.arm(tx, pid, after) {
+                ReceiveTimeoutArm::Armed => Served::Continue(state),
+                ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
+            }
         }
         TypedAction::Hibernate => Served::Hibernate(TypedState {
             service,

@@ -431,6 +431,12 @@ immediately.
 `ServiceSpec::typed` describes codec-driven request, cast, and info protocols
 without changing that lifecycle. Both paths share the receive, timeout,
 hibernation, system-message, and shutdown drivers.
+If the scheduler closes the host-effect lane while either driver is arming a
+callback-requested receive timeout, the driver treats that race as VM shutdown:
+it runs the service's ordinary shutdown callback and exits without a native
+panic. An unavailable timer engine or an invalid local timer identity remains
+a framework invariant and fails loudly instead of silently dropping the
+requested timeout.
 The raw path converts at its declared ETF callback boundary; the typed path
 decodes and replies directly from DREAM terms, preserving alias tags and
 shared binary backing. Typed timeout fields and `HibernateAfter::After` accept

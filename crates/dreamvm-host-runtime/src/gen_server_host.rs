@@ -144,10 +144,16 @@ impl RustProcess for SupervisedGenServer {
 
 #[cfg(test)]
 mod bridge_accounting_tests {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
+    use dreamvm_process::PidGenerator;
     use dreamvm_rust_process::RustProcess;
     use dreamvm_term::Term;
 
-    use super::{GenServerInboundEvent, SupervisedGenServer};
+    use super::{GenServerInboundEvent, ReceiveTimeout, ReceiveTimeoutArm, SupervisedGenServer};
 
     #[test]
     fn forwarded_message_stays_pending_until_drive_task_receives_it() {
@@ -171,6 +177,30 @@ mod bridge_accounting_tests {
             dreamvm_term::OffHeapTerm::detach(&Term::int(1))
         );
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn receive_timeout_arm_treats_a_closed_host_op_lane_as_shutdown() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = identity_domain
+            .mint_pid(1, 0)
+            .expect("test pid belongs to its VM identity");
+        let (host_op_tx, host_op_rx) = mpsc::channel();
+        drop(host_op_rx);
+        let host_op_tx = HostOpSender::without_wake_in_domain(host_op_tx, identity_domain.clone());
+        let mut tx = DreamSubstrateTx::with_self_pid(
+            host_op_tx,
+            Arc::new(PidGenerator::new()),
+            Arc::new(AtomTable::new(64)),
+            pid.to_erly(),
+        );
+        let mut timer = ReceiveTimeout::new();
+
+        assert_eq!(
+            timer.arm(&mut tx, &pid, Duration::from_millis(1)),
+            ReceiveTimeoutArm::SubstrateClosed
+        );
+        assert!(!timer.is_armed());
     }
 }
 
@@ -1273,7 +1303,12 @@ impl ReceiveTimeout {
         Some(term)
     }
 
-    pub(crate) fn arm(&mut self, tx: &mut DreamSubstrateTx, owner: &DreamPid, after: Duration) {
+    pub(crate) fn arm(
+        &mut self,
+        tx: &mut DreamSubstrateTx,
+        owner: &DreamPid,
+        after: Duration,
+    ) -> ReceiveTimeoutArm {
         self.cancel(tx, owner);
         let after_ms = duration_to_relative_ms(after);
         match tx.start_timer(
@@ -1289,10 +1324,14 @@ impl ReceiveTimeout {
                         .classify_ref(timer, None)
                         .expect("the substrate timer belongs to its VM identity"),
                 );
+                ReceiveTimeoutArm::Armed
             }
             Err(TimerError::Unsupported) => panic!(
                 "gen_server returned a receive-timeout on a substrate without a timer engine"
             ),
+            Err(TimerError::Substrate(SubstrateError::ChannelClosed)) => {
+                ReceiveTimeoutArm::SubstrateClosed
+            }
             Err(TimerError::Substrate(error)) => {
                 panic!("gen_server receive-timeout arm failed at the substrate: {error}")
             }
@@ -1304,6 +1343,12 @@ impl ReceiveTimeout {
             let _ = tx.cancel_timer(owner.to_erly(), &timer.to_erly());
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiveTimeoutArm {
+    Armed,
+    SubstrateClosed,
 }
 
 fn decode_timeout_fire(term: &DreamTerm) -> Option<DreamRef> {
@@ -1342,6 +1387,7 @@ pub(crate) fn is_system_message(term: &DreamTerm, _atom_table: &AtomTable) -> bo
 pub(crate) enum ContinueControl<S> {
     Continue(S),
     Hibernate(S),
+    SubstrateClosed(S),
     Stop { reason: EtfTerm, state: S },
 }
 
@@ -1359,8 +1405,10 @@ fn run_continue_chain<G: GenServer>(
         match dispatch_continue::<G>(state, cont) {
             ContinueApply::Done { state } => return ContinueControl::Continue(state),
             ContinueApply::Timeout { state, after_ms } => {
-                timer.arm(tx, pid, Duration::from_millis(after_ms));
-                return ContinueControl::Continue(state);
+                return match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
+                    ReceiveTimeoutArm::Armed => ContinueControl::Continue(state),
+                    ReceiveTimeoutArm::SubstrateClosed => ContinueControl::SubstrateClosed(state),
+                };
             }
             ContinueApply::Hibernate { state } => return ContinueControl::Hibernate(state),
             ContinueApply::Chain {
@@ -1407,6 +1455,10 @@ async fn drive<D: HostedDriver>(
 
     state = match D::started(&mut tx, &mut timer, &pid, state) {
         Served::Continue(next) | Served::Hibernate(next) => next,
+        Served::SubstrateClosed(state) => {
+            D::shutdown(&mut tx, &pid, state);
+            return;
+        }
         Served::Stopped => return,
     };
 
@@ -1418,6 +1470,10 @@ async fn drive<D: HostedDriver>(
             // The plain host has no dormant representation. Its task still
             // parks on the same unbounded receive as a hibernated server.
             ContinueControl::Hibernate(next) => state = next,
+            ContinueControl::SubstrateClosed(state) => {
+                D::shutdown(&mut tx, &pid, state);
+                return;
+            }
             ContinueControl::Stop { reason, state } => {
                 D::stop_continue(&mut tx, &pid, reason, state);
                 return;
@@ -1427,8 +1483,12 @@ async fn drive<D: HostedDriver>(
 
     // OTP `{ok, State, Timeout}`: arm the init receive-timeout before the first
     // wait (after the continue chain, matching OTP's ordering).
-    if let Timeout::After { after_ms } = init_timeout {
-        timer.arm(&mut tx, &pid, Duration::from_millis(after_ms));
+    if let Timeout::After { after_ms } = init_timeout
+        && timer.arm(&mut tx, &pid, Duration::from_millis(after_ms))
+            == ReceiveTimeoutArm::SubstrateClosed
+    {
+        D::shutdown(&mut tx, &pid, state);
+        return;
     }
 
     while let Some(event) = inbound_rx.recv().await {
@@ -1442,6 +1502,10 @@ async fn drive<D: HostedDriver>(
                 };
                 match D::serve_one(&mut tx, &mut timer, &pid, &atom_table, state, term) {
                     Served::Continue(next) | Served::Hibernate(next) => state = next,
+                    Served::SubstrateClosed(state) => {
+                        D::shutdown(&mut tx, &pid, state);
+                        return;
+                    }
                     Served::Stopped => return,
                 }
             }
@@ -1502,6 +1566,10 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
     let (mut state, mut hibernate_now) = match D::started(&mut tx, &mut timer, &pid, state) {
         Served::Continue(next) => (next, false),
         Served::Hibernate(next) => (next, true),
+        Served::SubstrateClosed(state) => {
+            D::shutdown(&mut tx, &pid, state);
+            return;
+        }
         Served::Stopped => return,
     };
     if let Some(cont) = init_continue {
@@ -1511,14 +1579,22 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                 state = next;
                 hibernate_now = true;
             }
+            ContinueControl::SubstrateClosed(state) => {
+                D::shutdown(&mut tx, &pid, state);
+                return;
+            }
             ContinueControl::Stop { reason, state } => {
                 D::stop_continue(&mut tx, &pid, reason, state);
                 return;
             }
         }
     }
-    if let Timeout::After { after_ms } = init_timeout {
-        timer.arm(&mut tx, &pid, Duration::from_millis(after_ms));
+    if let Timeout::After { after_ms } = init_timeout
+        && timer.arm(&mut tx, &pid, Duration::from_millis(after_ms))
+            == ReceiveTimeoutArm::SubstrateClosed
+    {
+        D::shutdown(&mut tx, &pid, state);
+        return;
     }
 
     let idle = hibernate_after.deadline();
@@ -1590,6 +1666,10 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                         state = nxt;
                         hibernate_now = true;
                     }
+                    Served::SubstrateClosed(state) => {
+                        D::shutdown(&mut tx, &pid, state);
+                        return;
+                    }
                     Served::Stopped => return,
                 }
             }
@@ -1610,6 +1690,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
 pub(crate) enum Served<S> {
     Continue(S),
     Hibernate(S),
+    SubstrateClosed(S),
     Stopped,
 }
 
@@ -1639,10 +1720,10 @@ pub(crate) fn serve_one_raw<G: GenServer>(
         ApplyResult::ContinueTimeout {
             state: next,
             after_ms,
-        } => {
-            timer.arm(tx, pid, Duration::from_millis(after_ms));
-            Served::Continue(next)
-        }
+        } => match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
+            ReceiveTimeoutArm::Armed => Served::Continue(next),
+            ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(next),
+        },
         ApplyResult::Hibernate(next) => Served::Hibernate(next),
         ApplyResult::Stop { reason, state } => {
             let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
@@ -1743,11 +1824,14 @@ fn serve_one_facade<G: RawGenServer>(
                     reply_router,
                 );
             }
-            timer.arm(tx, pid, Duration::from_millis(reply.after_ms));
-            Served::Continue(FacadeState {
+            let state = FacadeState {
                 inner: reply.state,
                 reply_router,
-            })
+            };
+            match timer.arm(tx, pid, Duration::from_millis(reply.after_ms)) {
+                ReceiveTimeoutArm::Armed => Served::Continue(state),
+                ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
+            }
         }
         raw::CallReply::ReplyHibernate(reply) => {
             if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
@@ -1771,11 +1855,14 @@ fn serve_one_facade<G: RawGenServer>(
             reply_router,
         }),
         raw::CallReply::DeferTimeout { state, after_ms } => {
-            timer.arm(tx, pid, Duration::from_millis(after_ms));
-            Served::Continue(FacadeState {
+            let state = FacadeState {
                 inner: state,
                 reply_router,
-            })
+            };
+            match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
+                ReceiveTimeoutArm::Armed => Served::Continue(state),
+                ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
+            }
         }
         raw::CallReply::DeferHibernate { state } => Served::Hibernate(FacadeState {
             inner: state,
