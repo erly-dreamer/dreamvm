@@ -2,7 +2,7 @@
 //!
 //! These drive the *real* host task (a spawned tokio task owning a real
 //! `erly_pg_host_tokio::PgHost` on a real Mode-A erly `Node`) through the
-//! synchronous [`PgHostHandle`] -- no mocking of the host. They verify:
+//! asynchronous [`PgHostHandle`] -- no mocking of the host. They verify:
 //!
 //! - a join via the handle is observable via `get_members` / `get_local_members`
 //!   (the command-in / query bridge round-trips through the task);
@@ -21,7 +21,10 @@
 //! are fabricated under the host node's name, which is exactly what real DREAM
 //! pids carry (the host node is created under the DREAM node's identity).
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -85,8 +88,8 @@ fn host_domain() -> VmIdentityDomain {
         .clone()
 }
 
-/// A multi-thread runtime so the synchronous `block_on` inside the handle's
-/// query path does not deadlock the single worker that also runs the host task.
+/// A multi-thread runtime for the real async host task and the test's explicit
+/// top-level waits on its query futures.
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -153,11 +156,11 @@ fn host_uses_the_domain_exact_non_default_creation() {
     assert_ne!(identity.creation(), 1);
 
     let member = local_pid(912);
-    handle
-        .join(group("exact-incarnation"), vec![member.clone()])
+    rt.block_on(handle.join(group("exact-incarnation"), vec![member.clone()]))
         .expect("the host accepts a member from the exact bound incarnation");
     assert_eq!(
-        handle.get_members(group("exact-incarnation")).unwrap(),
+        rt.block_on(handle.get_members(group("exact-incarnation")))
+            .unwrap(),
         vec![member.to_erly()]
     );
     handle.shutdown();
@@ -240,19 +243,22 @@ fn join_is_observable_via_get_members() {
     let (handle, _events) = spawn_host(&rt);
 
     let pid = local_pid(1);
-    handle
-        .join(group("workers"), vec![pid.clone()])
+    rt.block_on(handle.join(group("workers"), vec![pid.clone()]))
         .expect("join ok");
 
     assert_eq!(
-        handle.get_members(group("workers")).unwrap(),
+        rt.block_on(handle.get_members(group("workers"))).unwrap(),
         vec![pid.to_erly()]
     );
     assert_eq!(
-        handle.get_local_members(group("workers")).unwrap(),
+        rt.block_on(handle.get_local_members(group("workers")))
+            .unwrap(),
         vec![pid.to_erly()]
     );
-    assert_eq!(handle.which_groups().unwrap(), vec![group("workers")]);
+    assert_eq!(
+        rt.block_on(handle.which_groups()).unwrap(),
+        vec![group("workers")]
+    );
 
     handle.shutdown();
 }
@@ -278,21 +284,21 @@ fn scopes_are_independent_registries() {
     let p2 = local_pid(2);
 
     // Join the same group key `G` in BOTH scopes, with a different member each.
-    handle
-        .join_in(s1.clone(), group("g"), vec![p1.clone()])
+    rt.block_on(handle.join_in(s1.clone(), group("g"), vec![p1.clone()]))
         .expect("join in s1");
-    handle
-        .join_in(s2.clone(), group("g"), vec![p2.clone()])
+    rt.block_on(handle.join_in(s2.clone(), group("g"), vec![p2.clone()]))
         .expect("join in s2");
 
     // Each scope sees ONLY its own member -- the registries do not bleed.
     assert_eq!(
-        handle.get_members_in(s1.clone(), group("g")).unwrap(),
+        rt.block_on(handle.get_members_in(s1.clone(), group("g")))
+            .unwrap(),
         vec![p1.to_erly()],
         "s1's group g holds only p1"
     );
     assert_eq!(
-        handle.get_members_in(s2.clone(), group("g")).unwrap(),
+        rt.block_on(handle.get_members_in(s2.clone(), group("g")))
+            .unwrap(),
         vec![p2.to_erly()],
         "s2's group g holds only p2"
     );
@@ -300,34 +306,37 @@ fn scopes_are_independent_registries() {
     // The default `pg` scope was never joined, so it is empty -- proving the
     // default scope is its own registry too, distinct from s1/s2.
     assert!(
-        handle.get_members(group("g")).unwrap().is_empty(),
+        rt.block_on(handle.get_members(group("g")))
+            .unwrap()
+            .is_empty(),
         "the default pg scope is untouched by s1/s2 joins"
     );
 
     // which_groups is per-scope: group `g` exists in s1 and s2 but not pg.
     assert_eq!(
-        handle.which_groups_in(s1.clone()).unwrap(),
+        rt.block_on(handle.which_groups_in(s1.clone())).unwrap(),
         vec![group("g")]
     );
     assert_eq!(
-        handle.which_groups_in(s2.clone()).unwrap(),
+        rt.block_on(handle.which_groups_in(s2.clone())).unwrap(),
         vec![group("g")]
     );
-    assert!(handle.which_groups().unwrap().is_empty());
+    assert!(rt.block_on(handle.which_groups()).unwrap().is_empty());
 
     // Leaving in s1 must NOT affect s2: the isolation holds for removals too.
     assert!(
-        handle
-            .leave_in(s1.clone(), group("g"), vec![p1])
+        rt.block_on(handle.leave_in(s1.clone(), group("g"), vec![p1]))
             .expect("leave in s1"),
         "leave removed p1 from s1"
     );
     assert!(
-        handle.get_members_in(s1, group("g")).unwrap().is_empty(),
+        rt.block_on(handle.get_members_in(s1, group("g")))
+            .unwrap()
+            .is_empty(),
         "s1's group g is now empty"
     );
     assert_eq!(
-        handle.get_members_in(s2, group("g")).unwrap(),
+        rt.block_on(handle.get_members_in(s2, group("g"))).unwrap(),
         vec![p2.to_erly()],
         "s2 is unaffected by the leave in s1"
     );
@@ -341,16 +350,20 @@ fn leave_removes_the_member() {
     let (handle, _events) = spawn_host(&rt);
 
     let pid = local_pid(2);
-    handle
-        .join(group("workers"), vec![pid.clone()])
+    rt.block_on(handle.join(group("workers"), vec![pid.clone()]))
         .expect("join");
     assert!(
-        handle.leave(group("workers"), vec![pid]).expect("leave"),
+        rt.block_on(handle.leave(group("workers"), vec![pid]))
+            .expect("leave"),
         "leave removed the member"
     );
 
-    assert!(handle.get_members(group("workers")).unwrap().is_empty());
-    assert!(handle.which_groups().unwrap().is_empty());
+    assert!(
+        rt.block_on(handle.get_members(group("workers")))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(rt.block_on(handle.which_groups()).unwrap().is_empty());
 
     handle.shutdown();
 }
@@ -365,8 +378,8 @@ fn join_of_non_local_pid_surfaces_typed_pid_not_local() {
     // carrying the offending pid, so the pg BIF can build OTP's
     // error:{nolocal, Pid} reason without string-matching.
     let foreign = ErlPid::new(atom("other@127.0.0.1"), 7, 0, 1);
-    let err = handle
-        .join(group("workers"), vec![DreamPid::external(foreign.clone())])
+    let err = rt
+        .block_on(handle.join(group("workers"), vec![DreamPid::external(foreign.clone())]))
         .unwrap_err();
     assert!(
         matches!(&err, HostRuntimeError::PidNotLocal { pid } if *pid == foreign),
@@ -386,14 +399,13 @@ fn monitor_scope_subscriber_receives_join_notification() {
     let (handle, events) = spawn_host(&rt);
 
     let subscriber = local_pid(100);
-    let (ref_, snapshot) = handle
-        .monitor_scope(subscriber.to_erly())
+    let (ref_, snapshot) = rt
+        .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
     assert!(snapshot.is_empty(), "fresh scope snapshot is empty");
 
     let member = local_pid(101);
-    handle
-        .join(group("workers"), vec![member.clone()])
+    rt.block_on(handle.join(group("workers"), vec![member.clone()]))
         .expect("join");
 
     let drained = await_events(&events, 50);
@@ -423,14 +435,13 @@ fn monitor_group_only_sees_its_own_group() {
     let (handle, events) = spawn_host(&rt);
 
     let subscriber = local_pid(200);
-    let (_ref, members) = handle
-        .monitor(group("alpha"), subscriber.to_erly())
+    let (_ref, members) = rt
+        .block_on(handle.monitor(group("alpha"), subscriber.to_erly()))
         .expect("monitor");
     assert!(members.is_empty());
 
     // A join on a DIFFERENT group must not notify this group subscriber.
-    handle
-        .join(group("beta"), vec![local_pid(201)])
+    rt.block_on(handle.join(group("beta"), vec![local_pid(201)]))
         .expect("join beta");
     assert!(
         await_events(&events, 5).is_empty(),
@@ -439,8 +450,7 @@ fn monitor_group_only_sees_its_own_group() {
 
     // A join on the watched group DOES notify.
     let watched = local_pid(202);
-    handle
-        .join(group("alpha"), vec![watched.clone()])
+    rt.block_on(handle.join(group("alpha"), vec![watched.clone()]))
         .expect("join alpha");
     let drained = await_events(&events, 50);
     assert_eq!(drained.len(), 1);
@@ -458,25 +468,62 @@ fn demonitor_stops_notifications() {
     let (handle, events) = spawn_host(&rt);
 
     let subscriber = local_pid(300);
-    let (ref_, _snap) = handle
-        .monitor_scope(subscriber.to_erly())
+    let (ref_, _snap) = rt
+        .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
     let ref_ = local_ref(&ref_);
 
-    assert!(handle.demonitor(ref_.clone()).unwrap(), "known ref removed");
     assert!(
-        !handle.demonitor(ref_).unwrap(),
+        rt.block_on(handle.demonitor(ref_.clone())).unwrap(),
+        "known ref removed"
+    );
+    assert!(
+        !rt.block_on(handle.demonitor(ref_)).unwrap(),
         "unknown ref returns false"
     );
 
-    handle
-        .join(group("workers"), vec![local_pid(301)])
+    rt.block_on(handle.join(group("workers"), vec![local_pid(301)]))
         .expect("join");
     assert!(
         await_events(&events, 5).is_empty(),
         "no notification after demonitor"
     );
 
+    handle.shutdown();
+}
+
+/// Admitting a monitor is synchronous even though observing its reply is
+/// asynchronous. If the calling process exits before polling its completion,
+/// its exit cleanup is still ordered after the monitor command on the same
+/// host lane and removes the task-owned subscription.
+#[test]
+fn dropped_monitor_completion_is_cleaned_up_without_leaking_notifications() {
+    let rt = runtime();
+    let (handle, events) = spawn_host(&rt);
+    let subscriber = local_pid(350);
+
+    // Constructing the future admits MonitorScope immediately. Dropping it
+    // models a parked BIF completion being abandoned when its owner exits.
+    let completion = handle.monitor_scope(subscriber.to_erly());
+    drop(completion);
+    handle
+        .subscriber_down(subscriber)
+        .expect("subscriber cleanup is admitted after the monitor");
+
+    let member = local_pid(351);
+    rt.block_on(handle.join(group("workers"), vec![member]))
+        .expect("join after cleanup");
+    // A following command is a FIFO barrier: by the time it replies, the host
+    // has processed MonitorScope, SubscriberDown, Join, and the join's sink
+    // drain in that order.
+    rt.block_on(handle.which_groups())
+        .expect("host remains queryable");
+
+    assert!(
+        events.drain().is_empty(),
+        "owner-exit cleanup must remove the admitted subscription even when \
+         its completion future was never polled"
+    );
     handle.shutdown();
 }
 
@@ -496,19 +543,24 @@ fn duplicate_join_is_observed_with_multiplicity() {
     let (handle, _events) = spawn_host(&rt);
 
     let pid = local_pid(1);
-    handle.join(group("g"), vec![pid.clone()]).expect("join 1");
-    handle.join(group("g"), vec![pid.clone()]).expect("join 2");
+    rt.block_on(handle.join(group("g"), vec![pid.clone()]))
+        .expect("join 1");
+    rt.block_on(handle.join(group("g"), vec![pid.clone()]))
+        .expect("join 2");
 
     assert_eq!(
-        handle.get_members(group("g")).unwrap(),
+        rt.block_on(handle.get_members(group("g"))).unwrap(),
         vec![pid.to_erly(), pid.to_erly()],
         "two joins list the pid twice"
     );
 
     // One leave removes one occurrence; the pid is still a member.
-    assert!(handle.leave(group("g"), vec![pid.clone()]).expect("leave"));
+    assert!(
+        rt.block_on(handle.leave(group("g"), vec![pid.clone()]))
+            .expect("leave")
+    );
     assert_eq!(
-        handle.get_members(group("g")).unwrap(),
+        rt.block_on(handle.get_members(group("g"))).unwrap(),
         vec![pid.to_erly()],
         "one leave removes exactly one occurrence"
     );
@@ -537,11 +589,13 @@ fn dead_member_is_removed_from_all_its_groups() {
 
     // The member joins three groups (one with multiplicity 2); a bystander
     // shares one group so we can prove only the dead pid is reaped.
-    handle.join(group("ga"), vec![member.clone()]).expect("ga");
-    handle.join(group("gb"), vec![member.clone()]).expect("gb1");
-    handle.join(group("gb"), vec![member.clone()]).expect("gb2");
-    handle
-        .join(group("gc"), vec![member.clone(), bystander.clone()])
+    rt.block_on(handle.join(group("ga"), vec![member.clone()]))
+        .expect("ga");
+    rt.block_on(handle.join(group("gb"), vec![member.clone()]))
+        .expect("gb1");
+    rt.block_on(handle.join(group("gb"), vec![member.clone()]))
+        .expect("gb2");
+    rt.block_on(handle.join(group("gc"), vec![member.clone(), bystander.clone()]))
         .expect("gc");
 
     // The member died (the scheduler observed its DREAM process exit).
@@ -549,22 +603,26 @@ fn dead_member_is_removed_from_all_its_groups() {
 
     // It is gone from every group -- including the one it joined twice.
     assert!(
-        handle.get_members(group("ga")).unwrap().is_empty(),
+        rt.block_on(handle.get_members(group("ga")))
+            .unwrap()
+            .is_empty(),
         "ga emptied"
     );
     assert!(
-        handle.get_members(group("gb")).unwrap().is_empty(),
+        rt.block_on(handle.get_members(group("gb")))
+            .unwrap()
+            .is_empty(),
         "gb emptied (both occurrences reaped)"
     );
     // The bystander survives in the shared group; only the dead pid left.
     assert_eq!(
-        handle.get_members(group("gc")).unwrap(),
+        rt.block_on(handle.get_members(group("gc"))).unwrap(),
         vec![bystander.to_erly()],
         "gc keeps the live bystander, drops the dead member"
     );
     // which_groups reflects the now-empty groups being pruned.
     assert_eq!(
-        handle.which_groups().unwrap(),
+        rt.block_on(handle.which_groups()).unwrap(),
         vec![group("gc")],
         "ga/gb pruned, only gc remains"
     );
@@ -584,13 +642,15 @@ fn dead_member_fires_leave_notifications_to_subscribers() {
     let (handle, events) = spawn_host(&rt);
 
     let subscriber = local_pid(100);
-    let (ref_, _snap) = handle
-        .monitor_scope(subscriber.to_erly())
+    let (ref_, _snap) = rt
+        .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
 
     let member = local_pid(101);
-    handle.join(group("g1"), vec![member.clone()]).expect("g1");
-    handle.join(group("g2"), vec![member.clone()]).expect("g2");
+    rt.block_on(handle.join(group("g1"), vec![member.clone()]))
+        .expect("g1");
+    rt.block_on(handle.join(group("g2"), vec![member.clone()]))
+        .expect("g2");
     // Drain the two join notifications so we observe only the death's leaves.
     // Both joins must accumulate before we proceed -- under parallel load they
     // can arrive across separate service cycles, so wait for the full count
@@ -650,21 +710,23 @@ fn dead_member_is_reaped_across_independent_scopes() {
     let s2 = atom("s2");
 
     let member = local_pid(1);
-    handle
-        .join_in(s1.clone(), group("g"), vec![member.clone()])
+    rt.block_on(handle.join_in(s1.clone(), group("g"), vec![member.clone()]))
         .expect("join s1");
-    handle
-        .join_in(s2.clone(), group("g"), vec![member.clone()])
+    rt.block_on(handle.join_in(s2.clone(), group("g"), vec![member.clone()]))
         .expect("join s2");
 
     handle.member_down(member).expect("member_down");
 
     assert!(
-        handle.get_members_in(s1, group("g")).unwrap().is_empty(),
+        rt.block_on(handle.get_members_in(s1, group("g")))
+            .unwrap()
+            .is_empty(),
         "reaped from s1"
     );
     assert!(
-        handle.get_members_in(s2, group("g")).unwrap().is_empty(),
+        rt.block_on(handle.get_members_in(s2, group("g")))
+            .unwrap()
+            .is_empty(),
         "reaped from s2"
     );
 
@@ -696,10 +758,12 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
     // local join still round-trips. (A disconnect of an unknown peer is a
     // no-op in PgHost, so local membership is unaffected.)
     let pid = local_pid(400);
-    handle
-        .join(group("g"), vec![pid.clone()])
+    rt.block_on(handle.join(group("g"), vec![pid.clone()]))
         .expect("join after peer events");
-    assert_eq!(handle.get_members(group("g")).unwrap(), vec![pid.to_erly()]);
+    assert_eq!(
+        rt.block_on(handle.get_members(group("g"))).unwrap(),
+        vec![pid.to_erly()]
+    );
 
     handle.shutdown();
 }
@@ -718,18 +782,18 @@ fn peer_pid(node: &str, id: u32) -> ErlPid {
 /// Poll a query until it satisfies `done` or `tries` short sleeps elapse. The
 /// inbound `peer_message` is fire-and-forget (applied by the async task), so a
 /// bounded retry is the deterministic way to observe it from a sync test.
-fn await_until<T>(
-    mut query: impl FnMut() -> Result<T, HostRuntimeError>,
-    done: impl Fn(&T) -> bool,
-    tries: usize,
-) -> T {
-    let mut last = query().expect("query ok");
+fn await_until<T, F, Fut>(rt: &Runtime, mut query: F, done: impl Fn(&T) -> bool, tries: usize) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, HostRuntimeError>>,
+{
+    let mut last = rt.block_on(query()).expect("query ok");
     for _ in 0..tries {
         if done(&last) {
             return last;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-        last = query().expect("query ok");
+        last = rt.block_on(query()).expect("query ok");
     }
     last
 }
@@ -777,10 +841,17 @@ fn inbound_peer_message_populates_remote_overlay() {
         ]))
         .expect("inbound local_data accepted");
 
-    let members = await_until(|| handle.get_members(group("g")), |m| !m.is_empty(), 50);
+    let members = await_until(
+        &rt,
+        || handle.get_members(group("g")),
+        |m| !m.is_empty(),
+        50,
+    );
     assert_eq!(members, vec![member], "remote member in the overlay");
     assert!(
-        handle.get_local_members(group("g")).unwrap().is_empty(),
+        rt.block_on(handle.get_local_members(group("g")))
+            .unwrap()
+            .is_empty(),
         "remote member is not local"
     );
 
@@ -842,7 +913,12 @@ fn handle_message_forwards_inbound_term_into_host() {
     );
     process.handle_message(local_data_dream);
 
-    let members = await_until(|| bif_handle.get_members(group("g")), |m| !m.is_empty(), 50);
+    let members = await_until(
+        &rt,
+        || bif_handle.get_members(group("g")),
+        |m| !m.is_empty(),
+        50,
+    );
     assert_eq!(
         members,
         vec![member],
@@ -881,11 +957,11 @@ fn supervised_host_lifecycle_owns_the_task() {
 
     // While the process lives, the host serves queries through the BIF handle.
     let member = local_pid(500);
-    bif_handle
-        .join(group("workers"), vec![member.clone()])
+    rt.block_on(bif_handle.join(group("workers"), vec![member.clone()]))
         .expect("join while alive");
     assert_eq!(
-        bif_handle.get_members(group("workers")).unwrap(),
+        rt.block_on(bif_handle.get_members(group("workers")))
+            .unwrap(),
         vec![member.to_erly()]
     );
 
@@ -901,7 +977,7 @@ fn supervised_host_lifecycle_owns_the_task() {
     // then reports HostGone on its next query (retry to let the task wind down).
     let mut last = Ok(vec![]);
     for _ in 0..50 {
-        last = bif_handle.which_groups();
+        last = rt.block_on(bif_handle.which_groups());
         if last.is_err() {
             break;
         }
@@ -925,7 +1001,7 @@ fn host_gone_after_shutdown() {
     // task wind down.
     let mut last = Ok(vec![]);
     for _ in 0..50 {
-        last = handle.which_groups();
+        last = rt.block_on(handle.which_groups());
         if last.is_err() {
             break;
         }

@@ -104,6 +104,7 @@ struct MeshPgNode {
     dist_rx: DistInboxReceiver,
     host_drive: RustProcessHost<SupervisedPgHost>,
     pg: PgHostHandle,
+    runtime: tokio::runtime::Handle,
 }
 
 impl MeshPgNode {
@@ -176,6 +177,7 @@ impl MeshPgNode {
             dist_rx,
             host_drive,
             pg,
+            runtime: runtime.clone(),
         }
     }
 
@@ -226,8 +228,8 @@ impl MeshPgNode {
 
     /// pg `get_members` for `GROUP`.
     fn members(&self) -> Vec<ErlPid> {
-        self.pg
-            .get_members(EtfTerm::Atom(erl_atom(GROUP)))
+        self.runtime
+            .block_on(self.pg.get_members(EtfTerm::Atom(erl_atom(GROUP))))
             .expect("get_members")
     }
 }
@@ -403,9 +405,11 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     // This exercises the sync-on-connect (local_data reply to n4's discover):
     // n4 must see this member after the cluster forms.
     let n1_member = n1.local_member(101);
-    n1.pg
-        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![n1_member.clone()])
-        .expect("n1 joins its pg member");
+    rt.block_on(
+        n1.pg
+            .join(EtfTerm::Atom(erl_atom(GROUP)), vec![n1_member.clone()]),
+    )
+    .expect("n1 joins its pg member");
 
     // Pump n1 briefly so the join is registered in the host task state.
     rt.block_on(async {
@@ -421,9 +425,11 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     let mut n4 = MeshPgNode::build(NODE_NAMES[3], epmd_addr, c3, k3, ca, rt.handle());
 
     let n4_member = n4.local_member(401);
-    n4.pg
-        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![n4_member.clone()])
-        .expect("n4 joins its pg member");
+    rt.block_on(
+        n4.pg
+            .join(EtfTerm::Atom(erl_atom(GROUP)), vec![n4_member.clone()]),
+    )
+    .expect("n4 joins its pg member");
 
     // --- Step 5: n4 dials n1 (the seeds-mechanism workaround). ---
     // n4 seeds n1 only; n1/n2/n3 do not pre-configure n4.
@@ -474,9 +480,9 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     // n1 had its member joined before n4 connected, so this exercises the
     // sync-on-connect (local_data reply) path. We allow 100 cycles (2s).
     //
-    // Pattern mirrors pg_cross_node_convergence.rs: each iteration is a
-    // separate block_on call so `members()` (which calls PgHostHandle::recv
-    // -> block_on internally) runs OUTSIDE any async context.
+    // Pattern mirrors pg_cross_node_convergence.rs: each iteration drives the
+    // wire to completion, then the synchronous test harness waits on the
+    // handle's query future outside any async context.
     let mut pg_n4_sees_n1 = false;
     for _ in 0..100 {
         rt.block_on(async {

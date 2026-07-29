@@ -1,26 +1,28 @@
-//! [`PgHostHandle`]: the synchronous API the pg BIFs drive, plus
+//! [`PgHostHandle`]: the asynchronous API the pg BIFs drive, plus
 //! [`SupervisedPgHost`], the `RustProcess` that ties the host task's lifecycle
 //! to a DREAM process.
 //!
 //! # The bridge, end to end
 //!
 //! ```text
-//!            sync DREAM world                    async host task
+//!          scheduler / async caller              async host task
 //!   ----------------------------------    -----------------------------
 //!   PgHostHandle::join(...)  -> cmd ->     command_rx.recv()
-//!                            <- reply -    oneshot (block_on)
+//!                            <- reply -    oneshot (await)
 //!                                          pg.join(...) / notify / broadcast
 //!   scheduler.drain_events() <- HostEvent  sink mailbox -> std::mpsc
 //! ```
 //!
-//! - Commands flow over a `tokio::sync::mpsc` (sync side `send`s; async task
-//!   `recv`s). Query commands carry a `oneshot` reply the handle blocks on via
-//!   the stored runtime [`Handle`] (`block_on`), exactly as `dreamvm-bif-pg`'s
-//!   `PgScope` bridges its client.
+//! - Commands flow over a `tokio::sync::mpsc` (the caller enqueues
+//!   synchronously; the async task `recv`s). Query commands carry a `oneshot`
+//!   reply exposed as a future. Enqueue-before-return is load-bearing: once an
+//!   operation is admitted, dropping its completion does not cancel the host
+//!   side effect.
 //! - Notifications flow back over a `std::sync::mpsc` the scheduler drains
 //!   ([`PgHostHandle::drain_events`]), modelled on the active-mode
 //!   socket_delivery path.
 
+use std::future::Future;
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as std_channel};
 
 use dreamvm_process::{PendingMessage, PendingMessageTracker};
@@ -39,7 +41,7 @@ use crate::command::{HostCommand, HostEvent, PgOutbound, ScopeSnapshot};
 use crate::error::HostRuntimeError;
 use crate::task;
 
-/// A synchronous handle onto the supervised pg host task.
+/// A nonblocking handle onto the supervised pg host task.
 ///
 /// Clone cheaply: every clone shares the same command channel into the one host
 /// task. The pg BIF surface holds a handle and drives the local pg BIFs
@@ -47,16 +49,14 @@ use crate::task;
 /// `get_members` / `which_groups` / `get_local_members`); the node coordinator
 /// drives the peer-event entry points.
 ///
-/// Query methods block the calling thread on a `oneshot` via the stored runtime
-/// [`Handle`]. They must NOT be called from within an async context (the
-/// `block_on` contract), which holds for the synchronous scheduler/BIF call
-/// path.
+/// Query methods enqueue their command synchronously and return a future for
+/// the reply. They never drive a Tokio runtime or block the calling thread.
+/// Dropping the returned future abandons only the reply; the admitted host
+/// operation still runs.
 #[derive(Clone)]
 pub struct PgHostHandle {
     /// Outbound command channel into the host task.
     command_tx: UnboundedSender<HostCommand>,
-    /// Runtime handle used to `block_on` query replies.
-    runtime: Handle,
     /// The VM authority which owns every identity the host creates.
     identity_domain: VmIdentityDomain,
     /// Exact distributed incarnation captured when the host was created.
@@ -174,7 +174,6 @@ impl PgHostHandle {
         Ok((
             Self {
                 command_tx,
-                runtime,
                 identity_domain,
                 bound_identity,
                 default_scope,
@@ -212,7 +211,7 @@ impl PgHostHandle {
     /// `pg:join(Scope, Group, PidOrPids)` -- add `pids` to `group` in `scope`
     /// atomically.
     ///
-    /// Blocks until the host task applies the join (a single
+    /// The returned future resolves after the host task applies the join (a single
     /// `PgHost::join_many`, OTP-atomic over the whole add set). A non-local
     /// pid surfaces as the typed [`HostRuntimeError::PidNotLocal`] carrying the
     /// offending pid, so the BIF can build OTP's `error:{nolocal, Pid}`. `scope`
@@ -223,19 +222,26 @@ impl PgHostHandle {
         scope: Atom,
         group: EtfTerm,
         pids: Vec<DreamPid>,
-    ) -> Result<(), HostRuntimeError> {
+    ) -> impl Future<Output = Result<(), HostRuntimeError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Join {
+        let admitted = self.send(HostCommand::Join {
             scope,
             group,
             pids: pids.into_iter().map(|pid| pid.to_erly()).collect(),
             reply,
-        })?;
-        self.recv(rx)?
+        });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)?
+        }
     }
 
     /// `pg:join/3` against the default scope. See [`Self::join_in`].
-    pub fn join(&self, group: EtfTerm, pids: Vec<DreamPid>) -> Result<(), HostRuntimeError> {
+    pub fn join(
+        &self,
+        group: EtfTerm,
+        pids: Vec<DreamPid>,
+    ) -> impl Future<Output = Result<(), HostRuntimeError>> + Send + 'static {
         self.join_in(self.default_scope.clone(), group, pids)
     }
 
@@ -251,19 +257,26 @@ impl PgHostHandle {
         scope: Atom,
         group: EtfTerm,
         pids: Vec<DreamPid>,
-    ) -> Result<bool, HostRuntimeError> {
+    ) -> impl Future<Output = Result<bool, HostRuntimeError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Leave {
+        let admitted = self.send(HostCommand::Leave {
             scope,
             group,
             pids: pids.into_iter().map(|pid| pid.to_erly()).collect(),
             reply,
-        })?;
-        self.recv(rx)?
+        });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)?
+        }
     }
 
     /// `pg:leave/3` against the default scope. See [`Self::leave_in`].
-    pub fn leave(&self, group: EtfTerm, pids: Vec<DreamPid>) -> Result<bool, HostRuntimeError> {
+    pub fn leave(
+        &self,
+        group: EtfTerm,
+        pids: Vec<DreamPid>,
+    ) -> impl Future<Output = Result<bool, HostRuntimeError>> + Send + 'static {
         self.leave_in(self.default_scope.clone(), group, pids)
     }
 
@@ -277,14 +290,18 @@ impl PgHostHandle {
         &self,
         scope: Atom,
         subscriber: ErlPid,
-    ) -> Result<(ErlRef, ScopeSnapshot), HostRuntimeError> {
+    ) -> impl Future<Output = Result<(ErlRef, ScopeSnapshot), HostRuntimeError>> + Send + 'static
+    {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::MonitorScope {
+        let admitted = self.send(HostCommand::MonitorScope {
             scope,
             subscriber,
             reply,
-        })?;
-        self.recv(rx)?
+        });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)?
+        }
     }
 
     /// `pg:monitor_scope/1` against the default scope. See
@@ -292,7 +309,8 @@ impl PgHostHandle {
     pub fn monitor_scope(
         &self,
         subscriber: ErlPid,
-    ) -> Result<(ErlRef, ScopeSnapshot), HostRuntimeError> {
+    ) -> impl Future<Output = Result<(ErlRef, ScopeSnapshot), HostRuntimeError>> + Send + 'static
+    {
         self.monitor_scope_in(self.default_scope.clone(), subscriber)
     }
 
@@ -305,15 +323,19 @@ impl PgHostHandle {
         scope: Atom,
         group: EtfTerm,
         subscriber: ErlPid,
-    ) -> Result<(ErlRef, Vec<ErlPid>), HostRuntimeError> {
+    ) -> impl Future<Output = Result<(ErlRef, Vec<ErlPid>), HostRuntimeError>> + Send + 'static
+    {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Monitor {
+        let admitted = self.send(HostCommand::Monitor {
             scope,
             group,
             subscriber,
             reply,
-        })?;
-        self.recv(rx)?
+        });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)?
+        }
     }
 
     /// `pg:monitor/2` against the default scope. See [`Self::monitor_in`].
@@ -321,25 +343,36 @@ impl PgHostHandle {
         &self,
         group: EtfTerm,
         subscriber: ErlPid,
-    ) -> Result<(ErlRef, Vec<ErlPid>), HostRuntimeError> {
+    ) -> impl Future<Output = Result<(ErlRef, Vec<ErlPid>), HostRuntimeError>> + Send + 'static
+    {
         self.monitor_in(self.default_scope.clone(), group, subscriber)
     }
 
     /// `pg:demonitor(Scope, Ref)` -- stop the subscription `ref_` in `scope`.
     ///
     /// Returns `true` if a subscription was removed, `false` for an unknown ref.
-    pub fn demonitor_in(&self, scope: Atom, ref_: DreamRef) -> Result<bool, HostRuntimeError> {
+    pub fn demonitor_in(
+        &self,
+        scope: Atom,
+        ref_: DreamRef,
+    ) -> impl Future<Output = Result<bool, HostRuntimeError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Demonitor {
+        let admitted = self.send(HostCommand::Demonitor {
             scope,
             ref_: ref_.to_erly(),
             reply,
-        })?;
-        self.recv(rx)
+        });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)
+        }
     }
 
     /// `pg:demonitor/2` against the default scope. See [`Self::demonitor_in`].
-    pub fn demonitor(&self, ref_: DreamRef) -> Result<bool, HostRuntimeError> {
+    pub fn demonitor(
+        &self,
+        ref_: DreamRef,
+    ) -> impl Future<Output = Result<bool, HostRuntimeError>> + Send + 'static {
         self.demonitor_in(self.default_scope.clone(), ref_)
     }
 
@@ -348,18 +381,24 @@ impl PgHostHandle {
         &self,
         scope: Atom,
         group: EtfTerm,
-    ) -> Result<Vec<ErlPid>, HostRuntimeError> {
+    ) -> impl Future<Output = Result<Vec<ErlPid>, HostRuntimeError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::GetMembers {
+        let admitted = self.send(HostCommand::GetMembers {
             scope,
             group,
             reply,
-        })?;
-        self.recv(rx)
+        });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)
+        }
     }
 
     /// `pg:get_members/2` against the default scope. See [`Self::get_members_in`].
-    pub fn get_members(&self, group: EtfTerm) -> Result<Vec<ErlPid>, HostRuntimeError> {
+    pub fn get_members(
+        &self,
+        group: EtfTerm,
+    ) -> impl Future<Output = Result<Vec<ErlPid>, HostRuntimeError>> + Send + 'static {
         self.get_members_in(self.default_scope.clone(), group)
     }
 
@@ -368,32 +407,57 @@ impl PgHostHandle {
         &self,
         scope: Atom,
         group: EtfTerm,
-    ) -> Result<Vec<ErlPid>, HostRuntimeError> {
+    ) -> impl Future<Output = Result<Vec<ErlPid>, HostRuntimeError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::GetLocalMembers {
+        let admitted = self.send(HostCommand::GetLocalMembers {
             scope,
             group,
             reply,
-        })?;
-        self.recv(rx)
+        });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)
+        }
     }
 
     /// `pg:get_local_members/2` against the default scope. See
     /// [`Self::get_local_members_in`].
-    pub fn get_local_members(&self, group: EtfTerm) -> Result<Vec<ErlPid>, HostRuntimeError> {
+    pub fn get_local_members(
+        &self,
+        group: EtfTerm,
+    ) -> impl Future<Output = Result<Vec<ErlPid>, HostRuntimeError>> + Send + 'static {
         self.get_local_members_in(self.default_scope.clone(), group)
     }
 
     /// `pg:which_groups(Scope)` -- all known groups in `scope` (local + remote).
-    pub fn which_groups_in(&self, scope: Atom) -> Result<Vec<EtfTerm>, HostRuntimeError> {
+    pub fn which_groups_in(
+        &self,
+        scope: Atom,
+    ) -> impl Future<Output = Result<Vec<EtfTerm>, HostRuntimeError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::WhichGroups { scope, reply })?;
-        self.recv(rx)
+        let admitted = self.send(HostCommand::WhichGroups { scope, reply });
+        async move {
+            admitted?;
+            rx.await.map_err(|_| HostRuntimeError::HostGone)
+        }
     }
 
     /// `pg:which_groups/1` against the default scope. See [`Self::which_groups_in`].
-    pub fn which_groups(&self) -> Result<Vec<EtfTerm>, HostRuntimeError> {
+    pub fn which_groups(
+        &self,
+    ) -> impl Future<Output = Result<Vec<EtfTerm>, HostRuntimeError>> + Send + 'static {
         self.which_groups_in(self.default_scope.clone())
+    }
+
+    /// Cancel every subscription owned by an exited DREAM process.
+    ///
+    /// This is fire-and-forget and is ordered behind commands already admitted
+    /// through this handle. In particular, a `Monitor` command is enqueued
+    /// before its completion future is returned, so an immediate process exit
+    /// cannot let the later subscription escape this cleanup.
+    #[doc(hidden)]
+    pub fn subscriber_down(&self, pid: DreamPid) -> Result<(), HostRuntimeError> {
+        self.send(HostCommand::SubscriberDown { pid: pid.to_erly() })
     }
 
     /// Register `scope` under its name and enter peer-broadcast mode
@@ -498,14 +562,6 @@ impl PgHostHandle {
             });
         }
         Ok(())
-    }
-
-    /// Block on a reply oneshot, mapping a dropped sender to
-    /// [`HostRuntimeError::HostGone`].
-    fn recv<T>(&self, rx: oneshot::Receiver<T>) -> Result<T, HostRuntimeError> {
-        self.runtime
-            .block_on(rx)
-            .map_err(|_| HostRuntimeError::HostGone)
     }
 }
 

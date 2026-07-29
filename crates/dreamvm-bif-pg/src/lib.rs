@@ -71,11 +71,10 @@
 //!
 //! ## Runtime stance
 //!
-//! The client surface is async: [`PgBifDispatch::dispatch`] returns a trap
-//! outcome holding a future, so the scheduler thread never blocks on a network
-//! round-trip. The host surface is synchronous from the BIF layer's point of
-//! view; [`PgHostBifDispatch`] blocks on the host task internally and the async
-//! bridge lives inside the handle.
+//! Both dispatch surfaces use native trap outcomes for wait-bearing work. The
+//! client parks the calling process while an RPC completes; the host admits a
+//! command synchronously and parks that process while the supervised host task
+//! replies. Neither path blocks a scheduler thread.
 //!
 //! The client path is generic over the distribution adapter so tests inject a
 //! mock without a live peer; production code uses the `*Prod` aliases that bind

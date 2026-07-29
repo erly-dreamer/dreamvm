@@ -134,10 +134,11 @@ pub(crate) async fn run(
     // See `drain_outbound` for the erly-seam note on multi-scope `ToPid`.
     let default_scope_name = default_scope.as_str().to_owned();
 
-    // Ref -> DREAM subscriber pid. Populated on MonitorScope / Monitor, pruned
-    // on Demonitor, consulted when routing a harvested notification. Shared
-    // across scopes (refs are globally unique).
-    let mut subscribers: HashMap<ErlRef, ErlPid> = HashMap::new();
+    // Ref -> (DREAM subscriber pid, scope). Populated on MonitorScope /
+    // Monitor, pruned on Demonitor or SubscriberDown, and consulted when
+    // routing a harvested notification. The scope lets owner-exit cleanup
+    // cancel the reference in the registry that created it.
+    let mut subscribers: HashMap<ErlRef, (ErlPid, Atom)> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -292,7 +293,7 @@ async fn service_command(
     node: &Node,
     scopes: &mut HashMap<Atom, PgHost>,
     sink_pid: &ErlPid,
-    subscribers: &mut HashMap<ErlRef, ErlPid>,
+    subscribers: &mut HashMap<ErlRef, (ErlPid, Atom)>,
     cmd: HostCommand,
 ) {
     match cmd {
@@ -341,10 +342,10 @@ async fn service_command(
             // Subscribe the sink, not the DREAM pid: notifications land in the
             // sink mailbox and the Ref maps them back to `subscriber`.
             let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
+            let pg = scope_mut(scopes, scope.clone(), &mut sub);
             let result = match pg.monitor_scope(&mut sub, sink_pid.clone()) {
                 Ok((ref_, snapshot)) => {
-                    subscribers.insert(ref_.clone(), subscriber);
+                    subscribers.insert(ref_.clone(), (subscriber, scope));
                     Ok((ref_, snapshot))
                 }
                 Err(e) => Err(map_host_error(e, &sub, &[])),
@@ -358,10 +359,10 @@ async fn service_command(
             reply,
         } => {
             let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
+            let pg = scope_mut(scopes, scope.clone(), &mut sub);
             let result = match pg.monitor(&mut sub, group, sink_pid.clone()) {
                 Ok((ref_, members)) => {
-                    subscribers.insert(ref_.clone(), subscriber);
+                    subscribers.insert(ref_.clone(), (subscriber, scope));
                     Ok((ref_, members))
                 }
                 Err(e) => Err(map_host_error(e, &sub, &[])),
@@ -374,6 +375,22 @@ async fn service_command(
             let removed = pg.demonitor(&mut sub, ref_.clone());
             subscribers.remove(&ref_);
             let _ = reply.send(removed);
+        }
+        HostCommand::SubscriberDown { pid } => {
+            let owned: Vec<(ErlRef, Atom)> = subscribers
+                .iter()
+                .filter(|(_ref, (owner, _scope))| owner == &pid)
+                .map(|(ref_, (_owner, scope))| (ref_.clone(), scope.clone()))
+                .collect();
+            if !owned.is_empty() {
+                let mut sub = node.substrate().await;
+                for (ref_, scope) in owned {
+                    subscribers.remove(&ref_);
+                    if let Some(pg) = scopes.get_mut(&scope) {
+                        let _ = pg.demonitor(&mut sub, ref_);
+                    }
+                }
+            }
         }
         HostCommand::GetMembers {
             scope,
@@ -546,7 +563,7 @@ fn node_self_pid(scopes: &HashMap<Atom, PgHost>) -> ErlPid {
 /// regardless of which scope produced it.
 fn drain_sink(
     sink_mb: &mut erly_node_tokio::AsyncMailbox,
-    subscribers: &HashMap<ErlRef, ErlPid>,
+    subscribers: &HashMap<ErlRef, (ErlPid, Atom)>,
     event_tx: &StdSender<HostEvent>,
 ) {
     while let Ok(Some(event)) = sink_mb.try_recv() {
@@ -556,7 +573,7 @@ fn drain_sink(
         let Some(ref_) = notification_ref(&term) else {
             continue;
         };
-        let Some(subscriber) = subscribers.get(&ref_) else {
+        let Some((subscriber, _scope)) = subscribers.get(&ref_) else {
             continue;
         };
         // The receiver is dropped only if the scheduler tore the bridge down;

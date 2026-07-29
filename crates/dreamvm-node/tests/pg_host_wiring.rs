@@ -175,7 +175,9 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
     let mut got = vec![];
     let group = EtfTerm::Atom(erl_atom("g"));
     for _ in 0..50 {
-        got = bif_handle.get_members(group.clone()).expect("get_members");
+        got = rt
+            .block_on(bif_handle.get_members(group.clone()))
+            .expect("get_members");
         if !got.is_empty() {
             break;
         }
@@ -188,8 +190,7 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
     );
     // The member is remote, so local members stay empty.
     assert!(
-        bif_handle
-            .get_local_members(group)
+        rt.block_on(bif_handle.get_local_members(group))
             .expect("get_local_members")
             .is_empty()
     );
@@ -242,7 +243,7 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
         ]))
         .expect("local_data");
 
-    let mut dispatch = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table));
+    let dispatch = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table));
     let get_members = dispatch
         .lookup("pg", "get_members", 2)
         .expect("get_members host BIF");
@@ -254,13 +255,16 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
         .expect("valid local caller pid");
     let mut members = Term::nil();
     for _ in 0..50 {
+        let _runtime = rt.enter();
         members = dispatch
             .dispatch(
                 get_members,
                 &[scope_term.clone(), group_term.clone()],
                 &test_caller,
             )
-            .expect("get_members ok");
+            .expect("get_members ok")
+            .into_sync_result()
+            .expect("off-slot host BIF completes synchronously");
         if !matches!(members.view(), ReprView::Nil) {
             break;
         }

@@ -37,12 +37,16 @@ These cover Phoenix.PubSub's pg-based broadcast membership query surface.
 
 ### Architecture
 
-- `PgScope` -- wraps `PgClient<DistConnection>` via `Arc<tokio::sync::Mutex>`
-  with a `Handle`. Exposes async query methods. `block_on` bridges from the
-  sync BIF dispatch layer to the async pg client.
+- `PgScope` -- wraps `PgClient<DistConnection>` via
+  `Arc<tokio::sync::Mutex>` and exposes async query methods.
 - `PgBifDispatch` -- stateful dispatch table holding `Arc<PgScope>` and
   `Arc<AtomTable>`. Exposes `lookup(module, fn, arity) -> Option<PgBifId>`
-  and `dispatch(id, args) -> Result<Term, Exception>`.
+  and `dispatch(id, args) -> Result<NativeOutcome, Exception>`. Wait-bearing
+  RPCs park the calling process through the shared native-trap seam.
+- `PgHostBifDispatch` -- the local-host dispatch table. Its task-owned mutable
+  state is reached through the host command lane, so `dispatch` takes `&self`
+  and one table can be shared by concurrent scheduler workers without an
+  exclusive wrapper lock.
 - `term_conv` -- minimal DREAM<->ETF converter for pg BIF arguments and
   results. Covers atoms, integers, binaries, tuples, lists, pids.
 - `error` -- `PgBifError` type; Scope/group shape errors map to `badarg`,
@@ -84,7 +88,8 @@ Across the suite the coverage is:
 - `etf_pids_to_dream_list` / `etf_groups_to_dream_list` result conversion
 - host `join/leave/monitor_scope/monitor/demonitor/get_members/
   get_local_members/which_groups` against the real host
-- subscriber-cleanup sweep on subscriber exit
+- task-owned subscriber cleanup, including a monitor whose reply completion
+  was dropped before the caller observed its reference
 - `PgBifError` -> `Exception` mapping (error classes + reason atoms)
 
 `tests/oracle.rs` loads the committed `tests/oracles/pg_oracle.toml` and
@@ -232,16 +237,16 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 
 - ~~**`pg:monitor_scope/1` and `pg:monitor/2` caller-pid sentinel.**~~
   CLOSED: the real caller pid is now threaded through `dispatch(id, args,
-  caller_pid: &dreamvm_term::Pid)`. `PgHostBifDispatch` maintains a
-  provenance-preserving `subscriber_map`
-  (Ref -> caller_pid) and exposes `cleanup_dead_subscriber(pid)` which
-  sweeps all refs for the dead pid and calls the host's `demonitor`. This
-  mirrors OTP `data_publisher`'s `{'DOWN', subscribe}` -> `remove_subscribe`
-  path (`data_publisher.erl` line 261). The interpreter wiring (Signal::Down
-  -> cleanup_dead_subscriber) is deferred until the PgHostBifDispatch context
-  slot lands in the scheduler; the mechanism itself is complete and covered
-  by 4 new tests (`cleanup_dead_subscriber_removes_*`, `_is_idempotent`,
-  `_does_not_touch_other_subscribers`).
+  caller_pid: &dreamvm_term::Pid)`. The host task maintains the
+  provenance-preserving `Ref -> (caller_pid, scope)` map and accepts an ordered
+  `SubscriberDown` command through `cleanup_dead_subscriber(pid)`. Keeping the
+  map with the host makes cleanup correct even when the caller exits after its
+  monitor was admitted but before its reply future was polled. This mirrors OTP
+  `data_publisher`'s `{'DOWN', subscribe}` -> `remove_subscribe` path
+  (`data_publisher.erl` line 261). The remaining interpreter wiring
+  (`Signal::Down` -> `cleanup_dead_subscriber`) is deferred until the
+  `PgHostBifDispatch` context slot lands in the scheduler; direct cleanup,
+  isolation, idempotence, and dropped-completion ordering have regressions.
 
 - **Member auto-removal on death (host-runtime mechanism complete; scheduler
   exit-wiring deferred).** OTP's scope `gen_server` monitors every *member*
@@ -279,7 +284,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - `erly-erldist-tokio` (workspace). `DistConnection` type for `PgScope`.
 - `num-bigint` (workspace). BigInt conversion in group arg encoding.
 - `thiserror` (workspace). `PgBifError` derive.
-- `tokio` (workspace). `Handle`, `Mutex` for async bridge.
+- `tokio` (workspace). Async client synchronization and test runtime support.
 - Dev: `dreamvm-test-harness`, `serde`, `toml` (oracle loading);
   `erly-otp-harness` (mock adapter).
 
@@ -310,12 +315,12 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 
 ## Runtime stance
 
-Async-permitted. The client surface returns `BifReturn::Trap(future)` for pg
-RPCs so the scheduler thread is never blocked (resilience.md, ADR 0012
-amendment). The host surface issues synchronous `PgHostHandle` query methods;
-the `block_on` lives inside the handle (in `dreamvm-host-runtime`), not in a BIF
-body. Foundation-tier async-free rules do not apply -- this is a layer-8 BIF
-adapter crate.
+Async-permitted. Both the client and host dispatch surfaces return
+`NativeOutcome::Trap(future)` for wait-bearing work, so only the calling
+process parks (resilience.md, ADR 0012 amendment). `PgHostHandle` admits each
+command synchronously, then returns a future for the reply; it neither owns nor
+drives a runtime. Foundation-tier async-free rules do not apply -- this is a
+layer-8 BIF adapter crate.
 
 ## Definition of done
 

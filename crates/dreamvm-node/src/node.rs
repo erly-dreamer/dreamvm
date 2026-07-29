@@ -4373,7 +4373,7 @@ mod tests {
         node.finish_distribution_stop();
         assert!(!node.has_pg_host());
         assert!(matches!(
-            host.which_groups(),
+            runtime.block_on(host.which_groups()),
             Err(HostRuntimeError::IdentityDormant)
         ));
 

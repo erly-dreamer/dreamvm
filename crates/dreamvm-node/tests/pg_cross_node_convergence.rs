@@ -82,6 +82,7 @@ struct PgNode {
     atom_table: Arc<AtomTable>,
     host_drive: RustProcessHost<SupervisedPgHost>,
     handle: PgHostHandle,
+    runtime: tokio::runtime::Handle,
     // Shared inbox sender/receiver for chunk-3b inbox-based routing.
     dist_tx: DistInboxSender,
     dist_rx: DistInboxReceiver,
@@ -102,8 +103,8 @@ impl PgNode {
     }
 
     fn members(&self) -> Vec<ErlPid> {
-        self.handle
-            .get_members(EtfTerm::Atom(erl_atom(GROUP)))
+        self.runtime
+            .block_on(self.handle.get_members(EtfTerm::Atom(erl_atom(GROUP))))
             .expect("get_members")
     }
 
@@ -169,6 +170,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         atom_table,
         host_drive,
         handle,
+        runtime: rt.clone(),
         dist_tx,
         dist_rx,
     }
@@ -183,13 +185,9 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     let node_b_name = "dream_pg_b@127.0.0.1";
 
     let rt = runtime();
-    // The query/join handle methods block the calling thread on a oneshot via
-    // the runtime (`block_on`), so they MUST run on the test thread, never from
-    // inside an async context. The coordinator's async work (listen / connect /
-    // accept / poll_all) runs via `rt.block_on` in small steps; the sync
-    // `join` / `get_members` calls sit between those steps on this thread. That
-    // split is exactly how a real DREAM scheduler drives it: the BIF surface is
-    // synchronous, the wire is async.
+    // Host queries return futures. This synchronous integration test waits on
+    // them only between the coordinator's async wire-driving steps; production
+    // BIF dispatch traps instead of blocking a scheduler.
     let mut a = build_pg_node(node_a_name, epmd_addr, rt.handle());
     let mut b = build_pg_node(node_b_name, epmd_addr, rt.handle());
 
@@ -198,9 +196,11 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // local_data reply to B's discover must carry the member.
     let a_member_dream = a.local_member(100);
     let a_member = a_member_dream.to_erly();
-    a.handle
-        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member_dream.clone()])
-        .expect("A joins its local member");
+    rt.block_on(
+        a.handle
+            .join(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member_dream.clone()]),
+    )
+    .expect("A joins its local member");
 
     // Form the cluster: both nodes already listen so their pg hosts could bind
     // to exact active incarnations; A dials B while B accepts concurrently.
@@ -246,9 +246,11 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // through B's update broadcast.
     let b_member_dream = b.local_member(200);
     let b_member = b_member_dream.to_erly();
-    b.handle
-        .join(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member_dream.clone()])
-        .expect("B joins its local member after cluster formation");
+    rt.block_on(
+        b.handle
+            .join(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member_dream.clone()]),
+    )
+    .expect("B joins its local member after cluster formation");
 
     for _ in 0..100 {
         rt.block_on(async {
@@ -287,9 +289,11 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // every node's view, not just joining. Rides the SAME ToPid capture ->
     // re-emit seam the join path uses (`broadcast_update` with a populated
     // `remove` set). OTP `pg.erl::leave/3` lines 259-268.
-    let removed = a
-        .handle
-        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member_dream])
+    let removed = rt
+        .block_on(
+            a.handle
+                .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![a_member_dream]),
+        )
         .expect("A leaves its local member");
     assert!(removed, "A's member was a member, so leave removes it");
 
@@ -322,9 +326,11 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     );
 
     // Symmetric: B's member leaves; A must drop it from its remote overlay.
-    let removed = b
-        .handle
-        .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member_dream])
+    let removed = rt
+        .block_on(
+            b.handle
+                .leave(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member_dream]),
+        )
         .expect("B leaves its local member");
     assert!(removed, "B's member was a member, so leave removes it");
 

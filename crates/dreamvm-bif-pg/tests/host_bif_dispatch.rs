@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
+use dreamvm_error::NativeOutcome;
 use dreamvm_host_runtime::PgHostHandle;
+use dreamvm_resources::async_bif;
 use dreamvm_term::{
     AtomIndex, NodeIdentityReservation, Pid as DreamPid, ReprView, Term, VmIdentityDomain,
 };
@@ -49,6 +51,7 @@ fn runtime() -> Runtime {
 struct TestDispatch {
     dispatch: PgHostBifDispatch,
     identity_domain: VmIdentityDomain,
+    runtime: tokio::runtime::Handle,
 }
 
 impl TestDispatch {
@@ -72,8 +75,21 @@ impl TestDispatch {
         id: dreamvm_bif_pg::PgHostBifId,
         args: &[Term],
     ) -> Result<Term, dreamvm_error::Exception> {
+        let _runtime = self.runtime.enter();
         let caller = self.caller_pid();
-        self.dispatch.dispatch(id, args, &caller)
+        self.dispatch
+            .dispatch(id, args, &caller)?
+            .into_sync_result()
+    }
+
+    fn dispatch(
+        &mut self,
+        id: dreamvm_bif_pg::PgHostBifId,
+        args: &[Term],
+        caller: &DreamPid,
+    ) -> Result<Term, dreamvm_error::Exception> {
+        let _runtime = self.runtime.enter();
+        self.dispatch.dispatch(id, args, caller)?.into_sync_result()
     }
 }
 
@@ -114,6 +130,7 @@ fn mk_dispatch(rt: &Runtime) -> (TestDispatch, PgHostHandle, Arc<AtomTable>) {
         TestDispatch {
             dispatch,
             identity_domain,
+            runtime: rt.handle().clone(),
         },
         handle,
         atom_table,
@@ -521,8 +538,8 @@ fn cleanup_dead_subscriber_removes_monitor_scope_subscription() {
     // Simulate subscriber process dying.
     d.cleanup_dead_subscriber(&subscriber);
     // The host should no longer know the ref: demonitor returns false.
-    let still_present = handle
-        .demonitor(subscription_ref)
+    let still_present = rt
+        .block_on(handle.demonitor(subscription_ref))
         .expect("handle.demonitor ok");
     assert!(
         !still_present,
@@ -552,8 +569,8 @@ fn cleanup_dead_subscriber_removes_monitor_subscription() {
     };
     let subscription_ref = ref_.clone();
     d.cleanup_dead_subscriber(&subscriber);
-    let still_present = handle
-        .demonitor(subscription_ref)
+    let still_present = rt
+        .block_on(handle.demonitor(subscription_ref))
         .expect("handle.demonitor ok");
     assert!(
         !still_present,
@@ -596,7 +613,9 @@ fn cleanup_dead_subscriber_does_not_touch_other_subscribers() {
     };
     let ref_b = ref_b.clone();
     d.cleanup_dead_subscriber(&sub_a);
-    let b_was_present = handle.demonitor(ref_b).expect("handle.demonitor B");
+    let b_was_present = rt
+        .block_on(handle.demonitor(ref_b))
+        .expect("handle.demonitor B");
     assert!(
         b_was_present,
         "cleanup_dead_subscriber(A) must not remove B's subscription"
@@ -701,4 +720,125 @@ fn which_groups_non_atom_scope_raises_function_clause() {
         .expect_err("non-atom scope is function_clause");
     assert_eq!(err.class, dreamvm_error::Class::Error);
     handle.shutdown();
+}
+
+#[test]
+fn host_query_traps_under_scheduler_attribution_and_runtime_keeps_progressing() {
+    let rt = runtime();
+    let (d, handle, _at) = mk_dispatch(&rt);
+    let which_groups = lookup(&d, "which_groups", 1);
+    let caller = d.caller_pid();
+
+    let outcome = {
+        let _runtime = rt.enter();
+        async_bif::set_current_pid(caller.clone());
+        let outcome = d
+            .dispatch
+            .dispatch(which_groups, &[atom_term("pg")], &caller)
+            .expect("valid query dispatches");
+        async_bif::clear_current_pid();
+        outcome
+    };
+    let NativeOutcome::Trap(trap) = outcome else {
+        panic!("an attributed host query must park only its calling process");
+    };
+
+    // Keep the pg completion parked while unrelated runtime work runs. This
+    // catches the old Handle::block_on path, which could not return a Trap at
+    // all and held the scheduler thread until the host replied.
+    let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
+    rt.spawn(async move {
+        let _ = progress_tx.send(());
+    });
+    rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(1), progress_rx)
+            .await
+            .expect("unrelated runtime work progresses while pg is parked")
+            .expect("progress probe stays connected");
+        // The trap wakes DREAM's scheduler registry, not this test task's
+        // waker. Give the host producer a turn before polling it directly.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let result = trap.await.expect("host query trap succeeds");
+        assert!(matches!(result.view(), ReprView::Nil));
+    });
+    handle.shutdown();
+}
+
+#[test]
+fn host_dispatch_is_shared_across_concurrent_read_callers() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PgHostBifDispatch>();
+
+    let rt = runtime();
+    let (d, handle, _at) = mk_dispatch(&rt);
+    let which_groups = lookup(&d, "which_groups", 1);
+    let caller = d.caller_pid();
+    let dispatch = Arc::new(d.dispatch);
+
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let dispatch = Arc::clone(&dispatch);
+            let runtime = rt.handle().clone();
+            let caller = caller.clone();
+            std::thread::spawn(move || {
+                let _runtime = runtime.enter();
+                let groups = dispatch
+                    .dispatch(which_groups, &[atom_term("pg")], &caller)
+                    .expect("shared read dispatch accepts immutable access")
+                    .into_sync_result()
+                    .expect("off-slot read completes");
+                assert!(matches!(groups.view(), ReprView::Nil));
+            })
+        })
+        .collect();
+
+    for worker in workers {
+        worker.join().expect("read caller thread joins");
+    }
+    handle.shutdown();
+}
+
+#[test]
+fn host_gone_error_surfaces_through_the_trap_completion() {
+    let rt = runtime();
+    let (d, handle, _at) = mk_dispatch(&rt);
+    handle.shutdown();
+
+    // Wait until the task has dropped its receiver, then prove the typed
+    // HostGone admission failure follows the same asynchronous BIF path.
+    for _ in 0..50 {
+        if matches!(
+            rt.block_on(handle.which_groups()),
+            Err(dreamvm_host_runtime::HostRuntimeError::HostGone)
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let which_groups = lookup(&d, "which_groups", 1);
+    let caller = d.caller_pid();
+    let outcome = {
+        let _runtime = rt.enter();
+        async_bif::set_current_pid(caller.clone());
+        let outcome = d
+            .dispatch
+            .dispatch(which_groups, &[atom_term("pg")], &caller)
+            .expect("valid arguments arm the host trap");
+        async_bif::clear_current_pid();
+        outcome
+    };
+    let NativeOutcome::Trap(trap) = outcome else {
+        panic!("an attributed host query must return a trap even when admission failed");
+    };
+    // Native trap completion wakes DREAM's scheduler through the VM wake
+    // registry, not this test executor's task waker. Let the already-ready
+    // admission failure publish before the test polls the trap directly.
+    rt.block_on(async {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    });
+    let error = rt
+        .block_on(trap)
+        .expect_err("HostGone is reported when the parked process resumes");
+    assert_eq!(error.class, dreamvm_error::Class::Error);
 }

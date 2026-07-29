@@ -695,6 +695,15 @@ runtime-owned OTP services:
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
 | `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
+`PgHostHandle` query methods synchronously admit commands to the host's ordered
+lane and return futures for their replies. The BIF adapter converts those
+futures to native traps, parking only the calling process. Dropping a reply
+future does not cancel an admitted operation. Subscription references and
+their `(owner, scope)` provenance live in the host task so a later ordered
+owner-exit command can clean up a monitor even when its reply was abandoned.
+The cleanup mechanism is complete, but the current scheduler assembly does not
+yet invoke the pg-specific process-exit hook automatically.
+
 The `Supervised*Host`, `*Inbound`, `SubstrateWiring`, and raw installer types
 are assembly seams. Normal services should use the facade's `Node`, service,
 and supervision APIs.

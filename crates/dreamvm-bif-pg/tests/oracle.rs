@@ -89,6 +89,7 @@ fn runtime() -> Runtime {
 struct OracleHost {
     dispatch: PgHostBifDispatch,
     identity_domain: VmIdentityDomain,
+    runtime: tokio::runtime::Handle,
 }
 
 impl OracleHost {
@@ -104,6 +105,16 @@ impl OracleHost {
 
     fn caller_pid(&self) -> DreamPid {
         self.local_pid(100)
+    }
+
+    fn dispatch(
+        &mut self,
+        id: dreamvm_bif_pg::PgHostBifId,
+        args: &[Term],
+        caller: &DreamPid,
+    ) -> Result<Term, dreamvm_error::Exception> {
+        let _runtime = self.runtime.enter();
+        self.dispatch.dispatch(id, args, caller)?.into_sync_result()
     }
 }
 
@@ -144,6 +155,7 @@ fn mk_host(rt: &Runtime) -> (OracleHost, PgHostHandle) {
         OracleHost {
             dispatch,
             identity_domain,
+            runtime: rt.handle().clone(),
         },
         handle,
     )

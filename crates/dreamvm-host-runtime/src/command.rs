@@ -21,13 +21,11 @@ use crate::error::HostRuntimeError;
 /// atomically with the subscription (OTP's `pg:monitor_scope/1`).
 pub type ScopeSnapshot = Vec<(EtfTerm, Vec<ErlPid>)>;
 
-/// A command sent from the synchronous DREAM world into the async host task.
+/// A command sent from DREAM into the async host task.
 ///
 /// Query commands (`GetMembers` / `WhichGroups` / `GetLocalMembers`) and the
 /// subscription commands (`MonitorScope` / `Monitor`) carry a [`oneshot`] reply
-/// channel; the caller blocks on it via the runtime handle (see
-/// [`crate::PgHostHandle`]). Fire-and-forget commands (`Join` / `Leave` /
-/// peer events / `Shutdown`) carry no reply.
+/// channel exposed as a nonblocking future by [`crate::PgHostHandle`].
 ///
 /// OTP mapping: these mirror the `gen_server:call` / `gen_server:cast` surface
 /// of `pg`'s scope process: `join_local` / `leave_local` are casts;
@@ -113,6 +111,16 @@ pub enum HostCommand {
         ref_: ErlRef,
         /// Reply with whether a subscription was removed.
         reply: oneshot::Sender<bool>,
+    },
+    /// A DREAM subscriber process exited: cancel every subscription it owns.
+    ///
+    /// This command is enqueued after any monitor request already admitted for
+    /// that process. The host task owns the reference-to-subscriber map, so it
+    /// can remove a subscription even when the caller dropped the monitor
+    /// completion before observing the new reference.
+    SubscriberDown {
+        /// The exited DREAM subscriber.
+        pid: ErlPid,
     },
     /// `pg:get_members(Scope, Group)` -- all members across the overlay.
     GetMembers {

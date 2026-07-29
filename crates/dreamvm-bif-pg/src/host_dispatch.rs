@@ -19,19 +19,18 @@
 //! client but not a host able to use [`crate::dispatch::PgBifDispatch`]
 //! untouched.
 //!
-//! ## Sync bridge
+//! ## Async bridge
 //!
-//! BIF dispatch is synchronous; [`PgHostHandle`]'s query methods already block
-//! on the host task via the runtime handle they were built with. So these arms
-//! are plain synchronous calls; the async bridge lives inside the handle.
+//! Every host request is admitted synchronously onto [`PgHostHandle`]'s command
+//! lane, then its reply is awaited through DREAM's native trap seam. The
+//! scheduler parks only the calling process; unrelated reductions continue.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle};
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term, VmIdentityDomain};
 use erly_symbols::Atom as ErlAtom;
 
 use crate::error::PgBifError;
@@ -80,12 +79,11 @@ impl PgHostBifId {
 /// (the interpreter threads it for struct-dispatch BIFs; stateless BIFs use
 /// `#[bif(wants_process = true)]` instead).
 ///
-/// `PgHostBifDispatch` tracks the `Ref -> caller_pid` mapping in
-/// `subscriber_map`. When the calling process exits, the scheduler calls
-/// [`Self::cleanup_dead_subscriber`] with the dead pid; this sweeps all
-/// subscriptions that pid owns by calling through to the host's `demonitor`.
-/// This mirrors OTP's `data_publisher:remove_subscribe/2` path triggered by a
-/// `{{'DOWN', subscribe}, Ref, process, Pid, ...}` message.
+/// The host task owns the `Ref -> (caller_pid, scope)` mapping.
+/// [`Self::cleanup_dead_subscriber`] is the process-exit integration hook; its
+/// ordered fire-and-forget command removes every subscription even when the
+/// process dropped the original monitor completion before observing the ref.
+/// The current scheduler assembly does not yet wire that hook automatically.
 pub struct PgHostBifDispatch {
     handle: PgHostHandle,
     atom_table: Arc<AtomTable>,
@@ -95,16 +93,6 @@ pub struct PgHostBifDispatch {
     /// identity domain the host task captured when it was spawned, so the
     /// BIF-side and host-side locality checks cannot drift apart.
     identity_domain: VmIdentityDomain,
-    /// Maps subscription `Ref` to the caller pid that owns the subscription and
-    /// the scope it was made in.
-    ///
-    /// Populated in `bif_monitor_scope` / `bif_monitor`; swept in
-    /// `cleanup_dead_subscriber` and `bif_demonitor`. The scope is recorded so a
-    /// sweep on subscriber exit demonitors in the same named scope the
-    /// subscription lives in (each scope is an independent registry). Mirrors
-    /// OTP `data_publisher`'s `subscribe_refs` map of
-    /// `#{reference() => subscription()}`.
-    subscriber_map: HashMap<DreamRef, (DreamPid, ErlAtom)>,
 }
 
 impl PgHostBifDispatch {
@@ -119,7 +107,6 @@ impl PgHostBifDispatch {
             handle,
             atom_table,
             identity_domain,
-            subscriber_map: HashMap::new(),
         }
     }
 
@@ -146,8 +133,8 @@ impl PgHostBifDispatch {
     /// `caller_pid` is the pid of the BEAM process that issued the call. It is
     /// used as the subscription owner for `monitor_scope/1` and `monitor/2`:
     /// the host delivers `{Ref, join|leave, Group, Pids}` notifications to
-    /// this pid, and [`Self::cleanup_dead_subscriber`] sweeps all subscriptions
-    /// owned by it when the process exits.
+    /// this pid. The embedding's process-exit path must call
+    /// [`Self::cleanup_dead_subscriber`] to sweep its subscriptions.
     ///
     /// Pass the interpreter's provenance-preserving process pid here. For the remaining
     /// BIFs (`join`, `leave`, `demonitor`, the read BIFs) the `caller_pid` is
@@ -159,11 +146,11 @@ impl PgHostBifDispatch {
     /// `Scope`, a non-local pid, an unsupported group shape) and for host-side
     /// faults, each mapped by [`PgBifError::into_exception`].
     pub fn dispatch(
-        &mut self,
+        &self,
         id: PgHostBifId,
         args: &[Term],
         caller_pid: &DreamPid,
-    ) -> Result<Term, Exception> {
+    ) -> Result<NativeOutcome, Exception> {
         match id {
             PgHostBifId::JOIN => self.bif_join(args),
             PgHostBifId::LEAVE => self.bif_leave(args),
@@ -179,36 +166,26 @@ impl PgHostBifDispatch {
 
     /// Sweep all subscriptions owned by `pid` and cancel them.
     ///
-    /// Called by the scheduler when a process that called `pg:monitor_scope/1`
-    /// or `pg:monitor/2` exits, ensuring the pg scope server does not continue
-    /// delivering notifications to a dead mailbox.
+    /// Process-exit integration hook for a process that called
+    /// `pg:monitor_scope/1` or `pg:monitor/2`. Calling it ensures the pg scope
+    /// server does not continue delivering notifications to a dead mailbox.
+    ///
+    /// The current scheduler assembly does not yet invoke this hook
+    /// automatically. An assembly that exposes this low-level host dispatch
+    /// must call it from its process-exit path.
     ///
     /// Mirrors the OTP `data_publisher` `{'DOWN', subscribe}` handler, which
     /// calls `remove_subscribe(Ref, State)` when the subscriber process exits.
     /// The cancellation is best-effort: a scope server that is already gone or
     /// a ref it no longer holds is silently ignored.
-    pub fn cleanup_dead_subscriber(&mut self, pid: &DreamPid) {
+    pub fn cleanup_dead_subscriber(&self, pid: &DreamPid) {
         if pid.local_parts(&self.identity_domain).is_none() {
             return;
         }
-        let owned: Vec<(DreamRef, ErlAtom)> = self
-            .subscriber_map
-            .iter()
-            .filter_map(|(ref_, (owner, scope))| {
-                if owner == pid {
-                    Some((ref_.clone(), scope.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        for (ref_, scope) in owned {
-            self.subscriber_map.remove(&ref_);
-            // Best-effort: the host may already be gone or the ref unknown.
-            // Demonitor in the scope the subscription was made in.
-            let _ = self.handle.demonitor_in(scope, ref_);
-        }
+        // Best-effort: the host may already be gone. The host task owns the
+        // references and their scopes, so cleanup remains correct when a
+        // monitor completion was dropped before its ref reached the caller.
+        let _ = self.handle.subscriber_down(pid.clone());
     }
 
     /// Map a `HostRuntimeError` to a [`PgBifError`] (then a BEAM exception).
@@ -239,16 +216,21 @@ impl PgHostBifDispatch {
     ///   (`when is_pid; is_list`) -> `error:function_clause`;
     /// - a non-pid list element or a non-local pid -> `error:{nolocal, Bad}`
     ///   (`ensure_local/1`).
-    fn bif_join(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_join(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:join/3 needs exactly 3 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
         let pids =
             extract_pids(&args[2], &self.identity_domain).map_err(PgBifError::into_exception)?;
-        self.handle
-            .join_in(scope, group, pids)
-            .map_err(|e| Self::host_err(e).into_exception())?;
-        Ok(ok_atom())
+        dreamvm_resources::native_trap::trap_future_with(
+            self.handle.join_in(scope, group, pids),
+            |result| {
+                result
+                    .map(|()| ok_atom())
+                    .map_err(|error| Self::host_err(error).into_exception())
+            },
+            pg_host_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -262,22 +244,28 @@ impl PgHostBifDispatch {
     /// the pids were members (the list-path semantics); the host reports that
     /// as `Ok(false)`, which maps to the `not_joined` atom. Argument-validation
     /// error classes match `join/3` (function_clause / {nolocal, Bad}).
-    fn bif_leave(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_leave(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:leave/3 needs exactly 3 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
         let pids =
             extract_pids(&args[2], &self.identity_domain).map_err(PgBifError::into_exception)?;
 
-        let removed_any = self
-            .handle
-            .leave_in(scope, group, pids)
-            .map_err(|e| Self::host_err(e).into_exception())?;
-        if removed_any {
-            Ok(ok_atom())
-        } else {
-            Ok(atom("not_joined"))
-        }
+        dreamvm_resources::native_trap::trap_future_with(
+            self.handle.leave_in(scope, group, pids),
+            |result| {
+                result
+                    .map(|removed_any| {
+                        if removed_any {
+                            ok_atom()
+                        } else {
+                            atom("not_joined")
+                        }
+                    })
+                    .map_err(|error| Self::host_err(error).into_exception())
+            },
+            pg_host_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -291,43 +279,48 @@ impl PgHostBifDispatch {
     /// `Group => [Pid]`. Subsequent changes arrive as `{Ref, join|leave, Group,
     /// Pids}` messages delivered to `caller_pid`.
     ///
-    /// The `caller_pid` is recorded in `subscriber_map` so that
-    /// [`Self::cleanup_dead_subscriber`] can sweep the subscription when the
-    /// process exits, mirroring the OTP `data_publisher` monitor placed with
-    /// `[{tag, {'DOWN', subscribe}}]`.
+    /// The host task records `caller_pid` with the new reference so the
+    /// process-exit integration can call [`Self::cleanup_dead_subscriber`] and
+    /// sweep the subscription, mirroring the OTP `data_publisher` monitor
+    /// placed with `[{tag, {'DOWN', subscribe}}]`.
     fn bif_monitor_scope(
-        &mut self,
+        &self,
         args: &[Term],
         caller_pid: &DreamPid,
-    ) -> Result<Term, Exception> {
+    ) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:monitor_scope/1 needs exactly 1 arg");
         if caller_pid.local_parts(&self.identity_domain).is_none() {
             return Err(PgBifError::NotLocal(Term::pid(caller_pid.clone())).into_exception());
         }
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
-        let (ref_, snapshot) = self
-            .handle
-            .monitor_scope_in(scope.clone(), caller_pid.to_erly())
-            .map_err(|e| Self::host_err(e).into_exception())?;
-
-        let dream_ref =
-            erl_ref_to_dream(&ref_, &self.identity_domain).map_err(PgBifError::into_exception)?;
-        self.subscriber_map
-            .insert(dream_ref.clone(), (caller_pid.clone(), scope));
-
-        let mut pairs = Vec::with_capacity(snapshot.len());
-        for (group_etf, pids) in snapshot {
-            let group =
-                etf_to_dream_group_in_domain(&group_etf, &self.atom_table, &self.identity_domain)
+        let request = self.handle.monitor_scope_in(scope, caller_pid.to_erly());
+        let atom_table = Arc::clone(&self.atom_table);
+        let identity_domain = self.identity_domain.clone();
+        dreamvm_resources::native_trap::trap_future_with(
+            request,
+            move |result| {
+                let (ref_, snapshot) =
+                    result.map_err(|error| Self::host_err(error).into_exception())?;
+                let dream_ref = erl_ref_to_dream(&ref_, &identity_domain)
                     .map_err(PgBifError::into_exception)?;
-            pairs.push((
-                group,
-                etf_pids_to_dream_list_in_domain(pids, &self.identity_domain)
-                    .map_err(PgBifError::into_exception)?,
-            ));
-        }
-        let snapshot_map = Term::map_from_pairs(pairs);
-        Ok(Term::tuple(vec![Term::reference(dream_ref), snapshot_map]))
+                let mut pairs = Vec::with_capacity(snapshot.len());
+                for (group_etf, pids) in snapshot {
+                    let group =
+                        etf_to_dream_group_in_domain(&group_etf, &atom_table, &identity_domain)
+                            .map_err(PgBifError::into_exception)?;
+                    pairs.push((
+                        group,
+                        etf_pids_to_dream_list_in_domain(pids, &identity_domain)
+                            .map_err(PgBifError::into_exception)?,
+                    ));
+                }
+                Ok(Term::tuple(vec![
+                    Term::reference(dream_ref),
+                    Term::map_from_pairs(pairs),
+                ]))
+            },
+            pg_host_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -339,31 +332,37 @@ impl PgHostBifDispatch {
     /// Subscribes `caller_pid` to one group and returns the subscription `Ref`
     /// plus that group's current members.
     ///
-    /// The `caller_pid` is recorded in `subscriber_map` so that
-    /// [`Self::cleanup_dead_subscriber`] can sweep the subscription when the
-    /// process exits.
-    fn bif_monitor(&mut self, args: &[Term], caller_pid: &DreamPid) -> Result<Term, Exception> {
+    /// The host task records `caller_pid` with the new reference so the
+    /// process-exit integration can call [`Self::cleanup_dead_subscriber`] and
+    /// sweep the subscription.
+    fn bif_monitor(
+        &self,
+        args: &[Term],
+        caller_pid: &DreamPid,
+    ) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:monitor/2 needs exactly 2 args");
         if caller_pid.local_parts(&self.identity_domain).is_none() {
             return Err(PgBifError::NotLocal(Term::pid(caller_pid.clone())).into_exception());
         }
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
-        let (ref_, members) = self
-            .handle
-            .monitor_in(scope.clone(), group, caller_pid.to_erly())
-            .map_err(|e| Self::host_err(e).into_exception())?;
-
-        let dream_ref =
-            erl_ref_to_dream(&ref_, &self.identity_domain).map_err(PgBifError::into_exception)?;
-        self.subscriber_map
-            .insert(dream_ref.clone(), (caller_pid.clone(), scope));
-
-        Ok(Term::tuple(vec![
-            Term::reference(dream_ref),
-            etf_pids_to_dream_list_in_domain(members, &self.identity_domain)
-                .map_err(PgBifError::into_exception)?,
-        ]))
+        let request = self.handle.monitor_in(scope, group, caller_pid.to_erly());
+        let identity_domain = self.identity_domain.clone();
+        dreamvm_resources::native_trap::trap_future_with(
+            request,
+            move |result| {
+                let (ref_, members) =
+                    result.map_err(|error| Self::host_err(error).into_exception())?;
+                let dream_ref = erl_ref_to_dream(&ref_, &identity_domain)
+                    .map_err(PgBifError::into_exception)?;
+                Ok(Term::tuple(vec![
+                    Term::reference(dream_ref),
+                    etf_pids_to_dream_list_in_domain(members, &identity_domain)
+                        .map_err(PgBifError::into_exception)?,
+                ]))
+            },
+            pg_host_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -379,20 +378,22 @@ impl PgHostBifDispatch {
     /// delegates to `data_publisher:unsubscribe/2` (idempotent) then
     /// `flush/1` which always returns `ok`. DREAM follows the OTP 29 shape.
     ///
-    /// Also removes the ref from `subscriber_map` so
-    /// [`Self::cleanup_dead_subscriber`] does not attempt to demonitor an
-    /// already-cancelled ref.
-    fn bif_demonitor(&mut self, args: &[Term]) -> Result<Term, Exception> {
+    /// The host task removes the ref from its owner map together with the
+    /// subscription.
+    fn bif_demonitor(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:demonitor/2 needs exactly 2 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let dream_ref =
             extract_ref(&args[1], &self.identity_domain).map_err(PgBifError::into_exception)?;
-        self.subscriber_map.remove(&dream_ref);
-        let _removed = self
-            .handle
-            .demonitor_in(scope, dream_ref)
-            .map_err(|e| Self::host_err(e).into_exception())?;
-        Ok(ok_atom())
+        dreamvm_resources::native_trap::trap_future_with(
+            self.handle.demonitor_in(scope, dream_ref),
+            |result| {
+                result
+                    .map(|_removed| ok_atom())
+                    .map_err(|error| Self::host_err(error).into_exception())
+            },
+            pg_host_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -404,50 +405,63 @@ impl PgHostBifDispatch {
     /// Returns the merged overlay: local members plus every connected peer's
     /// contribution. A non-atom Scope yields `[]` (OTP's guard-free
     /// `try`/`catch` shape).
-    fn bif_get_members(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_get_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
         let Some((scope, group)) = self.optional_scope_group(args)? else {
-            return Ok(Term::nil());
+            return Ok(NativeOutcome::Return(Term::nil()));
         };
-        let pids = self
-            .handle
-            .get_members_in(scope, group)
-            .map_err(|e| Self::host_err(e).into_exception())?;
-        etf_pids_to_dream_list_in_domain(pids, &self.identity_domain)
-            .map_err(PgBifError::into_exception)
+        let identity_domain = self.identity_domain.clone();
+        dreamvm_resources::native_trap::trap_future_with(
+            self.handle.get_members_in(scope, group),
+            move |result| {
+                let pids = result.map_err(|error| Self::host_err(error).into_exception())?;
+                etf_pids_to_dream_list_in_domain(pids, &identity_domain)
+                    .map_err(PgBifError::into_exception)
+            },
+            pg_host_dead,
+        )
     }
 
     /// `pg:get_local_members(Scope, Group) -> [pid()]`: members on this node
     /// only, from the merged overlay. A non-atom Scope yields `[]`.
-    fn bif_get_local_members(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_get_local_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
         let Some((scope, group)) = self.optional_scope_group(args)? else {
-            return Ok(Term::nil());
+            return Ok(NativeOutcome::Return(Term::nil()));
         };
-        let pids = self
-            .handle
-            .get_local_members_in(scope, group)
-            .map_err(|e| Self::host_err(e).into_exception())?;
-        etf_pids_to_dream_list_in_domain(pids, &self.identity_domain)
-            .map_err(PgBifError::into_exception)
+        let identity_domain = self.identity_domain.clone();
+        dreamvm_resources::native_trap::trap_future_with(
+            self.handle.get_local_members_in(scope, group),
+            move |result| {
+                let pids = result.map_err(|error| Self::host_err(error).into_exception())?;
+                etf_pids_to_dream_list_in_domain(pids, &identity_domain)
+                    .map_err(PgBifError::into_exception)
+            },
+            pg_host_dead,
+        )
     }
 
     /// `pg:which_groups(Scope) -> [group()]`: groups in the merged overlay.
     ///
     /// A non-atom Scope fails the `is_atom` clause guard and raises
     /// `function_clause`, matching `pg:which_groups/1`.
-    fn bif_which_groups(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_which_groups(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:which_groups/1 needs exactly 1 arg");
         let scope = extract_scope_atom(&args[0]).map_err(|e| match e {
             PgBifError::ScopeNotAtom => PgBifError::ScopeNotAtomFunctionClause.into_exception(),
             other => other.into_exception(),
         })?;
-        let groups = self
-            .handle
-            .which_groups_in(scope)
-            .map_err(|e| Self::host_err(e).into_exception())?;
-        etf_groups_to_dream_list_in_domain(groups, &self.atom_table, &self.identity_domain)
-            .map_err(PgBifError::into_exception)
+        let atom_table = Arc::clone(&self.atom_table);
+        let identity_domain = self.identity_domain.clone();
+        dreamvm_resources::native_trap::trap_future_with(
+            self.handle.which_groups_in(scope),
+            move |result| {
+                let groups = result.map_err(|error| Self::host_err(error).into_exception())?;
+                etf_groups_to_dream_list_in_domain(groups, &atom_table, &identity_domain)
+                    .map_err(PgBifError::into_exception)
+            },
+            pg_host_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -474,6 +488,12 @@ impl PgHostBifDispatch {
 /// The `ok` result atom.
 fn ok_atom() -> Term {
     atom("ok")
+}
+
+/// A host trap producer that ends without publishing a reply is equivalent to
+/// the supervised host disappearing.
+fn pg_host_dead() -> Result<Term, Exception> {
+    Err(PgHostBifDispatch::host_err(HostRuntimeError::HostGone).into_exception())
 }
 
 /// Build an interner-free atom result term (`ok`, `false`, `not_joined`).
