@@ -40,7 +40,8 @@
 //! - [`extract`]: walk an Elixir source string and return the typed
 //!   [`ElixirSource`] projection.
 //! - [`probe`]: cheap check for whether the source contains at least one
-//!   `defmodule` with a literal dotted-path name. Skips the full allocation.
+//!   `defmodule` with a literal dotted-path name. Negative files avoid parsing;
+//!   candidates skip the full source-tree allocation.
 //! - [`ElixirSource`]: the top-level result. Walk its `modules` and
 //!   `top_level` fields for module definitions and forms outside any
 //!   `defmodule`.

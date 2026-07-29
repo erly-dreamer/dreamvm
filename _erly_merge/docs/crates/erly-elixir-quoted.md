@@ -375,9 +375,12 @@ recovers from syntax errors; the scanner trusts that recovery.
 - **Workload.** Per-source-file. Typical Elixir files are
   <500 lines; the long tail (generated modules, Phoenix
   views) can reach several thousand.
-- **Budget.** Dominated by `erly-source`'s tree-sitter
-  parse; the walk itself is linear in the number of
-  module/function/relationship calls. Add negligible overhead.
+- **Budget.** Extraction is dominated by `erly-source`'s
+  tree-sitter parse; its walk is linear in the number of
+  module/function/relationship calls. `probe` rejects files
+  without a `defmodule` spelling before parsing. Candidates use
+  a bare tree-sitter tree without Rowan nodes, diagnostics, or
+  kind-string allocation.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per second.
 

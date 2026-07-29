@@ -79,10 +79,24 @@ pub fn extract(source: &str) -> ElixirSource {
 /// Returns `true` if `source` contains at least one `defmodule` with a
 /// literal dotted-path name.
 ///
-/// Implemented as an early-return walk; does not allocate the full result.
+/// A byte prefilter rejects files without the `defmodule` spelling.
+/// Candidate files use a bare tree-sitter parse and early-return walk,
+/// avoiding the green tree, parse diagnostics, and kind strings built by
+/// [`extract`].
 pub fn probe(source: &str) -> bool {
-    let parsed = parse(Language::Elixir, source);
-    probe_node(parsed.tree.root_node(), source)
+    if !source.contains("defmodule") {
+        return false;
+    }
+
+    let mut parser = tree_sitter::Parser::new();
+    let language = tree_sitter_elixir::LANGUAGE.into();
+    parser
+        .set_language(&language)
+        .expect("tree-sitter-elixir language must load");
+    let Some(tree) = parser.parse(source, None) else {
+        return false;
+    };
+    probe_node(tree.root_node(), source)
 }
 
 // ---------------------------------------------------------------------------

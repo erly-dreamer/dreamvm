@@ -695,6 +695,12 @@ fn probe_returns_false_for_source_without_defmodule() {
 }
 
 #[test]
+fn probe_rejects_defmodule_spelling_in_comments_and_strings() {
+    assert!(!probe("# defmodule Commented do\n# end"));
+    assert!(!probe(r#""defmodule StringValue do end""#));
+}
+
+#[test]
 fn probe_returns_false_for_non_literal_defmodule() {
     assert!(!probe("defmodule my_var do\nend"));
 }
