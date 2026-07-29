@@ -1240,8 +1240,8 @@ where
     Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
 }
 
-/// Decode one inbound mailbox term (already converted to `erly_etf`) into the
-/// [`SubstrateEvent`] the gen_server callbacks dispatch on.
+/// Consume one inbound mailbox term (already converted to `erly_etf`) and
+/// decode it into the [`SubstrateEvent`] the gen_server callbacks dispatch on.
 ///
 /// The DREAM analogue of `erly-node-{blocking,tokio}`'s `MailboxEvent` ->
 /// `SubstrateEvent` conversion, over a raw mailbox term:
@@ -1252,18 +1252,104 @@ where
 ///   further routes -- a `{'$gen_cast', Msg}` to `handle_cast`, and a trapped
 ///   `{'EXIT', From, Reason}` / `{'DOWN', ...}` received as ordinary mailbox
 ///   messages to `handle_info`.
-fn decode_event(etf: &EtfTerm) -> SubstrateEvent {
-    if let Some(envelope) = GenCallEnvelope::try_from_term(etf) {
+fn decode_event(etf: EtfTerm) -> SubstrateEvent {
+    if let Some(envelope) = GenCallEnvelope::try_from_term(&etf) {
         return SubstrateEvent::GenCall { envelope };
     }
-    if let Some(sys) = try_decode_system_message(etf) {
+    if let Some(sys) = try_decode_system_message(&etf) {
         return SubstrateEvent::SysCall {
             from_pid: sys.from_pid,
             tag: sys.tag,
             message: classify_system_message(sys.request),
         };
     }
-    SubstrateEvent::Message(etf.clone())
+    SubstrateEvent::Message(etf)
+}
+
+#[cfg(test)]
+mod decode_event_tests {
+    use erly_node_substrate::{GenCallTag, SubstrateEvent, SystemMessage};
+    use erly_symbols::{Atom, Pid, Ref};
+
+    use super::{EtfTerm, decode_event};
+
+    fn test_pid() -> Pid {
+        Pid::new(Atom::known("decode@host"), 1, 0, 1)
+    }
+
+    fn test_ref() -> Ref {
+        Ref::new(Atom::known("decode@host"), 1, &[1, 0, 0]).expect("valid reference")
+    }
+
+    fn from_tag() -> EtfTerm {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(test_pid()),
+            EtfTerm::Reference(test_ref()),
+        ])
+    }
+
+    #[test]
+    fn generic_cast_message_moves_its_owned_graph_into_the_event() {
+        let bytes = vec![0x5a; 4096];
+        let original_allocation = bytes.as_ptr();
+
+        let event = decode_event(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("$gen_cast")),
+            EtfTerm::Binary(bytes),
+        ]));
+        let SubstrateEvent::Message(EtfTerm::Tuple(elements)) = &event else {
+            panic!("a cast envelope must remain a raw message for core classification");
+        };
+        let EtfTerm::Binary(bytes) = &elements[1] else {
+            panic!("the cast payload must remain a binary");
+        };
+
+        assert_eq!(
+            bytes.as_ptr(),
+            original_allocation,
+            "generic dispatch must retain the input allocation instead of cloning it"
+        );
+        assert_eq!(bytes.len(), 4096);
+        assert!(bytes.iter().all(|byte| *byte == 0x5a));
+    }
+
+    #[test]
+    fn gen_call_envelopes_still_decode_before_raw_message_fallback() {
+        let request = EtfTerm::Binary(vec![1, 2, 3]);
+        let event = decode_event(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("$gen_call")),
+            from_tag(),
+            request.clone(),
+        ]));
+
+        let SubstrateEvent::GenCall { envelope } = event else {
+            panic!("a valid '$gen_call' envelope must remain a gen call");
+        };
+        assert_eq!(envelope.from_pid, test_pid());
+        assert!(matches!(envelope.tag, GenCallTag::Mref(reference) if reference == test_ref()));
+        assert_eq!(envelope.request, request);
+    }
+
+    #[test]
+    fn system_envelopes_still_decode_before_raw_message_fallback() {
+        let event = decode_event(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("system")),
+            from_tag(),
+            EtfTerm::Atom(Atom::known("get_state")),
+        ]));
+
+        let SubstrateEvent::SysCall {
+            from_pid,
+            tag,
+            message,
+        } = event
+        else {
+            panic!("a valid system envelope must remain a sys call");
+        };
+        assert_eq!(from_pid, test_pid());
+        assert!(matches!(tag, GenCallTag::Mref(reference) if reference == test_ref()));
+        assert!(matches!(message, SystemMessage::GetState));
+    }
 }
 
 #[derive(Default)]
@@ -1714,7 +1800,7 @@ pub(crate) fn serve_one_raw<G: GenServer>(
         return Served::Continue(state);
     };
 
-    let outcome = dispatch_event::<G>(decode_event(&etf), state);
+    let outcome = dispatch_event::<G>(decode_event(etf), state);
     match apply_outcome::<G::State, DreamSubstrateTx>(tx, outcome) {
         ApplyResult::Continue(next) => Served::Continue(next),
         ApplyResult::ContinueTimeout {
