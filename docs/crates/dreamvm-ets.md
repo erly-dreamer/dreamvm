@@ -71,7 +71,11 @@ DREAM table deterministic across VM starts.
 
 `ordered_set` uses ETS comparison for key identity. Numerically equivalent
 keys such as `1` and `1.0` occupy the same slot even though the BEAM total term
-order can distinguish their representations.
+order can distinguish their representations. Tree searches compare the
+caller's borrowed key directly with the retained table key through that same
+relation. Lookup, membership, next/previous traversal, range bounds, and
+mutation searches therefore do not allocate or copy a temporary off-heap key.
+Only a key that becomes table-owned is detached at insertion.
 
 VM-local pids, ports, and references follow the VM's visible node identity
 through distribution activation, stop, and restart. As in OTP, an
@@ -86,7 +90,9 @@ behavior rather than silently rebuilding the table.
 ETS storage is independent of every process heap. Objects are copied into an
 off-heap arena on insert and copied into the caller's current arena on every
 object-returning read. The rule applies to lookup, traversal, matching, slots,
-folds, and updates—not just `ets:lookup/2`.
+folds, and updates—not just `ets:lookup/2`. Borrowing an input key while a table
+lock is held does not retain that process-owned term; an object returned from
+the table is still copied out in full.
 
 The `Stored` wrapper makes the copy-in boundary explicit. It can only be built
 or mutated through helpers that detach terms into table-owned storage. Read

@@ -1085,13 +1085,44 @@ impl<'a> BTreeMapsView<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct OrderedKey(pub(crate) OffHeapTerm);
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only proof that ordered-tree searches do not allocate owned keys.
+    static ORDERED_KEY_DETACHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OrderedKey {
     fn detach(term: &Term) -> Self {
+        #[cfg(test)]
+        ORDERED_KEY_DETACHES.set(ORDERED_KEY_DETACHES.get() + 1);
         Self(OffHeapTerm::detach(term))
     }
 
-    fn as_term(&self) -> &Term {
+    pub(crate) fn as_term(&self) -> &Term {
         self.0.as_term()
+    }
+
+    #[cfg(test)]
+    fn detach_count() -> usize {
+        ORDERED_KEY_DETACHES.get()
+    }
+}
+
+/// Compare a caller-owned key with a stored ordered-set key.
+///
+/// This is exactly OTP's `erl_db_tree_util.h::cmp_key`: the caller key is
+/// borrowed for the search and compared directly with the key retained in the
+/// table object. Keeping the relation in one helper proves borrowed searches
+/// and owned [`OrderedKey`] ordering take the same branches.
+pub(crate) fn cmp_ordered_keys(left: &Term, right: &Term) -> std::cmp::Ordering {
+    // ETS key identity: numerically equal numbers (`1` and `1.0`) collapse
+    // to `Equal`. `cmp_equiv_eq` is OTP `==`; for numeric pairs it returns
+    // true exactly when `Term::cmp` would otherwise apply the Int<Float
+    // tie-break. Every other pair defers to the BEAM total term order.
+    if left.cmp_equiv_eq(right) {
+        std::cmp::Ordering::Equal
+    } else {
+        left.cmp(right)
     }
 }
 
@@ -1111,15 +1142,7 @@ impl PartialOrd for OrderedKey {
 
 impl Ord for OrderedKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // ETS key identity: numerically equal numbers (`1` and `1.0`) collapse
-        // to `Equal`. `cmp_equiv_eq` is OTP `==`; for numeric pairs it returns
-        // true exactly when `Term::cmp` would otherwise apply the Int<Float
-        // tie-break. Every other pair defers to the BEAM total term order.
-        if self.as_term().cmp_equiv_eq(other.as_term()) {
-            std::cmp::Ordering::Equal
-        } else {
-            self.as_term().cmp(other.as_term())
-        }
+        cmp_ordered_keys(self.as_term(), other.as_term())
     }
 }
 
@@ -1611,7 +1634,7 @@ impl Table {
             })
         } else {
             self.storage.with_keyed_btree_write(&route_key, |map| {
-                if map.contains_key(&OrderedKey::detach(&prepared.key)) {
+                if map.contains_key(&prepared.key) {
                     false
                 } else {
                     let added = insert_btree_object(map, prepared);
@@ -1680,11 +1703,7 @@ impl Table {
             }
             TableBackend::BTree(lock) => {
                 let mut map = lock.write().unwrap();
-                if require_absent
-                    && prepared
-                        .iter()
-                        .any(|object| map.contains_key(&OrderedKey::detach(&object.key)))
-                {
+                if require_absent && prepared.iter().any(|object| map.contains_key(&object.key)) {
                     false
                 } else {
                     let added = prepared
@@ -1708,7 +1727,7 @@ impl Table {
                     && prepared.iter().any(|object| {
                         let shard = shards.idx(&object.key);
                         let position = shard_indices.binary_search(&shard).unwrap();
-                        maps[position].contains_key(&OrderedKey::detach(&object.key))
+                        maps[position].contains_key(&object.key)
                     })
                 {
                     false
@@ -1750,11 +1769,8 @@ impl Table {
             self.storage
                 .with_keyed_hash_read(key, |map| map.get(key).map(copy_out).unwrap_or_default())
         } else {
-            self.storage.with_keyed_btree_read(key, |map| {
-                map.get(&OrderedKey::detach(key))
-                    .map(copy_out)
-                    .unwrap_or_default()
-            })
+            self.storage
+                .with_keyed_btree_read(key, |map| map.get(key).map(copy_out).unwrap_or_default())
         }
     }
 
@@ -1771,13 +1787,8 @@ impl Table {
         if self.storage.is_hash() {
             return None;
         }
-        let to_ok = |b: Bound<Term>| match b {
-            Bound::Included(t) => Bound::Included(OrderedKey::detach(&t)),
-            Bound::Excluded(t) => Bound::Excluded(OrderedKey::detach(&t)),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        let lo = to_ok(lower);
-        let hi = to_ok(upper);
+        let lo = lower.as_ref();
+        let hi = upper.as_ref();
         let mut arena = Arena::current();
         // Collect the in-range slice from every map (one for BTree, every shard
         // for ShardedBTree), then merge into ascending key order. Each map's
@@ -1791,11 +1802,8 @@ impl Table {
         // the sort is a marginal addition over the existing collect. Revisit with
         // a heap merge if a large-range select shows hot.)
         let objs = self.storage.with_all_btree_read(|view| {
-            let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> = view
-                .maps()
-                .iter()
-                .flat_map(|m| m.range((lo.clone(), hi.clone())))
-                .collect();
+            let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
+                view.maps().iter().flat_map(|m| m.range((lo, hi))).collect();
             entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
             let mut out = Vec::new();
             for (_, v) in entries {
@@ -1822,7 +1830,7 @@ impl Table {
                 .with_keyed_hash_read(key, |map| map.contains_key(key))
         } else {
             self.storage
-                .with_keyed_btree_read(key, |map| map.contains_key(&OrderedKey::detach(key)))
+                .with_keyed_btree_read(key, |map| map.contains_key(key))
         }
     }
 
@@ -1844,9 +1852,7 @@ impl Table {
             })
         } else {
             self.storage.with_keyed_btree_write(key, |map| {
-                map.remove(&OrderedKey::detach(key))
-                    .map(|v| v.len() as i64)
-                    .unwrap_or(0)
+                map.remove(key).map(|v| v.len() as i64).unwrap_or(0)
             })
         };
         self.record_deleted(removed as u64);
@@ -1881,13 +1887,12 @@ impl Table {
             })
         } else {
             self.storage.with_keyed_btree_write(&key, |map| {
-                let okey = OrderedKey::detach(&key);
-                if let Some(entries) = map.get_mut(&okey) {
+                if let Some(entries) = map.get_mut(&key) {
                     let before = entries.len();
                     entries.retain(|e| e != obj);
                     let removed = before - entries.len();
                     if entries.is_empty() {
-                        map.remove(&okey);
+                        map.remove(&key);
                     }
                     removed
                 } else {
@@ -2028,12 +2033,13 @@ impl Table {
         }
     }
 
-    /// Return the key after `key` in iteration order, or `None` if `key` is
-    /// the last key or not present.
+    /// Return the key after `key` in iteration order.
     ///
-    /// For `ordered_set`: next key in BEAM term ordering.
-    /// For hash-backed tables: an arbitrary successor (not meaningful for
-    /// unordered tables, but OTP still defines it).
+    /// For `ordered_set`: returns the least key greater than `key` in BEAM term
+    /// ordering, including when `key` itself is absent. Returns `None` when no
+    /// greater key exists. For hash-backed tables: returns an arbitrary
+    /// successor only when `key` is present (not meaningful for unordered
+    /// tables, but OTP still defines it).
     ///
     /// OTP source: `erl_db_hash.c::db_next_hash` and `erl_db_tree.c::db_next_tree`.
     pub(crate) fn next(&self, key: &Term) -> Option<Term> {
@@ -2050,23 +2056,21 @@ impl Table {
             // is the min (under ETS comparison) of each map's physical-tree
             // successor reached through current-comparator search.
             // `1` and `1.0` are one slot, never adjacent (OrderedKey cmp).
-            _ => {
-                let ordered_key = OrderedKey::detach(key);
-                self.storage.with_all_btree_read(|view| {
-                    view.maps()
-                        .iter()
-                        .filter_map(|m| m.next_key(&ordered_key))
-                        .min()
-                        .map(|k| k.as_term().clone())
-                })
-            }
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|m| m.next_key(key))
+                    .min()
+                    .map(|k| k.as_term().clone())
+            }),
         }
     }
 
-    /// Return the key before `key` in iteration order, or `None` if `key` is
-    /// the first key or not present.
+    /// Return the key before `key` in iteration order.
     ///
-    /// For `ordered_set`: the predecessor key in BEAM term order.
+    /// For `ordered_set`: returns the greatest key less than `key` in BEAM term
+    /// order, including when `key` itself is absent. Returns `None` when no
+    /// smaller key exists.
     /// For hash-backed tables (`set`/`bag`/`duplicate_bag`): OTP's
     /// `erl_db_hash.c` dispatch table wires `prev = next` (the entry reads
     /// `db_next_hash, /* prev == next */`), so `ets:prev/2` on an unordered
@@ -2086,16 +2090,13 @@ impl Table {
             // ordered_set (BTree + ShardedBTree): the global predecessor of
             // `key` is the max (under ETS comparison) of each map's
             // predecessor. Each shard retains and searches its physical tree.
-            _ => {
-                let ordered_key = OrderedKey::detach(key);
-                self.storage.with_all_btree_read(|view| {
-                    view.maps()
-                        .iter()
-                        .filter_map(|m| m.prev_key(&ordered_key))
-                        .max()
-                        .map(|k| k.as_term().clone())
-                })
-            }
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|m| m.prev_key(key))
+                    .max()
+                    .map(|k| k.as_term().clone())
+            }),
         }
     }
 
@@ -2260,11 +2261,10 @@ impl Table {
                 });
             } else {
                 self.storage.with_keyed_btree_write(&key, |map| {
-                    let ok = OrderedKey::detach(&key);
-                    if let Some(entries) = map.get_mut(&ok) {
+                    if let Some(entries) = map.get_mut(&key) {
                         retain_matching_delete(entries, ms, env, &mut deleted);
                         if entries.is_empty() {
-                            map.remove(&ok);
+                            map.remove(&key);
                         }
                     }
                 });
@@ -2380,7 +2380,7 @@ impl Table {
                 });
             } else {
                 self.storage.with_keyed_btree_write(&key, |map| {
-                    if let Some(entries) = map.get_mut(&OrderedKey::detach(&key))
+                    if let Some(entries) = map.get_mut(&key)
                         && let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced)
                     {
                         err = Some(e);
@@ -2478,9 +2478,8 @@ impl Table {
             self.storage
                 .with_keyed_hash_write(key, |map| apply_update_element(map.get_mut(key), updates))
         } else {
-            self.storage.with_keyed_btree_write(key, |map| {
-                apply_update_element(map.get_mut(&OrderedKey::detach(key)), updates)
-            })
+            self.storage
+                .with_keyed_btree_write(key, |map| apply_update_element(map.get_mut(key), updates))
         }
     }
 
@@ -2533,7 +2532,7 @@ impl Table {
             })
         } else {
             self.storage.with_keyed_btree_write(key, |map| {
-                apply_update_counter(map.get_mut(&OrderedKey::detach(key)), ops, keypos)
+                apply_update_counter(map.get_mut(key), ops, keypos)
             })
         }
     }
@@ -3604,6 +3603,82 @@ mod tests {
         assert!(t.member(&key(1)));
         // The stored key representation follows the most recent insert.
         assert_eq!(t.first().unwrap(), float_key(1.0));
+    }
+
+    #[test]
+    fn ordered_set_searches_borrow_keys_without_detaching() {
+        for (label, table) in [
+            ("single AVL", make_table(TableType::OrderedSet)),
+            (
+                "read-concurrency sharded AVL",
+                make_table_rwc(TableType::OrderedSet),
+            ),
+        ] {
+            let before_insert = OrderedKey::detach_count();
+            for key in [1, 3, 5] {
+                table.insert_one(tuple_obj(key, key * 10)).unwrap();
+            }
+            assert_eq!(
+                OrderedKey::detach_count() - before_insert,
+                3,
+                "{label}: each inserted key must detach exactly once at the ownership boundary"
+            );
+            let after_insert = OrderedKey::detach_count();
+
+            // Numeric aliases exercise the same borrowed comparator that owns
+            // `OrderedKey::cmp`: `1.0` must find the row stored under integer
+            // key `1`, and bounds must follow the identical relation.
+            assert_eq!(table.lookup(&float_key(1.0)), vec![tuple_obj(1, 10)]);
+            assert!(table.member(&float_key(3.0)));
+            assert_eq!(table.next(&float_key(1.0)), Some(key(3)));
+            assert_eq!(table.prev(&float_key(5.0)), Some(key(3)));
+            assert_eq!(
+                table.range_objects(
+                    Bound::Included(float_key(1.0)),
+                    Bound::Excluded(float_key(5.0)),
+                ),
+                Some(vec![tuple_obj(1, 10), tuple_obj(3, 30)])
+            );
+
+            // OTP's tree next/prev accept absent keys and return their ordered
+            // successor/predecessor rather than requiring exact membership.
+            assert_eq!(table.next(&key(2)), Some(key(3)));
+            assert_eq!(table.prev(&key(4)), Some(key(3)));
+
+            assert_eq!(
+                OrderedKey::detach_count(),
+                after_insert,
+                "{label}: lookup/member/next/prev/range must borrow query keys"
+            );
+
+            // Mutation searches use the same borrowed traversal. An existing
+            // insert_new, update, or absent delete does not cross an ownership
+            // boundary and therefore must not detach a temporary key.
+            assert!(
+                !table
+                    .insert_new(vec![float_obj(1.0, 999)])
+                    .expect("existing numeric alias")
+            );
+            assert!(
+                table
+                    .update_element(&float_key(1.0), &[(2, key(11))])
+                    .unwrap()
+            );
+            assert_eq!(table.delete_key(&key(2)), 0);
+            assert_eq!(
+                OrderedKey::detach_count(),
+                after_insert,
+                "{label}: mutation searches must borrow query keys"
+            );
+            assert_eq!(table.lookup(&key(1)), vec![tuple_obj(1, 11)]);
+
+            table.insert_one(tuple_obj(7, 70)).unwrap();
+            assert_eq!(
+                OrderedKey::detach_count(),
+                after_insert + 1,
+                "{label}: a newly retained key must still detach at insertion"
+            );
+        }
     }
 
     #[test]

@@ -15,7 +15,9 @@ use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::Mutex;
 
-use crate::table::{OrderedKey, Stored};
+use dreamvm_term::Term;
+
+use crate::table::{OrderedKey, Stored, cmp_ordered_keys};
 
 type Link = Option<Box<Node>>;
 
@@ -94,10 +96,15 @@ impl OrderedTree {
         replaced
     }
 
-    pub(crate) fn get(&self, key: &OrderedKey) -> Option<&Vec<Stored>> {
+    /// Find a stored value by borrowing the caller's key.
+    ///
+    /// The query term is never retained; only [`Self::insert`] accepts an
+    /// owned [`OrderedKey`]. This mirrors OTP's AVL lookup, which compares the
+    /// process term directly with the key stored in the table object.
+    pub(crate) fn get(&self, key: &Term) -> Option<&Vec<Stored>> {
         let mut cursor = self.root.as_deref();
         while let Some(node) = cursor {
-            match key.cmp(&node.key) {
+            match cmp_ordered_keys(key, node.key.as_term()) {
                 Ordering::Less => cursor = node.left.as_deref(),
                 Ordering::Greater => cursor = node.right.as_deref(),
                 Ordering::Equal => return Some(&node.value),
@@ -106,13 +113,13 @@ impl OrderedTree {
         None
     }
 
-    pub(crate) fn get_mut(&mut self, key: &OrderedKey) -> Option<&mut Vec<Stored>> {
+    pub(crate) fn get_mut(&mut self, key: &Term) -> Option<&mut Vec<Stored>> {
         // OTP resets DbTreeStack before every operation that may replace or
         // delete a retained term, including unsuccessful attempts.
         self.did_mutate();
         let mut cursor = self.root.as_deref_mut();
         while let Some(node) = cursor {
-            match key.cmp(&node.key) {
+            match cmp_ordered_keys(key, node.key.as_term()) {
                 Ordering::Less => cursor = node.left.as_deref_mut(),
                 Ordering::Greater => cursor = node.right.as_deref_mut(),
                 Ordering::Equal => return Some(&mut node.value),
@@ -121,11 +128,11 @@ impl OrderedTree {
         None
     }
 
-    pub(crate) fn contains_key(&self, key: &OrderedKey) -> bool {
+    pub(crate) fn contains_key(&self, key: &Term) -> bool {
         self.get(key).is_some()
     }
 
-    pub(crate) fn remove(&mut self, key: &OrderedKey) -> Option<Vec<Stored>> {
+    pub(crate) fn remove(&mut self, key: &Term) -> Option<Vec<Stored>> {
         // `erl_db_tree.c::linkout_tree` resets DbTreeStack before searching,
         // including the unsuccessful-delete path.
         let (root, removed) = remove(self.root.take(), key);
@@ -153,13 +160,13 @@ impl OrderedTree {
     }
 
     /// Find the physical successor reached by OTP's current-comparator search.
-    pub(crate) fn next_key(&self, key: &OrderedKey) -> Option<&OrderedKey> {
+    pub(crate) fn next_key(&self, key: &Term) -> Option<&OrderedKey> {
         self.next_key_with_hook(key, || {})
     }
 
     fn next_key_with_hook(
         &self,
-        key: &OrderedKey,
+        key: &Term,
         after_selection: impl FnOnce(),
     ) -> Option<&OrderedKey> {
         let mut traversal = self
@@ -175,13 +182,13 @@ impl OrderedTree {
     }
 
     /// Find the physical predecessor reached by OTP's current-comparator search.
-    pub(crate) fn prev_key(&self, key: &OrderedKey) -> Option<&OrderedKey> {
+    pub(crate) fn prev_key(&self, key: &Term) -> Option<&OrderedKey> {
         self.prev_key_with_hook(key, || {})
     }
 
     fn prev_key_with_hook(
         &self,
-        key: &OrderedKey,
+        key: &Term,
         after_selection: impl FnOnce(),
     ) -> Option<&OrderedKey> {
         let mut traversal = self
@@ -214,8 +221,8 @@ impl OrderedTree {
 
     pub(crate) fn range(
         &self,
-        bounds: (Bound<OrderedKey>, Bound<OrderedKey>),
-    ) -> impl DoubleEndedIterator<Item = (&OrderedKey, &Vec<Stored>)> {
+        bounds: (Bound<&Term>, Bound<&Term>),
+    ) -> std::vec::IntoIter<(&OrderedKey, &Vec<Stored>)> {
         let start = match &bounds.0 {
             Bound::Included(key) => self.search_lower_bound(key, true),
             Bound::Excluded(key) => self.search_lower_bound(key, false),
@@ -287,12 +294,12 @@ impl OrderedTree {
 
     fn reusable_cursor_index(
         &self,
-        key: &OrderedKey,
+        key: &Term,
         traversal: &Option<TraversalCursor>,
     ) -> Option<usize> {
         traversal.as_ref().and_then(|cursor| {
             (cursor.mutation_epoch == self.mutation_epoch
-                && key.cmp(&cursor.key) == Ordering::Equal)
+                && cmp_ordered_keys(key, cursor.key.as_term()) == Ordering::Equal)
                 .then_some(cursor.physical_index)
         })
     }
@@ -340,13 +347,13 @@ impl OrderedTree {
         None
     }
 
-    fn search_lower_bound(&self, key: &OrderedKey, inclusive: bool) -> Option<usize> {
+    fn search_lower_bound(&self, key: &Term, inclusive: bool) -> Option<usize> {
         let mut cursor = self.root.as_deref();
         let mut base = 0;
         let mut candidate = None;
         while let Some(node) = cursor {
             let index = base + size(&node.left);
-            match key.cmp(&node.key) {
+            match cmp_ordered_keys(key, node.key.as_term()) {
                 Ordering::Less => {
                     candidate = Some(index);
                     cursor = node.left.as_deref();
@@ -362,13 +369,13 @@ impl OrderedTree {
         candidate
     }
 
-    fn search_next(&self, key: &OrderedKey) -> Option<(&OrderedKey, usize)> {
+    fn search_next(&self, key: &Term) -> Option<(&OrderedKey, usize)> {
         let mut cursor = self.root.as_deref();
         let mut base = 0;
         let mut successor = None;
         while let Some(node) = cursor {
             let index = base + size(&node.left);
-            match key.cmp(&node.key) {
+            match cmp_ordered_keys(key, node.key.as_term()) {
                 Ordering::Less => {
                     successor = Some((&node.key, index));
                     cursor = node.left.as_deref();
@@ -383,13 +390,13 @@ impl OrderedTree {
         successor
     }
 
-    fn search_prev(&self, key: &OrderedKey) -> Option<(&OrderedKey, usize)> {
+    fn search_prev(&self, key: &Term) -> Option<(&OrderedKey, usize)> {
         let mut cursor = self.root.as_deref();
         let mut base = 0;
         let mut predecessor = None;
         while let Some(node) = cursor {
             let index = base + size(&node.left);
-            match key.cmp(&node.key) {
+            match cmp_ordered_keys(key, node.key.as_term()) {
                 Ordering::Less => cursor = node.left.as_deref(),
                 Ordering::Greater => {
                     predecessor = Some((&node.key, index));
@@ -440,11 +447,11 @@ fn insert(node: Link, key: OrderedKey, value: Vec<Stored>) -> (Link, Option<Vec<
     (Some(balance(node)), replaced)
 }
 
-fn remove(node: Link, key: &OrderedKey) -> (Link, Option<Vec<Stored>>) {
+fn remove(node: Link, key: &Term) -> (Link, Option<Vec<Stored>>) {
     let Some(mut node) = node else {
         return (None, None);
     };
-    let removed = match key.cmp(&node.key) {
+    let removed = match cmp_ordered_keys(key, node.key.as_term()) {
         Ordering::Less => {
             let (left, removed) = remove(node.left.take(), key);
             node.left = left;
@@ -602,10 +609,10 @@ fn join_with_node(left: Link, mut middle: Box<Node>, right: Link) -> Link {
     }
 }
 
-fn within_upper(key: &OrderedKey, upper: &Bound<OrderedKey>) -> bool {
+fn within_upper(key: &OrderedKey, upper: &Bound<&Term>) -> bool {
     match upper {
-        Bound::Included(upper) => key.cmp(upper) != Ordering::Greater,
-        Bound::Excluded(upper) => key.cmp(upper) == Ordering::Less,
+        Bound::Included(upper) => cmp_ordered_keys(key.as_term(), upper) != Ordering::Greater,
+        Bound::Excluded(upper) => cmp_ordered_keys(key.as_term(), upper) == Ordering::Less,
         Bound::Unbounded => true,
     }
 }
@@ -658,7 +665,7 @@ mod tests {
         }
 
         assert_eq!(tree.first_key().map(int_key), Some(0));
-        let next = tree.next_key_with_hook(&key(0), || {
+        let next = tree.next_key_with_hook(&Term::int(0), || {
             assert!(matches!(
                 tree.traversal.try_lock(),
                 Err(TryLockError::WouldBlock)
@@ -667,7 +674,7 @@ mod tests {
         assert_eq!(next.map(int_key), Some(1));
 
         assert_eq!(tree.last_key().map(int_key), Some(2));
-        let previous = tree.prev_key_with_hook(&key(2), || {
+        let previous = tree.prev_key_with_hook(&Term::int(2), || {
             assert!(matches!(
                 tree.traversal.try_lock(),
                 Err(TryLockError::WouldBlock)
@@ -697,7 +704,7 @@ mod tests {
         );
 
         for value in (0..257).filter(|value| value % 3 == 1) {
-            let _ = tree.remove(&key(value));
+            let _ = tree.remove(&Term::int(value));
             tree.assert_shape_invariants();
         }
         let remaining: Vec<_> = tree.keys().map(int_key).collect();
