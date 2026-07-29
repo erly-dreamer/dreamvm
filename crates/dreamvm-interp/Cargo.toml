@@ -148,6 +148,7 @@ dreamvm = { path = "../dreamvm" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 serde = { workspace = true }
+stats_alloc = "0.1"
 toml = { workspace = true }
 tracing-subscriber = { workspace = true }
 

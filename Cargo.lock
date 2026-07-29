@@ -1975,6 +1975,7 @@ dependencies = [
  "rustler",
  "serde",
  "smallvec",
+ "stats_alloc",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2898,6 +2899,7 @@ name = "erly-etf"
 version = "0.1.0"
 dependencies = [
  "erly-symbols",
+ "erly-term-hash",
  "flate2",
  "thiserror",
 ]
@@ -3141,6 +3143,10 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
+version = "0.1.0"
+
+[[package]]
+name = "erly-term-hash"
 version = "0.1.0"
 
 [[package]]

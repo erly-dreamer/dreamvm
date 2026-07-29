@@ -1299,23 +1299,23 @@ pub(crate) fn init_writable<P: SchedulingPolicy>(
     Ok(())
 }
 
-/// Move the current value out of `reg`, leaving an empty binary in its place.
+/// Move the current value out of `reg`, leaving an immediate nil sentinel.
 ///
 /// Used by the `private_append` fast path: the OTP compiler has proven that
-/// `reg` holds the only live reference to the binary at the append site, so
-/// it is safe to destructively consume the value. The placeholder (`<<>>`) is
-/// transient -- the dispatch loop overwrites the register with the finished
-/// result before the instruction completes.
+/// `reg` holds the only live reference to the binary and that the source dies
+/// at this instruction, so it is safe to destructively consume the value.
 ///
-/// The key invariant: between the `take` here and the `store_register` at the
-/// end of `create_bin`, the register holds `Term::binary(vec![])`. No other
-/// instruction runs in between (the segment loop is synchronous), so the
-/// placeholder is never observable by Erlang code.
+/// On success, `create_bin` overwrites the destination before another
+/// instruction runs. On failure the source is not restored, but it is still
+/// unobservable: OTP emits `private_append` only when alias/liveness analysis
+/// proves that the source dies here and does not appear in any later segment
+/// (`beam_ssa_alias.erl`, `first_fragment_dies`). Nil is therefore sufficient
+/// and avoids allocating a boxed empty binary for a dead register.
 fn take_register<P: SchedulingPolicy>(
     reg: Register,
     process: &mut ProcessImpl<P>,
 ) -> Result<Term, InterpError> {
-    let placeholder = Term::binary(Vec::new());
+    let placeholder = Term::nil();
     match reg {
         Register::X(idx) => {
             let idx = idx as usize;
@@ -1468,8 +1468,9 @@ fn apply_segment<P: SchedulingPolicy>(
             // Fast path (`private_append` + register operand): the compiler
             // proved no other binding aliases this register, so TAKE the Vec
             // out of the register (O(1) move) and give it to
-            // BinaryBuilder::from_vec -- zero copy. The register is a
-            // placeholder (`<<>>`) until create_bin writes the result back.
+            // BinaryBuilder::from_vec -- zero copy. The dead source register
+            // holds an immediate nil sentinel until success writes the result
+            // or failure transfers control without restoring the dead value.
             //
             // Slow path (`append`, or `private_append` on a literal): clone
             // the bytes with from_prefix. Literals are always non-bitstring, so
