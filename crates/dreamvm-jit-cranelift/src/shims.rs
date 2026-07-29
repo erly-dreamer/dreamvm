@@ -1620,7 +1620,7 @@ mod shims_impl {
     }
 
     /// `is_boolean`: returns 1 if src is the atom `true` or `false`. Mirrors
-    /// `guards::is_boolean` -- an atom-name comparison, not a single repr tag.
+    /// `guards::is_boolean` through the shared exact boolean-atom projection.
     pub extern "C" fn shim_is_boolean(
         frame: *mut JitFrame,
         _ctx: u64,
@@ -1629,14 +1629,7 @@ mod shims_impl {
         _unused2: u64,
     ) -> u64 {
         let v = unsafe { decode_operand(frame, src_enc) };
-        let is_bool = match v.view() {
-            ReprView::Atom(idx) => {
-                let name = idx.atom().as_str();
-                name == "true" || name == "false"
-            }
-            _ => false,
-        };
-        u64::from(is_bool)
+        u64::from(v.as_boolean().is_some())
     }
 
     /// `is_bitstring`: returns 1 if src is a bitstring -- the SUPERSET of

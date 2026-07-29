@@ -1015,7 +1015,7 @@ expected_value = "true"
 # against an internally-constructed positive and negative term. Nullary keeps
 # the integer-only arg parser able to drive every case.
 #
-# Verified against OTP 28.3 (running the committed fixture): every *_true()
+# Verified against OTP 29.0.1 (running the committed fixture): every *_true()
 # returns true and every *_false() returns false.
 #
 # is_pid_true/0 calls self/0, which needs a live process context, so it runs
@@ -1129,6 +1129,13 @@ expected_value = "false"
 name = "guards_is_boolean_true"
 fixture = "guards"
 function = "is_boolean_true"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "guards_is_boolean_false_atom"
+fixture = "guards"
+function = "is_boolean_false_atom"
 args = []
 expected_value = "true"
 

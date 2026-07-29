@@ -6,12 +6,11 @@
 //!
 //! ## Single source of truth
 //!
-//! The predicate logic lives in `Term::is_*` helpers on `dreamvm-term`.
-//! These BIF bodies delegate to those helpers so the ETS match-spec evaluator
-//! (`eval_guard`) and these BIFs always agree. Adding a new `Repr` variant
-//! requires updating only the `Term::is_*` helper, not both sites.
-
-use std::sync::OnceLock;
+//! The predicate logic lives in `Term::is_*` helpers and the exact
+//! `Term::as_boolean` projection on `dreamvm-term`. These BIF bodies delegate
+//! to those helpers so the ETS match-spec evaluator (`eval_guard`) and these
+//! BIFs always agree. Adding a new `Repr` variant requires updating only the
+//! term-level helper, not both sites.
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
@@ -20,28 +19,13 @@ use dreamvm_term::Term;
 // Internal helper
 // ---------------------------------------------------------------------------
 
-/// Return the atom `true` or `false` as a `Term`, without an interner.
-///
-/// Uses OnceLock-cached atoms. See `cmp::bool_term` for the same pattern and
-/// caveats about the `Term::atom` index-0 foot-gun.
+/// Return the process-wide cached atom `true` or `false`.
 #[inline]
 fn bool_term(v: bool) -> Term {
-    static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
     if v {
-        let atom = TRUE_ATOM
-            .get_or_init(|| {
-                erly_symbols::Atom::from_utf8(b"true").expect("true is a valid ASCII atom")
-            })
-            .clone();
-        Term::atom(atom)
+        Term::cached_true()
     } else {
-        let atom = FALSE_ATOM
-            .get_or_init(|| {
-                erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom")
-            })
-            .clone();
-        Term::atom(atom)
+        Term::cached_false()
     }
 }
 
@@ -182,16 +166,11 @@ pub fn bif_is_float(term: Term) -> Result<Term, Exception> {
 
 /// `erlang:is_boolean/1` -- `true` iff `term` is the atom `true` or `false`.
 ///
-/// OTP source: `erl_bif_op.c::is_boolean_1` (line 335). Discriminant + atom
-/// name match; never raises.
+/// OTP source: `erl_bif_op.c::is_boolean_1` (line 335). Exact boolean-atom
+/// identity check; never raises.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_boolean", arity = 1, cost = 1)]
 pub fn bif_is_boolean(term: Term) -> Result<Term, Exception> {
-    use dreamvm_term::ReprView;
-    let matched = match term.view() {
-        ReprView::Atom(a) => matches!(a.atom().as_str(), "true" | "false"),
-        _ => false,
-    };
-    Ok(bool_term(matched))
+    Ok(bool_term(term.as_boolean().is_some()))
 }
 
 /// `erlang:is_bitstring/1` -- `true` for any bitstring (byte-aligned binary or

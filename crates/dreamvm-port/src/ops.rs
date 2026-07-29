@@ -699,10 +699,8 @@ fn parse_one_opt(
                 // validated no-op (only `true`/`false` accepted, else badarg).
                 //
                 // OTP: `erts/emulator/beam/erl_bif_port.c` lines 913-919.
-                "parallelism" => match elems[1].view() {
-                    ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false") => {}
-                    _ => return Err(badarg()),
-                },
+                "parallelism" if elems[1].as_boolean().is_some() => {}
+                "parallelism" => return Err(badarg()),
                 // `{busy_limits_port, disabled | {Low, High}}`: the port output-
                 // queue busy watermarks driving `port_command/2` back-pressure
                 // (chunk 1). The parsed band is stored on the port and honoured

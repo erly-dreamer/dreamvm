@@ -2590,7 +2590,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             // is_boolean: true iff the term is atom 'true' or atom 'false'.
             // OTP: guard_tab[] am_is_boolean / is_boolean_1.
             let v = eval_expr(e, obj, bindings, env)?;
-            Some(is_boolean_term(&v))
+            Some(v.as_boolean().is_some())
         }
         // `not`: the strict-boolean BIF not_1 (guard_tab[], erl_db_util.c
         // line 946) -- a non-boolean operand is badarg -> guard-fail.
@@ -3797,26 +3797,7 @@ fn bif_floor(a: Term) -> Option<Term> {
 /// evaluation.
 #[inline]
 fn term_as_bool(t: &Term) -> Option<bool> {
-    match t.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// `is_boolean/1`: true iff the term is atom `'true'` or atom `'false'`.
-/// OTP: `guard_tab[]` `am_is_boolean` / `is_boolean_1`.
-#[inline]
-fn is_boolean_term(t: &Term) -> bool {
-    if let ReprView::Atom(a) = t.view() {
-        let s = a.atom().as_str();
-        s == "true" || s == "false"
-    } else {
-        false
-    }
+    t.as_boolean()
 }
 
 // ---------------------------------------------------------------------------

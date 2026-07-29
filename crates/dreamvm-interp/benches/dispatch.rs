@@ -30,7 +30,7 @@ use dreamvm_ir::{
     lower,
 };
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -442,12 +442,52 @@ fn bench_call_resolution(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// Benchmark: boolean atom guard identity
+// ---------------------------------------------------------------------------
+//
+// `is_boolean` is a hot guard opcode. The former path projected an AtomIndex
+// from the immediate term and compared its UTF-8 name with "true"/"false".
+// The production path compares the canonical immediate word with the cached
+// boolean words. Keep the former predicate here as a measurable baseline.
+
+fn string_is_boolean(value: &Term) -> bool {
+    matches!(
+        value.view(),
+        ReprView::Atom(atom) if matches!(atom.atom().as_str(), "true" | "false")
+    )
+}
+
+fn bench_boolean_identity(c: &mut Criterion) {
+    let true_atom = Term::cached_true();
+    let non_atom = Term::int(1);
+    // Initialize both cached identities before either timed path.
+    assert_eq!(true_atom.as_boolean(), Some(true));
+    assert_eq!(Term::cached_false().as_boolean(), Some(false));
+
+    let mut group = c.benchmark_group("boolean_atom_guard");
+    group.bench_function("string_projection/true", |b| {
+        b.iter(|| black_box(string_is_boolean(black_box(&true_atom))));
+    });
+    group.bench_function("canonical_word/true", |b| {
+        b.iter(|| black_box(black_box(&true_atom).as_boolean().is_some()));
+    });
+    group.bench_function("string_projection/non_atom", |b| {
+        b.iter(|| black_box(string_is_boolean(black_box(&non_atom))));
+    });
+    group.bench_function("canonical_word/non_atom", |b| {
+        b.iter(|| black_box(black_box(&non_atom).as_boolean().is_some()));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_interp,
     bench_fib,
     bench_list_walk,
     bench_select_val,
-    bench_call_resolution
+    bench_call_resolution,
+    bench_boolean_identity
 );
 criterion_main!(benches);

@@ -1591,8 +1591,9 @@ fn has_map_fields_equivalence() {
 
 #[test]
 fn is_boolean_equivalence() {
-    // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
-    // not a single repr tag. Both the pass atoms and a non-bool atom are covered.
+    // The non-trivial cohort: `is_boolean` tests the exact canonical
+    // `true`/`false` identities, not a single repr tag. Both pass atoms and a
+    // non-boolean atom are covered.
     let table = AtomTable::default();
     let bif = BifTable::new();
     assert_type_test(

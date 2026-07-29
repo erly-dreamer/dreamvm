@@ -347,13 +347,7 @@ pub(crate) fn is_boolean<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let is_bool = match peek_operand(src, process)?.view() {
-        ReprView::Atom(idx) => {
-            let name = idx.atom().as_str();
-            name == "true" || name == "false"
-        }
-        _ => false,
-    };
+    let is_bool = peek_operand(src, process)?.as_boolean().is_some();
     branch_on(process, module, fail, is_bool)
 }
 

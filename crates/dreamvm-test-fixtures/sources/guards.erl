@@ -32,7 +32,9 @@
     is_pid_false/0,
     is_reference_true/0,
     is_reference_false/0,
+    boolean_guard/1,
     is_boolean_true/0,
+    is_boolean_false_atom/0,
     is_boolean_false/0,
     is_map_true/0,
     is_map_false/0,
@@ -74,8 +76,14 @@ is_pid_false() -> is_pid(x).
 is_reference_true() -> is_reference(make_ref()).
 is_reference_false() -> is_reference(x).
 
-is_boolean_true() -> is_boolean(true).
-is_boolean_false() -> is_boolean(x).
+%% Keep the tested value outside the wrapper so the compiler cannot fold a
+%% literal is_boolean/1 call before emitting the guard opcode.
+boolean_guard(X) when is_boolean(X) -> true;
+boolean_guard(_) -> false.
+
+is_boolean_true() -> boolean_guard(true).
+is_boolean_false_atom() -> boolean_guard(false).
+is_boolean_false() -> boolean_guard(x).
 
 is_map_true() -> is_map(#{a => 1}).
 is_map_false() -> is_map(x).

@@ -93,9 +93,37 @@ cached_atoms! {
     cached_timeout => "timeout",
 }
 
+impl Term {
+    /// Read this term as an exact BEAM boolean.
+    ///
+    /// Returns `Some(true)` for the atom `true`, `Some(false)` for the atom
+    /// `false`, and `None` for every other term. BEAM booleans are atoms rather
+    /// than a separate term type.
+    ///
+    /// Immediate atom words carry the process-wide canonical registry index.
+    /// Comparing those words with the cached canonical boolean words avoids an
+    /// atom-registry projection and string comparison on guard hot paths while
+    /// remaining independent of any one VM's atom-admission table.
+    #[inline]
+    pub fn as_boolean(&self) -> Option<bool> {
+        let word = self.raw_word();
+        if word & crate::tagged::TAG_MASK != crate::tagged::TAG_ATOM {
+            return None;
+        }
+        if word == Self::cached_true().raw_word() {
+            Some(true)
+        } else if word == Self::cached_false().raw_word() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AtomIndex;
 
     #[test]
     fn cached_atom_equals_fresh_atom() {
@@ -147,5 +175,19 @@ mod tests {
     fn cached_atom_displays_as_its_name() {
         assert_eq!(format!("{}", Term::cached_ok()), "ok");
         assert_eq!(format!("{}", Term::cached_infinity()), "infinity");
+    }
+
+    #[test]
+    fn boolean_projection_uses_canonical_immediate_identity() {
+        assert_eq!(Term::cached_true().as_boolean(), Some(true));
+        assert_eq!(Term::cached_false().as_boolean(), Some(false));
+        assert_eq!(Term::cached_ok().as_boolean(), None);
+        assert_eq!(Term::int(1).as_boolean(), None);
+
+        // Packed AtomIndex fields are not atom identity. Term construction
+        // re-canonicalizes them through the process registry, after which the
+        // exact immediate-word check must still recognize the boolean.
+        let forged_packing = AtomIndex::pack(Atom::known("true"), 12_345, 7);
+        assert_eq!(Term::atom_indexed(forged_packing).as_boolean(), Some(true));
     }
 }
