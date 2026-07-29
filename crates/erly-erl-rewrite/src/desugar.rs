@@ -75,7 +75,7 @@ impl DesugarBooleanOps {
     fn rewrite_expr(
         &self,
         expr: Expr,
-        all_vars: &HashSet<String>,
+        all_vars: &HashSet<Atom>,
         counter: &mut u32,
     ) -> Result<Expr, RewriteError> {
         match expr {
@@ -88,8 +88,7 @@ impl DesugarBooleanOps {
                 // operand (`Anno = element(2, E)`, sys_coverage.erl:198).
                 anno: _,
             } => {
-                let var_name = fresh_var(all_vars, counter);
-                let var_atom: Atom = var_name.parse().expect("fresh var name is a valid atom");
+                let var_atom = fresh_var(all_vars, counter);
                 Ok(desugar_bool_op(
                     op,
                     *left,
@@ -217,10 +216,12 @@ fn desugar_bool_op(
 
 /// Pick a fresh variable name not already present in `all_vars`.
 /// Iterates `Cov1`, `Cov2`, ... and returns the first unused name.
-fn fresh_var(all_vars: &HashSet<String>, counter: &mut u32) -> String {
+fn fresh_var(all_vars: &HashSet<Atom>, counter: &mut u32) -> Atom {
     loop {
         *counter += 1;
-        let candidate = format!("Cov{}", *counter);
+        let candidate = format!("Cov{}", *counter)
+            .parse()
+            .expect("fresh var name is a valid atom");
         if !all_vars.contains(&candidate) {
             return candidate;
         }
@@ -229,7 +230,7 @@ fn fresh_var(all_vars: &HashSet<String>, counter: &mut u32) -> String {
 
 /// Collect all variable names used anywhere in the module (module-wide
 /// scope, mirroring OTP's `aux_var/2` all-variables collection).
-fn collect_var_names(module: &Module) -> HashSet<String> {
+fn collect_var_names(module: &Module) -> HashSet<Atom> {
     let mut vars = HashSet::new();
     for form in &module.forms {
         if let Form::Function { clauses, .. } = form {
@@ -245,16 +246,16 @@ fn collect_var_names(module: &Module) -> HashSet<String> {
     vars
 }
 
-fn collect_vars_in_exprs(exprs: &[Expr], vars: &mut HashSet<String>) {
+fn collect_vars_in_exprs(exprs: &[Expr], vars: &mut HashSet<Atom>) {
     for e in exprs {
         collect_vars_in_expr(e, vars);
     }
 }
 
-fn collect_vars_in_expr(expr: &Expr, vars: &mut HashSet<String>) {
+fn collect_vars_in_expr(expr: &Expr, vars: &mut HashSet<Atom>) {
     match expr {
         Expr::Var { name, .. } => {
-            vars.insert(name.as_str().to_owned());
+            vars.insert(name.clone());
         }
         Expr::Match {
             pattern, expr: rhs, ..
@@ -446,7 +447,7 @@ fn collect_vars_in_expr(expr: &Expr, vars: &mut HashSet<String>) {
     }
 }
 
-fn collect_vars_in_qualifiers(qualifiers: &[Qualifier], vars: &mut HashSet<String>) {
+fn collect_vars_in_qualifiers(qualifiers: &[Qualifier], vars: &mut HashSet<Atom>) {
     for q in qualifiers {
         match q {
             Qualifier::Generate { pattern, expr, .. }

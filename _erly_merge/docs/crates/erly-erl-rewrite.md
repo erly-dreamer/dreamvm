@@ -134,6 +134,11 @@ boolean-ops into body `case` expressions would turn a guard-style
 silent failure into a raised exception, changing observable
 behaviour. See `sys_coverage.erl:122-187`.
 
+The module-wide collision set stores `Atom` values rather than copied
+variable-name strings. Since `Atom` is `Arc<str>`-backed, repeated variable
+occurrences contribute only cheap clones and do not allocate per occurrence
+during the pre-scan.
+
 ### Branch vocabulary (`BranchKind`, `BranchLabel`)
 
 The shared types coverage / tracing callers key on. They live
