@@ -796,6 +796,9 @@ is out of scope.
 - Budget: per-call overhead dominated by the RPC round trip.
   The crate's own work (term construction, term destructuring)
   is microseconds; "don't be embarrassing" is the bar.
+- Reply parsers that preserve an unclassified owned payload move
+  that payload into the typed result rather than deep-cloning its
+  term tree.
 - Benchmarks: not earned. If a workload surfaces that is latency-
   sensitive (e.g. coordinating a large-scale purge across many
   modules in rapid succession), reconsider.

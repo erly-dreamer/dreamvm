@@ -275,32 +275,33 @@ fn parse_start_error(
     Ok(AppStartResult::OtherError(reason.clone()))
 }
 
-fn parse_stop_reply(t: Term, call: &'static str) -> Result<AppStopResult, ReplyParseError> {
+fn parse_stop_reply(mut t: Term, call: &'static str) -> Result<AppStopResult, ReplyParseError> {
     if let Some(reason) = is_badrpc(&t) {
         return Err(ReplyParseError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
-    match &t {
+    match &mut t {
         Term::Atom(a) if a.as_str() == "ok" => Ok(AppStopResult::Stopped),
         Term::Tuple(elems) if elems.len() == 2 => {
-            match &elems[0] {
-                Term::Atom(tag) if tag.as_str() == "error" => {
-                    // {error, {not_started, App}} or other
-                    if matches!(&elems[1], Term::Tuple(inner)
-                        if inner.len() == 2
-                            && matches!(&inner[0], Term::Atom(a) if a.as_str() == "not_started"))
-                    {
-                        return Ok(AppStopResult::NotStarted);
-                    }
-                    Ok(AppStopResult::OtherError(elems[1].clone()))
-                }
-                _ => Err(ReplyParseError::UnexpectedShape {
+            if !matches!(&elems[0], Term::Atom(tag) if tag.as_str() == "error") {
+                return Err(ReplyParseError::UnexpectedShape {
                     context: call,
                     got: crate::error::describe_term(&t),
-                }),
+                });
             }
+            // {error, {not_started, App}} or other
+            if matches!(&elems[1], Term::Tuple(inner)
+                if inner.len() == 2
+                    && matches!(&inner[0], Term::Atom(a) if a.as_str() == "not_started"))
+            {
+                return Ok(AppStopResult::NotStarted);
+            }
+            let mut elems = std::mem::take(elems);
+            Ok(AppStopResult::OtherError(
+                elems.pop().expect("two-element error tuple has a reason"),
+            ))
         }
         other => Err(ReplyParseError::UnexpectedShape {
             context: call,
@@ -488,6 +489,25 @@ mod tests {
             ])))
             .unwrap();
         assert_eq!(result, AppStopResult::NotStarted);
+    }
+
+    #[test]
+    fn stop_other_error_moves_owned_reason() {
+        let mut rpc = test_rpc();
+        let (_id, _msg, parser) = stop(&mut rpc, Atom::from_utf8(b"myapp").unwrap()).unwrap();
+        let reason = Term::Binary(vec![1, 2, 3, 4]);
+        let Term::Binary(bytes) = &reason else {
+            unreachable!();
+        };
+        let original_storage = bytes.as_ptr();
+
+        let result = parser.parse(error_tuple(reason)).unwrap();
+
+        let AppStopResult::OtherError(Term::Binary(bytes)) = &result else {
+            panic!("expected binary OtherError");
+        };
+        assert_eq!(bytes.as_slice(), [1, 2, 3, 4]);
+        assert_eq!(bytes.as_ptr(), original_storage);
     }
 
     #[test]
