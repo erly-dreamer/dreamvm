@@ -1410,6 +1410,7 @@ dependencies = [
  "erly-app-resource",
  "erly-config",
  "erly-cookie",
+ "erly-crashdump",
  "erly-erl-term",
  "erly-erldist-tokio",
  "erly-etf",
@@ -2167,6 +2168,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "erly-symbols",
+ "serde",
 ]
 
 [[package]]
@@ -2488,6 +2490,9 @@ dependencies = [
 [[package]]
 name = "erly-symbols"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "erly-term-hash"
