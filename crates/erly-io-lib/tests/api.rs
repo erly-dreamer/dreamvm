@@ -73,6 +73,26 @@ fn strings_and_fields() {
 }
 
 #[test]
+fn field_width_and_precision_count_unicode_codepoints() {
+    let delta_lambda = Term::List {
+        elements: vec![i(916), i(955)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(
+        format("~4ts", std::slice::from_ref(&delta_lambda)).unwrap(),
+        "  Δλ"
+    );
+    assert_eq!(
+        format("~3.1ts", std::slice::from_ref(&delta_lambda)).unwrap(),
+        "  Δ"
+    );
+
+    let delta_atom =
+        Term::Atom(erly_symbols::Atom::from_utf8("Δ".as_bytes()).expect("valid Unicode atom"));
+    assert_eq!(format("~6w", &[delta_atom]).unwrap(), "   'Δ'");
+}
+
+#[test]
 fn s_rejects_codepoints_above_255_ts_accepts_them() {
     // OTP's `iolist_to_chars/1` (used by plain `~s`) gates each integer
     // element on `C >= 0, C =< 255` (OTP `io_lib_format.erl:789-793`).

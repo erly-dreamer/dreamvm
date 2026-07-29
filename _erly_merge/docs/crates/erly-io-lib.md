@@ -152,7 +152,10 @@ over the format string and term. Unlimited compound rendering uses
 an O(depth) continuation stack; flat tuples, lists, maps, and native
 records whose children are leaves render directly without an
 O(width) frame allocation. Printable-list and printable-binary
-detection scan in place. The explicit `k` map-order modifier is the
+detection scan in place. Field width and precision count Unicode
+codepoints without collecting an intermediate character vector;
+truncation derives the UTF-8 slice boundary in place. The explicit
+`k` map-order modifier is the
 one intentional O(width) side allocation because sorting requires an
 entry index. Fixed-precision float mantissas preallocate their exact
 digit-and-decimal-point buffer, fill it once, and propagate rounding

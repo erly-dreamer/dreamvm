@@ -530,18 +530,17 @@ fn term_field(s: &str, spec: &Spec) -> String {
     if spec.width.is_none() && spec.precision.is_none() {
         return s.to_owned();
     }
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len() as i32;
+    let len = s.chars().count() as i32;
     match (spec.width, spec.precision) {
-        (None, None) => unreachable!("handled before char collection"),
-        (None, Some(p)) => term_pad(&chars, len, p, p, spec.pad, spec.adjust),
+        (None, None) => unreachable!("handled before length calculation"),
+        (None, Some(p)) => term_pad(s, len, p, p, spec.pad, spec.adjust),
         (Some(f), p0) => {
             let p = match p0 {
                 None => f,
                 Some(pp) => pp.min(f),
             }
             .min(len);
-            term_pad(&chars, len, f, p, spec.pad, spec.adjust)
+            term_pad(s, len, f, p, spec.pad, spec.adjust)
         }
     }
 }
@@ -553,24 +552,22 @@ fn term_field_no_precision(s: &str, spec: &Spec) -> String {
     if spec.width.is_none() {
         return s.to_owned();
     }
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len() as i32;
+    let len = s.chars().count() as i32;
     match spec.width {
-        None => unreachable!("handled before char collection"),
+        None => unreachable!("handled before length calculation"),
         Some(f) => {
             let p = f.min(len);
-            term_pad(&chars, len, f, p, spec.pad, spec.adjust)
+            term_pad(s, len, f, p, spec.pad, spec.adjust)
         }
     }
 }
 
-fn term_pad(chars: &[char], len: i32, f: i32, p: i32, pad: char, adjust: Adjust) -> String {
+fn term_pad(s: &str, len: i32, f: i32, p: i32, pad: char, adjust: Adjust) -> String {
     if len > p {
         // Overflow: P pad chars (the `chars($*, P)` -- `*` overflow marker).
         adjust_string("*".repeat(p.max(0) as usize), f - p, pad, adjust)
     } else {
-        let s: String = chars.iter().collect();
-        adjust_string(s, f - len, pad, adjust)
+        adjust_string(s.to_owned(), f - len, pad, adjust)
     }
 }
 
@@ -579,26 +576,24 @@ fn string_field(s: &str, spec: &Spec) -> Result<String, IoLibError> {
     if spec.width.is_none() && spec.precision.is_none() {
         return Ok(s.to_owned());
     }
-    let chars: Vec<char> = s.chars().collect();
-    let n = chars.len() as i32;
+    let n = s.chars().count() as i32;
     Ok(match (spec.width, spec.precision) {
-        (None, None) => unreachable!("handled before char collection"),
-        (Some(f), None) => string_field_pad(&chars, f, n, spec.pad, spec.adjust),
-        (None, Some(p)) => string_field_pad(&chars, p, n, spec.pad, Adjust::Left),
+        (None, None) => unreachable!("handled before length calculation"),
+        (Some(f), None) => string_field_pad(s, f, n, spec.pad, spec.adjust),
+        (None, Some(p)) => string_field_pad(s, p, n, spec.pad, Adjust::Left),
         (Some(f), Some(p)) if f >= p => {
             if f > p {
                 if n > p {
-                    adjust_string(truncate(&chars, p), f - p, spec.pad, spec.adjust)
+                    adjust_string(truncate(s, p), f - p, spec.pad, spec.adjust)
                 } else if n < p {
-                    let mut s: String = chars.iter().collect();
-                    s.extend(std::iter::repeat_n(spec.pad, (p - n) as usize));
-                    adjust_string(s, f - p, spec.pad, spec.adjust)
+                    let mut data = s.to_owned();
+                    data.extend(std::iter::repeat_n(spec.pad, (p - n) as usize));
+                    adjust_string(data, f - p, spec.pad, spec.adjust)
                 } else {
-                    let s: String = chars.iter().collect();
-                    adjust_string(s, f - p, spec.pad, spec.adjust)
+                    adjust_string(s.to_owned(), f - p, spec.pad, spec.adjust)
                 }
             } else {
-                string_field_pad(&chars, f, n, spec.pad, spec.adjust)
+                string_field_pad(s, f, n, spec.pad, spec.adjust)
             }
         }
         (Some(width), Some(precision)) => {
@@ -611,19 +606,22 @@ fn string_field(s: &str, spec: &Spec) -> Result<String, IoLibError> {
     })
 }
 
-fn string_field_pad(chars: &[char], f: i32, n: i32, pad: char, adjust: Adjust) -> String {
+fn string_field_pad(s: &str, f: i32, n: i32, pad: char, adjust: Adjust) -> String {
     if n > f {
-        truncate(chars, f)
+        truncate(s, f)
     } else if n < f {
-        let s: String = chars.iter().collect();
-        adjust_string(s, f - n, pad, adjust)
+        adjust_string(s.to_owned(), f - n, pad, adjust)
     } else {
-        chars.iter().collect()
+        s.to_owned()
     }
 }
 
-fn truncate(chars: &[char], n: i32) -> String {
-    chars.iter().take(n.max(0) as usize).collect()
+fn truncate(s: &str, n: i32) -> String {
+    let count = n.max(0) as usize;
+    match s.char_indices().nth(count) {
+        Some((end, _)) => s[..end].to_owned(),
+        None => s.to_owned(),
+    }
 }
 
 /// `io_lib_format:char/5`.
@@ -662,10 +660,9 @@ fn fixed_float_field(body: &str, spec: &Spec) -> String {
     match spec.width {
         None => body.to_string(),
         Some(f) => {
-            let chars: Vec<char> = body.chars().collect();
-            let len = chars.len() as i32;
+            let len = body.chars().count() as i32;
             let p = f.min(len);
-            term_pad(&chars, len, f, p, spec.pad, spec.adjust)
+            term_pad(body, len, f, p, spec.pad, spec.adjust)
         }
     }
 }
