@@ -1,10 +1,10 @@
 //! Text parser for eprof analysis output.
 //!
 //! Entry point: [`parse_text`]. The parsing strategy is line-oriented:
-//! split on `\n`, assign 1-based line numbers, then walk the slice.
+//! split on `\n`, assign 1-based line numbers, then stream the lines.
 //!
-//! Row-splitting strategy: whitespace-split the whole line, then
-//! anchor from the right tail:
+//! Row-splitting strategy: peel fixed columns from the right tail
+//! without collecting intermediate tokens:
 //!   last token    = `[<float>]`   (us_per_call wrapped in `[...]`)
 //!   second-to-last = time_us      (integer)
 //!   third-to-last  = pct or "100.00%"  (float with optional %)
@@ -63,12 +63,11 @@ pub(crate) fn parse_text(text: &str) -> Result<EprofAnalysis, EprofError> {
         }
     };
 
-    // Enumerate lines with 1-based line numbers.
-    let numbered: Vec<(usize, &str)> = text.lines().enumerate().map(|(i, l)| (i + 1, l)).collect();
+    let numbered = text.lines().enumerate().map(|(i, line)| (i + 1, line));
 
     match mode {
-        EprofMode::Procs => parse_procs(&numbered),
-        EprofMode::Total => parse_total(&numbered),
+        EprofMode::Procs => parse_procs(numbered),
+        EprofMode::Total => parse_total(numbered),
     }
 }
 
@@ -76,17 +75,15 @@ pub(crate) fn parse_text(text: &str) -> Result<EprofAnalysis, EprofError> {
 // Procs mode
 // ---------------------------------------------------------------------------
 
-fn parse_procs(lines: &[(usize, &str)]) -> Result<EprofAnalysis, EprofError> {
-    // Split into blocks at each `****** Process ` boundary.
-    // The leading blank line(s) before each block are consumed by skipping
-    // non-header, non-blank preamble lines.
+fn parse_procs<'a>(
+    lines: impl Iterator<Item = (usize, &'a str)>,
+) -> Result<EprofAnalysis, EprofError> {
     let mut processes = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let (lineno, line) = lines[i];
+    let mut lines = lines.peekable();
+    while let Some(&(lineno, line)) = lines.peek() {
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
-            i += 1;
+            lines.next();
             continue;
         }
         if !trimmed.starts_with("****** Process ") {
@@ -95,22 +92,9 @@ fn parse_procs(lines: &[(usize, &str)]) -> Result<EprofAnalysis, EprofError> {
                 detail: format!("expected `****** Process` header or blank line, got: {line:?}"),
             });
         }
-        // Parse the process header.
         let (pid, pct) = parse_process_header(lineno, line)?;
-        i += 1;
-
-        // Collect lines for this block up to (but not including) the
-        // next `****** Process` or end of file.
-        let block_start = i;
-        while i < lines.len() {
-            let (_, bl) = lines[i];
-            if bl.trim_start().starts_with("****** Process ") {
-                break;
-            }
-            i += 1;
-        }
-        let block = &lines[block_start..i];
-        let proc = parse_block(block, Some(pid), Some(pct))?;
+        lines.next();
+        let proc = parse_block(&mut lines, Some(pid), Some(pct))?;
         processes.push(proc);
     }
 
@@ -125,14 +109,11 @@ fn parse_procs(lines: &[(usize, &str)]) -> Result<EprofAnalysis, EprofError> {
 // Total mode
 // ---------------------------------------------------------------------------
 
-fn parse_total(lines: &[(usize, &str)]) -> Result<EprofAnalysis, EprofError> {
-    // Skip leading blank lines, then parse the single block.
-    let start = lines
-        .iter()
-        .position(|(_, l)| !l.trim().is_empty())
-        .unwrap_or(0);
-    let block = &lines[start..];
-    let proc = parse_block(block, None, None)?;
+fn parse_total<'a>(
+    lines: impl Iterator<Item = (usize, &'a str)>,
+) -> Result<EprofAnalysis, EprofError> {
+    let mut lines = lines.peekable();
+    let proc = parse_block(&mut lines, None, None)?;
     Ok(EprofAnalysis {
         path: None,
         mode: EprofMode::Total,
@@ -144,118 +125,82 @@ fn parse_total(lines: &[(usize, &str)]) -> Result<EprofAnalysis, EprofError> {
 // Block parser (column header + top sep + data rows + bottom sep + total)
 // ---------------------------------------------------------------------------
 
-fn parse_block(
-    lines: &[(usize, &str)],
+fn parse_block<'a, I>(
+    lines: &mut std::iter::Peekable<I>,
     pid: Option<EprofPid>,
     pct_of_total: Option<f64>,
-) -> Result<EprofProcess, EprofError> {
+) -> Result<EprofProcess, EprofError>
+where
+    I: Iterator<Item = (usize, &'a str)>,
+{
     // Skip leading blank lines inside the block.
-    let mut pos = 0;
-    while pos < lines.len() && lines[pos].1.trim().is_empty() {
-        pos += 1;
+    while matches!(lines.peek(), Some((_, line)) if line.trim().is_empty()) {
+        lines.next();
     }
 
-    if pos >= lines.len() {
-        let lineno = lines.first().map(|(n, _)| *n).unwrap_or(1);
+    let (header_lineno, header) = lines.next().ok_or_else(|| EprofError::Malformed {
+        line: 1,
+        detail: "block is empty; expected column header".into(),
+    })?;
+    if !header.trim_start().starts_with("FUNCTION") {
         return Err(EprofError::Malformed {
-            line: lineno,
-            detail: "block is empty; expected column header".into(),
+            line: header_lineno,
+            detail: format!("expected column header (FUNCTION), got: {header:?}"),
         });
     }
 
-    // Column header: starts with "FUNCTION".
-    {
-        let (lineno, line) = lines[pos];
-        if !line.trim_start().starts_with("FUNCTION") {
-            return Err(EprofError::Malformed {
-                line: lineno,
-                detail: format!("expected column header (FUNCTION), got: {line:?}"),
-            });
-        }
-    }
-    pos += 1;
-
-    // Top separator: first non-blank character is '-'.
-    if pos >= lines.len() {
-        let lineno = lines[pos.saturating_sub(1)].0;
+    let (separator_lineno, separator) = lines.next().ok_or_else(|| EprofError::Malformed {
+        line: header_lineno,
+        detail: "block ended after column header; expected top separator".into(),
+    })?;
+    if !separator.trim_start().starts_with('-') {
         return Err(EprofError::Malformed {
-            line: lineno,
-            detail: "block ended after column header; expected top separator".into(),
+            line: separator_lineno,
+            detail: format!("expected top separator (---), got: {separator:?}"),
         });
     }
-    {
-        let (lineno, line) = lines[pos];
-        if !line.trim_start().starts_with('-') {
-            return Err(EprofError::Malformed {
-                line: lineno,
-                detail: format!("expected top separator (---), got: {line:?}"),
-            });
-        }
-    }
-    pos += 1;
 
-    // Data rows, bottom separator, and Total row.
-    // We collect lines until we see the bottom separator; the Total row
-    // must follow immediately.
-    // Edge case: filtered-empty has two consecutive separator lines.
     let mut rows = Vec::new();
-    let mut found_bottom_sep = false;
+    let mut bottom_separator_line = None;
+    let mut last_line = separator_lineno;
 
-    while pos < lines.len() {
-        let (lineno, line) = lines[pos];
+    while let Some(&(lineno, line)) = lines.peek() {
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
-            // Blank line after a block's content -- block is done.
             break;
         }
         if trimmed.starts_with('-') {
-            // This is the bottom separator.
-            found_bottom_sep = true;
-            pos += 1;
+            bottom_separator_line = Some(lineno);
+            lines.next();
             break;
         }
-        // Data row.
-        let row = parse_data_row(lineno, line)?;
-        rows.push(row);
-        pos += 1;
+        rows.push(parse_data_row(lineno, line)?);
+        last_line = lineno;
+        lines.next();
     }
 
-    if !found_bottom_sep {
-        let lineno = lines
-            .get(pos.saturating_sub(1))
-            .map(|(n, _)| *n)
-            .unwrap_or(1);
+    let Some(bottom_separator_line) = bottom_separator_line else {
         return Err(EprofError::Malformed {
-            line: lineno,
+            line: last_line,
             detail: "block ended without bottom separator".into(),
         });
+    };
+
+    while matches!(lines.peek(), Some((_, line)) if line.trim().is_empty()) {
+        lines.next();
     }
 
-    // Skip blank lines before the Total row (shouldn't appear in practice,
-    // but be defensive).
-    while pos < lines.len() && lines[pos].1.trim().is_empty() {
-        pos += 1;
-    }
-
-    if pos >= lines.len() {
-        let lineno = lines.last().map(|(n, _)| *n).unwrap_or(1);
+    let (total_lineno, total_line) = lines.next().ok_or_else(|| EprofError::Malformed {
+        line: bottom_separator_line,
+        detail: "block ended after bottom separator; expected Total row".into(),
+    })?;
+    if !total_line.trim_start().starts_with("Total:") {
         return Err(EprofError::Malformed {
-            line: lineno,
-            detail: "block ended after bottom separator; expected Total row".into(),
+            line: total_lineno,
+            detail: format!("expected `Total:` row after bottom separator, got: {total_line:?}"),
         });
     }
-
-    let total = {
-        let (lineno, line) = lines[pos];
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with("Total:") {
-            return Err(EprofError::Malformed {
-                line: lineno,
-                detail: format!("expected `Total:` row after bottom separator, got: {line:?}"),
-            });
-        }
-        parse_total_row(lineno, line)?
-    };
+    let total = parse_total_row(total_lineno, total_line)?;
 
     Ok(EprofProcess {
         pid,
@@ -342,19 +287,26 @@ fn parse_data_row(lineno: usize, line: &str) -> Result<EprofRow, EprofError> {
 
     // Everything before the `[` is the row prefix: MFA, calls, pct, time_us.
     let prefix = line[..bracket_start].trim_end();
-    let tokens: Vec<&str> = prefix.split_whitespace().collect();
-    // Need at least 4 tokens: MFA + calls + pct + time_us.
-    if tokens.len() < 4 {
-        return Err(EprofError::Malformed {
+    let (prefix, time_tok) = take_last_token(prefix).ok_or_else(|| EprofError::Malformed {
+        line: lineno,
+        detail: format!("data row prefix has fewer than 4 tokens: {prefix:?}"),
+    })?;
+    let (prefix, pct_tok) = take_last_token(prefix).ok_or_else(|| EprofError::Malformed {
+        line: lineno,
+        detail: format!("data row prefix has fewer than 4 tokens: {prefix:?}"),
+    })?;
+    let (mfa_text, calls_tok) = take_last_token(prefix).ok_or_else(|| EprofError::Malformed {
+        line: lineno,
+        detail: format!("data row prefix has fewer than 4 tokens: {prefix:?}"),
+    })?;
+    if mfa_text.split_whitespace().count() != 1 {
+        return Err(EprofError::InvalidMfa {
             line: lineno,
-            detail: format!("data row prefix has fewer than 4 tokens: {prefix:?}"),
+            value: mfa_text.to_string(),
         });
     }
 
-    let n = tokens.len();
-
     // time_us (rightmost of the prefix tokens)
-    let time_tok = tokens[n - 1];
     let time_us: u64 = time_tok.parse().map_err(|_| EprofError::InvalidNumber {
         line: lineno,
         column: "time_us",
@@ -362,7 +314,6 @@ fn parse_data_row(lineno: usize, line: &str) -> Result<EprofRow, EprofError> {
     })?;
 
     // pct (no `%` sign in data rows)
-    let pct_tok = tokens[n - 2];
     let pct: f64 = pct_tok.parse().map_err(|_| EprofError::InvalidNumber {
         line: lineno,
         column: "pct",
@@ -370,24 +321,13 @@ fn parse_data_row(lineno: usize, line: &str) -> Result<EprofRow, EprofError> {
     })?;
 
     // calls
-    let calls_tok = tokens[n - 3];
     let calls: u64 = calls_tok.parse().map_err(|_| EprofError::InvalidNumber {
         line: lineno,
         column: "calls",
         value: calls_tok.to_string(),
     })?;
 
-    // MFA: must be a single token (`module:function/arity` has no internal
-    // whitespace in real eprof output -- see scope-doc Open questions for
-    // the quoted-atom-with-space edge case).
-    let mfa_parts = &tokens[..n - 3];
-    if mfa_parts.len() != 1 {
-        return Err(EprofError::InvalidMfa {
-            line: lineno,
-            value: mfa_parts.join(" "),
-        });
-    }
-    let mfa = parse_mfa(lineno, mfa_parts[0])?;
+    let mfa = parse_mfa(lineno, mfa_text)?;
 
     Ok(EprofRow {
         mfa,
@@ -426,18 +366,20 @@ fn parse_total_row(lineno: usize, line: &str) -> Result<EprofTotalRow, EprofErro
 
     // Prefix tokens: Total: <calls> 100.00% <time_us>
     let prefix = line[..bracket_start].trim_end();
-    let tokens: Vec<&str> = prefix.split_whitespace().collect();
-    if tokens.len() < 4 {
-        return Err(EprofError::Malformed {
-            line: lineno,
-            detail: format!("Total row prefix has fewer than 4 tokens: {prefix:?}"),
-        });
-    }
-
-    let n = tokens.len();
+    let (prefix, time_tok) = take_last_token(prefix).ok_or_else(|| EprofError::Malformed {
+        line: lineno,
+        detail: format!("Total row prefix has fewer than 4 tokens: {prefix:?}"),
+    })?;
+    let (prefix, pct_tok) = take_last_token(prefix).ok_or_else(|| EprofError::Malformed {
+        line: lineno,
+        detail: format!("Total row prefix has fewer than 4 tokens: {prefix:?}"),
+    })?;
+    let (label, calls_tok) = take_last_token(prefix).ok_or_else(|| EprofError::Malformed {
+        line: lineno,
+        detail: format!("Total row prefix has fewer than 4 tokens: {prefix:?}"),
+    })?;
 
     // time_us (rightmost prefix token)
-    let time_tok = tokens[n - 1];
     let time_us: u64 = time_tok.parse().map_err(|_| EprofError::InvalidNumber {
         line: lineno,
         column: "Total:time_us",
@@ -445,7 +387,6 @@ fn parse_total_row(lineno: usize, line: &str) -> Result<EprofTotalRow, EprofErro
     })?;
 
     // pct -- must be "100.00%"
-    let pct_tok = tokens[n - 2];
     if pct_tok != "100.00%" {
         return Err(EprofError::Malformed {
             line: lineno,
@@ -454,16 +395,12 @@ fn parse_total_row(lineno: usize, line: &str) -> Result<EprofTotalRow, EprofErro
     }
 
     // calls
-    let calls_tok = tokens[n - 3];
     let calls: u64 = calls_tok.parse().map_err(|_| EprofError::InvalidNumber {
         line: lineno,
         column: "Total:calls",
         value: calls_tok.to_string(),
     })?;
 
-    // Label: everything before the three trailing tokens must be "Total:".
-    let label_parts = &tokens[..n - 3];
-    let label = label_parts.join("");
     if label != "Total:" {
         return Err(EprofError::Malformed {
             line: lineno,
@@ -476,6 +413,22 @@ fn parse_total_row(lineno: usize, line: &str) -> Result<EprofTotalRow, EprofErro
         time_us,
         us_per_call,
     })
+}
+
+fn take_last_token(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some((split, whitespace)) = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+    else {
+        return Some(("", trimmed));
+    };
+    let token_start = split + whitespace.len_utf8();
+    Some((trimmed[..split].trim_end(), &trimmed[token_start..]))
 }
 
 // ---------------------------------------------------------------------------
