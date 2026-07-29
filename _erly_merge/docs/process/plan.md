@@ -89,12 +89,13 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Bounded-memory function-subset evaluation.** `erly-types` now
-walks Frisch arrow subsets incrementally instead of allocating two
-exponent-sized `Type` tables. The 24-live-arrow precision cap and
-canonical subset semantics remain unchanged; a table-reference
-property test covers unary and binary domains, and a cap-boundary
-regression covers early pruning without eager allocation.
+**Indexed Mnesia DCL replay.** `erly-mnesia` now maintains an
+ordered live-slot set for each record key while replaying DCL
+operations, removing repeated whole-table scans without collapsing
+bag records. A simple-fold property oracle covers every operation,
+all three Mnesia table types, duplicate and malformed snapshot
+terms, and mismatched typed-op keys; committed OTP fixtures remain
+green.
 
 ## Recent discoveries
 

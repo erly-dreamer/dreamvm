@@ -2,6 +2,7 @@
 //! [`std::fs`], parses the schema, classifies tables, and surfaces
 //! a per-table reader.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -219,10 +220,142 @@ impl TableView {
 /// Extract a mnesia record's key: the tuple element at slot 2 (0-based
 /// index 1), mnesia's fixed `keypos`. Non-tuple or too-short terms
 /// (which real mnesia records are never) key on themselves.
-fn record_key(record: &Term) -> Term {
+fn record_key(record: &Term) -> &Term {
     match record {
-        Term::Tuple(fields) if fields.len() >= 2 => fields[1].clone(),
-        _ => record.clone(),
+        Term::Tuple(fields) if fields.len() >= 2 => &fields[1],
+        _ => record,
+    }
+}
+
+/// Replay storage preserving first-seen record slots while indexing mnesia's
+/// fixed key position.
+///
+/// Tombstones let delete followed by write append at the end, while set writes
+/// can replace their first same-key record in place. The index owns one copy
+/// of each distinct key rather than cloning a key for every comparison.
+struct ReplayTable {
+    slots: Vec<Option<Term>>,
+    by_key: HashMap<Term, BTreeSet<usize>>,
+}
+
+impl ReplayTable {
+    fn from_records(records: &[Term]) -> Self {
+        let mut table = Self {
+            slots: Vec::with_capacity(records.len()),
+            by_key: HashMap::with_capacity(records.len()),
+        };
+        for record in records {
+            table.append(record.clone());
+        }
+        table
+    }
+
+    fn insert_index(&mut self, key: &Term, slot: usize) {
+        if let Some(indices) = self.by_key.get_mut(key) {
+            indices.insert(slot);
+        } else {
+            self.by_key.insert(key.clone(), BTreeSet::from([slot]));
+        }
+    }
+
+    fn append(&mut self, record: Term) {
+        let slot = self.slots.len();
+        self.insert_index(record_key(&record), slot);
+        self.slots.push(Some(record));
+    }
+
+    fn first_with_key(&self, key: &Term) -> Option<usize> {
+        self.by_key
+            .get(key)
+            .and_then(|indices| indices.first().copied())
+    }
+
+    fn replace(&mut self, slot: usize, record: Term) {
+        let old_key = record_key(
+            self.slots[slot]
+                .as_ref()
+                .expect("replay index only contains live slots"),
+        );
+        let new_key = record_key(&record);
+        if old_key != new_key {
+            let old_key_is_empty = {
+                let indices = self
+                    .by_key
+                    .get_mut(old_key)
+                    .expect("live slot has a key index");
+                indices.remove(&slot);
+                indices.is_empty()
+            };
+            if old_key_is_empty {
+                self.by_key.remove(old_key);
+            }
+            self.insert_index(new_key, slot);
+        }
+        self.slots[slot] = Some(record);
+    }
+
+    fn remove_key(&mut self, key: &Term) {
+        let Some(indices) = self.by_key.remove(key) else {
+            return;
+        };
+        for slot in indices {
+            self.slots[slot] = None;
+        }
+    }
+
+    fn remove_object(&mut self, object: &Term) {
+        let key = record_key(object);
+        let Some((owned_key, indices)) = self.by_key.remove_entry(key) else {
+            return;
+        };
+        let mut survivors = BTreeSet::new();
+        for slot in indices {
+            if self.slots[slot].as_ref() == Some(object) {
+                self.slots[slot] = None;
+            } else {
+                survivors.insert(slot);
+            }
+        }
+        if !survivors.is_empty() {
+            self.by_key.insert(owned_key, survivors);
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_consistent(&self) {
+        for (key, indices) in &self.by_key {
+            assert!(!indices.is_empty(), "index must not retain empty keys");
+            for slot in indices {
+                let record = self.slots[*slot]
+                    .as_ref()
+                    .expect("every indexed slot must be live");
+                assert_eq!(
+                    record_key(record),
+                    key,
+                    "indexed slot must live under its embedded record key"
+                );
+            }
+        }
+        for (slot, record) in self.slots.iter().enumerate() {
+            let Some(record) = record else {
+                continue;
+            };
+            assert!(
+                self.by_key
+                    .get(record_key(record))
+                    .is_some_and(|indices| indices.contains(&slot)),
+                "every live slot must appear in the key index"
+            );
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.by_key.clear();
+    }
+
+    fn into_records(self) -> Vec<Term> {
+        self.slots.into_iter().flatten().collect()
     }
 }
 
@@ -230,11 +363,7 @@ fn record_key(record: &Term) -> Term {
 /// `disc_copies` table's committed records. See
 /// [`TableView::current_state`] for the OTP precedent and semantics.
 fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> Vec<Term> {
-    // A working list seeded from the DCD snapshot, mutated by each op
-    // in on-disk order. A Vec (rather than a keyed map) preserves the
-    // deterministic first-seen order the current-state view promises
-    // for `set` / `bag`; `ordered_set` is re-sorted by key below.
-    let mut working: Vec<Term> = records.to_vec();
+    let mut working = ReplayTable::from_records(records);
     for op in ops {
         match op {
             DclOp::Write { key, value, .. } => match table_type {
@@ -243,24 +372,24 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
                     // position); append when the key is new. A
                     // well-formed set/ordered_set holds at most one
                     // record per key.
-                    match working.iter().position(|r| record_key(r) == *key) {
-                        Some(i) => working[i] = value.clone(),
-                        None => working.push(value.clone()),
+                    match working.first_with_key(key) {
+                        Some(slot) => working.replace(slot, value.clone()),
+                        None => working.append(value.clone()),
                     }
                 }
                 TableType::Bag => {
                     // Dedup an identical object, then append. Distinct
                     // objects sharing the key coexist.
-                    working.retain(|r| r != value);
-                    working.push(value.clone());
+                    working.remove_object(value);
+                    working.append(value.clone());
                 }
             },
             DclOp::Delete { key, .. } => {
-                working.retain(|r| record_key(r) != *key);
+                working.remove_key(key);
             }
             DclOp::DeleteObject { value, .. } => {
                 // mnesia `delete_object` removes the matching object.
-                working.retain(|r| r != value);
+                working.remove_object(value);
             }
             DclOp::ClearTable { .. } => {
                 working.clear();
@@ -272,14 +401,17 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
                 ..
             } => apply_update_counter(&mut working, key, record_name, *increment),
         }
+        #[cfg(test)]
+        working.assert_consistent();
     }
+    let mut working = working.into_records();
     // `ordered_set` traverses records in Erlang standard term order of
     // the key (keypos 2, 0-based index 1), via the canonical
     // `erly_etf::compare_terms`. `set` / `bag` carry no order guarantee
     // and keep the first-seen fold order. A well-formed ordered_set
     // holds one record per key, so the key sort needs no tie-break.
     if matches!(table_type, TableType::OrderedSet) {
-        working.sort_by(|a, b| erly_etf::compare_terms(&record_key(a), &record_key(b)));
+        working.sort_by(|a, b| erly_etf::compare_terms(record_key(a), record_key(b)));
     }
     working
 }
@@ -296,21 +428,20 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
 /// Counter arithmetic is done in `i64`; mnesia counters are ETS
 /// counters bounded to the native integer range, and the DCL decoder
 /// already rejects bignum increments (`dcl.rs`).
-fn apply_update_counter(working: &mut Vec<Term>, key: &Term, record_name: &Atom, increment: i64) {
+fn apply_update_counter(working: &mut ReplayTable, key: &Term, record_name: &Atom, increment: i64) {
     let existing =
         working
-            .iter()
-            .position(|r| record_key(r) == *key)
-            .and_then(|idx| match &working[idx] {
-                Term::Tuple(fields) if fields.len() >= 3 => {
-                    term_to_i64(&fields[2]).map(|cur| (idx, cur))
+            .first_with_key(key)
+            .and_then(|slot| match working.slots[slot].as_ref() {
+                Some(Term::Tuple(fields)) if fields.len() >= 3 => {
+                    term_to_i64(&fields[2]).map(|current| (slot, current))
                 }
                 _ => None,
             });
     match existing {
-        Some((idx, cur)) => {
+        Some((slot, cur)) => {
             let next = cur.saturating_add(increment).max(0);
-            if let Term::Tuple(fields) = &mut working[idx] {
+            if let Some(Term::Tuple(fields)) = &mut working.slots[slot] {
                 fields[2] = i64_to_term(next);
             }
         }
@@ -318,9 +449,9 @@ fn apply_update_counter(working: &mut Vec<Term>, key: &Term, record_name: &Atom,
             // Absent key (or non-counter record at the key): OTP's
             // ets:update_counter throws and mnesia db_puts the initial
             // record, which for a set replaces any prior record there.
-            working.retain(|r| record_key(r) != *key);
+            working.remove_key(key);
             let initial = if increment < 0 { 0 } else { increment };
-            working.push(Term::Tuple(vec![
+            working.append(Term::Tuple(vec![
                 Term::Atom(record_name.clone()),
                 key.clone(),
                 i64_to_term(initial),
@@ -468,4 +599,178 @@ fn read_file(path: &Path) -> Result<Vec<u8>, MnesiaError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn atom(name: &str) -> Atom {
+        name.parse().expect("valid test atom")
+    }
+
+    fn int(n: u8) -> Term {
+        Term::SmallInteger(n)
+    }
+
+    fn record(key: u8, value: u8) -> Term {
+        Term::Tuple(vec![Term::Atom(atom("t")), int(key), int(value)])
+    }
+
+    fn table_type(raw: u8) -> TableType {
+        match raw % 3 {
+            0 => TableType::Set,
+            1 => TableType::OrderedSet,
+            _ => TableType::Bag,
+        }
+    }
+
+    fn op(raw: (u8, u8, u8, i8)) -> DclOp {
+        let (kind, key, value_key, payload) = raw;
+        let tab = atom("t");
+        match kind % 5 {
+            0 => DclOp::Write {
+                tab,
+                key: int(key),
+                // Keep the DCL key independent from the record's key. Real
+                // logs agree, but the public typed op permits disagreement
+                // and the indexed fold must retain the simple fold's behavior.
+                value: record(value_key, payload.cast_unsigned()),
+            },
+            1 => DclOp::Delete {
+                tab,
+                key: int(key),
+                value: Term::Nil,
+            },
+            2 => DclOp::DeleteObject {
+                tab,
+                key: int(key),
+                value: record(value_key, payload.cast_unsigned()),
+            },
+            3 => DclOp::UpdateCounter {
+                tab,
+                key: int(key),
+                record_name: atom("t"),
+                increment: i64::from(payload),
+            },
+            _ => DclOp::ClearTable { tab },
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn indexed_replay_matches_simple_ordered_fold(
+            raw_table_type in any::<u8>(),
+            raw_records in prop::collection::vec(
+                (any::<bool>(), 0u8..12, any::<u8>()),
+                0..40,
+            ),
+            raw_ops in prop::collection::vec(
+                (0u8..5, 0u8..12, 0u8..12, any::<i8>()),
+                0..80,
+            ),
+        ) {
+            let table_type = table_type(raw_table_type);
+            let records: Vec<Term> = raw_records
+                .into_iter()
+                .map(|(malformed, key, value)| {
+                    if malformed {
+                        int(key)
+                    } else {
+                        record(key, value)
+                    }
+                })
+                .collect();
+            let ops: Vec<DclOp> = raw_ops.into_iter().map(op).collect();
+
+            prop_assert_eq!(
+                fold_disc_copies(table_type, &records, &ops),
+                fold_disc_copies_reference(table_type, &records, &ops),
+            );
+        }
+    }
+
+    /// The former whole-table-scan fold, retained as a behavioral oracle for
+    /// the indexed implementation.
+    fn fold_disc_copies_reference(
+        table_type: TableType,
+        records: &[Term],
+        ops: &[DclOp],
+    ) -> Vec<Term> {
+        let mut working = records.to_vec();
+        for op in ops {
+            match op {
+                DclOp::Write { key, value, .. } => match table_type {
+                    TableType::Set | TableType::OrderedSet => {
+                        match working.iter().position(|record| record_key(record) == key) {
+                            Some(index) => working[index] = value.clone(),
+                            None => working.push(value.clone()),
+                        }
+                    }
+                    TableType::Bag => {
+                        working.retain(|record| record != value);
+                        working.push(value.clone());
+                    }
+                },
+                DclOp::Delete { key, .. } => {
+                    working.retain(|record| record_key(record) != key);
+                }
+                DclOp::DeleteObject { value, .. } => {
+                    working.retain(|record| record != value);
+                }
+                DclOp::ClearTable { .. } => working.clear(),
+                DclOp::UpdateCounter {
+                    key,
+                    record_name,
+                    increment,
+                    ..
+                } => {
+                    apply_update_counter_reference(&mut working, key, record_name, *increment);
+                }
+            }
+        }
+        if matches!(table_type, TableType::OrderedSet) {
+            working.sort_by(|left, right| {
+                erly_etf::compare_terms(record_key(left), record_key(right))
+            });
+        }
+        working
+    }
+
+    fn apply_update_counter_reference(
+        working: &mut Vec<Term>,
+        key: &Term,
+        record_name: &Atom,
+        increment: i64,
+    ) {
+        let existing = working
+            .iter()
+            .position(|record| record_key(record) == key)
+            .and_then(|index| match &working[index] {
+                Term::Tuple(fields) if fields.len() >= 3 => {
+                    term_to_i64(&fields[2]).map(|current| (index, current))
+                }
+                _ => None,
+            });
+        match existing {
+            Some((index, current)) => {
+                let next = current.saturating_add(increment).max(0);
+                if let Term::Tuple(fields) = &mut working[index] {
+                    fields[2] = i64_to_term(next);
+                }
+            }
+            None => {
+                working.retain(|record| record_key(record) != key);
+                working.push(Term::Tuple(vec![
+                    Term::Atom(record_name.clone()),
+                    key.clone(),
+                    i64_to_term(increment.max(0)),
+                ]));
+            }
+        }
+    }
 }
