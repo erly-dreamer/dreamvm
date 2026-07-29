@@ -274,7 +274,7 @@ fn lower_module(module: &str, beam: &[u8], ctx: &TypeCtx) -> Result<ModuleData, 
         .map_err(|e| format!("parse_forms {module}: {e:?}"))?;
     let module_atom = atom(module)?;
     let module_ref = ModuleRef::Erlang(module_atom);
-    let spec_db = erly_spec::from_forms(module_ref, &ast.forms)
+    let spec_db = erly_spec::from_forms(module_ref, ast.forms)
         .map_err(|e| format!("from_forms {module}: {e:?}"))?;
 
     // Lower into the SHARED ctx (registers this module's bodies as a side

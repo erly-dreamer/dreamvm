@@ -63,7 +63,7 @@ fn gen_server_specs_lower_from_real_dbgi() {
     assert_eq!(module.name.as_str(), "gen_server");
 
     let home = ModuleRef::Erlang(module.name.clone());
-    let db = erly_spec::from_forms(home.clone(), &module.forms).expect("from_forms");
+    let db = erly_spec::from_forms(home.clone(), module.forms).expect("from_forms");
 
     let ctx = TypeCtx::new();
     let lowered = lower_spec_db(&ctx, &db);

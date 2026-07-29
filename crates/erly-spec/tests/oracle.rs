@@ -159,7 +159,7 @@ fn spec_oracle_matches_our_view() {
         });
 
         let module_ref = ModuleRef::Erlang(module.name.clone());
-        let db = erly_spec::from_forms(module_ref, &module.forms).unwrap_or_else(|e| {
+        let db = erly_spec::from_forms(module_ref, module.forms).unwrap_or_else(|e| {
             panic!(
                 "oracle entry {:?}: erly_spec::from_forms failed: {e}",
                 entry.description

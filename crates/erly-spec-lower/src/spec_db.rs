@@ -590,7 +590,7 @@ mod tests {
     }
 
     fn build(forms: Vec<Form>) -> SpecDb {
-        erly_spec::from_forms(module(), &forms).expect("from_forms")
+        erly_spec::from_forms(module(), forms).expect("from_forms")
     }
 
     fn only_spec<'a>(specs: &'a LoweredSpecs, name: &str, arity: u8) -> &'a LoweredSpec {

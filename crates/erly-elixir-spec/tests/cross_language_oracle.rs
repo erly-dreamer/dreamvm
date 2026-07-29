@@ -74,7 +74,7 @@ fn load_erlang_spec_db() -> erly_spec::SpecDb {
     };
     let module = erly_erl_ast::parse_forms(abstract_code).expect("parse_forms must succeed");
     let module_ref = erly_symbols::ModuleRef::Erlang(module.name.clone());
-    erly_spec::from_forms(module_ref, &module.forms).expect("erly-spec::from_forms must succeed")
+    erly_spec::from_forms(module_ref, module.forms).expect("erly-spec::from_forms must succeed")
 }
 
 // ---------------------------------------------------------------------------

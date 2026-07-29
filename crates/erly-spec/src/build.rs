@@ -1,6 +1,6 @@
 //! Form-list -> `SpecDb` builder.
 //!
-//! Walks a `&[Form]` once, classifying each entry into the matching
+//! Consumes a `Vec<Form>` once, classifying each entry into the matching
 //! [`SpecDb`] table. Duplicates and malformed payloads surface as
 //! typed `SpecError`s.
 
@@ -14,7 +14,7 @@ use crate::error::SpecError;
 use crate::types::{Callback, Spec, SpecDb, TypeDecl, TypeDeclKind};
 
 /// See [`crate::from_forms`] for the public-surface contract.
-pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, SpecError> {
+pub(crate) fn from_forms(module: ModuleRef, forms: Vec<Form>) -> Result<SpecDb, SpecError> {
     // We accumulate each table while remembering the first-seen anno
     // alongside each entry so duplicates can name both positions.
     let mut specs: BTreeMap<FunctionRef, Spec> = BTreeMap::new();
@@ -31,7 +31,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
                 params,
                 body,
                 anno,
-            } => insert_type(&module, *kind, name, params, body, anno, &mut types)?,
+            } => insert_type(&module, kind, name, params, body, anno, &mut types)?,
             Form::Spec {
                 target,
                 name,
@@ -42,7 +42,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
                 &module,
                 target,
                 name,
-                *arity,
+                arity,
                 clauses,
                 anno,
                 &mut specs,
@@ -57,14 +57,14 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
                     // the correct structural result). Warning surface is
                     // deferred until a caller needs to reproduce OTP's
                     // diagnostic output.
-                    decode_fa_list(value, "export_type", anno)?
+                    decode_fa_list(&value, "export_type", &anno)?
                         .into_iter()
                         .for_each(|(n, a)| {
                             exported_types.insert(TypeRef::new(module.clone(), n, a));
                         });
                 }
                 "optional_callbacks" => {
-                    for (n, a) in decode_fa_list(value, "optional_callbacks", anno)? {
+                    for (n, a) in decode_fa_list(&value, "optional_callbacks", &anno)? {
                         optional_callbacks.push(FunctionRef::new(module.clone(), n, a));
                     }
                 }
@@ -113,10 +113,10 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
 fn insert_type(
     module: &ModuleRef,
     kind: TypeKind,
-    name: &Atom,
-    params: &[TypeVar],
-    body: &TypeExpr,
-    anno: &Anno,
+    name: Atom,
+    params: Vec<TypeVar>,
+    body: TypeExpr,
+    anno: Anno,
     types: &mut BTreeMap<TypeRef, TypeDecl>,
 ) -> Result<(), SpecError> {
     // Type-parameter arity is bounded by Vec::len; OTP's documented
@@ -124,17 +124,17 @@ fn insert_type(
     // would not fit a u32 there, so checking u8 here is the only
     // remaining width concern.
     let arity_u32: u32 = params.len() as u32;
-    let arity = u8_arity(arity_u32, anno)?;
-    let type_ref = TypeRef::new(module.clone(), name.clone(), arity);
-
-    let param_atoms: Vec<Atom> = params.iter().map(|tv| tv.name.clone()).collect();
+    let arity = u8_arity(arity_u32, &anno)?;
+    let builtin = is_builtin_type_name(name.as_str(), arity_u32);
+    let type_ref = TypeRef::new(module.clone(), name, arity);
+    let param_atoms: Vec<Atom> = params.into_iter().map(|tv| tv.name).collect();
 
     let decl = TypeDecl {
         kind: map_type_kind(kind),
         type_ref: type_ref.clone(),
         params: param_atoms,
-        body: body.clone(),
-        anno: anno.clone(),
+        body,
+        anno,
     };
 
     if let Some(existing) = types.get(&type_ref) {
@@ -147,14 +147,14 @@ fn insert_type(
         // silently (the second declaration wins, matching OTP's map:put
         // traversal order) and do not emit the warning -- warning surface
         // is deferred until a caller needs it.
-        if is_builtin_type_name(name.as_str(), arity_u32) {
+        if builtin {
             types.insert(type_ref, decl);
             return Ok(());
         }
         return Err(SpecError::DuplicateType {
             type_ref,
             first: Box::new(existing.anno.clone()),
-            second: Box::new(anno.clone()),
+            second: Box::new(decl.anno),
         });
     }
     types.insert(type_ref, decl);
@@ -164,40 +164,40 @@ fn insert_type(
 #[allow(clippy::too_many_arguments)]
 fn insert_spec_or_callback(
     module: &ModuleRef,
-    target: &SpecTarget,
-    name: &Atom,
+    target: SpecTarget,
+    name: Atom,
     arity: u32,
-    clauses: &[FunctionType],
-    anno: &Anno,
+    clauses: Vec<FunctionType>,
+    anno: Anno,
     specs: &mut BTreeMap<FunctionRef, Spec>,
     callbacks: &mut BTreeMap<FunctionRef, Callback>,
 ) -> Result<(), SpecError> {
-    let arity_u8 = u8_arity(arity, anno)?;
+    let arity_u8 = u8_arity(arity, &anno)?;
     match target {
         SpecTarget::Local => {
-            let fref = FunctionRef::new(module.clone(), name.clone(), arity_u8);
-            insert_spec(fref, clauses.to_vec(), anno.clone(), specs)
+            let fref = FunctionRef::new(module.clone(), name, arity_u8);
+            insert_spec(fref, clauses, anno, specs)
         }
         SpecTarget::Remote { module: m } => {
             // Remote -spec keys under its explicit module, not the
             // SpecDb's home module. This is the only place a spec key's
             // ModuleRef may differ from the SpecDb's module field.
-            let remote_module = ModuleRef::Erlang(m.clone());
-            let fref = FunctionRef::new(remote_module, name.clone(), arity_u8);
-            insert_spec(fref, clauses.to_vec(), anno.clone(), specs)
+            let remote_module = ModuleRef::Erlang(m);
+            let fref = FunctionRef::new(remote_module, name, arity_u8);
+            insert_spec(fref, clauses, anno, specs)
         }
         SpecTarget::Callback => {
-            let fref = FunctionRef::new(module.clone(), name.clone(), arity_u8);
+            let fref = FunctionRef::new(module.clone(), name, arity_u8);
             let cb = Callback {
                 function: fref.clone(),
-                clauses: clauses.to_vec(),
-                anno: anno.clone(),
+                clauses,
+                anno,
             };
             if let Some(existing) = callbacks.get(&fref) {
                 return Err(SpecError::DuplicateCallback {
                     function: fref,
                     first: Box::new(existing.anno.clone()),
-                    second: Box::new(anno.clone()),
+                    second: Box::new(cb.anno),
                 });
             }
             callbacks.insert(fref, cb);
@@ -419,7 +419,7 @@ mod tests {
             body: integer_call(),
             anno: Anno::new(1),
         }];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         let key = TypeRef::new(module(), Atom::known("t"), 0);
         assert_eq!(db.types[&key].kind, TypeDeclKind::Type);
     }
@@ -433,7 +433,7 @@ mod tests {
             body: integer_call(),
             anno: Anno::new(1),
         }];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         let key = TypeRef::new(module(), Atom::known("h"), 0);
         assert_eq!(db.types[&key].kind, TypeDeclKind::Opaque);
     }
@@ -447,9 +447,46 @@ mod tests {
             body: integer_call(),
             anno: Anno::new(1),
         }];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         let key = TypeRef::new(module(), Atom::known("n"), 0);
         assert_eq!(db.types[&key].kind, TypeDeclKind::Nominal);
+    }
+
+    #[test]
+    fn from_forms_reuses_owned_ast_buffers() {
+        let type_elements = vec![integer_call()];
+        let type_elements_ptr = type_elements.as_ptr();
+        let clauses = vec![ft_zero_arg(atom_call())];
+        let clauses_ptr = clauses.as_ptr();
+        let forms = vec![
+            Form::Type {
+                kind: TypeKind::Type,
+                name: Atom::known("t"),
+                params: Vec::new(),
+                body: TypeExpr::Tuple {
+                    elements: type_elements,
+                    anno: Anno::default(),
+                },
+                anno: Anno::new(1),
+            },
+            Form::Spec {
+                target: SpecTarget::Local,
+                name: Atom::known("f"),
+                arity: 0,
+                clauses,
+                anno: Anno::new(2),
+            },
+        ];
+
+        let db = from_forms(module(), forms).unwrap();
+        let type_key = TypeRef::new(module(), Atom::known("t"), 0);
+        let TypeExpr::Tuple { elements, .. } = &db.types[&type_key].body else {
+            panic!("type body must remain a tuple");
+        };
+        assert_eq!(elements.as_ptr(), type_elements_ptr);
+
+        let spec_key = FunctionRef::new(module(), Atom::known("f"), 0);
+        assert_eq!(db.specs[&spec_key].clauses.as_ptr(), clauses_ptr);
     }
 
     // -----------------------------------------------------------------
@@ -465,7 +502,7 @@ mod tests {
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(1),
         }];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         let key = FunctionRef::new(module(), Atom::known("init"), 0);
         assert!(db.callbacks.contains_key(&key));
         assert!(db.specs.is_empty());
@@ -486,7 +523,7 @@ mod tests {
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(1),
         }];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         let remote_key =
             FunctionRef::new(ModuleRef::Erlang(Atom::known("other")), Atom::known("f"), 0);
         assert!(db.specs.contains_key(&remote_key));
@@ -519,7 +556,7 @@ mod tests {
     #[test]
     fn export_type_decodes_into_set() {
         let forms = vec![wild_fa_list("export_type", &[("t1", 0), ("t2", 1)])];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         assert!(
             db.exported_types
                 .contains(&TypeRef::new(module(), Atom::known("t1"), 0))
@@ -542,7 +579,7 @@ mod tests {
             },
             wild_fa_list("optional_callbacks", &[("opt", 1)]),
         ];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         let key = FunctionRef::new(module(), Atom::known("opt"), 1);
         assert!(db.optional_callbacks.contains(&key));
     }
@@ -559,7 +596,7 @@ mod tests {
             value: Term::Atom(Atom::known("oops")),
             anno: Anno::new(7),
         }];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         match err {
             SpecError::UnsupportedFormVariant { kind, anno } => {
                 assert_eq!(kind, "export_type");
@@ -579,7 +616,7 @@ mod tests {
             anno: Anno::new(line),
         };
         let forms = vec![make(3), make(11)];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         match err {
             SpecError::DuplicateSpec { first, second, .. } => {
                 assert_eq!(first.line, 3);
@@ -599,7 +636,7 @@ mod tests {
             anno: Anno::new(line),
         };
         let forms = vec![make(2), make(9)];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         match err {
             SpecError::DuplicateType { first, second, .. } => {
                 assert_eq!(first.line, 2);
@@ -619,7 +656,7 @@ mod tests {
             anno: Anno::new(line),
         };
         let forms = vec![make(4), make(8)];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         match err {
             SpecError::DuplicateCallback { first, second, .. } => {
                 assert_eq!(first.line, 4);
@@ -638,7 +675,7 @@ mod tests {
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(5),
         }];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         match err {
             SpecError::InvalidArity { actual, anno } => {
                 assert_eq!(actual, 256);
@@ -667,7 +704,7 @@ mod tests {
             },
             anno: Anno::new(6),
         }];
-        let db = from_forms(module(), &forms).expect("free type var must be accepted");
+        let db = from_forms(module(), forms).expect("free type var must be accepted");
         assert_eq!(db.types.len(), 1);
     }
 
@@ -695,7 +732,7 @@ mod tests {
             },
             anno: Anno::new(3),
         }];
-        let db = from_forms(module(), &forms).expect("shared free var must be accepted");
+        let db = from_forms(module(), forms).expect("shared free var must be accepted");
         assert_eq!(db.types.len(), 1);
     }
 
@@ -721,7 +758,7 @@ mod tests {
             },
             anno: Anno::new(8),
         }];
-        let db = from_forms(module(), &forms).expect("anonymous params must be accepted");
+        let db = from_forms(module(), forms).expect("anonymous params must be accepted");
         assert_eq!(db.types.len(), 1);
     }
 
@@ -757,7 +794,7 @@ mod tests {
             anno: Anno::default(),
         };
         let forms = vec![make(1, first_body), make(2, second_body)];
-        let db = from_forms(module(), &forms).expect("builtin type redefinition must be accepted");
+        let db = from_forms(module(), forms).expect("builtin type redefinition must be accepted");
         // Second declaration wins (OTP's map:put traversal order).
         let key = TypeRef::new(module(), Atom::known("boolean"), 0);
         assert_eq!(db.types[&key].anno.line, 2, "second declaration should win");
@@ -775,7 +812,7 @@ mod tests {
             anno: Anno::new(line),
         };
         let forms = vec![make(5, integer_call()), make(10, atom_call())];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         match err {
             SpecError::DuplicateType { first, second, .. } => {
                 assert_eq!(first.line, 5);
@@ -797,7 +834,7 @@ mod tests {
         // erly-spec accepts the form and records the entry; the orphan is
         // surfaced via orphaned_optional_callbacks(), not as an error.
         let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
-        let db = from_forms(module(), &forms)
+        let db = from_forms(module(), forms)
             .expect("optional_callback without callback must be accepted");
         let key = FunctionRef::new(module(), Atom::known("absent"), 0);
         assert!(
@@ -811,7 +848,7 @@ mod tests {
         // -optional_callbacks([absent/0]) with no -callback absent/0.
         // orphaned_optional_callbacks() must report it.
         let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         let orphans = db.orphaned_optional_callbacks();
         let key = FunctionRef::new(module(), Atom::known("absent"), 0);
         assert_eq!(orphans, vec![key], "orphaned entry must be surfaced");
@@ -831,7 +868,7 @@ mod tests {
             },
             wild_fa_list("optional_callbacks", &[("present", 1)]),
         ];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         assert!(
             db.orphaned_optional_callbacks().is_empty(),
             "a matched optional callback must not be reported as orphaned"
@@ -863,7 +900,7 @@ mod tests {
                 anno: Anno::new(99),
             },
         ];
-        let db = from_forms(module(), &forms).unwrap();
+        let db = from_forms(module(), forms).unwrap();
         assert!(db.specs.is_empty());
         assert!(db.types.is_empty());
         assert!(db.callbacks.is_empty());
@@ -877,7 +914,7 @@ mod tests {
 
     #[test]
     fn empty_form_list_produces_empty_db() {
-        let db = from_forms(module(), &[]).unwrap();
+        let db = from_forms(module(), Vec::new()).unwrap();
         assert!(db.specs.is_empty());
         assert!(db.types.is_empty());
         assert!(db.callbacks.is_empty());
@@ -903,7 +940,7 @@ mod tests {
             },
             anno: Anno::new(1),
         }];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         assert!(
             matches!(err, SpecError::UnsupportedFormVariant { kind, .. } if kind == "export_type"),
             "expected UnsupportedFormVariant for improper list tail, got {err:?}"
@@ -924,7 +961,7 @@ mod tests {
             },
             anno: Anno::new(1),
         }];
-        let err = from_forms(module(), &forms).unwrap_err();
+        let err = from_forms(module(), forms).unwrap_err();
         assert!(
             matches!(err, SpecError::UnsupportedFormVariant { kind, .. } if kind == "export_type"),
             "expected UnsupportedFormVariant for negative arity, got {err:?}"

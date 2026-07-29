@@ -62,7 +62,7 @@ them into a single shared type would invite caller bugs.
 ### Entry points
 
 ```text
-pub fn from_forms(module: ModuleRef, forms: &[Form])
+pub fn from_forms(module: ModuleRef, forms: Vec<Form>)
     -> Result<SpecDb, SpecError>;
 
 pub struct SpecDb {
@@ -95,11 +95,13 @@ order is deterministic; callers diffing two `SpecDb`s benefit
 from stable order, and the pretty-printer's output reproduces
 source-order-after-normalisation rather than hash-bucket-order.
 
-`from_forms` filters the input form list down to spec / type /
-callback / export-type / optional-callbacks attributes and
-ignores everything else (function definitions, includes,
-records, behaviour declarations, ...). The crate is a *view*,
-not a parser of the full module.
+`from_forms` consumes and filters the input form list down to
+spec / type / callback / export-type / optional-callbacks
+attributes and ignores everything else (function definitions,
+includes, records, behaviour declarations, ...). The crate is a
+*view*, not a parser of the full module. Consuming the forms lets
+the index retain type bodies, clauses, annotations, and attribute
+payloads without cloning their AST storage.
 
 ### Per-form types
 
@@ -359,7 +361,9 @@ surface as `SpecError`, not panics.
 - Workload: per-module. A typical OTP module has tens to
   hundreds of forms; large modules (the OTP compiler, Mnesia)
   reach low thousands. `from_forms` walks the form list once and
-  inserts into `BTreeMap`s; that's `O(n log n)` per module.
+  inserts into `BTreeMap`s; that's `O(n log n)` per module. AST
+  bodies, clauses, and annotations move into the index without
+  deep cloning on the successful path.
 - Budget: under 1 ms per typical module on a warm cache. Pretty-
   printing a single `Spec` is microseconds; printing a full
   `SpecDb` is a hundred microseconds at the upper end.

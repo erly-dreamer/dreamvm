@@ -41,7 +41,7 @@
 //!
 //! ## Main entry points
 //!
-//! - [`from_forms`] - build a [`SpecDb`] from a `&[Form]` slice.
+//! - [`from_forms`] - build a [`SpecDb`] by consuming a `Vec<Form>`.
 //! - [`SpecDb`] - the per-module index of specs, type aliases,
 //!   callbacks, exported types, and optional-callback markers.
 //! - [`Spec`], [`TypeDecl`], [`Callback`] - the indexed entries.
@@ -99,9 +99,9 @@ pub use erly_erl_ast::{Anno, FunctionType, TypeConstraint, TypeExpr};
 use erly_erl_ast::Form;
 use erly_symbols::ModuleRef;
 
-/// Build a [`SpecDb`] from a parsed module's form list.
+/// Build a [`SpecDb`] by consuming a parsed module's form list.
 ///
-/// Walks `forms` in order, classifying each spec / type / callback /
+/// Walks `forms` in order, moving each spec / type / callback /
 /// export-type / optional-callbacks form into the corresponding
 /// [`SpecDb`] table. Other form kinds (function definitions, includes,
 /// records, behaviour declarations, ...) are skipped silently: this
@@ -109,6 +109,6 @@ use erly_symbols::ModuleRef;
 ///
 /// `module` names the module whose forms these are; remote `-spec
 /// M:F/A` forms key under their explicit module rather than this one.
-pub fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, SpecError> {
+pub fn from_forms(module: ModuleRef, forms: Vec<Form>) -> Result<SpecDb, SpecError> {
     build::from_forms(module, forms)
 }
