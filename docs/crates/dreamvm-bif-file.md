@@ -149,7 +149,10 @@ thread.
 Operations that may hold a thread for a long time use DREAM's dirty-I/O trap
 path. `pread`, `pwrite`, `sync`, `datasync`, `advise`, `allocate`, `copy`, and
 `sendfile` move their blocking work off the scheduler and park the BEAM process
-until the result is ready. Tokio-backed drives use Tokio's blocking pool.
+until the result is ready. For `file:copy/2,3`, the interpreter performs only
+the pure filename-shape check; opening both paths and transferring their bytes
+run together on the worker. Open-handle `prim_file:copy/3` uses the same
+offload boundary. Tokio-backed drives use Tokio's blocking pool.
 No-runtime drives share four reusable standard workers per VM and a bounded
 waiting queue; saturation raises `error:system_limit` instead of creating an
 unbounded number of host threads. Both runtime flavors share cancellation,

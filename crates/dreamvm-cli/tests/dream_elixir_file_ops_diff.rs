@@ -5,22 +5,19 @@
 //!
 //! Elixir's `File.cp/2,3` (and therefore `File.cp!`, `File.cp_r`) opens the
 //! destination with the `{Filename, [:exclusive]}` tuple form of
-//! `:file.copy/2` (`lib/elixir/lib/file.ex` `do_cp_file/4`). DREAM's interp
-//! intercepts `file:copy/2,3` with a bare-filename -> bare-filename fast path;
-//! that fast path previously fed the `{Name, Opts}` tuple straight into
-//! `prim_file:read_file/1`, which returns `{error, badarg}`. The result: EVERY
-//! `File.cp` / `File.cp!` / `File.cp_r` raised or returned `{:error, :badarg}`
-//! where OTP copies the file -- a silent BEAM divergence in a surface that is
-//! in every mix task, release build, and CLI tool.
+//! `:file.copy/2` (`lib/elixir/lib/file.ex` `do_cp_file/4`). DREAM intercepts
+//! only the bare-filename form and runs its open/transfer/close sequence as
+//! dirty I/O. Feeding the tuple form to that path would produce
+//! `{error, badarg}` instead of copying, so tuple and handle forms must
+//! continue through `file.beam`.
 //!
 //! OTP's `file:copy_int/3` accepts each of Source/Destination as a bare
 //! filename, an open-file Pid, a `#file_descriptor{}`, or a `{Filename, Modes}`
-//! tuple. The fix makes DREAM's intercept fall through to `file.beam` for any
-//! non-bare-filename argument (matching the existing Pid fall-through), so the
-//! real `copy_int` machinery (file_server open + `prim_file:copy/3`) drives the
-//! `{Name, Opts}` form. The `dispatch_file_bif_copy*_tuple_*` unit tests in
-//! `dreamvm-interp` pin the intercept decision; this differential pins the
-//! end-to-end Elixir-level contract.
+//! tuple. DREAM's intercept falls through to `file.beam` for any
+//! non-bare-filename argument, so the real `copy_int` machinery (file-server
+//! open + `prim_file:copy/3`) drives the `{Name, Opts}` form. The
+//! `dispatch_file_bif_copy*_tuple_*` unit tests in `dreamvm-interp` pin that
+//! decision; this differential pins the end-to-end Elixir-level contract.
 //!
 //! ## Encoding discipline
 //!
@@ -122,7 +119,7 @@ t.("copy_str_to_tuple_excl", fn -> :file.copy(src, {Path.join(base, "a.txt"), [:
 t.("copy_tuple_to_str", fn -> :file.copy({src, [:read]}, Path.join(base, "b.txt")) end)
 t.("copy_tuple_to_tuple", fn -> :file.copy({src, [:read]}, {Path.join(base, "c.txt"), [:write]}) end)
 t.("copy_tuple_empty_opts", fn -> :file.copy(src, {Path.join(base, "d.txt"), []}) end)
-# bare-filename fast path stays correct
+# bare-filename dirty-I/O path stays correct
 t.("copy_plain", fn -> :file.copy(src, Path.join(base, "e.txt")) end)
 # :file.copy/3 with a byte cap through the tuple form
 t.("copy_tuple_capped", fn -> :file.copy(src, {Path.join(base, "f.txt"), []}, 3) end)

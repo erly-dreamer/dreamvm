@@ -35,16 +35,79 @@
 //! Tokio's blocking pool or DREAM's bounded no-runtime fallback. Direct
 //! off-slot calls remain synchronous.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
+use erly_file_host_core::posix::io_error_to_posix;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
+
+/// Copy between two filename terms without blocking a scheduler thread.
+///
+/// This is the interpreter-facing path for bare-filename
+/// `file:copy/2,3`. Path decoding and length validation are pure; opening,
+/// copying, and closing both files run as one dirty-I/O operation. Outside a
+/// scheduler slot the operation remains synchronous for direct native callers.
+///
+/// `length_term` accepts the same shapes as OTP's `file:copy/3`: any atom
+/// means copy to EOF, while a non-negative integer caps the transfer.
+///
+/// # Errors
+///
+/// Malformed paths or a negative/non-integer length return `{error, badarg}`.
+/// Filesystem failures return `{error, Posix}`. Failure to admit dirty work
+/// raises `system_limit`.
+pub fn copy_paths(
+    src_term: &Term,
+    dst_term: &Term,
+    length_term: &Term,
+) -> Result<NativeOutcome, Exception> {
+    let Ok(src_path) = crate::path::extract_path(src_term) else {
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
+    };
+    let Ok(dst_path) = crate::path::extract_path(dst_term) else {
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
+    };
+    let Some(limit) = copy_limit(length_term) else {
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
+    };
+
+    crate::trap::trap_io_cancellable(move |_token| {
+        let src = match File::open(&src_path) {
+            Ok(file) => file,
+            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+        };
+        // `File::open` permits directories on Unix, while OTP's
+        // `prim_file:open(Name, [read,binary])` rejects one before opening the
+        // destination. Preserve both the error and the lack of destination
+        // side effects.
+        match src.metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                return error_term(posix_atom(PosixError::Eisdir));
+            }
+            Ok(_) => {}
+            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+        }
+        let dst = match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dst_path)
+        {
+            Ok(file) => file,
+            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+        };
+        match transfer_blocking(&src, &dst, limit) {
+            Ok(copied) => crate::reply::ok_u64(copied),
+            Err(posix) => error_term(posix_atom(posix)),
+        }
+    })
+}
 
 /// `prim_file:copy(Source, Dest, Length) -> {ok, BytesCopied} | {error, Reason}`.
 ///
@@ -67,13 +130,8 @@ pub(crate) fn copy(
     // `file:copy(Src, Dst, 1 bsl 61)` returns `{ok, 11}` for an 11-byte file,
     // not badarg. Accept the i64-fitting bignum (ADR 0013); a bignum beyond
     // i64 saturates to the EOF sentinel (it is far larger than any file).
-    let limit: u64 = match length_term.view() {
-        ReprView::Int(n) if n >= 0 => n as u64,
-        ReprView::BigInt(b) if b.sign() != num_bigint::Sign::Minus => {
-            num_traits::ToPrimitive::to_u64(b).unwrap_or(u64::MAX)
-        }
-        ReprView::Atom(_) => u64::MAX, // infinity (atom > integer in OTP term order)
-        _ => return Err(Exception::badarg_no_interner()),
+    let Some(limit) = copy_limit(length_term) else {
+        return Err(Exception::badarg_no_interner());
     };
 
     // Clone both Files for the async task (same pattern as sendfile.rs).
@@ -286,6 +344,21 @@ fn atom_einval() -> Atom {
     Atom::from_utf8(b"einval").expect("static atom")
 }
 
+fn atom_badarg() -> Atom {
+    Atom::from_utf8(b"badarg").expect("static atom")
+}
+
+fn copy_limit(length_term: &Term) -> Option<u64> {
+    match length_term.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
+        ReprView::BigInt(b) if b.sign() != num_bigint::Sign::Minus => {
+            Some(num_traits::ToPrimitive::to_u64(b).unwrap_or(u64::MAX))
+        }
+        ReprView::Atom(_) => Some(u64::MAX),
+        _ => None,
+    }
+}
+
 fn posix_atom(p: PosixError) -> Atom {
     Atom::from_utf8(p.to_atom_str().as_bytes()).expect("posix atom")
 }
@@ -293,4 +366,86 @@ fn posix_atom(p: PosixError) -> Atom {
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use dreamvm_resources::{async_bif, blocking_pool};
+
+    use super::*;
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    fn path_term(path: &std::path::Path) -> Term {
+        Term::binary(path.as_os_str().as_encoded_bytes().to_vec())
+    }
+
+    /// A scheduler-attributed path copy must return before the filesystem work
+    /// completes and hand the result back through a trap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attributed_path_copy_traps_and_completes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("source");
+        let dst = dir.path().join("destination");
+        std::fs::write(&src, b"scheduler-safe-copy").expect("write source");
+
+        let accounting = Arc::new(blocking_pool::BlockingPoolAccounting::with_known_pool_size(
+            1,
+        ));
+        blocking_pool::set_current(Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+        let outcome = copy_paths(
+            &path_term(&src),
+            &path_term(&dst),
+            &Term::atom(Atom::from_utf8(b"infinity").expect("static atom")),
+        )
+        .expect("path copy admission");
+        async_bif::clear_current_pid();
+        blocking_pool::clear_current();
+
+        let NativeOutcome::Trap(mut trap) = outcome else {
+            panic!("scheduler-attributed path copy must trap, got {outcome:?}");
+        };
+        // Trap futures are polled by the scheduler at slot boundaries and
+        // intentionally do not register the ordinary task waker. Mirror that
+        // polling discipline here.
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            match trap.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.expect("path copy completion"),
+                Poll::Pending if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Poll::Pending => panic!("path copy trap did not complete"),
+            }
+        };
+        assert!(matches!(
+            result.view(),
+            ReprView::Tuple(fields)
+                if fields.len() == 2
+                    && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
+                    && matches!(
+                        fields[1].view(),
+                        ReprView::Int(n) if n == b"scheduler-safe-copy".len() as i64
+                    )
+        ));
+        assert_eq!(
+            std::fs::read(&dst).expect("read destination"),
+            b"scheduler-safe-copy"
+        );
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "blocking-pool accounting must drain after completion"
+        );
+    }
 }

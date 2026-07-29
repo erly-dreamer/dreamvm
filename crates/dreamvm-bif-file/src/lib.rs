@@ -41,6 +41,8 @@
 //!   a prim_file fd tuple, used by `io:format/3` and cross-crate tests.
 //! - [`list_dir_detached`]: process-free `prim_file:list_dir/1` adapter for
 //!   direct filesystem tests.
+//! - [`copy_paths`]: the interpreter integration seam for scheduler-safe
+//!   `file:copy/2,3` calls whose source and destination are filenames.
 //!
 //! ## Related crates
 //!
@@ -60,12 +62,12 @@
 //! `position`, `truncate`, stat, whole-file read and write) run synchronously
 //! on the scheduler thread and never park. Operations that may hold a thread
 //! for a long time (`pread`, `pwrite`, `sync`, `datasync`, `advise`,
-//! `allocate`, `copy`, and `sendfile`) trap to DREAM's dirty-I/O path: the
-//! calling BEAM process parks, the work runs on a blocking pool, and the
-//! scheduler keeps running other work. Tokio-backed drives use Tokio's blocking
-//! pool; drives without Tokio share a bounded set of standard workers, and
-//! saturation raises `error:system_limit` instead of spawning unbounded host
-//! threads.
+//! `allocate`, filename and open-handle `copy`, and `sendfile`) trap to DREAM's
+//! dirty-I/O path: the calling BEAM process parks, the work runs on a blocking
+//! pool, and the scheduler keeps running other work. Tokio-backed drives use
+//! Tokio's blocking pool; drives without Tokio share a bounded set of standard
+//! workers, and saturation raises `error:system_limit` instead of spawning
+//! unbounded host threads.
 //!
 //! This crate owns no process-table state. It maps terms to typed filesystem
 //! results and back.
@@ -89,6 +91,7 @@ mod sendfile;
 mod sync_datasync;
 mod trap;
 
+pub use copy::copy_paths;
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{
     FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,

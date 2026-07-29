@@ -4914,115 +4914,6 @@ where
         delegate_module(bif_table, "prim_file", fn_name, args, dispatch)
     }
 
-    /// Read `source` as a path, write the bytes (capped to `byte_limit` if
-    /// `Some`) to `dest`, and return `{ok, BytesCopied}`.
-    ///
-    /// Callers must check for Pid inputs before calling this; path inputs
-    /// are the only supported shape.
-    ///
-    /// OTP source: file.erl:2028-2060 (copy_int filenames branch).
-    fn copy_path_to_path<D>(
-        source: &Term,
-        dest: &Term,
-        byte_limit: Option<u64>,
-        bif_table: &dreamvm_bif_erlang::BifTable,
-        dispatch: &mut D,
-    ) -> Option<Result<Term, Exception>>
-    where
-        D: FnMut(BifRef, &[Term]) -> NativeOutcome,
-    {
-        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-        // Copy-onto-self: OTP's file_server copy handler opens the source
-        // `[read,binary]`, then opens the dest `[write,binary]` -- the dest
-        // open truncates the file to empty BEFORE any bytes are read. When
-        // source and dest are the same file this empties it and copies 0
-        // bytes, so `file:copy(F, F)` yields `{ok, 0}` and leaves `F` empty
-        // (true for /2 and /3, any ByteCount; probed OTP 29.0.1). DREAM's
-        // fast-path reads the source first, so it would otherwise preserve
-        // the content -- a silent BEAM divergence. Detect the same-file case
-        // by canonicalising both paths and, when they match, truncate the
-        // dest and return `{ok, 0}` to mirror OTP exactly. Distinct-path
-        // copies (the ct_logs consumer) skip this branch entirely.
-        //
-        // OTP source: lib/kernel/src/file_server.erl handle_call({copy,...}).
-        if let (Some(src_path), Some(dst_path)) = (term_to_string(source), term_to_string(dest))
-            && let (Ok(src_canon), Ok(dst_canon)) = (
-                std::fs::canonicalize(&src_path),
-                std::fs::canonicalize(&dst_path),
-            )
-            && src_canon == dst_canon
-        {
-            // Same file: mirror OTP's open-dest-for-write truncation.
-            return match std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&dst_canon)
-            {
-                Ok(_) => Some(Ok(Term::tuple(vec![atom("ok"), Term::from(0i64)]))),
-                // Dest unwritable (e.g. read-only): OTP's `[write]` open fails
-                // the same way -- `{error, eacces}` etc.
-                Err(e) => {
-                    let reason = match e.kind() {
-                        std::io::ErrorKind::PermissionDenied => "eacces",
-                        std::io::ErrorKind::NotFound => "enoent",
-                        _ => "eio",
-                    };
-                    Some(Ok(Term::tuple(vec![atom("error"), atom(reason)])))
-                }
-            };
-        }
-        let bytes = match delegate(
-            bif_table,
-            "read_file",
-            std::slice::from_ref(source),
-            dispatch,
-        ) {
-            Some(Ok(t)) => match t.view() {
-                ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "ok" => match elems[1].view() {
-                        ReprView::Binary(b) => b.to_vec(),
-                        _ => {
-                            return Some(Ok(Term::tuple(vec![atom("error"), atom("badarg")])));
-                        }
-                    },
-                    ReprView::Atom(a) if a.atom().as_str() == "error" => {
-                        return Some(Ok(t.clone()));
-                    }
-                    _ => {
-                        return Some(Ok(Term::tuple(vec![atom("error"), atom("badarg")])));
-                    }
-                },
-                _ => {
-                    return Some(Ok(Term::tuple(vec![atom("error"), atom("badarg")])));
-                }
-            },
-            Some(Err(e)) => return Some(Err(e)),
-            None => {
-                return Some(Ok(Term::tuple(vec![atom("error"), atom("undef")])));
-            }
-        };
-        // Apply byte limit: slice to min(limit, len).
-        let bytes = match byte_limit {
-            Some(limit) => {
-                let cap = limit.min(bytes.len() as u64) as usize;
-                bytes[..cap].to_vec()
-            }
-            None => bytes,
-        };
-        let byte_count = bytes.len() as i64;
-        let write_args = vec![dest.clone(), Term::binary(bytes)];
-        match delegate(bif_table, "write_file", &write_args, dispatch) {
-            Some(Ok(t)) => match t.view() {
-                ReprView::Atom(a) if a.atom().as_str() == "ok" => {
-                    Some(Ok(Term::tuple(vec![atom("ok"), Term::from(byte_count)])))
-                }
-                _ => Some(Ok(t.clone())),
-            },
-            Some(Err(e)) => Some(Err(e)),
-            None => Some(Ok(Term::tuple(vec![atom("error"), atom("undef")]))),
-        }
-    }
-
     match (func_name, arity) {
         // -----------------------------------------------------------------------
         // Read side (already worked via prim_file:* BIFs; alias for file:* callers)
@@ -5084,66 +4975,10 @@ where
         // OTP source: lib/kernel/src/file.erl::open/2 (non-raw/non-ram path ->
         // gen_server:call(file_server_2, {open, Name, ModeList})).
         //
-        // file:copy(Source, Destination) -> {ok, BytesCopied} | {error, Reason}
-        //
-        // Fast path for filename-to-filename copies (used by ct_logs:logger/4
-        // when copying CSS/JS priv files): read via prim_file:read_file/1, write
-        // via prim_file:write_file/2.
-        //
-        // When either argument is a Pid (i.e. an open file handle returned by
-        // file:open/2 post-B3), fall through to file.beam which runs the
-        // io:get_chars / io:put_chars loop on the two Pids.
-        //
-        // OTP source: file.erl:1970-1971 (copy/2 -> copy_int/3),
-        //             file.erl:2028-2060 (copy_int filenames branch),
-        //             file.erl:2001-2026 (copy_int Pid io-loop branch).
-        ("copy", 2) => {
-            // The fast path only handles bare-filename -> bare-filename copies.
-            // Pids (open file handles), #file_descriptor{} resources, and the
-            // `{Filename, Modes}` tuple form (file.erl's `copy_int` accepts all
-            // of these for either argument) must fall through to file.beam,
-            // which opens the handles / applies the modes and drives the real
-            // copy machinery. Returning a bare-filename badarg here would
-            // diverge from OTP, which copies `file:copy(Src, {Dst, [exclusive]})`
-            // happily (probed OTP 29.0.1).
-            if !is_bare_filename(&args[0]) || !is_bare_filename(&args[1]) {
-                return None;
-            }
-            copy_path_to_path(&args[0], &args[1], None, bif_table, dispatch)
-        }
-        // file:copy(Source, Destination, ByteCount) -> {ok, BytesCopied} | {error, Reason}
-        //
-        // infinity -> unbounded path-to-path copy (same as /2).
-        // Integer  -> path-to-path copy capped at ByteCount bytes: reads the
-        //             full source, slices to min(ByteCount, file_size), writes.
-        //             OTP's copy_int/3 does an io-loop with a shrinking budget;
-        //             for path inputs the slice approach is equivalent and avoids
-        //             the round-trip cost.
-        //
-        // Non-bare-filename source or dest (Pid, #file_descriptor{},
-        // `{Filename, Modes}` tuple): fall through to file.beam in all cases.
-        //
-        // OTP source: file.erl:1972-1973 (copy/3 -> copy_int/3 with N),
-        //             file.erl:2001-2026 (copy_int Pid io-loop branch),
-        //             file.erl copy_int `{Name, Opts}` -> file_server branch.
-        ("copy", 3) => {
-            // See copy/2 above: only bare-filename -> bare-filename copies take
-            // the fast path; everything else falls through to file.beam.
-            if !is_bare_filename(&args[0]) || !is_bare_filename(&args[1]) {
-                return None;
-            }
-            let byte_limit = match args[2].view() {
-                ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
-                ReprView::Int(n) if n >= 0 => Some(n as u64),
-                _ => {
-                    let atom = |s: &str| {
-                        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
-                    };
-                    return Some(Ok(Term::tuple(vec![atom("error"), atom("badarg")])));
-                }
-            };
-            copy_path_to_path(&args[0], &args[1], byte_limit, bif_table, dispatch)
-        }
+        // `file:copy/2,3` is handled separately by `try_intercept_file`.
+        // Bare-filename copies use `dreamvm_bif_file::copy_paths`, which can
+        // trap; open handles and `{Filename, Modes}` continue through
+        // `file.beam`. This synchronous helper must never absorb either form.
         // Everything else: fall through. Unknown file:* calls autoload file.beam
         // and attempt the gen_server protocol, raising loudly if file_server_2
         // is not registered.
@@ -5170,6 +5005,39 @@ fn dispatch_file_bif(
     func_name: &str,
     arity: u32,
 ) -> Option<Result<Term, Exception>> {
+    // The runtime routes this trapping case in `try_intercept_file`. Keep the
+    // long-standing pure behavior tests below focused on the same production
+    // helper without constructing a full Dispatcher.
+    if matches!((func_name, arity), ("copy", 2 | 3))
+        && is_bare_filename(&args[0])
+        && is_bare_filename(&args[1])
+    {
+        let infinity;
+        let length = if arity == 3 {
+            &args[2]
+        } else {
+            infinity = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").expect("static atom"));
+            &infinity
+        };
+        return Some(
+            match dreamvm_bif_file::copy_paths(&args[0], &args[1], length) {
+                Ok(NativeOutcome::Return(value)) => Ok(value),
+                Ok(NativeOutcome::Except(error)) | Err(error) => Err(error),
+                Ok(NativeOutcome::Trap(_)) => {
+                    unreachable!("off-slot path-copy tests return synchronously")
+                }
+                Ok(NativeOutcome::Yielding(_)) => {
+                    unreachable!("file:copy does not yield CPU continuations")
+                }
+                Ok(NativeOutcome::AwaitMailbox(_)) => {
+                    unreachable!("file:copy does not await a mailbox")
+                }
+                Ok(NativeOutcome::ApplyFunCall { .. }) => {
+                    unreachable!("file:copy is not a higher-order BIF")
+                }
+            },
+        );
+    }
     dispatch_file_bif_impl(args, bif_table, func_name, arity, &mut |bif, args| {
         bif_table.dispatch(bif, args)
     })
@@ -5552,7 +5420,7 @@ fn open_modes_are_read_only(modes: &Term) -> bool {
 }
 
 /// Is `term` a *bare filename* -- a plain `name_all()` that DREAM's
-/// path-to-path copy fast path can read/write directly?
+/// path-to-path copy intercept may send to the dirty-I/O helper?
 ///
 /// OTP's `file:copy/2,3` accepts each of Source/Destination as one of:
 /// a filename (`name_all()`: binary, charlist, atom, or deep iolist of
@@ -18341,6 +18209,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
+
+        // Filename-to-filename copy is long-blocking work. Decode the pure
+        // argument shapes here, then let dreamvm-bif-file open and transfer
+        // both files as one dirty-I/O trap. Open handles and
+        // `{Filename, Modes}` belong to OTP's `file.beam` copy clauses and
+        // continue through the module body.
+        if matches!((func_name, arity), ("copy", 2 | 3))
+            && is_bare_filename(&args[0])
+            && is_bare_filename(&args[1])
+        {
+            let infinity;
+            let length = if arity == 3 {
+                &args[2]
+            } else {
+                infinity =
+                    Term::atom(erly_symbols::Atom::from_utf8(b"infinity").expect("static atom"));
+                &infinity
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                match dreamvm_bif_file::copy_paths(&args[0], &args[1], length) {
+                    Ok(NativeOutcome::Return(value)) => self.finish_intercept_value(value, is_tail),
+                    Ok(NativeOutcome::Trap(future)) => self.bif_trap_step(future, is_tail),
+                    Ok(NativeOutcome::Yielding(_)) => {
+                        unreachable!("file:copy does not yield CPU continuations")
+                    }
+                    Ok(NativeOutcome::AwaitMailbox(_)) => {
+                        unreachable!("file:copy does not await a mailbox")
+                    }
+                    Ok(NativeOutcome::ApplyFunCall { .. }) => {
+                        unreachable!("file:copy is not a higher-order BIF")
+                    }
+                    Ok(NativeOutcome::Except(exc)) | Err(exc) => Err(InterpError::Exception(exc)),
+                },
+            );
+        }
 
         // Async file BIFs (pread/pwrite) return `NativeOutcome::Trap` and cannot
         // go through the sync-only `dispatch_file_bif` → `finish_intercept_value`
@@ -49895,9 +49799,9 @@ mod tests {
 
     // Copy-onto-self: file:copy(F, F) must match OTP 29.0.1 -- the dest is
     // opened `[write]` (truncating) before the source is read, so the file is
-    // EMPTIED and the result is {ok, 0}. DREAM's read-first fast-path used to
+    // EMPTIED and the result is {ok, 0}. DREAM's former read-first path used to
     // preserve the content + return {ok, N} (silent BEAM divergence). This is
-    // the failing-first differential: it fails on the pre-fix fast-path and
+    // the failing-first differential: it fails on the pre-fix intercept and
     // passes once the same-file truncate branch lands.
     //
     // OTP oracle (escript, OTP 29.0.1):
@@ -50153,8 +50057,8 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // dispatch_file_bif -- copy/2 + copy/3 directory + byte-cap edge cases vs
-    // OTP 29.0.1. The path-to-path fast path reads the source then writes the
-    // dest; these pin the error atoms and the {ok, ByteCount} contract.
+    // OTP 29.0.1. The path-to-path helper opens and transfers both files in one
+    // dirty-I/O operation; these pin the error atoms and byte-count contract.
     //
     // OTP oracle (escript, OTP 29.0.1):
     //   file:copy(Dir, Out)          -> {error, eisdir}  (source is a dir)

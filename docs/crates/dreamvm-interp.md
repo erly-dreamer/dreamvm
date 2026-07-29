@@ -167,6 +167,12 @@ carry. Their calls are intercepted here and delegated to the owning subsystem.
 Keep these intercepts narrow and route reusable behavior downward rather than
 growing an alternative runtime inside the dispatcher.
 
+`file:copy/2,3` illustrates that boundary. The interpreter decides whether both
+arguments are bare filenames; if they are, `dreamvm-bif-file` owns path
+decoding and one dirty-I/O trap covering open, transfer, and close. Handle and
+`{Filename, Modes}` forms continue through OTP's `file.beam`. No filesystem
+operation runs in the dispatcher.
+
 The unnamed CLI distribution path uses that rule for `net_kernel:start/1,2`
 and `net_kernel:stop/0`. Start and stop park the caller on VM-owned request
 queues while the CLI owner acquires or tears down transport resources. Stop is
