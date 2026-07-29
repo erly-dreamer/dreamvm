@@ -1,6 +1,7 @@
 //! `sys.config` / `app.config` parser and typed model.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
@@ -324,8 +325,8 @@ pub fn render_sys_config(config: &SysConfig) -> String {
             SysConfigEntry::Include { path } => {
                 // Encode the path as an Erlang charlist (list of codepoints).
                 // This always parses back to the same charlist regardless of
-                // whether the path contains characters outside printable ASCII --
-                // no shape heuristic involved. The env-value emitter elsewhere
+                // whether the path contains characters outside printable ASCII.
+                // No shape heuristic is involved. The env-value emitter elsewhere
                 // uses print_term's charlist heuristic; include paths bypass it
                 // because they go through this manual integer-list emitter.
                 out.push('[');
@@ -333,7 +334,7 @@ pub fn render_sys_config(config: &SysConfig) -> String {
                     if j > 0 {
                         out.push(',');
                     }
-                    out.push_str(&(ch as u32).to_string());
+                    write!(&mut out, "{}", ch as u32).expect("String writes are infallible");
                 }
                 out.push(']');
             }
@@ -656,6 +657,23 @@ mod tests {
         let mut includes = cfg.includes();
         assert_eq!(includes.next(), Some("other.config"));
         assert!(includes.next().is_none());
+    }
+
+    #[test]
+    fn render_include_emits_unicode_scalar_codepoints() {
+        let cfg = SysConfig {
+            entries: vec![SysConfigEntry::Include {
+                path: "a/\u{00e9}/\u{6771}".to_owned(),
+            }],
+        };
+
+        let rendered = render_sys_config(&cfg);
+
+        assert_eq!(rendered, "[[97,47,233,47,26481]].");
+        assert_eq!(
+            parse_sys_config(rendered.as_bytes()).expect("rendered config parses"),
+            cfg
+        );
     }
 
     #[test]

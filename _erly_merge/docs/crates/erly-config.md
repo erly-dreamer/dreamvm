@@ -189,6 +189,8 @@ pub enum SysConfigError {
 /// Render a [`SysConfig`] back to its source text form. Intended
 /// primarily for round-trip property tests over canonical,
 /// parser-producible values supported by `erly-erl-term`'s printer.
+/// Include paths are emitted as decimal Unicode scalar values directly
+/// into the output buffer.
 /// Whitespace and comments are NOT preserved; no formatting options
 /// are exposed. A caller that wants a human-readable,
 /// comment-preserving emitter should compose one at the application
