@@ -42,10 +42,9 @@
 //! to". Without CN/SAN pinning, any node holding a CA-issued cert can
 //! impersonate any cluster member. [`DistTlsConfig::node_name_pin`] enables
 //! (default `true`) the additional verifier from [`cn_san_verifier`] that
-//! checks the peer's cert CN/SAN against the expected node host. Setting
-//! `node_name_pin = false` in `dream.toml`'s `[tls]` section disables the
-//! pin with a one-time `tracing::warn!` at handshake time, to support
-//! legacy deployments that share a single wildcard cert across all nodes.
+//! checks the peer's cert CN/SAN against the expected node host. The initiator
+//! check runs during TLS; in mutual-auth mode the acceptor check runs after
+//! the distribution handshake reveals the client's claimed node name.
 //!
 //! [`cn_san_verifier`]: crate::cn_san_verifier
 
@@ -89,10 +88,10 @@ pub enum PeerVerifyMode {
 ///
 /// [`node_name_pin`](Self::node_name_pin) controls whether the peer's cert
 /// Common Name (CN) or Subject Alternative Name (SAN) DNS entries are checked
-/// against the expected node host at TLS handshake time. Default: `true`.
-/// Set to `false` (via [`DistTlsConfig::with_node_name_pin`]) for legacy
-/// deployments that share a wildcard cert -- a `tracing::warn!` is emitted
-/// once per handshake to flag the reduced security posture.
+/// against the expected node host. Default: `true`. Set to `false` (via
+/// [`DistTlsConfig::with_node_name_pin`]) only when the deployment
+/// intentionally treats every certificate from its CA as the same node
+/// identity; a `tracing::warn!` flags the reduced security posture.
 #[derive(Debug, Clone)]
 pub struct DistTlsConfig {
     /// Verify posture (mutual vs one-way).
@@ -107,13 +106,13 @@ pub struct DistTlsConfig {
     /// verifier validate against this trust anchor set.
     ca_pem: PathBuf,
     /// When `true` (the default), enforce that the peer's cert CN/SAN DNS
-    /// entries match the expected node host at TLS handshake time. Prevents
+    /// entries match the expected node host. Prevents
     /// cert impersonation: any node holding a valid CA cert for a different
-    /// node is rejected before the dist handshake begins.
+    /// node is rejected before the connection is admitted.
     ///
-    /// Set to `false` only for legacy deployments that cannot issue per-node
-    /// certs. A `tracing::warn!` is emitted once per handshake when disabled
-    /// so the reduced security posture is visible in logs.
+    /// Set to `false` only when CA membership alone is the intended identity
+    /// policy. A `tracing::warn!` is emitted when disabled so the reduced
+    /// security posture is visible in logs.
     node_name_pin: bool,
 }
 
@@ -126,7 +125,8 @@ impl DistTlsConfig {
     ///
     /// CN/SAN pinning is **enabled** by default. Use
     /// [`with_node_name_pin(false)`](Self::with_node_name_pin) only if the
-    /// deployment shares a wildcard cert across all nodes.
+    /// deployment deliberately uses CA membership as its complete node
+    /// identity policy.
     pub fn mutual_auth(
         cert_pem: impl Into<PathBuf>,
         key_pem: impl Into<PathBuf>,
@@ -162,8 +162,8 @@ impl DistTlsConfig {
 
     /// Override the CN/SAN pinning setting (default `true`).
     ///
-    /// Pass `false` to disable the pin for legacy deployments. A
-    /// `tracing::warn!` is emitted once per handshake when disabled.
+    /// Pass `false` only when CA membership alone is the intended node
+    /// identity policy. A `tracing::warn!` is emitted when disabled.
     ///
     /// # Security note
     ///
@@ -249,13 +249,12 @@ impl DistTlsConfig {
     /// rustls config: always present this node's cert, and (in `MutualAuth`)
     /// require + verify the initiator's client cert against the CA.
     ///
-    /// The [`ClientSidePinVerifier`] is always injected when `MutualAuth`, but
-    /// it is a no-op at the CN/SAN layer regardless of `node_name_pin`: the
-    /// peer node name is `None` at TLS time, so the acceptor cannot pin to a
-    /// specific node. This matches OTP's acceptor default (empty allowed-host
-    /// list = accept any CA-valid client cert).
-    /// The CA gate (mutual-auth cert verification) is the active control on
-    /// this side. `node_name_pin` governs only the initiator-side pin.
+    /// [`ClientSidePinVerifier`] is always installed in `MutualAuth`. rustls
+    /// validates the client chain during TLS; after the distribution handshake
+    /// establishes the peer name, erly invokes the verifier with the retained
+    /// leaf/intermediate chain. When `node_name_pin` is `true`, CN/SAN must
+    /// match that claimed node host. When false, CA membership remains the
+    /// acceptor-side identity policy.
     ///
     /// # Errors
     ///

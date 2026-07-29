@@ -265,9 +265,13 @@ The CA bundle (PEM) used to verify the peer's certificate chain.
 
 Verify posture for dist TLS:
 - `"mutual"`: both ends present and verify certificates (mTLS).
-  The production clustered posture.
+  The production clustered posture. DREAM validates the certificate chain
+  and pins each certificate's CN/SAN identity to the node host claimed by the
+  distribution handshake, so another certificate from the same CA cannot
+  impersonate that node.
 - `"server"`: the initiator verifies the acceptor's cert; the
-  acceptor does not require a client cert.
+  acceptor does not require a client cert. The initiator still pins the
+  acceptor certificate's CN/SAN identity to the target node host.
 
 A `tls_verify` entry without `tls_cert`/`tls_key`/`tls_ca` is a
 parse error.

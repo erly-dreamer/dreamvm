@@ -23,17 +23,14 @@
 //! and, when that list is empty, allows any CA-valid client cert (the
 //! `{[],_}` "Allow all hosts" clause).
 //!
-//! DREAM mirrors this asymmetry. The initiator-side pin (`node_name_pin`,
-//! default `true`, configurable via `[tls] node_name_pin = false`) is enforced
-//! during the TLS handshake by the server-certificate verifier. The acceptor
-//! side has no per-node pin: like OTP's empty-allowed-list default, a
-//! CA-valid client cert is accepted regardless of node name (the CA gate is
-//! the active control). The client-certificate verifier is the structural
-//! hook for this side but is a no-op at the CN/SAN layer because the peer
-//! node name is unavailable at TLS time. A per-node acceptor pin would
-//! require resolving the peer's claimed node name after the handshake and
-//! re-checking the cert, which OTP does not do and DREAM does not currently
-//! implement.
+//! DREAM closes that acceptor-side identity gap. The initiator-side pin
+//! (`node_name_pin`, default `true`) runs during TLS because the target node
+//! is already known. On the acceptor side, erly first performs WebPKI chain
+//! validation during TLS, retains the client certificate chain, completes the
+//! distribution handshake, and then calls the client-side pin verifier with the
+//! final node name from `send_name`. A certificate issued by the trusted CA
+//! for another node is therefore rejected before the connection enters the
+//! peer pool.
 //!
 //! # How pinning works
 //!
@@ -61,10 +58,10 @@
 //! built-in X.509 chain validation; a wrong-CA peer is already rejected
 //! before we ever see it.
 //!
-//! For the acceptor side the expected node name is not available at TLS time
-//! (it arrives in the dist `send_name` frame only after TLS completes).
-//! The client-certificate verifier therefore skips the CN/SAN check when
-//! `peer_node` is `None`: the CA gate is still in effect.
+//! For the acceptor side the expected node name is not available at TLS time,
+//! so erly invokes the hook after the distribution handshake. When pinning is
+//! enabled, a missing `peer_node` is an adapter invariant violation and fails
+//! closed.
 
 use erly_erldist_tls_tokio::{ClientCertVerifier, ServerCertVerifier, VerifyError};
 use erly_symbols::NodeName;
@@ -78,20 +75,14 @@ use x509_parser::prelude::*;
 /// Client-cert verifier that pins the peer's cert CN/SAN to the expected
 /// node name on the acceptor side.
 ///
-/// Because the node name is not available at TLS time (it arrives in the
-/// dist `send_name` frame post-handshake), `peer_node` is always `None`
-/// here. The verifier delegates to the CA chain (already run by rustls)
-/// and is a no-op at the CN/SAN layer, matching OTP's acceptor default
-/// (empty allowed-host list = accept any CA-valid cert). There is **no**
-/// post-handshake acceptor pin wired today; this struct is the hook point,
-/// present so the code path is exercised and a future per-node acceptor
-/// check could call [`verify_node_name_pin`] once the peer node name is
-/// known (an extension beyond OTP's acceptor behaviour).
+/// rustls validates the client chain first. Once the distribution handshake
+/// establishes the peer's final node name, erly invokes this verifier with
+/// `Some(peer_node)` and the retained certificate chain. This post-handshake
+/// check is stricter than OTP's empty-allowed-host default: a CA-valid
+/// certificate for another node is not enough to join the cluster.
 #[derive(Debug)]
 pub(crate) struct ClientSidePinVerifier {
-    /// When `true`, a warn is emitted if `peer_node` is `None` (indicating
-    /// the node name has not been supplied and therefore CN/SAN was not
-    /// checked).
+    /// Whether to require the certificate identity to match the claimed node.
     pub(crate) pin_enabled: bool,
 }
 
@@ -102,21 +93,14 @@ impl ClientCertVerifier for ClientSidePinVerifier {
         _intermediates: &[CertificateDer<'_>],
         peer_node: Option<&NodeName>,
     ) -> Result<(), VerifyError> {
-        match peer_node {
-            Some(node) => verify_node_name_pin(peer_cert, node.host()),
-            None => {
-                // Node name not yet available (pre-dist-handshake). CA chain
-                // already validated by rustls. Log if pin is enabled so
-                // operators know the check deferred.
-                if self.pin_enabled {
-                    tracing::debug!(
-                        "CN/SAN pin: peer_node not available at TLS time; \
-                         CA gate applied, CN/SAN deferred to dist handshake"
-                    );
-                }
-                Ok(())
-            }
+        if !self.pin_enabled {
+            return Ok(());
         }
+
+        let peer_node = peer_node.ok_or_else(|| {
+            VerifyError::new("CN/SAN pin: TLS acceptor did not supply the distribution peer node")
+        })?;
+        verify_node_name_pin(peer_cert, peer_node.host())
     }
 }
 
@@ -263,12 +247,14 @@ fn ip_bytes_to_string(bytes: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use erly_erldist_tls_tokio::ClientCertVerifier;
+    use erly_symbols::NodeName;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
     };
     use rustls::pki_types::CertificateDer;
 
-    use super::verify_node_name_pin;
+    use super::{ClientSidePinVerifier, verify_node_name_pin};
 
     // -----------------------------------------------------------------------
     // Cert builder helpers
@@ -407,6 +393,56 @@ mod tests {
         assert!(
             verify_node_name_pin(&der, "host.example.com").is_ok(),
             "any matching SAN should accept the cert"
+        );
+    }
+
+    #[test]
+    fn acceptor_pin_checks_the_post_handshake_peer_node() {
+        let ca = TestCa::new();
+        let der = to_cert_der(leaf_cert_der(
+            "client.example.com",
+            &["client.example.com"],
+            &ca,
+        ));
+        let claimed = NodeName::parse("impostor@other.example.com").expect("valid node name");
+        let result = ClientSidePinVerifier { pin_enabled: true }.verify(&der, &[], Some(&claimed));
+
+        assert!(
+            result.is_err(),
+            "a trusted certificate for another host must not authorize the claimed node"
+        );
+    }
+
+    #[test]
+    fn enabled_acceptor_pin_fails_closed_without_a_peer_node() {
+        let ca = TestCa::new();
+        let der = to_cert_der(leaf_cert_der(
+            "client.example.com",
+            &["client.example.com"],
+            &ca,
+        ));
+        let result = ClientSidePinVerifier { pin_enabled: true }.verify(&der, &[], None);
+
+        assert!(
+            result.is_err(),
+            "missing post-handshake identity must not silently bypass the pin"
+        );
+    }
+
+    #[test]
+    fn disabled_acceptor_pin_uses_ca_membership_as_the_identity_policy() {
+        let ca = TestCa::new();
+        let der = to_cert_der(leaf_cert_der(
+            "client.example.com",
+            &["client.example.com"],
+            &ca,
+        ));
+        let claimed = NodeName::parse("other@other.example.com").expect("valid node name");
+        let result = ClientSidePinVerifier { pin_enabled: false }.verify(&der, &[], Some(&claimed));
+
+        assert!(
+            result.is_ok(),
+            "an explicitly disabled pin must not match CN/SAN"
         );
     }
 }

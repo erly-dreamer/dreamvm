@@ -46,7 +46,11 @@ to the rest of the runtime.
   TCP and TLS distribution. A coordinator can finalize the listener creation
   uniformly before the first accept, including after an EPMD registration.
 - `DistTlsConfig` and `PeerVerifyMode` build the rustls configuration for
-  server-authenticated or mutually authenticated distribution.
+  server-authenticated or mutually authenticated distribution. With the
+  default node-name pin enabled, the initiator checks the server certificate
+  against its target node during TLS, while a mutual-auth acceptor checks the
+  retained client certificate against the final name from the distribution
+  handshake before admitting the peer.
 - The handshake advertises the flags DREAM actually implements, including
   modern creations, unlink IDs, atom-cache headers, fragmentation, and
   alternative-action signals.

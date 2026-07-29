@@ -20,8 +20,9 @@ pub enum DistError {
     /// Wraps `erly_erldist_tls_tokio::TlsDistTokioError`. A peer presenting no
     /// certificate, or one not chaining to the configured CA, surfaces here as
     /// a TLS-handshake / cert-verification failure: the mutual-TLS node-auth
-    /// rejection. OTP aborts the connection in `ssl:handshake/2` before the
-    /// dist handshake begins.
+    /// rejection. A CA-valid client certificate whose CN/SAN does not match
+    /// the node name claimed in the distribution handshake also surfaces here;
+    /// the acceptor drops it before returning an established peer.
     #[error("TLS distribution connection error: {0}")]
     Tls(#[from] erly_erldist_tls_tokio::TlsDistTokioError),
 

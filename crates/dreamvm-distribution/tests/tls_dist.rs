@@ -19,25 +19,29 @@
 //!    handshake (the mutual-TLS node-auth gate), so no `PeerConnection` is
 //!    established. This is the mTLS / peer-verification half: a peer presenting
 //!    the wrong cert never reaches the dist handshake.
-//! 3. **`tls_cn_pin_matching_host_accepted`** (v0.6) -- an initiator whose cert
+//! 3. **`tls_acceptor_rejects_ca_valid_cert_for_wrong_claimed_node`** -- the
+//!    client certificate chains to the acceptor's CA, but its CN/SAN does not
+//!    cover the host claimed in `send_name`. The post-handshake acceptor pin
+//!    rejects it before a `PeerConnection` is admitted.
+//! 4. **`tls_cn_pin_matching_host_accepted`** (v0.6) -- an initiator whose cert
 //!    CN matches the acceptor's node host is accepted by the CN/SAN pin check.
 //!    CA gate + CN pin together prove both "issued by our CA" and "issued for
 //!    this specific node". OTP ref: `inet_tls_dist.erl verify_server/3`.
-//! 4. **`tls_cn_pin_mismatched_host_rejected`** (v0.6) -- an initiator whose
+//! 5. **`tls_cn_pin_mismatched_host_rejected`** (v0.6) -- an initiator whose
 //!    cert is valid (right CA) but carries a CN for a *different* host is
-//!    rejected by the CN/SAN pin check at TLS handshake time, before the dist
-//!    handshake. This is the impersonation hazard: any CA-issued cert must be
-//!    rejected if not issued for the target node.
-//! 5. **`tls_san_pin_matching_host_accepted`** (v0.6) -- cert has `127.0.0.1`
+//!    rejected by the pure CN/SAN policy check. This is the impersonation
+//!    hazard: any CA-issued cert must be rejected if not issued for the target
+//!    node.
+//! 6. **`tls_san_pin_matching_host_accepted`** (v0.6) -- cert has `127.0.0.1`
 //!    SAN DNS; the SAN check fires before the CN check and accepts the connection.
-//! 6. **`tls_dynamic_name_collision_rejects_before_challenge_reply`** -- a
+//! 7. **`tls_dynamic_name_collision_rejects_before_challenge_reply`** -- a
 //!    dynamic-name initiator refuses a local node/creation pair that is already
 //!    live in this process. The TLS acceptor observes EOF before the challenge
 //!    reply and the existing identity remains retained.
 //!
-//! Tests 1-2 run a private in-process `epmd` ([`EpmdGuard`]); tests 3-5 use
-//! `node_name_pin` with `verify_node_name_pin` directly (pure cert logic, no
-//! network required). All generate fresh certs in-test via `rcgen`. The
+//! Tests 1-3 run a private in-process `epmd` ([`EpmdGuard`]); tests 4-6 use
+//! `verify_node_name_pin` directly (pure cert logic, no network required).
+//! All generate fresh certs in-test via `rcgen`. The
 //! in-process EPMD daemon needs no external OTP binary, so these tests always
 //! run (no self-skip).
 //!
@@ -355,6 +359,68 @@ async fn tls_wrong_ca_peer_is_rejected() {
         server.connection_count(),
         0,
         "no connection may be recorded for a rejected TLS peer"
+    );
+}
+
+/// A client certificate from the trusted CA cannot claim a distribution node
+/// whose host is absent from the certificate's CN/SAN identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_acceptor_rejects_ca_valid_cert_for_wrong_claimed_node() {
+    let (_daemon, epmd_addr) = start_epmd();
+    let certs = TlsCertFiles::generate("acceptor-node-pin");
+    let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
+    let atom_table = Arc::new(AtomTable::default());
+
+    let mut server = DistServer::with_epmd(
+        "dream_tls_pin_acc@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        epmd_addr,
+    )
+    .expect("valid acceptor node name")
+    .with_tls(tls.clone());
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("TLS bind must succeed");
+
+    // The certificate covers 127.0.0.1, so the initiator can authenticate the
+    // acceptor. The same cert is presented as the client cert, but this local
+    // distribution identity claims another host.
+    let client = DistClient::with_epmd(
+        "impostor@other.example.com",
+        COOKIE,
+        Arc::clone(&atom_table),
+        epmd_addr,
+    )
+    .expect("valid initiator node name")
+    .with_tls(tls);
+    let dialer = tokio::spawn(async move {
+        client
+            .connect_peer(&NodeName::parse("dream_tls_pin_acc@127.0.0.1").unwrap())
+            .await
+    });
+
+    let accept_result = server
+        .accept_peer_with_timeout(&mut listener, Duration::from_secs(5))
+        .await;
+    let _dial_result = dialer.await.expect("dialer task must not panic");
+
+    match accept_result {
+        Err(DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::TlsCertVerification(
+            source,
+        ))) => assert!(
+            source.reason.contains("other.example.com"),
+            "node-pin rejection should identify the claimed host: {source}"
+        ),
+        Ok(_) => panic!("a CA-valid certificate for another node must not be admitted"),
+        Err(other) => panic!("expected typed client node-pin rejection, got {other:?}"),
+    }
+    assert_eq!(
+        server.connection_count(),
+        0,
+        "the rejected identity must never enter the acceptor peer map"
     );
 }
 
