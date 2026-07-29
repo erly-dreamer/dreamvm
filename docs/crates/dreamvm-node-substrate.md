@@ -92,8 +92,10 @@ Effects carry provenance-preserving DREAM pid, ref, and port identities plus
 detached DREAM terms. Canonical `erly-symbols` values appear only where the
 substrate is explicitly adapting an erly protocol or wire boundary. Send,
 reply, and exit effects retain the native process's exact pid as their origin.
-Alias-tagged `gen_call` replies go through alias resolution instead of
-shortcutting to a local mailbox; this preserves OTP's late-reply cleanup.
+Alias sends and alias-tagged `gen_call` replies classify the reference against
+the VM incarnation: exact-current aliases use the local process/channel alias
+registry, while stale and foreign aliases remain distribution targets. They do
+not shortcut to a local mailbox; this preserves OTP's late-reply cleanup.
 
 Async monitor and link creation use deferred host effects. The first operation
 validates without publishing lifecycle state; the process home queues the

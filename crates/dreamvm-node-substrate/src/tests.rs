@@ -435,6 +435,46 @@ fn send_pushes_local_pid_dest() {
 }
 
 #[test]
+fn send_routes_aliases_by_the_reference_incarnation() {
+    let (mut sub, rx) = substrate();
+    let wire = sub.identity_domain.wire_identity();
+    let local = ErlRef::new(wire.atom().clone(), wire.creation(), &[40, 0, 0])
+        .expect("valid current-incarnation ref");
+    sub.send(
+        SendTarget::AliasRef {
+            peer_node: NodeName::parse(NODE).unwrap(),
+            alias_ref: local.clone(),
+        },
+        EtfTerm::Atom(atom("local")),
+    )
+    .expect("local alias send queues");
+    match rx.try_recv().expect("local alias effect") {
+        HostOp::Send {
+            dest: SendDest::LocalAliasRef { alias_ref },
+            ..
+        } => assert_eq!(alias_ref.to_erly(), local),
+        other => panic!("expected local alias routing, got {other:?}"),
+    }
+
+    let remote = remote_ref(41);
+    sub.send(
+        SendTarget::AliasRef {
+            peer_node: NodeName::parse("peer@host").unwrap(),
+            alias_ref: remote.clone(),
+        },
+        EtfTerm::Atom(atom("remote")),
+    )
+    .expect("remote alias send queues");
+    match rx.try_recv().expect("remote alias effect") {
+        HostOp::Send {
+            dest: SendDest::AliasRef { alias_ref },
+            ..
+        } => assert_eq!(alias_ref.to_erly(), remote),
+        other => panic!("expected remote alias routing, got {other:?}"),
+    }
+}
+
+#[test]
 fn send_classifies_nested_etf_identities_against_the_substrate_vm() {
     let (mut sub, rx) = substrate();
     let domain = sub.identity_domain.clone();

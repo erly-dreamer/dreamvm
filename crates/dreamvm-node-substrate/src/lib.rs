@@ -755,9 +755,14 @@ impl NodeSubstrate for DreamSubstrateTx {
             SendTarget::AliasRef {
                 peer_node: _,
                 alias_ref,
-            } => SendDest::AliasRef {
-                alias_ref: DreamRef::external(alias_ref),
-            },
+            } => {
+                let alias_ref = self.import_source_erased_ref(alias_ref);
+                if alias_ref.local_parts(&self.identity_domain).is_some() {
+                    SendDest::LocalAliasRef { alias_ref }
+                } else {
+                    SendDest::AliasRef { alias_ref }
+                }
+            }
         };
         // Carry the host's own pid as the distribution `From`
         // (the drain uses it for the remote send arms; local delivery ignores
