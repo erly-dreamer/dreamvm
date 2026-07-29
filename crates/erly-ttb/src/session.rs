@@ -305,14 +305,13 @@ fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
         IntegrityIssue::MetadataReadFailed { path, source } => {
             // Arc refcount is 1 here (integrity was just constructed
             // and the issue moved out of the only Vec that held it).
-            match Arc::try_unwrap(source) {
-                Ok(e) => TtbError::Io { path, source: e },
-                // Unreachable in practice; synthesise a clean error.
-                Err(arc) => TtbError::Io {
-                    path,
-                    source: std::io::Error::new(arc.kind(), arc.to_string()),
-                },
-            }
+            let source = Arc::try_unwrap(source).unwrap_or_else(|_| {
+                unreachable!(
+                    "MetadataReadFailed Arc had refcount > 1 at strict-error \
+                     hoist; construction invariant violated"
+                )
+            });
+            TtbError::Io { path, source }
         }
         IntegrityIssue::MetadataParseFailed { source, .. } => {
             // The `source` Arc was just moved out of `integrity.nodes` by
