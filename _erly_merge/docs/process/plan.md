@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Intersection operand reuse.** `erly-types` same-kind bare-positive
-intersection merging now selects the exact left/right operand when it
-already is the result, avoiding a second compound-atom clone and
-unique-table lookup. Both-order generated comparisons with the former
-re-interning path, large tuple/function identity tests, a non-positive
-guard regression, and a cold compound benchmark pin the seam.
+**Map-intersection scratch reuse.** `erly-types` map-shape emptiness now
+retains six separately named index/order collections across every pair in a
+positive-map fold. Generated immediate-reuse comparisons with the former
+fresh-table algorithm pin duplicate handling, exact output order, rest
+semantics, and empty intersections; a capacity/reset regression and
+24-positive-map benchmark pin the allocation lifecycle.
 
 ## Recent discoveries
 

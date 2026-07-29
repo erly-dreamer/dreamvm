@@ -1060,10 +1060,39 @@ fn merge_map_shapes(
     current_module: Option<&ModuleRef>,
 ) -> Option<MapShape> {
     let mut acc = (*maps[0]).clone();
+    let mut scratch = MapMergeScratch::default();
     for m in &maps[1..] {
-        acc = merge_two_maps(ctx, &acc, m, assumptions, current_module)?;
+        acc = merge_two_maps(ctx, &acc, m, assumptions, current_module, &mut scratch)?;
     }
     Some(acc)
+}
+
+#[derive(Default)]
+struct MapMergeScratch {
+    a_index: HashMap<Type, Type>,
+    a_order: Vec<Type>,
+    b_index: HashMap<Type, Type>,
+    b_only_emitted: HashMap<Type, ()>,
+    optional_keys: HashMap<Type, ()>,
+    b_optional_index: HashMap<Type, Type>,
+}
+
+impl MapMergeScratch {
+    fn prepare(&mut self, a: &MapShape, b: &MapShape) {
+        self.a_index.clear();
+        self.a_order.clear();
+        self.b_index.clear();
+        self.b_only_emitted.clear();
+        self.optional_keys.clear();
+        self.b_optional_index.clear();
+
+        self.a_index.reserve(a.required.len());
+        self.a_order.reserve(a.required.len());
+        self.b_index.reserve(b.required.len());
+        self.b_only_emitted.reserve(b.required.len());
+        self.optional_keys.reserve(a.optional.len());
+        self.b_optional_index.reserve(b.optional.len());
+    }
 }
 
 fn merge_two_maps(
@@ -1072,37 +1101,38 @@ fn merge_two_maps(
     b: &MapShape,
     assumptions: &HashMap<Type, bool>,
     current_module: Option<&ModuleRef>,
+    scratch: &mut MapMergeScratch,
 ) -> Option<MapShape> {
     use std::collections::hash_map::Entry;
 
+    scratch.prepare(a, b);
+
     // Required entries: every key in either side stays required; overlapping
     // keys intersect their value types.
-    let mut a_index: HashMap<Type, Type> = HashMap::with_capacity(a.required.len());
-    let mut a_order: Vec<Type> = Vec::with_capacity(a.required.len());
     for (k, v) in &a.required {
-        match a_index.entry(*k) {
+        match scratch.a_index.entry(*k) {
             Entry::Occupied(mut entry) => {
                 let merged = bdd_and(ctx, *entry.get(), *v);
                 entry.insert(merged);
             }
             Entry::Vacant(entry) => {
                 entry.insert(*v);
-                a_order.push(*k);
+                scratch.a_order.push(*k);
             }
         }
     }
-    let mut b_index: HashMap<Type, Type> = HashMap::with_capacity(b.required.len());
     for (k, v) in &b.required {
-        b_index
+        scratch
+            .b_index
             .entry(*k)
             .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
             .or_insert(*v);
     }
 
-    let mut required: Vec<(Type, Type)> = Vec::with_capacity(a_order.len());
-    for k in &a_order {
-        let v = a_index[k];
-        let merged_v = match b_index.get(k) {
+    let mut required: Vec<(Type, Type)> = Vec::with_capacity(scratch.a_order.len());
+    for k in &scratch.a_order {
+        let v = scratch.a_index[k];
+        let merged_v = match scratch.b_index.get(k) {
             Some(bv) => bdd_and(ctx, v, *bv),
             None => v,
         };
@@ -1111,40 +1141,38 @@ fn merge_two_maps(
         }
         required.push((*k, merged_v));
     }
-    let mut b_only_emitted: HashMap<Type, ()> = HashMap::with_capacity(b_index.len());
     for (k, _) in &b.required {
-        if a_index.contains_key(k) || b_only_emitted.contains_key(k) {
+        if scratch.a_index.contains_key(k) || scratch.b_only_emitted.contains_key(k) {
             continue;
         }
-        let merged_v = b_index[k];
+        let merged_v = scratch.b_index[k];
         if is_empty_with_assumptions(ctx, merged_v, assumptions, current_module) {
             return None;
         }
-        b_only_emitted.insert(*k, ());
+        scratch.b_only_emitted.insert(*k, ());
         required.push((*k, merged_v));
     }
 
     // Optional entries: union both sides, intersecting values on
     // overlapping keys.
     let mut optional: Vec<(Type, Type)> = Vec::with_capacity(a.optional.len() + b.optional.len());
-    let mut opt_keys: HashMap<Type, ()> = HashMap::with_capacity(a.optional.len());
-    let mut b_opt_index: HashMap<Type, Type> = HashMap::with_capacity(b.optional.len());
     for (k, v) in &b.optional {
-        b_opt_index
+        scratch
+            .b_optional_index
             .entry(*k)
             .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
             .or_insert(*v);
     }
     for (k, v) in &a.optional {
-        opt_keys.insert(*k, ());
-        let merged_v = match b_opt_index.get(k) {
+        scratch.optional_keys.insert(*k, ());
+        let merged_v = match scratch.b_optional_index.get(k) {
             Some(bv) => bdd_and(ctx, *v, *bv),
             None => *v,
         };
         optional.push((*k, merged_v));
     }
     for (k, v) in &b.optional {
-        if !opt_keys.contains_key(k) {
+        if !scratch.optional_keys.contains_key(k) {
             optional.push((*k, *v));
         }
     }
@@ -2495,6 +2523,270 @@ mod tests {
         );
     }
 
+    type RawMapShape = (
+        Vec<(usize, usize)>,
+        Vec<(usize, usize)>,
+        Option<(usize, usize)>,
+    );
+
+    fn materialize_map_shape(raw: RawMapShape, keys: &[Type], values: &[Type]) -> MapShape {
+        let (required, optional, rest) = raw;
+        let entries = |pairs: Vec<(usize, usize)>| {
+            pairs
+                .into_iter()
+                .map(|(key, value)| (keys[key], values[value]))
+                .collect()
+        };
+        MapShape {
+            required: entries(required),
+            optional: entries(optional),
+            rest: rest.map(|(key, value)| (keys[key], values[value])),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn reused_map_merge_scratch_matches_fresh_reference(
+            raw_a in (
+                prop::collection::vec((0usize..4, 0usize..5), 0..8),
+                prop::collection::vec((0usize..4, 0usize..5), 0..8),
+                prop::option::of((0usize..4, 0usize..5)),
+            ),
+            raw_b in (
+                prop::collection::vec((0usize..4, 0usize..5), 0..8),
+                prop::collection::vec((0usize..4, 0usize..5), 0..8),
+                prop::option::of((0usize..4, 0usize..5)),
+            ),
+            raw_c in (
+                prop::collection::vec((0usize..4, 0usize..5), 0..8),
+                prop::collection::vec((0usize..4, 0usize..5), 0..8),
+                prop::option::of((0usize..4, 0usize..5)),
+            ),
+        ) {
+            let ctx = TypeCtx::new();
+            let keys = [
+                ctx.atom_lit("a".parse().unwrap()),
+                ctx.atom_lit("b".parse().unwrap()),
+                ctx.atom_lit("c".parse().unwrap()),
+                ctx.atom_any(),
+            ];
+            let values = [
+                ctx.none(),
+                ctx.integer(),
+                ctx.atom_any(),
+                ctx.boolean(),
+                ctx.any(),
+            ];
+            let a = materialize_map_shape(raw_a, &keys, &values);
+            let b = materialize_map_shape(raw_b, &keys, &values);
+            let c = materialize_map_shape(raw_c, &keys, &values);
+            let assumptions = HashMap::new();
+            let mut scratch = MapMergeScratch::default();
+
+            let expected_ab =
+                merge_two_maps_fresh_reference(&ctx, &a, &b, &assumptions, None);
+            let actual_ab =
+                merge_two_maps(&ctx, &a, &b, &assumptions, None, &mut scratch);
+            prop_assert_eq!(actual_ab, expected_ab);
+
+            // Reuse the populated scratch immediately with a different pair:
+            // duplicate keys, ordering tables, and optional indexes from the
+            // first merge must not leak into the second.
+            let expected_bc =
+                merge_two_maps_fresh_reference(&ctx, &b, &c, &assumptions, None);
+            let actual_bc =
+                merge_two_maps(&ctx, &b, &c, &assumptions, None, &mut scratch);
+            prop_assert_eq!(actual_bc, expected_bc);
+        }
+    }
+
+    #[test]
+    fn map_merge_scratch_clear_retains_capacity_and_zeroes_state() {
+        let ctx = TypeCtx::new();
+        let int = ctx.integer();
+        let a_required = (0..64)
+            .map(|index| {
+                (
+                    ctx.atom_lit(format!("a_required_{index}").parse().unwrap()),
+                    int,
+                )
+            })
+            .collect();
+        let b_required = (0..64)
+            .map(|index| {
+                (
+                    ctx.atom_lit(format!("b_required_{index}").parse().unwrap()),
+                    int,
+                )
+            })
+            .collect();
+        let a_optional: Vec<(Type, Type)> = (0..64)
+            .map(|index| {
+                (
+                    ctx.atom_lit(format!("optional_{index}").parse().unwrap()),
+                    int,
+                )
+            })
+            .collect();
+        let b_optional = a_optional.clone();
+        let large_a = MapShape {
+            required: a_required,
+            optional: a_optional,
+            rest: Some((ctx.atom_any(), int)),
+        };
+        let large_b = MapShape {
+            required: b_required,
+            optional: b_optional,
+            rest: Some((ctx.atom_any(), int)),
+        };
+        let mut scratch = MapMergeScratch::default();
+        let merged = merge_two_maps(
+            &ctx,
+            &large_a,
+            &large_b,
+            &HashMap::new(),
+            None,
+            &mut scratch,
+        );
+        assert!(merged.is_some());
+        assert!(!scratch.a_index.is_empty());
+        assert!(!scratch.a_order.is_empty());
+        assert!(!scratch.b_index.is_empty());
+        assert!(!scratch.b_only_emitted.is_empty());
+        assert!(!scratch.optional_keys.is_empty());
+        assert!(!scratch.b_optional_index.is_empty());
+
+        let capacities = (
+            scratch.a_index.capacity(),
+            scratch.a_order.capacity(),
+            scratch.b_index.capacity(),
+            scratch.b_only_emitted.capacity(),
+            scratch.optional_keys.capacity(),
+            scratch.b_optional_index.capacity(),
+        );
+        let empty = MapShape {
+            required: vec![],
+            optional: vec![],
+            rest: None,
+        };
+        scratch.prepare(&empty, &empty);
+
+        assert!(scratch.a_index.is_empty());
+        assert!(scratch.a_order.is_empty());
+        assert!(scratch.b_index.is_empty());
+        assert!(scratch.b_only_emitted.is_empty());
+        assert!(scratch.optional_keys.is_empty());
+        assert!(scratch.b_optional_index.is_empty());
+        assert_eq!(
+            capacities,
+            (
+                scratch.a_index.capacity(),
+                scratch.a_order.capacity(),
+                scratch.b_index.capacity(),
+                scratch.b_only_emitted.capacity(),
+                scratch.optional_keys.capacity(),
+                scratch.b_optional_index.capacity(),
+            )
+        );
+    }
+
+    /// The former per-call allocation lifecycle, retained as an exact
+    /// small-input oracle for scratch reuse.
+    fn merge_two_maps_fresh_reference(
+        ctx: &TypeCtx,
+        a: &MapShape,
+        b: &MapShape,
+        assumptions: &HashMap<Type, bool>,
+        current_module: Option<&ModuleRef>,
+    ) -> Option<MapShape> {
+        use std::collections::hash_map::Entry;
+
+        let mut a_index: HashMap<Type, Type> = HashMap::with_capacity(a.required.len());
+        let mut a_order: Vec<Type> = Vec::with_capacity(a.required.len());
+        for (k, v) in &a.required {
+            match a_index.entry(*k) {
+                Entry::Occupied(mut entry) => {
+                    let merged = bdd_and(ctx, *entry.get(), *v);
+                    entry.insert(merged);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(*v);
+                    a_order.push(*k);
+                }
+            }
+        }
+        let mut b_index: HashMap<Type, Type> = HashMap::with_capacity(b.required.len());
+        for (k, v) in &b.required {
+            b_index
+                .entry(*k)
+                .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
+                .or_insert(*v);
+        }
+
+        let mut required: Vec<(Type, Type)> = Vec::with_capacity(a_order.len());
+        for k in &a_order {
+            let v = a_index[k];
+            let merged_v = match b_index.get(k) {
+                Some(bv) => bdd_and(ctx, v, *bv),
+                None => v,
+            };
+            if is_empty_with_assumptions(ctx, merged_v, assumptions, current_module) {
+                return None;
+            }
+            required.push((*k, merged_v));
+        }
+        let mut b_only_emitted: HashMap<Type, ()> = HashMap::with_capacity(b_index.len());
+        for (k, _) in &b.required {
+            if a_index.contains_key(k) || b_only_emitted.contains_key(k) {
+                continue;
+            }
+            let merged_v = b_index[k];
+            if is_empty_with_assumptions(ctx, merged_v, assumptions, current_module) {
+                return None;
+            }
+            b_only_emitted.insert(*k, ());
+            required.push((*k, merged_v));
+        }
+
+        let mut optional: Vec<(Type, Type)> =
+            Vec::with_capacity(a.optional.len() + b.optional.len());
+        let mut opt_keys: HashMap<Type, ()> = HashMap::with_capacity(a.optional.len());
+        let mut b_opt_index: HashMap<Type, Type> = HashMap::with_capacity(b.optional.len());
+        for (k, v) in &b.optional {
+            b_opt_index
+                .entry(*k)
+                .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
+                .or_insert(*v);
+        }
+        for (k, v) in &a.optional {
+            opt_keys.insert(*k, ());
+            let merged_v = match b_opt_index.get(k) {
+                Some(bv) => bdd_and(ctx, *v, *bv),
+                None => *v,
+            };
+            optional.push((*k, merged_v));
+        }
+        for (k, v) in &b.optional {
+            if !opt_keys.contains_key(k) {
+                optional.push((*k, *v));
+            }
+        }
+
+        let rest = match (a.rest, b.rest) {
+            (None, None) => None,
+            (Some(r), None) | (None, Some(r)) => Some(r),
+            (Some((ka, va)), Some((kb, vb))) => Some((bdd_and(ctx, ka, kb), bdd_and(ctx, va, vb))),
+        };
+
+        Some(MapShape {
+            required,
+            optional,
+            rest,
+        })
+    }
+
     #[test]
     fn merge_two_maps_preserves_b_optional_and_rest() {
         let ctx = TypeCtx::new();
@@ -2513,8 +2805,15 @@ mod tests {
             optional: vec![(key_b, atom)],
             rest: Some((key_rest, atom)),
         };
-        let merged = merge_two_maps(&ctx, &a_shape, &b_shape, &HashMap::new(), None)
-            .expect("required-empty maps merge cleanly");
+        let merged = merge_two_maps(
+            &ctx,
+            &a_shape,
+            &b_shape,
+            &HashMap::new(),
+            None,
+            &mut MapMergeScratch::default(),
+        )
+        .expect("required-empty maps merge cleanly");
         assert!(merged.optional.iter().any(|(k, _)| *k == key_a));
         assert!(merged.optional.iter().any(|(k, _)| *k == key_b));
         let (_, rv) = merged.rest.expect("rest must survive merge");

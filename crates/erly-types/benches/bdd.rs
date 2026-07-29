@@ -17,7 +17,8 @@
 //!   return the existing concrete operand.
 //! - `bdd_negation`: `negate` on a union (a subtype-check intermediate).
 //! - `emptiness_check`: `is_empty` on cross-kind-disjoint and self-negation
-//!   intersections (always empty; exercises the emptiness walker).
+//!   intersections (always empty; exercises the emptiness walker), plus a
+//!   many-map intersection that folds required/optional shape indexes.
 //! - `substitution`: `substitute_params` on a parametric type body (a
 //!   UserType expansion inside a solver).
 //! - `substitution_sparse_compound`: one changed parameter among many
@@ -25,7 +26,7 @@
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use erly_symbols::{Atom, ModuleRef, TypeRef};
-use erly_types::{IntRange, ParamId, Type, TypeCtx, ops, substitute_params};
+use erly_types::{IntRange, MapShape, ParamId, Type, TypeCtx, ops, substitute_params};
 use std::collections::HashMap;
 use std::hint::black_box;
 
@@ -139,6 +140,45 @@ fn bench_emptiness_check_self_negation(c: &mut Criterion) {
     });
 }
 
+fn bench_emptiness_check_many_map_shapes(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let keys: Vec<Type> = (0..64)
+        .map(|index| {
+            ctx.atom_lit(
+                format!("map_key_{index}")
+                    .parse()
+                    .expect("benchmark atom is valid"),
+            )
+        })
+        .collect();
+    let maps: Vec<Type> = (0..24)
+        .map(|map_index| {
+            let required = (0..12)
+                .map(|entry_index| {
+                    let key = keys[(map_index * 5 + entry_index) % keys.len()];
+                    (key, ctx.integer())
+                })
+                .collect();
+            let optional = (0..8)
+                .map(|entry_index| {
+                    let key = keys[(map_index * 7 + entry_index + 32) % keys.len()];
+                    (key, ctx.atom_any())
+                })
+                .collect();
+            ctx.map_with_shape(MapShape {
+                required,
+                optional,
+                rest: Some((ctx.atom_any(), ctx.any())),
+            })
+        })
+        .collect();
+    let intersection = ctx.intersection(maps);
+
+    c.bench_function("emptiness_check_24_map_shapes", |b| {
+        b.iter(|| black_box(ops::is_empty(&ctx, intersection)));
+    });
+}
+
 fn bench_substitution(c: &mut Criterion) {
     let ctx = TypeCtx::new();
 
@@ -220,6 +260,7 @@ criterion_group!(
     bench_bdd_negation,
     bench_emptiness_check_always_empty,
     bench_emptiness_check_self_negation,
+    bench_emptiness_check_many_map_shapes,
     bench_substitution,
     bench_empty_substitution,
     bench_sparse_compound_substitution,

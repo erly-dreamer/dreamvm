@@ -358,6 +358,14 @@ Independently resolved intersections still go through the ordinary
 constructors. The selection seam cannot manufacture an unrelated
 handle, and non-positive branch children bypass it.
 
+Map-shape emptiness folds all positive shapes into one intersection. One
+operation-local scratch object owns the required-key indexes, first-key order,
+duplicate suppression, and optional-key indexes for that fold. Every
+collection is cleared before the next pair, preventing required/optional
+precedence or duplicate state from leaking, while retaining its allocation as
+the accumulated shape grows. The output `MapShape` still owns fresh required
+and optional vectors.
+
 N-ary union and intersection consume their caller-owned input vector
 and compact every balanced pair round into that same allocation. Pair
 order, odd-tail carry, and the `O(log N)` tree are unchanged; the
@@ -434,10 +442,17 @@ separate.
   algorithm for exact canonical handles. Large tuple/function cases pin
   left/right identity, while a non-positive child regression proves the
   operand-selection seam stays behind the bare-positive guard.
+- **Map-shape scratch reuse:** generated pairs with duplicate required and
+  optional keys, rest entries, and empty required-value intersections compare
+  exact output ordering and emptiness with the former fresh-table merge. A
+  second generated pair immediately reuses the populated scratch; a focused
+  capacity regression proves every collection is cleared without releasing
+  its allocation.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget), including
   sparse substitution through a realistic named-type-heavy body where
   one parameter changes and the remaining compound atoms do not, plus a
-  cold 128-element concrete-tuple intersection with `tuple()`.
+  cold 128-element concrete-tuple intersection with `tuple()` and a
+  24-shape map intersection that exercises repeated map-index folding.
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 
 ## Runtime stance
