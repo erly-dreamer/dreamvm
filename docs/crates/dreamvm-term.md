@@ -351,6 +351,16 @@ window and shared root; small extracted bitstrings use independent,
 offset-zero storage. Whole-byte binaries use their canonical private byte
 window.
 
+Each HAMT storage object may lazily retain an immutable representation-order
+snapshot for bounded map iteration. The snapshot clones only recursively
+detached HAMT entries, so it is stable across collection and destination-aware
+copying. Unchanged `Term` clones share it; persistent mutation always creates
+fresh storage with an empty snapshot. Equality, ordering, and hashing project
+only the underlying map and never consult cache state. If detached storage is
+shared across threads through `OffHeapTerm`, racing builders publish through
+one `OnceLock`: exactly one complete immutable snapshot wins, and every other
+builder reuses that identity.
+
 The representation threshold is not part of ordinary immutable value identity:
 a HAMT that shrinks below 33 entries can equal a freshly constructed flat map,
 so both representations feed the same length-prefixed pair stream to `Hash`.

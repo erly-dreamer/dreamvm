@@ -61,7 +61,10 @@ impl std::error::Error for TupleElementError {}
 unsafe impl Send for OffHeapTerm {}
 // SAFETY: the same detached-storage invariant applies to shared access. The
 // wrapper exposes only `&Term`; its sole mutation API requires `&mut self` and
-// detaches the replacement before storing it.
+// detaches the replacement before storing it. A shared HAMT has one derived
+// iteration cache: its `OnceLock` is the only mutable field, every candidate
+// contains immutable detached handles, and publication makes all racing
+// readers reuse one complete snapshot without changing map identity.
 unsafe impl Sync for OffHeapTerm {}
 
 const _: () = {

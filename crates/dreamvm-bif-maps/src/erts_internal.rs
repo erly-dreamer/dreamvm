@@ -6,25 +6,37 @@
 //! `maps:fold/3` callback run on the regular call path, so a fun that parks on a
 //! receive inside the fold unwinds the same way it would at any other call site.
 //!
-//! `map_next/3` returns two shapes depending on `Mode`. In iterator mode an
-//! empty slice yields the atom `none`; a non-empty slice yields a nested
-//! `{K, V, NextIter}` chain terminating in `none`. In list mode it prepends
-//! `[{K, V}, ...]` onto the supplied accumulator.
+//! `map_next/3` returns bounded chunks. In iterator mode the final tuple points
+//! either to `none` or to the observable `[Path | Map]` continuation. In list
+//! mode an unfinished traversal returns `[Path, Map | Acc]`, which the Erlang
+//! `maps:to_list/1` loop feeds back into this primitive.
 //!
-//! DREAM emits the entire remaining slice in one call rather than chunking by
-//! reduction budget the way OTP does for large hashmaps. The `Path` argument
-//! selects where iteration resumes: integer `0` starts at the first entry,
-//! integer `N` starts at entry `N`, and a list of keys (the form produced by
-//! `ordered`, `reversed`, and fun-comparator iterators) visits those keys in
-//! listed order. Matching OTP, a path key that is absent from the map, or an
-//! improper-list tail, raises `badarg` rather than being skipped or truncated.
+//! Small maps contain at most 32 associations and complete synchronously in
+//! stored key order. A large map lazily retains one immutable snapshot of its
+//! HAMT representation order. Building that snapshot and returning each chunk
+//! are bounded scheduler operations; later traversals reuse it without sorting
+//! or rebuilding the eager O(N) tuple chain.
 
 use dreamvm_bif_macro::bif;
-use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_error::{
+    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
+    extra_reductions::charge_extra_reductions,
+};
+use dreamvm_term::{
+    HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData, ReprView, Term,
+};
 use erly_symbols::Atom;
+use num_traits::ToPrimitive;
 
-use crate::helpers::as_map;
+use crate::helpers::{MapRepr, map_repr, map_repr_get};
+
+const ASSOCIATIONS_PER_CHUNK: usize = 32;
+// OTP caps only the first HAMT batch at the flat-map limit. Continued integer
+// paths use the remaining scheduler slice, at four reductions per association.
+// The same 968-association bound keeps snapshot construction plus the first
+// visible 32-association batch within one standard 4,000-reduction turn.
+const SNAPSHOT_ASSOCIATIONS_PER_SLICE: usize = 1_000 - ASSOCIATIONS_PER_CHUNK;
+const REDUCTIONS_PER_ASSOCIATION: u32 = 4;
 
 /// `erts_internal:mc_iterator/1`: map-comprehension iterator entry.
 ///
@@ -40,39 +52,40 @@ use crate::helpers::as_map;
 // `arity` is derived from the signature; `cost` of 1 is the macro default.
 // `name` stays because the Rust ident is arity-decorated (`bif_mc_iterator`),
 // not the BEAM name.
-#[bif(module = "erts_internal", name = "mc_iterator")]
-pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
+#[bif(
+    module = "erts_internal",
+    name = "mc_iterator",
+    charge_owner = "continuation"
+)]
+pub fn bif_mc_iterator(arg: Term) -> Result<NativeOutcome, Exception> {
     // Map: delegate to map_next(0, Map, iterator).
-    if as_map(&arg).is_some() {
+    if map_repr(&arg).is_some() {
         let zero = Term::int(0);
-        let iterator_atom =
-            Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
-        return bif_map_next_inner(zero, arg, iterator_atom);
+        return map_next_outcome(zero, arg, iterator_atom());
     }
     // `[Path | Map]` improper-list iterator form.
     if let ReprView::Cons(cell_h, cell_t) = arg.view()
-        && as_map(cell_t).is_some()
+        && map_repr(cell_t).is_some()
     {
         let path = cell_h.clone();
         let map = cell_t.clone();
-        let iterator_atom =
-            Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
         // OTP catches badarg here and returns []; we do the same.
-        return Ok(bif_map_next_inner(path, map, iterator_atom).unwrap_or_else(|_| Term::nil()));
+        return Ok(map_next_outcome(path, map, iterator_atom())
+            .unwrap_or_else(|_| NativeOutcome::Return(Term::nil())));
     }
     // `{K, V, Iter}` triple form: valid iterator -- return as-is.
     if let ReprView::Tuple(elems) = arg.view()
         && elems.len() == 3
     {
-        return Ok(arg);
+        return Ok(NativeOutcome::Return(arg));
     }
     // `none`: valid iterator (exhausted).
     if matches!(arg.view(), ReprView::Atom(a) if a.atom().as_str() == "none") {
-        return Ok(arg);
+        return Ok(NativeOutcome::Return(arg));
     }
     // Anything else: surface as `[]` (no iterations). Matches OTP's
     // `is_map_iter -> false -> []` fall-through.
-    Ok(Term::nil())
+    Ok(NativeOutcome::Return(Term::nil()))
 }
 
 /// `erts_internal:mc_refill/1`: advance a map-comprehension iterator.
@@ -83,128 +96,150 @@ pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:badarg` for any argument that is not a `[Path | Map]` pair,
 /// matching OTP's single-clause definition.
-#[bif(module = "erts_internal", name = "mc_refill")]
-pub fn bif_mc_refill(arg: Term) -> Result<Term, Exception> {
+#[bif(
+    module = "erts_internal",
+    name = "mc_refill",
+    charge_owner = "continuation"
+)]
+pub fn bif_mc_refill(arg: Term) -> Result<NativeOutcome, Exception> {
     if let ReprView::Cons(cell_h, cell_t) = arg.view()
-        && as_map(cell_t).is_some()
+        && map_repr(cell_t).is_some()
     {
         let path = cell_h.clone();
         let map = cell_t.clone();
-        let iterator_atom =
-            Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
-        return bif_map_next_inner(path, map, iterator_atom);
+        return map_next_outcome(path, map, iterator_atom());
     }
     Err(Exception::badarg_no_interner())
 }
 
 /// `erts_internal:map_next/3`: the iterator-protocol primitive.
 ///
-/// `Path` is an integer index into the map's sorted entries (DREAM's
-/// `Repr::Map` is a sorted `Vec`, so integer `N` resumes at entry `N`).
-/// `Map` must be a map. `Mode` is either the atom `iterator` (return
-/// the nested-tuple chain) or a list-shaped accumulator (return the
-/// list-mode prepend chain).
+/// `Path` is a non-negative integer continuation for undefined-order
+/// traversal, or the remaining key list for an ordered iterator. `Map` must be
+/// a map. `Mode` is either the atom `iterator` or a list-shaped accumulator.
 ///
 /// Returns:
 ///
 /// - iterator mode, empty slice: the atom `none`.
-/// - iterator mode, non-empty slice: a 3-tuple `{K_n, V_n, NextIter}`
-///   where `NextIter` is recursively the chain for the remaining
-///   entries, terminating in `none`.
-/// - list mode, accumulator `Acc`: `[{K_n, V_n}, ..., {K_m, V_m} | Acc]`
-///   covering the slice. DREAM emits the entire remaining slice in one
-///   call so there is no `[Path, Map | ...]` continuation form.
+/// - iterator mode, non-empty slice: a bounded nested tuple chain ending in
+///   `none` or `[Path | Map]`;
+/// - list mode, accumulator `Acc`: either the completed pair list or
+///   `[Path, Map | Acc1]` for another bounded call.
 ///
 /// Raises `error:badarg` if `Map` is not a map, `Path` is not an
 /// integer or a recognised list shape, or `Mode` is neither `iterator`
 /// nor a list.
-// `arity` derived (3); `cost = 2` kept -- it is not the default.
-#[bif(module = "erts_internal", name = "map_next", cost = 2)]
-pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(Exception::badarg_no_interner)?;
-
-    // Two path forms:
-    //  - Integer: index into the sorted Vec (used by undefined-order iterator).
-    //  - List: ordered-key path (used by ordered/reversed/fun iterators).
-    if matches!(path.view(), ReprView::Cons(_, _) | ReprView::Nil) {
-        // List-path form: ordered iterator (keys listed in visit order).
-        // Only iterator mode is supported for list paths; list-mode
-        // accumulator is not needed for ordered iterators in practice.
-        if is_iterator_atom(&mode) {
-            return build_iterator_chain_list_path(&pairs, &path);
-        } else {
-            return Err(Exception::badarg_no_interner());
-        }
-    }
-
-    let start = path_to_index(&path)?;
-
-    if is_iterator_atom(&mode) {
-        Ok(build_iterator_chain(&pairs, start))
-    } else if is_list_or_nil(&mode) {
-        Ok(build_list_prefix(&pairs, start, mode))
-    } else {
-        Err(Exception::badarg_no_interner())
-    }
+#[bif(
+    module = "erts_internal",
+    name = "map_next",
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<NativeOutcome, Exception> {
+    map_next_outcome(path, map, mode)
 }
 
-/// Convert a Path term to a starting index.
-///
-/// Returns `Err(badarg)` for negative integers or unrecognised forms.
-/// List-path form (used by ordered iterators) is handled via a separate
-/// code path in `bif_map_next`; this function is only called for
-/// integer paths.
 fn path_to_index(path: &Term) -> Result<usize, Exception> {
     match path.view() {
         ReprView::Int(n) if n >= 0 => Ok(n as usize),
+        ReprView::BigInt(n) if n.sign() != num_bigint::Sign::Minus => {
+            n.to_usize().ok_or_else(Exception::badarg_no_interner)
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }
 
-/// Build the iterator chain for a list-path (ordered/reversed/fun iterator).
-///
-/// `keys` is a proper list of key terms; the iterator visits those keys in the
-/// order they appear in the list, looking each up in `pairs`.
-///
-/// In iterator mode: returns the nested `{K, V, NextIter}` chain.
-///
-/// OTP (`erts/emulator/beam/erl_map.c::erts_internal_map_next_3`, the
-/// `is_list(path)` branch) raises `badarg` if a key in the path is **not
-/// present** in the map (`if (!value) goto ordered_badarg`) or if the path is
-/// an **improper list** (`is_nil`/`is_list` exhausted but tail non-nil). DREAM
-/// matches that: a stale or malformed ordered-iterator path is a hard error,
-/// not a silent skip/truncate.
-fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Result<Term, Exception> {
-    // Collect the keys in visit order; every key must resolve in the map.
-    let mut key_list = keys;
-    let mut ordered_pairs: Vec<(Term, Term)> = Vec::new();
-    loop {
-        match key_list.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let k = cell_h;
-                match crate::helpers::map_get(pairs, k) {
-                    Some(v) => ordered_pairs.push((k.clone(), v.clone())),
-                    // Key in the path but absent from the map: OTP raises badarg.
-                    None => return Err(Exception::badarg_no_interner()),
+fn map_next_outcome(path: Term, map: Term, mode: Term) -> Result<NativeOutcome, Exception> {
+    let repr = map_repr(&map).ok_or_else(Exception::badarg_no_interner)?;
+    let iterator_mode = is_iterator_atom(&mode);
+    if !iterator_mode && !is_list_or_nil(&mode) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    if matches!(path.view(), ReprView::Cons(_, _) | ReprView::Nil) {
+        if !iterator_mode {
+            return Err(Exception::badarg_no_interner());
+        }
+        let (result, associations) = build_ordered_chunk(&repr, &path, &map)?;
+        return Ok(return_now(result, associations));
+    }
+
+    let index = path_to_index(&path)?;
+    match repr {
+        MapRepr::Small(pairs) => {
+            // OTP flatmap paths validate a small integer at most equal to the
+            // map size, but do not use it as an offset.
+            if !matches!(path.view(), ReprView::Int(n) if n >= 0) || index > pairs.len() {
+                return Err(Exception::badarg_no_interner());
+            }
+            let result = if iterator_mode {
+                build_iterator_chain(pairs, none_atom())
+            } else {
+                build_list_prefix(pairs, mode)
+            };
+            Ok(return_now(result, pairs.len()))
+        }
+        MapRepr::Large(hamt) => {
+            if index > hamt.len() {
+                return Err(Exception::badarg_no_interner());
+            }
+            match map
+                .hamt_iteration_snapshot()
+                .expect("a large map has HAMT storage")
+            {
+                HamtIterationSnapshot::Ready(snapshot) => {
+                    let (result, associations) =
+                        build_hamt_chunk(&snapshot, index, map, mode, iterator_mode);
+                    Ok(return_now(result, associations))
                 }
+                HamtIterationSnapshot::Building(builder) => Ok(start_snapshot_build(
+                    builder,
+                    index,
+                    map,
+                    mode,
+                    iterator_mode,
+                )),
+            }
+        }
+    }
+}
+
+fn build_ordered_chunk(
+    repr: &MapRepr<'_>,
+    keys: &Term,
+    map: &Term,
+) -> Result<(Term, usize), Exception> {
+    let mut key_list = keys;
+    let mut pairs = Vec::with_capacity(ASSOCIATIONS_PER_CHUNK);
+    while pairs.len() < ASSOCIATIONS_PER_CHUNK {
+        match key_list.view() {
+            ReprView::Nil => {
+                return Ok((build_iterator_chain(&pairs, none_atom()), pairs.len()));
+            }
+            ReprView::Cons(cell_h, cell_t) => {
+                let value = map_repr_get(repr, cell_h).ok_or_else(Exception::badarg_no_interner)?;
+                pairs.push((cell_h.clone(), value.clone()));
                 key_list = cell_t;
             }
-            // Improper list tail (e.g. `[1 | 2]`): OTP raises badarg.
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    // Build the nested-tuple chain in reverse via the inline tuple3
-    // constructor (no per-tuple Vec malloc).
-    let mut acc = none_atom_owned();
-    for (k, v) in ordered_pairs.into_iter().rev() {
-        acc = Term::tuple3(k, v, acc);
-    }
-    Ok(acc)
+
+    let tail = match key_list.view() {
+        ReprView::Nil => none_atom(),
+        ReprView::Cons(_, _) => Term::cons(key_list.clone(), map.clone()),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let count = pairs.len();
+    Ok((build_iterator_chain(&pairs, tail), count))
 }
 
-fn none_atom_owned() -> Term {
+fn none_atom() -> Term {
     Term::atom(Atom::from_utf8(b"none").expect("none is a valid atom"))
+}
+
+fn iterator_atom() -> Term {
+    Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"))
 }
 
 fn is_iterator_atom(t: &Term) -> bool {
@@ -215,48 +250,178 @@ fn is_list_or_nil(t: &Term) -> bool {
     matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _))
 }
 
-fn none_atom() -> Term {
-    none_atom_owned()
+fn build_iterator_chain(pairs: &[(Term, Term)], mut tail: Term) -> Term {
+    for (k, v) in pairs.iter().rev() {
+        tail = Term::tuple3(k.clone(), v.clone(), tail);
+    }
+    tail
 }
 
-/// Build the iterator-mode nested-tuple chain.
-///
-/// For a slice `[(k_s, v_s), (k_{s+1}, v_{s+1}), ..., (k_{n-1}, v_{n-1})]`,
-/// returns `{k_s, v_s, {k_{s+1}, v_{s+1}, ... {k_{n-1}, v_{n-1}, none}}}`.
-/// Empty slice -> `none`.
-///
-/// Perf: builds each 3-tuple via `Term::tuple3`, which writes the inline
-/// `SmallVec<[Term; 4]>` store directly (no transient `Vec<Term>` malloc
-/// per tuple). This is the `maps:fold/3` / `map/2` / `filter/2` hot path.
-fn build_iterator_chain(pairs: &[(Term, Term)], start: usize) -> Term {
-    let mut acc = none_atom();
-    for i in (start..pairs.len()).rev() {
-        let (k, v) = &pairs[i];
-        acc = Term::tuple3(k.clone(), v.clone(), acc);
+fn build_list_prefix(pairs: &[(Term, Term)], mut acc: Term) -> Term {
+    for (k, v) in pairs.iter().rev() {
+        let pair = Term::tuple2(k.clone(), v.clone());
+        acc = Term::cons(pair, acc);
     }
     acc
 }
 
-/// Build the list-mode prefix: `[{k_s, v_s}, ..., {k_{n-1}, v_{n-1}} | Acc]`.
-///
-/// Walks the slice in reverse to prepend cons cells onto `Acc`, matching
-/// OTP's `while(n--) { res = CONS(hp, tup, res); }` pattern.
-///
-/// Perf: builds each 2-tuple via `Term::tuple2` (inline SmallVec, no
-/// per-tuple Vec malloc).
-fn build_list_prefix(pairs: &[(Term, Term)], start: usize, acc: Term) -> Term {
-    let mut result = acc;
-    for i in (start..pairs.len()).rev() {
-        let (k, v) = &pairs[i];
-        let tup = Term::tuple2(k.clone(), v.clone());
-        result = Term::cons(tup, result);
+fn build_hamt_chunk(
+    snapshot: &HamtIterationSnapshotData,
+    index: usize,
+    map: Term,
+    mode: Term,
+    iterator_mode: bool,
+) -> (Term, usize) {
+    let association_limit = if index == 0 {
+        ASSOCIATIONS_PER_CHUNK
+    } else {
+        SNAPSHOT_ASSOCIATIONS_PER_SLICE
+    };
+    if iterator_mode {
+        let end = index.saturating_add(association_limit).min(snapshot.len());
+        let tail = if end == snapshot.len() {
+            none_atom()
+        } else {
+            Term::cons(index_term(end), map)
+        };
+        let pairs = snapshot_pairs(snapshot, index, end);
+        (build_iterator_chain(&pairs, tail), end - index)
+    } else {
+        let end = if index == 0 { snapshot.len() } else { index };
+        let start = end.saturating_sub(association_limit);
+        let pairs = snapshot_pairs(snapshot, start, end);
+        let result = build_list_prefix(&pairs, mode);
+        if start == 0 {
+            (result, end)
+        } else {
+            let continuation = Term::cons(index_term(start), Term::cons(map, result));
+            (continuation, end - start)
+        }
     }
-    result
+}
+
+fn snapshot_pairs(
+    snapshot: &HamtIterationSnapshotData,
+    start: usize,
+    end: usize,
+) -> Vec<(Term, Term)> {
+    (start..end)
+        .map(|index| {
+            let (key, value) = snapshot
+                .get(index)
+                .expect("validated snapshot range is populated");
+            (key.clone(), value.clone())
+        })
+        .collect()
+}
+
+fn index_term(index: usize) -> Term {
+    i64::try_from(index)
+        .map(Term::int)
+        .unwrap_or_else(|_| Term::from(num_bigint::BigInt::from(index)))
+}
+
+fn return_now(result: Term, associations: usize) -> NativeOutcome {
+    charge_extra_reductions(reductions_for(associations));
+    NativeOutcome::Return(result)
+}
+
+fn reductions_for(associations: usize) -> u32 {
+    u32::try_from(associations)
+        .unwrap_or(u32::MAX / REDUCTIONS_PER_ASSOCIATION)
+        .saturating_mul(REDUCTIONS_PER_ASSOCIATION)
+}
+
+fn start_snapshot_build(
+    builder: HamtIterationSnapshotBuilder,
+    index: usize,
+    map: Term,
+    mode: Term,
+    iterator_mode: bool,
+) -> NativeOutcome {
+    let mut continuation = Box::new(MapSnapshotContinuation {
+        builder,
+        index,
+        map,
+        mode,
+        iterator_mode,
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
+        }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+struct MapSnapshotContinuation {
+    builder: HamtIterationSnapshotBuilder,
+    index: usize,
+    map: Term,
+    mode: Term,
+    iterator_mode: bool,
+}
+
+impl YieldingBifContinuation for MapSnapshotContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let before = self.builder.remaining();
+        let snapshot = self.builder.advance(SNAPSHOT_ASSOCIATIONS_PER_SLICE);
+        let copied = before - self.builder.remaining();
+        let Some(snapshot) = snapshot else {
+            return YieldingBifStep::Yielded {
+                reductions: reductions_for(copied),
+            };
+        };
+
+        let map = self.map.clone();
+        let mode = std::mem::replace(&mut self.mode, Term::nil());
+        let (result, associations) =
+            build_hamt_chunk(&snapshot, self.index, map, mode, self.iterator_mode);
+        YieldingBifStep::Complete {
+            result: Ok(result),
+            reductions: reductions_for(copied.saturating_add(associations)),
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new([&mut self.map, &mut self.mode].into_iter())
+    }
+
+    fn term_root_count(&self) -> usize {
+        2
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn complete(mut outcome: NativeOutcome) -> Result<Term, Exception> {
+        loop {
+            match outcome {
+                NativeOutcome::Return(term) => return Ok(term),
+                NativeOutcome::Except(exception) => return Err(exception),
+                NativeOutcome::Yielding(mut continuation) => match continuation.resume() {
+                    YieldingBifStep::Yielded { .. } => {
+                        outcome = NativeOutcome::Yielding(continuation);
+                    }
+                    YieldingBifStep::Complete { result, .. } => return result,
+                },
+                _ => panic!("map iteration never performs I/O or applies a fun"),
+            }
+        }
+    }
+
+    fn run(path: Term, map: Term, mode: Term) -> Result<Term, Exception> {
+        complete(bif_map_next_inner(path, map, mode)?)
+    }
 
     fn int(i: i64) -> Term {
         Term::int(i)
@@ -270,17 +435,38 @@ mod tests {
         crate::helpers::make_map_from_unsorted(pairs)
     }
 
+    fn int_map(size: usize) -> Term {
+        map_of(
+            (0..size)
+                .map(|index| (int(index as i64), int(index as i64 * 10)))
+                .collect(),
+        )
+    }
+
+    fn tuple_chunk(mut term: &Term) -> (Vec<Term>, Term) {
+        let mut keys = Vec::new();
+        loop {
+            match term.view() {
+                ReprView::Tuple(parts) if parts.len() == 3 => {
+                    keys.push(parts[0].clone());
+                    term = &parts[2];
+                }
+                _ => return (keys, term.clone()),
+            }
+        }
+    }
+
     #[test]
     fn iterator_mode_empty_map_returns_none_atom() {
         let m = map_of(vec![]);
-        let r = bif_map_next_inner(int(0), m, atom("iterator")).unwrap();
+        let r = run(int(0), m, atom("iterator")).unwrap();
         assert!(matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "none"));
     }
 
     #[test]
     fn iterator_mode_single_entry_returns_terminal_triple() {
         let m = map_of(vec![(atom("a"), int(1))]);
-        let r = bif_map_next_inner(int(0), m, atom("iterator")).unwrap();
+        let r = run(int(0), m, atom("iterator")).unwrap();
         let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple, got {:?}", r);
         };
@@ -295,7 +481,7 @@ mod tests {
     fn iterator_mode_two_entries_nests_outer_then_inner() {
         // Sorted-key order: a < b, so the chain emits a first.
         let m = map_of(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
-        let r = bif_map_next_inner(int(0), m, atom("iterator")).unwrap();
+        let r = run(int(0), m, atom("iterator")).unwrap();
         let ReprView::Tuple(outer) = r.view() else {
             panic!("expected 3-tuple");
         };
@@ -310,26 +496,26 @@ mod tests {
     }
 
     #[test]
-    fn iterator_mode_path_skips_initial_entries() {
+    fn flatmap_integer_path_is_validation_not_an_offset() {
         let m = map_of(vec![
             (atom("a"), int(1)),
             (atom("b"), int(2)),
             (atom("c"), int(3)),
         ]);
-        // Start at index 1 -- skip 'a'; chain begins with 'b'.
-        let r = bif_map_next_inner(int(1), m, atom("iterator")).unwrap();
+        // OTP flatmaps validate 1 <= size but still emit the complete map.
+        let r = run(int(1), m, atom("iterator")).unwrap();
         let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple");
         };
-        assert_eq!(parts[0], atom("b"));
-        assert_eq!(parts[1], int(2));
+        assert_eq!(parts[0], atom("a"));
+        assert_eq!(parts[1], int(1));
     }
 
     #[test]
     fn list_mode_prepends_pairs_onto_accumulator() {
         let m = map_of(vec![(atom("a"), int(1)), (atom("b"), int(2))]);
         let acc = Term::nil();
-        let r = bif_map_next_inner(int(0), m, acc).unwrap();
+        let r = run(int(0), m, acc).unwrap();
         // Expect: [{a,1}, {b,2}]
         let ReprView::Cons(cell_h, cell_t) = r.view() else {
             panic!("expected cons");
@@ -355,7 +541,7 @@ mod tests {
     fn list_mode_preserves_provided_accumulator_tail() {
         let m = map_of(vec![(atom("a"), int(1))]);
         let acc = Term::cons(atom("rest"), Term::nil());
-        let r = bif_map_next_inner(int(0), m, acc).unwrap();
+        let r = run(int(0), m, acc).unwrap();
         // Expect: [{a,1}, rest]
         let ReprView::Cons(head, tail) = r.view() else {
             panic!("expected cons");
@@ -395,7 +581,7 @@ mod tests {
         // [2, 1] visits key 2 then key 1.
         let m = map_of(vec![(int(1), int(10)), (int(2), int(20))]);
         let path = Term::cons(int(2), Term::cons(int(1), Term::nil()));
-        let r = bif_map_next_inner(path, m, atom("iterator")).unwrap();
+        let r = run(path, m, atom("iterator")).unwrap();
         let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple, got {:?}", r);
         };
@@ -422,5 +608,225 @@ mod tests {
         let path = Term::cons(int(1), int(2));
         let r = bif_map_next_inner(path, m, atom("iterator"));
         assert!(r.is_err(), "improper-list path must raise badarg");
+    }
+
+    #[test]
+    fn large_iterator_returns_bounded_chunks_and_visits_every_entry_once() {
+        let map = int_map(100);
+        let first = run(int(0), map.clone(), atom("iterator")).unwrap();
+        let (first_keys, first_tail) = tuple_chunk(&first);
+        assert_eq!(first_keys.len(), ASSOCIATIONS_PER_CHUNK);
+        let ReprView::Cons(path, tail_map) = first_tail.view() else {
+            panic!("an unfinished HAMT chunk must end in [Path | Map]")
+        };
+        assert_eq!(path.as_int(), Some(ASSOCIATIONS_PER_CHUNK as i64));
+        assert_eq!(*tail_map, map);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut current = first;
+        loop {
+            let (keys, tail) = tuple_chunk(&current);
+            for key in keys {
+                assert!(seen.insert(key.as_int().unwrap()), "duplicate iterator key");
+            }
+            match tail.view() {
+                ReprView::Atom(atom) if atom.atom().as_str() == "none" => break,
+                ReprView::Cons(path, tail_map) => {
+                    current = run(path.clone(), tail_map.clone(), atom("iterator")).unwrap();
+                }
+                _ => panic!("unexpected iterator tail {tail:?}"),
+            }
+        }
+        assert_eq!(seen.len(), 100);
+        assert!((0..100).all(|key| seen.contains(&key)));
+    }
+
+    #[test]
+    fn continued_hamt_paths_use_the_remaining_reduction_slice() {
+        let map = int_map(1_000);
+        // Publish the cache once so this test isolates visible-batch charging.
+        let _ = run(int(0), map.clone(), atom("iterator")).unwrap();
+        let _ = dreamvm_error::extra_reductions::take_extra_reductions();
+
+        let NativeOutcome::Return(first) =
+            bif_map_next_inner(int(0), map.clone(), atom("iterator")).unwrap()
+        else {
+            panic!("a warm snapshot returns immediately")
+        };
+        assert_eq!(
+            dreamvm_error::extra_reductions::take_extra_reductions(),
+            reductions_for(ASSOCIATIONS_PER_CHUNK)
+        );
+        let (first_keys, first_tail) = tuple_chunk(&first);
+        assert_eq!(first_keys.len(), ASSOCIATIONS_PER_CHUNK);
+        let ReprView::Cons(path, continued_map) = first_tail.view() else {
+            panic!("the first batch must retain a continuation")
+        };
+        assert_eq!(path.as_int(), Some(ASSOCIATIONS_PER_CHUNK as i64));
+
+        let NativeOutcome::Return(second) =
+            bif_map_next_inner(path.clone(), continued_map.clone(), atom("iterator")).unwrap()
+        else {
+            panic!("a warm continued snapshot returns immediately")
+        };
+        assert_eq!(
+            dreamvm_error::extra_reductions::take_extra_reductions(),
+            reductions_for(SNAPSHOT_ASSOCIATIONS_PER_SLICE)
+        );
+        let (second_keys, second_tail) = tuple_chunk(&second);
+        assert_eq!(second_keys.len(), SNAPSHOT_ASSOCIATIONS_PER_SLICE);
+        assert!(matches!(
+            second_tail.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "none"
+        ));
+
+        let NativeOutcome::Return(first_list) =
+            bif_map_next_inner(int(0), map, Term::nil()).unwrap()
+        else {
+            panic!("warm list mode returns immediately")
+        };
+        assert_eq!(
+            dreamvm_error::extra_reductions::take_extra_reductions(),
+            reductions_for(ASSOCIATIONS_PER_CHUNK)
+        );
+        let ReprView::Cons(list_path, rest) = first_list.view() else {
+            panic!("unfinished list mode begins with its path")
+        };
+        let ReprView::Cons(list_map, acc) = rest.view() else {
+            panic!("unfinished list mode retains [Path, Map | Acc]")
+        };
+        assert_eq!(
+            list_path.as_int(),
+            Some(SNAPSHOT_ASSOCIATIONS_PER_SLICE as i64)
+        );
+        let NativeOutcome::Return(completed_list) =
+            bif_map_next_inner(list_path.clone(), list_map.clone(), acc.clone()).unwrap()
+        else {
+            panic!("warm continued list mode returns immediately")
+        };
+        assert_eq!(
+            dreamvm_error::extra_reductions::take_extra_reductions(),
+            reductions_for(SNAPSHOT_ASSOCIATIONS_PER_SLICE)
+        );
+        assert_eq!(
+            crate::helpers::list_to_vec(&completed_list)
+                .expect("completed list-mode traversal is proper")
+                .len(),
+            1_000
+        );
+    }
+
+    #[test]
+    fn large_list_mode_uses_otp_continuation_shape_and_matches_iterator_order() {
+        let map = int_map(100);
+        let iterator = run(int(0), map.clone(), atom("iterator")).unwrap();
+        let mut expected = Vec::new();
+        let mut current = iterator;
+        loop {
+            let (keys, tail) = tuple_chunk(&current);
+            expected.extend(keys.into_iter().map(|key| key.as_int().unwrap()));
+            match tail.view() {
+                ReprView::Atom(atom) if atom.atom().as_str() == "none" => break,
+                ReprView::Cons(path, tail_map) => {
+                    current = run(path.clone(), tail_map.clone(), atom("iterator")).unwrap();
+                }
+                _ => panic!("unexpected iterator tail"),
+            }
+        }
+
+        let mut list_result = run(int(0), map.clone(), Term::nil()).unwrap();
+        loop {
+            let ReprView::Cons(path, rest) = list_result.view() else {
+                break;
+            };
+            let ReprView::Cons(continued_map, acc) = rest.view() else {
+                break;
+            };
+            if path.as_int().is_none() || !continued_map.is_map() {
+                break;
+            }
+            list_result = run(path.clone(), continued_map.clone(), acc.clone()).unwrap();
+        }
+
+        let pairs = crate::helpers::list_to_vec(&list_result).expect("completed pair list");
+        let actual: Vec<i64> = pairs
+            .iter()
+            .map(|pair| match pair.view() {
+                ReprView::Tuple(parts) if parts.len() == 2 => parts[0].as_int().unwrap(),
+                _ => panic!("expected key/value tuple"),
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn snapshot_construction_yields_after_a_bounded_slice() {
+        let map = int_map(SNAPSHOT_ASSOCIATIONS_PER_SLICE + 1);
+        let outcome = bif_map_next_inner(int(0), map, atom("iterator")).unwrap();
+        let NativeOutcome::Yielding(mut continuation) = outcome else {
+            panic!("a snapshot larger than one slice must yield")
+        };
+        match continuation.resume() {
+            YieldingBifStep::Complete { result, reductions } => {
+                let result = result.expect("valid map completes");
+                let (keys, _) = tuple_chunk(&result);
+                assert_eq!(keys.len(), ASSOCIATIONS_PER_CHUNK);
+                assert_eq!(
+                    reductions,
+                    reductions_for(1 + ASSOCIATIONS_PER_CHUNK),
+                    "the final slice charges only work completed in that slice"
+                );
+            }
+            YieldingBifStep::Yielded { .. } => panic!("one entry remained after the first slice"),
+        }
+    }
+
+    #[test]
+    fn persistent_mutation_starts_with_an_empty_iteration_cache() {
+        let map = int_map(64);
+        let _ = run(int(0), map.clone(), atom("iterator")).unwrap();
+        assert!(matches!(
+            map.hamt_iteration_snapshot(),
+            Some(HamtIterationSnapshot::Ready(_))
+        ));
+
+        let changed = map
+            .hamt_map_without(&int(63))
+            .expect("source is a retained HAMT");
+        assert!(matches!(
+            changed.hamt_iteration_snapshot(),
+            Some(HamtIterationSnapshot::Building(_))
+        ));
+        assert_eq!(
+            crate::helpers::map_repr_len(&map_repr(&changed).unwrap()),
+            63
+        );
+    }
+
+    #[test]
+    fn undefined_iteration_is_a_complete_permutation_across_hamt_sizes() {
+        for size in [33usize, 64, 967, 968, 969, 1_937] {
+            let map = int_map(size);
+            let mut current = run(int(0), map, atom("iterator")).unwrap();
+            let mut seen = std::collections::HashMap::new();
+            loop {
+                match current.view() {
+                    ReprView::Tuple(parts) if parts.len() == 3 => {
+                        let key = parts[0].as_int().expect("integer fixture key");
+                        let value = parts[1].as_int().expect("integer fixture value");
+                        assert_eq!(value, key * 10);
+                        assert!(seen.insert(key, value).is_none(), "duplicate key {key}");
+                        current = parts[2].clone();
+                    }
+                    ReprView::Cons(path, map) => {
+                        current = run(path.clone(), map.clone(), atom("iterator")).unwrap();
+                    }
+                    ReprView::Atom(atom) if atom.atom().as_str() == "none" => break,
+                    _ => panic!("unexpected iterator shape at size {size}"),
+                }
+            }
+            assert_eq!(seen.len(), size);
+            assert!((0..size as i64).all(|key| seen.get(&key) == Some(&(key * 10))));
+        }
     }
 }

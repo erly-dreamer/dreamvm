@@ -2,11 +2,11 @@
 
 use std::sync::OnceLock;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
-use crate::helpers::{as_map, badarg, badmap};
+use crate::helpers::{as_map, badarg, badmap, map_repr};
 
 // ---------------------------------------------------------------------------
 // maps:keys/1
@@ -51,13 +51,13 @@ pub fn maps_values(map: Term) -> Result<Term, Exception> {
 /// `maps:iterator/1`: create an iterator over `Map`.
 ///
 /// Equivalent to `maps:iterator(Map, undefined)`. Returns `[0 | Map]`, the
-/// canonical undefined-order iterator form. DREAM stores small maps in sorted
-/// key order, so undefined-order and ordered traversal visit the same sequence.
+/// canonical undefined-order iterator form. Small maps visit stored key order;
+/// large maps visit the persistent HAMT's unspecified representation order.
 ///
 /// Raises `error:{badmap, Map}` when `Map` is not a map.
 #[dreamvm_bif_macro::bif(module = "maps", name = "iterator", arity = 1, cost = 2)]
 pub fn maps_iterator_1(map: Term) -> Result<Term, Exception> {
-    let _ = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
+    let _ = map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
     // [0 | Map] -- improper list. Zero is the integer path for erts_internal:map_next.
     Ok(make_iterator(Term::int(0), map))
 }
@@ -93,7 +93,7 @@ pub fn maps_iterator_1(map: Term) -> Result<Term, Exception> {
 pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
     // Non-map raises badarg rather than badmap: every OTP iterator/2 clause guards
     // on is_map(M), so a non-map falls to the final badarg clause.
-    let pairs = as_map(&map).ok_or_else(badarg)?;
+    let _ = map_repr(&map).ok_or_else(badarg)?;
 
     match order.view() {
         // undefined: any order -- integer path.
@@ -105,6 +105,7 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
         // Build the cons chain directly off the slice by reverse iteration
         // (no intermediate Vec), matching `keys/1`.
         ReprView::Atom(a) if a.atom().as_str() == "ordered" => {
+            let pairs = as_map(&map).expect("map representation was validated");
             let mut key_list = Term::nil();
             for (k, _) in pairs.iter().rev() {
                 key_list = Term::cons(k.clone(), key_list);
@@ -116,6 +117,7 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
         // (no intermediate Vec). Forward iteration + prepend yields the same
         // descending order the collect-reverse-then-vec_to_list shape did.
         ReprView::Atom(a) if a.atom().as_str() == "reversed" => {
+            let pairs = as_map(&map).expect("map representation was validated");
             let mut key_list = Term::nil();
             for (k, _) in pairs.iter() {
                 key_list = Term::cons(k.clone(), key_list);
@@ -144,23 +146,29 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
 /// - `none`: an exhausted iterator, returning `none`.
 ///
 /// Raises `error:badarg` for any other argument.
-#[dreamvm_bif_macro::bif(module = "maps", name = "next", arity = 1, cost = 2)]
-pub fn maps_next(iter: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "maps",
+    name = "next",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn maps_next(iter: Term) -> Result<NativeOutcome, Exception> {
     match iter.view() {
         // Already-decoded triple: return as-is.
-        ReprView::Tuple(parts) if parts.len() == 3 => Ok(iter.clone()),
+        ReprView::Tuple(parts) if parts.len() == 3 => Ok(NativeOutcome::Return(iter.clone())),
         // Improper list [Path | Map] -- dispatch to map_next logic.
         ReprView::Cons(cell_h, cell_t) => {
             let path = cell_h.clone();
             let tail = cell_t;
             // Validate that the tail is a map.
-            let _ = as_map(tail).ok_or_else(Exception::badarg_no_interner)?;
+            let _ = map_repr(tail).ok_or_else(Exception::badarg_no_interner)?;
             let iterator_mode_term = iterator_atom();
             // Reuse erts_internal::map_next logic: build the iterator chain.
             crate::erts_internal::bif_map_next_inner(path, tail.clone(), iterator_mode_term)
         }
         // Exhausted.
-        ReprView::Atom(a) if a.atom().as_str() == "none" => Ok(none_atom()),
+        ReprView::Atom(a) if a.atom().as_str() == "none" => Ok(NativeOutcome::Return(none_atom())),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -200,6 +208,7 @@ fn iterator_atom() -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_error::YieldingBifStep;
 
     fn int(n: i64) -> Term {
         Term::int(n)
@@ -217,6 +226,26 @@ mod tests {
         map_of(pairs.into_iter().map(|(k, v)| (int(k), int(v))).collect())
     }
 
+    fn complete(mut outcome: NativeOutcome) -> Result<Term, Exception> {
+        loop {
+            match outcome {
+                NativeOutcome::Return(term) => return Ok(term),
+                NativeOutcome::Except(exception) => return Err(exception),
+                NativeOutcome::Yielding(mut continuation) => match continuation.resume() {
+                    YieldingBifStep::Yielded { .. } => {
+                        outcome = NativeOutcome::Yielding(continuation);
+                    }
+                    YieldingBifStep::Complete { result, .. } => return result,
+                },
+                _ => panic!("maps:next/1 never performs I/O or applies a fun"),
+            }
+        }
+    }
+
+    fn next(iter: Term) -> Result<Term, Exception> {
+        complete(maps_next_inner(iter)?)
+    }
+
     // -----------------------------------------------------------------------
     // iterator/1
     // -----------------------------------------------------------------------
@@ -231,6 +260,32 @@ mod tests {
         };
         assert_eq!(*cell_h, int(0), "path must be 0");
         assert_eq!(*cell_t, m, "tail must be the map");
+    }
+
+    #[test]
+    fn iterator_1_validates_large_map_without_materialising_iteration_snapshot() {
+        let map = map_from_int_pairs((0..100).map(|index| (index, index * 10)).collect());
+        let iterator = maps_iterator_1_inner(map).unwrap();
+        let ReprView::Cons(_, retained_map) = iterator.view() else {
+            panic!("iterator/1 returns [0 | Map]")
+        };
+        assert!(matches!(
+            retained_map.hamt_iteration_snapshot(),
+            Some(dreamvm_term::HamtIterationSnapshot::Building(_))
+        ));
+    }
+
+    #[test]
+    fn iterator_2_undefined_validates_large_map_without_sorting_or_snapshotting() {
+        let map = map_from_int_pairs((0..100).map(|index| (index, index * 10)).collect());
+        let iterator = maps_iterator_2_inner(map, atom("undefined")).unwrap();
+        let ReprView::Cons(_, retained_map) = iterator.view() else {
+            panic!("iterator/2 undefined returns [0 | Map]")
+        };
+        assert!(matches!(
+            retained_map.hamt_iteration_snapshot(),
+            Some(dreamvm_term::HamtIterationSnapshot::Building(_))
+        ));
     }
 
     #[test]
@@ -318,14 +373,14 @@ mod tests {
 
     #[test]
     fn next_on_none_returns_none() {
-        let r = maps_next_inner(atom("none")).unwrap();
+        let r = next(atom("none")).unwrap();
         assert!(matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "none"));
     }
 
     #[test]
     fn next_on_already_decoded_triple_returns_it() {
         let triple = Term::tuple(vec![int(1), int(2), atom("none")]);
-        let r = maps_next_inner(triple.clone()).unwrap();
+        let r = next(triple.clone()).unwrap();
         assert_eq!(r, triple);
     }
 
@@ -333,7 +388,7 @@ mod tests {
     fn next_on_integer_path_iterator_returns_first_entry() {
         let m = map_from_int_pairs(vec![(1, 10), (2, 20)]);
         let iter = maps_iterator_1_inner(m).unwrap();
-        let r = maps_next_inner(iter).unwrap();
+        let r = next(iter).unwrap();
         // Should be {1, 10, {2, 20, none}}.
         let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple, got {:?}", r);
@@ -346,7 +401,7 @@ mod tests {
     fn next_on_reversed_iterator_visits_largest_key_first() {
         let m = map_from_int_pairs(vec![(1, 10), (2, 20), (3, 30)]);
         let iter = maps_iterator_2_inner(m, atom("reversed")).unwrap();
-        let r = maps_next_inner(iter).unwrap();
+        let r = next(iter).unwrap();
         let ReprView::Tuple(parts) = r.view() else {
             panic!("expected 3-tuple");
         };
@@ -366,7 +421,7 @@ mod tests {
         let mut iter = maps_iterator_1_inner(m).unwrap();
         let mut keys = vec![];
         loop {
-            let stepped = maps_next_inner(iter).unwrap();
+            let stepped = next(iter).unwrap();
             match stepped.view() {
                 ReprView::Atom(a) if a.atom().as_str() == "none" => break,
                 ReprView::Tuple(parts) => {

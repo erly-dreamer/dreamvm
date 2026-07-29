@@ -222,7 +222,7 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
         Boxed::HamtMap(map) =>
         {
             #[cfg(debug_assertions)]
-            for (k, v) in map.iter() {
+            for (k, v) in map.map.iter() {
                 debug_assert!(
                     !word_is_arena_cons(slot_word(k)) && !word_is_arena_cons(slot_word(v)),
                     "C1.5 invariant: a HamtMap interior must be off-heap Box-RAII cons, \

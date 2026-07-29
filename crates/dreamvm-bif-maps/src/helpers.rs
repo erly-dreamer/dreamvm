@@ -6,8 +6,9 @@
 //! ## Two-representation maps
 //!
 //! Small maps (<=32 entries) are `Repr::Map(SortedMap)`; large maps
-//! (>32 entries) are `Repr::HamtMap(Box::new(imbl::HashMap))`. Two helpers give
-//! callers access to map internals:
+//! (>32 entries) are `Repr::HamtMap`, whose shared storage owns an
+//! `imbl::HashMap` and an iteration-snapshot cache. Two helpers give callers
+//! access to the map itself:
 //!
 //! ### `map_repr(t)` -- zero-cost dispatch helper (preferred for read-only BIFs)
 //!
@@ -27,8 +28,10 @@
 //! Returns `Cow::Borrowed` for small maps (zero cost) and `Cow::Owned` with a
 //! freshly-collected, sorted Vec for large maps (O(n log n) allocation).
 //! Use this only when the caller genuinely needs sorted pairs: `to_list/1`,
-//! `keys/1`, `values/1`, `without/2`, `with/2`, iterator BIFs, and multi-pair
-//! mutation helpers. `merge/2` preserves the HAMT representation directly.
+//! `keys/1`, `values/1`, `without/2`, `with/2`, and multi-pair mutation
+//! helpers. Undefined-order iterator BIFs use the map's lazy representation-
+//! order snapshot instead; `merge/2` preserves the HAMT representation
+//! directly.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -109,10 +112,11 @@ pub fn map_repr_len(repr: &MapRepr<'_>) -> usize {
 /// For `Repr::HamtMap`: collects, sorts, and returns `Cow::Owned` -- O(n log n).
 ///
 /// **When to use this**: bulk callers that need sorted iteration order
-/// (`to_list/1`, `keys/1`, `values/1`, `without/2`, `with/2`, iterator BIFs,
-/// mutation helpers). For single-key lookups, use [`map_repr`] instead to
-/// avoid the O(n log n) sort on large maps. `merge/2` uses persistent HAMT
-/// updates and does not pass through this helper.
+/// (`to_list/1`, `keys/1`, `values/1`, `without/2`, `with/2`, mutation
+/// helpers). For single-key lookups, use [`map_repr`] instead to avoid the
+/// O(n log n) sort on large maps. Undefined-order iterator BIFs use the map's
+/// lazy representation-order snapshot. `merge/2` uses persistent HAMT updates
+/// and does not pass through this helper.
 ///
 /// A large map is returned in current BEAM term order. A flat map preserves
 /// its stored enumeration order, which can be lifecycle-stale after an

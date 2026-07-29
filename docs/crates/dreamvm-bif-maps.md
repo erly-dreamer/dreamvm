@@ -30,6 +30,18 @@ needs key order. `merge/2` avoids that path for large inputs by applying one
 map's entries to a structurally shared HAMT, with the right map winning on
 duplicate keys.
 
+Undefined-order large-map iteration lazily builds one immutable snapshot of
+the HAMT's representation order. Construction runs in bounded continuation
+slices. Matching OTP's allocation guard, the initial `map_next/3` call exposes
+at most 32 associations; continued integer paths use the remaining reduction
+slice, up to 968 associations at four reductions each. Unchanged clones share
+the snapshot; any persistent insertion, update, or removal creates a fresh map
+storage object with an empty cache. The snapshot retains one additional cloned
+key/value handle per entry after the first traversal. Those handles are
+recursively detached by the HAMT construction invariant, remain stable across
+process collection, and do not participate in map equality, ordering, or
+hashing.
+
 ## Responsibilities
 
 `BIF_REGISTRY` contains the pure native operations:
@@ -80,6 +92,13 @@ Behavior must match the `maps` module from the OTP version pinned in
 - an ordered iterator exposes `[Keys | Map]`, while undefined order exposes
   `[0 | Map]`. These terms are observable from BEAM code and are not an
   internal encoding detail.
+- unfinished iterator batches end in `[Path | Map]`; unfinished list-mode
+  batches use `[Path, Map | Acc]`. Small maps finish in one bounded batch.
+  Large-map paths are non-negative integer snapshot offsets. They must be
+  treated as opaque and round-tripped to `map_next/3`; their numeric values do
+  not reproduce ERTS' private trie-nibble encoding.
+- undefined order is genuinely unspecified for HAMTs. Callers needing stable
+  BEAM term order use `iterator(Map, ordered)`.
 
 Do not infer an exception reason or guard order from a neighboring function.
 Check the pinned `maps.erl` or `erl_map.c` implementation and add a
@@ -107,9 +126,11 @@ The verification layers answer different questions:
   loaded closures;
 - `dreamvm/tests/ho_bif_preempt.rs` proves callbacks can park, resume, raise,
   and interleave with sibling processes;
-- the `map_large_iteration` fixture covers ordered traversal through the HAMT
-  representation, and `map_enum_tuplekey` covers tuple keys through the
-  `maps.beam` iteration paths.
+- the 1,200-entry `map_large_iteration` real-BEAM fixture differentially
+  covers complete undefined-order traversal, exact ordered traversal,
+  list-mode continuation shape, and immutable-map iterator state through the
+  HAMT representation; `map_enum_tuplekey` covers tuple keys through the
+  `maps.beam` paths.
 
 Run the crate tests for local work and the relevant full-VM test when callback
 or iterator behavior changes. Use `just gate` before committing.
@@ -126,6 +147,14 @@ from sorted pairs without an intermediate key/value vector. Iterator protocol
 tuples use the fixed-arity term constructors. Trapping OTP operations charge
 work in proportion to the entries they visit; higher-order operations retain
 explicit continuation progress between callback invocations.
+
+The lazy HAMT snapshot replaces the former eager sort plus complete nested
+tuple chain. Its retained O(N) chunked handle storage is a deliberate
+time/memory tradeoff: the first traversal builds and publishes it in bounded
+slices, subsequent traversals avoid recollection and sorting, and each visible
+batch allocates only its own tuples or list cells. The `maps_iter` Criterion
+benchmark includes cold-snapshot, reused-snapshot, and eliminated
+eager-reference full traversals.
 
 Keep performance claims tied to the existing map benchmarks and full-VM churn
 tests. Representation changes need coverage on both sides of the 32-entry

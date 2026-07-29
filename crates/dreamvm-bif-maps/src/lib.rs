@@ -30,6 +30,14 @@
 //! crate follows the same split, so point reads stay O(log n) without sorting
 //! the whole map.
 //!
+//! Undefined-order iteration does not promise sorted keys. Small maps naturally
+//! visit their stored key order; large maps visit an unspecified HAMT order,
+//! just as OTP permits. Use `maps:iterator(Map, ordered)` when order is part of
+//! the result. Large undefined-order traversals return bounded batches and may
+//! yield while DREAM lazily prepares a reusable representation-order snapshot,
+//! so one `maps:next/1` call cannot allocate a chain proportional to the whole
+//! map.
+//!
 //! ## Which BIFs this crate implements
 //!
 //! The pure table ([`BIF_REGISTRY`]) covers construction and sizing (`new/0`,

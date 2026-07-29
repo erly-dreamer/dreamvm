@@ -47,7 +47,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, BigUint as NumBigUint};
@@ -66,6 +66,172 @@ use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ReprView};
 /// Maps with more entries use `Repr::HamtMap`. Matches OTP's `MAP_SMALL_MAP_LIMIT`
 /// (`erts/emulator/beam/erl_map.h`, line 96: `#define MAP_SMALL_MAP_LIMIT (32)`).
 const MAP_SMALL_MAP_LIMIT: usize = 32;
+
+/// Shared storage for a large map and its lazily-built iteration snapshot.
+///
+/// HAMT entries are recursively detached at construction, so both the
+/// persistent root and snapshots cloned from it are stable across process
+/// collection and destination-aware copying. The snapshot is deliberately not
+/// part of map identity: equality, ordering, and hashing inspect only `map`
+/// through `ReprView`. When an [`crate::OffHeapTerm`] shares this storage
+/// across threads, `OnceLock` is the sole mutation point: racing builders
+/// publish one complete immutable snapshot and every loser reuses the winner.
+#[derive(Debug)]
+pub(crate) struct HamtMapStorage {
+    pub(crate) map: imbl::HashMap<Term, Term>,
+    iteration: OnceLock<Arc<HamtIterationSnapshotData>>,
+}
+
+impl HamtMapStorage {
+    // `Term` is structurally !Send to prevent process-local words crossing a
+    // thread boundary directly. Large-map entries are recursively detached
+    // before this constructor, so the shared storage follows the same
+    // intentional atomic-owner discipline as `tagged::boxed_alloc`'s detached
+    // `Arc<Boxed>` path. `OffHeapTerm`, not this private Arc, remains the typed
+    // cross-thread boundary.
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn new(map: imbl::HashMap<Term, Term>) -> Arc<Self> {
+        Arc::new(Self {
+            map,
+            iteration: OnceLock::new(),
+        })
+    }
+}
+
+/// State of the lazy, representation-order snapshot used by large-map
+/// iterators.
+///
+/// This is a VM-internal scheduling seam. The snapshot retains one cloned
+/// key/value handle per entry after the first traversal. Those handles are
+/// safe to share because every HAMT entry is recursively detached before the
+/// HAMT can be constructed.
+#[doc(hidden)]
+pub enum HamtIterationSnapshot {
+    /// Another traversal already published the immutable snapshot.
+    Ready(Arc<HamtIterationSnapshotData>),
+    /// The snapshot must be assembled in bounded scheduler slices.
+    Building(HamtIterationSnapshotBuilder),
+}
+
+/// Incremental builder for a large-map iteration snapshot.
+///
+/// Callers choose a finite `limit` for each [`advance`](Self::advance) call.
+/// The iterator can retain `Term`s without reporting GC roots because its
+/// source is exclusively the HAMT's recursively detached interior.
+#[doc(hidden)]
+pub struct HamtIterationSnapshotBuilder {
+    storage: Arc<HamtMapStorage>,
+    entries: Box<dyn Iterator<Item = (Term, Term)>>,
+    chunks: imbl::Vector<Arc<[(Term, Term)]>>,
+    chunk_size: Option<usize>,
+    total: usize,
+    remaining: usize,
+}
+
+/// Immutable chunked view of a large map's representation-order associations.
+///
+/// Chunked storage keeps both construction and publication bounded: completing
+/// a very large snapshot never copies all associations into one final
+/// contiguous allocation.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct HamtIterationSnapshotData {
+    chunks: imbl::Vector<Arc<[(Term, Term)]>>,
+    chunk_size: usize,
+    len: usize,
+}
+
+impl HamtIterationSnapshotData {
+    /// Number of associations in this snapshot.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the snapshot contains no associations.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Borrow one association by its opaque linear continuation index.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&(Term, Term)> {
+        if index >= self.len {
+            return None;
+        }
+        self.chunks
+            .get(index / self.chunk_size)
+            .and_then(|chunk| chunk.get(index % self.chunk_size))
+    }
+
+    /// Iterate over every association in representation order.
+    pub fn iter(&self) -> impl Iterator<Item = &(Term, Term)> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+}
+
+impl HamtIterationSnapshotBuilder {
+    /// Copy at most `limit` detached associations into the snapshot.
+    ///
+    /// Returns the published snapshot when construction completes. Publication
+    /// is once-only and race-safe: if another builder won the race, its
+    /// snapshot is returned. A builder's caller must use the same positive
+    /// `limit` for every slice; that value becomes the immutable chunk width.
+    #[must_use]
+    pub fn advance(&mut self, limit: usize) -> Option<Arc<HamtIterationSnapshotData>> {
+        assert!(limit > 0, "a snapshot slice must make progress");
+        // A competing traversal may have published while this continuation
+        // was parked. Reuse its result immediately instead of completing a
+        // redundant candidate snapshot.
+        if let Some(snapshot) = self.storage.iteration.get() {
+            return Some(snapshot.clone());
+        }
+        match self.chunk_size {
+            Some(chunk_size) => assert_eq!(
+                chunk_size, limit,
+                "one snapshot builder must use a stable slice bound"
+            ),
+            None => self.chunk_size = Some(limit),
+        }
+        let count = self.remaining.min(limit);
+        let mut chunk = Vec::with_capacity(count);
+        chunk.extend(self.entries.by_ref().take(count));
+        self.chunks.push_back(Arc::from(chunk.into_boxed_slice()));
+        self.remaining -= count;
+        if self.remaining != 0 {
+            return None;
+        }
+
+        debug_assert!(self.entries.next().is_none());
+        // Snapshot handles come exclusively from the recursively detached
+        // HAMT above. As with `HamtMapStorage::new`, the Arc is deliberately
+        // atomic because detached boxed graphs may cross through OffHeapTerm;
+        // raw `Term` remains !Send at the public type boundary.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let snapshot = Arc::new(HamtIterationSnapshotData {
+            chunks: std::mem::take(&mut self.chunks),
+            chunk_size: self
+                .chunk_size
+                .expect("advance establishes a positive chunk size"),
+            len: self.total,
+        });
+        let _ = self.storage.iteration.set(snapshot);
+        Some(
+            self.storage
+                .iteration
+                .get()
+                .expect("this builder or a racing builder published the snapshot")
+                .clone(),
+        )
+    }
+
+    /// Number of associations not yet copied into the candidate snapshot.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+}
 
 /// Convert an unsigned bignum magnitude with OTP's target-word-sized limb algorithm.
 ///
@@ -1211,7 +1377,9 @@ impl Term {
     pub fn map_from_pairs(pairs: Vec<(Term, Term)>) -> Term {
         let sm = SortedMap::new(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(sm.into_vec())))
+            Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(hamt_from_sorted_pairs(
+                sm.into_vec(),
+            ))))
         } else {
             Term::from_boxed(Boxed::Map(sm))
         }
@@ -1240,7 +1408,9 @@ impl Term {
     pub fn map_from_sorted_unchecked(pairs: Vec<(Term, Term)>) -> Term {
         let sm = SortedMap::from_sorted_unchecked(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(sm.into_vec())))
+            Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(hamt_from_sorted_pairs(
+                sm.into_vec(),
+            ))))
         } else {
             Term::from_boxed(Boxed::Map(sm))
         }
@@ -1254,7 +1424,9 @@ impl Term {
     #[inline]
     pub fn map_from_sorted_map(sm: SortedMap) -> Term {
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(sm.into_vec())))
+            Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(hamt_from_sorted_pairs(
+                sm.into_vec(),
+            ))))
         } else {
             Term::from_boxed(Boxed::Map(sm))
         }
@@ -1275,7 +1447,9 @@ impl Term {
             "a preserved map order must not contain duplicate keys"
         );
         if pairs.len() > MAP_SMALL_MAP_LIMIT {
-            Term::from_boxed(Boxed::HamtMap(hamt_from_sorted_pairs(pairs)))
+            Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(hamt_from_sorted_pairs(
+                pairs,
+            ))))
         } else {
             Term::from_boxed(Boxed::Map(SortedMap::from_preserved_order(pairs)))
         }
@@ -1288,7 +1462,7 @@ impl Term {
     /// caller is explicitly choosing to preserve the HAMT representation.
     #[inline]
     pub fn hamt_map(hamt: imbl::HashMap<Term, Term>) -> Term {
-        Term::from_boxed(Boxed::HamtMap(hamt_off_heap(hamt)))
+        Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(hamt_off_heap(hamt))))
     }
 
     /// Apply persistent updates to an existing large map without re-copying
@@ -1312,7 +1486,9 @@ impl Term {
         for (key, value) in updates {
             result.insert(key.into_term(), value.into_term());
         }
-        Some(Term::from_boxed(Boxed::HamtMap(result)))
+        Some(Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(
+            result,
+        ))))
     }
 
     /// Apply every entry from another large map as persistent updates.
@@ -1335,7 +1511,9 @@ impl Term {
         for (key, value) in updates {
             result.insert(key.clone(), value.clone());
         }
-        Some(Term::from_boxed(Boxed::HamtMap(result)))
+        Some(Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(
+            result,
+        ))))
     }
 
     /// Remove a key from an existing large map while preserving its detached
@@ -1345,7 +1523,36 @@ impl Term {
         let ReprView::HamtMap(source) = self.view() else {
             return None;
         };
-        Some(Term::from_boxed(Boxed::HamtMap(source.without(key))))
+        Some(Term::from_boxed(Boxed::HamtMap(HamtMapStorage::new(
+            source.without(key),
+        ))))
+    }
+
+    /// Borrow or begin building the immutable representation-order snapshot
+    /// used by large-map iteration.
+    ///
+    /// Returns `None` for a non-HAMT term. Every builder starts exclusively
+    /// from the HAMT's detached interior; callers cannot publish arbitrary
+    /// process-owned terms into the cache.
+    #[doc(hidden)]
+    pub fn hamt_iteration_snapshot(&self) -> Option<HamtIterationSnapshot> {
+        let storage = tagged::hamt_storage(self)?;
+        if let Some(snapshot) = storage.iteration.get() {
+            return Some(HamtIterationSnapshot::Ready(snapshot.clone()));
+        }
+
+        let map = storage.map.clone();
+        let remaining = map.len();
+        Some(HamtIterationSnapshot::Building(
+            HamtIterationSnapshotBuilder {
+                storage: storage.clone(),
+                entries: Box::new(map.into_iter()),
+                chunks: imbl::Vector::new(),
+                chunk_size: None,
+                total: remaining,
+                remaining,
+            },
+        ))
     }
 
     /// Construct a binary `Term` from owned bytes.
@@ -5415,6 +5622,112 @@ mod deep_comparison_tests {
         let mut state = DefaultHasher::new();
         term.hash(&mut state);
         state.finish()
+    }
+
+    #[test]
+    fn hamt_iteration_cache_is_invisible_to_value_identity() {
+        let pairs: Vec<_> = (0..64)
+            .map(|key| (Term::int(key), Term::int(key * 10)))
+            .collect();
+        let cached = Term::map_from_pairs(pairs.clone());
+        let untouched = Term::map_from_pairs(pairs);
+        let hash_before = hash_of(&cached);
+
+        let HamtIterationSnapshot::Building(mut builder) = cached
+            .hamt_iteration_snapshot()
+            .expect("64 entries use HAMT storage")
+        else {
+            panic!("fresh HAMT cache must be empty")
+        };
+        let HamtIterationSnapshot::Building(mut racing_builder) = cached
+            .hamt_iteration_snapshot()
+            .expect("a second traversal may begin before publication")
+        else {
+            panic!("neither traversal has published yet")
+        };
+        let snapshot = loop {
+            if let Some(snapshot) = builder.advance(7) {
+                break snapshot;
+            }
+        };
+        assert_eq!(snapshot.len(), 64);
+        let raced_snapshot = racing_builder
+            .advance(7)
+            .expect("a parked competing builder reuses the published snapshot");
+        assert!(Arc::ptr_eq(&snapshot, &raced_snapshot));
+
+        assert_eq!(cached, untouched);
+        assert_eq!(cached.cmp(&untouched), Ordering::Equal);
+        assert_eq!(hash_of(&cached), hash_before);
+        assert_eq!(hash_of(&cached), hash_of(&untouched));
+
+        let clone = cached.clone();
+        let HamtIterationSnapshot::Ready(clone_snapshot) = clone
+            .hamt_iteration_snapshot()
+            .expect("unchanged clone retains HAMT storage")
+        else {
+            panic!("unchanged clone must share the published cache")
+        };
+        assert!(Arc::ptr_eq(&snapshot, &clone_snapshot));
+    }
+
+    #[test]
+    fn off_heap_hamt_snapshot_race_publishes_one_identity_neutral_cache() {
+        const THREADS: usize = 8;
+        const ENTRIES: usize = 1_937;
+
+        let pairs: Vec<_> = (0..ENTRIES as i64)
+            .map(|key| (Term::int(key), Term::int(key * 10)))
+            .collect();
+        let shared = Arc::new(crate::OffHeapTerm::detach(&Term::map_from_pairs(
+            pairs.clone(),
+        )));
+        let expected = Arc::new(crate::OffHeapTerm::detach(&Term::map_from_pairs(pairs)));
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let expected_hash = hash_of(expected.as_term());
+
+        let mut workers = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let shared = Arc::clone(&shared);
+            let expected = Arc::clone(&expected);
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                assert_eq!(shared.as_term(), expected.as_term());
+                assert_eq!(hash_of(shared.as_term()), expected_hash);
+                barrier.wait();
+
+                let snapshot = match shared
+                    .hamt_iteration_snapshot()
+                    .expect("off-heap large map has HAMT storage")
+                {
+                    HamtIterationSnapshot::Ready(snapshot) => snapshot,
+                    HamtIterationSnapshot::Building(mut builder) => loop {
+                        if let Some(snapshot) = builder.advance(17) {
+                            break snapshot;
+                        }
+                    },
+                };
+
+                assert_eq!(snapshot.len(), ENTRIES);
+                assert_eq!(snapshot.iter().count(), ENTRIES);
+                assert_eq!(shared.as_term(), expected.as_term());
+                assert_eq!(hash_of(shared.as_term()), expected_hash);
+                (Arc::as_ptr(&snapshot) as usize, snapshot.len())
+            }));
+        }
+
+        let published: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("snapshot worker must not panic"))
+            .collect();
+        assert!(
+            published
+                .iter()
+                .all(|&(identity, len)| identity == published[0].0 && len == ENTRIES),
+            "all racing builders must reuse the same complete published snapshot"
+        );
+        assert_eq!(shared.as_term(), expected.as_term());
+        assert_eq!(hash_of(shared.as_term()), expected_hash);
     }
 
     #[derive(Default)]

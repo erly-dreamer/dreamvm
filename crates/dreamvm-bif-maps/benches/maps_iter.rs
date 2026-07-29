@@ -8,11 +8,9 @@
 //! `maps:from_list/1` builder across realistic sizes (10/100/1000).
 //!
 //! Sizes span BOTH map representations: 10 is a flatmap (<=32 entries,
-//! `Repr::Map(SortedMap)`), 100 and 1000 are HAMTs (>32 entries,
-//! `Repr::HamtMap`). The HAMT rows also pay the `as_map` collect+sort,
-//! which is invariant across A/B (the lever does not change the sort
-//! policy) and drops out of the delta; the per-entry cons-build cost is
-//! the signal.
+//! `Repr::Map(SortedMap)`), while 100 and 1000 are HAMTs. The full-traversal
+//! group compares a cold snapshot, a reused snapshot, and the eliminated eager
+//! collect+sort+whole-chain reference implementation.
 //!
 //! All measurements go through `BifTable::dispatch` -- the production
 //! call path -- so the shim's per-call args clone is folded in. That
@@ -25,10 +23,10 @@
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_bif_maps::BifTable;
-use dreamvm_error::NativeOutcome;
-use dreamvm_term::Term;
+use dreamvm_error::{NativeOutcome, YieldingBifStep};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 /// Build a map of `n` entries `{i => i*10}` keyed by small ints.
@@ -67,14 +65,41 @@ fn iterator_atom() -> Term {
 /// Dispatch a `maps:` / `erts_internal:` BIF and panic on anything but a
 /// normal return. The iteration BIFs never trap and never raise on these
 /// well-formed inputs.
-fn dispatch(bif: &BifTable, module: &str, name: &str, arity: u32, args: &[Term]) -> Term {
+fn dispatch_outcome(
+    bif: &BifTable,
+    module: &str,
+    name: &str,
+    arity: u32,
+    args: &[Term],
+) -> NativeOutcome {
     let r = bif
         .lookup(module, name, arity)
         .unwrap_or_else(|| panic!("{module}:{name}/{arity} missing from BifTable"));
     match bif.dispatch(r, args) {
-        Ok(NativeOutcome::Return(t)) => t,
+        Ok(outcome) => outcome,
         other => panic!("{module}:{name}/{arity} unexpected outcome {other:?}"),
     }
+}
+
+fn complete_outcome(mut outcome: NativeOutcome) -> Term {
+    loop {
+        match outcome {
+            NativeOutcome::Return(term) => return term,
+            NativeOutcome::Yielding(mut continuation) => match continuation.resume() {
+                YieldingBifStep::Yielded { .. } => {
+                    outcome = NativeOutcome::Yielding(continuation);
+                }
+                YieldingBifStep::Complete { result, .. } => {
+                    return result.expect("benchmark input is a valid map");
+                }
+            },
+            other => panic!("map traversal unexpectedly returned {other:?}"),
+        }
+    }
+}
+
+fn dispatch(bif: &BifTable, module: &str, name: &str, arity: u32, args: &[Term]) -> Term {
+    complete_outcome(dispatch_outcome(bif, module, name, arity, args))
 }
 
 const SIZES: &[usize] = &[10, 100, 1000];
@@ -118,29 +143,77 @@ fn bench_to_list(c: &mut Criterion) {
     group.finish();
 }
 
-/// `erts_internal:map_next/3` iterator-mode over the whole map: emits the
-/// nested `{K, V, Next}` chain in one call (DREAM's flatmap/HAMT both
-/// emit the whole slice at once). This is the primitive `maps:fold/3`,
-/// `map/2`, `filter/2`, `filtermap/2`, and `foreach/2` lower to via
-/// `maps.beam`'s user-module body. The per-entry tuple + cons-build
-/// allocation is the lever target.
-fn bench_map_next_iterator(c: &mut Criterion) {
-    let bif = BifTable::new();
-    let mut group = c.benchmark_group("erts_internal_map_next_3_iterator");
-    let mode = iterator_atom();
-    for &n in SIZES {
-        let map = int_map(n);
-        let args = vec![Term::int(0), map.clone(), mode.clone()];
-        group.bench_function(format!("n{n}"), |b| {
-            b.iter(|| {
-                black_box(dispatch(
-                    &bif,
+fn traverse_map_next(bif: &BifTable, map: Term) -> usize {
+    let mut current = dispatch(
+        bif,
+        "erts_internal",
+        "map_next",
+        3,
+        &[Term::int(0), map, iterator_atom()],
+    );
+    let mut count = 0;
+    loop {
+        match current.view() {
+            ReprView::Tuple(parts) if parts.len() == 3 => {
+                count += 1;
+                current = parts[2].clone();
+            }
+            ReprView::Cons(path, map) => {
+                current = dispatch(
+                    bif,
                     "erts_internal",
                     "map_next",
                     3,
-                    black_box(&args),
-                ))
-            });
+                    &[path.clone(), map.clone(), iterator_atom()],
+                );
+            }
+            ReprView::Atom(atom) if atom.atom().as_str() == "none" => return count,
+            _ => panic!("unexpected map iterator shape"),
+        }
+    }
+}
+
+fn eager_sorted_chain(map: &Term) -> Term {
+    let mut pairs: Vec<(Term, Term)> = match map.view() {
+        ReprView::Map(map) => map.as_slice().to_vec(),
+        ReprView::HamtMap(map) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        _ => panic!("benchmark map"),
+    };
+    pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut result = Term::atom(Atom::from_utf8(b"none").expect("valid atom"));
+    for (key, value) in pairs.into_iter().rev() {
+        result = Term::tuple3(key, value, result);
+    }
+    result
+}
+
+/// Full `erts_internal:map_next/3` iterator traversal. Cold rows include lazy
+/// snapshot construction, warm rows reuse it, and the eager-reference row
+/// retains the former collect+sort+whole-chain behavior for comparison.
+fn bench_map_next_iterator(c: &mut Criterion) {
+    let bif = BifTable::new();
+    let mut group = c.benchmark_group("erts_internal_map_next_3_full_traversal");
+    for &n in SIZES {
+        group.bench_function(format!("cold_snapshot_n{n}"), |b| {
+            b.iter_batched(
+                || int_map(n),
+                |map| black_box(traverse_map_next(&bif, map)),
+                BatchSize::SmallInput,
+            );
+        });
+
+        let warm_map = int_map(n);
+        assert_eq!(traverse_map_next(&bif, warm_map.clone()), n);
+        group.bench_function(format!("warm_snapshot_n{n}"), |b| {
+            b.iter(|| black_box(traverse_map_next(&bif, warm_map.clone())));
+        });
+
+        let eager_map = int_map(n);
+        group.bench_function(format!("eager_sorted_reference_n{n}"), |b| {
+            b.iter(|| black_box(eager_sorted_chain(&eager_map)));
         });
     }
     group.finish();

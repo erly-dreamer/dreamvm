@@ -1,33 +1,57 @@
-%% map_large_iteration.erl -- Chain T fixture: large map iteration order.
+%% map_large_iteration.erl -- large-map iterator differential fixture.
 %%
-%% Builds a map with 100 entries and iterates over it via maps:to_list/1.
-%% The result must be in ascending key order, matching OTP's guarantee for
-%% maps:to_list/1 (which returns pairs in sorted key order per OTP docs).
-%%
-%% OTP source: lib/stdlib/src/maps.erl to_list/1, which delegates to
-%% erts_internal:map_next/3 and accumulates pairs in the map's internal
-%% iteration order. For flatmaps (<=32 keys) OTP returns sorted order;
-%% for hashmaps (>32 keys) the order is unspecified but stable. DREAM
-%% guarantees sorted order for both representations.
-%%
-%% Returns: ok iff every consecutive key pair is strictly ascending.
+%% Undefined-order traversal is deliberately checked as a set: OTP does not
+%% promise key order for hashmaps. Ordered traversal is checked exactly.
+%% The direct erts_internal call also pins the observable list-mode
+%% continuation shape used by maps:to_list/1.
 -module(map_large_iteration).
 -export([run/0]).
 
 run() ->
-    %% Build a 100-entry map #{0 => 0, 1 => 1, ..., 99 => 99}.
-    Pairs = [{I, I} || I <- lists:seq(0, 99)],
+    %% Larger than DREAM's one-turn snapshot bound so the same fixture also
+    %% exercises scheduler continuation/resume.
+    Keys = lists:seq(0, 1199),
+    Pairs = [{I, I * 10} || I <- Keys],
     M = maps:from_list(Pairs),
-    %% maps:to_list/1 returns {Key, Value} pairs.
-    KVs = maps:to_list(M),
-    %% Extract keys and verify they are in strictly ascending order.
-    Keys = [K || {K, _} <- KVs],
-    case is_ascending(Keys) of
-        true  -> ok;
-        false -> {error, {not_ascending, Keys}}
+
+    %% Undefined-order maps:to_list/1 must return every association exactly
+    %% once, without assuming ERTS' private HAMT order.
+    Pairs = lists:sort(maps:to_list(M)),
+
+    %% The iterator protocol must cover the same set through every bounded
+    %% {K,V,Next} batch.
+    Pairs = lists:sort(walk(maps:iterator(M), [])),
+
+    %% Ordered iterators retain their user-visible order across continuations.
+    Pairs = maps:to_list(maps:iterator(M, ordered)),
+
+    %% A >32-entry hashmap begins list mode with the OTP continuation shape
+    %% [Path, Map | Acc]. Draining that shape must still recover every pair.
+    [Path, M | Acc] = erts_internal:map_next(0, M, []),
+    true = is_integer(Path),
+    Pairs = lists:sort(drain_list_mode(Path, M, Acc)),
+
+    %% Iterators retain the immutable map they were created from. Updating a
+    %% sibling map cannot alter the old iterator's values or cache.
+    OldIter = maps:iterator(M),
+    M2 = maps:put(50, changed, M),
+    500 = maps:get(50, M),
+    changed = maps:get(50, M2),
+    Pairs = lists:sort(walk(OldIter, [])),
+    ok.
+
+walk(Iter, Acc) ->
+    case maps:next(Iter) of
+        none ->
+            Acc;
+        {Key, Value, Next} ->
+            walk(Next, [{Key, Value} | Acc])
     end.
 
-is_ascending([]) -> true;
-is_ascending([_]) -> true;
-is_ascending([A, B | Rest]) when A < B -> is_ascending([B | Rest]);
-is_ascending(_) -> false.
+drain_list_mode(Path, Map, Acc) ->
+    case erts_internal:map_next(Path, Map, Acc) of
+        [NextPath, Map | NextAcc] when is_integer(NextPath) ->
+            drain_list_mode(NextPath, Map, NextAcc);
+        Result ->
+            Result
+    end.

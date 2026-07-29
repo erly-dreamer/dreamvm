@@ -78,7 +78,7 @@ use crate::bit_binary::BitBinary;
 use crate::match_context::BinaryMatchContext;
 use crate::repr_view::{ReprOwned, ReprView, ReprViewMut};
 use crate::resource::ResourceRef;
-use crate::term::{FunClosure, SortedMap, Term};
+use crate::term::{FunClosure, HamtMapStorage, SortedMap, Term};
 use crate::{Pid, Port, Ref};
 use smallvec::SmallVec;
 
@@ -314,7 +314,7 @@ pub(crate) enum Boxed {
     /// A small (sorted-Vec) map (<= 32 entries).
     Map(SortedMap),
     /// A large (HAMT) map (> 32 entries).
-    HamtMap(imbl::HashMap<Term, Term>),
+    HamtMap(std::sync::Arc<HamtMapStorage>),
     /// A whole-byte binary window over atomically reference-counted storage.
     /// Cross-process copies, large sub-binaries, and match contexts retain the
     /// bytes without sharing the outer term box.
@@ -1583,7 +1583,7 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
                 Boxed::Pid(p) => ReprView::Pid(p),
                 Boxed::Tuple(elems) => ReprView::Tuple(elems),
                 Boxed::Map(sm) => ReprView::Map(sm),
-                Boxed::HamtMap(hamt) => ReprView::HamtMap(hamt),
+                Boxed::HamtMap(hamt) => ReprView::HamtMap(&hamt.map),
                 Boxed::Binary(bytes) => ReprView::Binary(bytes.as_slice()),
                 // The private backing window projects only its value bytes.
                 Boxed::BitBinary(bb) => ReprView::BitBinary(bb),
@@ -1604,6 +1604,20 @@ pub(crate) fn magic_payload(t: &Term) -> Option<&crate::MagicPayload> {
         // outlive `t`.
         Tag::Boxed => match unsafe { boxed_ref(w) } {
             Boxed::MagicRef(b) => Some(&b.1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Borrow the private shared HAMT storage behind a large-map term.
+pub(crate) fn hamt_storage(t: &Term) -> Option<&std::sync::Arc<HamtMapStorage>> {
+    let w = t.raw_word();
+    match classify(w) {
+        // SAFETY: `w` is a live boxed word owned by `t`; the borrow is tied to
+        // `t` and the variant check prevents a mismatched projection.
+        Tag::Boxed => match unsafe { boxed_ref(w) } {
+            Boxed::HamtMap(storage) => Some(storage),
             _ => None,
         },
         _ => None,
@@ -1664,7 +1678,7 @@ pub(crate) fn contains_poison_word(t: &Term) -> bool {
                         work.extend(rec.fields.iter().map(|(_, v)| v.raw_word()))
                     }
                     Boxed::HamtMap(hamt) => {
-                        for (k, v) in hamt.iter() {
+                        for (k, v) in hamt.map.iter() {
                             work.push(k.raw_word());
                             work.push(v.raw_word());
                         }
@@ -1800,7 +1814,7 @@ pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
                     }
                     Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
                     Boxed::HamtMap(hamt) => {
-                        for (k, v) in hamt.iter() {
+                        for (k, v) in hamt.map.iter() {
                             work.push(k.raw_word());
                             work.push(v.raw_word());
                         }
@@ -1859,7 +1873,7 @@ pub(crate) fn first_non_detached_storage(t: &Term) -> Option<(usize, &'static st
                         work.extend(rec.fields.iter().map(|(_, v)| v.raw_word()));
                     }
                     Boxed::HamtMap(hamt) => {
-                        for (k, v) in hamt.iter() {
+                        for (k, v) in hamt.map.iter() {
                             work.push(k.raw_word());
                             work.push(v.raw_word());
                         }
@@ -1916,7 +1930,7 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
                 Boxed::Pid(p) => ReprViewMut::Pid(p),
                 Boxed::Tuple(elems) => ReprViewMut::Tuple(elems),
                 Boxed::Map(sm) => ReprViewMut::Map(sm),
-                Boxed::HamtMap(hamt) => ReprViewMut::HamtMap(hamt),
+                Boxed::HamtMap(hamt) => ReprViewMut::HamtMap(&hamt.map),
                 Boxed::Binary(bytes) => ReprViewMut::Binary(bytes.as_slice()),
                 Boxed::BitBinary(bb) => ReprViewMut::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprViewMut::MatchContext(c),
@@ -1963,7 +1977,7 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
                 Boxed::Pid(p) => ReprOwned::Pid(p),
                 Boxed::Tuple(elems) => ReprOwned::Tuple(elems.into_vec()),
                 Boxed::Map(sm) => ReprOwned::Map(sm),
-                Boxed::HamtMap(hamt) => ReprOwned::HamtMap(hamt),
+                Boxed::HamtMap(hamt) => ReprOwned::HamtMap(hamt.map.clone()),
                 // `ReprOwned` promises owned bytes, so this edge materializes a
                 // Vec. Borrowed views and match contexts keep the shared Arc.
                 Boxed::Binary(bytes) => ReprOwned::Binary(bytes.as_slice().to_vec()),
@@ -2848,6 +2862,16 @@ mod tests {
                 })
                 .collect(),
         );
+        let crate::HamtIterationSnapshot::Building(mut snapshot_builder) = source
+            .hamt_iteration_snapshot()
+            .expect("promoted map has HAMT snapshot storage")
+        else {
+            panic!("fresh HAMT must have an empty iteration cache")
+        };
+        let snapshot = snapshot_builder
+            .advance(64)
+            .expect("all 64 detached entries fit in this test slice");
+        assert_eq!(snapshot.len(), 64);
         drop(arena);
         std::mem::forget(resident);
         source_region.bulk_reclaim();
@@ -2873,6 +2897,16 @@ mod tests {
             source_hamt.ptr_eq(copy_hamt),
             "copy_into should structurally share detached HAMT nodes"
         );
+        let crate::HamtIterationSnapshot::Ready(copy_snapshot) = copy
+            .hamt_iteration_snapshot()
+            .expect("copied HAMT retains snapshot storage")
+        else {
+            panic!("copy_into must share the already-published snapshot")
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&snapshot, &copy_snapshot),
+            "unchanged cross-arena copies share the detached snapshot"
+        );
 
         // Releasing the source outer box and its HAMT handle must leave the
         // shared destination graph live and independent.
@@ -2883,6 +2917,15 @@ mod tests {
         };
         let value = copy_hamt.get(&Term::int(17)).expect("copied key 17");
         let (head, tail) = value.as_cons().expect("copied list value");
+        assert_eq!(head.as_int(), Some(17));
+        assert!(tail.is_nil());
+        let cached_value = copy_snapshot
+            .iter()
+            .find_map(|(key, value)| (key.as_int() == Some(17)).then_some(value))
+            .expect("cached key 17");
+        let (head, tail) = cached_value
+            .as_cons()
+            .expect("cached detached list value survives source reclaim");
         assert_eq!(head.as_int(), Some(17));
         assert!(tail.is_nil());
     }

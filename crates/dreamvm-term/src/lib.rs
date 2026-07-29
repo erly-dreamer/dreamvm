@@ -155,6 +155,8 @@ pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
 pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term, bigint_to_f64, biguint_to_f64};
 #[doc(hidden)]
+pub use term::{HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData};
+#[doc(hidden)]
 pub use transfer::{TermTransferError, transfer_off_heap_term_to_vm};
 #[doc(hidden)]
 pub use vm_identity::{

@@ -37356,6 +37356,48 @@ mod tests {
         call_function(&module, func_atom, args, &bif_table)
     }
 
+    /// Run a real fixture through scheduler-shaped reduction slots.
+    ///
+    /// Unlike [`run_fixture`], this drives [`Dispatcher`] repeatedly after
+    /// `InterpError::Yielded`, preserving the process and its parked BIF
+    /// continuation while replenishing only the slot budget. Use it for
+    /// fixtures whose purpose includes crossing a fairness boundary.
+    fn run_fixture_preemptible(
+        fixture: &str,
+        function: &str,
+        args: &[Term],
+    ) -> Result<(Term, usize), InterpError> {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
+        let module = load_module(bytes, &atom_table, &bif_table);
+        let func_atom = atom_table.intern(function).expect("intern must succeed");
+        let entry_ip = module
+            .resolve_function(&func_atom, args.len() as u32)
+            .expect("fixture function must resolve");
+
+        let mut process = Process::new(test_pid());
+        process.set_args(args);
+        process.ip = entry_ip;
+
+        let mut yields = 0usize;
+        loop {
+            process.fcalls = LatencyPolicy::SLOT_BUDGET;
+            match Dispatcher::new(&mut process, &module, &bif_table, None).run() {
+                Ok(term) => return Ok((term, yields)),
+                Err(InterpError::Yielded { .. }) => {
+                    yields += 1;
+                    assert!(
+                        yields < 1_000,
+                        "{fixture}:{function}/{} did not make progress across yields",
+                        args.len()
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Test-only single-process runner for fixtures that call an Env/process BIF.
     ///
     /// The public `call_function*` conveniences deliberately omit
@@ -48054,28 +48096,36 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Chain T: large-map HAMT representation + iteration order fixtures.
+    // Chain T: large-map HAMT representation + bounded iteration fixtures.
     // Real .beam fixtures compiled against OTP 29.0.1.
     // -----------------------------------------------------------------------
 
-    /// Chain T: 100-entry map iteration via maps:to_list/1 returns ascending keys.
+    /// Chain T: 1,200-entry traversal preserves completeness and iterator modes.
     ///
-    /// Exercises `Repr::HamtMap` iteration path: the map has 100 entries,
+    /// Exercises `Repr::HamtMap` iteration path: the map has 1,200 entries,
     /// which exceeds `MAP_SMALL_MAP_LIMIT` (32) and forces the HAMT
-    /// representation. `map_large_iteration:run/0` returns `ok` iff every
-    /// consecutive key in `maps:to_list/1` output is strictly ascending.
+    /// representation. `map_large_iteration:run/0` compares undefined-order
+    /// traversal as a set, checks exact ordered traversal, exercises the
+    /// observable list-mode continuation, verifies map immutability, and
+    /// crosses DREAM's one-turn lazy-snapshot bound.
     ///
     /// OTP source: `erts/emulator/beam/erl_map.h` `MAP_SMALL_MAP_LIMIT` = 32;
     /// `lib/stdlib/src/maps.erl` `to_list/1`.
     ///
     #[test]
-    fn map_large_iteration_sorted_order() {
-        let result = run_fixture("map_large_iteration", "run", &[]);
+    fn map_large_iteration_matches_otp_iterator_contract() {
+        let result = run_fixture_preemptible("map_large_iteration", "run", &[]);
         match result {
-            Ok(t) => assert!(
-                matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-                "map_large_iteration:run/0 must return ok; got {t:?}"
-            ),
+            Ok((t, yields)) => {
+                assert!(
+                    yields > 0,
+                    "the 1,200-entry fixture must cross a reduction-slot boundary"
+                );
+                assert!(
+                    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "map_large_iteration:run/0 must return ok; got {t:?}"
+                );
+            }
             Err(e) => panic!("map_large_iteration:run/0 raised exception: {e:?}"),
         }
     }

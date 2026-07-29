@@ -1,7 +1,7 @@
 //! Construction and sizing BIFs: `new/0`, `from_list/1`, `to_list/1`,
 //! `from_keys/2`, `size/1`, `is_key/2`.
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome, YieldingBifStep};
 use dreamvm_term::{ReprView, Term};
 
 use crate::helpers::{
@@ -58,8 +58,9 @@ pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
 /// `maps:to_list/1`: return the map's key-value pairs as a list of
 /// `{Key, Value}` tuples.
 ///
-/// Accepts a map or a `maps:iterator/1,2` iterator. For a map, pairs come out
-/// in ascending key order; for an iterator, in iterator order.
+/// Accepts a map or a `maps:iterator/1,2` iterator and returns every pair.
+/// Large maps have no default-order guarantee, so use an `ordered` iterator
+/// when order is part of the result.
 ///
 /// Raises `error:{badmap, MapOrIterator}` when the argument is neither a map
 /// nor a valid iterator.
@@ -71,8 +72,7 @@ pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
         // iteration, skipping the intermediate `Vec<Term>` of tuples the
         // earlier `collect()`-then-`vec_to_list` shape paid. Mirrors the
         // lists wave-1 borrow-stream discipline: per-entry work is one tuple
-        // + one cons cell, no transient Vec. Pair order (ascending BEAM term
-        // order) is unchanged.
+        // + one cons cell, no transient Vec. Pair order is unchanged.
         let mut list = Term::nil();
         for (k, v) in pairs.iter().rev() {
             list = Term::cons(Term::tuple2(k.clone(), v.clone()), list);
@@ -89,7 +89,7 @@ fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
     let mut tuples: Vec<Term> = Vec::new();
     let mut cur = iter.clone();
     loop {
-        let stepped = crate::iteration::maps_next_inner(cur)?;
+        let stepped = complete_native_outcome(crate::iteration::maps_next_inner(cur)?)?;
         match stepped.view() {
             // {K, V, NextIter}: collect the pair, continue.
             ReprView::Tuple(parts) if parts.len() == 3 => {
@@ -103,6 +103,34 @@ fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
         }
     }
     Ok(vec_to_list(tuples))
+}
+
+/// Drive the yielding `maps:next/1` protocol for this legacy synchronous
+/// helper.
+///
+/// The production direct-map path above does not use this bridge. It exists
+/// only because the native `maps:to_list/1` compatibility implementation also
+/// accepts an already-created iterator. The loaded OTP `maps` module normally
+/// lowers map traversal through `erts_internal:map_next/3`, where the
+/// interpreter resumes the continuation cooperatively.
+fn complete_native_outcome(mut outcome: NativeOutcome) -> Result<Term, Exception> {
+    loop {
+        match outcome {
+            NativeOutcome::Return(term) => return Ok(term),
+            NativeOutcome::Except(exception) => return Err(exception),
+            NativeOutcome::Yielding(mut continuation) => match continuation.resume() {
+                YieldingBifStep::Yielded { .. } => {
+                    outcome = NativeOutcome::Yielding(continuation);
+                }
+                YieldingBifStep::Complete { result, .. } => return result,
+            },
+            NativeOutcome::Trap(_)
+            | NativeOutcome::ApplyFunCall { .. }
+            | NativeOutcome::AwaitMailbox(_) => {
+                return Err(Exception::badarg_no_interner());
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
