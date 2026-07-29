@@ -61,7 +61,7 @@ pub(crate) fn is_empty_with_assumptions(
     })
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Line {
     positive: Vec<AtomKind>,
     negative: Vec<AtomKind>,
@@ -80,9 +80,11 @@ where
     F: FnMut(&Line) -> bool,
 {
     struct BranchCont {
-        /// Line as it was just before descending into the in-branch.
-        snapshot: Line,
-        atom: AtomKind,
+        /// Path lengths just before entering the in-branch. The branch atom
+        /// remains at `positive[positive_len]` until this continuation is
+        /// resumed, then moves to the negative path for the out-branch.
+        positive_len: usize,
+        negative_len: usize,
         out: Type,
     }
 
@@ -106,11 +108,8 @@ where
                 if_out,
             } => {
                 continuations.push(BranchCont {
-                    snapshot: Line {
-                        positive: current.positive.clone(),
-                        negative: current.negative.clone(),
-                    },
-                    atom: atom.clone(),
+                    positive_len: current.positive.len(),
+                    negative_len: current.negative.len(),
                     out: if_out,
                 });
                 current.positive.push(atom);
@@ -122,11 +121,16 @@ where
         match continuations.pop() {
             None => break,
             Some(BranchCont {
-                snapshot,
-                atom,
+                positive_len,
+                negative_len,
                 out,
             }) => {
-                current = snapshot;
+                current.positive.truncate(positive_len + 1);
+                let atom = current
+                    .positive
+                    .pop()
+                    .expect("branch atom remains on the positive path");
+                current.negative.truncate(negative_len);
                 current.negative.push(atom);
                 node = out;
             }
@@ -1900,6 +1904,136 @@ mod tests {
 
     use super::*;
     use crate::kind::FloatLit;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn mutable_path_walker_matches_snapshot_walker(
+            specs in prop::collection::vec(
+                (0u8..4, any::<u16>(), any::<u16>()),
+                0..100,
+            ),
+            stop_after in 0usize..24,
+        ) {
+            let ctx = TypeCtx::new();
+            let root = shared_bdd(&ctx, &specs);
+
+            let mut expected_paths = Vec::new();
+            let expected = walk_paths_snapshot_reference(&ctx, root, &mut |line| {
+                expected_paths.push(line.clone());
+                expected_paths.len() <= stop_after
+            });
+            let mut actual_paths = Vec::new();
+            let actual = walk_paths_streaming(&ctx, root, &mut |line| {
+                actual_paths.push(line.clone());
+                actual_paths.len() <= stop_after
+            });
+
+            prop_assert_eq!(actual, expected);
+            prop_assert_eq!(actual_paths, expected_paths);
+        }
+    }
+
+    #[test]
+    fn mutable_path_walker_keeps_deep_paths_on_the_heap() {
+        let ctx = TypeCtx::new();
+        let mut root = ctx.any();
+        for _ in 0..20_000 {
+            root = ctx.intern(BddNode::Branch {
+                atom: AtomKind::AtomAny,
+                if_in: root,
+                if_out: ctx.none(),
+            });
+        }
+
+        let mut true_paths = 0;
+        assert!(walk_paths_streaming(&ctx, root, &mut |line| {
+            true_paths += 1;
+            assert_eq!(line.positive.len(), 20_000);
+            assert!(line.negative.is_empty());
+            true
+        }));
+        assert_eq!(true_paths, 1);
+    }
+
+    fn shared_bdd(ctx: &TypeCtx, specs: &[(u8, u16, u16)]) -> Type {
+        let mut nodes = vec![ctx.none(), ctx.any()];
+        for (atom, if_in, if_out) in specs {
+            let atom = match atom {
+                0 => AtomKind::AtomAny,
+                1 => AtomKind::IntRange(IntRange {
+                    low: IntBound::Value(-4),
+                    high: IntBound::Value(4),
+                }),
+                2 => AtomKind::TupleAny,
+                _ => AtomKind::FunctionAny,
+            };
+            let if_in = nodes[usize::from(*if_in) % nodes.len()];
+            let if_out = nodes[usize::from(*if_out) % nodes.len()];
+            nodes.push(ctx.intern(BddNode::Branch {
+                atom,
+                if_in,
+                if_out,
+            }));
+        }
+        *nodes.last().expect("constants seed the node list")
+    }
+
+    /// The former snapshot-per-branch walker, retained only as a generated
+    /// equivalence oracle for visitation order, polarity, and short-circuiting.
+    fn walk_paths_snapshot_reference<F>(ctx: &TypeCtx, root: Type, check: &mut F) -> bool
+    where
+        F: FnMut(&Line) -> bool,
+    {
+        struct BranchCont {
+            snapshot: Line,
+            atom: AtomKind,
+            out: Type,
+        }
+
+        let mut current = Line::default();
+        let mut continuations = Vec::new();
+        let mut node = root;
+        loop {
+            match ctx.node(node) {
+                BddNode::False => {}
+                BddNode::True => {
+                    if !check(&current) {
+                        return false;
+                    }
+                }
+                BddNode::Branch {
+                    atom,
+                    if_in,
+                    if_out,
+                } => {
+                    continuations.push(BranchCont {
+                        snapshot: current.clone(),
+                        atom: atom.clone(),
+                        out: if_out,
+                    });
+                    current.positive.push(atom);
+                    node = if_in;
+                    continue;
+                }
+            }
+
+            match continuations.pop() {
+                None => break,
+                Some(BranchCont {
+                    snapshot,
+                    atom,
+                    out,
+                }) => {
+                    current = snapshot;
+                    current.negative.push(atom);
+                    node = out;
+                }
+            }
+        }
+        true
+    }
 
     #[test]
     fn atom_lit_contradiction() {

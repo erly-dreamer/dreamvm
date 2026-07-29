@@ -326,6 +326,14 @@ are **required for v0.1** here (not deferred per ADR 0015): this is the
 one crate whose performance is a stated product driver, so it ships
 measured. Port prior-art BDD bench as the starting point.
 
+The emptiness walk keeps one mutable positive/negative constraint
+line. Its explicit heap continuation stores the two pre-branch
+lengths and the out-child handle; returning from the in-branch
+truncates to those lengths and moves the branch atom from positive
+to negative before visiting out. Traversal state is `O(BDD depth)`
+and remains iterative for deeply nested diagrams, without cloning
+both accumulated constraint vectors at every branch.
+
 Function-arrow emptiness uses the canonical Frisch subset rule, whose
 worst-case time is exponential in the number of live positive arrows.
 The existing 24-arrow cap remains the precision bound: above it the
@@ -371,7 +379,10 @@ separate.
   `pretty.rs`. Frisch's streaming subset walk is property-checked
   against the former table algorithm on small unary and binary domains;
   a 24-live-arrow disjoint-domain regression covers bounded-memory
-  pruning at the cap.
+  pruning at the cap. The general BDD path walk is property-checked
+  against its former snapshot walker for exact path order, polarity,
+  and short-circuiting over generated shared diagrams; a 20,000-deep
+  regression keeps the continuation stack on the heap.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget).
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 

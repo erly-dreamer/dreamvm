@@ -89,6 +89,13 @@ sequenced later in the wave plan.
 
 ## Last completed
 
+**Allocation-free BDD path backtracking.** `erly-types` now carries
+one mutable constraint line and length-only iterative continuations,
+eliminating per-branch vector snapshots while preserving in-before-out
+traversal and early exit. A 512-case old-walker property covers
+generated shared BDDs; a 20,000-deep regression keeps traversal on
+the heap.
+
 **Indexed Mnesia DCL replay.** `erly-mnesia` now maintains an
 ordered live-slot set for each record key while replaying DCL
 operations, removing repeated whole-table scans without collapsing
