@@ -94,14 +94,18 @@ Identity types and their construction / conversion helpers:
   Accessors: `node()`, `creation() -> u32`, `ids() -> &[u32]`
   (returns the encoded words verbatim). The fixed-size internal
   array keeps the type allocation-free.
-- **`NodeName`** -- a validated `name@host` string. Stored as
-  `Arc<str>` plus the byte position of the `@` so name and host
-  are zero-copy slices. Construct via `NodeName::parse(input: &str)
-  -> Result<Self, NodeNameError>`. Validation: exactly one `@`,
-  non-empty `name` and `host`, no ASCII whitespace anywhere.
+- **`NodeName`** -- a validated `name@host` atom. Stored as an
+  `Atom` plus the byte position of the `@` so name and host are
+  zero-copy slices. Construct from text via
+  `NodeName::parse(input: &str) -> Result<Self, NodeNameError>`, or
+  retain an already-decoded atom without allocating via
+  `NodeName::from_atom(atom: Atom) -> Result<Self, NodeNameError>`.
+  Validation: exactly one `@`, non-empty `name` and `host`, no ASCII
+  whitespace anywhere.
   Host is permissive: IPv6 literals (`name@[::1]`) and IDN-style
   hostnames are accepted; structural host parsing is out of scope.
-  Accessors: `name() -> &str`, `host() -> &str`, `as_str() -> &str`.
+  Accessors: `name() -> &str`, `host() -> &str`, `as_str() -> &str`,
+  `as_atom() -> &Atom`.
   Implements `Borrow<str>`, so maps keyed by `NodeName` can be
   queried with a canonical node atom's `&str` without parsing or
   allocating another `NodeName`.
@@ -344,6 +348,9 @@ implemented or classified as out-of-domain above.
   one byte pass. Inputs no longer than 255 bytes need no separate
   codepoint walk; longer UTF-8 inputs stop as soon as a 256th
   codepoint proves the atom cap was exceeded.
+  `NodeName::from_atom` performs the same structural validation while
+  retaining the atom's `Arc<str>` allocation; `as_atom` lets term
+  producers clone that allocation rather than reconstructing an atom.
 - Measured numbers (rustc 1.92.0, OTP 28, x86_64 Linux, 2026-05-07):
 
   | Operation          | short (10 B) | medium (50 B) | long (250 B) |

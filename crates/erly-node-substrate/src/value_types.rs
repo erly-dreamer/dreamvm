@@ -161,9 +161,7 @@ pub fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
         MonitorTarget::Pid(pid) => Term::Pid(pid.clone()),
         MonitorTarget::Name(name) => Term::Tuple(vec![
             Term::Atom(name.clone()),
-            Term::Atom(
-                Atom::from_utf8(node.as_str().as_bytes()).expect("node name is always valid UTF-8"),
-            ),
+            Term::Atom(node.as_atom().clone()),
         ]),
     }
 }
@@ -240,6 +238,22 @@ mod tests {
     fn test_ref() -> Ref {
         let node = Atom::from_utf8(b"test@host").unwrap();
         Ref::new(node, 1, &[1, 0, 0]).unwrap()
+    }
+
+    #[test]
+    fn named_monitor_term_retains_node_atom_storage() {
+        let node = NodeName::parse("test@host").expect("valid node name");
+        let node_storage = node.as_atom().as_str().as_ptr();
+
+        let term = monitor_target_to_term(&MonitorTarget::Name(Atom::known("worker")), &node);
+
+        let Term::Tuple(elements) = &term else {
+            panic!("expected name tuple");
+        };
+        let Term::Atom(node_atom) = &elements[1] else {
+            panic!("expected node atom");
+        };
+        assert_eq!(node_atom.as_str().as_ptr(), node_storage);
     }
 
     #[test]

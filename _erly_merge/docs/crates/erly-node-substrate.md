@@ -363,9 +363,11 @@ API in `docs/crates/erly-node-blocking.md`):
     -- encodes a `MonitorTarget` to its dist wire-format `Term` (pid
     for `Process`, `{name, node}` 2-tuple for named targets). Used by
     `erly-node-blocking` when constructing the dist `MONITOR_P` message
-    payload. Lives here alongside the other value-type helpers so the
-    encoding is substrate-neutral and importable without a dep on the
-    blocking node crate.
+    payload. The named path clones the atom retained by `NodeName`, so
+    this conversion does not allocate or revalidate the node identity.
+    Lives here alongside the other value-type helpers so the encoding is
+    substrate-neutral and importable without a dep on the blocking node
+    crate.
   - `monitor_target_to_down_target(target: &MonitorTarget, node: &NodeName)
     -> MonitorDownTarget` -- companion of `monitor_target_to_term` for
     the typed-event path. `MonitorTarget` is local-only (its `Name`
@@ -382,7 +384,9 @@ API in `docs/crates/erly-node-blocking.md`):
   - `try_from_down_object(object: &Term) -> Option<MonitorDownTarget>`
     -- decode the wire `Object` to the typed enum; returns `None` for
     any malformed shape (fail-loud per the project's decoder discipline,
-    rather than fabricating a typed value from a wrong wire shape).
+    rather than fabricating a typed value from a wrong wire shape). The
+    named path validates and retains the decoded node atom rather than
+    allocating another copy of its string.
 
 ### Out of scope
 

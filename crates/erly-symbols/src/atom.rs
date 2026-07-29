@@ -57,6 +57,12 @@ impl fmt::Display for AtomError {
 impl std::error::Error for AtomError {}
 
 impl Atom {
+    pub(crate) fn from_validated_str(s: &str) -> Self {
+        Self {
+            inner: Arc::from(s),
+        }
+    }
+
     /// Construct an [`Atom`] from UTF-8 bytes (`ATOM_UTF8_EXT` or
     /// `SMALL_ATOM_UTF8_EXT`, tags 118 / 119).
     ///

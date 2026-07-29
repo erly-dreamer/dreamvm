@@ -3,13 +3,15 @@
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+
+use crate::Atom;
 
 /// A validated Erlang node name in the form `name@host`.
 ///
-/// Stored as an `Arc<str>` for cheap cloning, plus the byte position of
-/// the `@` separator so [`name`](NodeName::name) and
-/// [`host`](NodeName::host) slices can be returned without re-scanning.
+/// Stored as an [`Atom`] for cheap cloning and zero-allocation conversion
+/// at ETF boundaries, plus the byte position of the `@` separator so
+/// [`name`](NodeName::name) and [`host`](NodeName::host) slices can be
+/// returned without re-scanning.
 ///
 /// Ordering is lexicographic on the canonical `name@host` string, matching
 /// the natural sort order callers (fan-out, cluster diffing) expect.
@@ -51,7 +53,7 @@ use std::sync::Arc;
 #[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeName {
-    raw: Arc<str>,
+    raw: Atom,
     /// Byte position of the `@` separator in `raw`.
     at: usize,
 }
@@ -110,68 +112,89 @@ impl NodeName {
     ///
     /// See [`NodeNameError`] variants for the full set of failure modes.
     pub fn parse(input: &str) -> Result<Self, NodeNameError> {
-        // Find the separator and reject whitespace in one byte pass. Keep
-        // scanning after a second `@` so whitespace retains error precedence.
-        let mut at_pos = None;
-        let mut multiple_at = false;
-        for (index, byte) in input.bytes().enumerate() {
-            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
-                return Err(NodeNameError::Whitespace);
-            }
-            if byte == b'@' {
-                if at_pos.is_some() {
-                    multiple_at = true;
-                } else {
-                    at_pos = Some(index);
-                }
-            }
-        }
+        let at = validate(input)?;
+        let raw = Atom::from_validated_str(input);
+        Ok(Self { raw, at })
+    }
 
-        // Cap at the OTP atom limit (255 codepoints). A node name that
-        // exceeds this cannot be encoded as an atom, which downstream
-        // dist-protocol code requires. At most 255 bytes proves at most
-        // 255 codepoints; longer UTF-8 input only needs to find a 256th.
-        if input.len() > 255 && input.chars().nth(255).is_some() {
-            return Err(NodeNameError::TooLong);
-        }
+    /// Validate and retain an existing node-name atom.
+    ///
+    /// This is the allocation-free construction path for node names already
+    /// decoded from ETF. The returned value shares the atom's backing storage.
+    ///
+    /// # Errors
+    ///
+    /// See [`NodeNameError`] variants for the full set of failure modes.
+    pub fn from_atom(atom: Atom) -> Result<Self, NodeNameError> {
+        let at = validate(atom.as_str())?;
+        Ok(Self { raw: atom, at })
+    }
 
-        let at_pos = match (at_pos, multiple_at) {
-            (Some(at), false) => at,
-            _ => return Err(NodeNameError::BadAtCount),
-        };
-
-        if at_pos == 0 {
-            return Err(NodeNameError::EmptyName);
-        }
-        if at_pos + 1 == input.len() {
-            return Err(NodeNameError::EmptyHost);
-        }
-
-        Ok(Self {
-            raw: Arc::from(input),
-            at: at_pos,
-        })
+    /// View the full node name as its canonical atom.
+    pub fn as_atom(&self) -> &Atom {
+        &self.raw
     }
 
     /// The `name` part (before `@`).
     pub fn name(&self) -> &str {
-        &self.raw[..self.at]
+        &self.raw.as_str()[..self.at]
     }
 
     /// The `host` part (after `@`).
     pub fn host(&self) -> &str {
-        &self.raw[self.at + 1..]
+        &self.raw.as_str()[self.at + 1..]
     }
 
     /// The full `name@host` string.
     pub fn as_str(&self) -> &str {
-        &self.raw
+        self.raw.as_str()
     }
+}
+
+fn validate(input: &str) -> Result<usize, NodeNameError> {
+    // Find the separator and reject whitespace in one byte pass. Keep
+    // scanning after a second `@` so whitespace retains error precedence.
+    let mut at_pos = None;
+    let mut multiple_at = false;
+    for (index, byte) in input.bytes().enumerate() {
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            return Err(NodeNameError::Whitespace);
+        }
+        if byte == b'@' {
+            if at_pos.is_some() {
+                multiple_at = true;
+            } else {
+                at_pos = Some(index);
+            }
+        }
+    }
+
+    // Cap at the OTP atom limit (255 codepoints). A node name that
+    // exceeds this cannot be encoded as an atom, which downstream
+    // dist-protocol code requires. At most 255 bytes proves at most
+    // 255 codepoints; longer UTF-8 input only needs to find a 256th.
+    if input.len() > 255 && input.chars().nth(255).is_some() {
+        return Err(NodeNameError::TooLong);
+    }
+
+    let at_pos = match (at_pos, multiple_at) {
+        (Some(at), false) => at,
+        _ => return Err(NodeNameError::BadAtCount),
+    };
+
+    if at_pos == 0 {
+        return Err(NodeNameError::EmptyName);
+    }
+    if at_pos + 1 == input.len() {
+        return Err(NodeNameError::EmptyHost);
+    }
+
+    Ok(at_pos)
 }
 
 impl fmt::Display for NodeName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.raw)
+        f.write_str(self.raw.as_str())
     }
 }
 
@@ -179,13 +202,13 @@ impl Hash for NodeName {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // `at` is derived uniquely from validated `raw`. Hash only the
         // canonical string so `Borrow<str>` lookups obey HashMap's contract.
-        self.raw.hash(state);
+        self.raw.as_str().hash(state);
     }
 }
 
 impl Borrow<str> for NodeName {
     fn borrow(&self) -> &str {
-        &self.raw
+        self.raw.as_str()
     }
 }
 
@@ -216,5 +239,15 @@ mod tests {
 
         assert_eq!(nodes.get("peer@host"), Some(&42));
         assert_eq!(nodes.get("other@host"), None);
+    }
+
+    #[test]
+    fn from_atom_retains_backing_storage() {
+        let atom = Atom::known("peer@host");
+        let original = atom.as_str().as_ptr();
+
+        let node = NodeName::from_atom(atom).expect("valid node atom");
+
+        assert_eq!(node.as_atom().as_str().as_ptr(), original);
     }
 }

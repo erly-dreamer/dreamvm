@@ -52,10 +52,7 @@ impl MonitorDownTarget {
             MonitorDownTarget::Pid(pid) => Term::Pid(pid.clone()),
             MonitorDownTarget::Name { name, node } => Term::Tuple(vec![
                 Term::Atom(name.clone()),
-                Term::Atom(
-                    Atom::from_utf8(node.as_str().as_bytes())
-                        .expect("node name is always valid UTF-8"),
-                ),
+                Term::Atom(node.as_atom().clone()),
             ]),
         }
     }
@@ -81,7 +78,7 @@ pub fn try_from_down_object(object: &Term) -> Option<MonitorDownTarget> {
         && els.len() == 2
         && let Term::Atom(name) = &els[0]
         && let Term::Atom(node_atom) = &els[1]
-        && let Ok(node) = NodeName::parse(node_atom.as_str())
+        && let Ok(node) = NodeName::from_atom(node_atom.clone())
     {
         return Some(MonitorDownTarget::Name {
             name: name.clone(),
@@ -214,15 +211,20 @@ mod monitor_down_target_tests {
     #[test]
     fn decode_name_target() {
         let name = atom("worker");
-        let node = test_node();
-        let term = Term::Tuple(vec![
-            Term::Atom(name.clone()),
-            Term::Atom(atom("node@host")),
-        ]);
-        assert_eq!(
-            try_from_down_object(&term),
-            Some(MonitorDownTarget::Name { name, node })
-        );
+        let node_atom = atom("node@host");
+        let node_storage = node_atom.as_str().as_ptr();
+        let term = Term::Tuple(vec![Term::Atom(name.clone()), Term::Atom(node_atom)]);
+        let target = try_from_down_object(&term).expect("valid name target");
+        let MonitorDownTarget::Name {
+            name: decoded_name,
+            node,
+        } = target
+        else {
+            panic!("expected name target");
+        };
+        assert_eq!(decoded_name, name);
+        assert_eq!(node, test_node());
+        assert_eq!(node.as_atom().as_str().as_ptr(), node_storage);
     }
 
     #[test]
@@ -258,6 +260,22 @@ mod monitor_down_target_tests {
             name: atom("worker"),
             node: test_node(),
         };
-        assert_eq!(try_from_down_object(&target.to_term()), Some(target));
+        let node_storage = target_node_storage(&target);
+        let term = target.to_term();
+        let Term::Tuple(elements) = &term else {
+            panic!("expected name tuple");
+        };
+        let Term::Atom(node_atom) = &elements[1] else {
+            panic!("expected node atom");
+        };
+        assert_eq!(node_atom.as_str().as_ptr(), node_storage);
+        assert_eq!(try_from_down_object(&term), Some(target));
+    }
+
+    fn target_node_storage(target: &MonitorDownTarget) -> *const u8 {
+        let MonitorDownTarget::Name { node, .. } = target else {
+            panic!("expected name target");
+        };
+        node.as_atom().as_str().as_ptr()
     }
 }
