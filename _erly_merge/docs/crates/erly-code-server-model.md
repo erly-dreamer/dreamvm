@@ -518,11 +518,13 @@ model.
   per app -- low hundreds to low thousands of modules in
   the snapshot.
 - Budget: under 10 microseconds per operation on a typical
-  snapshot. Each operation clones the `BTreeMap` (O(n) where n
-  is the number of loaded modules, typically hundreds) and
-  updates one entry. At the bounded scale of a real OTP node
-  this stays well under the 10us budget; the analyzer is not
-  in any hot loop.
+  snapshot. A single-module operation clones the `BTreeMap`
+  (O(n) where n is the number of loaded modules, typically
+  hundreds) and updates one entry. `would_atomic_load` clones
+  the map once for the whole batch, then performs one lookup
+  and at most one update per module. At the bounded scale of a
+  real OTP node this stays well under the 10us budget; the
+  analyzer is not in any hot loop.
 - Benchmarks: not earned at v0.1. The crate is not in any
   hot loop; callers run a handful of operations per
   upgrade-analysis pass. If a future incremental analyzer

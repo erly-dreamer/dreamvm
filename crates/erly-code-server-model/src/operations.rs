@@ -99,8 +99,22 @@ pub fn would_load(
     module: &Atom,
     new_version: ModuleVersion,
 ) -> (Snapshot, LoadOutcome) {
-    let state = snap.modules.get(module);
+    let (new_state, outcome) = load_transition(snap.modules.get(module), new_version);
+    let new_snap = match new_state {
+        Some(new_state) => with_module(snap, module.clone(), new_state),
+        None => snap.clone(),
+    };
+    (new_snap, outcome)
+}
 
+/// Compute one module's load transition without cloning the snapshot map.
+///
+/// `None` in the first tuple slot means that loading is a no-op and the
+/// caller should preserve the existing module state.
+fn load_transition(
+    state: Option<&ModuleState>,
+    new_version: ModuleVersion,
+) -> (Option<ModuleState>, LoadOutcome) {
     match state {
         None => {
             let new_state = ModuleState {
@@ -108,8 +122,7 @@ pub fn would_load(
                 old: None,
                 holders_of_old: BTreeSet::new(),
             };
-            let new_snap = with_module(snap, module.clone(), new_state);
-            (new_snap, LoadOutcome::InitialLoad)
+            (Some(new_state), LoadOutcome::InitialLoad)
         }
         Some(s) => match (&s.current, &s.old) {
             (None, None) => {
@@ -120,8 +133,7 @@ pub fn would_load(
                     old: None,
                     holders_of_old: BTreeSet::new(),
                 };
-                let new_snap = with_module(snap, module.clone(), new_state);
-                (new_snap, LoadOutcome::InitialLoad)
+                (Some(new_state), LoadOutcome::InitialLoad)
             }
             (None, Some(v_old)) => {
                 // Deleted state: current moved to old via would_delete.
@@ -134,7 +146,7 @@ pub fn would_load(
                 // in the old slot. Callers that need to distinguish same-
                 // label reloads should soft-purge the old slot first.
                 if v_old == &new_version {
-                    return (snap.clone(), LoadOutcome::AlreadyCurrent);
+                    return (None, LoadOutcome::AlreadyCurrent);
                 }
                 // Different-label case. OTP's code_server.erl:323-329 checks
                 // `erlang:module_loaded(Mod)` before deciding whether to
@@ -161,14 +173,13 @@ pub fn would_load(
                     old: Some(v_old.clone()),
                     holders_of_old: s.holders_of_old.clone(),
                 };
-                let new_snap = with_module(snap, module.clone(), new_state);
-                (new_snap, LoadOutcome::LoadedIntoDeletedSlot)
+                (Some(new_state), LoadOutcome::LoadedIntoDeletedSlot)
             }
             (Some(current_ver), old_slot) => {
                 if current_ver == &new_version {
                     // Label-as-identity: see scope doc "Model simplifications"
                     // for the current-slot same-label simplification.
-                    return (snap.clone(), LoadOutcome::AlreadyCurrent);
+                    return (None, LoadOutcome::AlreadyCurrent);
                 }
                 match old_slot {
                     None => {
@@ -177,8 +188,7 @@ pub fn would_load(
                             old: Some(current_ver.clone()),
                             holders_of_old: BTreeSet::new(),
                         };
-                        let new_snap = with_module(snap, module.clone(), new_state);
-                        (new_snap, LoadOutcome::LoadedAfterShift)
+                        (Some(new_state), LoadOutcome::LoadedAfterShift)
                     }
                     Some(_) => {
                         let killed = s.holders_of_old.clone();
@@ -187,8 +197,7 @@ pub fn would_load(
                             old: Some(current_ver.clone()),
                             holders_of_old: BTreeSet::new(),
                         };
-                        let new_snap = with_module(snap, module.clone(), new_state);
-                        (new_snap, LoadOutcome::LoadedWithAutoPurge { killed })
+                        (Some(new_state), LoadOutcome::LoadedWithAutoPurge { killed })
                     }
                 }
             }
@@ -474,12 +483,12 @@ pub fn would_atomic_load(
     }
 
     // Pre-pass 2 + application: not_purged check (beam_bif_load.c:443-455).
-    let mut acc = snap.clone();
+    let mut predicted_modules = snap.modules.clone();
     let mut outcomes: Vec<(Atom, LoadOutcome)> = Vec::new();
     let mut not_purged: BTreeSet<Atom> = BTreeSet::new();
 
     for (module, version) in modules {
-        let (next, outcome) = would_load(&acc, module, version.clone());
+        let (new_state, outcome) = load_transition(predicted_modules.get(module), version.clone());
         if matches!(outcome, LoadOutcome::LoadedWithAutoPurge { .. }) {
             // This module cannot be loaded atomically: both version slots are
             // full, so loading a new version would need an auto-purge of the
@@ -490,7 +499,9 @@ pub fn would_atomic_load(
             // abort -- curr.code_hdr is NULL there, so the guard does not fire.
             not_purged.insert(module.clone());
         } else {
-            acc = next;
+            if let Some(new_state) = new_state {
+                predicted_modules.insert(module.clone(), new_state);
+            }
             outcomes.push((module.clone(), outcome));
         }
     }
@@ -505,7 +516,12 @@ pub fn would_atomic_load(
         );
     }
 
-    (acc, AtomicLoadOutcome::Loaded { outcomes })
+    (
+        Snapshot {
+            modules: predicted_modules,
+        },
+        AtomicLoadOutcome::Loaded { outcomes },
+    )
 }
 
 // ---------------------------------------------------------------------------
