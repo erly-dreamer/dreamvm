@@ -466,7 +466,9 @@ nothing to cover here that isn't already covered there.
   steady-state send/poll message throughput per connected peer.
 - Budget: connect latency dominated by TCP round-trips and handshake
   (not by this adapter); the async layer adds negligible overhead
-  over the raw socket. Idle: zero CPU (parked at the read future).
+  over the raw socket. Partial writes advance through the reusable
+  write buffer without shifting the queued suffix. Idle: zero CPU
+  (parked at the read future).
 - Benchmarks: deferred per ADR 0015. A meaningful budget number
   requires a representative caller workload; the crate ships as a
   foundational async I/O wrapper with no performance-sensitive

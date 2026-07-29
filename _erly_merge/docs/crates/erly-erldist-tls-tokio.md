@@ -469,8 +469,9 @@ policy. Decode errors surface typed; format boundary errors do not panic.
   send/poll on an already-connected socket.
 - **Budget.** Connect should typically stay under 200 ms on loopback.
   Steady-state send/poll should add only tokio scheduling, rustls
-  framing, and sans-io dist encode/decode work. Idle CPU is zero
-  (parked tasks).
+  framing, and sans-io dist encode/decode work. Partial plaintext
+  writes advance through the reusable queue without shifting its
+  residual suffix. Idle CPU is zero (parked tasks).
 - **Benchmarks.** Deferred for v0.1 per ADR 0015, matching the
   plaintext tokio and TLS blocking siblings. A meaningful budget
   number requires a representative tokio TLS workload shape; the test

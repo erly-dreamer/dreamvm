@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
@@ -72,7 +72,11 @@ pub(crate) struct TlsDistState {
     backpressure_warned: bool,
     local_node_name: NodeName,
     local_creation: u32,
-    pub(crate) write_buf: Vec<u8>,
+    /// Plaintext queued for rustls.
+    ///
+    /// `BytesMut::advance` consumes plaintext accepted by rustls without
+    /// shifting the remaining plaintext after every partial write.
+    pub(crate) write_buf: BytesMut,
     read_buf: BytesMut,
 }
 
@@ -123,7 +127,7 @@ impl TlsDistState {
             backpressure_warned: false,
             local_node_name,
             local_creation,
-            write_buf: Vec::new(),
+            write_buf: BytesMut::new(),
             read_buf: BytesMut::with_capacity(4096),
         }
     }
@@ -941,7 +945,7 @@ where
             // more" to avoid spinning.
             Poll::Ready(Ok(0)) => break,
             Poll::Ready(Ok(n)) => {
-                state.write_buf.drain(..n);
+                state.write_buf.advance(n);
             }
             Poll::Pending => break,
             Poll::Ready(Err(e)) => return Err(TlsDistTokioError::Write(e)),
@@ -1142,7 +1146,7 @@ mod tests {
         );
 
         // Push a byte into the write buffer to simulate pending user data.
-        state.write_buf.push(0xff);
+        state.write_buf.extend_from_slice(&[0xff]);
         assert!(
             !state.should_send_tick(),
             "should_send_tick must return false when write buffer has pending data"

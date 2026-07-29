@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use erly_erldist::{
@@ -75,7 +75,10 @@ pub(crate) struct AsyncDistState {
     pub(crate) local_node_name: NodeName,
     pub(crate) local_creation: u32,
     /// Write buffer; bytes not yet flushed to the socket.
-    pub(crate) write_buf: Vec<u8>,
+    ///
+    /// `BytesMut::advance` consumes successfully written prefixes without
+    /// shifting the remaining bytes on every partial socket write.
+    pub(crate) write_buf: BytesMut,
     pub(crate) read_buf: BytesMut,
 }
 
@@ -123,7 +126,7 @@ impl AsyncDistState {
             backpressure_warned: false,
             local_node_name,
             local_creation,
-            write_buf: Vec::new(),
+            write_buf: BytesMut::new(),
             read_buf: BytesMut::with_capacity(4096),
         }
     }
@@ -442,7 +445,7 @@ where
         }
     }
     if flushed > 0 {
-        state.write_buf.drain(..flushed);
+        state.write_buf.advance(flushed);
         state.bytes_sent += flushed as u64;
         state.last_write_at = Instant::now();
         state.check_backpressure();
@@ -456,6 +459,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     use erly_erldist::{
@@ -463,6 +469,7 @@ mod tests {
         PeerInfo,
     };
     use erly_symbols::NodeName;
+    use tokio::io::AsyncWrite;
 
     use super::AsyncDistState;
     use crate::options::ConnectOptions;
@@ -570,6 +577,38 @@ mod tests {
         state
     }
 
+    struct OneChunkPerPoll {
+        written: Vec<u8>,
+        chunk_len: usize,
+        ready: bool,
+    }
+
+    impl AsyncWrite for OneChunkPerPoll {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.ready {
+                self.ready = true;
+                return Poll::Pending;
+            }
+
+            self.ready = false;
+            let len = buf.len().min(self.chunk_len);
+            self.written.extend_from_slice(&buf[..len]);
+            Poll::Ready(Ok(len))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     /// `should_send_tick` returns false when the write buffer has pending bytes
     /// and the peer is a published (visible) peer, even when the tick interval
     /// has elapsed.
@@ -596,7 +635,7 @@ mod tests {
         );
 
         // Simulate pending user data in the write buffer.
-        state.write_buf.push(0xff);
+        state.write_buf.extend_from_slice(&[0xff]);
         assert!(
             !state.should_send_tick(),
             "should_send_tick must return false for published peer with pending write data"
@@ -624,7 +663,7 @@ mod tests {
             "precondition: peer must be hidden (Published not set)"
         );
         // Simulate pending write data.
-        state.write_buf.push(0xff);
+        state.write_buf.extend_from_slice(&[0xff]);
         // bytes_received == bytes_received_at_last_tick == 0: nothing read yet.
         assert_eq!(
             state.bytes_received, state.bytes_received_at_last_tick,
@@ -711,6 +750,30 @@ mod tests {
         let mut got = [0u8; 5];
         server.read_exact(&mut got).await.expect("read");
         assert_eq!(got, payload, "peer received exactly the queued bytes");
+    }
+
+    #[test]
+    fn repeated_partial_flushes_preserve_the_exact_unwritten_suffix() {
+        let payload = (0_u8..17).collect::<Vec<_>>();
+        let mut state = make_state_with_flags(DFlags::default());
+        state.write_buf.extend_from_slice(&payload);
+        let mut writer = OneChunkPerPoll {
+            written: Vec::new(),
+            chunk_len: 3,
+            ready: true,
+        };
+
+        let mut consumed = 0;
+        while !state.write_buf.is_empty() {
+            let flushed =
+                super::try_flush_write_buf(&mut writer, &mut state).expect("partial flush");
+            assert!(flushed > 0);
+            consumed += flushed;
+            assert_eq!(&state.write_buf[..], &payload[consumed..]);
+        }
+
+        assert_eq!(writer.written, payload);
+        assert_eq!(state.bytes_sent, payload.len() as u64);
     }
 
     /// A non-blocking flush against a peer that has stopped reading eventually
