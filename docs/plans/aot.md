@@ -80,9 +80,10 @@ DREAM can link, materialize, bind, or execute an AOT object.
 > supplies their manifest identities. Canonical select-case vectors use the
 > same path, and operand vectors encode literal references as dense ordinals
 > rather than pointers. Every current bit-syntax command variant has an
-> exhaustive stable tagged encoding. Static assembly, artifact decoding and
-> runtime materialization, registration, and execution remain separate later
-> slices.
+> exhaustive stable tagged encoding. Strict decoding reconstructs every
+> current material family after verifying its manifest identity and canonical
+> envelope. Static assembly, object-section discovery, runtime
+> materialization, registration, and execution remain separate later slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -145,9 +146,9 @@ backend-neutral Cranelift declaration/definition/lowering, stable typed
 materialization stores, an indirect validated runtime-helper catalog, and one
 private complete object-plus-manifest product for portable literals and
 select-case, operand, and bit-syntax vectors. JIT finalization and
-executable-memory ownership remain in the JIT adapter. Static linking,
-artifact decoding and runtime materialization, registration, and execution
-remain absent.
+executable-memory ownership remain in the JIT adapter. Canonical static
+material decoding is complete. Static linking, object-section discovery,
+runtime materialization, registration, and execution remain absent.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -191,8 +192,10 @@ manifest. The manifest binds the exact persistent key, object digest, ABI
 requirements, definitions, catalog order, local contexts, rejected entries,
 and relocations back to the object bytes. Context bindings describe the dense
 runtime table; relocations independently describe actual final-object call
-sites and must all resolve through that table. Assembly, artifact decoding and
-runtime materialization, registration, and execution remain open.
+sites and must all resolve through that table. Assembly, object-section
+discovery, runtime materialization, registration, and execution remain open.
+The typed material decoder is complete, but no consumer discovers those blobs
+in a linked object or turns them into a generation-owned runtime store yet.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

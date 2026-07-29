@@ -1,5 +1,5 @@
 use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
-use dreamvm_native_code::{ArtifactMaterial, ArtifactMaterialKind};
+use dreamvm_native_code::{ArtifactManifestError, ArtifactMaterial, ArtifactMaterialKind};
 use dreamvm_term::Term;
 
 use crate::context::MaterialOperand;
@@ -29,10 +29,413 @@ pub(crate) enum ArtifactMaterialEncodingError {
     InvalidLiteralReference { ordinal: usize },
 }
 
+/// One decoded operand from a static artifact material table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedArtifactOperand {
+    /// Exact immediate word consumed by the generated helper.
+    Immediate(u64),
+    /// Dense ordinal of a literal material in the owning definition.
+    Literal(u32),
+}
+
+/// Typed value reconstructed from one canonical static artifact material blob.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodedArtifactMaterial {
+    /// One portable ETF literal.
+    Literal(Term),
+    /// Dense select values and their exact BEAM labels.
+    SelectCases(Vec<(Term, u32)>),
+    /// Immediate words and dense literal references.
+    OperandEncoding(Vec<DecodedArtifactOperand>),
+    /// Typed bit-syntax match commands.
+    BitSyntaxCommands(Vec<BsMatchCommand>),
+}
+
+/// Why a retained static artifact material cannot be decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum StaticArtifactMaterialDecodeError {
+    /// The bytes do not match the identity recorded in the artifact manifest.
+    #[error(transparent)]
+    Identity(#[from] ArtifactManifestError),
+    /// The fixed material prefix did not match.
+    #[error("invalid static artifact material magic")]
+    InvalidMagic,
+    /// The material encoding version is not supported.
+    #[error("unsupported static artifact material encoding version {0}")]
+    UnsupportedVersion(u16),
+    /// The encoded material kind differs from the manifest record.
+    #[error("static artifact material kind {actual} does not match {expected:?}")]
+    KindMismatch {
+        /// Kind recorded by the validated manifest.
+        expected: ArtifactMaterialKind,
+        /// Raw kind byte carried by the material envelope.
+        actual: u8,
+    },
+    /// Reserved envelope flags must remain zero.
+    #[error("static artifact material reserved flags are nonzero: {0:#04x}")]
+    NonzeroFlags(u8),
+    /// A declared byte length cannot be represented on this host.
+    #[error("static artifact material {what} length does not fit this host: {value}")]
+    HostSize {
+        /// Field being converted.
+        what: &'static str,
+        /// Encoded value.
+        value: u64,
+    },
+    /// The envelope or payload ended before a complete value was present.
+    #[error("truncated static artifact material")]
+    Truncated,
+    /// The declared payload length does not consume the complete blob.
+    #[error(
+        "static artifact material payload length mismatch: declared {declared}, actual {actual}"
+    )]
+    PayloadLengthMismatch {
+        /// Payload bytes named by the envelope.
+        declared: usize,
+        /// Payload bytes physically present.
+        actual: usize,
+    },
+    /// A literal or select key is not canonical one-term ETF.
+    #[error("static artifact {kind:?} ETF payload is invalid: {source}")]
+    TermEtf {
+        /// Material family containing the term.
+        kind: ArtifactMaterialKind,
+        /// ETF decoder failure.
+        #[source]
+        source: dreamvm_etf::EtfError,
+    },
+    /// An ETF field contains bytes after its first complete term.
+    #[error(
+        "static artifact {kind:?} ETF field has trailing bytes: consumed {consumed} of {encoded}"
+    )]
+    TrailingTermBytes {
+        /// Material family containing the term.
+        kind: ArtifactMaterialKind,
+        /// Bytes consumed by the one-term decoder.
+        consumed: usize,
+        /// Bytes present in the length-delimited field.
+        encoded: usize,
+    },
+    /// A term decodes but does not use the emitter's canonical ETF bytes.
+    #[error("static artifact {kind:?} ETF field is not canonically encoded")]
+    NonCanonicalTermEtf {
+        /// Material family containing the term.
+        kind: ArtifactMaterialKind,
+    },
+    /// An operand tag is outside the versioned inventory.
+    #[error("unknown static artifact operand tag {0}")]
+    UnknownOperandTag(u8),
+    /// A bit-syntax command tag is outside the versioned inventory.
+    #[error("unknown static artifact bit-syntax command tag {0}")]
+    UnknownBitSyntaxTag(u8),
+    /// A bit-syntax flag uses a reserved bit.
+    #[error("static artifact bit-syntax flags use reserved bits: {0:#04x}")]
+    InvalidBitSyntaxFlags(u8),
+    /// An optional-size tag is neither absent nor present.
+    #[error("unknown static artifact optional-size tag {0}")]
+    UnknownOptionalSizeTag(u8),
+    /// A register tag is neither X nor Y.
+    #[error("unknown static artifact register tag {0}")]
+    UnknownRegisterTag(u8),
+    /// Complete records were followed by unconsumed payload bytes.
+    #[error("static artifact {kind:?} payload has {trailing} trailing bytes")]
+    TrailingPayload {
+        /// Material family being decoded.
+        kind: ArtifactMaterialKind,
+        /// Unconsumed payload byte count.
+        trailing: usize,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SerializedArtifactMaterial {
     kind: ArtifactMaterialKind,
     bytes: Vec<u8>,
+}
+
+/// Validate and decode one material blob named by a static artifact manifest.
+///
+/// The manifest identity is checked before parsing. Decoding grows result
+/// vectors only after each complete record is present, so a large count in a
+/// truncated blob cannot drive an allocation of that declared size.
+pub fn decode_static_artifact_material(
+    expected: ArtifactMaterial,
+    bytes: &[u8],
+) -> Result<DecodedArtifactMaterial, StaticArtifactMaterialDecodeError> {
+    expected.validate_bytes(bytes)?;
+    let payload = decode_envelope(expected.kind(), bytes)?;
+    let mut decoder = MaterialDecoder::new(payload);
+    let decoded = match expected.kind() {
+        ArtifactMaterialKind::LiteralEtf => {
+            DecodedArtifactMaterial::Literal(decode_term(expected.kind(), payload)?)
+        }
+        ArtifactMaterialKind::SelectCases => {
+            let count = decoder.u32()?;
+            let mut cases = Vec::new();
+            for _ in 0..count {
+                let etf_len = decoder.host_len("select-case ETF bytes")?;
+                let value = decode_term(expected.kind(), decoder.bytes(etf_len)?)?;
+                let label = decoder.u32()?;
+                cases.push((value, label));
+            }
+            decoder.finish(expected.kind())?;
+            DecodedArtifactMaterial::SelectCases(cases)
+        }
+        ArtifactMaterialKind::OperandEncoding => {
+            let count = decoder.u32()?;
+            let mut operands = Vec::new();
+            for _ in 0..count {
+                operands.push(match decoder.u8()? {
+                    1 => DecodedArtifactOperand::Immediate(decoder.u64()?),
+                    2 => DecodedArtifactOperand::Literal(decoder.u32()?),
+                    tag => return Err(StaticArtifactMaterialDecodeError::UnknownOperandTag(tag)),
+                });
+            }
+            decoder.finish(expected.kind())?;
+            DecodedArtifactMaterial::OperandEncoding(operands)
+        }
+        ArtifactMaterialKind::BitSyntaxCommands => {
+            let count = decoder.u32()?;
+            let mut commands = Vec::new();
+            for _ in 0..count {
+                commands.push(decode_bs_command(&mut decoder)?);
+            }
+            decoder.finish(expected.kind())?;
+            DecodedArtifactMaterial::BitSyntaxCommands(commands)
+        }
+    };
+    Ok(decoded)
+}
+
+fn decode_envelope(
+    expected: ArtifactMaterialKind,
+    bytes: &[u8],
+) -> Result<&[u8], StaticArtifactMaterialDecodeError> {
+    if bytes.len() < MATERIAL_HEADER_LEN {
+        return Err(StaticArtifactMaterialDecodeError::Truncated);
+    }
+    if &bytes[..MATERIAL_MAGIC.len()] != MATERIAL_MAGIC {
+        return Err(StaticArtifactMaterialDecodeError::InvalidMagic);
+    }
+    let version = u16::from_le_bytes(
+        bytes[8..10]
+            .try_into()
+            .expect("length check covers material version"),
+    );
+    if version != MATERIAL_ENCODING_VERSION {
+        return Err(StaticArtifactMaterialDecodeError::UnsupportedVersion(
+            version,
+        ));
+    }
+    if bytes[10] != expected as u8 {
+        return Err(StaticArtifactMaterialDecodeError::KindMismatch {
+            expected,
+            actual: bytes[10],
+        });
+    }
+    if bytes[11] != 0 {
+        return Err(StaticArtifactMaterialDecodeError::NonzeroFlags(bytes[11]));
+    }
+    let encoded_len = u64::from_le_bytes(
+        bytes[12..20]
+            .try_into()
+            .expect("length check covers material payload length"),
+    );
+    let declared =
+        usize::try_from(encoded_len).map_err(|_| StaticArtifactMaterialDecodeError::HostSize {
+            what: "payload",
+            value: encoded_len,
+        })?;
+    let actual = bytes.len() - MATERIAL_HEADER_LEN;
+    if declared != actual {
+        return Err(StaticArtifactMaterialDecodeError::PayloadLengthMismatch { declared, actual });
+    }
+    Ok(&bytes[MATERIAL_HEADER_LEN..])
+}
+
+fn decode_term(
+    kind: ArtifactMaterialKind,
+    bytes: &[u8],
+) -> Result<Term, StaticArtifactMaterialDecodeError> {
+    let (term, consumed) = dreamvm_etf::binary_to_term_used(bytes)
+        .map_err(|source| StaticArtifactMaterialDecodeError::TermEtf { kind, source })?;
+    if consumed != bytes.len() {
+        return Err(StaticArtifactMaterialDecodeError::TrailingTermBytes {
+            kind,
+            consumed,
+            encoded: bytes.len(),
+        });
+    }
+    let canonical = dreamvm_etf::term_to_binary(&term)
+        .map_err(|source| StaticArtifactMaterialDecodeError::TermEtf { kind, source })?;
+    if canonical != bytes {
+        return Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf { kind });
+    }
+    Ok(term)
+}
+
+fn decode_bs_command(
+    decoder: &mut MaterialDecoder<'_>,
+) -> Result<BsMatchCommand, StaticArtifactMaterialDecodeError> {
+    let tag = decoder.u8()?;
+    Ok(match tag {
+        1 => BsMatchCommand::EnsureAtLeast {
+            size: decoder.u64()?,
+            unit: decoder.u32()?,
+        },
+        2 => BsMatchCommand::EnsureExactly {
+            stride: decoder.u64()?,
+        },
+        3 => BsMatchCommand::Integer {
+            live: decoder.u32()?,
+            flags: decode_bs_flags(decoder.u8()?)?,
+            size: decoder.u64()?,
+            unit: decoder.u32()?,
+            dst: decode_register(decoder)?,
+        },
+        4 => {
+            let live = decoder.u32()?;
+            let flags = decode_bs_flags(decoder.u8()?)?;
+            let size = match decoder.u8()? {
+                0 => None,
+                1 => Some(decoder.u64()?),
+                tag => {
+                    return Err(StaticArtifactMaterialDecodeError::UnknownOptionalSizeTag(
+                        tag,
+                    ));
+                }
+            };
+            BsMatchCommand::Binary {
+                live,
+                flags,
+                size,
+                unit: decoder.u32()?,
+                dst: decode_register(decoder)?,
+            }
+        }
+        5 => BsMatchCommand::Eq {
+            bits: decoder.u64()?,
+            value: decoder.i64()?,
+        },
+        6 => BsMatchCommand::Skip {
+            stride: decoder.u64()?,
+        },
+        7 => BsMatchCommand::GetTail {
+            live: decoder.u32()?,
+            unit: decoder.u32()?,
+            dst: decode_register(decoder)?,
+        },
+        8 => BsMatchCommand::Utf8 {
+            live: decoder.u32()?,
+            flags: decode_bs_flags(decoder.u8()?)?,
+            dst: decode_register(decoder)?,
+        },
+        9 => BsMatchCommand::Utf16 {
+            live: decoder.u32()?,
+            flags: decode_bs_flags(decoder.u8()?)?,
+            dst: decode_register(decoder)?,
+        },
+        10 => BsMatchCommand::Utf32 {
+            live: decoder.u32()?,
+            flags: decode_bs_flags(decoder.u8()?)?,
+            dst: decode_register(decoder)?,
+        },
+        tag => {
+            return Err(StaticArtifactMaterialDecodeError::UnknownBitSyntaxTag(tag));
+        }
+    })
+}
+
+fn decode_bs_flags(encoded: u8) -> Result<BsFieldFlags, StaticArtifactMaterialDecodeError> {
+    if encoded & !0b111 != 0 {
+        return Err(StaticArtifactMaterialDecodeError::InvalidBitSyntaxFlags(
+            encoded,
+        ));
+    }
+    Ok(BsFieldFlags {
+        little: encoded & 1 != 0,
+        signed: encoded & 2 != 0,
+        native: encoded & 4 != 0,
+    })
+}
+
+fn decode_register(
+    decoder: &mut MaterialDecoder<'_>,
+) -> Result<Register, StaticArtifactMaterialDecodeError> {
+    let kind = decoder.u8()?;
+    let index = decoder.u16()?;
+    match kind {
+        1 => Ok(Register::X(index)),
+        2 => Ok(Register::Y(index)),
+        tag => Err(StaticArtifactMaterialDecodeError::UnknownRegisterTag(tag)),
+    }
+}
+
+struct MaterialDecoder<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> MaterialDecoder<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, cursor: 0 }
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], StaticArtifactMaterialDecodeError> {
+        let end = self
+            .cursor
+            .checked_add(len)
+            .ok_or(StaticArtifactMaterialDecodeError::Truncated)?;
+        let value = self
+            .bytes
+            .get(self.cursor..end)
+            .ok_or(StaticArtifactMaterialDecodeError::Truncated)?;
+        self.cursor = end;
+        Ok(value)
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], StaticArtifactMaterialDecodeError> {
+        self.bytes(N)?
+            .try_into()
+            .map_err(|_| StaticArtifactMaterialDecodeError::Truncated)
+    }
+
+    fn u8(&mut self) -> Result<u8, StaticArtifactMaterialDecodeError> {
+        Ok(self.take::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, StaticArtifactMaterialDecodeError> {
+        Ok(u16::from_le_bytes(self.take()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, StaticArtifactMaterialDecodeError> {
+        Ok(u32::from_le_bytes(self.take()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, StaticArtifactMaterialDecodeError> {
+        Ok(u64::from_le_bytes(self.take()?))
+    }
+
+    fn i64(&mut self) -> Result<i64, StaticArtifactMaterialDecodeError> {
+        Ok(i64::from_le_bytes(self.take()?))
+    }
+
+    fn host_len(&mut self, what: &'static str) -> Result<usize, StaticArtifactMaterialDecodeError> {
+        let value = self.u64()?;
+        usize::try_from(value)
+            .map_err(|_| StaticArtifactMaterialDecodeError::HostSize { what, value })
+    }
+
+    fn finish(&self, kind: ArtifactMaterialKind) -> Result<(), StaticArtifactMaterialDecodeError> {
+        if self.cursor == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(StaticArtifactMaterialDecodeError::TrailingPayload {
+                kind,
+                trailing: self.bytes.len() - self.cursor,
+            })
+        }
+    }
 }
 
 impl SerializedArtifactMaterial {
@@ -242,7 +645,9 @@ mod tests {
     use crate::context::{MaterialOperand, MaterializationStore};
 
     use super::{
-        MATERIAL_ENCODING_VERSION, MATERIAL_HEADER_LEN, MATERIAL_MAGIC, SerializedArtifactMaterial,
+        DecodedArtifactMaterial, DecodedArtifactOperand, MATERIAL_ENCODING_VERSION,
+        MATERIAL_HEADER_LEN, MATERIAL_MAGIC, SerializedArtifactMaterial,
+        StaticArtifactMaterialDecodeError, decode_static_artifact_material,
     };
 
     fn take<const N: usize>(bytes: &[u8], cursor: &mut usize) -> [u8; N] {
@@ -300,6 +705,11 @@ mod tests {
             .identity()
             .validate_bytes(bytes)
             .expect("identity covers the complete typed blob");
+        assert_eq!(
+            decode_static_artifact_material(material.identity(), bytes)
+                .expect("literal material decodes"),
+            DecodedArtifactMaterial::Literal(value)
+        );
     }
 
     #[test]
@@ -340,6 +750,11 @@ mod tests {
             .identity()
             .validate_bytes(bytes)
             .expect("identity covers exact cases blob");
+        assert_eq!(
+            decode_static_artifact_material(material.identity(), bytes)
+                .expect("select-case material decodes"),
+            DecodedArtifactMaterial::SelectCases(cases)
+        );
     }
 
     #[test]
@@ -371,6 +786,14 @@ mod tests {
             .identity()
             .validate_bytes(bytes)
             .expect("identity covers exact operand blob");
+        assert_eq!(
+            decode_static_artifact_material(material.identity(), bytes)
+                .expect("operand material decodes"),
+            DecodedArtifactMaterial::OperandEncoding(vec![
+                DecodedArtifactOperand::Immediate(u64::MAX),
+                DecodedArtifactOperand::Literal(0),
+            ])
+        );
     }
 
     #[test]
@@ -513,5 +936,122 @@ mod tests {
             .identity()
             .validate_bytes(bytes)
             .expect("identity covers exact bit-syntax blob");
+        assert_eq!(
+            decode_static_artifact_material(material.identity(), bytes)
+                .expect("bit-syntax material decodes"),
+            DecodedArtifactMaterial::BitSyntaxCommands(commands)
+        );
+    }
+
+    fn reidentify(
+        kind: ArtifactMaterialKind,
+        bytes: &[u8],
+    ) -> dreamvm_native_code::ArtifactMaterial {
+        dreamvm_native_code::ArtifactMaterial::from_bytes(kind, bytes)
+    }
+
+    #[test]
+    fn material_decoder_rejects_noncanonical_envelopes_and_payloads() {
+        let material =
+            SerializedArtifactMaterial::literal_etf(&Term::from(7_i64)).expect("portable literal");
+
+        let mut damaged = material.bytes().to_vec();
+        damaged[0] = b'X';
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::LiteralEtf, &damaged),
+                &damaged
+            ),
+            Err(StaticArtifactMaterialDecodeError::InvalidMagic)
+        ));
+
+        let mut damaged = material.bytes().to_vec();
+        damaged[8..10].copy_from_slice(&2_u16.to_le_bytes());
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::LiteralEtf, &damaged),
+                &damaged
+            ),
+            Err(StaticArtifactMaterialDecodeError::UnsupportedVersion(2))
+        ));
+
+        let mut damaged = material.bytes().to_vec();
+        damaged[10] = ArtifactMaterialKind::SelectCases as u8;
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::LiteralEtf, &damaged),
+                &damaged
+            ),
+            Err(StaticArtifactMaterialDecodeError::KindMismatch {
+                expected: ArtifactMaterialKind::LiteralEtf,
+                actual
+            }) if actual == ArtifactMaterialKind::SelectCases as u8
+        ));
+
+        let mut damaged = material.bytes().to_vec();
+        damaged[11] = 1;
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::LiteralEtf, &damaged),
+                &damaged
+            ),
+            Err(StaticArtifactMaterialDecodeError::NonzeroFlags(1))
+        ));
+
+        let mut damaged = material.bytes().to_vec();
+        damaged[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::LiteralEtf, &damaged),
+                &damaged
+            ),
+            Err(StaticArtifactMaterialDecodeError::PayloadLengthMismatch { .. })
+                | Err(StaticArtifactMaterialDecodeError::HostSize { .. })
+        ));
+
+        let mut damaged = material.bytes().to_vec();
+        damaged.push(0);
+        let payload_len = u64::try_from(damaged.len() - MATERIAL_HEADER_LEN).unwrap();
+        damaged[12..20].copy_from_slice(&payload_len.to_le_bytes());
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::LiteralEtf, &damaged),
+                &damaged
+            ),
+            Err(StaticArtifactMaterialDecodeError::TrailingTermBytes {
+                consumed: 3,
+                encoded: 4,
+                ..
+            })
+        ));
+
+        let mut alternate_integer = material.bytes()[..MATERIAL_HEADER_LEN].to_vec();
+        alternate_integer.extend_from_slice(&[131, 98, 0, 0, 0, 7]);
+        alternate_integer[12..20].copy_from_slice(&6_u64.to_le_bytes());
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::LiteralEtf, &alternate_integer),
+                &alternate_integer
+            ),
+            Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf {
+                kind: ArtifactMaterialKind::LiteralEtf
+            })
+        ));
+    }
+
+    #[test]
+    fn material_decoder_rejects_large_truncated_counts_without_preallocation() {
+        let material = SerializedArtifactMaterial::operand_encoding(&[])
+            .expect("empty operand material is canonical");
+        let mut damaged = material.bytes().to_vec();
+        damaged[MATERIAL_HEADER_LEN..].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(matches!(
+            decode_static_artifact_material(
+                reidentify(ArtifactMaterialKind::OperandEncoding, &damaged),
+                &damaged
+            ),
+            Err(StaticArtifactMaterialDecodeError::Truncated)
+        ));
     }
 }

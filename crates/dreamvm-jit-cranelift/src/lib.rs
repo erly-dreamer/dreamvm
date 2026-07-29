@@ -57,6 +57,8 @@
 //! - [`DispatchTable`] resolves cross-module calls through versioned slots.
 //! - [`emit_static_module_artifact`] produces the exact object and manifest
 //!   pair consumed by generated-project assembly.
+//! - [`decode_static_artifact_material`] validates and reconstructs typed
+//!   runtime materials from retained object data.
 //!
 //! ## Related crates
 //!
@@ -86,6 +88,10 @@ mod dispatch;
 mod frame;
 mod shims;
 
+pub use artifact_material::{
+    DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
+    decode_static_artifact_material,
+};
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
     StaticArtifactEmissionError, StaticModuleArtifact, emit_static_module_artifact,

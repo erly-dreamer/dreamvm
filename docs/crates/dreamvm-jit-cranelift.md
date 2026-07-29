@@ -295,9 +295,12 @@ consuming split for the assembly driver.
 
 Portable literals and select-case vectors are embedded as canonical object
 data, as are pointer-free operand vectors. The current bit-syntax command
-family has an exhaustive typed encoding too. This remains an internal AOT
-product because no generated-project emitter, static-link consumer, artifact
-decoder, runtime materializer, or runtime binding path consumes it.
+family has an exhaustive typed encoding too. The static material decoder
+verifies the manifest identity before parsing, rejects noncanonical envelopes
+and typed payloads, and reconstructs every current material family without
+preallocating from an untrusted record count. This remains an internal AOT
+product because no generated-project emitter, static-link consumer, runtime
+materializer, or runtime binding path consumes it.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
@@ -459,8 +462,9 @@ rejection of machine imports, defined but unbound targets, invalid material
 references, and nonportable terms. Cursor-based tests cover every current
 bit-syntax command field, and a real bit-syntax BEAM proves deterministic
 object and manifest identities through the production assembly seam. Generated
-project materialization, static linking, artifact decoding and runtime
-materialization, registration, and execution remain open.
+project materialization, static linking, object-section discovery, runtime
+materialization, registration, and execution remain open. Strict decoding of
+the canonical typed material blobs is complete.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples
