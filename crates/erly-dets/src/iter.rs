@@ -9,6 +9,7 @@ use crate::error::DetsError;
 use crate::file::{DetsFile, DetsObject};
 use crate::header::{HEADEND, TableType};
 use erly_etf::Term;
+use std::collections::VecDeque;
 
 /// `?ACTIVE = 0x12345678` from `dets.hrl:36`.
 const ACTIVE: u32 = 0x1234_5678;
@@ -29,11 +30,10 @@ pub(crate) struct ObjectIter<'a> {
     keypos: u32,
     slot_count: u32,
     next_slot: u32,
-    /// Pending objects from the last decoded collection. Each
-    /// collection may yield multiple objects (set: one per key;
-    /// bag/duplicate_bag: multiple per key, multiple keys per
-    /// collection). We decode all of them up-front and drain.
-    pending: std::vec::IntoIter<Result<DetsObject, DetsError>>,
+    /// Pending objects from the last decoded collection. Capacity
+    /// is retained as collections are drained so a table scan does
+    /// not allocate a fresh queue for every active slot.
+    pending: VecDeque<Result<DetsObject, DetsError>>,
     /// Cached part-array address for the most recently visited
     /// `part_no`, to avoid re-reading the segment-array pointer
     /// for every consecutive slot in the same part.
@@ -51,7 +51,7 @@ impl<'a> ObjectIter<'a> {
             keypos: file.header.keypos,
             slot_count: file.header.next,
             next_slot: 0,
-            pending: Vec::new().into_iter(),
+            pending: VecDeque::new(),
             cached_part: None,
             cached_seg: None,
         }
@@ -75,7 +75,7 @@ impl<'a> ObjectIter<'a> {
             keypos: file.header.keypos,
             slot_count,
             next_slot,
-            pending: Vec::new().into_iter(),
+            pending: VecDeque::new(),
             cached_part: None,
             cached_seg: None,
         }
@@ -170,14 +170,15 @@ impl<'a> ObjectIter<'a> {
         }
         let body = &self.bytes[body_start as usize..body_end as usize];
 
-        let mut out: Vec<Result<DetsObject, DetsError>> = Vec::new();
+        debug_assert!(self.pending.is_empty());
         match self.table_type {
-            TableType::Set => decode_set_body(body, body_start, self.keypos, &mut out),
+            TableType::Set => {
+                decode_set_body(body, body_start, self.keypos, &mut self.pending);
+            }
             TableType::Bag | TableType::DuplicateBag => {
-                decode_bag_body(body, body_start, self.keypos, &mut out);
+                decode_bag_body(body, body_start, self.keypos, &mut self.pending);
             }
         }
-        self.pending = out.into_iter();
         Ok(())
     }
 }
@@ -187,7 +188,7 @@ impl<'a> Iterator for ObjectIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(item) = self.pending.next() {
+            if let Some(item) = self.pending.pop_front() {
                 return Some(item);
             }
             if self.next_slot >= self.slot_count {
@@ -231,14 +232,14 @@ fn decode_set_body(
     mut body: &[u8],
     body_offset: u32,
     keypos: u32,
-    out: &mut Vec<Result<DetsObject, DetsError>>,
+    out: &mut VecDeque<Result<DetsObject, DetsError>>,
 ) {
     let mut cursor: u32 = body_offset;
     while !body.is_empty() {
         let (obj_sz, rest) = match split_u32(body) {
             Some(v) => v,
             None => {
-                out.push(Err(DetsError::ObjectOverflow {
+                out.push_back(Err(DetsError::ObjectOverflow {
                     declared: 0,
                     offset: cursor,
                 }));
@@ -246,7 +247,7 @@ fn decode_set_body(
             }
         };
         if obj_sz < 4 {
-            out.push(Err(DetsError::ObjectOverflow {
+            out.push_back(Err(DetsError::ObjectOverflow {
                 declared: obj_sz,
                 offset: cursor,
             }));
@@ -254,14 +255,14 @@ fn decode_set_body(
         }
         let payload_len = (obj_sz - 4) as usize;
         if rest.len() < payload_len {
-            out.push(Err(DetsError::ObjectOverflow {
+            out.push_back(Err(DetsError::ObjectOverflow {
                 declared: obj_sz,
                 offset: cursor,
             }));
             return;
         }
         let (payload, tail) = rest.split_at(payload_len);
-        out.push(decode_object(payload, cursor + 4, keypos));
+        out.push_back(decode_object(payload, cursor + 4, keypos));
         cursor += obj_sz;
         body = tail;
     }
@@ -271,14 +272,14 @@ fn decode_bag_body(
     mut body: &[u8],
     body_offset: u32,
     keypos: u32,
-    out: &mut Vec<Result<DetsObject, DetsError>>,
+    out: &mut VecDeque<Result<DetsObject, DetsError>>,
 ) {
     let mut cursor: u32 = body_offset;
     while !body.is_empty() {
         let (group_size, after_group) = match split_u32(body) {
             Some(v) => v,
             None => {
-                out.push(Err(DetsError::ObjectOverflow {
+                out.push_back(Err(DetsError::ObjectOverflow {
                     declared: 0,
                     offset: cursor,
                 }));
@@ -286,7 +287,7 @@ fn decode_bag_body(
             }
         };
         if group_size < 4 {
-            out.push(Err(DetsError::ObjectOverflow {
+            out.push_back(Err(DetsError::ObjectOverflow {
                 declared: group_size,
                 offset: cursor,
             }));
@@ -301,7 +302,7 @@ fn decode_bag_body(
             let (obj_sz, rest) = match split_u32(body) {
                 Some(v) => v,
                 None => {
-                    out.push(Err(DetsError::ObjectOverflow {
+                    out.push_back(Err(DetsError::ObjectOverflow {
                         declared: 0,
                         offset: cursor,
                     }));
@@ -309,7 +310,7 @@ fn decode_bag_body(
                 }
             };
             if obj_sz < 4 || obj_sz > remaining {
-                out.push(Err(DetsError::ObjectOverflow {
+                out.push_back(Err(DetsError::ObjectOverflow {
                     declared: obj_sz,
                     offset: cursor,
                 }));
@@ -317,14 +318,14 @@ fn decode_bag_body(
             }
             let payload_len = (obj_sz - 4) as usize;
             if rest.len() < payload_len {
-                out.push(Err(DetsError::ObjectOverflow {
+                out.push_back(Err(DetsError::ObjectOverflow {
                     declared: obj_sz,
                     offset: cursor,
                 }));
                 return;
             }
             let (payload, tail) = rest.split_at(payload_len);
-            out.push(decode_object(payload, cursor + 4, keypos));
+            out.push_back(decode_object(payload, cursor + 4, keypos));
             cursor += obj_sz;
             body = tail;
             remaining -= obj_sz;

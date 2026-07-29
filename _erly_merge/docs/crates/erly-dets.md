@@ -603,7 +603,8 @@ heap continuations rather than recursive descent).
   - Iteration: linear in `no_objects`. Per-object cost is
     dominated by ETF decode, which `erly-etf` measures.
     Slot-table walk overhead is O(next) reads of 8 bytes each
-    plus a small constant.
+    plus a small constant. The iterator retains its decoded-
+    result queue allocation between active slot collections.
   - Portable-key lookup: O(1) slot-table reads plus decode of
     one target collection; exact equality filters collisions.
     Native-record keys whose portable field order cannot be
