@@ -171,12 +171,7 @@ fn render_scientific(out: &mut String, digits: &[u8], olength: i32, scientific_e
         out.push_str(std::str::from_utf8(&digits[1..]).unwrap());
     }
     out.push('e');
-    if scientific_exponent < 0 {
-        out.push('-');
-        out.push_str(&(-scientific_exponent).to_string());
-    } else {
-        out.push_str(&scientific_exponent.to_string());
-    }
+    write!(out, "{scientific_exponent}").expect("String writes are infallible");
 }
 
 /// Split Rust `{:e}` output "<int>[.<frac>]e<exp>" into the joined
