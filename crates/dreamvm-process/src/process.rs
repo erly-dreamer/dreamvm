@@ -5082,19 +5082,21 @@ mod tests {
         // and `pending_introspect`) cut the default build to 848 bytes and the
         // unsafe-arena build to 856 bytes. Moving the higher-order callback
         // continuation stack to its interpreter owner then removed one inline
-        // `Vec` (24 bytes), leaving 824 / 832 bytes. Pin the measured footprints
-        // exactly: additive hot fields need an intentional update to this guard,
-        // while cold fields should land behind `rare`.
+        // `Vec` (24 bytes), leaving 824 / 832 bytes. The integrated erly
+        // representation compaction removed another 40 bytes from both builds,
+        // leaving 784 / 792 bytes. Pin the measured footprints exactly: additive
+        // hot fields need an intentional update to this guard, while cold fields
+        // should land behind `rare`.
         #[cfg(not(feature = "unsafe-arena"))]
         assert_eq!(
-            size, 824,
+            size, 784,
             "a field changed the default Process hot-record footprint; land \
              cold state on ProcessRareState (via Process::rare_mut) rather than \
              taxing every spawn, every Process::drop, and the hot cache lines"
         );
         #[cfg(feature = "unsafe-arena")]
         assert_eq!(
-            size, 832,
+            size, 792,
             "a field changed the unsafe-arena Process hot-record footprint; \
              land cold state on ProcessRareState (via Process::rare_mut) rather \
              than taxing every spawn, every Process::drop, and the hot cache lines"

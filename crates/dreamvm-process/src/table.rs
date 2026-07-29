@@ -11700,9 +11700,11 @@ mod tests {
     fn table_unlink_is_idempotent_after_the_peer_is_gone() {
         let mut t = table();
         let process = t.spawn(SpawnOpts::default());
+        // OTP internal pid numbers are 28 bits. Use the largest legal number
+        // so this remains an absent local peer without violating identity bounds.
         let gone = t
             .identity_domain()
-            .mint_pid(u32::MAX - 1, 0)
+            .mint_pid((1 << 28) - 1, 0)
             .expect("valid absent local pid");
         t.get_mut(&process)
             .expect("process exists")
