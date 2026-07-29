@@ -74,7 +74,7 @@ pub fn parse_metadata(bytes: &[u8]) -> Result<TtbMetadata, TtbError> {
     while cursor < bytes.len() {
         let frame_offset = cursor;
         let term = read_frame(bytes, &mut cursor)?;
-        classify_frame(&term, frame_offset, &mut out)?;
+        classify_frame(term, frame_offset, &mut out)?;
     }
     Ok(out)
 }
@@ -168,9 +168,9 @@ fn decode_size(term: &Term) -> Result<usize, String> {
     }
 }
 
-fn classify_frame(term: &Term, offset: usize, out: &mut TtbMetadata) -> Result<(), TtbError> {
-    let fields = match term {
-        Term::Tuple(fields) if fields.len() == 2 => fields,
+fn classify_frame(mut term: Term, offset: usize, out: &mut TtbMetadata) -> Result<(), TtbError> {
+    let fields = match &mut term {
+        Term::Tuple(fields) if fields.len() == 2 => std::mem::take(fields),
         _ => {
             return Err(TtbError::MetadataFrameShape {
                 offset,
@@ -207,7 +207,10 @@ fn classify_frame(term: &Term, offset: usize, out: &mut TtbMetadata) -> Result<(
         let info = decode_pid_info(&info_pair[1]);
         out.pid_info.push((pid, info));
     } else {
-        out.config.push((fields[0].clone(), fields[1].clone()));
+        let mut fields = fields.into_iter();
+        let key = fields.next().expect("2-tuple has a key");
+        let value = fields.next().expect("2-tuple has a value");
+        out.config.push((key, value));
     }
     Ok(())
 }
@@ -246,5 +249,31 @@ fn decode_pid_info(term: &Term) -> PidInfo {
             PidInfo::Other(term.clone())
         }
         _ => PidInfo::Other(term.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_config_moves_owned_term_fields() {
+        let key_bytes = vec![1; 4096];
+        let value_bytes = vec![2; 4096];
+        let key_ptr = key_bytes.as_ptr();
+        let value_ptr = value_bytes.as_ptr();
+        let term = Term::Tuple(vec![Term::Binary(key_bytes), Term::Binary(value_bytes)]);
+        let mut metadata = TtbMetadata::default();
+
+        classify_frame(term, 0, &mut metadata).expect("config frame classifies");
+
+        assert_eq!(metadata.config.len(), 1);
+        match &metadata.config[0] {
+            (Term::Binary(key), Term::Binary(value)) => {
+                assert_eq!(key.as_ptr(), key_ptr);
+                assert_eq!(value.as_ptr(), value_ptr);
+            }
+            other => panic!("expected binary config pair, got {other:?}"),
+        }
     }
 }
