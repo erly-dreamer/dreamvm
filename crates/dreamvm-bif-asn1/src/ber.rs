@@ -339,9 +339,8 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
 /// raising, matching the OTP NIF contract.
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "encode_ber_tlv", arity = 1, cost = 10)]
 pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
-    let mut out: Vec<u8> = Vec::with_capacity(64);
-    match encode_tlv_into(&tlv_term, &mut out) {
-        Ok(()) => Ok(Term::binary(out)),
+    match EncodePlan::build(tlv_term) {
+        Ok(plan) => Ok(Term::binary(plan.emit())),
         Err(()) => Ok(encode_error_tuple()),
     }
 }
@@ -352,9 +351,144 @@ fn encode_error_tuple() -> Term {
     Term::tuple(vec![error_atom, Term::int(-1)])
 }
 
-/// Encode one `{TagUint, Value}` TLV recursively into `out`. Returns
-/// `Err(())` on malformed input.
-fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
+/// One validated TLV in preorder emission order.
+///
+/// Primitive payloads retain a cheap owned term handle so emission never keeps
+/// references into the caller's tree while mutating the output buffer.
+struct EncodeNode {
+    tag: u32,
+    content_len: usize,
+    value: PlannedValue,
+}
+
+enum PlannedValue {
+    Primitive(Term),
+    Constructed,
+}
+
+/// One heap-backed planning work item.
+enum PlanningFrame {
+    Enter(Term),
+    Accumulate { node_index: usize },
+    Finish { node_index: usize },
+}
+
+/// A validated, sized preorder plan for one BER TLV tree.
+struct EncodePlan {
+    nodes: Vec<EncodeNode>,
+    encoded_len: usize,
+}
+
+impl EncodePlan {
+    /// Validate and size a TLV tree without recursive Rust calls.
+    ///
+    /// `completed_len` carries a child's encoded size to its `Accumulate`
+    /// frame. A constructed value's complete list spine is placed on the
+    /// heap-backed stack before any child runs, as the former `iter_list`
+    /// implementation did; reversing that new stack slice makes the children
+    /// run left-to-right.
+    fn build(root: Term) -> Result<Self, ()> {
+        let mut nodes = Vec::with_capacity(32);
+        let mut stack = Vec::with_capacity(32);
+        stack.push(PlanningFrame::Enter(root));
+        let mut completed_len: Option<usize> = None;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                PlanningFrame::Enter(tlv) => {
+                    debug_assert!(
+                        completed_len.is_none(),
+                        "a completed child must be consumed by its parent"
+                    );
+                    let (tag, value) = split_tlv(&tlv)?;
+                    match value.view() {
+                        ReprView::Binary(bytes) => {
+                            let content_len = bytes.len();
+                            nodes.push(EncodeNode {
+                                tag,
+                                content_len,
+                                value: PlannedValue::Primitive(value),
+                            });
+                            completed_len = Some(encoded_tlv_len(tag, content_len)?);
+                        }
+                        ReprView::Nil | ReprView::Cons(_, _) => {
+                            let node_index = nodes.len();
+                            nodes.push(EncodeNode {
+                                tag,
+                                content_len: 0,
+                                value: PlannedValue::Constructed,
+                            });
+                            stack.push(PlanningFrame::Finish { node_index });
+                            let children_start = stack.len();
+                            let mut cursor = &value;
+                            loop {
+                                match cursor.view() {
+                                    ReprView::Nil => break,
+                                    ReprView::Cons(head, tail) => {
+                                        stack.push(PlanningFrame::Enter(head.clone()));
+                                        stack.push(PlanningFrame::Accumulate { node_index });
+                                        cursor = tail;
+                                    }
+                                    _ => return Err(()),
+                                }
+                            }
+                            stack[children_start..].reverse();
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                PlanningFrame::Accumulate { node_index } => {
+                    let child_len = completed_len.take().ok_or(())?;
+                    nodes[node_index].content_len = nodes[node_index]
+                        .content_len
+                        .checked_add(child_len)
+                        .ok_or(())?;
+                }
+                PlanningFrame::Finish { node_index } => {
+                    debug_assert!(
+                        completed_len.is_none(),
+                        "the final child must be accumulated before its parent finishes"
+                    );
+                    completed_len = Some(encoded_tlv_len(
+                        nodes[node_index].tag,
+                        nodes[node_index].content_len,
+                    )?);
+                }
+            }
+        }
+
+        let encoded_len = completed_len.ok_or(())?;
+        Ok(Self { nodes, encoded_len })
+    }
+
+    /// Emit the flat preorder plan without recursion or subtree scratch
+    /// buffers. Constructed payloads need no explicit close marker in BER:
+    /// their already-sized child frames immediately follow their header.
+    fn emit(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len);
+        for node in self.nodes {
+            match node.value {
+                PlannedValue::Primitive(value) => {
+                    encode_tag(node.tag, 0, &mut out);
+                    encode_length(node.content_len, &mut out);
+                    let ReprView::Binary(bytes) = value.view() else {
+                        unreachable!("planning retains only validated primitive binaries");
+                    };
+                    out.extend_from_slice(bytes);
+                }
+                PlannedValue::Constructed => {
+                    encode_tag(node.tag, 0x20, &mut out);
+                    encode_length(node.content_len, &mut out);
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), self.encoded_len);
+        out
+    }
+}
+
+/// Split and validate one `{TagUint, Value}` TLV header.
+fn split_tlv(tlv: &Term) -> Result<(u32, Term), ()> {
     let (tag_term, value_term) = match tlv.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
         _ => return Err(()),
@@ -367,28 +501,36 @@ fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
         ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
         _ => return Err(()),
     };
+    Ok((tag_uint, value_term.clone()))
+}
 
-    // Encode value to a scratch buffer so we know the content length.
-    let mut content: Vec<u8> = Vec::new();
-    let form: u8 = match value_term.view() {
-        ReprView::Binary(bytes) => {
-            content.extend_from_slice(bytes);
-            0 // ASN1_PRIMITIVE = 0
-        }
-        ReprView::Nil => {
-            // Constructed, empty list. OTP lines 1063-1067.
-            0x20 // ASN1_CONSTRUCTED = 0x20
-        }
-        ReprView::Cons(_, _) => {
-            // Constructed: encode children. OTP lines 1055-1088.
-            for child in iter_list(value_term)? {
-                encode_tlv_into(&child, &mut content)?;
-            }
-            0x20
-        }
-        _ => return Err(()),
-    };
+/// Total encoded size for one already-sized TLV.
+fn encoded_tlv_len(tag: u32, content_len: usize) -> Result<usize, ()> {
+    encoded_tag_len(tag)
+        .checked_add(encoded_length_len(content_len))
+        .and_then(|header_len| header_len.checked_add(content_len))
+        .ok_or(())
+}
 
+fn encoded_tag_len(tag: u32) -> usize {
+    let tag_num = tag & 0xFFFF;
+    if tag_num <= 30 {
+        1
+    } else {
+        2 + (u32::BITS - tag_num.leading_zeros() - 1) as usize / 7
+    }
+}
+
+fn encoded_length_len(len: usize) -> usize {
+    if len < 128 {
+        1
+    } else {
+        1 + (usize::BITS - len.leading_zeros()).div_ceil(8) as usize
+    }
+}
+
+/// Encode a BER tag without a temporary segment vector.
+fn encode_tag(tag_uint: u32, form: u8, out: &mut Vec<u8>) {
     // Encode tag. OTP source: `ber_encode_tag`, lines 1102-1135.
     //   head_tag = form | ((class_tag_no & 0x30000) >> 10)
     //   tag_num  = class_tag_no & 0xFFFF
@@ -401,40 +543,25 @@ fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
     } else {
         // Long-form tag. OTP lines 1116-1133.
         out.push(head_byte | 0x1F);
-        let mut tmp = tag_num;
-        let mut segs: Vec<u8> = Vec::new();
-        segs.push((tmp & 0x7F) as u8); // last segment: no continuation bit
-        tmp >>= 7;
-        while tmp > 0 {
-            segs.push(((tmp & 0x7F) | 0x80) as u8); // continuation bit set
-            tmp >>= 7;
+        let mut shift = (u32::BITS - tag_num.leading_zeros() - 1) / 7 * 7;
+        while shift > 0 {
+            out.push((((tag_num >> shift) & 0x7F) as u8) | 0x80);
+            shift -= 7;
         }
-        segs.reverse(); // MSB first
-        out.extend_from_slice(&segs);
+        out.push((tag_num & 0x7F) as u8);
     }
-
-    // Encode length. OTP source: `ber_encode_length`, lines 1137-1163.
-    encode_length(content.len(), out);
-
-    // Append content.
-    out.extend_from_slice(&content);
-    Ok(())
 }
 
-/// Encode a BER length field.
+/// Encode a BER length field without a temporary byte vector.
 fn encode_length(len: usize, out: &mut Vec<u8>) {
     if len < 128 {
         out.push(len as u8);
     } else {
-        let mut tmp = len;
-        let mut bytes: Vec<u8> = Vec::new();
-        while tmp > 0 {
-            bytes.push((tmp & 0xFF) as u8);
-            tmp >>= 8;
+        let byte_count = (usize::BITS - len.leading_zeros()).div_ceil(8);
+        out.push(byte_count as u8 | 0x80);
+        for index in (0..byte_count).rev() {
+            out.push((len >> (index * 8)) as u8);
         }
-        out.push(bytes.len() as u8 | 0x80); // length-of-length byte
-        bytes.reverse(); // MSB first
-        out.extend_from_slice(&bytes);
     }
 }
 
@@ -444,6 +571,7 @@ fn encode_length(len: usize, out: &mut Vec<u8>) {
 
 /// Collect a proper Erlang list term into a `Vec<Term>`. Returns `Err(())`
 /// for an improper list (malformed encode input).
+#[cfg(test)]
 fn iter_list(list: &Term) -> Result<Vec<Term>, ()> {
     let mut result = Vec::new();
     let mut node = list;
@@ -477,6 +605,7 @@ fn vec_to_list(items: Vec<Term>) -> Term {
 mod tests {
     use super::*;
     use dreamvm_term::ReprOwned;
+    use proptest::prelude::*;
 
     // -----------------------------------------------------------------------
     // DER test vectors
@@ -541,6 +670,190 @@ mod tests {
 
     fn cons(head: Term, tail: Term) -> Term {
         Term::cons(head, tail)
+    }
+
+    #[derive(Clone, Debug)]
+    enum EncodeTree {
+        Primitive { tag: u32, bytes: Vec<u8> },
+        Constructed { tag: u32, children: Vec<Self> },
+    }
+
+    fn tag_strategy() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            Just(0),
+            Just(30),
+            Just(31),
+            Just(127),
+            Just(128),
+            Just(16_383),
+            Just(16_384),
+            Just(65_535),
+            Just(u32::MAX),
+            any::<u32>(),
+        ]
+    }
+
+    fn encode_tree_strategy() -> impl Strategy<Value = EncodeTree> {
+        (tag_strategy(), prop::collection::vec(any::<u8>(), 0..260))
+            .prop_map(|(tag, bytes)| EncodeTree::Primitive { tag, bytes })
+            .prop_recursive(8, 512, 6, |inner| {
+                (tag_strategy(), prop::collection::vec(inner, 0..6))
+                    .prop_map(|(tag, children)| EncodeTree::Constructed { tag, children })
+            })
+    }
+
+    fn encode_tree_term(tree: EncodeTree) -> Term {
+        match tree {
+            EncodeTree::Primitive { tag, bytes } => {
+                Term::tuple(vec![Term::int(i64::from(tag)), Term::binary(bytes)])
+            }
+            EncodeTree::Constructed { tag, children } => Term::tuple(vec![
+                Term::int(i64::from(tag)),
+                vec_to_list(children.into_iter().map(encode_tree_term).collect()),
+            ]),
+        }
+    }
+
+    /// The encoder that preceded `EncodePlan`, retained only as a bounded
+    /// test oracle. It recursively builds one scratch `Vec` per constructed
+    /// node and therefore must not be used for the deep-nesting regression.
+    fn legacy_encode(tlv: &Term) -> Result<Vec<u8>, ()> {
+        let mut out = Vec::with_capacity(64);
+        legacy_encode_tlv_into(tlv, &mut out)?;
+        Ok(out)
+    }
+
+    fn legacy_encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
+        let (tag_term, value_term) = match tlv.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
+            _ => return Err(()),
+        };
+        let tag_uint = match tag_term.view() {
+            ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
+            _ => return Err(()),
+        };
+
+        let mut content = Vec::new();
+        let form = match value_term.view() {
+            ReprView::Binary(bytes) => {
+                content.extend_from_slice(bytes);
+                0
+            }
+            ReprView::Nil => 0x20,
+            ReprView::Cons(_, _) => {
+                for child in iter_list(value_term)? {
+                    legacy_encode_tlv_into(&child, &mut content)?;
+                }
+                0x20
+            }
+            _ => return Err(()),
+        };
+
+        let class_bits = ((tag_uint & 0x3_0000) >> 10) as u8;
+        let tag_num = tag_uint & 0xFFFF;
+        let head_byte = form | class_bits;
+        if tag_num <= 30 {
+            out.push(head_byte | tag_num as u8);
+        } else {
+            out.push(head_byte | 0x1F);
+            let mut remaining = tag_num;
+            let mut segments = vec![(remaining & 0x7F) as u8];
+            remaining >>= 7;
+            while remaining > 0 {
+                segments.push(((remaining & 0x7F) | 0x80) as u8);
+                remaining >>= 7;
+            }
+            segments.reverse();
+            out.extend_from_slice(&segments);
+        }
+
+        legacy_encode_length(content.len(), out);
+        out.extend_from_slice(&content);
+        Ok(())
+    }
+
+    fn legacy_encode_length(len: usize, out: &mut Vec<u8>) {
+        if len < 128 {
+            out.push(len as u8);
+        } else {
+            let mut remaining = len;
+            let mut bytes = Vec::new();
+            while remaining > 0 {
+                bytes.push((remaining & 0xFF) as u8);
+                remaining >>= 8;
+            }
+            out.push(bytes.len() as u8 | 0x80);
+            bytes.reverse();
+            out.extend_from_slice(&bytes);
+        }
+    }
+
+    proptest! {
+        /// The iterative planner/emitter remains byte-for-byte identical to
+        /// the former encoder across primitive and constructed TLV trees.
+        #[test]
+        fn iterative_encode_matches_former_algorithm(tree in encode_tree_strategy()) {
+            let tlv = encode_tree_term(tree);
+            let expected = legacy_encode(&tlv);
+            let actual = EncodePlan::build(tlv).map(EncodePlan::emit);
+            prop_assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn iterative_encode_matches_former_errors() {
+        let invalid_child = Term::tuple(vec![Term::int(2), Term::int(1)]);
+        let malformed = [
+            Term::atom("not_a_tlv".parse().expect("static atom")),
+            Term::tuple(vec![Term::int(2)]),
+            Term::tuple(vec![Term::int(-1), Term::binary(Vec::new())]),
+            Term::tuple(vec![Term::int(2), Term::int(1)]),
+            Term::tuple(vec![
+                Term::int(16),
+                Term::cons(invalid_child.clone(), Term::nil()),
+            ]),
+            Term::tuple(vec![
+                Term::int(16),
+                Term::cons(
+                    invalid_child,
+                    Term::atom("improper".parse().expect("static atom")),
+                ),
+            ]),
+        ];
+
+        for tlv in malformed {
+            assert_eq!(
+                EncodePlan::build(tlv.clone()).map(EncodePlan::emit),
+                legacy_encode(&tlv)
+            );
+        }
+    }
+
+    #[test]
+    fn encode_deep_constructed_tree_does_not_use_the_rust_stack() {
+        const DEPTH: usize = 20_000;
+        std::thread::Builder::new()
+            .name("asn1-iterative-encode".into())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut tlv = Term::tuple(vec![Term::int(2), Term::binary(vec![1])]);
+                let mut expected_len = 3;
+                for _ in 0..DEPTH {
+                    tlv = Term::tuple(vec![Term::int(16), Term::cons(tlv, Term::nil())]);
+                    expected_len += 1 + encoded_length_len(expected_len);
+                }
+
+                let plan = EncodePlan::build(tlv).expect("deep tree must plan");
+                assert_eq!(plan.nodes.len(), DEPTH + 1);
+                assert_eq!(plan.encoded_len, expected_len);
+                let encoded = plan.emit();
+                assert_eq!(encoded.len(), expected_len);
+                assert_eq!(encoded.first(), Some(&0x30));
+                assert_eq!(&encoded[encoded.len() - 3..], &[0x02, 0x01, 0x01]);
+            })
+            .expect("spawn deep encoder test")
+            .join()
+            .expect("iterative encoder must not overflow or panic");
     }
 
     /// Roundtrip: decode then re-encode must be byte-equal.

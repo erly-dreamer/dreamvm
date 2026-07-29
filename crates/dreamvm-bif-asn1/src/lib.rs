@@ -46,6 +46,11 @@
 //! library is pulled in; the codec is written directly against the OTP
 //! behaviour.
 //!
+//! Encoding validates and sizes the tree into a flat, heap-backed plan before
+//! emitting into one pre-sized output buffer. Constructed subtrees are not
+//! copied through each ancestor, and deeply nested valid input does not consume
+//! the Rust call stack.
+//!
 //! ## Main entry points
 //!
 //! - [`BifTable`]: runtime dispatch table built from the registry.
