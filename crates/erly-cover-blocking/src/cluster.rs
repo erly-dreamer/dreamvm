@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction};
 use erly_cluster_fanout::{FleetError, FleetResult};
-use erly_dist_pool_blocking::{FanOutError, FanOutResult, PeerState, Pool, PoolError};
+use erly_dist_pool_blocking::{
+    FanOutError, FanOutResult, PeerSnapshot, PeerState, Pool, PoolError,
+};
 use erly_erldist::{Adapter, DistMessage};
 use erly_etf::{Term, TermDescription};
 use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
@@ -65,6 +67,23 @@ fn drive_pending<A: Adapter>(
             source: Box::new(e),
         },
     })
+}
+
+fn next_warm_poll_timeout<'a>(
+    mut tracked_nodes: impl Iterator<Item = &'a NodeName>,
+    peers: &[PeerSnapshot],
+    remaining: Duration,
+) -> Option<Duration> {
+    let all_up = tracked_nodes.all(|node| {
+        peers
+            .iter()
+            .any(|peer| &peer.node == node && matches!(peer.state, PeerState::Up))
+    });
+    if all_up || remaining.is_zero() {
+        None
+    } else {
+        Some(remaining.min(Duration::from_millis(50)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -201,18 +220,17 @@ where
     fn warm_pool(&mut self, budget: Duration) {
         let deadline = Instant::now() + budget;
         loop {
-            // Drain events so workers can process reconnects.
-            let _ = self.pool.poll_events(Duration::from_millis(50));
-            let all_up = self.cover_state.keys().all(|node| {
-                self.pool
-                    .peers()
-                    .iter()
-                    .any(|p| &p.node == node && matches!(p.state, PeerState::Up))
-            });
-            if all_up || Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let peers = self.pool.peers();
+            let Some(poll_timeout) =
+                next_warm_poll_timeout(self.cover_state.keys(), &peers, remaining)
+            else {
                 break;
-            }
-            thread::sleep(Duration::from_millis(50));
+            };
+
+            // Wait for lifecycle events only while a tracked peer is down.
+            // poll_events supplies the retry pacing as well as draining.
+            let _ = self.pool.poll_events(poll_timeout);
         }
     }
 
@@ -709,7 +727,7 @@ fn fan_to_fleet<T>(fan: FanOutResult<Result<T, CoverClientError>, FanOutError>) 
 
 #[cfg(test)]
 mod tests {
-    use erly_dist_pool_blocking::{FanOutError, FanOutResult};
+    use erly_dist_pool_blocking::{FanOutError, FanOutResult, PeerSnapshot, PeerState};
     use erly_etf::Term;
     use erly_symbols::{Atom, NodeName};
 
@@ -722,6 +740,42 @@ mod tests {
 
     fn node(s: &str) -> NodeName {
         NodeName::parse(s).expect("valid node name")
+    }
+
+    fn peer(s: &str, state: PeerState) -> PeerSnapshot {
+        PeerSnapshot {
+            node: node(s),
+            state,
+            connected_at: None,
+            failure_count: 0,
+        }
+    }
+
+    // ---- warm_pool readiness ----
+
+    #[test]
+    fn warm_pool_skips_poll_when_all_tracked_peers_are_up() {
+        let tracked = [node("a@host"), node("b@host")];
+        let peers = [peer("a@host", PeerState::Up), peer("b@host", PeerState::Up)];
+
+        assert_eq!(
+            next_warm_poll_timeout(tracked.iter(), &peers, Duration::from_secs(3),),
+            None
+        );
+    }
+
+    #[test]
+    fn warm_pool_polls_only_for_remaining_budget_when_peer_is_down() {
+        let tracked = [node("a@host"), node("b@host")];
+        let peers = [
+            peer("a@host", PeerState::Up),
+            peer("b@host", PeerState::Connecting),
+        ];
+
+        assert_eq!(
+            next_warm_poll_timeout(tracked.iter(), &peers, Duration::from_millis(20),),
+            Some(Duration::from_millis(20))
+        );
     }
 
     // ---- apply_module_filter ----
