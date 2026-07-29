@@ -208,7 +208,8 @@ order it:
   and runtime flags through `dreamvm-config`;
 - assembles code paths and installs the selected runtime and application
   bundles;
-- configures logging and seeds `.app` and `sys.config` environment values;
+- configures logging and seeds `.app`, `sys.config`, and `-Application Key
+  Value` command-line environment values;
 - builds the scheduler and optional distributed node;
 - runs boot scripts and requested applications;
 - starts health probes and reports readiness when configured;

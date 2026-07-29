@@ -76,6 +76,7 @@ dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 # reads bytes + calls B2; the mapping logic stays in dreamvm-config.
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
+erly-erl-term = { workspace = true }
 # Read the release name from `start.rel` so `--release-root` can reproduce
 # Mix's default RELEASE_NODE without guessing from the directory name.
 erly-release = { workspace = true }

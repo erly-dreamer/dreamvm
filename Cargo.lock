@@ -1678,6 +1678,7 @@ dependencies = [
  "erly-config",
  "erly-cookie",
  "erly-epmd-tokio",
+ "erly-erl-term",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-file-host-core",

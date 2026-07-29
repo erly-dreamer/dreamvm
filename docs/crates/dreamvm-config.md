@@ -115,7 +115,9 @@ The filename warning gap has a durable owner in the repository backlog.
 `{config, Path}` and string includes with cycle and depth checks.
 `collect_env_tuples_from_sys_config` and `collect_env_tuples_from_app` convert
 configuration values into the `{{env, App, Key}, Value}` tuples inserted into
-`ac_tab` during boot. `sys.config` values override `.app` defaults.
+`ac_tab` during boot. The CLI adds `-Application Key Value` entries after
+these tuples, giving command-line values the OTP precedence over `sys.config`,
+which in turn overrides `.app` defaults.
 
 OTP's `application_controller` owns `ac_tab` and serves
 `application:get_env`, `set_env`, and related calls. This crate does not define

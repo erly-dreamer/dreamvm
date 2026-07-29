@@ -4968,7 +4968,8 @@ fn stdin_is_dev_null() -> bool {
 /// 2. Release-discovered `sys.config` (source 0, lowest sys.config precedence).
 /// 3. Explicit `--sys-config` files (source 1).
 /// 4. Ordered `-config` and `-configfd` entries from the effective `vm.args`.
-/// 5. Ordered entries from inline `erl_flags` (highest overall).
+/// 5. Application environment entries from the effective `vm.args`.
+/// 6. Application environment entries from inline `erl_flags` (highest).
 ///
 /// No ETS writes. The tuples are handed to `run_start_apps`, which emits one
 /// `BootInstruction::Apply(ets:insert(ac_tab, {{env, App, Key}, Val}))` per
@@ -5416,7 +5417,78 @@ fn collect_daemon_env_tuples(
         tuples.extend(collect_env_tuples_from_sys_config(&loaded.config));
     }
 
+    let effective_vm_args = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.map(|layout| layout.vm_args.as_path()));
+    if let Some(path) = effective_vm_args {
+        let parsed = read_vm_args(path)?;
+        tuples.extend(collect_command_env_tuples(
+            &parsed,
+            &path.display().to_string(),
+        )?);
+    }
+    if !args.erl_flags.is_empty() {
+        tuples.extend(collect_command_env_tuples(
+            &erl_flags_to_vm_args(&args.erl_flags),
+            "inline Erlang flags",
+        )?);
+    }
+
     Ok(tuples)
+}
+
+/// Convert `-Application Key Value` arguments into environment tuples.
+///
+/// OTP's `application_controller:get_cmd_env/1` parses keys and values as
+/// Erlang terms. Later occurrences of an application flag override earlier
+/// occurrences, while the first repeated key within one occurrence wins.
+/// Reversing each occurrence before appending gives the `ac_tab` seed stream
+/// those semantics because its set-table inserts are last-wins.
+fn collect_command_env_tuples(
+    args: &erly_config::VmArgs,
+    display: &str,
+) -> Result<Vec<EnvTuple>, DaemonError> {
+    let mut tuples = Vec::new();
+
+    for flag in &args.flags {
+        let Some(app) = flag.name.strip_prefix('-').filter(|name| !name.is_empty()) else {
+            continue;
+        };
+
+        // Unknown init flags are application names. Kernel and stdlib are the
+        // standard application flags that also belong to the known launcher
+        // surface. Other recognized launcher flags retain their own argument
+        // grammar and must not be parsed eagerly as environment terms.
+        if !matches!(app, "kernel" | "stdlib") && compat_flag_support(&flag.name).is_some() {
+            continue;
+        }
+
+        let mut occurrence = Vec::new();
+        for pair in flag.args.chunks_exact(2) {
+            let key = parse_command_env_term(app, "key", &pair[0], display)?;
+            let value = parse_command_env_term(app, "value", &pair[1], display)?;
+            occurrence.push((app.to_owned(), key, value));
+        }
+        occurrence.reverse();
+        tuples.extend(occurrence);
+    }
+
+    Ok(tuples)
+}
+
+fn parse_command_env_term(
+    app: &str,
+    role: &str,
+    raw: &str,
+    display: &str,
+) -> Result<erly_etf::Term, DaemonError> {
+    let source = format!("{raw}.");
+    erly_erl_term::parse_term(source.as_bytes()).map_err(|error| {
+        DaemonError::usage(format!(
+            "{display}: invalid -{app} application environment {role} {raw:?}: {error}"
+        ))
+    })
 }
 
 /// Assemble the runtime code search path (D1b) and install it on the scheduler.
@@ -8264,15 +8336,16 @@ fn seed_stdio_default_encoding(scheduler: &mut Scheduler, unicode: bool) {
 /// instruction per env tuple, mirroring OTP `application_controller.erl:927`
 /// (`set_env_l/2` writes `{{env,App,Key},Val}` into the public `ac_tab`).
 ///
-/// Used by the `--boot` path to seed `.app` + `sys.config` env into `ac_tab`
-/// AFTER the release boot script's `kernelProcess(application_controller,...)`
-/// creates the table but BEFORE the `Config.Provider:boot/0` /
-/// `application:start_boot/2` directives read it. Without this, an embedded
-/// Elixir release sees no `sys.config` env (notably the `elixir`
-/// `config_provider_init` map), so `Config.Provider` finds no providers and the
-/// `config/runtime.exs` runtime config is never applied. The `kernel:sync_nodes_*`
-/// keys are skipped (DREAM's Rust `wait_sync_nodes` barrier owns them; seeding
-/// them would make an eagerly-started `kernel` run a second, crashing barrier).
+/// Used by the `--boot` path to seed `.app`, `sys.config`, and command-line
+/// environment values into `ac_tab` after the release boot script's
+/// `kernelProcess(application_controller,...)` creates the table and before
+/// the `Config.Provider:boot/0` / `application:start_boot/2` directives read
+/// it. Without this, an embedded Elixir release sees no `sys.config` env
+/// (notably the `elixir` `config_provider_init` map), so `Config.Provider`
+/// finds no providers and the `config/runtime.exs` runtime config is never
+/// applied. The `kernel:sync_nodes_*` keys are skipped (DREAM's Rust
+/// `wait_sync_nodes` barrier owns them; seeding them would make an
+/// eagerly-started `kernel` run a second, crashing barrier).
 fn env_seed_instructions(
     env_tuples: &[EnvTuple],
 ) -> Result<Vec<dreamvm_code_server::BootInstruction>, DaemonError> {
@@ -8474,18 +8547,19 @@ fn run_boot_script(
     let mut script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
 
-    // Seed the collected `.app` + `sys.config` env into `ac_tab` from WITHIN the
-    // boot script, immediately after the `kernelProcess(application_controller)`
-    // directive creates the table. On the `--boot` path the release boot script
-    // runs `Config.Provider:boot/0` and the per-app `application:start_boot/2`
-    // directives in this same `BootExecutor::run` -- BEFORE `run_start_apps`
-    // (which seeds env on the lazy path) gets a turn. Without seeding here, an
-    // embedded Elixir release sees an empty `ac_tab`: the `elixir`
-    // `config_provider_init` map (carried in `sys.config`) is absent, so
-    // `Config.Provider` finds no providers and the `config/runtime.exs` runtime
-    // config is never applied (`Application.get_env` reads the unset default).
-    // OTP gets this for free because its `application_controller:init/2` loads
-    // the `-config` files itself at AC-start time.
+    // Seed the collected `.app`, `sys.config`, and command-line environment
+    // into `ac_tab` from WITHIN the boot script, immediately after the
+    // `kernelProcess(application_controller)` directive creates the table. On
+    // the `--boot` path the release boot script runs `Config.Provider:boot/0`
+    // and the per-app `application:start_boot/2` directives in this same
+    // `BootExecutor::run`, before `run_start_apps` (which seeds env on the lazy
+    // path) gets a turn. Without seeding here, an embedded Elixir release sees
+    // an empty `ac_tab`: the `elixir` `config_provider_init` map (carried in
+    // `sys.config`) is absent, so `Config.Provider` finds no providers and the
+    // `config/runtime.exs` runtime config is never applied
+    // (`Application.get_env` reads the unset default). OTP gets this for free
+    // because its `application_controller:init/2` loads the `-config` files
+    // itself at AC-start time.
     let seed = env_seed_instructions(env_tuples)?;
     let spliced = splice_env_seed_after_ac(&mut script, seed);
     if spliced {
@@ -16829,6 +16903,80 @@ mod tests {
             Some(3),
             "appc.z from third file"
         );
+    }
+
+    #[test]
+    fn collect_env_command_line_overrides_vm_args_and_sys_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("sys.config");
+        let vm_args = dir.path().join("vm.args");
+        std::fs::write(&config, b"[{myapp, [{port, 1000}]}].").unwrap();
+        std::fs::write(&vm_args, b"-myapp port 2000\n").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![config];
+        args.vm_args = Some(vm_args);
+        args.erl_flags = flags(&["-myapp", "port", "3000"]);
+
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|error| panic!("collect_daemon_env_tuples failed: {}", error.message));
+        assert_eq!(last_int_for(&tuples, "myapp", "port"), Some(3000));
+    }
+
+    #[test]
+    fn collect_env_first_duplicate_key_within_occurrence_wins() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&["-myapp", "port", "2000", "port", "3000"]);
+
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|error| panic!("collect_daemon_env_tuples failed: {}", error.message));
+        assert_eq!(last_int_for(&tuples, "myapp", "port"), Some(2000));
+    }
+
+    #[test]
+    fn collect_env_includes_known_kernel_application_flag() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&["-kernel", "logger_level", "debug"]);
+
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|error| panic!("collect_daemon_env_tuples failed: {}", error.message));
+        assert!(tuples.iter().any(|(app, key, value)| {
+            app == "kernel"
+                && matches!(key, erly_etf::Term::Atom(atom) if atom.as_str() == "logger_level")
+                && matches!(value, erly_etf::Term::Atom(atom) if atom.as_str() == "debug")
+        }));
+    }
+
+    #[test]
+    fn collect_env_later_application_flag_occurrence_wins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vm_args = dir.path().join("vm.args");
+        std::fs::write(
+            &vm_args,
+            b"-myapp port 1000\n-myapp port 2000 nested {ok,[1,2]}\n",
+        )
+        .unwrap();
+
+        let mut args = bare_daemon_args();
+        args.vm_args = Some(vm_args);
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|error| panic!("collect_daemon_env_tuples failed: {}", error.message));
+        assert_eq!(last_int_for(&tuples, "myapp", "port"), Some(2000));
+        assert!(tuples.iter().any(|(app, key, value)| {
+            app == "myapp"
+                && matches!(key, erly_etf::Term::Atom(atom) if atom.as_str() == "nested")
+                && matches!(value, erly_etf::Term::Tuple(elements) if elements.len() == 2)
+        }));
+    }
+
+    #[test]
+    fn collect_env_rejects_invalid_application_environment_terms() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&["-myapp", "port", "not/a/term"]);
+
+        let error = collect_daemon_env_tuples(&args, None).unwrap_err();
+        assert!(error.message.contains("-myapp"));
+        assert!(error.message.contains("not/a/term"));
     }
 
     /// -config in erl_flags is appended after --sys-config, so its tuples
