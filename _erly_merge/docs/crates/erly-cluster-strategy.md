@@ -617,6 +617,9 @@ Concretely:
   while composing EPMD entry names with the configured host.
   Each accepted entry allocates only its retained `NodeName`
   identity rather than another temporary formatting string.
+- `DnsStrategy` likewise reuses one node-name buffer and writes
+  each resolved IP into it directly. IPv4 and IPv6 responses do
+  not create intermediate host and full-name strings.
 - `CombinedStrategy` adds one heap allocation per inner strategy
   (the `Box<dyn DiscoveryStrategy>`) at construction plus dynamic
   dispatch per inner poll, and holds one `HashSet` per inner to

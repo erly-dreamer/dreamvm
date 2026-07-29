@@ -2,6 +2,7 @@
 //! resolver and constructs node names from the returned IP addresses.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
@@ -88,11 +89,17 @@ impl DnsStrategy {
         I: IntoIterator<Item = SocketAddr>,
     {
         self.validate_config()?;
+        let mut scratch =
+            String::with_capacity(self.node_name_prefix.len() + 1 + 39 + self.suffix.len());
         let current: HashSet<NodeName> = addresses
             .into_iter()
             .filter_map(|addr| {
-                let host = format!("{}{}", addr.ip(), self.suffix);
-                NodeName::parse(&format!("{}@{}", self.node_name_prefix, host)).ok()
+                scratch.clear();
+                scratch.push_str(&self.node_name_prefix);
+                scratch.push('@');
+                write!(scratch, "{}", addr.ip()).expect("writing to a String cannot fail");
+                scratch.push_str(&self.suffix);
+                NodeName::parse(&scratch).ok()
             })
             .collect();
         let (added, removed) = diff_sets(&mut self.known, current);
