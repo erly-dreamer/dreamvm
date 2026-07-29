@@ -124,7 +124,7 @@ impl TtbSession {
         // Stable sort by timestamp; events without timestamps
         // (Drop, plain trace messages without seq_trace) sort
         // first.
-        all.sort_by_key(|nte| event_timestamp(&nte.event));
+        all.sort_by_cached_key(|nte| event_timestamp(&nte.event));
         Ok(all)
     }
 
