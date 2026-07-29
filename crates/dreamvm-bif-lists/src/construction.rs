@@ -12,7 +12,9 @@ use dreamvm_error::{
     Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
     extra_reductions::charge_extra_reductions,
 };
-use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
+use dreamvm_term::{
+    ReprOwned, ReprView, Term, bigint_to_f64 as otp_bigint_to_f64, format_float_scientific,
+};
 use num_bigint::BigInt as NumBigInt;
 
 // ---------------------------------------------------------------------------
@@ -131,10 +133,9 @@ fn as_bigint(t: &Term) -> Option<NumBigInt> {
 /// `big_to_double`: out-of-range magnitudes saturate to the signed infinity.
 fn bigint_to_f64(n: &NumBigInt) -> f64 {
     use num_bigint::Sign;
-    let f: Option<f64> = n.to_string().parse().ok();
-    match f {
-        Some(v) if v.is_finite() => v,
-        _ => match n.sign() {
+    match otp_bigint_to_f64(n) {
+        Some(value) => value,
+        None => match n.sign() {
             Sign::Minus => f64::NEG_INFINITY,
             _ => f64::INFINITY,
         },

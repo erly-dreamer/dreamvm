@@ -34,8 +34,7 @@
 //! for the differential evidence.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
-use num_traits::ToPrimitive;
+use dreamvm_term::{ReprView, Term, bigint_to_f64};
 
 /// Coerce a numeric Term to `f64`, returning `badarg` on non-numbers and
 /// `badarith` on BigInts that exceed the `f64` range.
@@ -44,26 +43,15 @@ use num_traits::ToPrimitive;
 /// non-finite (BigInt of magnitude > ~2^1023), and `math_call_1` /
 /// `math_call_2` (erl_math.c) jumps straight to its `badarith:` label --
 /// the math function is never called on the out-of-range value. We
-/// mirror that here: if `num_bigint::BigInt::to_f64` returns a
-/// non-finite double, the BIF raises `badarith` before invoking the
-/// math function (so e.g. `math:tanh(2^2000)` raises rather than
-/// returning `1.0`, matching OTP).
+/// mirror that here: if the shared OTP-compatible conversion rejects the
+/// magnitude, the BIF raises `badarith` before invoking the math function (so
+/// e.g. `math:tanh(2^2000)` raises rather than returning `1.0`, matching OTP).
 #[inline]
 fn coerce_f64(t: &Term) -> Result<f64, Exception> {
     match t.view() {
         ReprView::Float(f) => Ok(f),
         ReprView::Int(i) => Ok(i as f64),
-        ReprView::BigInt(n) => {
-            // num_bigint's to_f64 returns Some(+/-inf) on overflow
-            // (never None), so the .unwrap_or is unreachable; we
-            // bounce on the non-finite check below either way.
-            let d = n.to_f64().unwrap_or(f64::NAN);
-            if d.is_finite() {
-                Ok(d)
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
+        ReprView::BigInt(n) => bigint_to_f64(n).ok_or_else(Exception::badarith_no_interner),
         _ => Err(Exception::badarg_no_interner()),
     }
 }

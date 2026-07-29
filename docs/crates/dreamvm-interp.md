@@ -12,6 +12,10 @@ typed outcomes that return control to the scheduler.
 The crate is the canonical semantic path even when the optional JIT is active.
 The JIT handles supported regions and returns to the interpreter for unsupported
 instructions, deoptimization, tracing, breakpoints, and other observable work.
+`fconv` delegates bignum coercion to `dreamvm-term`'s shared OTP-compatible
+machine-word limb conversion. The current JIT does not compile the float-opcode
+family, so those functions stay on this canonical interpreter path instead of
+maintaining a second conversion implementation.
 
 ## Runtime boundary
 

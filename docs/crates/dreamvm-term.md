@@ -333,6 +333,17 @@ key stay distinct even under `<`. Both `Ord::cmp` (exact) and `cmp_arith`
 (arithmetic) delegate to a shared comparator that threads OTP's ambient `exact`
 flag through compound terms, mirroring `erts_cmp_compound`.
 
+`biguint_to_f64`, `bigint_to_f64`, and `Term::as_number_f64` are the shared
+BEAM numeric-coercion boundary. They reproduce OTP 29's `big_to_double`
+machine-word limb walk for `fconv`, mixed arithmetic, math BIFs, match specs,
+float bit-syntax fields, and native implementations of Erlang code such as
+`rand`. That sequence can differ by one ULP from converting the complete
+mathematical integer with a correctly-rounded library helper, so callers that
+implement BEAM semantics must not substitute `num_bigint`'s `to_f64`. The
+64-bit path is differentially pinned against raw IEEE-754 results from OTP; the
+source-mirrored 32-bit path is not release-qualified until it has its own
+32-bit OTP oracle.
+
 Maps use a sorted flat representation through 32 entries and a HAMT above that
 threshold. Constructors sort and deduplicate keys with later values winning,
 matching `maps:from_list/1`. Large partial bitstrings preserve their bit

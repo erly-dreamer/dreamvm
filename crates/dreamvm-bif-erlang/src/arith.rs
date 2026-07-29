@@ -22,9 +22,8 @@
 //! `BigInt %`).
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{ReprView, Term, bigint_to_f64};
 use num_bigint::BigInt as NumBigInt;
-use num_traits::ToPrimitive;
 
 use crate::numeric::as_bigint;
 
@@ -38,7 +37,7 @@ use crate::numeric::as_bigint;
 /// the `f64` range. Matches OTP's `big_to_double` behaviour.
 #[inline]
 fn int_to_f64(n: &NumBigInt) -> f64 {
-    n.to_f64().unwrap_or_else(|| {
+    bigint_to_f64(n).unwrap_or_else(|| {
         if *n < NumBigInt::ZERO {
             f64::NEG_INFINITY
         } else {
@@ -483,17 +482,12 @@ pub fn bif_floor(a: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::float_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float", arity = 1, cost = 1)]
 pub fn bif_float(a: Term) -> Result<Term, Exception> {
-    use num_traits::ToPrimitive;
     match a.view() {
         ReprView::Float(_) => Ok(a),
         ReprView::Int(n) => Ok(Term::from(n as f64)),
         ReprView::BigInt(b) => {
-            let f = b.to_f64().ok_or_else(Exception::badarg_no_interner)?;
-            if f.is_finite() {
-                Ok(Term::from(f))
-            } else {
-                Err(Exception::badarg_no_interner())
-            }
+            let f = bigint_to_f64(b).ok_or_else(Exception::badarg_no_interner)?;
+            Ok(Term::from(f))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -647,5 +641,15 @@ mod tests {
                 err.value,
             );
         }
+    }
+
+    #[test]
+    fn float_bignum_matches_otp_limb_rounding_bits() {
+        // OTP 29's target-word limb walk rounds this one ULP below a direct,
+        // correctly-rounded conversion of the complete mathematical integer.
+        let one = num_bigint::BigInt::from(1u8);
+        let value = (&one << 116) + (&one << 63) + &one;
+        let converted = bif_float_inner(Term::bigint(value)).expect("value is finite");
+        assert_eq!(float_value(converted).to_bits(), 0x4730_0000_0000_0000);
     }
 }

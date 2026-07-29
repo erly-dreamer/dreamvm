@@ -69,6 +69,12 @@ harness = false
 name = "fun_closure"
 harness = false
 
+# BigInt-to-f64 BEAM coercion: borrowed OTP limb walk versus the former
+# allocating decimal-format/parse path.
+[[bench]]
+name = "bigint_float"
+harness = false
+
 # The crate keeps `unsafe` denied except in its audited representation and
 # allocation kernels, the lifetime-bound `Arena::for_region` constructor, and
 # the owner-token-checked scheduler arena entry seam.

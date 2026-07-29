@@ -30417,20 +30417,7 @@ fn write_freg<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, fr: FReg, value
 /// Mirrors OTP's `fconv` (`float_instrs.tab`): small integer -> `(double)`,
 /// bignum -> `big_to_double`, float -> identity, anything else -> `badarith`.
 fn float_of_term(t: &Term) -> Option<f64> {
-    match t.view() {
-        ReprView::Float(d) => Some(d),
-        ReprView::Int(n) => Some(n as f64),
-        // Bignum -> double (OTP's `big_to_double`). Parsing the decimal string
-        // yields the correctly-rounded nearest double without pulling a
-        // `num-traits` dependency into the interpreter crate. An out-of-range
-        // bignum parses to +/-inf; OTP's `big_to_double` returns `< 0` (->
-        // badarith) in that case, so we reject a non-finite result.
-        ReprView::BigInt(n) => {
-            let d: f64 = n.to_string().parse().ok()?;
-            d.is_finite().then_some(d)
-        }
-        _ => None,
-    }
+    t.as_number_f64()
 }
 
 // ---------------------------------------------------------------------------

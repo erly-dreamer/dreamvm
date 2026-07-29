@@ -171,7 +171,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{Pid, ReprOwned, ReprView, Term};
+use dreamvm_term::{Pid, ReprOwned, ReprView, Term, biguint_to_f64};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -1740,17 +1740,12 @@ fn uniform_n_max(n: &BigUint, s: &mut RandState) -> BigUint {
         // trunc(F * N) + 1 where F = V / (Max + 1).
         let f = v as f64 / max_plus_1_f;
         // N can be a bignum: compute trunc(F * N) via float scale of N.
-        let n_f = biguint_to_f64(n);
+        let n_f = biguint_to_f64(n).unwrap_or(f64::INFINITY);
         let scaled = (f * n_f).trunc();
         // Reconstruct as an integer; for bignum N this is approximate to the
         // float mantissa, exactly as OTP's `trunc(F * N)` is.
         f64_to_biguint(scaled) + BigUint::one()
     }
-}
-
-/// Best-effort `BigUint -> f64` (saturating); matches Erlang's float coercion.
-fn biguint_to_f64(n: &BigUint) -> f64 {
-    n.to_string().parse::<f64>().unwrap_or(f64::INFINITY)
 }
 
 /// `trunc(f) -> BigUint` for a non-negative float (OTP `trunc/1` semantics).

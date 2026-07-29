@@ -506,7 +506,9 @@ impl BinaryBuilder {
             // field is NOT a badarg (OTP saturates to f32/f16 +/-inf, e.g.
             // `<<(1 bsl 1023):32/float>>` = <<127,128,0,0>>); that narrowing is
             // handled below by `as f32` / `f64_to_f16_bits`, which saturate.
-            ReprView::BigInt(n) => bigint_to_f64(n).ok_or(BuildError::Badarg(ValueFail::Type))?,
+            ReprView::BigInt(n) => {
+                crate::bigint_to_f64(n).ok_or(BuildError::Badarg(ValueFail::Type))?
+            }
             _ => return Err(BuildError::Badarg(ValueFail::Type)),
         };
         let little = flags.resolved_little();
@@ -606,18 +608,6 @@ fn codepoint(value: &Term) -> Result<char, BuildError> {
         .ok()
         .and_then(char::from_u32)
         .ok_or(BuildError::Badarg(ValueFail::Type))
-}
-
-/// Lossy conversion of a `BigInt` to `f64` for integer-in-float-segment.
-///
-/// Returns `None` when the magnitude overflows the f64 range (the conversion
-/// would be non-finite), mirroring OTP's `big_to_double` returning -1 ->
-/// `error:badarg` (`erts/emulator/beam/big.c:1925`, `erl_bits.c` put_float
-/// `is_big` arm). A finite result preserves f64's 53-bit mantissa precision,
-/// matching BEAM coercing an integer into a float field.
-fn bigint_to_f64(n: &NumBigInt) -> Option<f64> {
-    let f = n.to_string().parse::<f64>().unwrap_or(f64::INFINITY);
-    f.is_finite().then_some(f)
 }
 
 /// Convert an `f64` to its IEEE-754 binary16 (half-precision) bit pattern,

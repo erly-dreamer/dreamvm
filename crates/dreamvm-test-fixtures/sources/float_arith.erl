@@ -56,7 +56,8 @@
     foverflow/2,
     %% v0.5 Z3 oracle-coverage pass: the carried A3 bignum-fconv entry.
     bignum_fconv_roundtrip/1,
-    bignum_fconv_arith/1
+    bignum_fconv_arith/1,
+    fconv_bits/1
 ]).
 
 %% 1.5 + 2.5 = 4.0
@@ -176,3 +177,11 @@ bignum_fconv_roundtrip(X) ->
 bignum_fconv_arith(X) ->
     B = X * X,
     (B + 0.0) =:= 3.6e19.
+
+%% Expose the exact IEEE-754 bits produced by the real fconv path. Returning
+%% an integer keeps the differential oracle independent of decimal float
+%% formatting and makes one-ULP differences visible.
+fconv_bits(N) ->
+    F = N + 0.0,
+    <<Bits:64/unsigned-big>> = <<F:64/float-big>>,
+    Bits.

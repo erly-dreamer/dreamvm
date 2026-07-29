@@ -50,7 +50,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use erly_symbols::Atom;
-use num_bigint::BigInt as NumBigInt;
+use num_bigint::{BigInt as NumBigInt, BigUint as NumBigUint};
 use num_traits::ToPrimitive;
 use smallvec::SmallVec;
 
@@ -66,6 +66,73 @@ use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ReprView};
 /// Maps with more entries use `Repr::HamtMap`. Matches OTP's `MAP_SMALL_MAP_LIMIT`
 /// (`erts/emulator/beam/erl_map.h`, line 96: `#define MAP_SMALL_MAP_LIMIT (32)`).
 const MAP_SMALL_MAP_LIMIT: usize = 32;
+
+/// Convert an unsigned bignum magnitude with OTP's target-word-sized limb algorithm.
+///
+/// OTP's `big_to_double` does not convert the mathematical integer in one
+/// correctly-rounded operation. It walks the bignum from its most-significant
+/// machine-word digit to its least-significant digit, performing a separate
+/// floating-point multiply and add for every digit. Reproduce that sequence so
+/// values near a rounding boundary have the same bits as C BEAM.
+///
+/// Returns `None` as soon as the magnitude becomes non-finite, matching
+/// `big_to_double`'s overflow result. Signed callers apply the sign only after
+/// this complete magnitude conversion.
+///
+/// The 64-bit path is differentially pinned against OTP 29.0.1. The 32-bit
+/// path mirrors OTP's `D_EXP == 32` source branch, but needs a 32-bit OTP
+/// oracle before it is release-qualified.
+#[must_use]
+#[inline]
+pub fn biguint_to_f64(value: &NumBigUint) -> Option<f64> {
+    let mut converted = 0.0;
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        // OTP: D_EXP == 64, D_BASE == 2^64.
+        const DIGIT_BASE: f64 = 18_446_744_073_709_551_616.0;
+        for digit in value.iter_u64_digits().rev() {
+            // Keep these as distinct operations. OTP performs one rounded
+            // multiply followed by one rounded addition for every digit.
+            converted *= DIGIT_BASE;
+            converted += digit as f64;
+            if !converted.is_finite() {
+                return None;
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        // OTP: D_EXP == 32, D_BASE == 2^32.
+        const DIGIT_BASE: f64 = 4_294_967_296.0;
+        for digit in value.iter_u32_digits().rev() {
+            converted *= DIGIT_BASE;
+            converted += f64::from(digit);
+            if !converted.is_finite() {
+                return None;
+            }
+        }
+    }
+
+    Some(converted)
+}
+
+/// Convert a signed bignum with OTP's target-word-sized limb algorithm.
+///
+/// The magnitude is converted by [`biguint_to_f64`], and the sign is applied
+/// only after the complete finite magnitude has been produced, matching
+/// `big_to_double`.
+#[must_use]
+#[inline]
+pub fn bigint_to_f64(value: &NumBigInt) -> Option<f64> {
+    let converted = biguint_to_f64(value.magnitude())?;
+    Some(if value.sign() == num_bigint::Sign::Minus {
+        -converted
+    } else {
+        converted
+    })
+}
 
 /// Build an `imbl::HashMap` HAMT interior, copying every key and value into
 /// heap-independent storage when process arenas are enabled. A HAMT is
@@ -1823,6 +1890,22 @@ impl Term {
     pub fn as_float(&self) -> Option<f64> {
         match self.view() {
             ReprView::Float(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Coerce a BEAM number to `f64` using OTP's integer conversion.
+    ///
+    /// Floats pass through, small integers use the native integer-to-double
+    /// conversion, and bignums use [`bigint_to_f64`]. Returns `None` for a
+    /// non-number or a bignum whose magnitude overflows the finite `f64`
+    /// range.
+    #[inline]
+    pub fn as_number_f64(&self) -> Option<f64> {
+        match self.view() {
+            ReprView::Float(value) => Some(value),
+            ReprView::Int(value) => Some(value as f64),
+            ReprView::BigInt(value) => bigint_to_f64(value),
             _ => None,
         }
     }
@@ -7229,6 +7312,41 @@ mod tests {
         let n = NumBigInt::from(1u64) << 100; // 2^100, way beyond i64::MAX
         let t = Term::bigint_or_int(n);
         assert!(t.is_bigint(), "bigint_or_int(2^100) stays BigInt");
+    }
+
+    #[test]
+    fn bigint_float_conversion_matches_otp_limb_rounding_and_overflow() {
+        let one = NumBigInt::from(1u8);
+
+        // Correctly rounding the mathematical integer would produce
+        // 0x4730000000000001. OTP 29's machine-word Horner loop rounds the
+        // high limb before adding the low limb and produces the preceding
+        // double instead.
+        let limb_rounding = (&one << 116) + (&one << 63) + 1u8;
+        assert_eq!(
+            bigint_to_f64(&limb_rounding).map(f64::to_bits),
+            Some(0x4730_0000_0000_0000)
+        );
+        let negative_limb_rounding = -&limb_rounding;
+        assert_eq!(
+            bigint_to_f64(&negative_limb_rounding).map(f64::to_bits),
+            Some(0xc730_0000_0000_0000)
+        );
+
+        // A value at the high finite exponent remains finite; the next power
+        // of two overflows while processing its most-significant digit.
+        assert_eq!(
+            bigint_to_f64(&(&one << 1023)).map(f64::to_bits),
+            Some(0x7fe0_0000_0000_0000)
+        );
+        assert_eq!(bigint_to_f64(&(&one << 1024)), None);
+
+        let term = Term::bigint(limb_rounding);
+        assert_eq!(
+            term.as_number_f64().map(f64::to_bits),
+            Some(0x4730_0000_0000_0000)
+        );
+        assert_eq!(Term::nil().as_number_f64(), None);
     }
 
     #[test]

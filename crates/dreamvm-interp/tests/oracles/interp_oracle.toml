@@ -1008,6 +1008,78 @@ function = "bignum_fconv_arith"
 args = ["6000000000"]
 expected_value = "true"
 
+# OTP 29's `big_to_double` walks machine-word limbs with one rounded multiply
+# and add per limb. `fconv_bits/1` returns the raw IEEE-754 word so the oracle
+# detects a one-ULP difference that decimal formatting could hide.
+#
+# The first three entries pin the 53-bit significand boundary around 2^64:
+# the exact halfway value rounds to the even significand and the next integer
+# rounds upward. The fourth pins the same conversion for a negative bignum.
+#
+# The fifth and sixth are the important limb-rounding counterexample. A single
+# correctly-rounded conversion of 2^116 + 2^63 + 1 would produce
+# 0x4730000000000001, but OTP's u64-limb sequence produces
+# 0x4730000000000000; the negative value preserves that exact magnitude.
+#
+# The final finite value is 2^1023. Converting 2^1024 overflows and fconv raises
+# badarith before a non-finite float can become observable.
+[[entries]]
+name = "float_bignum_fconv_below_halfway_bits"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["18446744073709553663"]
+expected_value = "4895412794951729152"
+
+[[entries]]
+name = "float_bignum_fconv_halfway_even_bits"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["18446744073709553664"]
+expected_value = "4895412794951729152"
+
+[[entries]]
+name = "float_bignum_fconv_above_halfway_bits"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["18446744073709553665"]
+expected_value = "4895412794951729153"
+
+[[entries]]
+name = "float_negative_bignum_fconv_halfway_bits"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["-18446744073709553664"]
+expected_value = "14118784831806504960"
+
+[[entries]]
+name = "float_bignum_fconv_otp_limb_rounding_bits"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["83076749736557251279859978122297345"]
+expected_value = "5129599975574994944"
+
+[[entries]]
+name = "float_negative_bignum_fconv_otp_limb_rounding_bits"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["-83076749736557251279859978122297345"]
+expected_value = "14352972012429770752"
+
+[[entries]]
+name = "float_bignum_fconv_large_finite_bits"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["89884656743115795386465259539451236680898848947115328636715040578866337902750481566354238661203768010560056939935696678829394884407208311246423715319737062188883946712432742638151109800623047059726541476042502884419075341171231440736956555270413618581675255342293149119973622969239858152417678164812112068608"]
+expected_value = "9214364837600034816"
+
+[[entries]]
+name = "float_bignum_fconv_overflow_badarith"
+fixture = "float_arith"
+function = "fconv_bits"
+args = ["179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216"]
+expected_exception = "error"
+expected_reason = "badarith"
+
 # ---------------------------------------------------------------------------
 # guards fixture: all ten type-test guard opcodes (true + false cases)
 #

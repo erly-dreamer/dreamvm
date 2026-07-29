@@ -162,7 +162,7 @@ use std::rc::Rc;
 use num_bigint::BigInt as NumBigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive};
 
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term, bigint_to_f64 as otp_bigint_to_f64};
 
 // ---------------------------------------------------------------------------
 // Pattern IR
@@ -3301,7 +3301,7 @@ fn as_bigint_opt(t: &Term) -> Option<NumBigInt> {
 /// out-of-range values. Mirrors `int_to_f64` in `arith.rs`.
 #[inline]
 fn bigint_to_f64(n: &NumBigInt) -> f64 {
-    n.to_f64().unwrap_or_else(|| {
+    otp_bigint_to_f64(n).unwrap_or_else(|| {
         if *n < NumBigInt::ZERO {
             f64::NEG_INFINITY
         } else {
@@ -3685,10 +3685,7 @@ fn bif_float(a: Term) -> Option<Term> {
     match a.view() {
         ReprView::Float(_) => Some(a),
         ReprView::Int(n) => Some(Term::float(n as f64)),
-        ReprView::BigInt(n) => {
-            let f = n.to_f64()?;
-            Some(Term::float(f))
-        }
+        ReprView::BigInt(n) => otp_bigint_to_f64(n).map(Term::float),
         _ => None,
     }
 }
