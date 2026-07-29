@@ -1859,6 +1859,39 @@ impl Table {
         removed
     }
 
+    /// Atomically remove and return every object stored under `key`.
+    ///
+    /// The keyed backend write lock covers the one map/tree removal. Once the
+    /// removed `Vec<Stored>` is owned by this call, the lock is released before
+    /// copying those objects into the caller's current arena. Two concurrent
+    /// takers therefore cannot both observe the same row, and other operations
+    /// do not wait for an unrelated process-heap copy.
+    ///
+    /// OTP source: `erl_db.c::ets_take_2` takes the table write lock and calls
+    /// the backend `db_take`; `erl_db_hash.c::db_take_hash` and
+    /// `erl_db_tree.c::db_take_tree_common` unlink the matching storage.
+    pub(crate) fn take(&self, key: &Term) -> Vec<Term> {
+        let removed = if self.storage.is_hash() {
+            self.storage.with_keyed_hash_write(key, |map| {
+                let removed = map.remove(key).unwrap_or_default();
+                self.record_deleted(removed.len() as u64);
+                removed
+            })
+        } else {
+            self.storage.with_keyed_btree_write(key, |map| {
+                let removed = map.remove(key).unwrap_or_default();
+                self.record_deleted(removed.len() as u64);
+                removed
+            })
+        };
+
+        let mut arena = Arena::current();
+        removed
+            .iter()
+            .map(|object| object.copy_into(&mut arena))
+            .collect()
+    }
+
     // -----------------------------------------------------------------------
     // delete_object
     // -----------------------------------------------------------------------

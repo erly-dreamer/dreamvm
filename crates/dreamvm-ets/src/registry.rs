@@ -2072,10 +2072,7 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
-        let objects = t.lookup(&key);
-        let result = vec_to_list(objects);
-        t.delete_key(&key);
-        Ok(result)
+        Ok(vec_to_list(t.take(&key)))
     }
 
     // -----------------------------------------------------------------------
@@ -6029,6 +6026,193 @@ mod tests {
             matches!(result.view(), ReprView::Nil),
             "take on missing key must return [], got {result:?}"
         );
+    }
+
+    /// Every storage backend removes the row under one write transaction:
+    /// when two writers race, exactly one receives the removed objects.
+    #[test]
+    fn concurrent_take_has_exactly_one_winner_across_backends() {
+        use std::sync::Barrier;
+
+        for table_type in [
+            TableType::Set,
+            TableType::Bag,
+            TableType::DuplicateBag,
+            TableType::OrderedSet,
+        ] {
+            for read_concurrency in [false, true] {
+                let mut reg = new_registry();
+                let owner = make_pid(1);
+                let mut opts = default_opts();
+                opts.table_type = table_type;
+                opts.access = AccessMode::Public;
+                opts.read_concurrency = read_concurrency;
+                let id = reg
+                    .new_table(
+                        atom(&format!("take_{table_type:?}_{read_concurrency}")),
+                        opts,
+                        owner.clone(),
+                    )
+                    .unwrap();
+                let tid = id.to_term();
+
+                assert!(
+                    matches!(
+                        reg.take(&tid, &owner, int(99)).unwrap().view(),
+                        ReprView::Nil
+                    ),
+                    "missing take must return [] for {table_type:?}, \
+                     read_concurrency={read_concurrency}"
+                );
+
+                let mut expected = vec![tuple(vec![int(1), atom("first")])];
+                if table_type.is_bag() {
+                    expected.push(tuple(vec![int(1), atom("second")]));
+                }
+                if table_type == TableType::DuplicateBag {
+                    expected.push(tuple(vec![int(1), atom("first")]));
+                }
+                for object in &expected {
+                    reg.insert(&tid, &owner, object.clone()).unwrap();
+                }
+
+                let reg = Arc::new(reg);
+                let barrier = Arc::new(Barrier::new(3));
+                let spawn_taker = |caller: DreamPid| {
+                    let reg = Arc::clone(&reg);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let result = reg.take(&id.to_term(), &caller, int(1)).unwrap();
+                        if matches!(result.view(), ReprView::Nil) {
+                            return (true, 0, 0, 0);
+                        }
+                        let actual = term_to_list(&result).unwrap();
+                        let first = tuple(vec![int(1), atom("first")]);
+                        let second = tuple(vec![int(1), atom("second")]);
+                        let first_count = actual
+                            .iter()
+                            .filter(|candidate| *candidate == &first)
+                            .count();
+                        let second_count = actual
+                            .iter()
+                            .filter(|candidate| *candidate == &second)
+                            .count();
+                        (false, actual.len(), first_count, second_count)
+                    })
+                };
+                let first = spawn_taker(make_pid(2));
+                let second = spawn_taker(make_pid(3));
+                barrier.wait();
+                let first = first.join().unwrap();
+                let second = second.join().unwrap();
+                assert_ne!(
+                    first.0, second.0,
+                    "exactly one concurrent take must win for {table_type:?}, \
+                     read_concurrency={read_concurrency}"
+                );
+
+                let winner = if first.0 { second } else { first };
+                assert_eq!(
+                    winner.1,
+                    expected.len(),
+                    "winner must receive every row for {table_type:?}, \
+                     read_concurrency={read_concurrency}"
+                );
+                let expected_first_count = if table_type == TableType::DuplicateBag {
+                    2
+                } else {
+                    1
+                };
+                let expected_second_count = usize::from(table_type.is_bag());
+                assert_eq!(
+                    (winner.2, winner.3),
+                    (expected_first_count, expected_second_count),
+                    "winner returned the wrong object multiset for {table_type:?}, \
+                     read_concurrency={read_concurrency}"
+                );
+                assert_eq!(
+                    reg.get_by_id(id).unwrap().item_count(),
+                    0,
+                    "take must update the live object count"
+                );
+                assert!(
+                    matches!(
+                        reg.lookup(&tid, &owner, int(1)).unwrap().view(),
+                        ReprView::Nil
+                    ),
+                    "the removed key must remain absent"
+                );
+            }
+        }
+    }
+
+    /// Ordered tables route integer/float aliases to the same stored key,
+    /// including when the backend is sharded.
+    #[test]
+    fn take_ordered_set_accepts_numeric_key_aliases() {
+        for read_concurrency in [false, true] {
+            let mut reg = new_registry();
+            let owner = make_pid(1);
+            let mut opts = default_opts();
+            opts.table_type = TableType::OrderedSet;
+            opts.read_concurrency = read_concurrency;
+            let id = reg
+                .new_table(
+                    atom(&format!("take_numeric_alias_{read_concurrency}")),
+                    opts,
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let object = tuple(vec![int(1), atom("value")]);
+            reg.insert(&tid, &owner, object.clone()).unwrap();
+
+            let result = term_to_list(&reg.take(&tid, &owner, Term::float(1.0)).unwrap()).unwrap();
+            assert_eq!(result, vec![object]);
+            assert_eq!(reg.get_by_id(id).unwrap().item_count(), 0);
+        }
+    }
+
+    /// `take/2` remains a write operation: protected/private tables reject a
+    /// non-owner without removing the row, while public tables allow it.
+    #[test]
+    fn take_obeys_table_write_access() {
+        for access in [
+            AccessMode::Protected,
+            AccessMode::Private,
+            AccessMode::Public,
+        ] {
+            let mut reg = new_registry();
+            let owner = make_pid(1);
+            let other = make_pid(2);
+            let mut opts = default_opts();
+            opts.access = access;
+            let id = reg
+                .new_table(
+                    atom(&format!("take_access_{access:?}")),
+                    opts,
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let object = tuple(vec![int(1), atom("value")]);
+            reg.insert(&tid, &owner, object.clone()).unwrap();
+
+            let result = reg.take(&tid, &other, int(1));
+            if access == AccessMode::Public {
+                assert_eq!(term_to_list(&result.unwrap()).unwrap(), vec![object]);
+                assert_eq!(reg.get_by_id(id).unwrap().item_count(), 0);
+            } else {
+                assert_eq!(result, Err(EtsError::AccessDenied));
+                assert_eq!(
+                    reg.lookup(&tid, &owner, int(1)).unwrap(),
+                    vec_to_list(vec![object]),
+                    "a rejected take must leave the row intact"
+                );
+                assert_eq!(reg.get_by_id(id).unwrap().item_count(), 1);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

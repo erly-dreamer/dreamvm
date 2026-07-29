@@ -130,6 +130,13 @@ under the same locks before writing. A sharded table acquires every shard
 touched by the batch in index order; ordinary keyed operations still touch
 only their routed shard.
 
+`ets:take/2` removes and returns every object for a key as one atomic table
+operation. Two processes that concurrently take the same key cannot both
+receive its objects: one receives the complete stored row and the other
+receives `[]`. The table releases its storage lock before copying those
+removed objects into the caller's arena, preserving the ordinary ETS ownership
+boundary without holding a table lock during deep copies.
+
 Selection continuations and higher-order folds operate over an up-front
 snapshot. This gives the Rust interpreter a resumable value without holding a
 table lock while BEAM code runs. OTP permits concurrent traversal to observe a
