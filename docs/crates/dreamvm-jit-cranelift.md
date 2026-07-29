@@ -287,9 +287,9 @@ boundary, extracts executable pointers, publishes dispatch entries, and (under
 `unsafe-jit`) invokes generated code. A private, non-executing object adapter
 emits the complete admitted definition graph for one exact module as a single
 object-plus-manifest product. Portable literals and select-case vectors are
-embedded as canonical object data; other material families fail closed. This
-remains an internal AOT product because no static-link consumer or runtime
-binding path consumes it.
+embedded as canonical object data, as are pointer-free operand vectors. The
+bit-syntax command family still fails closed. This remains an internal AOT
+product because no static-link consumer or runtime binding path consumes it.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
@@ -402,14 +402,18 @@ payload length, then the kind payload. A literal payload is canonical,
 131-prefixed ETF. A select-case payload starts with a little-endian `u32`
 count, followed in dense runtime order by a little-endian `u64` ETF byte
 length, the canonical ETF key, and the exact little-endian `u32` target label.
+An operand-encoding payload starts with a little-endian `u32` count. Each
+operand then has a one-byte tag followed by either its exact little-endian
+`u64` immediate or the little-endian `u32` dense ordinal of a literal material.
+Serialization verifies that every referenced ordinal exists and names a
+literal, so runtime pointers and the literal flag never enter artifact bytes.
 Each complete blob is emitted under the native-code crate's
 definition-and-ordinal-derived local data symbol in readonly ELF data. Final
 ELF inspection verifies symbol kind, local linkage, section kind, size, and
 exact bytes, then derives the manifest material identity from those inspected
-bytes. Nonportable terms and the not-yet-encoded operand-vector and bit-syntax
-families fail closed at their exact dense ordinal. The backend emits PIC with
-frame pointers, no unwind metadata, non-colocated libcalls, and a per-function
-text section.
+bytes. Nonportable terms and the not-yet-encoded bit-syntax family fail closed
+at their exact dense ordinal. The backend emits PIC with frame pointers, no
+unwind metadata, non-colocated libcalls, and a per-function text section.
 
 After code generation, the adapter parses the final bytes as a relocatable
 64-bit little-endian x86_64 ELF. Its text definitions must equal the complete
@@ -433,8 +437,9 @@ fabricate a relocation.
 Focused tests prove byte-for-byte product determinism, canonical manifest
 encoding, every recipe family, exact internal edges in a real recursive BEAM
 fixture, exact literal and select-case data symbols from real material-bearing
-BEAMs, and rejection of machine imports, defined but unbound targets, and
-unrepresented material families. Operand encodings, bit-syntax commands,
+BEAMs, pointer-free operand vectors from a real mixed-material BEAM, and
+rejection of machine imports, defined but unbound targets, invalid material
+references, and unrepresented bit-syntax commands. Bit-syntax serialization,
 static linking, and runtime registration remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not

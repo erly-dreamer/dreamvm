@@ -21,10 +21,9 @@ Checked items are prerequisites already on main. AOT implementation is active
 at the internal object-and-manifest boundary. Canonical recipes, complete
 module emission for the represented material families, strict import
 validation, and a deterministic manifest derived from final ELF inspection are
-landed. Operand encodings and bit-syntax commands still fail closed until
-their typed stores have canonical object serialization. AOT remains
-unavailable: no checked prerequisite implies that DREAM can link, bind, or
-execute an AOT object.
+landed. Bit-syntax commands still fail closed until their typed store has
+canonical object serialization. AOT remains unavailable: no checked
+prerequisite implies that DREAM can link, bind, or execute an AOT object.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -79,8 +78,9 @@ execute an AOT object.
 > and exact manifest product are complete. Canonical literal
 > ETF blobs now live in readonly object data and the same final-ELF inspection
 > supplies their manifest identities. Canonical select-case vectors use the
-> same path. Operand encodings and bit-syntax commands remain part of the first
-> item. Static assembly and runtime registration remain separate later slices.
+> same path, and operand vectors encode literal references as dense ordinals
+> rather than pointers. Bit-syntax commands remain part of the first item.
+> Static assembly and runtime registration remain separate later slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -103,10 +103,10 @@ execute an AOT object.
   conservative binding does not fabricate a call site. Lowering inventories
   are retained rather than discarded. Canonical typed envelopes, readonly
   local data symbols, and exact object-to-manifest validation are complete for
-  portable ETF literals and dense select-case vectors. Operand
-  encodings and bit-syntax command vectors still fail closed at their exact
-  material ordinal. This item remains open until those families are
-  represented too.
+  portable ETF literals, dense select-case vectors, and pointer-free operand
+  encodings. Bit-syntax command vectors still fail closed at their exact
+  material ordinal. This item remains open until that family is represented
+  too.
 - [ ] Make generated `dreamvm build` projects compile or copy exact objects,
   link them statically, retain descriptors under dead stripping, and expose
   artifact provenance without runtime-loaded sidecars.
@@ -137,8 +137,8 @@ artifact-local symbols, a versioned two-pointer native entry/context ABI,
 backend-neutral Cranelift declaration/definition/lowering, stable typed
 materialization stores, an indirect validated runtime-helper catalog, and one
 private complete object-plus-manifest product for portable literals and
-select-case vectors, with other material families rejected. JIT finalization
-and executable-memory ownership remain in the JIT adapter.
+select-case and operand vectors, with bit-syntax materials rejected. JIT
+finalization and executable-memory ownership remain in the JIT adapter.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -169,10 +169,10 @@ table calls, while libcalls and every other external symbol class fail closed.
 The complete module adapter consumes that projection without rerunning graph
 admission. It accepts only the exact baseline target/compiler/codegen policy,
 defines the closed graph through one `ObjectModule`, and retains each
-definition's lowering inventory. Portable literals and dense select-case
-vectors use the versioned canonical material envelope and exact readonly data
-symbols. Operand encodings and bit-syntax commands fail closed until their
-canonical typed serializations land.
+definition's lowering inventory. Portable literals, dense select-case vectors,
+and pointer-free operand encodings use the versioned canonical material
+envelope and exact readonly data symbols. Bit-syntax commands fail closed until
+their canonical typed serialization lands.
 
 The adapter parses the finished ELF rather than trusting completed CLIF alone.
 Exact symbols and linkage must match the plan, every nonempty undefined symbol

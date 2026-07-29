@@ -17884,7 +17884,7 @@ mod tests {
     }
 
     #[test]
-    fn unrepresented_material_family_fails_closed_with_exact_ordinal() {
+    fn real_operand_encodings_are_embedded_and_manifested_deterministically() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("jit_shared_callout_literals", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
@@ -17893,12 +17893,48 @@ mod tests {
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("mixed material plan must project");
 
+        let first = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("operand-bearing product must emit");
+        let second = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("repeated operand-bearing product must emit");
+        assert_eq!(first, second);
+
+        let kinds = first
+            .manifest
+            .definitions()
+            .iter()
+            .flat_map(|definition| definition.materials())
+            .map(|material| material.kind())
+            .collect::<Vec<_>>();
+        assert!(kinds.contains(&ArtifactMaterialKind::OperandEncoding));
+        assert!(
+            kinds.iter().all(|kind| matches!(
+                kind,
+                ArtifactMaterialKind::LiteralEtf | ArtifactMaterialKind::OperandEncoding
+            )),
+            "the real fixture must exercise only represented material families"
+        );
+        first
+            .manifest
+            .validate_object(&first.object)
+            .expect("operand product object identity");
+    }
+
+    #[test]
+    fn bit_syntax_materials_still_fail_closed_at_their_exact_ordinal() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("bin_match", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("bit-syntax fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("bit-syntax plan must project exactly");
+
         assert!(matches!(
             emit_artifact_module_product(&plan, &module, &bif_table),
             Err(ArtifactObjectError::MaterialSerialization {
-                ordinal: 3,
                 source: ArtifactMaterialEncodingError::UnsupportedKind {
-                    kind: ArtifactMaterialKind::OperandEncoding,
+                    kind: ArtifactMaterialKind::BitSyntaxCommands,
                 },
                 ..
             })

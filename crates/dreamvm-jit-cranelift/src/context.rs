@@ -138,10 +138,24 @@ impl MaterializationStore {
                     MaterialEntry::Cases(index) => {
                         SerializedArtifactMaterial::select_cases(&self.cases[index])
                     }
-                    MaterialEntry::Encoding(_) => {
-                        Err(ArtifactMaterialEncodingError::UnsupportedKind {
-                            kind: dreamvm_native_code::ArtifactMaterialKind::OperandEncoding,
-                        })
+                    MaterialEntry::Encoding(index) => {
+                        let encoding = &self.encodings[index];
+                        for operand in encoding.iter() {
+                            if let MaterialOperand::Literal(material) = operand
+                                && !matches!(
+                                    self.entries.get(material.ordinal()),
+                                    Some(MaterialEntry::Literal(_))
+                                )
+                            {
+                                return Err((
+                                    ordinal,
+                                    ArtifactMaterialEncodingError::InvalidLiteralReference {
+                                        ordinal: material.ordinal(),
+                                    },
+                                ));
+                            }
+                        }
+                        SerializedArtifactMaterial::operand_encoding(encoding)
                     }
                     MaterialEntry::BsCommands(_) => {
                         Err(ArtifactMaterialEncodingError::UnsupportedKind {

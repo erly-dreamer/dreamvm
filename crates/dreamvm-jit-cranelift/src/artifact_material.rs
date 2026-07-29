@@ -1,6 +1,8 @@
 use dreamvm_native_code::{ArtifactMaterial, ArtifactMaterialKind};
 use dreamvm_term::Term;
 
+use crate::context::MaterialOperand;
+
 const MATERIAL_MAGIC: &[u8; 8] = b"DREAMMAT";
 const MATERIAL_ENCODING_VERSION: u16 = 1;
 const MATERIAL_HEADER_LEN: usize = 20;
@@ -22,6 +24,10 @@ pub(crate) enum ArtifactMaterialEncodingError {
         kind: ArtifactMaterialKind,
         count: usize,
     },
+    #[error("operand encoding literal reference ordinal {ordinal} does not fit u32")]
+    MaterialReferenceOutOfRange { ordinal: usize },
+    #[error("operand encoding literal reference ordinal {ordinal} does not name a literal")]
+    InvalidLiteralReference { ordinal: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +60,38 @@ impl SerializedArtifactMaterial {
             payload.extend_from_slice(&(etf.len() as u64).to_le_bytes());
             payload.extend_from_slice(&etf);
             payload.extend_from_slice(&label.to_le_bytes());
+        }
+        Ok(Self::from_payload(kind, &payload))
+    }
+
+    pub(crate) fn operand_encoding(
+        operands: &[MaterialOperand],
+    ) -> Result<Self, ArtifactMaterialEncodingError> {
+        let kind = ArtifactMaterialKind::OperandEncoding;
+        let count = u32::try_from(operands.len()).map_err(|_| {
+            ArtifactMaterialEncodingError::TooManyElements {
+                kind,
+                count: operands.len(),
+            }
+        })?;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&count.to_le_bytes());
+        for operand in operands {
+            match *operand {
+                MaterialOperand::Immediate(value) => {
+                    payload.push(1);
+                    payload.extend_from_slice(&value.to_le_bytes());
+                }
+                MaterialOperand::Literal(material) => {
+                    let ordinal = u32::try_from(material.ordinal()).map_err(|_| {
+                        ArtifactMaterialEncodingError::MaterialReferenceOutOfRange {
+                            ordinal: material.ordinal(),
+                        }
+                    })?;
+                    payload.push(2);
+                    payload.extend_from_slice(&ordinal.to_le_bytes());
+                }
+            }
         }
         Ok(Self::from_payload(kind, &payload))
     }
@@ -94,6 +132,8 @@ fn encode_term(
 mod tests {
     use dreamvm_native_code::ArtifactMaterialKind;
     use dreamvm_term::Term;
+
+    use crate::context::{MaterialOperand, MaterializationStore};
 
     use super::{
         MATERIAL_ENCODING_VERSION, MATERIAL_HEADER_LEN, MATERIAL_MAGIC, SerializedArtifactMaterial,
@@ -166,5 +206,51 @@ mod tests {
             .identity()
             .validate_bytes(bytes)
             .expect("identity covers exact cases blob");
+    }
+
+    #[test]
+    fn operand_encoding_preserves_immediates_and_literal_ordinals() {
+        let mut store = MaterializationStore::default();
+        let literal = store.pin_literal(Term::from(99_i64));
+        store.pin_encodings(vec![
+            MaterialOperand::immediate(u64::MAX),
+            MaterialOperand::literal(literal),
+        ]);
+        let materials = store
+            .serialize_artifact_materials()
+            .expect("valid operand material references");
+        let material = &materials[1];
+        let bytes = material.bytes();
+
+        assert_eq!(bytes[10], ArtifactMaterialKind::OperandEncoding as u8);
+        let payload = &bytes[MATERIAL_HEADER_LEN..];
+        assert_eq!(u32::from_le_bytes(payload[..4].try_into().unwrap()), 2);
+        assert_eq!(payload[4], 1);
+        assert_eq!(
+            u64::from_le_bytes(payload[5..13].try_into().unwrap()),
+            u64::MAX
+        );
+        assert_eq!(payload[13], 2);
+        assert_eq!(u32::from_le_bytes(payload[14..18].try_into().unwrap()), 0);
+        assert_eq!(payload.len(), 18);
+        material
+            .identity()
+            .validate_bytes(bytes)
+            .expect("identity covers exact operand blob");
+    }
+
+    #[test]
+    fn operand_encoding_rejects_a_reference_to_nonliteral_material() {
+        let mut store = MaterializationStore::default();
+        let cases = store.pin_cases(vec![(Term::from(1_i64), 2)]);
+        store.pin_encodings(vec![MaterialOperand::literal(cases)]);
+
+        assert!(matches!(
+            store.serialize_artifact_materials(),
+            Err((
+                1,
+                super::ArtifactMaterialEncodingError::InvalidLiteralReference { ordinal: 0 }
+            ))
+        ));
     }
 }
