@@ -527,9 +527,8 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
                     out.push(',');
                 }
                 first = false;
-                out.push_str("#<");
-                out.push_str(&byte.to_string());
-                out.push_str(">(8,1,'integer',['unsigned'|['big']])");
+                write!(out, "#<{byte}>(8,1,'integer',['unsigned'|['big']])")
+                    .expect("String writes are infallible");
             }
             out.push_str("}#");
         }
@@ -562,20 +561,16 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
                     out.push(',');
                 }
                 first = false;
-                out.push_str("#<");
-                out.push_str(&byte.to_string());
-                out.push_str(">(8,1,'integer',['unsigned'|['big']])");
+                write!(out, "#<{byte}>(8,1,'integer',['unsigned'|['big']])")
+                    .expect("String writes are infallible");
             }
             if let Some((byte, n)) = partial {
                 if !first {
                     out.push(',');
                 }
                 let value = byte >> (8 - n);
-                out.push_str("#<");
-                out.push_str(&value.to_string());
-                out.push_str(">(");
-                out.push_str(&n.to_string());
-                out.push_str(",1,'integer',['unsigned'|['big']])");
+                write!(out, "#<{value}>({n},1,'integer',['unsigned'|['big']])")
+                    .expect("String writes are infallible");
             }
             out.push_str("}#");
         }
