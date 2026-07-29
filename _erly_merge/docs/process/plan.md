@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Linear fixed-precision float mantissas.** `erly-io-lib` now
-preallocates one mantissa buffer, fills it iteratively, and propagates
-OTP's half-up rounding carry backwards in place instead of rebuilding
-a vector per digit. Exhaustive recursive-reference coverage and five
-new live-OTP oracle rows pin ties, carry chains, modes, and negative
-zero.
+**Allocation-free balanced lattice reduction.** `erly-types` now
+compacts union/intersection pair rounds in the caller-owned input
+buffer and routes internal two-operand constructors through private
+pair seams without changing reduction order or widening. Exact
+old-trace properties, capacity checks, constructor equivalence, and a
+30-atom criterion workload cover the change.
 
 ## Recent discoveries
 

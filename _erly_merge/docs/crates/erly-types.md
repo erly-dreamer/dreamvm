@@ -342,6 +342,15 @@ leak across reductions, while its allocation is retained across every
 table entirely. Standalone branch construction gets an operation-local
 table with the same no-stale-cache boundary.
 
+N-ary union and intersection consume their caller-owned input vector
+and compact every balanced pair round into that same allocation. Pair
+order, odd-tail carry, and the `O(log N)` tree are unchanged; the
+vector's capacity is retained until the result is returned instead of
+allocating a smaller vector for every round. Internal two-operand
+constructors call a private pair seam, avoiding a transient
+two-element vector while retaining the n-ary union entry point's
+convergence-widening behavior.
+
 Function-arrow emptiness uses the canonical Frisch subset rule, whose
 worst-case time is exponential in the number of live positive arrows.
 The existing 24-arrow cap remains the precision bound: above it the
@@ -394,7 +403,12 @@ separate.
   branch-reduction sequences compare the reused restriction scratch
   table with the former fresh-table lifecycle; capacity regressions
   cover allocation-free terminal children and allocation reuse across
-  repeated non-terminal reductions.
+  repeated non-terminal reductions. Generated n-ary inputs compare
+  in-place balanced reduction with the former round-allocating
+  algorithm for exact combine order and result; explicit
+  empty/singleton/odd/even cases pin capacity retention, and private
+  pair seams are checked against the n-ary entry points under default
+  and limit-one widening.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget).
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 

@@ -1414,7 +1414,7 @@ fn check_list_kind_with_improper(
 fn unfold_improper(ctx: &TypeCtx, head: Type, term: Type) -> Type {
     let il = ctx.positive_atom(AtomKind::ImproperList(ImproperListAtom::new(head, term)));
     let cons = ctx.cons(head, il);
-    ctx.union(vec![term, cons])
+    ctx.union_pair(term, cons)
 }
 
 // ---------------------------------------------------------------------

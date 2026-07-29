@@ -9,6 +9,9 @@
 //! Measured:
 //! - `bdd_union`: repeated pairwise `sup` over atom-literal types (a large
 //!   union typespec, e.g. an OTP return that is a union of 30+ atoms).
+//! - `ctx_union`: the public balanced n-ary reducer over the same
+//!   30-atom workload, with computed BDD pairs warm so reduction overhead
+//!   remains visible.
 //! - `bdd_intersection`: pairwise `inf` over atom-literal unions (guard
 //!   narrowing).
 //! - `bdd_negation`: `negate` on a union (a subtype-check intermediate).
@@ -56,6 +59,17 @@ fn bench_bdd_union_atoms(c: &mut Criterion) {
                 .reduce(|acc, t| ops::sup(&ctx, acc, t))
                 .unwrap_or_else(|| ctx.none())
         });
+    });
+}
+
+fn bench_ctx_balanced_union_atoms(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let atoms: Vec<Type> = (0..30)
+        .map(|i| ctx.atom_lit(format!("balanced_tag_{i}").parse().unwrap()))
+        .collect();
+
+    c.bench_function("ctx_union_30_atoms_balanced", |b| {
+        b.iter(|| ctx.union(atoms.clone()));
     });
 }
 
@@ -144,6 +158,7 @@ fn bench_empty_substitution(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_bdd_union_atoms,
+    bench_ctx_balanced_union_atoms,
     bench_bdd_intersection,
     bench_bdd_negation,
     bench_emptiness_check_always_empty,

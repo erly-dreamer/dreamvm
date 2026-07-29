@@ -260,6 +260,38 @@ pub(crate) fn widen_union_inputs(ctx: &TypeCtx, types: Vec<Type>) -> Vec<Type> {
     result
 }
 
+/// Two-operand form of [`widen_union_inputs`], used by internal
+/// constructors that would otherwise allocate a temporary `Vec`.
+///
+/// With two inputs, convergence widening can only fire when the
+/// configured limit is one: either both inputs are atom literals, or
+/// they are fixed tuples of two distinct arities. This preserves the
+/// n-ary entry point's exact counting semantics, including duplicate
+/// atom-literal operands.
+pub(crate) fn widen_union_pair(ctx: &TypeCtx, a: Type, b: Type) -> Option<Type> {
+    let params = ctx.widening();
+    if params.set_size_limit != 1 && params.tuple_arity_widen != 1 {
+        return None;
+    }
+    let a_kind = singleton_classify(ctx, a);
+    let b_kind = singleton_classify(ctx, b);
+
+    if params.set_size_limit == 1
+        && a_kind == Some(SingletonKind::AtomLit)
+        && b_kind == Some(SingletonKind::AtomLit)
+    {
+        return Some(ctx.atom_any());
+    }
+    if params.tuple_arity_widen == 1
+        && let (Some(SingletonKind::Tuple(a_arity)), Some(SingletonKind::Tuple(b_arity))) =
+            (a_kind, b_kind)
+        && a_arity != b_arity
+    {
+        return Some(ctx.tuple_any());
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SingletonKind {
     AtomLit,

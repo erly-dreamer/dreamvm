@@ -297,7 +297,7 @@ impl TypeCtx {
     pub fn boolean(&self) -> Type {
         let t = self.atom_lit(Atom::from_utf8(b"true").expect("static atom"));
         let f = self.atom_lit(Atom::from_utf8(b"false").expect("static atom"));
-        self.union(vec![t, f])
+        self.union_pair(t, f)
     }
 
     /// A specific integer range.
@@ -332,7 +332,7 @@ impl TypeCtx {
     pub fn number(&self) -> Type {
         let i = self.integer();
         let f = self.float();
-        self.union(vec![i, f])
+        self.union_pair(i, f)
     }
 
     /// `binary()`.
@@ -355,7 +355,7 @@ impl TypeCtx {
         let bin = self.binary();
         let empty = self.bitstring(0, 0);
         let not_empty = self.negation(empty);
-        self.intersection(vec![bin, not_empty])
+        self.intersection_pair(bin, not_empty)
     }
 
     /// A non-empty bitstring (`nonempty_bitstring()`): `bitstring() AND
@@ -364,7 +364,7 @@ impl TypeCtx {
         let bs = self.bitstring_any();
         let empty = self.bitstring(0, 0);
         let not_empty = self.negation(empty);
-        self.intersection(vec![bs, not_empty])
+        self.intersection_pair(bs, not_empty)
     }
 
     /// A tuple of the given element types.
@@ -403,7 +403,7 @@ impl TypeCtx {
         let pl = self.proper_list(element);
         let empty = self.empty_list();
         let not_empty = self.negation(empty);
-        self.intersection(vec![pl, not_empty])
+        self.intersection_pair(pl, not_empty)
     }
 
     /// The raw constructor for `mu X. term | Cons(head, X)`, exposed
@@ -444,7 +444,7 @@ impl TypeCtx {
     pub fn maybe_improper_list(&self, head: Type, term: Type) -> Type {
         let nonempty = self.nonempty_maybe_improper_list(head, term);
         let empty = self.empty_list();
-        self.union(vec![empty, nonempty])
+        self.union_pair(empty, nonempty)
     }
 
     /// `nonempty_maybe_improper_list(head, term)`: one-or-more `head`
@@ -452,7 +452,7 @@ impl TypeCtx {
     /// `Cons(head, mu X. (nil | term) | Cons(head, X))`.
     pub fn nonempty_maybe_improper_list(&self, head: Type, term: Type) -> Type {
         let nil = self.empty_list();
-        let term_or_nil = self.union(vec![nil, term]);
+        let term_or_nil = self.union_pair(nil, term);
         self.improper_list(head, term_or_nil)
     }
 
@@ -559,17 +559,25 @@ impl TypeCtx {
     /// `union_tuple_arity_max` arities collapse to `tuple_any()`. See
     /// the crate-level `Widening` section for details.
     pub fn union(&self, types: Vec<Type>) -> Type {
-        let widened = crate::widening::widen_union_inputs(self, types);
+        let mut widened = crate::widening::widen_union_inputs(self, types);
         let none = self.none();
-        balanced_reduce(widened, none, |a, b| crate::ops::sup(self, a, b))
+        balanced_reduce(&mut widened, none, |a, b| crate::ops::sup(self, a, b))
     }
 
     /// Intersection of types. Intersection of zero types (the identity
     /// element for intersection) is `any()`. (Not to be confused with the
     /// set-theoretic "empty intersection" which would be `none()`.)
-    pub fn intersection(&self, types: Vec<Type>) -> Type {
+    pub fn intersection(&self, mut types: Vec<Type>) -> Type {
         let any = self.any();
-        balanced_reduce(types, any, |a, b| crate::ops::inf(self, a, b))
+        balanced_reduce(&mut types, any, |a, b| crate::ops::inf(self, a, b))
+    }
+
+    pub(crate) fn union_pair(&self, a: Type, b: Type) -> Type {
+        crate::widening::widen_union_pair(self, a, b).unwrap_or_else(|| crate::ops::sup(self, a, b))
+    }
+
+    fn intersection_pair(&self, a: Type, b: Type) -> Type {
+        crate::ops::inf(self, a, b)
     }
 
     /// Negation of a type. Equivalent to `any() \ ty` (the
@@ -608,7 +616,7 @@ impl TypeCtx {
 /// returns that element unchanged. Reduction rounds are O(log N)
 /// instead of O(N) for a left-fold over N values, keeping the
 /// intermediate BDD shape balanced.
-fn balanced_reduce<F>(mut types: Vec<Type>, identity: Type, mut combine: F) -> Type
+fn balanced_reduce<F>(types: &mut Vec<Type>, identity: Type, mut combine: F) -> Type
 where
     F: FnMut(Type, Type) -> Type,
 {
@@ -616,15 +624,166 @@ where
         return identity;
     }
     while types.len() > 1 {
-        let mut next: Vec<Type> = Vec::with_capacity(types.len().div_ceil(2));
-        let mut iter = types.into_iter();
-        while let Some(a) = iter.next() {
-            match iter.next() {
-                Some(b) => next.push(combine(a, b)),
-                None => next.push(a),
+        let round_len = types.len();
+        let mut read = 0;
+        let mut write = 0;
+        while read + 1 < round_len {
+            types[write] = combine(types[read], types[read + 1]);
+            read += 2;
+            write += 1;
+        }
+        if read < round_len {
+            types[write] = types[read];
+            write += 1;
+        }
+        types.truncate(write);
+    }
+    types[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn in_place_balanced_reduce_matches_round_allocating_reference(
+            values in prop::collection::vec(any::<u32>(), 0..128),
+        ) {
+            let (actual, actual_trace, capacity_before, capacity_after) =
+                reduce_in_place_with_trace(&values);
+            let (expected, expected_trace) = reduce_reference_with_trace(&values);
+
+            prop_assert_eq!(actual, expected);
+            prop_assert_eq!(actual_trace, expected_trace);
+            prop_assert_eq!(capacity_after, capacity_before);
+        }
+    }
+
+    #[test]
+    fn balanced_reduce_preserves_exact_pairing_for_small_lengths() {
+        for len in 0..=17 {
+            let values: Vec<u32> = (0..len).collect();
+            let (actual, actual_trace, capacity_before, capacity_after) =
+                reduce_in_place_with_trace(&values);
+            let (expected, expected_trace) = reduce_reference_with_trace(&values);
+
+            assert_eq!(actual, expected, "length {len}");
+            assert_eq!(actual_trace, expected_trace, "length {len}");
+            assert_eq!(capacity_after, capacity_before, "length {len}");
+        }
+    }
+
+    #[test]
+    fn internal_pair_seams_match_nary_entry_points() {
+        for ctx in [
+            TypeCtx::new(),
+            TypeCtx::with_widening(WideningParams {
+                set_size_limit: 1,
+                tuple_arity_widen: 1,
+                ..WideningParams::default()
+            }),
+        ] {
+            let values = [
+                ctx.atom_lit(Atom::from_utf8(b"a").unwrap()),
+                ctx.atom_lit(Atom::from_utf8(b"b").unwrap()),
+                ctx.integer(),
+                ctx.float(),
+                ctx.tuple(Vec::new()),
+                ctx.tuple(vec![ctx.any()]),
+            ];
+            for &a in &values {
+                for &b in &values {
+                    assert_eq!(ctx.union_pair(a, b), ctx.union(vec![a, b]));
+                    assert_eq!(ctx.intersection_pair(a, b), ctx.intersection(vec![a, b]));
+                }
             }
         }
-        types = next;
     }
-    types.into_iter().next().unwrap()
+
+    #[test]
+    fn standard_pair_constructors_keep_exact_nary_results() {
+        let ctx = TypeCtx::new();
+        let true_atom = ctx.atom_lit(Atom::from_utf8(b"true").unwrap());
+        let false_atom = ctx.atom_lit(Atom::from_utf8(b"false").unwrap());
+        assert_eq!(ctx.boolean(), ctx.union(vec![true_atom, false_atom]));
+
+        assert_eq!(ctx.number(), ctx.union(vec![ctx.integer(), ctx.float()]));
+
+        let binary = ctx.binary();
+        let bitstring = ctx.bitstring_any();
+        let not_empty = ctx.negation(ctx.bitstring(0, 0));
+        assert_eq!(
+            ctx.nonempty_binary(),
+            ctx.intersection(vec![binary, not_empty])
+        );
+        assert_eq!(
+            ctx.nonempty_bitstring(),
+            ctx.intersection(vec![bitstring, not_empty])
+        );
+
+        let element = ctx.integer();
+        let proper = ctx.proper_list(element);
+        let not_nil = ctx.negation(ctx.empty_list());
+        assert_eq!(
+            ctx.nonempty_list(element),
+            ctx.intersection(vec![proper, not_nil])
+        );
+
+        let term = ctx.atom_any();
+        let nonempty = ctx.nonempty_maybe_improper_list(element, term);
+        assert_eq!(
+            ctx.maybe_improper_list(element, term),
+            ctx.union(vec![ctx.empty_list(), nonempty])
+        );
+        assert_eq!(
+            nonempty,
+            ctx.improper_list(element, ctx.union(vec![ctx.empty_list(), term]),)
+        );
+    }
+
+    fn reduce_in_place_with_trace(values: &[u32]) -> (Type, Vec<(Type, Type)>, usize, usize) {
+        let mut types: Vec<Type> = values.iter().copied().map(Type).collect();
+        let capacity_before = types.capacity();
+        let mut trace = Vec::new();
+        let mut next = 0x8000_0000;
+        let result = balanced_reduce(&mut types, Type(u32::MAX), |a, b| {
+            trace.push((a, b));
+            let result = Type(next);
+            next += 1;
+            result
+        });
+        (result, trace, capacity_before, types.capacity())
+    }
+
+    /// The former round-allocating implementation, retained only as an
+    /// exact pairing/order oracle.
+    fn reduce_reference_with_trace(values: &[u32]) -> (Type, Vec<(Type, Type)>) {
+        let mut types: Vec<Type> = values.iter().copied().map(Type).collect();
+        let mut trace = Vec::new();
+        let mut next_id = 0x8000_0000;
+        if types.is_empty() {
+            return (Type(u32::MAX), trace);
+        }
+        while types.len() > 1 {
+            let mut next = Vec::with_capacity(types.len().div_ceil(2));
+            let mut iter = types.into_iter();
+            while let Some(a) = iter.next() {
+                match iter.next() {
+                    Some(b) => {
+                        trace.push((a, b));
+                        next.push(Type(next_id));
+                        next_id += 1;
+                    }
+                    None => next.push(a),
+                }
+            }
+            types = next;
+        }
+        (types[0], trace)
+    }
 }
