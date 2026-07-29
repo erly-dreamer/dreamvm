@@ -450,6 +450,8 @@ but are not tuned to defeat attackers.
   width and appends spaces from fixed slices without per-space pushes
   or temporary strings. Binary and bit-binary segments format byte
   values and partial-tail widths directly into the render buffer.
+  Clean-mode annotation filtering streams retained terms into the
+  formatter without allocating a temporary collection per node.
 - Benchmarks: not earned at v0.1. The budget number above is a
   workload-described target, not a measurement. Same posture as
   the phase-6 view crates: the budget is defended with a

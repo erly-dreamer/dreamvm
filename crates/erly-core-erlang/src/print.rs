@@ -181,8 +181,8 @@ fn format_defs(defs: &[(FunctionName, Cerl)], out: &mut String, ctxt: Ctxt) {
 /// - `{file, _}` two-element tuples whose first element is the atom `file`.
 ///
 /// Everything else is kept and causes a wrap.
-fn strip_line_annos(anno: &[Term]) -> Vec<&Term> {
-    anno.iter().filter(|t| !is_line_anno_entry(t)).collect()
+fn strip_line_annos(anno: &[Term]) -> impl Iterator<Item = &Term> {
+    anno.iter().filter(|t| !is_line_anno_entry(t))
 }
 
 fn is_line_anno_entry(t: &Term) -> bool {
@@ -212,8 +212,8 @@ fn is_line_anno_entry(t: &Term) -> bool {
 /// in clean mode.
 fn format_cerl(node: &Cerl, out: &mut String, ctxt: Ctxt) {
     let anno = node.anno();
-    let stripped = strip_line_annos(anno);
-    if stripped.is_empty() {
+    let mut stripped = strip_line_annos(anno).peekable();
+    if stripped.peek().is_none() {
         format_cerl_1(node, out, ctxt);
     } else {
         let inner_ctxt = ctxt.add(2);
@@ -221,7 +221,7 @@ fn format_cerl(node: &Cerl, out: &mut String, ctxt: Ctxt) {
         format_cerl_1(node, out, inner_ctxt);
         nl_indent(out, inner_ctxt);
         out.push_str("-| ");
-        format_anno_list_refs(&stripped, out, inner_ctxt.add(3));
+        format_anno_list_refs(stripped, out, inner_ctxt.add(3));
         out.push_str(" )");
     }
 }
@@ -293,8 +293,8 @@ fn format_bitstr(n: &CBitstr, out: &mut String, ctxt: Ctxt) {
     // #<Val>(Size,Unit,Type,Flags)
     // core_pp format_bitstr uses maybe_anno then do_format_bitstr
     let anno = &n.anno;
-    let stripped = strip_line_annos(anno);
-    if stripped.is_empty() {
+    let mut stripped = strip_line_annos(anno).peekable();
+    if stripped.peek().is_none() {
         do_format_bitstr(n, out, ctxt);
     } else {
         let inner = ctxt.add(2);
@@ -302,7 +302,7 @@ fn format_bitstr(n: &CBitstr, out: &mut String, ctxt: Ctxt) {
         do_format_bitstr(n, out, inner);
         nl_indent(out, inner);
         out.push_str("-| ");
-        format_anno_list_refs(&stripped, out, inner.add(3));
+        format_anno_list_refs(stripped, out, inner.add(3));
         out.push_str(" )");
     }
 }
@@ -951,8 +951,8 @@ fn format_clauses(clauses: &[Cerl], out: &mut String, ctxt: Ctxt) {
 /// Format a clause node, handling annotation wrapping.
 fn format_clause_node(node: &Cerl, out: &mut String, ctxt: Ctxt) {
     let anno = node.anno();
-    let stripped = strip_line_annos(anno);
-    if stripped.is_empty() {
+    let mut stripped = strip_line_annos(anno).peekable();
+    if stripped.peek().is_none() {
         if let Cerl::Clause(n) = node {
             format_clause_inner(n, out, ctxt);
         } else {
@@ -968,7 +968,7 @@ fn format_clause_node(node: &Cerl, out: &mut String, ctxt: Ctxt) {
         }
         nl_indent(out, inner);
         out.push_str("-| ");
-        format_anno_list_refs(&stripped, out, inner.add(3));
+        format_anno_list_refs(stripped, out, inner.add(3));
         out.push_str(" )");
     }
 }
@@ -1011,9 +1011,8 @@ fn format_anno_list(anno: &Anno, out: &mut String, ctxt: Ctxt) {
     out.push(']');
 }
 
-/// Format an annotation list from a `Vec<&Term>` (the stripped form returned
-/// by `strip_line_annos`).
-fn format_anno_list_refs(anno: &[&Term], out: &mut String, ctxt: Ctxt) {
+/// Format annotation references streamed from `strip_line_annos`.
+fn format_anno_list_refs<'a>(anno: impl Iterator<Item = &'a Term>, out: &mut String, ctxt: Ctxt) {
     out.push('[');
     let mut first = true;
     for item in anno {
