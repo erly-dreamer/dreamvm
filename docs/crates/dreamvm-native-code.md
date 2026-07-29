@@ -41,8 +41,9 @@ code.
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
   x86_64 Linux ELF profile.
-- Safe, inert static entry/catalog descriptors. No process-wide registry is
-  installed by this crate.
+- Safe, inert static entry/catalog descriptors and a deterministic
+  manifest-to-linker-symbol projection. No process-wide registry is installed
+  by this crate.
 
 ## Out of scope
 
@@ -117,8 +118,10 @@ code.
   a process-global counter. A shared fused SCC body uses its minimum member
   entry label, not the requested head, as its order-independent identity.
 - Unsupported target profiles return structured reasons.
-- Static catalog descriptors are passive values; this crate contains no global
-  registry, object loader, or execution path.
+- Static catalog plans and descriptors are passive values. Plans project only
+  validated catalog definitions to canonical linker symbols and dense
+  ordinals; this crate contains no global registry, object loader, or execution
+  path.
 - The layer checker and workspace gate pass.
 
 ## Performance budget
