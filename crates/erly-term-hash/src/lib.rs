@@ -225,6 +225,31 @@ pub trait TermSource<'a> {
         None
     }
 
+    /// Visit every map pair exactly once.
+    ///
+    /// The default uses [`map_pair`](Self::map_pair) in reverse index order,
+    /// preserving the hash core's stack schedule for vector-backed adapters.
+    /// Representations without efficient indexed access, such as a HAMT, may
+    /// override this method and stream their borrowed iterator instead. Pair
+    /// order does not affect OTP's xor-folded map hash.
+    fn for_each_map_pair<F>(
+        &'a self,
+        node: Self::Node,
+        size: usize,
+        mut visit: F,
+    ) -> Result<(), HashError>
+    where
+        F: FnMut(Self::Node, Self::Node),
+    {
+        for index in (0..size).rev() {
+            let (key, value) = self.map_pair(node, index).ok_or(HashError::InvalidSource {
+                detail: "map pair missing",
+            })?;
+            visit(key, value);
+        }
+        Ok(())
+    }
+
     /// Return local-fun environment element `index`.
     fn fun_environment(&'a self, _node: Self::Node, _index: usize) -> Option<Self::Node> {
         None
@@ -677,13 +702,15 @@ where
             });
             hash.hash = 0;
             *xor_pairs = 0;
-            for index in (0..size).rev() {
-                let (key, value) = source
-                    .map_pair(node, index)
-                    .ok_or_else(|| invalid("map pair missing"))?;
+            let mut pair_count = 0usize;
+            source.for_each_map_pair(node, size, |key, value| {
+                pair_count = pair_count.saturating_add(1);
                 stack.push(Hash2Work::MapPair);
                 stack.push(Hash2Work::Term(value));
                 stack.push(Hash2Work::Term(key));
+            })?;
+            if pair_count != size {
+                return Err(invalid("map pair count differs from map size"));
             }
         }
         TermView::Binary(bytes) => hash2_bitstring(
@@ -1221,5 +1248,135 @@ where
         stack.push(LegacyWork::CdrPre(tail));
         stack.push(LegacyWork::Term(head));
         return Ok(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    struct IndexedMapSource {
+        missing_second_pair: bool,
+    }
+
+    impl<'a> TermSource<'a> for IndexedMapSource {
+        type Node = u8;
+
+        fn root(&'a self) -> Self::Node {
+            0
+        }
+
+        fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
+            Ok(match node {
+                0 => TermView::Map { size: 2 },
+                1 => TermView::Atom(b"alpha"),
+                2 => TermView::Integer(1),
+                3 => TermView::Atom(b"beta"),
+                4 => TermView::Integer(2),
+                _ => {
+                    return Err(HashError::InvalidSource {
+                        detail: "unknown test node",
+                    });
+                }
+            })
+        }
+
+        fn map_pair(&'a self, _node: Self::Node, index: usize) -> Option<(Self::Node, Self::Node)> {
+            match index {
+                0 => Some((1, 2)),
+                1 if !self.missing_second_pair => Some((3, 4)),
+                _ => None,
+            }
+        }
+    }
+
+    struct StreamingMapSource {
+        visits: Cell<usize>,
+        omit_second_pair: bool,
+    }
+
+    impl<'a> TermSource<'a> for StreamingMapSource {
+        type Node = u8;
+
+        fn root(&'a self) -> Self::Node {
+            0
+        }
+
+        fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
+            IndexedMapSource {
+                missing_second_pair: false,
+            }
+            .view(node)
+        }
+
+        fn map_pair(
+            &'a self,
+            _node: Self::Node,
+            _index: usize,
+        ) -> Option<(Self::Node, Self::Node)> {
+            panic!("the streaming override must not use indexed map access")
+        }
+
+        fn for_each_map_pair<F>(
+            &'a self,
+            _node: Self::Node,
+            _size: usize,
+            mut visit: F,
+        ) -> Result<(), HashError>
+        where
+            F: FnMut(Self::Node, Self::Node),
+        {
+            self.visits.set(self.visits.get() + 1);
+            visit(1, 2);
+            if !self.omit_second_pair {
+                visit(3, 4);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_map_override_matches_indexed_hash_without_index_access() {
+        let indexed = IndexedMapSource {
+            missing_second_pair: false,
+        };
+        let streaming = StreamingMapSource {
+            visits: Cell::new(0),
+            omit_second_pair: false,
+        };
+
+        assert_eq!(make_hash2(&streaming), make_hash2(&indexed));
+        assert_eq!(streaming.visits.get(), 1);
+    }
+
+    #[test]
+    fn default_map_iteration_reports_a_missing_indexed_pair() {
+        let source = IndexedMapSource {
+            missing_second_pair: true,
+        };
+
+        assert_eq!(
+            make_hash2(&source),
+            Err(HashError::InvalidSource {
+                detail: "map pair missing",
+            })
+        );
+    }
+
+    #[test]
+    fn streaming_map_override_must_visit_the_declared_pair_count() {
+        let source = StreamingMapSource {
+            visits: Cell::new(0),
+            omit_second_pair: true,
+        };
+
+        assert_eq!(
+            make_hash2(&source),
+            Err(HashError::InvalidSource {
+                detail: "map pair count differs from map size",
+            })
+        );
     }
 }
