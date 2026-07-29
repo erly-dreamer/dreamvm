@@ -175,7 +175,7 @@ use erly_erl_ast::{parse_function_type, parse_type_constraint, parse_type_expr};
 #[test]
 fn type_var_basic() {
     let term = var_type(3, "T");
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Var {
@@ -189,7 +189,7 @@ fn type_var_basic() {
 fn type_var_underscore() {
     // '_' is a valid type variable name in this representation
     let term = var_type(1, "_");
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Var {
@@ -206,7 +206,7 @@ fn type_var_underscore() {
 #[test]
 fn type_atom_basic() {
     let term = atom_type(2, "ok");
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Atom {
@@ -219,7 +219,7 @@ fn type_atom_basic() {
 #[test]
 fn type_atom_true() {
     let term = atom_type(5, "true");
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Atom {
@@ -236,7 +236,7 @@ fn type_atom_true() {
 #[test]
 fn type_integer_positive() {
     let term = integer_type(1, 42);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -250,7 +250,7 @@ fn type_integer_positive() {
 fn type_integer_negative_direct() {
     // {integer, ANNO, -1} -- negative value stored directly
     let term = tuple(vec![term_atom("integer"), small_int(1), int_i32(-1)]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -263,7 +263,7 @@ fn type_integer_negative_direct() {
 #[test]
 fn type_integer_zero() {
     let term = integer_type(1, 0);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -290,7 +290,7 @@ fn type_big_integer() {
         small_int(1),
         Term::BigInt(big.clone()),
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::BigInteger {
@@ -308,7 +308,7 @@ fn type_big_integer() {
 fn type_negated_integer_via_op() {
     let inner = integer_type(1, 5);
     let term = tuple(vec![term_atom("op"), small_int(1), term_atom("-"), inner]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -332,7 +332,7 @@ fn type_range_basic() {
         term_atom("range"),
         list(vec![low, high]),
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Range {
@@ -359,7 +359,7 @@ fn type_binary_spec() {
     let base = integer_type(1, 8);
     let unit = integer_type(1, 1);
     let term = type_call(1, "binary", vec![base, unit]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Binary {
@@ -385,7 +385,7 @@ fn type_union_two_variants() {
     let a = atom_type(1, "ok");
     let b = atom_type(1, "error");
     let term = type_call(1, "union", vec![a, b]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Union {
@@ -410,7 +410,7 @@ fn type_union_three_variants() {
     let b = atom_type(2, "b");
     let c = atom_type(2, "c");
     let term = type_call(2, "union", vec![a, b, c]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Union { variants, anno } => {
             assert_eq!(variants.len(), 3);
@@ -429,7 +429,7 @@ fn type_annotated_basic() {
     // T :: integer()
     let ty = type_call(3, "integer", vec![]);
     let term = ann_type(3, "T", ty);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Annotated {
@@ -454,7 +454,7 @@ fn type_tuple_two_elements() {
     let a = atom_type(1, "ok");
     let b = type_call(1, "integer", vec![]);
     let term = type_call(1, "tuple", vec![a, b]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Tuple { elements, anno } => {
             assert_eq!(elements.len(), 2);
@@ -467,7 +467,7 @@ fn type_tuple_two_elements() {
 #[test]
 fn type_tuple_empty() {
     let term = type_call(1, "tuple", vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Tuple {
@@ -481,7 +481,7 @@ fn type_tuple_empty() {
 fn type_tuple_any() {
     // {type, ANNO, tuple, any}
     let term = type_call_any(1, "tuple");
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     // surfaces as a Call { name: "tuple", args: [] }
     assert_eq!(
         got,
@@ -502,7 +502,7 @@ fn type_tuple_any() {
 fn type_map_any() {
     // {type, ANNO, map, any}
     let term = type_call_any(1, "map");
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Call {
@@ -526,7 +526,7 @@ fn type_map_assoc_entry() {
         list(vec![key, value]),
     ]);
     let term = type_call(1, "map", vec![entry]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Map { entries, anno } => {
             assert_eq!(entries.len(), 1);
@@ -549,7 +549,7 @@ fn type_map_exact_entry() {
         list(vec![key, value]),
     ]);
     let term = type_call(1, "map", vec![entry]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Map { entries, anno } => {
             assert_eq!(entries.len(), 1);
@@ -573,7 +573,7 @@ fn type_record_no_overrides() {
         term_atom("record"),
         list(vec![atom_type(1, "my_record")]),
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Record {
@@ -592,7 +592,7 @@ fn type_record_empty_parts_is_otp29_builtin_record_type() {
         term_atom("record"),
         list(vec![]),
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Call {
@@ -620,7 +620,7 @@ fn type_record_with_field_override() {
         term_atom("record"),
         list(vec![atom_type(1, "my_record"), field_type_term]),
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Record {
             name,
@@ -649,7 +649,7 @@ fn type_record_remote_name() {
         term_atom("record"),
         list(vec![remote_name]),
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Record {
@@ -668,7 +668,7 @@ fn type_record_wildcard_name_is_rejected() {
         term_atom("record"),
         list(vec![Term::Nil]),
     ]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::ExpectedAtom { .. }));
 }
 
@@ -681,7 +681,7 @@ fn type_list_proper() {
     // [integer()]
     let element = type_call(1, "integer", vec![]);
     let term = type_call(1, "list", vec![element]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::List {
             element,
@@ -701,7 +701,7 @@ fn type_list_proper() {
 fn type_list_proper_no_element() {
     // list() with no args -- becomes List { element: any(), kind: Proper }
     let term = type_call(1, "list", vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::List {
             list_kind, anno, ..
@@ -718,7 +718,7 @@ fn type_list_nonempty() {
     // [integer(), ...]
     let element = type_call(1, "integer", vec![]);
     let term = type_call(1, "nonempty_list", vec![element]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::List {
             list_kind, anno, ..
@@ -738,7 +738,7 @@ fn type_list_maybe_improper() {
     let element = type_call(1, "integer", vec![]);
     let tail = type_call(1, "atom", vec![]);
     let term = type_call(1, "maybe_improper_list", vec![element, tail]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Call {
             module: None,
@@ -762,7 +762,7 @@ fn type_list_maybe_improper() {
 fn type_nil() {
     // {type, ANNO, nil, []}
     let term = type_call(1, "nil", vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Call {
@@ -781,7 +781,7 @@ fn type_nil() {
 #[test]
 fn type_call_pid() {
     let term = type_call(1, "pid", vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Call {
@@ -796,7 +796,7 @@ fn type_call_pid() {
 #[test]
 fn type_call_builtin_any() {
     let term = type_call(1, "any", vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Call {
@@ -814,7 +814,7 @@ fn type_call_with_args() {
     let k = type_call(1, "atom", vec![]);
     let v = type_call(1, "integer", vec![]);
     let term = user_type(1, "my_dict", vec![k, v]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Call {
             module,
@@ -834,7 +834,7 @@ fn type_call_with_args() {
 #[test]
 fn type_call_user_type_no_args() {
     let term = user_type(4, "my_type", vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Call {
@@ -855,7 +855,7 @@ fn type_remote_basic() {
     // lists:list(integer())
     let arg = type_call(1, "integer", vec![]);
     let term = remote_type(1, "lists", "list", vec![arg]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Call {
             module,
@@ -875,7 +875,7 @@ fn type_remote_basic() {
 #[test]
 fn type_remote_no_args() {
     let term = remote_type(2, "erlang", "timestamp", vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Call { module, name, .. } => {
             assert_eq!(module, Some(Atom::known("erlang")));
@@ -893,7 +893,7 @@ fn type_remote_no_args() {
 fn type_fun_any() {
     // fun()
     let term = fun_type(1, vec![]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Fun {
@@ -908,7 +908,7 @@ fn type_fun_any_arity() {
     // fun((...) -> integer())
     let result = type_call(1, "integer", vec![]);
     let term = fun_type(1, vec![type_any(1), result]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Fun { spec, anno } => {
             assert_eq!(anno, Anno::new(1));
@@ -930,7 +930,7 @@ fn type_fun_fixed_one_arg() {
     let result = type_call(1, "atom", vec![]);
     let product = product_type(1, vec![arg]);
     let term = fun_type(1, vec![product, result]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Fun { spec, anno } => {
             assert_eq!(anno, Anno::new(1));
@@ -952,7 +952,7 @@ fn type_fun_fixed_no_args() {
     let result = type_call(1, "atom", vec![]);
     let product = product_type(1, vec![]);
     let term = fun_type(1, vec![product, result]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Fun { spec, .. } => match spec {
             FunctionTypeShape::Fixed { args, .. } => {
@@ -972,7 +972,7 @@ fn type_fun_fixed_two_args() {
     let result = type_call(1, "boolean", vec![]);
     let product = product_type(1, vec![arg1, arg2]);
     let term = fun_type(1, vec![product, result]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Fun { spec, .. } => match spec {
             FunctionTypeShape::Fixed { args, .. } => {
@@ -995,7 +995,7 @@ fn function_type_unbounded() {
     let result = type_call(1, "atom", vec![]);
     let product = product_type(1, vec![arg]);
     let term = fun_type(1, vec![product, result]);
-    let ft = parse_function_type(term).unwrap();
+    let ft = parse_function_type(&term).unwrap();
     assert_eq!(ft.args.len(), 1);
     assert!(matches!(ft.result, TypeExpr::Call { .. }));
     assert!(ft.constraints.is_empty());
@@ -1008,7 +1008,7 @@ fn function_type_no_args_unbounded() {
     let result = atom_type(1, "ok");
     let product = product_type(1, vec![]);
     let term = fun_type(1, vec![product, result]);
-    let ft = parse_function_type(term).unwrap();
+    let ft = parse_function_type(&term).unwrap();
     assert_eq!(ft.args.len(), 0);
     assert!(ft.constraints.is_empty());
 }
@@ -1028,7 +1028,7 @@ fn function_type_bounded_one_constraint() {
     let inner_fun = fun_type(1, vec![product, result]);
     let c = constraint(1, t_var2, int_type);
     let term = bounded_fun(1, inner_fun, vec![c]);
-    let ft = parse_function_type(term).unwrap();
+    let ft = parse_function_type(&term).unwrap();
     assert_eq!(ft.args.len(), 1);
     assert_eq!(ft.constraints.len(), 1);
     assert_eq!(ft.constraints[0].name, Atom::known("is_subtype"));
@@ -1047,7 +1047,7 @@ fn function_type_bounded_two_constraints() {
     let c1 = constraint(1, var_type(1, "A"), atom_t);
     let c2 = constraint(1, var_type(1, "B"), int_t);
     let term = bounded_fun(1, inner_fun, vec![c1, c2]);
-    let ft = parse_function_type(term).unwrap();
+    let ft = parse_function_type(&term).unwrap();
     assert_eq!(ft.args.len(), 2);
     assert_eq!(ft.constraints.len(), 2);
 }
@@ -1061,7 +1061,7 @@ fn type_constraint_is_subtype() {
     let v = var_type(1, "T");
     let ty = type_call(1, "integer", vec![]);
     let term = constraint(1, v, ty);
-    let tc = parse_type_constraint(term).unwrap();
+    let tc = parse_type_constraint(&term).unwrap();
     assert_eq!(tc.name, Atom::known("is_subtype"));
     assert_eq!(tc.args.len(), 2);
     assert!(matches!(&tc.args[0], TypeExpr::Var { .. }));
@@ -1075,7 +1075,7 @@ fn type_constraint_var_is_atom() {
     let v = var_type(2, "T");
     let ty = type_call(2, "atom", vec![]);
     let term = constraint(2, v, ty);
-    let tc = parse_type_constraint(term).unwrap();
+    let tc = parse_type_constraint(&term).unwrap();
     assert_eq!(tc.name, Atom::known("is_subtype"));
     assert_eq!(tc.anno, Anno::new(2));
     match &tc.args[0] {
@@ -1092,14 +1092,14 @@ fn type_constraint_var_is_atom() {
 fn error_unknown_type_tag() {
     // {flibbertigibbet, 1, []} -- not a known type tag
     let term = tuple(vec![term_atom("flibbertigibbet"), small_int(1), nil()]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::UnknownTypeTag { .. }));
 }
 
 #[test]
 fn error_not_a_tuple() {
     let term = term_atom("not_a_tuple");
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::ExpectedTuple { .. }));
 }
 
@@ -1108,7 +1108,7 @@ fn error_range_wrong_arity() {
     // {type, ANNO, range, [Lo]} -- missing Hi
     let lo = integer_type(1, 0);
     let term = type_call(1, "range", vec![lo]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::WrongArity { .. }));
 }
 
@@ -1121,7 +1121,7 @@ fn error_bounded_fun_wrong_body() {
         term_atom("bounded_fun"),
         list(vec![]), // should have 2 elements
     ]);
-    let err = parse_function_type(term).unwrap_err();
+    let err = parse_function_type(&term).unwrap_err();
     assert!(matches!(err, ParseError::WrongArity { .. }));
 }
 
@@ -1138,7 +1138,7 @@ fn error_constraint_wrong_var_type_len() {
             list(vec![v]), // only 1 element instead of 2
         ]),
     ]);
-    let err = parse_type_constraint(term).unwrap_err();
+    let err = parse_type_constraint(&term).unwrap_err();
     assert!(matches!(err, ParseError::WrongArity { .. }));
 }
 
@@ -1147,7 +1147,7 @@ fn error_binary_type_wrong_arity() {
     // {type, ANNO, binary, [BaseSize]} -- missing unit
     let base = integer_type(1, 8);
     let term = type_call(1, "binary", vec![base]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::WrongArity { .. }));
 }
 
@@ -1159,7 +1159,7 @@ fn error_ann_type_wrong_pair_length() {
         small_int(1),
         list(vec![var_type(1, "T")]),
     ]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::WrongArity { .. }));
 }
 
@@ -1171,7 +1171,7 @@ fn error_remote_type_wrong_components() {
         small_int(1),
         list(vec![term_atom("m"), term_atom("n")]),
     ]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::WrongArity { .. }));
 }
 
@@ -1182,7 +1182,7 @@ fn error_fun_type_bad_body_arity() {
     let b = type_call(1, "any", vec![]);
     let c = type_call(1, "any", vec![]);
     let term = fun_type(1, vec![a, b, c]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(matches!(err, ParseError::WrongArity { .. }));
 }
 
@@ -1197,7 +1197,7 @@ fn type_nested_union_in_list() {
     let err = atom_type(1, "error");
     let union = type_call(1, "union", vec![ok, err]);
     let term = type_call(1, "list", vec![union]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::List {
             element, list_kind, ..
@@ -1228,7 +1228,7 @@ fn type_map_two_entries() {
         list(vec![key2, val2]),
     ]);
     let term = type_call(1, "map", vec![entry1, entry2]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Map { entries, .. } => {
             assert_eq!(entries.len(), 2);
@@ -1245,7 +1245,7 @@ fn type_char_as_char() {
     // The parser now produces TypeExpr::Char, not TypeExpr::Integer,
     // preserving the type-level char/integer distinction.
     let term = tuple(vec![term_atom("char"), small_int(1), small_int(65)]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Char {
@@ -1279,7 +1279,7 @@ fn type_record_two_field_overrides() {
         term_atom("record"),
         list(vec![atom_type(1, "person"), f1, f2]),
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Record {
             name,
@@ -1301,7 +1301,7 @@ fn type_record_two_field_overrides() {
 fn type_char_ascii() {
     // {char, 1, 97} -- '$a' in a type position
     let term = tuple(vec![term_atom("char"), small_int(1), small_int(97)]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Char {
@@ -1315,7 +1315,7 @@ fn type_char_ascii() {
 fn type_char_zero() {
     // {char, 1, 0} -- '$\000' (null byte)
     let term = tuple(vec![term_atom("char"), small_int(1), small_int(0)]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Char {
@@ -1330,7 +1330,7 @@ fn type_char_negative_rejected() {
     // Negative char codes are invalid; parse_type_char must surface
     // BadIntegerWidth, matching the behaviour of parse_char_expr.
     let term = tuple(vec![term_atom("char"), small_int(1), int_i32(-1)]);
-    match parse_type_expr(term) {
+    match parse_type_expr(&term) {
         Err(ParseError::BadIntegerWidth { .. }) => {}
         other => panic!("expected BadIntegerWidth for negative char, got {other:?}"),
     }
@@ -1389,7 +1389,7 @@ fn type_op_bsl_produces_big_integer() {
         left,
         right,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::BigInteger { value, anno } => {
             assert_eq!(anno, Anno::new(1));
@@ -1411,7 +1411,7 @@ fn type_op_subtract_small_integers() {
         left,
         right,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -1442,7 +1442,7 @@ fn type_op_nested_mask_64() {
         bsl_op,
         one,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::BigInteger { value, anno } => {
             assert_eq!(anno, Anno::new(1));
@@ -1464,7 +1464,7 @@ fn type_op_div_truncates_toward_zero_positive() {
         left,
         right,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -1494,7 +1494,7 @@ fn type_op_div_truncates_toward_zero_negative_dividend() {
         neg7,
         two,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -1523,7 +1523,7 @@ fn type_op_rem_sign_follows_dividend() {
         neg7,
         three,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {
@@ -1548,7 +1548,7 @@ fn type_integer_div_by_zero_surfaces_integer_overflow() {
         left,
         right,
     ]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     match err {
         ParseError::IntegerOverflow { context } => {
             assert_eq!(context, "type_op_div_by_zero");
@@ -1570,7 +1570,7 @@ fn type_integer_rem_by_zero_surfaces_integer_overflow() {
         left,
         right,
     ]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     match err {
         ParseError::IntegerOverflow { context } => {
             assert_eq!(context, "type_op_rem_by_zero");
@@ -1592,7 +1592,7 @@ fn type_op_binary_non_integer_operand_errors() {
         var_t,
         one,
     ]);
-    let err = parse_type_expr(term).unwrap_err();
+    let err = parse_type_expr(&term).unwrap_err();
     assert!(
         matches!(err, ParseError::UnknownTypeTag { .. }),
         "expected UnknownTypeTag, got {err:?}"
@@ -1614,7 +1614,7 @@ fn type_op_bsl_127_is_positive_big_integer() {
         left,
         right,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::BigInteger { value, anno } => {
             assert_eq!(anno, Anno::new(1));
@@ -1643,7 +1643,7 @@ fn type_op_bsl_200_no_overflow() {
         left,
         right,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::BigInteger { value, anno } => {
             assert_eq!(anno, Anno::new(1));
@@ -1668,7 +1668,7 @@ fn type_op_bsl_negative_count_reverses() {
         left,
         neg4,
     ]);
-    let got = parse_type_expr(term).unwrap();
+    let got = parse_type_expr(&term).unwrap();
     assert_eq!(
         got,
         TypeExpr::Integer {

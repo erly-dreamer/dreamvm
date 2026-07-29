@@ -336,7 +336,7 @@ fn parse_record_field_decl(term: Term) -> Result<RecordFieldDecl, ParseError> {
             elems.remove(0); // tag
             let inner_term = elems.remove(0);
             let field_type_term = elems.remove(0);
-            let field_type = Some(parse_type_expr(field_type_term)?);
+            let field_type = Some(parse_type_expr(&field_type_term)?);
             let (name, default, inner_anno) = parse_record_field_inner(inner_term)?;
             Ok(RecordFieldDecl {
                 name,
@@ -430,7 +430,7 @@ fn parse_type_attribute(
     let body_term = parts.remove(0);
     let params_term = parts.remove(0);
 
-    let body = parse_type_expr(body_term)?;
+    let body = parse_type_expr(&body_term)?;
     let param_terms = expect_list_proper(params_term)?;
     let mut params = Vec::with_capacity(param_terms.len());
     for pt in param_terms {
@@ -531,7 +531,7 @@ fn parse_spec_or_callback(
     let ft_terms = expect_list_proper(ft_list_term)?;
     let mut clauses = Vec::with_capacity(ft_terms.len());
     for ft in ft_terms {
-        clauses.push(parse_function_type(ft)?);
+        clauses.push(parse_function_type(&ft)?);
     }
 
     Ok(Form::Spec {

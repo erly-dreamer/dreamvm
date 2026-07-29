@@ -16,8 +16,8 @@ use num_bigint::{BigInt as NumBig, Sign as NumSign};
 
 use crate::anno::Anno;
 use crate::decode_helpers::{
-    decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_tuple_arity,
-    expect_u32_arity, parse_atom_name_term, tuple_tag,
+    decode_anno, describe, expect_atom, expect_integer_i64, expect_u32_arity, parse_atom_name_term,
+    tuple_tag,
 };
 use crate::error::ParseError;
 use crate::expr::{MapEntryKind, MapTypeEntry};
@@ -30,12 +30,12 @@ use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, Ty
 
 /// Parse a single absform type-expression term into a [`TypeExpr`].
 #[doc(hidden)]
-pub fn parse_type_expr(term: Term) -> Result<TypeExpr, ParseError> {
-    let tag = match tuple_tag(&term) {
+pub fn parse_type_expr(term: &Term) -> Result<TypeExpr, ParseError> {
+    let tag = match tuple_tag(term) {
         Some(t) => t.as_str(),
         None => {
             return Err(ParseError::ExpectedTuple {
-                got: describe(&term),
+                got: describe(term),
             });
         }
     };
@@ -65,14 +65,14 @@ pub fn parse_type_expr(term: Term) -> Result<TypeExpr, ParseError> {
 /// - `{type,ANNO,bounded_fun,[Fun,Constraints]}`: with `when` clause.
 /// - `{type,ANNO,'fun',[{type,_,product,[Args]},Result]}`: plain.
 #[doc(hidden)]
-pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
+pub fn parse_function_type(term: &Term) -> Result<FunctionType, ParseError> {
     // Peek at the tag to decide which shape we have -- borrow &str to
     // avoid String allocation on the hot path.
-    let tag = match tuple_tag(&term) {
+    let tag = match tuple_tag(term) {
         Some(t) => t.as_str(),
         None => {
             return Err(ParseError::ExpectedTuple {
-                got: describe(&term),
+                got: describe(term),
             });
         }
     };
@@ -85,7 +85,7 @@ pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
     }
 
     // Peek at the type name (3rd element of the tuple).
-    let type_name = match &term {
+    let type_name = match term {
         Term::Tuple(elems) if elems.len() >= 3 => match &elems[2] {
             Term::Atom(a) => a.as_str(),
             _ => {
@@ -117,16 +117,15 @@ pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
 ///
 /// Wire shape: `{type,ANNO,constraint,[{atom,ANNO,is_subtype},[Var,Type]]}`
 #[doc(hidden)]
-pub fn parse_type_constraint(term: Term) -> Result<TypeConstraint, ParseError> {
+pub fn parse_type_constraint(term: &Term) -> Result<TypeConstraint, ParseError> {
     // {type, ANNO, constraint, [{atom, _, is_subtype}, [Var, Type]]}
-    let mut elems = untagged(term, 4, "constraint")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let name_str = expect_atom(elems.remove(0))?;
+    let elems = untagged(term, 4, "constraint")?;
+    let anno = decode_anno(elems[0].clone())?;
+    let name_str = expect_atom(elems[1].clone())?;
     if name_str.as_str() != "constraint" {
         return Err(ParseError::UnknownTypeTag { tag: name_str });
     }
-    let args_term = elems.remove(0);
-    let mut args_list = expect_list_proper(args_term)?;
+    let args_list = list_elements(&elems[2])?;
     if args_list.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -135,11 +134,9 @@ pub fn parse_type_constraint(term: Term) -> Result<TypeConstraint, ParseError> {
         });
     }
     // First arg: {atom, _, is_subtype}
-    let constraint_name_term = args_list.remove(0);
-    let constraint_name = parse_constraint_name(constraint_name_term)?;
+    let constraint_name = parse_constraint_name(&args_list[0])?;
     // Second arg: [Var, Type] -- a 2-element list
-    let var_type_term = args_list.remove(0);
-    let var_type_list = expect_list_proper(var_type_term)?;
+    let var_type_list = list_elements(&args_list[1])?;
     if var_type_list.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -159,49 +156,48 @@ pub fn parse_type_constraint(term: Term) -> Result<TypeConstraint, ParseError> {
 // Var / atom / integer / char / unary-op type shapes
 // ---------------------------------------------------------------------------
 
-fn parse_type_var(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_var(term: &Term) -> Result<TypeExpr, ParseError> {
     // {var, ANNO, Name}
-    let mut elems = untagged(term, 3, "var")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let name = expect_atom(elems.remove(0))?;
+    let elems = untagged(term, 3, "var")?;
+    let anno = decode_anno(elems[0].clone())?;
+    let name = expect_atom(elems[1].clone())?;
     Ok(TypeExpr::Var { name, anno })
 }
 
-fn parse_type_atom(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_atom(term: &Term) -> Result<TypeExpr, ParseError> {
     // {atom, ANNO, A}
-    let mut elems = untagged(term, 3, "atom")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let value = expect_atom(elems.remove(0))?;
+    let elems = untagged(term, 3, "atom")?;
+    let anno = decode_anno(elems[0].clone())?;
+    let value = expect_atom(elems[1].clone())?;
     Ok(TypeExpr::Atom { value, anno })
 }
 
-fn parse_type_integer(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_integer(term: &Term) -> Result<TypeExpr, ParseError> {
     // {integer, ANNO, N}
-    let mut elems = untagged(term, 3, "integer")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let mut n_term = elems.remove(0);
-    match &mut n_term {
+    let elems = untagged(term, 3, "integer")?;
+    let anno = decode_anno(elems[0].clone())?;
+    match &elems[1] {
         Term::BigInt(big) => Ok(TypeExpr::BigInteger {
             value: erly_etf::BigInt {
                 sign: big.sign,
-                digits: std::mem::take(&mut big.digits),
+                digits: big.digits.clone(),
             },
             anno,
         }),
         _ => {
-            let value = expect_integer_i64(n_term, "type_integer_literal")?;
+            let value = expect_integer_i64(elems[1].clone(), "type_integer_literal")?;
             Ok(TypeExpr::Integer { value, anno })
         }
     }
 }
 
-fn parse_type_char(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_char(term: &Term) -> Result<TypeExpr, ParseError> {
     // {char, ANNO, C} -- a character literal in a type position.
     // Uses expect_u32_arity to reject negative codepoints, matching the
     // behaviour of parse_char_expr at the expression level.
-    let mut elems = untagged(term, 3, "char")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let value = expect_u32_arity(elems.remove(0), "type_char_literal")?;
+    let elems = untagged(term, 3, "char")?;
+    let anno = decode_anno(elems[0].clone())?;
+    let value = expect_u32_arity(elems[1].clone(), "type_char_literal")?;
     Ok(TypeExpr::Char { value, anno })
 }
 
@@ -231,8 +227,8 @@ fn parse_type_char(term: Term) -> Result<TypeExpr, ParseError> {
 ///
 /// Division or remainder by zero surfaces as
 /// `ParseError::IntegerOverflow` (the fold produces malformed input).
-fn parse_type_op(term: Term) -> Result<TypeExpr, ParseError> {
-    let elems = match &term {
+fn parse_type_op(term: &Term) -> Result<TypeExpr, ParseError> {
+    let elems = match term {
         Term::Tuple(elems) => elems,
         other => {
             return Err(ParseError::ExpectedTuple {
@@ -242,10 +238,10 @@ fn parse_type_op(term: Term) -> Result<TypeExpr, ParseError> {
     };
     // Unary op: {op, ANNO, Op, Operand} -- arity 4.
     if elems.len() == 4 {
-        let mut e = untagged(term, 4, "op")?;
-        let anno = decode_anno(e.remove(0))?;
-        let op_atom = expect_atom(e.remove(0))?;
-        let operand_term = e.remove(0);
+        let e = untagged(term, 4, "op")?;
+        let anno = decode_anno(e[0].clone())?;
+        let op_atom = expect_atom(e[1].clone())?;
+        let operand_term = &e[2];
         if op_atom.as_str() == "-" {
             // Fold {op, _, '-', <integer-expr>} -> negated integer literal.
             // The operand may be a bare integer term or a nested `op`
@@ -263,11 +259,11 @@ fn parse_type_op(term: Term) -> Result<TypeExpr, ParseError> {
     // Binary op: {op, ANNO, Op, Left, Right} -- arity 5.
     // Folds to an integer literal when both operands reduce to integers.
     if elems.len() == 5 {
-        let mut e = untagged(term, 5, "op")?;
-        let anno = decode_anno(e.remove(0))?;
-        let op_atom = expect_atom(e.remove(0))?;
-        let left_term = e.remove(0);
-        let right_term = e.remove(0);
+        let e = untagged(term, 5, "op")?;
+        let anno = decode_anno(e[0].clone())?;
+        let op_atom = expect_atom(e[1].clone())?;
+        let left_term = &e[2];
+        let right_term = &e[3];
 
         // Only fold the closed set of compile-time-integer operators.
         let op_str = op_atom.as_str();
@@ -445,12 +441,11 @@ fn shift_left(value: NumBig, count: NumBig) -> NumBig {
 // ann_type
 // ---------------------------------------------------------------------------
 
-fn parse_ann_type(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_ann_type(term: &Term) -> Result<TypeExpr, ParseError> {
     // {ann_type, ANNO, [{var, _, Name}, T_0]}
-    let mut elems = untagged(term, 3, "ann_type")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let pair_term = elems.remove(0);
-    let mut pair = expect_list_proper(pair_term)?;
+    let elems = untagged(term, 3, "ann_type")?;
+    let anno = decode_anno(elems[0].clone())?;
+    let pair = list_elements(&elems[1])?;
     if pair.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -459,32 +454,29 @@ fn parse_ann_type(term: Term) -> Result<TypeExpr, ParseError> {
         });
     }
     // First element must be {var, _, Name}
-    let var_term = pair.remove(0);
-    let name = parse_var_name(var_term)?;
-    let body = Box::new(parse_type_expr(pair.remove(0))?);
+    let name = parse_var_name(&pair[0])?;
+    let body = Box::new(parse_type_expr(&pair[1])?);
     Ok(TypeExpr::Annotated { name, body, anno })
 }
 
 /// Extract the atom name from a `{var, ANNO, Name}` term.
-fn parse_var_name(term: Term) -> Result<Atom, ParseError> {
-    let mut elems = untagged(term, 3, "var")?;
-    let _anno = elems.remove(0); // discard
-    let name = expect_atom(elems.remove(0))?;
-    Ok(name)
+fn parse_var_name(term: &Term) -> Result<Atom, ParseError> {
+    let elems = untagged(term, 3, "var")?;
+    expect_atom(elems[1].clone())
 }
 
 // ---------------------------------------------------------------------------
 // remote_type
 // ---------------------------------------------------------------------------
 
-fn parse_remote_type(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_remote_type(term: &Term) -> Result<TypeExpr, ParseError> {
     // {remote_type, ANNO, [Rep(M), Rep(N), [Rep(T_1), ..., Rep(T_k)]]}
     // M and N are themselves expression nodes ({atom, ANNO, _}); the OTP
     // wire form does NOT pass bare atoms here, even though `user_type`
     // (the local-type sibling) does.
-    let mut elems = untagged(term, 3, "remote_type")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let components = expect_list_proper(elems.remove(0))?;
+    let elems = untagged(term, 3, "remote_type")?;
+    let anno = decode_anno(elems[0].clone())?;
+    let components = list_elements(&elems[1])?;
     if components.len() != 3 {
         return Err(ParseError::WrongArity {
             expected: 3,
@@ -492,11 +484,9 @@ fn parse_remote_type(term: Term) -> Result<TypeExpr, ParseError> {
             form: "remote_type_components",
         });
     }
-    let mut it = components.into_iter();
-    let module = parse_atom_name_term(it.next().unwrap())?;
-    let name = parse_atom_name_term(it.next().unwrap())?;
-    let arg_list_term = it.next().unwrap();
-    let arg_terms = expect_list_proper(arg_list_term)?;
+    let module = parse_atom_name_term(components[0].clone())?;
+    let name = parse_atom_name_term(components[1].clone())?;
+    let arg_terms = list_elements(&components[2])?;
     let args = parse_type_expr_list(arg_terms)?;
     Ok(TypeExpr::Call {
         module: Some(module),
@@ -510,12 +500,12 @@ fn parse_remote_type(term: Term) -> Result<TypeExpr, ParseError> {
 // user_type
 // ---------------------------------------------------------------------------
 
-fn parse_user_type(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_user_type(term: &Term) -> Result<TypeExpr, ParseError> {
     // {user_type, ANNO, Name, [Args]}
-    let mut elems = untagged(term, 4, "user_type")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let name = expect_atom(elems.remove(0))?;
-    let arg_terms = expect_list_proper(elems.remove(0))?;
+    let elems = untagged(term, 4, "user_type")?;
+    let anno = decode_anno(elems[0].clone())?;
+    let name = expect_atom(elems[1].clone())?;
+    let arg_terms = list_elements(&elems[2])?;
     let args = parse_type_expr_list(arg_terms)?;
     Ok(TypeExpr::Call {
         module: None,
@@ -529,10 +519,10 @@ fn parse_user_type(term: Term) -> Result<TypeExpr, ParseError> {
 // {type, ANNO, Name, Body} -- the main dispatch for built-in type tags
 // ---------------------------------------------------------------------------
 
-fn parse_type_tag(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_tag(term: &Term) -> Result<TypeExpr, ParseError> {
     // Inspect the 3rd element (index 2) for the type name -- borrow &str
     // to avoid a String allocation on every type dispatch.
-    let type_name = match &term {
+    let type_name = match term {
         Term::Tuple(elems) if elems.len() >= 3 => match &elems[2] {
             Term::Atom(a) => a.as_str(),
             other => {
@@ -592,12 +582,10 @@ fn parse_type_tag(term: Term) -> Result<TypeExpr, ParseError> {
 // {type, ANNO, range, [Lo, Hi]}
 // ---------------------------------------------------------------------------
 
-fn parse_type_range(term: Term) -> Result<TypeExpr, ParseError> {
-    let mut elems = expect_tuple_arity(term, 4, "range")?;
-    elems.remove(0); // tag
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "range" atom
-    let args = expect_list_proper(elems.remove(0))?;
+fn parse_type_range(term: &Term) -> Result<TypeExpr, ParseError> {
+    let elems = tuple_elements(term, 4, "range")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let args = list_elements(&elems[3])?;
     if args.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -605,9 +593,8 @@ fn parse_type_range(term: Term) -> Result<TypeExpr, ParseError> {
             form: "range",
         });
     }
-    let mut it = args.into_iter();
-    let low = Box::new(parse_type_expr(it.next().unwrap())?);
-    let high = Box::new(parse_type_expr(it.next().unwrap())?);
+    let low = Box::new(parse_type_expr(&args[0])?);
+    let high = Box::new(parse_type_expr(&args[1])?);
     Ok(TypeExpr::Range { low, high, anno })
 }
 
@@ -615,7 +602,7 @@ fn parse_type_range(term: Term) -> Result<TypeExpr, ParseError> {
 // {type, ANNO, binary, [BaseSize, Unit]}
 // ---------------------------------------------------------------------------
 
-fn parse_type_binary(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_binary(term: &Term) -> Result<TypeExpr, ParseError> {
     // Two shapes share the `{type, ANNO, binary, Args}` wire form:
     //
     // 1. `binary()` the built-in type (any binary): `Args = []`.
@@ -624,11 +611,10 @@ fn parse_type_binary(term: Term) -> Result<TypeExpr, ParseError> {
     //
     // 2. Bit-string type `<<_:M, _:_*N>>`: `Args = [BaseSize, Unit]`.
     //    Decoded as `TypeExpr::Binary { base_size, unit }`.
-    let mut elems = expect_tuple_arity(term, 4, "binary")?;
-    elems.remove(0); // tag
-    let anno = decode_anno(elems.remove(0))?;
-    let name_atom = expect_atom(elems.remove(0))?; // "binary"
-    let args = expect_list_proper(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "binary")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let name_atom = expect_atom(elems[2].clone())?;
+    let args = list_elements(&elems[3])?;
     match args.len() {
         0 => {
             // binary() built-in: treat as a zero-arg built-in type call.
@@ -640,9 +626,8 @@ fn parse_type_binary(term: Term) -> Result<TypeExpr, ParseError> {
             })
         }
         2 => {
-            let mut it = args.into_iter();
-            let base_size = Box::new(parse_type_expr(it.next().unwrap())?);
-            let unit = Box::new(parse_type_expr(it.next().unwrap())?);
+            let base_size = Box::new(parse_type_expr(&args[0])?);
+            let unit = Box::new(parse_type_expr(&args[1])?);
             Ok(TypeExpr::Binary {
                 base_size,
                 unit,
@@ -661,12 +646,10 @@ fn parse_type_binary(term: Term) -> Result<TypeExpr, ParseError> {
 // {type, ANNO, union, [Variants...]}
 // ---------------------------------------------------------------------------
 
-fn parse_type_union(term: Term) -> Result<TypeExpr, ParseError> {
-    let mut elems = expect_tuple_arity(term, 4, "union")?;
-    elems.remove(0); // tag
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "union" atom
-    let variant_terms = expect_list_proper(elems.remove(0))?;
+fn parse_type_union(term: &Term) -> Result<TypeExpr, ParseError> {
+    let elems = tuple_elements(term, 4, "union")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let variant_terms = list_elements(&elems[3])?;
     let variants = parse_type_expr_list(variant_terms)?;
     Ok(TypeExpr::Union { variants, anno })
 }
@@ -675,15 +658,13 @@ fn parse_type_union(term: Term) -> Result<TypeExpr, ParseError> {
 // {type, ANNO, tuple, any | [Elements...]}
 // ---------------------------------------------------------------------------
 
-fn parse_type_tuple(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_tuple(term: &Term) -> Result<TypeExpr, ParseError> {
     // {type, ANNO, tuple, any}  or  {type, ANNO, tuple, [Elements...]}
-    let mut elems = expect_tuple_arity(term, 4, "tuple")?;
-    elems.remove(0); // tag
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "tuple" atom
-    let body = elems.remove(0);
+    let elems = tuple_elements(term, 4, "tuple")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let body = &elems[3];
     match body {
-        Term::Atom(ref a) if a.as_str() == "any" => {
+        Term::Atom(a) if a.as_str() == "any" => {
             // tuple() with no shape -- surface as Call { name: "tuple", args: [] }
             let name: Atom = "tuple"
                 .parse()
@@ -696,7 +677,7 @@ fn parse_type_tuple(term: Term) -> Result<TypeExpr, ParseError> {
             })
         }
         other => {
-            let elem_terms = expect_list_proper(other)?;
+            let elem_terms = list_elements(other)?;
             let elements = parse_type_expr_list(elem_terms)?;
             Ok(TypeExpr::Tuple { elements, anno })
         }
@@ -707,14 +688,12 @@ fn parse_type_tuple(term: Term) -> Result<TypeExpr, ParseError> {
 // {type, ANNO, map, any | [Entries...]}
 // ---------------------------------------------------------------------------
 
-fn parse_type_map(term: Term) -> Result<TypeExpr, ParseError> {
-    let mut elems = expect_tuple_arity(term, 4, "map")?;
-    elems.remove(0); // tag
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "map" atom
-    let body = elems.remove(0);
+fn parse_type_map(term: &Term) -> Result<TypeExpr, ParseError> {
+    let elems = tuple_elements(term, 4, "map")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let body = &elems[3];
     match body {
-        Term::Atom(ref a) if a.as_str() == "any" => {
+        Term::Atom(a) if a.as_str() == "any" => {
             let name: Atom = "map"
                 .parse()
                 .map_err(|source| ParseError::BadAtomInForm { source })?;
@@ -726,9 +705,9 @@ fn parse_type_map(term: Term) -> Result<TypeExpr, ParseError> {
             })
         }
         other => {
-            let entry_terms = expect_list_proper(other)?;
+            let entry_terms = list_elements(other)?;
             let entries = entry_terms
-                .into_iter()
+                .iter()
                 .map(parse_map_type_entry)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(TypeExpr::Map { entries, anno })
@@ -738,12 +717,12 @@ fn parse_type_map(term: Term) -> Result<TypeExpr, ParseError> {
 
 /// Parse a `{type, ANNO, map_field_assoc, [K, V]}` or
 /// `{type, ANNO, map_field_exact, [K, V]}` association type.
-fn parse_map_type_entry(term: Term) -> Result<MapTypeEntry, ParseError> {
-    let kind = match tuple_tag(&term) {
+fn parse_map_type_entry(term: &Term) -> Result<MapTypeEntry, ParseError> {
+    let kind = match tuple_tag(term) {
         Some(t) => match t.as_str() {
             "type" => {
                 // Peek at the 3rd element for "map_field_assoc" / "map_field_exact"
-                match &term {
+                match term {
                     Term::Tuple(elems) if elems.len() >= 3 => match &elems[2] {
                         Term::Atom(a) => match a.as_str() {
                             "map_field_assoc" => MapEntryKind::Assoc,
@@ -777,17 +756,15 @@ fn parse_map_type_entry(term: Term) -> Result<MapTypeEntry, ParseError> {
         },
         None => {
             return Err(ParseError::ExpectedTuple {
-                got: describe(&term),
+                got: describe(term),
             });
         }
     };
 
     // {type, ANNO, map_field_assoc|exact, [K, V]}
-    let mut elems = expect_tuple_arity(term, 4, "map_field_entry")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "map_field_assoc" or "map_field_exact"
-    let kv_terms = expect_list_proper(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "map_field_entry")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let kv_terms = list_elements(&elems[3])?;
     if kv_terms.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -795,9 +772,8 @@ fn parse_map_type_entry(term: Term) -> Result<MapTypeEntry, ParseError> {
             form: "map_field_entry_args",
         });
     }
-    let mut it = kv_terms.into_iter();
-    let key = parse_type_expr(it.next().unwrap())?;
-    let value = parse_type_expr(it.next().unwrap())?;
+    let key = parse_type_expr(&kv_terms[0])?;
+    let value = parse_type_expr(&kv_terms[1])?;
     Ok(MapTypeEntry {
         kind,
         key,
@@ -810,13 +786,11 @@ fn parse_map_type_entry(term: Term) -> Result<MapTypeEntry, ParseError> {
 // {type, ANNO, record, [{atom, _, Name}, FieldOverride...]}
 // ---------------------------------------------------------------------------
 
-fn parse_type_record(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_record(term: &Term) -> Result<TypeExpr, ParseError> {
     // {type, ANNO, record, [Rep(Name), Rep(F_1), ..., Rep(F_k)]}
-    let mut elems = expect_tuple_arity(term, 4, "record")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "record"
-    let parts = expect_list_proper(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "record")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let parts = list_elements(&elems[3])?;
     if parts.is_empty() {
         let name = "record"
             .parse()
@@ -828,12 +802,9 @@ fn parse_type_record(term: Term) -> Result<TypeExpr, ParseError> {
             anno,
         });
     }
-    let mut it = parts.into_iter();
-    let name_term = it.next().unwrap();
-    let name = parse_type_record_name(name_term)?;
-    let field_override_terms: Vec<Term> = it.collect();
-    let field_overrides = field_override_terms
-        .into_iter()
+    let name = parse_type_record_name(&parts[0])?;
+    let field_overrides = parts[1..]
+        .iter()
         .map(parse_record_field_type)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(TypeExpr::Record {
@@ -843,16 +814,14 @@ fn parse_type_record(term: Term) -> Result<TypeExpr, ParseError> {
     })
 }
 
-fn parse_type_record_name(term: Term) -> Result<TypeRecordName, ParseError> {
-    match tuple_tag(&term).map(|tag| tag.as_str()) {
+fn parse_type_record_name(term: &Term) -> Result<TypeRecordName, ParseError> {
+    match tuple_tag(term).map(|tag| tag.as_str()) {
         Some("atom") => Ok(TypeRecordName::Local {
-            name: parse_atom_name_term(term)?,
+            name: parse_atom_name_term(term.clone())?,
         }),
         Some("tuple") => {
-            let mut elems = expect_tuple_arity(term, 3, "tuple")?;
-            elems.remove(0); // "tuple"
-            elems.remove(0); // ANNO
-            let parts = expect_list_proper(elems.remove(0))?;
+            let elems = tuple_elements(term, 3, "tuple")?;
+            let parts = list_elements(&elems[2])?;
             if parts.len() != 2 {
                 return Err(ParseError::WrongArity {
                     expected: 2,
@@ -860,29 +829,27 @@ fn parse_type_record_name(term: Term) -> Result<TypeRecordName, ParseError> {
                     form: "record_name",
                 });
             }
-            let mut parts = parts;
-            let module = parse_atom_name_term(parts.remove(0))?;
-            let name = parse_atom_name_term(parts.remove(0))?;
+            let module = parse_atom_name_term(parts[0].clone())?;
+            let name = parse_atom_name_term(parts[1].clone())?;
             Ok(TypeRecordName::Remote { module, name })
         }
         _ => Err(ParseError::ExpectedAtom {
-            got: describe(&term),
+            got: describe(term),
         }),
     }
 }
 
 /// Parse a `{type, ANNO, field_type, [Rep(Name), Rep(Type)]}` record
 /// field override.  Surfaces as a `MapTypeEntry` with `kind: Assoc`.
-fn parse_record_field_type(term: Term) -> Result<MapTypeEntry, ParseError> {
+fn parse_record_field_type(term: &Term) -> Result<MapTypeEntry, ParseError> {
     // {type, ANNO, field_type, [{atom, _, FieldName}, FieldType]}
-    let mut elems = expect_tuple_arity(term, 4, "field_type")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    let type_name = expect_atom(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "field_type")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let type_name = expect_atom(elems[2].clone())?;
     if type_name.as_str() != "field_type" {
         return Err(ParseError::UnknownTypeTag { tag: type_name });
     }
-    let kv_terms = expect_list_proper(elems.remove(0))?;
+    let kv_terms = list_elements(&elems[3])?;
     if kv_terms.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -890,15 +857,13 @@ fn parse_record_field_type(term: Term) -> Result<MapTypeEntry, ParseError> {
             form: "field_type_args",
         });
     }
-    let mut it = kv_terms.into_iter();
-    let field_name_term = it.next().unwrap();
     // The field name is wrapped in an {atom, ANNO, Name} expression node.
-    let field_name = parse_atom_name_term(field_name_term)?;
+    let field_name = parse_atom_name_term(kv_terms[0].clone())?;
     let key = TypeExpr::Atom {
         value: field_name,
         anno: anno.clone(),
     };
-    let value = parse_type_expr(it.next().unwrap())?;
+    let value = parse_type_expr(&kv_terms[1])?;
     Ok(MapTypeEntry {
         kind: MapEntryKind::Assoc,
         key,
@@ -911,13 +876,11 @@ fn parse_record_field_type(term: Term) -> Result<MapTypeEntry, ParseError> {
 // List types
 // ---------------------------------------------------------------------------
 
-fn parse_type_list_proper(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_list_proper(term: &Term) -> Result<TypeExpr, ParseError> {
     // {type, ANNO, list, [Element]}  or  {type, ANNO, list, []}
-    let mut elems = expect_tuple_arity(term, 4, "list")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "list"
-    let args = expect_list_proper(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "list")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let args = list_elements(&elems[3])?;
     let element = if args.is_empty() {
         // list() with no element type -- use `any()` as the element type.
         let any_name: Atom = "any"
@@ -930,8 +893,7 @@ fn parse_type_list_proper(term: Term) -> Result<TypeExpr, ParseError> {
             anno: anno.clone(),
         })
     } else if args.len() == 1 {
-        let mut it = args.into_iter();
-        Box::new(parse_type_expr(it.next().unwrap())?)
+        Box::new(parse_type_expr(&args[0])?)
     } else {
         return Err(ParseError::WrongArity {
             expected: 1,
@@ -946,13 +908,11 @@ fn parse_type_list_proper(term: Term) -> Result<TypeExpr, ParseError> {
     })
 }
 
-fn parse_type_nil(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_nil(term: &Term) -> Result<TypeExpr, ParseError> {
     // {type, ANNO, nil, []} -- the empty list type `[]`
-    let mut elems = expect_tuple_arity(term, 4, "nil")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "nil"
-    let args = expect_list_proper(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "nil")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let args = list_elements(&elems[3])?;
     if !args.is_empty() {
         return Err(ParseError::WrongArity {
             expected: 0,
@@ -971,13 +931,11 @@ fn parse_type_nil(term: Term) -> Result<TypeExpr, ParseError> {
     })
 }
 
-fn parse_type_nonempty_list(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_nonempty_list(term: &Term) -> Result<TypeExpr, ParseError> {
     // {type, ANNO, nonempty_list, [Element]}
-    let mut elems = expect_tuple_arity(term, 4, "nonempty_list")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "nonempty_list"
-    let args = expect_list_proper(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "nonempty_list")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let args = list_elements(&elems[3])?;
     if args.len() != 1 {
         return Err(ParseError::WrongArity {
             expected: 1,
@@ -985,7 +943,7 @@ fn parse_type_nonempty_list(term: Term) -> Result<TypeExpr, ParseError> {
             form: "nonempty_list",
         });
     }
-    let element = Box::new(parse_type_expr(args.into_iter().next().unwrap())?);
+    let element = Box::new(parse_type_expr(&args[0])?);
     Ok(TypeExpr::List {
         element,
         list_kind: ListKind::Nonempty,
@@ -997,28 +955,24 @@ fn parse_type_nonempty_list(term: Term) -> Result<TypeExpr, ParseError> {
 // {type, ANNO, 'fun', [...]} -- fun type at the TypeExpr level
 // ---------------------------------------------------------------------------
 
-fn parse_type_fun(term: Term) -> Result<TypeExpr, ParseError> {
+fn parse_type_fun(term: &Term) -> Result<TypeExpr, ParseError> {
     // {type, ANNO, 'fun', []}
     //   -> FunctionTypeShape::Any
     // {type, ANNO, 'fun', [{type, _, any}, Result]}
     //   -> FunctionTypeShape::AnyArity { result }
     // {type, ANNO, 'fun', [{type, _, product, [Args]}, Result]}
     //   -> FunctionTypeShape::Fixed { args, result }
-    let mut elems = expect_tuple_arity(term, 4, "fun")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "fun"
-    let body = expect_list_proper(elems.remove(0))?;
+    let elems = tuple_elements(term, 4, "fun")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let body = list_elements(&elems[3])?;
 
     let spec = match body.len() {
         0 => FunctionTypeShape::Any,
         2 => {
-            let mut it = body.into_iter();
-            let head = it.next().unwrap();
-            let result_term = it.next().unwrap();
-            let result = Box::new(parse_type_expr(result_term)?);
+            let head = &body[0];
+            let result = Box::new(parse_type_expr(&body[1])?);
             // head is either {type, _, any} or {type, _, product, [Args]}
-            match head_is_any(&head) {
+            match head_is_any(head) {
                 true => FunctionTypeShape::AnyArity { result },
                 false => {
                     let args = parse_product_args(head)?;
@@ -1050,15 +1004,13 @@ fn head_is_any(term: &Term) -> bool {
 }
 
 /// Parse `{type, ANNO, product, [Args]}` and return the arg type list.
-fn parse_product_args(term: Term) -> Result<Vec<TypeExpr>, ParseError> {
-    let mut elems = expect_tuple_arity(term, 4, "product")?;
-    elems.remove(0); // "type"
-    elems.remove(0); // ANNO
-    let prod_name = expect_atom(elems.remove(0))?;
+fn parse_product_args(term: &Term) -> Result<Vec<TypeExpr>, ParseError> {
+    let elems = tuple_elements(term, 4, "product")?;
+    let prod_name = expect_atom(elems[2].clone())?;
     if prod_name.as_str() != "product" {
         return Err(ParseError::UnknownTypeTag { tag: prod_name });
     }
-    let arg_terms = expect_list_proper(elems.remove(0))?;
+    let arg_terms = list_elements(&elems[3])?;
     parse_type_expr_list(arg_terms)
 }
 
@@ -1066,12 +1018,11 @@ fn parse_product_args(term: Term) -> Result<Vec<TypeExpr>, ParseError> {
 // Generic built-in type call: {type, ANNO, Name, [Args]}
 // ---------------------------------------------------------------------------
 
-fn parse_type_call_builtin(term: Term) -> Result<TypeExpr, ParseError> {
-    let mut elems = expect_tuple_arity(term, 4, "type_call")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    let name = expect_atom(elems.remove(0))?;
-    let arg_terms = expect_list_proper(elems.remove(0))?;
+fn parse_type_call_builtin(term: &Term) -> Result<TypeExpr, ParseError> {
+    let elems = tuple_elements(term, 4, "type_call")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let name = expect_atom(elems[2].clone())?;
+    let arg_terms = list_elements(&elems[3])?;
     let args = parse_type_expr_list(arg_terms)?;
     Ok(TypeExpr::Call {
         module: None,
@@ -1086,12 +1037,10 @@ fn parse_type_call_builtin(term: Term) -> Result<TypeExpr, ParseError> {
 // ---------------------------------------------------------------------------
 
 /// Parse `{type, ANNO, bounded_fun, [Fun, Constraints]}`.
-fn parse_bounded_fun(term: Term) -> Result<FunctionType, ParseError> {
-    let mut elems = expect_tuple_arity(term, 4, "bounded_fun")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "bounded_fun"
-    let body = expect_list_proper(elems.remove(0))?;
+fn parse_bounded_fun(term: &Term) -> Result<FunctionType, ParseError> {
+    let elems = tuple_elements(term, 4, "bounded_fun")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let body = list_elements(&elems[3])?;
     if body.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -1099,15 +1048,14 @@ fn parse_bounded_fun(term: Term) -> Result<FunctionType, ParseError> {
             form: "bounded_fun",
         });
     }
-    let mut it = body.into_iter();
-    let fun_term = it.next().unwrap();
-    let constraints_term = it.next().unwrap();
+    let fun_term = &body[0];
+    let constraints_term = &body[1];
 
     // fun_term must be {type, _, 'fun', [{type, _, product, [Args]}, Result]}
     let (args, result, fun_anno) = parse_fixed_fun_term(fun_term)?;
-    let constraint_terms = expect_list_proper(constraints_term)?;
+    let constraint_terms = list_elements(constraints_term)?;
     let constraints = constraint_terms
-        .into_iter()
+        .iter()
         .map(parse_type_constraint)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(FunctionType {
@@ -1120,7 +1068,7 @@ fn parse_bounded_fun(term: Term) -> Result<FunctionType, ParseError> {
 
 /// Parse an unbounded `{type, ANNO, 'fun', [...]}` into a `FunctionType`
 /// with empty constraints. Must be the Fixed shape (product args present).
-fn parse_unbounded_fun_type(term: Term) -> Result<FunctionType, ParseError> {
+fn parse_unbounded_fun_type(term: &Term) -> Result<FunctionType, ParseError> {
     let (args, result, anno) = parse_fixed_fun_term(term)?;
     let anno = anno.unwrap_or_else(|| Anno::new(0));
     Ok(FunctionType {
@@ -1133,15 +1081,16 @@ fn parse_unbounded_fun_type(term: Term) -> Result<FunctionType, ParseError> {
 
 /// Parse `{type, ANNO, 'fun', [{type, _, product, [Args]}, Result]}`.
 /// Returns (args, result, Some(anno)).
-fn parse_fixed_fun_term(term: Term) -> Result<(Vec<TypeExpr>, TypeExpr, Option<Anno>), ParseError> {
-    let mut elems = expect_tuple_arity(term, 4, "fun")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    let fun_name = expect_atom(elems.remove(0))?;
+fn parse_fixed_fun_term(
+    term: &Term,
+) -> Result<(Vec<TypeExpr>, TypeExpr, Option<Anno>), ParseError> {
+    let elems = tuple_elements(term, 4, "fun")?;
+    let anno = decode_anno(elems[1].clone())?;
+    let fun_name = expect_atom(elems[2].clone())?;
     if fun_name.as_str() != "fun" {
         return Err(ParseError::UnknownTypeTag { tag: fun_name });
     }
-    let body = expect_list_proper(elems.remove(0))?;
+    let body = list_elements(&elems[3])?;
     if body.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -1149,20 +1098,15 @@ fn parse_fixed_fun_term(term: Term) -> Result<(Vec<TypeExpr>, TypeExpr, Option<A
             form: "fun_fixed",
         });
     }
-    let mut it = body.into_iter();
-    let product_term = it.next().unwrap();
-    let result_term = it.next().unwrap();
-    let args = parse_product_args(product_term)?;
-    let result = parse_type_expr(result_term)?;
+    let args = parse_product_args(&body[0])?;
+    let result = parse_type_expr(&body[1])?;
     Ok((args, result, Some(anno)))
 }
 
 /// Parse the constraint name atom from `{atom, _, is_subtype}`.
-fn parse_constraint_name(term: Term) -> Result<Atom, ParseError> {
-    let mut elems = untagged(term, 3, "atom")?;
-    elems.remove(0); // ANNO
-    let name = expect_atom(elems.remove(0))?;
-    Ok(name)
+fn parse_constraint_name(term: &Term) -> Result<Atom, ParseError> {
+    let elems = untagged(term, 3, "atom")?;
+    expect_atom(elems[1].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,18 +1114,18 @@ fn parse_constraint_name(term: Term) -> Result<Atom, ParseError> {
 // ---------------------------------------------------------------------------
 
 /// Parse a list of type-expression terms.
-fn parse_type_expr_list(terms: Vec<Term>) -> Result<Vec<TypeExpr>, ParseError> {
-    terms.into_iter().map(parse_type_expr).collect()
+fn parse_type_expr_list(terms: &[Term]) -> Result<Vec<TypeExpr>, ParseError> {
+    terms.iter().map(parse_type_expr).collect()
 }
 
 /// Strip the tag atom from a tagged tuple and return the remaining elements.
 /// `total_arity` includes the tag.
-fn untagged(
-    mut term: Term,
+fn untagged<'a>(
+    term: &'a Term,
     total_arity: usize,
     form: &'static str,
-) -> Result<Vec<Term>, ParseError> {
-    match &mut term {
+) -> Result<&'a [Term], ParseError> {
+    match term {
         Term::Tuple(elems) => {
             if elems.len() != total_arity {
                 return Err(ParseError::WrongArity {
@@ -1190,10 +1134,37 @@ fn untagged(
                     form,
                 });
             }
-            elems.remove(0); // consume the tag
-            Ok(std::mem::take(elems))
+            Ok(&elems[1..])
         }
         other => Err(ParseError::ExpectedTuple {
+            got: describe(other),
+        }),
+    }
+}
+
+fn tuple_elements<'a>(
+    term: &'a Term,
+    expected_arity: usize,
+    form: &'static str,
+) -> Result<&'a [Term], ParseError> {
+    match term {
+        Term::Tuple(elems) if elems.len() == expected_arity => Ok(elems),
+        Term::Tuple(elems) => Err(ParseError::WrongArity {
+            expected: expected_arity,
+            got: elems.len(),
+            form,
+        }),
+        other => Err(ParseError::ExpectedTuple {
+            got: describe(other),
+        }),
+    }
+}
+
+fn list_elements(term: &Term) -> Result<&[Term], ParseError> {
+    match term {
+        Term::Nil => Ok(&[]),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Ok(elements),
+        other => Err(ParseError::ExpectedList {
             got: describe(other),
         }),
     }

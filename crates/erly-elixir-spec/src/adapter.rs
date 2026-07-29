@@ -128,11 +128,10 @@ fn parse_type_def(
     module: &ModuleRef,
 ) -> Result<(TypeRef, TypeDecl, bool), ElixirSpecError> {
     let anno = Anno::new(td.line);
-    let body =
-        parse_type_expr(td.definition.clone()).map_err(|e| ElixirSpecError::ParseFailed {
-            kind: visibility_kind_str(td.visibility),
-            source: e,
-        })?;
+    let body = parse_type_expr(&td.definition).map_err(|e| ElixirSpecError::ParseFailed {
+        kind: visibility_kind_str(td.visibility),
+        source: e,
+    })?;
 
     // erly-elixir-dbgi preserves the declaration-order var list from the
     // absform `{Name, Body, [Vars]}` third element. Use it directly: it
@@ -225,7 +224,7 @@ fn parse_ft_list(term: &Term, kind: &'static str) -> Result<Vec<FunctionType>, E
 
     let mut clauses = Vec::with_capacity(elements.len());
     for elem in elements {
-        let ft = parse_function_type(elem.clone())
+        let ft = parse_function_type(elem)
             .map_err(|e| ElixirSpecError::ParseFailed { kind, source: e })?;
         clauses.push(ft);
     }
@@ -697,7 +696,7 @@ mod tests {
         // {remote_type, Anno, [ModAtom, NameAtom, [Args]]}
         // e.g. String.t() -> {remote_type, _, [Elixir.String, t, []]}
         let rt = term_remote_type(anno_int(5), "Elixir.String", "t", vec![]);
-        let result = parse_type_expr(rt);
+        let result = parse_type_expr(&rt);
         assert!(result.is_ok(), "remote_type should parse: {:?}", result);
         let expr = result.unwrap();
         match expr {
@@ -717,7 +716,7 @@ mod tests {
         // {user_type, Anno, Name, [Args]}
         // e.g. my_type() -> {user_type, _, my_type, []}
         let ut = term_user_type(anno_int(6), "my_type", vec![]);
-        let result = parse_type_expr(ut);
+        let result = parse_type_expr(&ut);
         assert!(result.is_ok(), "user_type should parse: {:?}", result);
         let expr = result.unwrap();
         match expr {
@@ -739,8 +738,8 @@ mod tests {
         let rt = term_remote_type(anno_int(7), "Elixir.Foo", "bar", vec![]);
         let ut = term_user_type(anno_int(7), "bar", vec![]);
 
-        let rt_expr = parse_type_expr(rt).expect("remote_type parse");
-        let ut_expr = parse_type_expr(ut).expect("user_type parse");
+        let rt_expr = parse_type_expr(&rt).expect("remote_type parse");
+        let ut_expr = parse_type_expr(&ut).expect("user_type parse");
 
         let rt_has_module = matches!(
             &rt_expr,

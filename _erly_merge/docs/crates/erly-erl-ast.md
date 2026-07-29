@@ -640,7 +640,9 @@ or carry explicit engineering-bounded deferral:
     already interned at ETF decode time, so reuse is cheap).
   - Parse a large stdlib-shaped module (~2000 forms with
     type-heavy specs): under 5 milliseconds. Linear in form
-    count, with per-clause and per-type-expr allocation.
+    count, with per-clause and per-type-expr allocation. Type
+    expressions parse from borrowed ETF terms, allocating the
+    typed output without cloning compound wire containers.
   - Pretty-print of the parsed module: within a small factor
     of parse cost. Large integer literals use the workspace
     `num-bigint` radix conversion and append one ASCII digit

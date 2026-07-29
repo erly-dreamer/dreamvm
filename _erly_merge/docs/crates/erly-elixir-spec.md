@@ -179,7 +179,9 @@ toolchain (the Dbgi chunk). Decode errors surface as typed
 
 - **Workload.** Per-module spec set. Linear in the number of
   declarations; each parse is the reused `erly-erl-ast` walk over a
-  bounded type-expression Term.
+  bounded type-expression Term. Spec, callback, and type-declaration
+  terms remain borrowed throughout that walk; only leaf data retained
+  by the typed `SpecDb` is copied.
 - **Benchmarks.** Deferred per ADR 0015. Trigger: a workload parsing
   hundreds of modules' specs per second.
 
