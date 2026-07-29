@@ -73,14 +73,15 @@ use cranelift_object::object::{
 };
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use dreamvm_native_code::{
-    AbiKind, AbiLayout, AbiRequirement, ArtifactAbiRequirements,
-    ArtifactCallConvention as ManifestCallConvention, ArtifactDefinition,
-    ArtifactDefinitionLinkage, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactManifest,
-    ArtifactManifestError, ArtifactMaterial, ArtifactObjectIdentity, ArtifactRelocation,
-    ArtifactRelocationEncoding as ManifestRelocationEncoding, ArtifactRelocationKind,
-    CodegenPolicy, HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeFunctionIdentity,
-    NativeFunctionRole, NativeHelper, PersistentArtifactKey, RuntimeHelperBinding,
-    UnsupportedTarget,
+    ARTIFACT_MANIFEST_ENCODING_VERSION, AbiKind, AbiLayout, AbiRequirement,
+    ArtifactAbiRequirements, ArtifactCallConvention as ManifestCallConvention, ArtifactDefinition,
+    ArtifactDefinitionLinkage, ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest,
+    ArtifactManifest, ArtifactManifestError, ArtifactMaterial, ArtifactObjectIdentity,
+    ArtifactRelocation, ArtifactRelocationEncoding as ManifestRelocationEncoding,
+    ArtifactRelocationKind, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity,
+    HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeFunctionIdentity, NativeFunctionRole,
+    NativeHelper, PersistentArtifactError, PersistentArtifactKey, RuntimeHelperBinding,
+    RuntimeIdentity, TargetSpec, UnsupportedTarget,
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
@@ -3332,6 +3333,47 @@ pub fn emit_static_module_artifact(
     emit_artifact_module_product(&plan, module, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)
         .map_err(StaticArtifactEmissionError::from)
+}
+
+/// Construct the exact persistent key accepted by the static Cranelift
+/// emitter for one runtime identity.
+///
+/// This keeps backend version and lowering-policy dimensions with the backend
+/// that owns them. Assembly supplies only the raw module identity and the
+/// exact runtime provenance against which the object is compiled.
+///
+/// # Errors
+///
+/// Returns [`PersistentArtifactError`] when `source` is synthetic and has no
+/// canonical BEAM byte identity.
+pub fn static_artifact_key(
+    source: dreamvm_ir::BeamSourceIdentity,
+    runtime: RuntimeIdentity,
+) -> Result<PersistentArtifactKey, PersistentArtifactError> {
+    PersistentArtifactKey::try_new(
+        source,
+        ArtifactDimensions {
+            schemas: ArtifactSchemaVersions {
+                native_abi: NATIVE_ABI_VERSION,
+                manifest: ARTIFACT_MANIFEST_ENCODING_VERSION,
+                lowering: 1,
+                helper: 1,
+                dispatch: 1,
+                admission: 1,
+                deopt: 1,
+                continuation: 1,
+                cost: 1,
+            },
+            compiler: CompilerIdentity {
+                backend: "cranelift".to_owned(),
+                version: cranelift_object::VERSION.to_owned(),
+                shared_flags: BTreeMap::new(),
+            },
+            target: TargetSpec::baseline_x86_64_linux(),
+            codegen: CodegenPolicy::initial_static_object(),
+            runtime,
+        },
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
@@ -18040,7 +18082,17 @@ mod tests {
     fn production_static_emission_seam_returns_one_exact_product() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("bin_match", &bif_table);
-        let key = persistent_test_key(module.metadata.source_identity);
+        let fixture_key = persistent_test_key(module.metadata.source_identity);
+        let key = static_artifact_key(
+            module.metadata.source_identity,
+            fixture_key.dimensions().runtime.clone(),
+        )
+        .expect("raw fixture admits the production static key");
+        assert_eq!(key.dimensions().compiler.version, cranelift_object::VERSION);
+        assert_eq!(
+            key.dimensions().schemas.manifest,
+            ARTIFACT_MANIFEST_ENCODING_VERSION
+        );
 
         let first = emit_static_module_artifact(&module, &key, &bif_table)
             .expect("production static emission");

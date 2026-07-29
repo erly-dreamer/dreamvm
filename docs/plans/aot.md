@@ -22,8 +22,9 @@ at the internal object-and-manifest boundary. Canonical recipes, complete
 module emission for the represented material families, strict import
 validation, and a deterministic manifest derived from final ELF inspection are
 landed. Every current typed material family has a canonical object
-serialization. AOT remains unavailable: no checked prerequisite implies that
-DREAM can link, materialize, bind, or execute an AOT object.
+serialization. Generated baseline-target projects now materialize those exact
+objects and manifests, but AOT remains unavailable: no checked prerequisite
+implies that DREAM can statically link, retain, bind, or execute an AOT object.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -75,15 +76,17 @@ DREAM can link, materialize, bind, or execute an AOT object.
 
 > **Current boundary.** The private consumer projection, complete
 > definition graph, pre-emission CLIF import validation, final ELF inspection,
-> and exact manifest product are complete. Canonical literal
+> exact manifest product, and generated-project materialization are complete.
+> Canonical literal
 > ETF blobs now live in readonly object data and the same final-ELF inspection
 > supplies their manifest identities. Canonical select-case vectors use the
 > same path, and operand vectors encode literal references as dense ordinals
 > rather than pointers. Every current bit-syntax command variant has an
 > exhaustive stable tagged encoding. Strict decoding reconstructs every
 > current material family after verifying its manifest identity and canonical
-> envelope. Static assembly, object-section discovery, runtime
-> materialization, registration, and execution remain separate later slices.
+> envelope. Static linking and dead-strip retention, object-section discovery,
+> runtime materialization, registration, and execution remain separate later
+> slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -114,10 +117,16 @@ DREAM can link, materialize, bind, or execute an AOT object.
   artifact provenance without runtime-loaded sidecars. The production
   `dreamvm-jit-cranelift` emission seam now returns one exact module's object
   and manifest from a caller-supplied persistent key, with private planner and
-  backend details hidden behind an opaque fail-closed error. The current
-  generated-project pipeline does not call that seam, materialize its output,
-  link it, retain descriptors, or expose AOT provenance yet, so this item
-  remains open.
+  backend details hidden behind an opaque fail-closed error. On the baseline
+  target, the generated-project pipeline consumes each canonical application
+  archive, lowers every exact BEAM module in an order-independent atom domain,
+  calls that seam, and stages digest-named objects and canonical manifests
+  transactionally. Its canonical provenance consumes
+  `StaticArtifactRegistrationPlan::from_manifest` for linker symbols and dense
+  ordinals rather than rediscovering catalog entries in CLI glue. Static link
+  arguments, dead-strip retention, linked-executable BIF-inventory
+  reconciliation, descriptor construction, and sidecar-free executable
+  provenance remain open, so this item remains unchecked.
 - [ ] Register the retained catalog without publishing stale artifacts and bind
   only the exact committed current module generation through existing dispatch
   slots.
@@ -149,6 +158,17 @@ select-case, operand, and bit-syntax vectors. JIT finalization and
 executable-memory ownership remain in the JIT adapter. Canonical static
 material decoding is complete. Static linking, object-section discovery,
 runtime materialization, registration, and execution remain absent.
+
+For baseline-target generated projects, assembly now derives backend policy
+through the Cranelift-owned key constructor and runtime provenance from the
+pinned OTP release, selected runtime archives and features, helper catalog, and
+exact lowering-time BIF table. It emits every application BEAM into an isolated
+staging directory, validates each returned object against its manifest, writes
+digest-named object and canonical manifest files, and replaces the generated
+AOT directory only after the complete set succeeds. A malformed or
+nonportable module leaves the last complete set untouched. The provenance
+inventory records application and module identity plus only the catalog
+symbols and ordinals supplied by the native-code registration projection.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -192,10 +212,11 @@ manifest. The manifest binds the exact persistent key, object digest, ABI
 requirements, definitions, catalog order, local contexts, rejected entries,
 and relocations back to the object bytes. Context bindings describe the dense
 runtime table; relocations independently describe actual final-object call
-sites and must all resolve through that table. Assembly, object-section
-discovery, runtime materialization, registration, and execution remain open.
-The typed material decoder is complete, but no consumer discovers those blobs
-in a linked object or turns them into a generation-owned runtime store yet.
+sites and must all resolve through that table. Static linking and retention,
+object-section discovery, runtime materialization, registration, and execution
+remain open; generated-project file materialization and typed material decoding
+are complete. No consumer discovers retained blobs in a linked object or turns
+them into a generation-owned runtime store yet.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

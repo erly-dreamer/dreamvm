@@ -1666,6 +1666,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-native",
+ "dreamvm-native-code",
  "dreamvm-nif",
  "dreamvm-node",
  "dreamvm-process",

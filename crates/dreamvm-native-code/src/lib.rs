@@ -105,7 +105,8 @@ pub use artifact::{
 };
 pub use helper::{
     FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, HelperTableError, NativeHelper,
-    RuntimeHelperBinding, UnknownHelperOrdinal, validate_runtime_helper_table,
+    RuntimeHelperBinding, UnknownHelperOrdinal, helper_abi_fingerprint,
+    validate_runtime_helper_table,
 };
 pub use manifest::{
     ARTIFACT_MANIFEST_ENCODING_VERSION, ARTIFACT_MATERIAL_SYMBOL_ENCODING_VERSION,

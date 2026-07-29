@@ -92,6 +92,9 @@ code.
   semantic operations have explicit discriminants and audit order, and table
   validation rejects incompatible versions, short tables, wrong ordinals or
   signatures, and null addresses before generated code can run.
+- The helper ABI has one canonical fingerprint over its version, dense
+  ordinals, and signature identifiers. Function addresses and Rust symbol
+  names never participate.
 - A persistent key accepts raw BEAM identity, rejects Synthetic identity, and
   canonically covers every code-, target-, runtime-, and cost-relevant
   dimension accepted by ADR 0038.

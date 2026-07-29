@@ -398,6 +398,10 @@ pub enum BuildError {
     /// graph.
     #[error("dream.build.toml [[beam_projects]]: {0}")]
     BadProducer(String),
+    /// A generated-project static native artifact could not be produced or
+    /// materialized exactly.
+    #[error("generated AOT artifact assembly: {0}")]
+    AotArtifact(String),
     /// The build environment forces `panic = "abort"`, which breaks the native
     /// panic contract (a Rust panic must unwind to the catch at the call
     /// boundary, not abort the whole VM).
@@ -1411,6 +1415,16 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
+    if let Err(error) = materialize_static_application_artifacts(
+        crate_dir.path(),
+        &application_bundle.applications,
+        effective_manifest.runtime.profile,
+        &runtime_archives,
+        &target,
+    ) {
+        eprintln!("dreamvm build: {error}");
+        return Err(EXIT_BUILD_FAILED);
+    }
     let cargo_toml = generate_cargo_toml(&effective_manifest, &manifest_dir, &generated_dir);
     write_file(&crate_dir.path().join("Cargo.toml"), cargo_toml.as_bytes())?;
 
@@ -1767,6 +1781,402 @@ fn materialize_application_bundle(
         bundle_sha256: Some(sha256_hex(identity.as_bytes())),
         applications,
     })
+}
+
+const STATIC_ARTIFACT_TARGET: &str = "x86_64-unknown-linux-gnu";
+const STATIC_ARTIFACT_PROVENANCE_MAGIC: &[u8] = b"DREAM_AOT_ASSEMBLY_V1";
+
+#[derive(Debug)]
+struct StaticArtifactProvenance {
+    application: String,
+    version: String,
+    module: String,
+    beam: [u8; 32],
+    artifact: [u8; 32],
+    object: [u8; 32],
+    manifest: [u8; 32],
+    entries: Vec<(u32, String)>,
+}
+
+fn materialize_static_application_artifacts(
+    crate_dir: &Path,
+    applications: &[dreamvm_resources::ApplicationBuildInfo],
+    profile: ManifestRuntimeProfile,
+    runtime_archives: &MaterializedRuntimeArchives,
+    rust_target: &str,
+) -> Result<(), BuildError> {
+    let destination = crate_dir.join(".dreamvm/aot");
+    if applications.is_empty() || rust_target != STATIC_ARTIFACT_TARGET {
+        remove_generated_directory(&destination)?;
+        return Ok(());
+    }
+
+    let dreamvm_dir = ensure_generated_subdirectory(crate_dir, &[".dreamvm"]).map_err(|error| {
+        BuildError::AotArtifact(format!(
+            "cannot prepare generated artifact root {}: {error}",
+            crate_dir.join(".dreamvm").display()
+        ))
+    })?;
+    let staging = tempfile::Builder::new()
+        .prefix(".aot-stage-")
+        .tempdir_in(&dreamvm_dir)
+        .map_err(|error| {
+            BuildError::AotArtifact(format!(
+                "cannot create artifact staging directory in {}: {error}",
+                dreamvm_dir.display()
+            ))
+        })?;
+    let object_dir = staging.path().join("objects");
+    let manifest_dir = staging.path().join("manifests");
+    std::fs::create_dir(&object_dir).map_err(|error| {
+        BuildError::AotArtifact(format!("cannot create {}: {error}", object_dir.display()))
+    })?;
+    std::fs::create_dir(&manifest_dir).map_err(|error| {
+        BuildError::AotArtifact(format!("cannot create {}: {error}", manifest_dir.display()))
+    })?;
+
+    let bif_table = crate::build_bif_table();
+    let runtime = static_artifact_runtime_identity(profile, runtime_archives, &bif_table)?;
+    let mut provenance = Vec::new();
+    for application in applications {
+        let archive_path = crate_dir.join(format!(
+            ".dreamvm/applications/{}-{}.zip",
+            application.name, application.version
+        ));
+        let archive_file = std::fs::File::open(&archive_path).map_err(|error| {
+            BuildError::AotArtifact(format!("cannot open {}: {error}", archive_path.display()))
+        })?;
+        let mut archive = zip::ZipArchive::new(archive_file).map_err(|error| {
+            BuildError::AotArtifact(format!(
+                "cannot inspect {}: {error}",
+                archive_path.display()
+            ))
+        })?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|error| {
+                BuildError::AotArtifact(format!(
+                    "cannot inspect entry {index} in {}: {error}",
+                    archive_path.display()
+                ))
+            })?;
+            let entry_path = entry
+                .enclosed_name()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    BuildError::AotArtifact(format!(
+                        "{} contains unsafe entry name {:?}",
+                        archive_path.display(),
+                        entry.name()
+                    ))
+                })?;
+            if !is_application_beam_path(&entry_path) {
+                continue;
+            }
+            let bytes = read_static_beam_entry(&mut entry).map_err(|error| {
+                BuildError::AotArtifact(format!(
+                    "cannot read {} from {}: {error}",
+                    entry_path.display(),
+                    archive_path.display()
+                ))
+            })?;
+            let repr = dreamvm_loader::parse_beam(&bytes).map_err(|error| {
+                BuildError::AotArtifact(format!(
+                    "{} in {} is not a valid BEAM module: {error}",
+                    entry_path.display(),
+                    archive_path.display()
+                ))
+            })?;
+            let module_name = repr.name.as_str().to_owned();
+            let atoms = dreamvm_atom_table::AtomTable::default();
+            for atom in &repr.atoms {
+                atoms.intern(atom.as_str()).map_err(|error| {
+                    BuildError::AotArtifact(format!(
+                        "cannot admit atom {:?} from {} in {}: {error}",
+                        atom.as_str(),
+                        entry_path.display(),
+                        archive_path.display()
+                    ))
+                })?;
+            }
+            let module = dreamvm_ir::lower(&repr, &crate::IrAtomLowerer(&atoms), &bif_table)
+                .map_err(|error| {
+                    BuildError::AotArtifact(format!(
+                        "cannot lower {} from {}: {error}",
+                        module_name,
+                        archive_path.display()
+                    ))
+                })?;
+            let key = dreamvm_jit_cranelift::static_artifact_key(
+                module.metadata.source_identity,
+                runtime.clone(),
+            )
+            .map_err(|error| {
+                BuildError::AotArtifact(format!(
+                    "cannot key {} from {}: {error}",
+                    module_name,
+                    archive_path.display()
+                ))
+            })?;
+            let product =
+                dreamvm_jit_cranelift::emit_static_module_artifact(&module, &key, &bif_table)
+                    .map_err(|error| {
+                        BuildError::AotArtifact(format!(
+                            "cannot emit {} from {}: {error}",
+                            module_name,
+                            archive_path.display()
+                        ))
+                    })?;
+            let (object, manifest) = product.into_parts();
+            manifest.validate_object(&object).map_err(|error| {
+                BuildError::AotArtifact(format!(
+                    "emitter returned an inconsistent object for {}: {error}",
+                    module_name
+                ))
+            })?;
+            let manifest_bytes = manifest.canonical_bytes();
+            let artifact = manifest.artifact();
+            let basename = artifact.to_string();
+            write_exact_artifact_file(&object_dir.join(format!("{basename}.o")), &object)?;
+            write_exact_artifact_file(
+                &manifest_dir.join(format!("{basename}.manifest")),
+                &manifest_bytes,
+            )?;
+
+            let registration =
+                dreamvm_native_code::StaticArtifactRegistrationPlan::from_manifest(&manifest);
+            provenance.push(StaticArtifactProvenance {
+                application: application.name.clone(),
+                version: application.version.clone(),
+                module: module_name,
+                beam: *manifest.key().beam().as_bytes(),
+                artifact: *registration.artifact().as_bytes(),
+                object: *manifest.object().sha256().as_bytes(),
+                manifest: Sha256::digest(&manifest_bytes).into(),
+                entries: registration
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.ordinal().get(), entry.symbol().linker_name()))
+                    .collect(),
+            });
+        }
+    }
+
+    if provenance.is_empty() {
+        remove_generated_directory(&destination)?;
+        return Ok(());
+    }
+    let provenance_bytes = encode_static_artifact_provenance(&provenance)?;
+    write_exact_artifact_file(&staging.path().join("provenance.bin"), &provenance_bytes)?;
+
+    remove_generated_directory(&destination)?;
+    let staged = staging.keep();
+    std::fs::rename(&staged, &destination).map_err(|error| {
+        BuildError::AotArtifact(format!(
+            "cannot install generated artifact directory {}: {error}",
+            destination.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn is_application_beam_path(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(
+        (
+            components.next(),
+            components.next(),
+            components.next(),
+        ),
+        (
+            Some(std::path::Component::Normal(root)),
+            Some(std::path::Component::Normal(file)),
+            None,
+        ) if root == "ebin" && Path::new(file).extension().is_some_and(|extension| extension == "beam")
+    )
+}
+
+fn read_static_beam_entry(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let limit = dreamvm_code_server::MAX_ARCHIVE_ENTRY_BYTES;
+    let mut bytes = Vec::new();
+    let mut bounded = std::io::Read::take(reader, limit + 1);
+    std::io::Read::read_to_end(&mut bounded, &mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("BEAM entry exceeds the {limit}-byte archive entry limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_exact_artifact_file(path: &Path, bytes: &[u8]) -> Result<(), BuildError> {
+    match std::fs::read(path) {
+        Ok(existing) if existing == bytes => return Ok(()),
+        Ok(_) => {
+            return Err(BuildError::AotArtifact(format!(
+                "artifact identity collision at {}",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(BuildError::AotArtifact(format!(
+                "cannot inspect {}: {error}",
+                path.display()
+            )));
+        }
+    }
+    std::fs::write(path, bytes).map_err(|error| {
+        BuildError::AotArtifact(format!("cannot write {}: {error}", path.display()))
+    })
+}
+
+fn static_artifact_runtime_identity(
+    profile: ManifestRuntimeProfile,
+    archives: &MaterializedRuntimeArchives,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<dreamvm_native_code::RuntimeIdentity, BuildError> {
+    let mut runtime_archives = std::collections::BTreeMap::new();
+    if let Some(digest) = archives.otp_sha256.as_deref() {
+        runtime_archives.insert("otp".to_owned(), parse_artifact_fingerprint("OTP", digest)?);
+    }
+    if let Some(digest) = archives.elixir_sha256.as_deref() {
+        runtime_archives.insert(
+            "elixir".to_owned(),
+            parse_artifact_fingerprint("Elixir", digest)?,
+        );
+    }
+    let mut features = std::collections::BTreeSet::from([
+        "alloc-jemalloc".to_owned(),
+        "unsafe-arena".to_owned(),
+        "unsafe-jit".to_owned(),
+    ]);
+    match profile {
+        ManifestRuntimeProfile::Minimal => {}
+        ManifestRuntimeProfile::Otp => {
+            features.insert("embedded-otp".to_owned());
+        }
+        ManifestRuntimeProfile::Elixir => {
+            features.insert("embedded-otp".to_owned());
+            features.insert("embedded-elixir".to_owned());
+        }
+    }
+    Ok(dreamvm_native_code::RuntimeIdentity {
+        otp_release: env!("DREAM_SUPPORTED_OTP_RELEASE").to_owned(),
+        runtime_profile: profile.runtime_profile().as_str().to_owned(),
+        runtime_archives,
+        features,
+        capabilities: std::collections::BTreeSet::new(),
+        helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+        bif_abi: static_bif_abi_fingerprint(bif_table)?,
+    })
+}
+
+fn parse_artifact_fingerprint(
+    label: &str,
+    digest: &str,
+) -> Result<dreamvm_native_code::Fingerprint, BuildError> {
+    if digest.len() != 64 {
+        return Err(BuildError::AotArtifact(format!(
+            "{label} archive digest has {} hexadecimal characters, expected 64",
+            digest.len()
+        )));
+    }
+    let mut bytes = [0_u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let offset = index * 2;
+        *byte = u8::from_str_radix(&digest[offset..offset + 2], 16).map_err(|_| {
+            BuildError::AotArtifact(format!(
+                "{label} archive digest contains non-hexadecimal bytes"
+            ))
+        })?;
+    }
+    Ok(dreamvm_native_code::Fingerprint::new(bytes))
+}
+
+fn static_bif_abi_fingerprint(
+    table: &dreamvm_bif_erlang::BifTable,
+) -> Result<dreamvm_native_code::Fingerprint, BuildError> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"DREAM_STATIC_BIF_ABI_V1");
+    hasher.update((table.total_len() as u64).to_le_bytes());
+    for index in 0..table.total_len() {
+        let bif = dreamvm_term::BifRef::new(index as u32);
+        let entry = table.entry_view(bif).ok_or_else(|| {
+            BuildError::AotArtifact(format!("BIF table has no entry at dense index {index}"))
+        })?;
+        hasher.update((index as u64).to_le_bytes());
+        hash_artifact_string(&mut hasher, entry.module);
+        hash_artifact_string(&mut hasher, entry.function);
+        hasher.update(entry.arity.to_le_bytes());
+        hash_artifact_optional_string(&mut hasher, entry.capability);
+        hash_artifact_string(&mut hasher, entry.native_impl);
+        hash_artifact_string(&mut hasher, entry.origin);
+        hasher.update([u8::from(
+            table.lookup(entry.module, entry.function, entry.arity) == Some(bif),
+        )]);
+        hasher.update([u8::from(table.bif_may_trap(bif))]);
+        hasher.update([u8::from(table.requires_wrapper(bif))]);
+    }
+    Ok(dreamvm_native_code::Fingerprint::new(
+        hasher.finalize().into(),
+    ))
+}
+
+fn hash_artifact_string(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_artifact_optional_string(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update([1]);
+            hash_artifact_string(hasher, value);
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn encode_static_artifact_provenance(
+    records: &[StaticArtifactProvenance],
+) -> Result<Vec<u8>, BuildError> {
+    let count = u32::try_from(records.len()).map_err(|_| {
+        BuildError::AotArtifact("too many static artifact provenance records".to_owned())
+    })?;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(STATIC_ARTIFACT_PROVENANCE_MAGIC);
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for record in records {
+        encode_artifact_string(&mut bytes, &record.application)?;
+        encode_artifact_string(&mut bytes, &record.version)?;
+        encode_artifact_string(&mut bytes, &record.module)?;
+        bytes.extend_from_slice(&record.beam);
+        bytes.extend_from_slice(&record.artifact);
+        bytes.extend_from_slice(&record.object);
+        bytes.extend_from_slice(&record.manifest);
+        let entry_count = u32::try_from(record.entries.len()).map_err(|_| {
+            BuildError::AotArtifact(format!(
+                "module {:?} has too many static catalog entries",
+                record.module
+            ))
+        })?;
+        bytes.extend_from_slice(&entry_count.to_le_bytes());
+        for (ordinal, symbol) in &record.entries {
+            bytes.extend_from_slice(&ordinal.to_le_bytes());
+            encode_artifact_string(&mut bytes, symbol)?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn encode_artifact_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), BuildError> {
+    let len = u32::try_from(value.len()).map_err(|_| {
+        BuildError::AotArtifact("artifact provenance string exceeds u32 length".to_owned())
+    })?;
+    bytes.extend_from_slice(&len.to_le_bytes());
+    bytes.extend_from_slice(value.as_bytes());
+    Ok(())
 }
 
 fn remove_generated_directory(path: &Path) -> Result<(), BuildError> {
@@ -3636,6 +4046,147 @@ mod tests {
         );
         assert!(main.contains(&format!("sha256: {changed_sha:?}.to_string()")));
         assert!(main.contains("application_bundle_sha256: Some(\"bundle-sha\".to_string())"));
+    }
+
+    fn static_artifact_test_manifest(root: &Path, beam: &[u8]) -> BuildManifest {
+        std::fs::create_dir_all(root.join("ebin")).unwrap();
+        std::fs::write(
+            root.join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [arith]}]}.",
+        )
+        .unwrap();
+        std::fs::write(root.join("ebin/arith.beam"), beam).unwrap();
+        BuildManifest {
+            runtime: RuntimeSection {
+                profile: ManifestRuntimeProfile::Minimal,
+            },
+            applications: vec![ApplicationSection {
+                name: "probe".to_owned(),
+                version: "1.0.0".to_owned(),
+                path: root.to_path_buf(),
+            }],
+            beam_projects: Vec::new(),
+            native: NativeSection::default(),
+        }
+    }
+
+    fn static_artifact_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn collect(
+            root: &Path,
+            directory: &Path,
+            files: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                if entry.path().is_dir() {
+                    collect(root, &entry.path(), files);
+                } else {
+                    let relative = entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    files.insert(relative, std::fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+
+        let mut files = std::collections::BTreeMap::new();
+        collect(root, root, &mut files);
+        files
+    }
+
+    #[test]
+    fn generated_project_materializes_exact_static_artifacts_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let application_root = dir.path().join("probe");
+        let generated = dir.path().join("generated");
+        let manifest = static_artifact_test_manifest(
+            &application_root,
+            dreamvm_test_fixtures::fixture_bytes("arith"),
+        );
+        let bundle = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+
+        materialize_static_application_artifacts(
+            &generated,
+            &bundle.applications,
+            ManifestRuntimeProfile::Minimal,
+            &MaterializedRuntimeArchives::default(),
+            STATIC_ARTIFACT_TARGET,
+        )
+        .unwrap();
+        let artifact_root = generated.join(".dreamvm/aot");
+        let first = static_artifact_files(&artifact_root);
+        assert_eq!(
+            first
+                .keys()
+                .filter(|path| path.starts_with("objects/"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            first
+                .keys()
+                .filter(|path| path.starts_with("manifests/"))
+                .count(),
+            1
+        );
+        let manifest_bytes = first
+            .iter()
+            .find_map(|(path, bytes)| path.starts_with("manifests/").then_some(bytes))
+            .unwrap();
+        let artifact_manifest = dreamvm_native_code::ArtifactManifest::decode(
+            manifest_bytes,
+            dreamvm_native_code::ArtifactManifestDecodeLimits::default(),
+        )
+        .unwrap();
+        let object = first
+            .get(&format!("objects/{}.o", artifact_manifest.artifact()))
+            .unwrap();
+        artifact_manifest.validate_object(object).unwrap();
+        let registration =
+            dreamvm_native_code::StaticArtifactRegistrationPlan::from_manifest(&artifact_manifest);
+        let provenance = first.get("provenance.bin").unwrap();
+        assert!(provenance.starts_with(STATIC_ARTIFACT_PROVENANCE_MAGIC));
+        for entry in registration.entries() {
+            assert!(
+                provenance
+                    .windows(entry.symbol().linker_name().len())
+                    .any(|window| window == entry.symbol().linker_name().as_bytes())
+            );
+        }
+
+        materialize_static_application_artifacts(
+            &generated,
+            &bundle.applications,
+            ManifestRuntimeProfile::Minimal,
+            &MaterializedRuntimeArchives::default(),
+            STATIC_ARTIFACT_TARGET,
+        )
+        .unwrap();
+        assert_eq!(first, static_artifact_files(&artifact_root));
+
+        std::fs::write(application_root.join("ebin/arith.beam"), b"FOR1broken").unwrap();
+        let broken_bundle =
+            materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        let error = materialize_static_application_artifacts(
+            &generated,
+            &broken_bundle.applications,
+            ManifestRuntimeProfile::Minimal,
+            &MaterializedRuntimeArchives::default(),
+            STATIC_ARTIFACT_TARGET,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, BuildError::AotArtifact(_)),
+            "invalid BEAM must fail at the AOT boundary: {error}"
+        );
+        assert_eq!(
+            first,
+            static_artifact_files(&artifact_root),
+            "a failed staging pass must preserve the last complete artifact set"
+        );
     }
 
     #[test]

@@ -78,6 +78,10 @@ fn main() {
     println!("cargo:rerun-if-changed=../../licenses/elixir");
     println!("cargo:rerun-if-env-changed=PATH");
 
+    let otp_release = pinned_tool_version("erlang")
+        .expect("dreamvm-cli: mise.toml must pin the supported Erlang release");
+    println!("cargo:rustc-env=DREAM_SUPPORTED_OTP_RELEASE={otp_release}");
+
     embed_otp();
     embed_elixir();
     embed_source();

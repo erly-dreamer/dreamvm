@@ -2,7 +2,9 @@
 
 use core::fmt;
 
-use crate::{AbiVersion, HelperOrdinal, HelperSignatureId};
+use sha2::{Digest, Sha256};
+
+use crate::{AbiVersion, Fingerprint, HelperOrdinal, HelperSignatureId};
 
 /// Current append-only runtime-helper catalog version.
 pub const HELPER_CATALOG_VERSION: AbiVersion = AbiVersion::new(1, 0);
@@ -13,6 +15,25 @@ pub const HELPER_CATALOG_VERSION: AbiVersion = AbiVersion::new(1, 0);
 /// u64`, where every argument occupies one native 64-bit word. The first two
 /// words are the opaque native frame and code-context pointers.
 pub const FRAME_CODE_3_U64_TO_U64: HelperSignatureId = HelperSignatureId::new(1);
+
+/// Fingerprint the exact helper catalog consumed by generated native code.
+///
+/// The encoding is deliberately private but canonical: a fixed domain tag,
+/// catalog version, entry count, then each dense ordinal and complete
+/// signature identifier in catalog order. Function addresses and Rust symbol
+/// names never participate.
+pub fn helper_abi_fingerprint() -> Fingerprint {
+    let mut hasher = Sha256::new();
+    hasher.update(b"DREAM_NATIVE_HELPER_ABI_V1");
+    hasher.update(HELPER_CATALOG_VERSION.major().to_le_bytes());
+    hasher.update(HELPER_CATALOG_VERSION.minor().to_le_bytes());
+    hasher.update((NativeHelper::COUNT as u32).to_le_bytes());
+    for helper in NativeHelper::ALL {
+        hasher.update(helper.ordinal().get().to_le_bytes());
+        hasher.update(helper.signature().get().to_le_bytes());
+    }
+    Fingerprint::new(hasher.finalize().into())
+}
 
 /// Stable semantic operation selected by a generated helper call.
 ///
@@ -463,6 +484,26 @@ impl std::error::Error for HelperTableError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_abi_fingerprint_is_stable_and_catalog_complete() {
+        assert_eq!(helper_abi_fingerprint(), helper_abi_fingerprint());
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"DREAM_NATIVE_HELPER_ABI_V1");
+        hasher.update(HELPER_CATALOG_VERSION.major().to_le_bytes());
+        hasher.update(HELPER_CATALOG_VERSION.minor().to_le_bytes());
+        hasher.update((NativeHelper::ALL.len() as u32).to_le_bytes());
+        for (expected, helper) in NativeHelper::ALL.into_iter().enumerate() {
+            assert_eq!(helper.ordinal().get() as usize, expected);
+            hasher.update(helper.ordinal().get().to_le_bytes());
+            hasher.update(helper.signature().get().to_le_bytes());
+        }
+        assert_eq!(
+            helper_abi_fingerprint(),
+            Fingerprint::new(hasher.finalize().into())
+        );
+    }
 
     fn valid_table() -> Vec<RuntimeHelperBinding> {
         NativeHelper::ALL
