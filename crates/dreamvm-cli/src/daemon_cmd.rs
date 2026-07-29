@@ -7595,10 +7595,15 @@ fn terminal_s_flag_to_mfa(
             };
             EtfTerm::List {
                 elements: value
-                    .as_bytes()
-                    .iter()
-                    .copied()
-                    .map(EtfTerm::SmallInteger)
+                    .chars()
+                    .map(|codepoint| {
+                        let codepoint = codepoint as u32;
+                        if codepoint <= u8::MAX as u32 {
+                            EtfTerm::SmallInteger(codepoint as u8)
+                        } else {
+                            EtfTerm::Integer(codepoint as i32)
+                        }
+                    })
                     .collect(),
                 tail: Box::new(EtfTerm::Nil),
             }
@@ -15893,6 +15898,24 @@ mod tests {
             args,
             vec![erly_etf::Term::List {
                 elements: vec![],
+                tail: Box::new(erly_etf::Term::Nil),
+            }]
+        );
+    }
+
+    #[test]
+    fn terminal_s_mfa_preserves_unicode_codepoints() {
+        let (_, _, args) = terminal_s_flag_to_mfa(&flags(&["runner", "main", "€!"]));
+        assert_eq!(
+            args,
+            vec![erly_etf::Term::List {
+                elements: vec![erly_etf::Term::List {
+                    elements: vec![
+                        erly_etf::Term::Integer(0x20ac),
+                        erly_etf::Term::SmallInteger(b'!'),
+                    ],
+                    tail: Box::new(erly_etf::Term::Nil),
+                }],
                 tail: Box::new(erly_etf::Term::Nil),
             }]
         );
