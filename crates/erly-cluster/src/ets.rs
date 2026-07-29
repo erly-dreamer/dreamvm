@@ -621,21 +621,21 @@ pub fn first_keys(
     Ok((id, msg, parser))
 }
 
-fn parse_first_keys(t: Term) -> Result<Vec<Term>, ReplyParseError> {
+fn parse_first_keys(mut t: Term) -> Result<Vec<Term>, ReplyParseError> {
     if let Some(err) = crate::parsers::badrpc_error(&t, "erly_companion:ets_first_keys/2") {
         return Err(err);
     }
     // Expected reply: `{ok, Keys}` where Keys is a proper list (or nil).
-    match t {
-        Term::Tuple(ref elems) if elems.len() == 2 => {
-            let tag = &elems[0];
-            let payload = &elems[1];
-            match tag {
+    match &mut t {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let mut elems = std::mem::take(elems).into_iter();
+            let tag = elems.next().expect("tuple arity checked");
+            let mut payload = elems.next().expect("tuple arity checked");
+            match &tag {
                 Term::Atom(a) if a.as_str() == "ok" => {
-                    // Collect keys from the list term.
-                    let keys = match payload {
+                    let keys = match &mut payload {
                         Term::Nil => vec![],
-                        Term::List { elements, .. } => elements.clone(),
+                        Term::List { elements, .. } => std::mem::take(elements),
                         other => {
                             return Err(ReplyParseError::UnexpectedShape {
                                 context: "erly_companion:ets_first_keys keys list",
@@ -651,7 +651,7 @@ fn parse_first_keys(t: Term) -> Result<Vec<Term>, ReplyParseError> {
                     // remote failure from a malformed wire shape.
                     Err(ReplyParseError::RemoteError {
                         context: "erly_companion:ets_first_keys",
-                        reason: describe_term(payload),
+                        reason: describe_term(&payload),
                     })
                 }
                 other => Err(ReplyParseError::UnexpectedShape {
@@ -662,7 +662,7 @@ fn parse_first_keys(t: Term) -> Result<Vec<Term>, ReplyParseError> {
         }
         other => Err(ReplyParseError::UnexpectedShape {
             context: "erly_companion:ets_first_keys reply",
-            got: describe_term(&other),
+            got: describe_term(other),
         }),
     }
 }
