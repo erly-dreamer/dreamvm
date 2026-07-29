@@ -383,6 +383,9 @@ surface as typed `EtsSnapshotError` without panicking.
   dominates. Memory is O(objects). Object and MD5-range
   vectors reserve from the declared header size, bounded by
   the maximum framed terms the input bytes can contain.
+  Snapshot encoding frames items incrementally and reuses one
+  ETF payload buffer across the header, objects, and trailer;
+  it does not retain a payload vector per object.
 - "Don't be embarrassing": a 100MB snapshot with 1M
   objects parses in well under 30 seconds on a modern
   host. Cold path; benchmarks deferred per the

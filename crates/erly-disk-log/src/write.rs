@@ -74,6 +74,41 @@ fn append_item_frame(out: &mut Vec<u8>, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+/// Incremental encoder for a cleanly closed internal-format halt log.
+///
+/// Callers that produce item payloads one at a time can append each payload
+/// directly instead of retaining every encoded item until the log is framed.
+#[derive(Debug)]
+pub struct HaltLogEncoder {
+    out: Vec<u8>,
+}
+
+impl HaltLogEncoder {
+    /// Start a halt log with its cleanly closed file header.
+    pub fn new() -> Self {
+        let mut out = Vec::new();
+        out.extend_from_slice(&LOGMAGIC);
+        out.extend_from_slice(&CLOSED);
+        Self { out }
+    }
+
+    /// Append one already-encoded item payload.
+    pub fn append_item(&mut self, payload: &[u8]) {
+        append_item_frame(&mut self.out, payload);
+    }
+
+    /// Finish the log and return its encoded bytes.
+    pub fn finish(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+impl Default for HaltLogEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Encode a cleanly-closed internal-format halt-log from already-encoded
 /// item payloads (sans-io).
 ///
@@ -89,13 +124,11 @@ where
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
 {
-    let mut out = Vec::new();
-    out.extend_from_slice(&LOGMAGIC);
-    out.extend_from_slice(&CLOSED);
+    let mut encoder = HaltLogEncoder::new();
     for item in items {
-        append_item_frame(&mut out, item.as_ref());
+        encoder.append_item(item.as_ref());
     }
-    out
+    encoder.finish()
 }
 
 /// Encode a halt-log and write it to `path` as a single whole-file

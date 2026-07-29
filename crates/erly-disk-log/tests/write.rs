@@ -11,7 +11,7 @@
 //!    byte-for-byte identical to the original fixture. This pins the writer's
 //!    framing to real OTP-produced bytes, not to our own reader's model.
 
-use erly_disk_log::{SegmentStatus, encode_halt_log, parse_segment};
+use erly_disk_log::{HaltLogEncoder, SegmentStatus, encode_halt_log, parse_segment};
 
 /// The smallest valid ETF payload of an exact byte length: `<<131,109,
 /// Len:32, [Len bytes]>>` (version + BINARY_EXT). Mirrors the helper in
@@ -49,6 +49,22 @@ fn empty_log_is_header_only() {
     let seg = parse_segment(&bytes).expect("empty log parses");
     assert_eq!(seg.header().status, SegmentStatus::Closed);
     assert_eq!(seg.entries().count(), 0);
+}
+
+#[test]
+fn incremental_encoder_matches_batch_encoder() {
+    let payloads = [
+        erly_etf::encode_with_prefix(&erly_etf::Term::SmallInteger(42)),
+        etf_binary_payload(65_528),
+    ];
+    let expected = encode_halt_log(&payloads);
+
+    let mut encoder = HaltLogEncoder::new();
+    for payload in &payloads {
+        encoder.append_item(payload);
+    }
+
+    assert_eq!(encoder.finish(), expected);
 }
 
 #[test]

@@ -111,4 +111,4 @@ pub use index::{DiskLogIndex, parse_index};
 pub use probe::probe;
 pub use segment::{DiskLogSegment, SegmentHeader, SegmentStatus, parse_segment};
 pub use size::{DiskLogSize, parse_size};
-pub use write::{encode_halt_log, write_halt_log};
+pub use write::{HaltLogEncoder, encode_halt_log, write_halt_log};

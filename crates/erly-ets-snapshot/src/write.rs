@@ -49,7 +49,8 @@
 use std::io;
 use std::path::Path;
 
-use erly_etf::{Term, encode_with_prefix};
+use erly_disk_log::HaltLogEncoder;
+use erly_etf::{Term, encode_term};
 use erly_symbols::Atom;
 use md5::{Digest as _, Md5};
 
@@ -160,21 +161,19 @@ pub fn encode_snapshot<I>(header: &EtsHeader, objects: I) -> Vec<u8>
 where
     I: IntoIterator<Item = Term>,
 {
-    // Encode every item's payload once. The header feeds the md5; so does
-    // each object. The trailer never does.
-    let header_payload = encode_with_prefix(&header_term(header));
+    let mut log = HaltLogEncoder::new();
+    let mut payload = Vec::new();
 
     let mut hasher = Md5::new();
-    hasher.update(&header_payload);
-
-    let mut payloads: Vec<Vec<u8>> = Vec::new();
-    payloads.push(header_payload);
+    encode_payload(&header_term(header), &mut payload);
+    hasher.update(&payload);
+    log.append_item(&payload);
 
     let mut object_count: u64 = 0;
     for obj in objects {
-        let payload = encode_with_prefix(&obj);
+        encode_payload(&obj, &mut payload);
         hasher.update(&payload);
-        payloads.push(payload);
+        log.append_item(&payload);
         object_count += 1;
     }
 
@@ -183,10 +182,18 @@ where
     if !header.extended_info.is_empty() {
         let digest: [u8; 16] = hasher.finalize().into();
         let trailer = trailer_term(header, object_count, digest);
-        payloads.push(encode_with_prefix(&trailer));
+        encode_payload(&trailer, &mut payload);
+        log.append_item(&payload);
     }
 
-    erly_disk_log::encode_halt_log(payloads)
+    log.finish()
+}
+
+/// Encode one standalone ETF payload into reusable storage.
+fn encode_payload(term: &Term, out: &mut Vec<u8>) {
+    out.clear();
+    out.push(131);
+    encode_term(term, out);
 }
 
 /// Encode a snapshot and write it to `path` as a single whole-file

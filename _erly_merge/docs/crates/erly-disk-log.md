@@ -98,6 +98,15 @@ pub fn probe(bytes: &[u8]) -> bool;
 pub fn parse_segment(bytes: &[u8])
     -> Result<DiskLogSegment<'_>, DiskLogError>;
 
+/// Incrementally frame already-encoded item payloads into one halt log.
+pub struct HaltLogEncoder { ... }
+
+impl HaltLogEncoder {
+    pub fn new() -> Self;
+    pub fn append_item(&mut self, payload: &[u8]);
+    pub fn finish(self) -> Vec<u8>;
+}
+
 /// A parsed disk_log segment. Header is eagerly parsed; entries
 /// are iterated lazily on demand.
 #[derive(Debug, Clone)]
