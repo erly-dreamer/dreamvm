@@ -361,7 +361,10 @@ fn chunk_functions(raw: Vec<RawInstruction>) -> Result<Vec<FunctionChunk>, Disas
     // contiguous and ascending (function i is starts[i]..starts[i+1],
     // covering 0..total), so a single forward cursor assigns each
     // instruction in one pass rather than rescanning the bounds.
-    let mut bodies: Vec<Vec<RawInstruction>> = bounds.iter().map(|_| Vec::new()).collect();
+    let mut bodies: Vec<Vec<RawInstruction>> = bounds
+        .iter()
+        .map(|&(start, end)| Vec::with_capacity(end - start))
+        .collect();
     let mut which = 0usize;
     for (idx, instr) in instrs.into_iter().enumerate() {
         while idx >= bounds[which].1 {
