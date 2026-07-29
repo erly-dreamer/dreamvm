@@ -372,7 +372,9 @@ surface as `SpecError`, not panics.
   printing a single `Spec` is microseconds; printing a full
   `SpecDb` is a hundred microseconds at the upper end. Printer
   entry points borrow clauses, type bodies, and parameters from
-  the index while leaving unused annotations in place.
+  the index while leaving unused annotations in place. Exported
+  type and optional-callback arities format directly into the
+  output buffer without temporary strings.
 - Benchmarks: not earned. The crate is not in any hot loop;
   callers build a `SpecDb` once per module per analysis pass.
   If a future incremental analyzer surfaces a performance concern,

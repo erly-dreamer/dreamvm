@@ -12,6 +12,8 @@
 //! those entry points so atom quoting, type expressions, and function
 //! types remain implemented once.
 
+use std::fmt::Write as _;
+
 use erly_erl_ast::{
     FunctionType, TypeExpr, TypeKind, print_callback_attribute,
     print_function_type as print_ast_function_type, print_spec_attribute, print_type_attribute,
@@ -49,7 +51,7 @@ pub fn print_spec_db(db: &SpecDb) -> String {
             }
             push_atom(&mut out, t.name());
             out.push('/');
-            out.push_str(&t.arity().to_string());
+            write!(out, "{}", t.arity()).expect("writing to String cannot fail");
         }
         out.push_str("]).\n");
     }
@@ -70,7 +72,7 @@ pub fn print_spec_db(db: &SpecDb) -> String {
             }
             push_atom(&mut out, fref.name());
             out.push('/');
-            out.push_str(&fref.arity().to_string());
+            write!(out, "{}", fref.arity()).expect("writing to String cannot fail");
         }
         out.push_str("]).\n");
     }
