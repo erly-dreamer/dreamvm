@@ -323,16 +323,13 @@ fn dispatch_form(
             }
         }
         "import" => {
-            let mut expanded = try_extract_import(form, source);
-            import_calls.append(&mut expanded);
+            extract_import(form, source, import_calls);
         }
         "alias" => {
-            let mut expanded = try_extract_alias(form, source);
-            alias_calls.append(&mut expanded);
+            extract_alias(form, source, alias_calls);
         }
         "require" => {
-            let mut expanded = try_extract_require(form, source);
-            require_calls.append(&mut expanded);
+            extract_require(form, source, require_calls);
         }
         _ => {}
     }
@@ -472,12 +469,12 @@ fn try_extract_use(call: tree_sitter::Node<'_>, source: &str) -> Option<UseCall>
 /// 1. `import Foo.Bar`: single entry
 /// 2. `import Foo.{Bar, Baz}`: multi-entry, one ImportCall per expanded path
 /// 3. `import :lists`: Erlang atom module, single entry
-fn try_extract_import(call: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCall> {
+fn extract_import(call: tree_sitter::Node<'_>, source: &str, import_calls: &mut Vec<ImportCall>) {
     let Some(arguments) = call_arguments(call) else {
-        return Vec::new();
+        return;
     };
     let Some(first_arg) = arguments.named_child(0) else {
-        return Vec::new();
+        return;
     };
 
     let call_span = byte_range(call);
@@ -488,18 +485,18 @@ fn try_extract_import(call: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCa
             // `import Foo.{Bar, Baz}` -- elixir_expand.erl:62-69 routes
             // alias/require/import all through expand_multi_alias_call for
             // this form; mirror the alias brace-expansion handling.
-            expand_multi_import(first_arg, source)
+            expand_multi_import(first_arg, source, import_calls);
         }
         _ => {
             // Simple or atom form: `import Foo.Bar` / `import :lists`.
             let Some(module) = extract_module_name(first_arg, source) else {
-                return Vec::new();
+                return;
             };
-            vec![ImportCall {
+            import_calls.push(ImportCall {
                 module,
                 span: call_span,
                 line: call_line,
-            }]
+            });
         }
     }
 }
@@ -512,12 +509,12 @@ fn try_extract_import(call: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCa
 /// 3. `alias Foo, as: F`: single entry with `as_alias`
 /// 4. `alias :math` / `alias :"my-module"`: Erlang-style single-segment
 ///    atom name (unquoted `atom` or quoted `quoted_atom` node)
-fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall> {
+fn extract_alias(call: tree_sitter::Node<'_>, source: &str, alias_calls: &mut Vec<AliasCall>) {
     let Some(arguments) = call_arguments(call) else {
-        return Vec::new();
+        return;
     };
     let Some(first_arg) = arguments.named_child(0) else {
-        return Vec::new();
+        return;
     };
 
     let call_span = byte_range(call);
@@ -534,16 +531,16 @@ fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
             // Check for `as:` keyword in the remaining arguments.
             let as_alias = extract_as_alias(arguments, source);
 
-            vec![AliasCall {
+            alias_calls.push(AliasCall {
                 module,
                 as_alias,
                 span: call_span,
                 line: call_line,
-            }]
+            });
         }
         "dot" => {
             // `alias Foo.{Bar, Baz}` -> dot(alias="Foo", ".", tuple(alias="Bar", alias="Baz"))
-            expand_multi_alias(first_arg, source)
+            expand_multi_alias(first_arg, source, alias_calls);
         }
         "atom" | "quoted_atom" => {
             // `alias :math` / `alias :"my-module"` -- Erlang module referenced
@@ -551,19 +548,18 @@ fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
             // consistent (quoted and unquoted) atom parsing. `as:` is valid
             // for any Ref including atoms (elixir_expand:alias), so capture it.
             let Some(module) = extract_module_name(first_arg, source) else {
-                return Vec::new();
+                return;
             };
             let as_alias = extract_as_alias(arguments, source);
-            vec![AliasCall {
+            alias_calls.push(AliasCall {
                 module,
                 as_alias,
                 span: call_span,
                 line: call_line,
-            }]
+            });
         }
         _ => {
             // Non-literal argument (e.g. `alias var.Mod`); silently skip.
-            Vec::new()
         }
     }
 }
@@ -606,12 +602,12 @@ fn extract_as_alias(arguments: tree_sitter::Node<'_>, source: &str) -> Option<Mo
 ///
 /// The `dot` node has: `alias="Foo"`, `.`, `tuple(alias="Bar", alias="Baz")`.
 /// Each `alias` child of the tuple produces one entry with path `Foo.X`.
-fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall> {
+fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str, alias_calls: &mut Vec<AliasCall>) {
     // First named child of dot is the prefix alias node.
     let prefix_node = dot.named_child(0);
     let prefix_text = match prefix_node {
         Some(n) if n.kind() == "alias" => &source[n.start_byte()..n.end_byte()],
-        _ => return Vec::new(),
+        _ => return,
     };
     let prefix_parts: Vec<String> = prefix_text.split('.').map(|s| s.to_owned()).collect();
 
@@ -621,10 +617,10 @@ fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
         .named_children(&mut cursor)
         .find(|n| n.kind() == "tuple");
     let Some(tuple) = tuple else {
-        return Vec::new();
+        return;
     };
 
-    let mut result = Vec::new();
+    alias_calls.reserve(tuple.named_child_count());
     let mut tuple_cursor = tuple.walk();
     for alias_node in tuple.named_children(&mut tuple_cursor) {
         if alias_node.kind() != "alias" {
@@ -634,7 +630,7 @@ fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
         let parts = expanded_module_parts(&prefix_parts, suffix_text);
         // Span for each entry: the identifier within the tuple.
         let entry_span = byte_range(alias_node);
-        result.push(AliasCall {
+        alias_calls.push(AliasCall {
             module: ModuleName { parts },
             as_alias: None,
             span: entry_span,
@@ -642,20 +638,22 @@ fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
         });
     }
 
-    // Empty or non-literal brace group yields no entries; callers see an
-    // empty Vec rather than a fabricated whole-call record.
-    result
+    // Empty or non-literal brace groups append no fabricated call records.
 }
 
 /// Expand `import Foo.{Bar, Baz}` into multiple `ImportCall` entries.
 ///
 /// Mirror of `expand_multi_alias` for the import form. The dot shape is
 /// identical: `dot(alias="Foo", ".", tuple(alias="Bar", alias="Baz"))`.
-fn expand_multi_import(dot: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCall> {
+fn expand_multi_import(
+    dot: tree_sitter::Node<'_>,
+    source: &str,
+    import_calls: &mut Vec<ImportCall>,
+) {
     let prefix_node = dot.named_child(0);
     let prefix_text = match prefix_node {
         Some(n) if n.kind() == "alias" => &source[n.start_byte()..n.end_byte()],
-        _ => return Vec::new(),
+        _ => return,
     };
     let prefix_parts: Vec<String> = prefix_text.split('.').map(|s| s.to_owned()).collect();
 
@@ -664,10 +662,10 @@ fn expand_multi_import(dot: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCa
         .named_children(&mut cursor)
         .find(|n| n.kind() == "tuple");
     let Some(tuple) = tuple else {
-        return Vec::new();
+        return;
     };
 
-    let mut result = Vec::new();
+    import_calls.reserve(tuple.named_child_count());
     let mut tuple_cursor = tuple.walk();
     for alias_node in tuple.named_children(&mut tuple_cursor) {
         if alias_node.kind() != "alias" {
@@ -675,23 +673,26 @@ fn expand_multi_import(dot: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCa
         }
         let suffix_text = &source[alias_node.start_byte()..alias_node.end_byte()];
         let parts = expanded_module_parts(&prefix_parts, suffix_text);
-        result.push(ImportCall {
+        import_calls.push(ImportCall {
             module: ModuleName { parts },
             span: byte_range(alias_node),
             line: alias_node.start_position().row as u32 + 1,
         });
     }
-    result
 }
 
 /// Expand `require Foo.{Bar, Baz}` into multiple `RequireCall` entries.
 ///
 /// Mirror of `expand_multi_alias` for the require form.
-fn expand_multi_require(dot: tree_sitter::Node<'_>, source: &str) -> Vec<RequireCall> {
+fn expand_multi_require(
+    dot: tree_sitter::Node<'_>,
+    source: &str,
+    require_calls: &mut Vec<RequireCall>,
+) {
     let prefix_node = dot.named_child(0);
     let prefix_text = match prefix_node {
         Some(n) if n.kind() == "alias" => &source[n.start_byte()..n.end_byte()],
-        _ => return Vec::new(),
+        _ => return,
     };
     let prefix_parts: Vec<String> = prefix_text.split('.').map(|s| s.to_owned()).collect();
 
@@ -700,10 +701,10 @@ fn expand_multi_require(dot: tree_sitter::Node<'_>, source: &str) -> Vec<Require
         .named_children(&mut cursor)
         .find(|n| n.kind() == "tuple");
     let Some(tuple) = tuple else {
-        return Vec::new();
+        return;
     };
 
-    let mut result = Vec::new();
+    require_calls.reserve(tuple.named_child_count());
     let mut tuple_cursor = tuple.walk();
     for alias_node in tuple.named_children(&mut tuple_cursor) {
         if alias_node.kind() != "alias" {
@@ -711,14 +712,13 @@ fn expand_multi_require(dot: tree_sitter::Node<'_>, source: &str) -> Vec<Require
         }
         let suffix_text = &source[alias_node.start_byte()..alias_node.end_byte()];
         let parts = expanded_module_parts(&prefix_parts, suffix_text);
-        result.push(RequireCall {
+        require_calls.push(RequireCall {
             module: ModuleName { parts },
             as_alias: None,
             span: byte_range(alias_node),
             line: alias_node.start_position().row as u32 + 1,
         });
     }
-    result
 }
 
 fn expanded_module_parts(prefix_parts: &[String], suffix_text: &str) -> Vec<String> {
@@ -738,12 +738,16 @@ fn expanded_module_parts(prefix_parts: &[String], suffix_text: &str) -> Vec<Stri
 /// 4. `require :calendar`: Erlang atom module, single entry
 ///
 /// `require` accepts the same `as:` option as `alias`.
-fn try_extract_require(call: tree_sitter::Node<'_>, source: &str) -> Vec<RequireCall> {
+fn extract_require(
+    call: tree_sitter::Node<'_>,
+    source: &str,
+    require_calls: &mut Vec<RequireCall>,
+) {
     let Some(arguments) = call_arguments(call) else {
-        return Vec::new();
+        return;
     };
     let Some(first_arg) = arguments.named_child(0) else {
-        return Vec::new();
+        return;
     };
 
     let call_span = byte_range(call);
@@ -757,35 +761,35 @@ fn try_extract_require(call: tree_sitter::Node<'_>, source: &str) -> Vec<Require
                 parts: module_text.split('.').map(|s| s.to_owned()).collect(),
             };
             let as_alias = extract_as_alias(arguments, source);
-            vec![RequireCall {
+            require_calls.push(RequireCall {
                 module,
                 as_alias,
                 span: call_span,
                 line: call_line,
-            }]
+            });
         }
         "dot" => {
             // `require Foo.{Bar, Baz}` -- elixir_expand.erl:62-69 routes
             // alias/require/import all through expand_multi_alias_call for
             // this form; mirror the alias brace-expansion handling.
-            expand_multi_require(first_arg, source)
+            expand_multi_require(first_arg, source, require_calls);
         }
         "atom" | "quoted_atom" => {
             // `require :calendar` / `require :"my-module"` -- Erlang atom module.
             // `require` accepts the same `as:` option as `alias` (it routes
             // through `alias()` in elixir_expand), so capture the rename.
             let Some(module) = extract_module_name(first_arg, source) else {
-                return Vec::new();
+                return;
             };
             let as_alias = extract_as_alias(arguments, source);
-            vec![RequireCall {
+            require_calls.push(RequireCall {
                 module,
                 as_alias,
                 span: call_span,
                 line: call_line,
-            }]
+            });
         }
-        _ => Vec::new(),
+        _ => {}
     }
 }
 

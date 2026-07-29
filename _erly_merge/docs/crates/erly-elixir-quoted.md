@@ -382,7 +382,9 @@ recovers from syntax errors; the scanner trusts that recovery.
   a bare tree-sitter tree without Rowan nodes, diagnostics, or
   kind-string allocation. Brace-expanded module paths reserve
   their complete prefix and suffix capacity before cloning the
-  owned path segments required by each result.
+  owned path segments required by each result. Import, alias,
+  and require extraction append directly to their module
+  collectors without allocating temporary per-form vectors.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per second.
 
