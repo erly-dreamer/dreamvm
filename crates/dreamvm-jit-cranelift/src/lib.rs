@@ -55,6 +55,8 @@
 //! - [`JitCache`] maps exact module generations to compiled or
 //!   interpreter-only outcomes.
 //! - [`DispatchTable`] resolves cross-module calls through versioned slots.
+//! - [`emit_static_module_artifact`] produces the exact object and manifest
+//!   pair consumed by generated-project assembly.
 //!
 //! ## Related crates
 //!
@@ -86,6 +88,7 @@ mod shims;
 
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
+    StaticArtifactEmissionError, StaticModuleArtifact, emit_static_module_artifact,
     ext_caller_lowerings, jit_cache_insertions, lattice_activations, recursive_scc_lowerings,
     run_or_interpret, static_bif_callext_lowerings,
 };

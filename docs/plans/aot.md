@@ -110,7 +110,13 @@ DREAM can link, materialize, bind, or execute an AOT object.
   fail closed at their exact material ordinal.
 - [ ] Make generated `dreamvm build` projects compile or copy exact objects,
   link them statically, retain descriptors under dead stripping, and expose
-  artifact provenance without runtime-loaded sidecars.
+  artifact provenance without runtime-loaded sidecars. The production
+  `dreamvm-jit-cranelift` emission seam now returns one exact module's object
+  and manifest from a caller-supplied persistent key, with private planner and
+  backend details hidden behind an opaque fail-closed error. The current
+  generated-project pipeline does not call that seam, materialize its output,
+  link it, retain descriptors, or expose AOT provenance yet, so this item
+  remains open.
 - [ ] Register the retained catalog without publishing stale artifacts and bind
   only the exact committed current module generation through existing dispatch
   slots.

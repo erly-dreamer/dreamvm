@@ -2072,9 +2072,65 @@ impl ArtifactModuleBindingArena {
 /// an independent proof of the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-struct ArtifactModuleProduct {
+pub struct StaticModuleArtifact {
     object: Vec<u8>,
     manifest: ArtifactManifest,
+}
+
+impl StaticModuleArtifact {
+    /// Exact relocatable object bytes validated by [`Self::manifest`].
+    pub fn object(&self) -> &[u8] {
+        &self.object
+    }
+
+    /// Complete manifest derived from the same plan and final ELF inspection.
+    pub const fn manifest(&self) -> &ArtifactManifest {
+        &self.manifest
+    }
+
+    /// Consume the product without separating either half during emission.
+    pub fn into_parts(self) -> (Vec<u8>, ArtifactManifest) {
+        (self.object, self.manifest)
+    }
+}
+
+/// Opaque failure from exact static module emission.
+///
+/// The display text preserves the precise planning, consumer, lowering,
+/// object, or manifest rejection. Internal plan and backend types remain
+/// private so generated-project assembly depends only on this narrow
+/// production boundary.
+#[derive(Debug)]
+pub struct StaticArtifactEmissionError {
+    inner: StaticArtifactEmissionErrorInner,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum StaticArtifactEmissionErrorInner {
+    #[error("artifact planning failed: {0}")]
+    Plan(#[from] ArtifactPlanError),
+    #[error("artifact consumer projection failed: {0}")]
+    Consumer(#[from] ArtifactConsumerError),
+    #[error("artifact object emission failed: {0}")]
+    Object(#[from] ArtifactObjectError),
+}
+
+impl std::fmt::Display for StaticArtifactEmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(formatter)
+    }
+}
+
+impl std::error::Error for StaticArtifactEmissionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.inner)
+    }
+}
+
+impl From<StaticArtifactEmissionErrorInner> for StaticArtifactEmissionError {
+    fn from(inner: StaticArtifactEmissionErrorInner) -> Self {
+        Self { inner }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3165,7 +3221,7 @@ fn emit_artifact_module_product(
     plan: &ArtifactConsumerPlan,
     module: &DreamModule,
     bif_table: &BifTable,
-) -> Result<ArtifactModuleProduct, ArtifactObjectError> {
+) -> Result<StaticModuleArtifact, ArtifactObjectError> {
     #[cfg(not(test))]
     let ArtifactPlanKey::Persistent(key) = &plan.artifact_key;
     #[cfg(test)]
@@ -3186,7 +3242,7 @@ fn emit_artifact_module_product_with_key(
     module: &DreamModule,
     bif_table: &BifTable,
     key: &PersistentArtifactKey,
-) -> Result<ArtifactModuleProduct, ArtifactObjectError> {
+) -> Result<StaticModuleArtifact, ArtifactObjectError> {
     if plan.artifact_key.digest() != key.digest() {
         return Err(ArtifactObjectError::ArtifactIdentityMismatch);
     }
@@ -3244,7 +3300,38 @@ fn emit_artifact_module_product_with_key(
     let inspected = inspect_artifact_module_object(&object, plan, &serialized_materials)?;
     let manifest = artifact_manifest_from_inspection(key, &object, plan, &inspected)?;
     debug_assert_eq!(manifest.artifact(), artifact);
-    Ok(ArtifactModuleProduct { object, manifest })
+    Ok(StaticModuleArtifact { object, manifest })
+}
+
+/// Emit one exact module's deterministic relocatable object and manifest.
+///
+/// This is the production seam used by static application assembly. The
+/// caller owns construction of the complete [`PersistentArtifactKey`]; the
+/// emitter verifies that key against the lowered module's raw BEAM identity,
+/// plans the complete admitted definition graph, rejects incompatible imports,
+/// and derives both returned halves from final ELF inspection.
+///
+/// The product is not executable by itself. Static linking, descriptor
+/// retention, runtime materialization, registration, and generation binding
+/// remain separate assembly steps.
+///
+/// # Errors
+///
+/// Returns a fail-closed error when planning, consumer projection, lowering,
+/// object emission, final inspection, or manifest validation rejects the
+/// module.
+pub fn emit_static_module_artifact(
+    module: &DreamModule,
+    key: &PersistentArtifactKey,
+    bif_table: &BifTable,
+) -> Result<StaticModuleArtifact, StaticArtifactEmissionError> {
+    let graph = ArtifactModulePlan::new(module, key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
+    let plan =
+        ArtifactConsumerPlan::from_plan(&graph).map_err(StaticArtifactEmissionErrorInner::from)?;
+    emit_artifact_module_product(&plan, module, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)
+        .map_err(StaticArtifactEmissionError::from)
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
@@ -17381,7 +17468,7 @@ mod tests {
         module: &DreamModule,
         roots: impl IntoIterator<Item = u32>,
         bif_table: &BifTable,
-    ) -> (ArtifactConsumerPlan, ArtifactModuleProduct) {
+    ) -> (ArtifactConsumerPlan, StaticModuleArtifact) {
         let raw = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
             .expect("committed fixture must parse")
             .source_identity;
@@ -17947,6 +18034,42 @@ mod tests {
             .manifest
             .validate_object(&first.object)
             .expect("bit-syntax product object identity");
+    }
+
+    #[test]
+    fn production_static_emission_seam_returns_one_exact_product() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("bin_match", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+
+        let first = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect("production static emission");
+        let second = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect("repeated production static emission");
+        assert_eq!(first, second);
+        first
+            .manifest()
+            .validate_object(first.object())
+            .expect("public product halves must retain exact identity");
+
+        let (object, manifest) = second.into_parts();
+        assert_eq!(manifest.object().byte_len(), object.len() as u64);
+        manifest
+            .validate_object(&object)
+            .expect("consuming the product preserves its exact contract");
+
+        let foreign_source = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+            .expect("foreign real fixture must parse")
+            .source_identity;
+        let foreign_key = persistent_test_key(foreign_source);
+        let error = emit_static_module_artifact(&module, &foreign_key, &bif_table)
+            .expect_err("a key for different raw BEAM bytes must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("artifact key BEAM identity does not match"),
+            "public error must preserve the exact source mismatch: {error}"
+        );
     }
 
     #[test]

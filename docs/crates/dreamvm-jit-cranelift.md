@@ -284,12 +284,19 @@ lowering are generic over `cranelift_module::Module`. The active adapter remains
 strictly JIT-only: it creates the `JITBuilder`, binds the process-lifetime
 runtime-helper table, owns arena memory, finalizes definitions behind the panic/poison
 boundary, extracts executable pointers, publishes dispatch entries, and (under
-`unsafe-jit`) invokes generated code. A private, non-executing object adapter
-emits the complete admitted definition graph for one exact module as a single
-object-plus-manifest product. Portable literals and select-case vectors are
-embedded as canonical object data, as are pointer-free operand vectors. The
-current bit-syntax command family has an exhaustive typed encoding too. This
-remains an internal AOT product because no static-link consumer, artifact
+`unsafe-jit`) invokes generated code. A non-executing object adapter emits the
+complete admitted definition graph for one exact module as a single
+object-plus-manifest product. `emit_static_module_artifact` is the production
+assembly seam: its caller supplies the complete persistent key, and one opaque
+error preserves planning, consumer, lowering, final-ELF, and manifest
+rejections without exposing private graph or backend types. The returned value
+keeps object bytes and manifest together and provides borrowing access or one
+consuming split for the assembly driver.
+
+Portable literals and select-case vectors are embedded as canonical object
+data, as are pointer-free operand vectors. The current bit-syntax command
+family has an exhaustive typed encoding too. This remains an internal AOT
+product because no generated-project emitter, static-link consumer, artifact
 decoder, runtime materializer, or runtime binding path consumes it.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
@@ -451,7 +458,8 @@ BEAMs, pointer-free operand vectors from a real mixed-material BEAM, and
 rejection of machine imports, defined but unbound targets, invalid material
 references, and nonportable terms. Cursor-based tests cover every current
 bit-syntax command field, and a real bit-syntax BEAM proves deterministic
-object and manifest identities. Static linking, artifact decoding and runtime
+object and manifest identities through the production assembly seam. Generated
+project materialization, static linking, artifact decoding and runtime
 materialization, registration, and execution remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
