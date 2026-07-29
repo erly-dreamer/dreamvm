@@ -340,13 +340,13 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
             // Validate all keys against the original map first (no partial
             // writes), retaining exact positions so update preserves stored
             // enumeration even when visible ordering is lifecycle-stale.
-            let entries = sm.as_slice().to_vec();
+            let entries = sm.as_slice();
             let mut resolved: Vec<(usize, Term)> = Vec::with_capacity(pairs.len());
             let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
-                if let Some(index) = flat_map_position(&entries, &k) {
+                if let Some(index) = flat_map_position(entries, &k) {
                     resolved.push((index, v));
                 } else {
                     missing_key = Some(k);
@@ -364,7 +364,7 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 }
                 process.ip = resolve_label(module, fail)?;
             } else {
-                let mut merged: Vec<(Term, Term)> = entries;
+                let mut merged = entries.to_vec();
                 for (index, value) in resolved {
                     merged[index].1 = value;
                 }
@@ -716,6 +716,32 @@ mod tests {
             }
             other => panic!("expected {{badkey, Key}} tuple, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn flat_put_exact_missing_key_leaves_destination_untouched() {
+        let src = Term::map_from_pairs(vec![
+            (Term::int(1), Term::int(10)),
+            (Term::int(2), Term::int(20)),
+        ]);
+        let pairs = vec![(lit!(Term::int(3)), lit!(Term::int(30)))];
+        let src_op = lit!(src);
+        let mut proc = make_proc();
+        proc.x_regs[0] = Term::int(99);
+        let module = empty_module();
+
+        let err = put_map_exact(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &src_op,
+            Register::X(0),
+            &pairs,
+        )
+        .expect_err("missing flat-map key should fail");
+
+        assert!(matches!(err, crate::InterpError::Exception(_)));
+        assert_eq!(proc.x_regs[0], Term::int(99));
     }
 
     /// `Map#{K := V}` on a non-map src raises `{badmap, Map}`, NOT badarg.
