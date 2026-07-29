@@ -404,15 +404,6 @@ fn normalise_qualifier(q: Qualifier) -> Qualifier {
 /// that the printer emits as `[C1, C2, ...]` which OTP recompiles to Cons
 /// chains (see print.rs::print_string for the inverse direction).
 fn normalise_expr(expr: Expr) -> Expr {
-    // First, attempt cons-chain -> string canonicalisation before
-    // recursing, so we can consume the box chain cleanly.
-    if let Some(codepoints) = try_cons_to_string(&expr) {
-        return Expr::String {
-            value: codepoints,
-            anno: Anno::default(),
-        };
-    }
-
     match expr {
         Expr::Atom { value, .. } => Expr::Atom {
             value,
@@ -461,12 +452,7 @@ fn normalise_expr(expr: Expr) -> Expr {
             elements: elements.into_iter().map(normalise_expr).collect(),
             anno: Anno::default(),
         },
-        // Cons that was NOT a pure-integer-list (already handled above).
-        Expr::Cons { head, tail, .. } => Expr::Cons {
-            head: Box::new(normalise_expr(*head)),
-            tail: Box::new(normalise_expr(*tail)),
-            anno: Anno::default(),
-        },
+        Expr::Cons { head, tail, .. } => normalise_cons(*head, *tail),
         Expr::Map { entries, .. } => Expr::Map {
             entries: entries.into_iter().map(normalise_map_entry).collect(),
             anno: Anno::default(),
@@ -632,31 +618,60 @@ fn normalise_expr(expr: Expr) -> Expr {
     }
 }
 
-/// Attempt to flatten a Cons chain of Integer codepoints terminated by Nil
-/// into a Vec<u32>.  Returns None if the chain contains any non-Integer head
-/// or a non-Nil improper tail.
-///
-/// This is the inverse of print.rs::print_integer_list: the printer emits
-/// non-ASCII Expr::String as `[C1, C2, ...]`, which OTP stores as a Cons
-/// chain in the absform.  Normalising Cons->String lets both sides compare
-/// equal after anno erasure.
-fn try_cons_to_string(expr: &Expr) -> Option<Vec<u32>> {
-    let mut codepoints = Vec::new();
-    let mut current = expr;
+/// Normalise one owned Cons spine without rescanning each remaining tail.
+fn normalise_cons(head: Expr, tail: Expr) -> Expr {
+    let mut heads = vec![head];
+    let mut current = tail;
+
     loop {
         match current {
             Expr::Cons { head, tail, .. } => {
-                match head.as_ref() {
-                    Expr::Integer { value, .. } if *value >= 0 && *value <= u32::MAX as i64 => {
-                        codepoints.push(*value as u32);
-                    }
-                    _ => return None,
-                }
-                current = tail.as_ref();
+                heads.push(*head);
+                current = *tail;
             }
-            Expr::Nil { .. } => return Some(codepoints),
-            _ => return None,
+            tail => {
+                let mut result = match tail {
+                    Expr::Nil { .. } => {
+                        let mut codepoints = Vec::new();
+                        while let Some(codepoint) = heads.last().and_then(integer_expr_codepoint) {
+                            heads.pop();
+                            codepoints.push(codepoint);
+                        }
+                        codepoints.reverse();
+
+                        if codepoints.is_empty() {
+                            Expr::Nil {
+                                anno: Anno::default(),
+                            }
+                        } else {
+                            Expr::String {
+                                value: codepoints,
+                                anno: Anno::default(),
+                            }
+                        }
+                    }
+                    tail => normalise_expr(tail),
+                };
+
+                for head in heads.into_iter().rev() {
+                    result = Expr::Cons {
+                        head: Box::new(normalise_expr(head)),
+                        tail: Box::new(result),
+                        anno: Anno::default(),
+                    };
+                }
+                return result;
+            }
         }
+    }
+}
+
+fn integer_expr_codepoint(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Integer { value, .. } if *value >= 0 && *value <= u32::MAX as i64 => {
+            Some(*value as u32)
+        }
+        _ => None,
     }
 }
 
@@ -704,6 +719,80 @@ mod tests {
             Form::Function { mut clauses, .. } => clauses.remove(0).body.remove(0),
             _ => unreachable!(),
         }
+    }
+
+    fn cons(head: Expr, tail: Expr) -> Expr {
+        Expr::Cons {
+            head: Box::new(head),
+            tail: Box::new(tail),
+            anno: Anno::default(),
+        }
+    }
+
+    fn integer(value: i64) -> Expr {
+        Expr::Integer {
+            value,
+            anno: Anno::default(),
+        }
+    }
+
+    #[test]
+    fn mixed_cons_keeps_maximal_integer_string_suffix() {
+        let expr = cons(
+            Expr::Var {
+                name: "Head".parse().expect("atom"),
+                anno: Anno::default(),
+            },
+            cons(
+                integer(65),
+                cons(
+                    integer(0x1f600),
+                    Expr::Nil {
+                        anno: Anno::default(),
+                    },
+                ),
+            ),
+        );
+
+        let normalised = normalise_expr(expr);
+        let Expr::Cons { head, tail, .. } = normalised else {
+            panic!("mixed list must remain a cons");
+        };
+        assert!(matches!(*head, Expr::Var { .. }));
+        assert_eq!(
+            *tail,
+            Expr::String {
+                value: vec![65, 0x1f600],
+                anno: Anno::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn long_improper_integer_cons_spine_normalises_without_tail_rescans() {
+        const LEN: usize = 4_096;
+
+        let mut expr = Expr::Var {
+            name: "Tail".parse().expect("atom"),
+            anno: Anno::default(),
+        };
+        for value in 0..LEN {
+            expr = cons(integer(value as i64), expr);
+        }
+
+        let normalised = normalise_expr(expr);
+        let mut current = &normalised;
+        for expected in (0..LEN).rev() {
+            let Expr::Cons { head, tail, .. } = current else {
+                panic!("integer spine ended early");
+            };
+            assert!(matches!(
+                head.as_ref(),
+                Expr::Integer { value, .. } if *value == expected as i64
+            ));
+            current = tail;
+        }
+        assert!(matches!(current, Expr::Var { name, .. } if name.as_str() == "Tail"));
     }
 
     /// for_equivalence must collapse Expr::Char to Expr::Integer so that

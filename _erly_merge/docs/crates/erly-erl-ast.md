@@ -638,6 +638,9 @@ or carry explicit engineering-bounded deferral:
     count, with per-clause and per-type-expr allocation.
   - Pretty-print of the parsed module: within a small factor
     of parse cost.
+  - Structural equivalence consumes each direct cons spine once
+    and completes in linear time. Proper integer suffixes collapse
+    to strings without rescanning every remaining tail.
   - Allocation: one `Vec` per compound shape (clause body,
     tuple, list, type union, ...). Atoms reuse `Arc<str>` from
     `erly-symbols`. Annotation file paths and source-token text
