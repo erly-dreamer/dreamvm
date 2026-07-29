@@ -66,7 +66,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::object::{
     self, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationEncoding, RelocationKind,
     RelocationTarget, SectionIndex, SectionKind, SymbolIndex, SymbolKind, SymbolScope,
@@ -76,7 +76,7 @@ use dreamvm_native_code::{
     AbiKind, AbiLayout, AbiRequirement, ArtifactAbiRequirements,
     ArtifactCallConvention as ManifestCallConvention, ArtifactDefinition,
     ArtifactDefinitionLinkage, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactManifest,
-    ArtifactManifestError, ArtifactObjectIdentity, ArtifactRelocation,
+    ArtifactManifestError, ArtifactMaterial, ArtifactObjectIdentity, ArtifactRelocation,
     ArtifactRelocationEncoding as ManifestRelocationEncoding, ArtifactRelocationKind,
     CodegenPolicy, HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeFunctionIdentity,
     NativeFunctionRole, NativeHelper, PersistentArtifactKey, RuntimeHelperBinding,
@@ -102,6 +102,7 @@ use dreamvm_term::fixnum::{
 };
 use dreamvm_term::{AtomIndex, Term};
 
+use crate::artifact_material::{ArtifactMaterialEncodingError, SerializedArtifactMaterial};
 use crate::context::{
     CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
     CODE_CTX_SLOTS_OFFSET, CodeBinding, CodeBindingSpec, LocalContextBinding,
@@ -2079,6 +2080,7 @@ struct ArtifactModuleProduct {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InspectedArtifactDefinition {
     code_size: u64,
+    materials: Vec<ArtifactMaterial>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2132,12 +2134,16 @@ enum ArtifactObjectError {
     #[error("artifact lowering failed: {0}")]
     Lowering(#[from] JitError),
     #[error(
-        "artifact definition {definition:?} lowered {count} runtime materials; canonical object material serialization is not implemented"
+        "artifact definition {definition:?} material ordinal {ordinal} cannot be serialized: {source}"
     )]
-    MaterialSerializationUnsupported {
+    MaterialSerialization {
         definition: NativeFunctionIdentity,
-        count: usize,
+        ordinal: usize,
+        #[source]
+        source: ArtifactMaterialEncodingError,
     },
+    #[error("artifact definition {definition:?} has too many runtime materials")]
+    TooManyMaterials { definition: NativeFunctionIdentity },
     #[error("artifact object module failed: {0}")]
     Module(#[from] cranelift_module::ModuleError),
     #[error("artifact object write failed: {0}")]
@@ -2152,6 +2158,12 @@ enum ArtifactObjectError {
     IncompatibleDefinition { symbol: String },
     #[error("artifact object defines unexpected text symbol {symbol}")]
     UnexpectedTextDefinition { symbol: String },
+    #[error("artifact object does not define exact material symbol {symbol}")]
+    MissingMaterial { symbol: String },
+    #[error("artifact object material symbol {symbol} has incompatible bytes or linkage")]
+    IncompatibleMaterial { symbol: String },
+    #[error("artifact object defines unexpected material symbol {symbol}")]
+    UnexpectedMaterial { symbol: String },
     #[error("artifact object contains undefined symbol {symbol}")]
     UndefinedSymbol { symbol: String },
     #[error("artifact object contains relocation in unknown definition section {section}")]
@@ -2226,9 +2238,34 @@ fn baseline_object_module(
     Ok(ObjectModule::new(builder))
 }
 
+type SerializedArtifactInventory =
+    BTreeMap<NativeFunctionIdentity, Vec<SerializedArtifactMaterial>>;
+
+fn define_artifact_materials(
+    object_module: &mut ObjectModule,
+    artifact: ArtifactKeyDigest,
+    definition: NativeFunctionIdentity,
+    materials: &[SerializedArtifactMaterial],
+) -> Result<(), ArtifactObjectError> {
+    for (ordinal, material) in materials.iter().enumerate() {
+        let ordinal = u32::try_from(ordinal)
+            .map_err(|_| ArtifactObjectError::TooManyMaterials { definition })?;
+        let symbol = material
+            .identity()
+            .linker_name(artifact, definition, ordinal);
+        let data_id = object_module.declare_data(&symbol, Linkage::Local, false, false)?;
+        let mut description = DataDescription::new();
+        description.define(material.bytes().to_vec().into_boxed_slice());
+        description.set_align(1);
+        object_module.define_data(data_id, &description)?;
+    }
+    Ok(())
+}
+
 fn inspect_artifact_module_object(
     bytes: &[u8],
     plan: &ArtifactConsumerPlan,
+    expected_materials: &SerializedArtifactInventory,
 ) -> Result<InspectedArtifactObject, ArtifactObjectError> {
     let file = object::File::parse(bytes)?;
     if file.format() != object::BinaryFormat::Elf
@@ -2254,6 +2291,22 @@ fn inspect_artifact_module_object(
         .values()
         .map(|definition| (definition.symbol.as_str(), definition))
         .collect();
+    let artifact = plan.artifact_key.digest();
+    let expected_material_symbols = expected_materials
+        .iter()
+        .flat_map(|(&definition, materials)| {
+            materials
+                .iter()
+                .enumerate()
+                .map(move |(ordinal, material)| {
+                    material.identity().linker_name(
+                        artifact,
+                        definition,
+                        u32::try_from(ordinal).expect("serialized material ordinal fits u32"),
+                    )
+                })
+        })
+        .collect::<BTreeSet<_>>();
     let mut definitions_by_symbol = HashMap::<SymbolIndex, NativeFunctionIdentity>::new();
     let mut definitions_by_section =
         HashMap::<SectionIndex, (NativeFunctionIdentity, u64, u64)>::new();
@@ -2271,6 +2324,15 @@ fn inspect_artifact_module_object(
             && !expected_symbols.contains_key(name)
         {
             return Err(ArtifactObjectError::UnexpectedTextDefinition {
+                symbol: name.to_owned(),
+            });
+        }
+        if symbol.kind() == SymbolKind::Data
+            && symbol.is_definition()
+            && name.starts_with("dream_aot_m")
+            && !expected_material_symbols.contains(name)
+        {
+            return Err(ArtifactObjectError::UnexpectedMaterial {
                 symbol: name.to_owned(),
             });
         }
@@ -2324,8 +2386,68 @@ fn inspect_artifact_module_object(
             definition.identity,
             InspectedArtifactDefinition {
                 code_size: symbol.size(),
+                materials: Vec::new(),
             },
         );
+    }
+
+    for (&definition, materials) in expected_materials {
+        let inspected_definition = definitions
+            .get_mut(&definition)
+            .ok_or(ArtifactObjectError::UnknownDefinition { definition })?;
+        for (ordinal, material) in materials.iter().enumerate() {
+            let ordinal = u32::try_from(ordinal)
+                .map_err(|_| ArtifactObjectError::TooManyMaterials { definition })?;
+            let name = material
+                .identity()
+                .linker_name(artifact, definition, ordinal);
+            let symbol =
+                file.symbol_by_name(&name)
+                    .ok_or_else(|| ArtifactObjectError::MissingMaterial {
+                        symbol: name.clone(),
+                    })?;
+            let section = symbol
+                .section_index()
+                .map(|index| file.section_by_index(index))
+                .transpose()?;
+            if !symbol.is_definition()
+                || symbol.kind() != SymbolKind::Data
+                || symbol.is_weak()
+                || !symbol.is_local()
+                || symbol.scope() != SymbolScope::Compilation
+                || symbol.size() != material.bytes().len() as u64
+                || section
+                    .as_ref()
+                    .is_none_or(|section| section.kind() != SectionKind::ReadOnlyData)
+            {
+                return Err(ArtifactObjectError::IncompatibleMaterial { symbol: name });
+            }
+            let section = section.expect("validated material has a data section");
+            let offset = symbol
+                .address()
+                .checked_sub(section.address())
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| ArtifactObjectError::IncompatibleMaterial {
+                    symbol: name.clone(),
+                })?;
+            let size = usize::try_from(symbol.size()).map_err(|_| {
+                ArtifactObjectError::IncompatibleMaterial {
+                    symbol: name.clone(),
+                }
+            })?;
+            let actual = section
+                .data()?
+                .get(offset..offset.saturating_add(size))
+                .ok_or_else(|| ArtifactObjectError::IncompatibleMaterial {
+                    symbol: name.clone(),
+                })?;
+            if actual != material.bytes() {
+                return Err(ArtifactObjectError::IncompatibleMaterial { symbol: name });
+            }
+            let identity = ArtifactMaterial::from_bytes(material.kind(), actual);
+            identity.validate_bytes(actual)?;
+            inspected_definition.materials.push(identity);
+        }
     }
 
     let mut relocations = Vec::new();
@@ -3017,7 +3139,7 @@ fn artifact_manifest_from_inspection(
                     .iter()
                     .map(|binding| binding.target)
                     .collect(),
-                Vec::new(),
+                inspected.materials.clone(),
             ))
         })
         .collect::<Result<Vec<_>, ArtifactObjectError>>()?;
@@ -3076,6 +3198,7 @@ fn emit_artifact_module_product_with_key(
         .map(|function| (function.entry.0, function))
         .collect();
     let artifact = plan.artifact_key.digest();
+    let mut serialized_materials = SerializedArtifactInventory::new();
 
     for (&definition_identity, definition) in &plan.definitions {
         let canonical_symbol =
@@ -3095,18 +3218,30 @@ fn emit_artifact_module_product_with_key(
             &label_map,
             bif_table,
         )?;
+        let materials = materials
+            .serialize_artifact_materials()
+            .map_err(
+                |(ordinal, source)| ArtifactObjectError::MaterialSerialization {
+                    definition: definition_identity,
+                    ordinal,
+                    source,
+                },
+            )?;
+        define_artifact_materials(
+            &mut object_module,
+            artifact,
+            definition_identity,
+            &materials,
+        )?;
         if !materials.is_empty() {
-            return Err(ArtifactObjectError::MaterialSerializationUnsupported {
-                definition: definition_identity,
-                count: materials.len(),
-            });
+            serialized_materials.insert(definition_identity, materials);
         }
         arena.validate_completed_clif(definition_identity, &context.func)?;
         define_shared_clif(&mut object_module, bound.func_id, &mut context)?;
     }
 
     let object = object_module.finish().emit()?;
-    let inspected = inspect_artifact_module_object(&object, plan)?;
+    let inspected = inspect_artifact_module_object(&object, plan, &serialized_materials)?;
     let manifest = artifact_manifest_from_inspection(key, &object, plan, &inspected)?;
     debug_assert_eq!(manifest.artifact(), artifact);
     Ok(ArtifactModuleProduct { object, manifest })
@@ -16847,8 +16982,9 @@ mod tests {
     #[cfg(feature = "unsafe-jit")]
     use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
     use dreamvm_native_code::{
-        ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactSchemaVersions,
-        CodegenPolicy, CompilerIdentity, Fingerprint, RuntimeIdentity, TargetSpec,
+        ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactMaterialKind,
+        ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint, RuntimeIdentity,
+        TargetSpec,
     };
 
     #[test]
@@ -17699,21 +17835,73 @@ mod tests {
     }
 
     #[test]
-    fn real_material_bearing_plan_fails_closed_before_object_finish() {
+    fn real_literal_materials_are_embedded_and_manifested_deterministically() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("bignum_literal", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("literal fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("literal plan must project exactly");
+
+        let first = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("literal-bearing product must emit");
+        let second = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("repeated literal-bearing product must emit");
+        assert_eq!(first, second);
+
+        let file = object::File::parse(first.object.as_slice()).expect("finished object");
+        let mut material_count = 0;
+        for definition in first.manifest.definitions() {
+            for (ordinal, material) in definition.materials().iter().enumerate() {
+                material_count += 1;
+                assert_eq!(material.kind(), ArtifactMaterialKind::LiteralEtf);
+                let symbol_name = material.linker_name(
+                    first.manifest.artifact(),
+                    definition.identity(),
+                    u32::try_from(ordinal).expect("material ordinal"),
+                );
+                let symbol = file
+                    .symbol_by_name(&symbol_name)
+                    .expect("manifested material symbol");
+                let section = file
+                    .section_by_index(symbol.section_index().expect("material section"))
+                    .expect("material section");
+                let offset =
+                    usize::try_from(symbol.address() - section.address()).expect("material offset");
+                let size = usize::try_from(symbol.size()).expect("material size");
+                let bytes = &section.data().expect("material section bytes")[offset..offset + size];
+                material
+                    .validate_bytes(bytes)
+                    .expect("manifest identity must cover exact object bytes");
+            }
+        }
+        assert!(material_count > 0);
+        first
+            .manifest
+            .validate_object(&first.object)
+            .expect("literal product object identity");
+    }
+
+    #[test]
+    fn unrepresented_material_family_fails_closed_with_exact_ordinal() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("jit_shared_callout_literals", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
         let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
-            .expect("literal call-out fixture must plan exactly");
-        let plan = ArtifactConsumerPlan::from_plan(&graph)
-            .expect("literal call-out plan must project exactly");
+            .expect("mixed material fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("mixed material plan must project");
 
         assert!(matches!(
             emit_artifact_module_product(&plan, &module, &bif_table),
-            Err(ArtifactObjectError::MaterialSerializationUnsupported {
-                count,
+            Err(ArtifactObjectError::MaterialSerialization {
+                ordinal: 3,
+                source: ArtifactMaterialEncodingError::UnsupportedKind {
+                    kind: ArtifactMaterialKind::OperandEncoding,
+                },
                 ..
-            }) if count > 0
+            })
         ));
     }
 
@@ -17787,7 +17975,7 @@ mod tests {
                     "{name} must preserve the complete dense context inventory"
                 );
             }
-            let inspected = inspect_artifact_module_object(&first.object, &plan)
+            let inspected = inspect_artifact_module_object(&first.object, &plan, &BTreeMap::new())
                 .expect("finished object must pass exact inspection");
             assert_eq!(
                 first.manifest.relocations(),
@@ -17867,7 +18055,7 @@ mod tests {
         }
 
         assert!(matches!(
-            inspect_artifact_module_object(&object.object, &plan),
+            inspect_artifact_module_object(&object.object, &plan, &BTreeMap::new()),
             Err(ArtifactObjectError::UnboundLocalRelocation { .. })
         ));
     }
@@ -17972,7 +18160,7 @@ mod tests {
             "the final machine object must contain the import relocation under test"
         );
         assert!(matches!(
-            inspect_artifact_module_object(&bytes, &plan),
+            inspect_artifact_module_object(&bytes, &plan, &BTreeMap::new()),
             Err(ArtifactObjectError::UndefinedSymbol { symbol })
                 if symbol == "forbidden_machine_import"
         ));

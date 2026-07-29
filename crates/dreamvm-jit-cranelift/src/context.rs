@@ -21,6 +21,7 @@ use dreamvm_native_code::{
 };
 use dreamvm_term::Term;
 
+use crate::artifact_material::{ArtifactMaterialEncodingError, SerializedArtifactMaterial};
 use crate::dispatch::DispatchSlot;
 
 /// Runtime services shared by one compiled code binding.
@@ -123,12 +124,36 @@ pub(crate) struct MaterializationStore {
 }
 
 impl MaterializationStore {
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub(crate) fn serialize_artifact_materials(
+        &self,
+    ) -> Result<Vec<SerializedArtifactMaterial>, (usize, ArtifactMaterialEncodingError)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(ordinal, entry)| {
+                let result = match *entry {
+                    MaterialEntry::Literal(index) => {
+                        SerializedArtifactMaterial::literal_etf(&self.literals[index])
+                    }
+                    MaterialEntry::Cases(_) => {
+                        Err(ArtifactMaterialEncodingError::UnsupportedKind {
+                            kind: dreamvm_native_code::ArtifactMaterialKind::SelectCases,
+                        })
+                    }
+                    MaterialEntry::Encoding(_) => {
+                        Err(ArtifactMaterialEncodingError::UnsupportedKind {
+                            kind: dreamvm_native_code::ArtifactMaterialKind::OperandEncoding,
+                        })
+                    }
+                    MaterialEntry::BsCommands(_) => {
+                        Err(ArtifactMaterialEncodingError::UnsupportedKind {
+                            kind: dreamvm_native_code::ArtifactMaterialKind::BitSyntaxCommands,
+                        })
+                    }
+                };
+                result.map_err(|error| (ordinal, error))
+            })
+            .collect()
     }
 
     pub(crate) fn pin_literal(&mut self, value: Term) -> MaterialRef {

@@ -77,6 +77,7 @@
 // `shims::shims_impl`. Allowing it there keeps the unsafe blast-radius minimal.
 #![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
 
+mod artifact_material;
 mod compiler;
 mod context;
 mod dispatch;

@@ -75,9 +75,11 @@ DREAM can link, bind, or execute an AOT object.
 
 > **Current boundary.** The private consumer projection, complete
 > material-free definition graph, pre-emission CLIF import validation, final
-> ELF inspection, and exact manifest product are complete. Material
-> serialization is the remaining part of the first item. Static assembly and
-> runtime registration remain separate later slices.
+> ELF inspection, and exact manifest product are complete. Canonical literal
+> ETF blobs now live in readonly object data and the same final-ELF inspection
+> supplies their manifest identities. The other material families remain part
+> of the first item. Static assembly and runtime registration remain separate
+> later slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -98,9 +100,11 @@ DREAM can link, bind, or execute an AOT object.
   final-ELF inspection. Dense context bindings and machine relocations remain
   distinct: every actual relocation requires a declared binding, while an
   unused conservative binding does not fabricate a call site. Lowering
-  inventories are retained and material-bearing plans fail closed rather than
-  discarding stores. This item remains open until canonical typed material
-  blobs are emitted into the object and recorded in the manifest.
+  inventories are retained rather than discarded. Canonical typed envelopes,
+  readonly local data symbols, and exact object-to-manifest validation are
+  complete for portable ETF literals. Select cases, operand encodings, and
+  bit-syntax command vectors still fail closed at their exact material ordinal.
+  This item remains open until those families are represented too.
 - [ ] Make generated `dreamvm build` projects compile or copy exact objects,
   link them statically, retain descriptors under dead stripping, and expose
   artifact provenance without runtime-loaded sidecars.
@@ -162,8 +166,10 @@ table calls, while libcalls and every other external symbol class fail closed.
 The complete module adapter consumes that projection without rerunning graph
 admission. It accepts only the exact baseline target/compiler/codegen policy,
 defines the closed graph through one `ObjectModule`, and retains each
-definition's lowering inventory. A nonempty material store fails closed until
-canonical typed blob serialization and its runtime consumer land together.
+definition's lowering inventory. Portable literals use the versioned canonical
+ETF material envelope and exact readonly data symbols. Select cases, operand
+encodings, and bit-syntax commands fail closed until their canonical typed
+serializations land.
 
 The adapter parses the finished ELF rather than trusting completed CLIF alone.
 Exact symbols and linkage must match the plan, every nonempty undefined symbol

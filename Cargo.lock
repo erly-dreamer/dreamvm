@@ -2027,6 +2027,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",

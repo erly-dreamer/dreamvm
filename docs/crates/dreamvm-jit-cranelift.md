@@ -383,13 +383,28 @@ policy. It declares every catalog entry and internal body before lowering any
 recipe. Ordinary, specialized, recursion, fused, tail, shared-body, and wrapper
 recipes then use only the arena bindings projected for that definition.
 Reusable text refers to runtime material values by stable context ordinal, but
-the JIT store is a typed Rust owner rather than a serialization format. The
-adapter therefore retains the lowering inventory and fails closed before
-finishing an object when any definition contains materials. Canonical ETF
-literals, select cases, operand encodings, bit-syntax commands, object data
-symbols, and the matching runtime materializer must land together before that
-boundary can widen. The backend emits PIC with frame pointers, no unwind
-metadata, non-colocated libcalls, and a per-function text section.
+the JIT store is a typed Rust owner rather than a serialization format.
+
+The lowering store and its runtime consumers form this closed inventory:
+
+| Store entry | Runtime projection and consumer |
+| --- | --- |
+| Literal | A stable `Term` address consumed by literal moves and operand decoding |
+| Cases | A `[(Term, u32)]` slice consumed by select-value and tuple-arity helpers |
+| Operand encoding | A `u64` vector consumed by tuple, map, and record helpers; flagged words point at literal entries |
+| Bit-syntax commands | A `BsMatchCommand` slice consumed by the bit-syntax match helper and interpreter command runner |
+
+Artifact blobs use a common byte envelope: ASCII `DREAMMAT`, little-endian
+version 1, one material-kind byte, a zero flags byte, a little-endian `u64`
+payload length, then the kind payload. A literal payload is canonical,
+131-prefixed ETF. Each complete blob is emitted under the native-code crate's
+definition-and-ordinal-derived local data symbol in readonly ELF data. Final
+ELF inspection verifies symbol kind, local linkage, section kind, size, and
+exact bytes, then derives the manifest material identity from those inspected
+bytes. Nonportable literals and the not-yet-encoded cases, operand-vector, and
+bit-syntax families fail closed at their exact dense ordinal. The backend emits
+PIC with frame pointers, no unwind metadata, non-colocated libcalls, and a
+per-function text section.
 
 After code generation, the adapter parses the final bytes as a relocatable
 64-bit little-endian x86_64 ELF. Its text definitions must equal the complete
@@ -412,9 +427,10 @@ fabricate a relocation.
 
 Focused tests prove byte-for-byte product determinism, canonical manifest
 encoding, every recipe family, exact internal edges in a real recursive BEAM
-fixture, and rejection of machine imports, defined but unbound targets, and
-material-bearing lowering. Canonical material serialization, static linking,
-and runtime registration remain open.
+fixture, exact literal data symbols from a real literal-bearing BEAM, and
+rejection of machine imports, defined but unbound targets, and unrepresented
+material families. The remaining material families, static linking, and
+runtime registration remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples
