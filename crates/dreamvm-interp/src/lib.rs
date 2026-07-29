@@ -11690,9 +11690,9 @@ fn with_loaded_resource_call_route<R>(
 ///   pole existed.
 /// * `wants_env` -- `(&mut dyn EnvOps, &[Term])`. The `Env` borrows the process
 ///   MUTABLY (it is the self-directed tier: charge / raise / apply), so the args
-///   cannot stay borrowed out of `process.x_regs` and are copied first. The copy
-///   is `arity` `Term` clones on a path that already clones each arg inside the
-///   shim -- it is not a new cost class, and it is paid only by env-pole BIFs.
+///   cannot stay borrowed out of `process.x_regs` and are copied first. Common
+///   arities stay in a stack-inline buffer; larger arities spill. The copy is
+///   paid only by env-pole BIFs.
 ///
 /// The `ProcessBifTable` reference is copied out of `ctx` BEFORE the `Env` takes
 /// `&mut ctx` (it is a shared `&'a` reference, so the copy outlives the borrow),
@@ -11707,7 +11707,7 @@ fn dispatch_process_bif_slot<P: SchedulingPolicy>(
     let table = ctx.process_bif_table;
     match table.kind(idx) {
         Some(ProcessBifKind::Env) => {
-            let args: Vec<Term> = process.x_regs[..arg_count].to_vec();
+            let args = copy_process_bif_args(&process.x_regs[..arg_count]);
             dispatch_process_bif_with_args(idx, process, ctx, &args)
         }
         _ => {
@@ -11722,6 +11722,10 @@ fn dispatch_process_bif_slot<P: SchedulingPolicy>(
             )
         }
     }
+}
+
+fn copy_process_bif_args(args: &[Term]) -> SmallVec<[Term; 4]> {
+    args.iter().cloned().collect()
 }
 
 /// [`dispatch_process_bif_slot`] for a call whose arguments are already an owned
@@ -35722,6 +35726,15 @@ mod tests {
             7,
             "the env BIF must charge its dynamic cost from the live argument slice"
         );
+    }
+
+    #[test]
+    fn common_env_process_bif_arguments_stay_inline() {
+        let args = [Term::int(1), Term::int(2), Term::int(3), Term::int(4)];
+        let copied = copy_process_bif_args(&args);
+
+        assert_eq!(copied.as_slice(), args.as_slice());
+        assert!(!copied.spilled(), "common BIF arities must not allocate");
     }
 
     /// OTP's `+fnuw` policy does more than drop an undecodable directory
