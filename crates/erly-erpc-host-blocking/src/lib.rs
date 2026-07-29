@@ -21,7 +21,7 @@
 //! // Each inbound erpc:call runs this closure on a worker thread; its `Term`
 //! // return value becomes the caller's erpc:call result.
 //! let mut host = ErpcHost::build(|call| {
-//!     let _ = (call.module, call.function, call.args);
+//!     let _ = (&call.module, &call.function, call.args.as_ref());
 //!     Term::Atom(Atom::known("ok"))
 //! }, 4);
 //!

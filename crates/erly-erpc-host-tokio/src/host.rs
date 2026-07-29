@@ -284,9 +284,8 @@ impl ErpcHost {
                 // discarded.
                 let handler_fn = Arc::clone(&self.handler_fn);
                 tokio::spawn(async move {
-                    let future = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handler_fn(call.clone())
-                    }));
+                    let future =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler_fn(call)));
                     if let Ok(future) = future {
                         let _ = std::panic::AssertUnwindSafe(future).catch_unwind().await;
                     }
@@ -383,7 +382,7 @@ fn decode_call_args(mut request: SpawnRequest) -> DecodedRequest {
             ref_: Some(ref_.clone()),
             module,
             function,
-            args,
+            args: Arc::new(args),
             from: request.from,
         },
         reply_ref: ref_,
@@ -418,7 +417,7 @@ fn decode_cast_args(mut request: SpawnRequest) -> DecodedRequest {
             ref_: None,
             module,
             function,
-            args,
+            args: Arc::new(args),
             from: request.from,
         },
     }
@@ -506,7 +505,7 @@ fn build_error_term(ref_: &Ref, call: &ErpcCall, reason: Term) -> Term {
     let frame = Term::Tuple(vec![
         Term::Atom(call.module.clone()),
         Term::Atom(call.function.clone()),
-        call.args.clone(),
+        call.args.as_ref().clone(),
         Term::Nil,
     ]);
     let stack = Term::List {
@@ -544,7 +543,7 @@ mod tests {
             ref_: Some(test_ref()),
             module: Atom::known(module),
             function: Atom::known(function),
-            args,
+            args: Arc::new(args),
             from: test_pid(),
         }
     }
@@ -837,7 +836,7 @@ mod tests {
         elements[3] = Term::Binary(payload);
 
         match decode_erpc_request(request) {
-            DecodedRequest::Call { call, .. } => match &call.args {
+            DecodedRequest::Call { call, .. } => match call.args.as_ref() {
                 Term::Binary(bytes) => assert_eq!(bytes.as_ptr(), payload_ptr),
                 other => panic!("expected binary argument payload, got {other:?}"),
             },

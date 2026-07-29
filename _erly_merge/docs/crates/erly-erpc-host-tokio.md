@@ -83,7 +83,8 @@ for the protocol contract.
   (a bare `Term` is a `Return`). Identical to the blocking sibling.
 - `ErpcCall` (public struct): the decoded erpc payload. Identical shape to the
   blocking sibling: `ref_: Option<Ref>` (`Some` for a call, `None` for a
-  cast), `module`, `function`, `args`, `from`.
+  cast), `module`, `function`, immutable shared `args: Arc<Term>`, `from`.
+  Borrow the opaque argument list with `call.args.as_ref()`.
 - `ErpcHostError<E>`: `Substrate(#[source] E)`. Generic over the substrate
   error (typed source preserved); `E = NodeError` on the concrete
   `handle_node_events` path.
@@ -182,12 +183,15 @@ v0.1 ships:
 ## Performance budget
 
 Same as the blocking sibling: moderate request rate, dispatch dominated by
-user code. Node events and decoded request arguments move through the bridge,
-removing extra deep copies before task dispatch. The task still retains call
-context for OTP-compatible outcome encoding. Request classification borrows
-the module atom text, and reply/refusal construction clones shared handles for
-cached protocol atoms rather than allocating their text per call. Deferred
-benchmarks per ADR 0015.
+user code. Node events move through the bridge, and decoded request arguments
+enter one `Arc<Term>`. Calls share that immutable tree between the handler and
+the retained OTP error context, while casts move their sole owner into the
+handler. Successful calls and casts therefore make no deep argument copy;
+only an actual `Error` or panic clones the tree once to materialize the
+required `{M,F,A,[]}` stack frame. Request classification borrows the module
+atom text, and reply/refusal construction clones shared handles for cached
+protocol atoms rather than allocating their text per call. Deferred benchmarks
+per ADR 0015.
 
 ## Test strategy
 

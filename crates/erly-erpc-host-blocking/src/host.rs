@@ -143,23 +143,26 @@ impl ErpcHost {
                         Err(_) => break, // sender dropped; pool shutdown
                     };
 
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        hfn(item.call.clone()).into()
-                    }));
-
                     // A cast (`reply` is `None`) runs the handler for its
                     // effects and discards the outcome: no exit signal is
                     // delivered (`erpc.erl::execute_cast/3` lines 1284-1298).
-                    let Some(target) = &item.reply else {
+                    let WorkItem { call, reply } = item;
+                    let Some(target) = reply else {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _: ErpcOutcome = hfn(call).into();
+                        }));
                         continue;
                     };
 
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hfn(call.clone()).into()
+                    }));
                     let reply_term = match outcome {
-                        Ok(outcome) => build_outcome_term(&target.ref_, &item.call, outcome),
-                        Err(_panic) => build_panic_term(&target.ref_, &item.call),
+                        Ok(outcome) => build_outcome_term(&target.ref_, &call, outcome),
+                        Err(_panic) => build_panic_term(&target.ref_, &call),
                     };
                     // If the channel is full or closed, silently drop the result.
-                    let _ = result_tx.send((target.pid.clone(), reply_term));
+                    let _ = result_tx.send((target.pid, reply_term));
                 }
             });
             workers.push(handle);
@@ -415,7 +418,7 @@ fn decode_call_args(mut request: SpawnRequest) -> DecodedRequest {
             ref_: Some(ref_.clone()),
             module,
             function,
-            args,
+            args: Arc::new(args),
             from: request.from,
         },
         reply_ref: ref_,
@@ -450,7 +453,7 @@ fn decode_cast_args(mut request: SpawnRequest) -> DecodedRequest {
             ref_: None,
             module,
             function,
-            args,
+            args: Arc::new(args),
             from: request.from,
         },
     }
@@ -538,7 +541,7 @@ fn build_error_term(ref_: &Ref, call: &ErpcCall, reason: Term) -> Term {
     let frame = Term::Tuple(vec![
         Term::Atom(call.module.clone()),
         Term::Atom(call.function.clone()),
-        call.args.clone(),
+        call.args.as_ref().clone(),
         Term::Nil,
     ]);
     let stack = Term::List {
@@ -681,7 +684,7 @@ mod tests {
         elements[3] = Term::Binary(payload);
 
         match decode_erpc_request(request) {
-            DecodedRequest::Call { call, .. } => match &call.args {
+            DecodedRequest::Call { call, .. } => match call.args.as_ref() {
                 Term::Binary(bytes) => assert_eq!(bytes.as_ptr(), payload_ptr),
                 other => panic!("expected binary argument payload, got {other:?}"),
             },
@@ -771,7 +774,7 @@ mod tests {
             ref_: Some(test_ref()),
             module: Atom::known("mymod"),
             function: Atom::known("my_func"),
-            args: Term::Nil,
+            args: Arc::new(Term::Nil),
             from: test_pid(),
         }
     }

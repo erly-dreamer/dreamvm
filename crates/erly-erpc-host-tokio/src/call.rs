@@ -1,5 +1,7 @@
 //! The decoded inbound `erpc:call` request handed to a host handler.
 
+use std::sync::Arc;
+
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid, Ref};
 
@@ -29,8 +31,35 @@ pub struct ErpcCall {
     pub module: Atom,
     /// The function the caller asked to invoke.
     pub function: Atom,
-    /// The argument list the caller supplied, as an opaque term.
-    pub args: Term,
+    /// The argument list the caller supplied, as an immutable shared term.
+    ///
+    /// Use `args.as_ref()` to borrow the [`Term`]. Shared ownership lets the
+    /// host retain the original arguments for an OTP-compatible error stack
+    /// while the async handler runs, without deep-cloning the term tree on
+    /// every successful call.
+    pub args: Arc<Term>,
     /// The pid of the requesting (remote) process.
     pub from: Pid,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn cloning_a_call_shares_the_argument_tree() {
+        let call = ErpcCall {
+            ref_: None,
+            module: Atom::known("module"),
+            function: Atom::known("function"),
+            args: Arc::new(Term::Binary(vec![1, 2, 3])),
+            from: Pid::new(Atom::known("peer@host"), 1, 0, 0),
+        };
+
+        let cloned = call.clone();
+
+        assert!(Arc::ptr_eq(&call.args, &cloned.args));
+    }
 }

@@ -41,12 +41,16 @@ stable across the supported range.
   the host.
 - `handler_fn: Fn(ErpcCall) -> R + Send + Sync + 'static` where
   `R: Into<ErpcOutcome>` -- the caller's handler. Receives a decoded
-  `ErpcCall { ref_: Option<Ref>, module, function, args, from }` (`ref_` is
-  `Some` for a call, `None` for a cast); returns anything convertible into an
-  `ErpcOutcome`. A bare `Term` is taken as `ErpcOutcome::Return` (the common
-  success-only handler needs no change), or an explicit `ErpcOutcome` selects
-  the exit-reason class the caller observes: `Return` / `Throw` / `Exit` /
-  `ErpcError` / `Error` (`erpc.erl::execute_call/4` lines 1260-1277).
+  `ErpcCall { ref_: Option<Ref>, module, function, args: Arc<Term>, from }`
+  (`ref_` is `Some` for a call, `None` for a cast). Borrow the opaque argument
+  list with `call.args.as_ref()`. The shared, immutable argument tree lets the
+  host retain the original call context for a possible error stack without
+  deep-cloning every successful request. The handler returns anything
+  convertible into an `ErpcOutcome`. A bare `Term` is taken as
+  `ErpcOutcome::Return` (the common success-only handler needs no change), or
+  an explicit `ErpcOutcome` selects the exit-reason class the caller observes:
+  `Return` / `Throw` / `Exit` / `ErpcError` / `Error`
+  (`erpc.erl::execute_call/4` lines 1260-1277).
   `ErpcError(reason)` is a protocol failure and makes the caller raise
   `error({erpc, reason})`; `Error(reason)` is an application exception and
   includes a synthetic Erlang stack. Panics inside the
@@ -112,11 +116,11 @@ stable across the supported range.
   `Error` because OTP gives protocol failures and application exceptions
   observably different exception shapes.
 - `ErpcCall` (public struct): the decoded erpc payload
-  `{ ref_: Option<Ref>, module, function, args, from }`. `ref_` is the erpc
-  correlation reference embedded in the exit-reason tuple -- `Some` for a
-  call, `None` for a cast (which carries no correlation reference) -- and is
-  distinct from the spawn-request `Ref` (the monitor ref OTP's `erpc:call`
-  waits on).
+  `{ ref_: Option<Ref>, module, function, args: Arc<Term>, from }`. `ref_` is
+  the erpc correlation reference embedded in the exit-reason tuple -- `Some`
+  for a call, `None` for a cast (which carries no correlation reference) --
+  and is distinct from the spawn-request `Ref` (the monitor ref OTP's
+  `erpc:call` waits on).
 - `ErpcEvent::PoolShutdown` -- surfaced when the work-send channel is
   closed (worker threads gone).
 - `ErpcHostError<E>`: `Substrate(#[source] E)`. Generic over the substrate
@@ -235,11 +239,14 @@ v0.1 ships:
   bounded crossbeam channel (256 work slots, 1024 result slots) provides
   back-pressure. Worker contention scales with `worker_threads`; tune to
   match the caller's CPU budget.
-- Node events and decoded request arguments move through the bridge, removing
-  extra deep copies before work is queued. The worker still retains call
-  context for OTP-compatible outcome encoding. Request classification borrows
-  the module atom text, and reply/refusal construction clones shared handles
-  for cached protocol atoms rather than allocating their text per call.
+- Node events move through the bridge, and decoded request arguments enter one
+  `Arc<Term>`. Calls share that immutable tree between the handler and the
+  retained OTP error context, while casts move their sole owner into the
+  handler. Successful calls and casts therefore make no deep argument copy;
+  only an actual `Error` or panic clones the tree once to materialize the
+  required `{M,F,A,[]}` stack frame. Request classification borrows the module
+  atom text, and reply/refusal construction clones shared handles for cached
+  protocol atoms rather than allocating their text per call.
 - Deferred benchmarks per ADR 0015.
 
 ---

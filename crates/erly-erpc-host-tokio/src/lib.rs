@@ -22,7 +22,7 @@
 //! // Each inbound erpc:call runs this closure; its `Term` return value
 //! // becomes the caller's erpc:call result.
 //! let mut host = ErpcHost::build(|call| async move {
-//!     let _ = (call.module, call.function, call.args);
+//!     let _ = (&call.module, &call.function, call.args.as_ref());
 //!     Term::Atom(Atom::known("ok"))
 //! });
 //!

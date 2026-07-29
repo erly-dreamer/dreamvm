@@ -250,9 +250,19 @@ async fn wrong_module_is_refused() {
 /// delivers exactly one exit term, over the foreign substrate.
 #[tokio::test]
 async fn erpc_request_dispatches_and_drains() {
+    let arg_owners = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler_arg_owners = std::sync::Arc::clone(&arg_owners);
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host =
-        ErpcHost::build(|_call: ErpcCall| async { Term::Atom(Atom::known("handler_ran")) });
+    let mut host = ErpcHost::build(move |call: ErpcCall| {
+        let arg_owners = std::sync::Arc::clone(&handler_arg_owners);
+        async move {
+            arg_owners.store(
+                std::sync::Arc::strong_count(&call.args),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Term::Atom(Atom::known("handler_ran"))
+        }
+    });
 
     host.handle_event(
         &mut stub,
@@ -271,6 +281,11 @@ async fn erpc_request_dispatches_and_drains() {
     for _ in 0..50 {
         let count = host.drain_results(&mut stub).expect("drain");
         if count == 1 {
+            assert_eq!(
+                arg_owners.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "a call shares args only between the host error context and handler"
+            );
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -339,9 +354,14 @@ async fn cast_request_produces_no_reply_and_no_exit() {
     let ran = Arc::new(AtomicBool::new(false));
     let ran_handler = Arc::clone(&ran);
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host = ErpcHost::build(move |_call: ErpcCall| {
+    let mut host = ErpcHost::build(move |call: ErpcCall| {
         let ran = Arc::clone(&ran_handler);
         async move {
+            assert_eq!(
+                Arc::strong_count(&call.args),
+                1,
+                "a fire-and-forget cast moves its args into the handler"
+            );
             ran.store(true, Ordering::SeqCst);
             Term::Atom(Atom::known("discarded"))
         }

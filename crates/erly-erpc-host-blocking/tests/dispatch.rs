@@ -30,6 +30,15 @@ use erly_erpc_host_blocking::{ErpcCall, ErpcHost, ErpcOutcome};
 
 type PanicHook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
 
+struct ConversionObserved(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl From<ConversionObserved> for ErpcOutcome {
+    fn from(value: ConversionObserved) -> Self {
+        value.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self::Return(Term::Nil)
+    }
+}
+
 /// Silences the default panic hook for the duration of a test that deliberately
 /// panics inside a worker thread, then restores it.
 struct SilentPanicHook {
@@ -264,8 +273,19 @@ fn malformed_args_list_is_refused() {
 /// delivers exactly one exit term, over the foreign substrate.
 #[test]
 fn erpc_request_dispatches_and_drains() {
+    let arg_owners = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler_arg_owners = std::sync::Arc::clone(&arg_owners);
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(Atom::known("handler_ran")), 1);
+    let mut host = ErpcHost::build(
+        move |call: ErpcCall| {
+            handler_arg_owners.store(
+                std::sync::Arc::strong_count(&call.args),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Term::Atom(Atom::known("handler_ran"))
+        },
+        1,
+    );
 
     let events = host
         .handle_event(
@@ -281,6 +301,11 @@ fn erpc_request_dispatches_and_drains() {
     for _ in 0..50 {
         let count = host.drain_results(&mut stub).expect("drain");
         if count == 1 {
+            assert_eq!(
+                arg_owners.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "a call shares args only between the host error context and handler"
+            );
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -347,11 +372,18 @@ fn handle_node_events_bridges_node_event() {
 fn cast_request_produces_no_reply_and_no_exit() {
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ran_handler = std::sync::Arc::clone(&ran);
+    let converted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let converted_handler = std::sync::Arc::clone(&converted);
     let mut stub = StubSubstrate::new("erpchost@stub");
     let mut host = ErpcHost::build(
-        move |_call: ErpcCall| {
+        move |call: ErpcCall| {
+            assert_eq!(
+                std::sync::Arc::strong_count(&call.args),
+                1,
+                "a fire-and-forget cast moves its args into the handler"
+            );
             ran_handler.store(true, std::sync::atomic::Ordering::SeqCst);
-            Term::Atom(Atom::known("discarded"))
+            ConversionObserved(std::sync::Arc::clone(&converted_handler))
         },
         1,
     );
@@ -380,6 +412,10 @@ fn cast_request_produces_no_reply_and_no_exit() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "handler ran");
+    assert!(
+        converted.load(std::sync::atomic::Ordering::SeqCst),
+        "cast handler results still run their Into<ErpcOutcome> conversion"
+    );
     assert_eq!(
         host.drain_results(&mut stub).expect("drain"),
         0,
