@@ -186,6 +186,12 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
     /// `JoinHandle` for the supervisor task spawned at `with_connector`.
     /// Taken (and awaited) by `shutdown()`.
     supervisor_join: Option<tokio::task::JoinHandle<()>>,
+    /// Whole-pool shutdown owns lifecycle publication after draining peers.
+    ///
+    /// The supervisor checks this under the same mutex before publishing a
+    /// clean actor exit, preventing duplicate disconnect events when actor
+    /// completion races the shutdown deadline.
+    shutting_down: bool,
     /// Live `JoinHandle`s for in-flight reconnect-timer tasks (each one is
     /// a `tokio::time::sleep(delay) -> connect_peer_inner(...)`). Tracked
     /// so a `Pool` drop without `shutdown()` can abort the sleeps instead
@@ -410,6 +416,7 @@ where
             next_epoch: 0,
             exit_tx: Some(exit_tx),
             supervisor_join: None,
+            shutting_down: false,
             reconnect_timers: Vec::new(),
         };
 
@@ -898,6 +905,7 @@ where
         // the lock.
         let (up_hosts, coordinators, supervisor_join) = {
             let mut inner = self.inner.lock().unwrap();
+            inner.shutting_down = true;
             let up_hosts: Vec<(NodeName, PeerHost)> = inner
                 .peers
                 .drain()
@@ -911,6 +919,13 @@ where
                     _ => None,
                 })
                 .collect();
+            for (node, _) in &up_hosts {
+                inner.push_event(PoolEvent::PeerDown {
+                    node: node.clone(),
+                    reason: PeerDownReason::Disconnect,
+                    at: Instant::now(),
+                });
+            }
             // Drain coordinator handles. Dropping each `new_peer_tx` (held
             // inside `CoordinatorHandle`) signals the coordinator to exit
             // its loop after its `FuturesUnordered` drains.
@@ -983,21 +998,6 @@ where
         abandoned.extend(pending_nodes);
         drop(completions);
 
-        // Actors that return normally send their own clean ExitNotice. Actors
-        // abandoned at the deadline cannot reach that send, so publish their
-        // shutdown transition directly before coordinator cancellation and
-        // supervisor teardown.
-        if !abandoned.is_empty() {
-            let mut inner = self.inner.lock().unwrap();
-            for node in &abandoned {
-                inner.push_event(PoolEvent::PeerDown {
-                    node: node.clone(),
-                    reason: PeerDownReason::Disconnect,
-                    at: Instant::now(),
-                });
-            }
-        }
-
         // Step 3: await coordinator joins concurrently within the same
         // deadline. Dropping each sender closes its intake channel. If an
         // abandoned peer still occupies the coordinator, aborting at the
@@ -1047,6 +1047,8 @@ where
             let _ = join.await;
         }
 
+        joined.sort();
+        abandoned.sort();
         ShutdownResult { joined, abandoned }
     }
 
@@ -1551,6 +1553,9 @@ async fn run_supervisor<A>(
             // re-add still connecting, still describes a real departure.
             let now = Instant::now();
             let mut inner = inner_arc.lock().unwrap();
+            if inner.shutting_down {
+                continue;
+            }
             let current_up_epoch = match inner.peers.get(&node) {
                 Some(PeerEntry {
                     state: PeerInternalState::Up { epoch: e, .. },
@@ -1970,30 +1975,49 @@ mod tests {
             .await
             .expect("stuck with_peer operation should start");
 
-        let result = pool.shutdown_with_timeout(Duration::from_millis(20)).await;
+        let result = pool.shutdown_with_timeout(Duration::from_millis(250)).await;
 
-        assert_eq!(result.joined, vec![healthy]);
-        assert_eq!(result.abandoned, vec![stuck]);
+        assert_eq!(result.joined, vec![healthy.clone()]);
+        assert_eq!(result.abandoned, vec![stuck.clone()]);
 
-        let mut disconnects = 0;
-        while disconnects < 2 {
+        let mut disconnects = Vec::new();
+        while disconnects.len() < 2 {
             let event = tokio::time::timeout(Duration::from_millis(50), events.next())
                 .await
                 .expect("shutdown events should already be queued")
                 .expect("event stream should contain shutdown transitions");
-            if matches!(
-                event,
-                PoolEvent::PeerDown {
-                    reason: PeerDownReason::Disconnect,
-                    ..
-                }
-            ) {
-                disconnects += 1;
+            if let PoolEvent::PeerDown {
+                node,
+                reason: PeerDownReason::Disconnect,
+                ..
+            } = event
+            {
+                disconnects.push(node);
             }
         }
+        disconnects.sort();
+        assert_eq!(disconnects, vec![healthy.clone(), stuck.clone()]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), async {
+                loop {
+                    if matches!(
+                        events.next().await,
+                        Some(PoolEvent::PeerDown {
+                            reason: PeerDownReason::Disconnect,
+                            ..
+                        })
+                    ) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .is_err(),
+            "whole-pool shutdown must publish one disconnect per drained peer"
+        );
 
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), call)
+            tokio::time::timeout(Duration::from_millis(100), call)
                 .await
                 .expect("aborted peer call should resolve")
                 .expect("peer caller task should not panic")

@@ -233,7 +233,10 @@ wrapper under `Multiplexed`). At the deadline, unfinished
 peer tasks and coordinators are aborted and their peers are
 reported in `ShutdownResult::abandoned`. The supervisor uses
 the same deadline, so total shutdown time does not scale with
-peer count.
+peer count. Whole-pool shutdown owns the drained peers'
+lifecycle transition and publishes exactly one `PeerDown`
+disconnect for each; clean actor-exit notices are suppressed
+after shutdown begins.
 
 ### What's in v0.1
 
