@@ -148,10 +148,10 @@ fn decode_request(term: &Term) -> IoRequest {
         _ => return IoRequest::Other(term.clone()),
     };
     let tag = match &els[0] {
-        Term::Atom(a) => a.as_str().to_owned(),
+        Term::Atom(a) => a.as_str(),
         _ => return IoRequest::Other(term.clone()),
     };
-    match tag.as_str() {
+    match tag {
         "put_chars" => decode_put_chars(els),
         "requests" => decode_requests(els),
         _ => IoRequest::Other(term.clone()),
