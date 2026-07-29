@@ -17,12 +17,14 @@ assembly, binding, and an executable workflow exist.
 
 ## Workflow
 
-Checked items are prerequisites already on main. AOT implementation has resumed
-at the internal artifact-emission boundary, but AOT remains unavailable: no
-checked prerequisite implies that DREAM can emit, link, bind, or execute an AOT
-object. Work proceeds in bounded reviewed slices from canonical recipes to the
-minimum object consumer; it does not implicitly reopen AOT packaging, runtime
-registration, or a user-facing workflow.
+Checked items are prerequisites already on main. AOT implementation is paused
+at the completed internal artifact-emission proof: canonical recipes, the
+minimum private object consumer, strict import validation, and one deterministic
+ordinary-leaf object are landed. AOT remains unavailable: no checked
+prerequisite implies that DREAM can emit a complete module, link, bind, or
+execute an AOT object. No unchecked phase below is active; reopening one
+requires an explicit portfolio decision and does not implicitly reopen AOT
+packaging, runtime registration, or a user-facing workflow.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -72,11 +74,11 @@ registration, or a user-facing workflow.
 
 ### A3 — object and assembly path
 
-> **Active boundary.** The private consumer projection, pre-emission CLIF
-> import validation, and narrow ordinary-leaf object proof are complete. The
-> next slice widens that proof to the complete per-module definition graph and
-> manifest. Static assembly and runtime registration remain separate later
-> slices.
+> **Paused boundary.** The private consumer projection, pre-emission CLIF
+> import validation, and narrow ordinary-leaf object proof are complete. If
+> this program is explicitly reopened, the next slice widens that proof to the
+> complete per-module definition graph and manifest. Static assembly and
+> runtime registration remain separate later slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary

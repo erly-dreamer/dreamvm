@@ -13,22 +13,22 @@ do not belong in these plans.
 
 The current portfolio is:
 
-- [Rustler compatibility](rustler-compatibility.md): finish the supported
+- [Rustler compatibility](rustler-compatibility.md): preserve the certified
   high-level Rustler 0.37.4 surface and its explicit VM identity-provenance
   foundation up to DREAM's permanent semantic boundaries.
 - [NIF ergonomics and cost](nif-ergonomics-and-cost.md): keep the landed
   authoring and advisory-measurement surface coherent; further cost automation
   is paused at the empty-overlay boundary.
 - [Boot performance](boot-performance.md): preserve the adopted measured Stored
-  archive default and production image-detached path while closing the
-  historical `<100 ms` bar and tracking dormant BootImage carriage cleanup.
-- [Build-time AOT](aot.md): paused after the completed symbol-graph seam and
-  before object emission and executable integration.
+  archive default and production image-detached path; dormant BootImage cleanup
+  and the historical `<100 ms` idea remain paused.
+- [Build-time AOT](aot.md): paused after canonical recipes, the private object
+  consumer, strict import validation, and the ordinary-leaf object proof, before
+  complete module emission and executable integration.
 
-The active sequence completes the Rustler compatibility and non-AOT boot
-performance gates before remaining AOT work resumes. Further NIF-cost
-automation and checkpoint/restore implementation remain deferred during that
-sequence.
+The active sequence prioritizes critical and high correctness findings plus
+remaining OTP parity. AOT and further NIF-cost automation remain paused;
+finishing another arc does not implicitly resume either program.
 
 The four plans are intentionally not release diaries. Completed implementation
 belongs in crate scopes and public documentation, durable decisions in ADRs,
