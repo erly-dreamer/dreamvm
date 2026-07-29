@@ -269,6 +269,8 @@ Notes:
   conversion allocates the arbitrary-precision value and its output digit
   vector, but does not construct an intermediate decimal `String`. Export
   terms stream both canonically quoted atom names directly into the formatter.
+  Printable binary contents and their Erlang string escapes also stream
+  directly into the formatter without an intermediate escaped string.
   The `Display` target's own buffer is always externally supplied. "Don't be
   embarrassing" is the v0.1 bar per ADR 0015.
 - Benchmarks: deferred per ADR 0015; trigger is a hot-path profile from a

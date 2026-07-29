@@ -201,7 +201,7 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
             && !s.is_empty()
             && s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t')
         {
-            return write!(f, "<<\"{}\">>", escape_erl_string(s));
+            return fmt_string_binary(f, s);
         }
         f.write_str("<<")?;
         for (i, b) in bytes.iter().enumerate() {
@@ -213,12 +213,18 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
         f.write_str(">>")
     } else if let Ok(s) = std::str::from_utf8(bytes) {
         if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
-            return write!(f, "<<\"{}\">>", escape_erl_string(s));
+            return fmt_string_binary(f, s);
         }
         write!(f, "<<...>> ({} bytes)", bytes.len())
     } else {
         write!(f, "<<...>> ({} bytes)", bytes.len())
     }
+}
+
+fn fmt_string_binary(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    f.write_str("<<\"")?;
+    escape_erl_string(f, s)?;
+    f.write_str("\">>")
 }
 
 /// Escape a UTF-8 string for inclusion in an Erlang `"..."` string literal.
@@ -227,14 +233,13 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 /// literal parsing when emitted unescaped. Newlines / tabs are kept literal
 /// since the caller has already filtered control bytes other than `\n` and
 /// `\t`, both of which Erlang's scanner accepts inside a string literal.
-fn escape_erl_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn escape_erl_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
     for c in s.chars() {
         match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
+            '"' => f.write_str("\\\"")?,
+            '\\' => f.write_str("\\\\")?,
+            c => write!(f, "{c}")?,
         }
     }
-    out
+    Ok(())
 }
