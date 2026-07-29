@@ -73,7 +73,12 @@ use cranelift_object::object::{
 };
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use dreamvm_native_code::{
-    ArtifactFunctionSymbol, ArtifactKeyDigest, CodegenPolicy, NativeFunctionIdentity,
+    AbiKind, AbiLayout, AbiRequirement, ArtifactAbiRequirements,
+    ArtifactCallConvention as ManifestCallConvention, ArtifactDefinition,
+    ArtifactDefinitionLinkage, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactManifest,
+    ArtifactManifestError, ArtifactObjectIdentity, ArtifactRelocation,
+    ArtifactRelocationEncoding as ManifestRelocationEncoding, ArtifactRelocationKind,
+    CodegenPolicy, HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeFunctionIdentity,
     NativeFunctionRole, NativeHelper, PersistentArtifactKey, RuntimeHelperBinding,
     UnsupportedTarget,
 };
@@ -1604,6 +1609,7 @@ struct ArtifactConsumerDefinition {
 struct ArtifactConsumerPlan {
     artifact_key: ArtifactPlanKey,
     definitions: BTreeMap<NativeFunctionIdentity, ArtifactConsumerDefinition>,
+    rejected_entries: BTreeSet<u32>,
 }
 
 /// A backend-local definition and its resolved context bindings.
@@ -1885,6 +1891,7 @@ impl ArtifactConsumerPlan {
         Ok(Self {
             artifact_key: plan.artifact_key.clone(),
             definitions,
+            rejected_entries: plan.rejected_entries.clone(),
         })
     }
 }
@@ -2057,18 +2064,27 @@ impl ArtifactModuleBindingArena {
     }
 }
 
-/// One deterministic object containing every definition in a closed module
-/// consumer plan.
+/// One deterministic, self-describing artifact for an exact BEAM module.
 ///
-/// This remains a private compiler product. The independently owned manifest
-/// contract can consume the same plan and lowering inventory later without
-/// making an object-backend type public here.
+/// Object bytes and manifest are produced together from the same closed plan,
+/// lowering inventory, and final ELF inspection. Neither half is accepted as
+/// an independent proof of the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-struct ArtifactModuleObject {
-    artifact: ArtifactKeyDigest,
-    definitions: Vec<NativeFunctionIdentity>,
-    bytes: Vec<u8>,
+struct ArtifactModuleProduct {
+    object: Vec<u8>,
+    manifest: ArtifactManifest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InspectedArtifactDefinition {
+    code_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InspectedArtifactObject {
+    definitions: BTreeMap<NativeFunctionIdentity, InspectedArtifactDefinition>,
+    relocations: Vec<ArtifactRelocation>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2078,6 +2094,8 @@ enum ArtifactObjectError {
     NonPersistentPlan,
     #[error("artifact key BEAM identity does not match the module's exact raw source")]
     SourceMismatch,
+    #[error("artifact consumer digest does not match the complete persistent key")]
+    ArtifactIdentityMismatch,
     #[error("artifact compiler identity is not the accepted Cranelift {expected} baseline")]
     UnsupportedCompiler { expected: &'static str },
     #[error("artifact code-generation policy is not the initial static-object policy")]
@@ -2113,6 +2131,13 @@ enum ArtifactObjectError {
     Consumer(#[from] ArtifactConsumerError),
     #[error("artifact lowering failed: {0}")]
     Lowering(#[from] JitError),
+    #[error(
+        "artifact definition {definition:?} lowered {count} runtime materials; canonical object material serialization is not implemented"
+    )]
+    MaterialSerializationUnsupported {
+        definition: NativeFunctionIdentity,
+        count: usize,
+    },
     #[error("artifact object module failed: {0}")]
     Module(#[from] cranelift_module::ModuleError),
     #[error("artifact object write failed: {0}")]
@@ -2153,6 +2178,8 @@ enum ArtifactObjectError {
         target: NativeFunctionIdentity,
         actual: String,
     },
+    #[error("artifact manifest construction failed: {0}")]
+    Manifest(#[from] ArtifactManifestError),
 }
 
 fn baseline_object_module(
@@ -2199,10 +2226,10 @@ fn baseline_object_module(
     Ok(ObjectModule::new(builder))
 }
 
-fn validate_artifact_module_object(
+fn inspect_artifact_module_object(
     bytes: &[u8],
     plan: &ArtifactConsumerPlan,
-) -> Result<(), ArtifactObjectError> {
+) -> Result<InspectedArtifactObject, ArtifactObjectError> {
     let file = object::File::parse(bytes)?;
     if file.format() != object::BinaryFormat::Elf
         || file.architecture() != object::Architecture::X86_64
@@ -2228,7 +2255,9 @@ fn validate_artifact_module_object(
         .map(|definition| (definition.symbol.as_str(), definition))
         .collect();
     let mut definitions_by_symbol = HashMap::<SymbolIndex, NativeFunctionIdentity>::new();
-    let mut definitions_by_section = HashMap::<SectionIndex, NativeFunctionIdentity>::new();
+    let mut definitions_by_section =
+        HashMap::<SectionIndex, (NativeFunctionIdentity, u64, u64)>::new();
+    let mut definitions = BTreeMap::new();
 
     for symbol in file.symbols() {
         let name = symbol.name()?;
@@ -2280,7 +2309,10 @@ fn validate_artifact_module_object(
             .section_index()
             .expect("a validated text definition has a section");
         if definitions_by_section
-            .insert(section, definition.identity)
+            .insert(
+                section,
+                (definition.identity, symbol.address(), symbol.size()),
+            )
             .is_some()
         {
             return Err(ArtifactObjectError::IncompatibleDefinition {
@@ -2288,16 +2320,35 @@ fn validate_artifact_module_object(
             });
         }
         definitions_by_symbol.insert(symbol.index(), definition.identity);
+        definitions.insert(
+            definition.identity,
+            InspectedArtifactDefinition {
+                code_size: symbol.size(),
+            },
+        );
     }
 
+    let mut relocations = Vec::new();
     for section in file.sections() {
         let section_name = section.name()?.to_owned();
-        for (_, relocation) in section.relocations() {
-            let Some(&definition_identity) = definitions_by_section.get(&section.index()) else {
+        for (section_offset, relocation) in section.relocations() {
+            let Some(&(definition_identity, definition_address, definition_size)) =
+                definitions_by_section.get(&section.index())
+            else {
                 return Err(ArtifactObjectError::UnknownRelocationSource {
                     section: section_name,
                 });
             };
+            let definition_end = definition_address.checked_add(definition_size).ok_or(
+                ArtifactObjectError::IncompatibleDefinition {
+                    symbol: plan.definitions[&definition_identity].symbol.clone(),
+                },
+            )?;
+            if section_offset < definition_address || section_offset >= definition_end {
+                return Err(ArtifactObjectError::IncompatibleDefinition {
+                    symbol: plan.definitions[&definition_identity].symbol.clone(),
+                });
+            }
             let RelocationTarget::Symbol(target_index) = relocation.target() else {
                 return Err(ArtifactObjectError::UnsupportedRelocationTarget {
                     definition: definition_identity,
@@ -2343,9 +2394,22 @@ fn validate_artifact_module_object(
                     ),
                 });
             }
+            relocations.push(ArtifactRelocation::new(
+                definition_identity,
+                section_offset - definition_address,
+                target_identity,
+                ArtifactRelocationKind::PltRelative,
+                ManifestRelocationEncoding::X86Branch,
+                32,
+                -4,
+            ));
         }
     }
-    Ok(())
+    relocations.sort_unstable();
+    Ok(InspectedArtifactObject {
+        definitions,
+        relocations,
+    })
 }
 
 fn artifact_native_map(
@@ -2488,7 +2552,7 @@ fn lower_artifact_definition(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     bif_table: &BifTable,
-) -> Result<Context, ArtifactObjectError> {
+) -> Result<(Context, MaterializationStore), ArtifactObjectError> {
     let bound = arena.definitions.get(&definition_identity).ok_or(
         ArtifactObjectError::UnknownDefinition {
             definition: definition_identity,
@@ -2520,7 +2584,7 @@ fn lower_artifact_definition(
                 leaf_y_depth(instructions).map_err(|name| JitError::UnsupportedOpcode { name })?;
             let source_ips: Vec<usize> = (start..end).collect();
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
-            let (_, context) = lower_body(
+            let (state, context) = lower_body(
                 object_module,
                 module,
                 function,
@@ -2535,7 +2599,7 @@ fn lower_artifact_definition(
                 Some(&source_ips),
                 false,
             )?;
-            Ok(context)
+            Ok((context, state.materials))
         }
         ArtifactEmissionRecipe::ListFilterRemNeZero {
             entry_label,
@@ -2557,12 +2621,15 @@ fn lower_artifact_definition(
                     entry_label: *entry_label,
                 });
             }
-            Ok(lower_list_filter_rem_ne_zero(
-                object_module,
-                bound.func_id,
-                ListFilterRemNeZeroPlan {
-                    cost_pack: *cost_pack,
-                },
+            Ok((
+                lower_list_filter_rem_ne_zero(
+                    object_module,
+                    bound.func_id,
+                    ListFilterRemNeZeroPlan {
+                        cost_pack: *cost_pack,
+                    },
+                ),
+                MaterializationStore::default(),
             ))
         }
         ArtifactEmissionRecipe::RecursionBody {
@@ -2623,7 +2690,7 @@ fn lower_artifact_definition(
                 fused_entry_labels: Arc::new(Vec::new()),
                 typed_hot_state: false,
             };
-            let (_, context) = lower_body(
+            let (state, context) = lower_body(
                 object_module,
                 module,
                 &member.func_ir,
@@ -2638,7 +2705,7 @@ fn lower_artifact_definition(
                 None,
                 false,
             )?;
-            Ok(context)
+            Ok((context, state.materials))
         }
         ArtifactEmissionRecipe::TailEntryWrapper { body } => {
             if definition_identity.role() != NativeFunctionRole::TailEntry
@@ -2651,7 +2718,10 @@ fn lower_artifact_definition(
                 });
             }
             let body_id = artifact_wrapper_target(definition_identity, bound, *body)?;
-            Ok(lower_main_wrapper(object_module, bound.func_id, body_id))
+            Ok((
+                lower_main_wrapper(object_module, bound.func_id, body_id),
+                MaterializationStore::default(),
+            ))
         }
         ArtifactEmissionRecipe::FusedCall {
             members,
@@ -2713,7 +2783,7 @@ fn lower_artifact_definition(
                 typed_hot_state,
             };
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
-            let (_, context) = lower_body(
+            let (state, context) = lower_body(
                 object_module,
                 module,
                 &member.func_ir,
@@ -2728,7 +2798,7 @@ fn lower_artifact_definition(
                 Some(&source_ips),
                 false,
             )?;
-            Ok(context)
+            Ok((context, state.materials))
         }
         ArtifactEmissionRecipe::FusedSharedBody { members } => {
             let members = artifact_recipe_members(
@@ -2778,7 +2848,7 @@ fn lower_artifact_definition(
                 typed_hot_state,
             };
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
-            let (_, context) = lower_body(
+            let (state, context) = lower_body(
                 object_module,
                 module,
                 &members[0].func_ir,
@@ -2793,7 +2863,7 @@ fn lower_artifact_definition(
                 Some(&source_ips),
                 false,
             )?;
-            Ok(context)
+            Ok((context, state.materials))
         }
         ArtifactEmissionRecipe::FusedEntryWrapper { entry_label, body } => {
             if definition_identity
@@ -2806,11 +2876,9 @@ fn lower_artifact_definition(
                 });
             }
             let body_id = artifact_wrapper_target(definition_identity, bound, *body)?;
-            Ok(lower_entry_label_wrapper(
-                object_module,
-                bound.func_id,
-                body_id,
-                *entry_label,
+            Ok((
+                lower_entry_label_wrapper(object_module, bound.func_id, body_id, *entry_label),
+                MaterializationStore::default(),
             ))
         }
         ArtifactEmissionRecipe::FusedTail {
@@ -2872,7 +2940,7 @@ fn lower_artifact_definition(
                 typed_hot_state: false,
             };
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
-            let (_, context) = lower_body(
+            let (state, context) = lower_body(
                 object_module,
                 module,
                 &member.func_ir,
@@ -2887,21 +2955,95 @@ fn lower_artifact_definition(
                 Some(&source_ips),
                 false,
             )?;
-            Ok(context)
+            Ok((context, state.materials))
         }
     }
 }
 
-/// Emit one baseline object for every definition in a closed module plan.
+fn artifact_abi_requirements() -> ArtifactAbiRequirements {
+    let requirement = |kind, minimum_layout| AbiRequirement {
+        kind,
+        minimum_version: NATIVE_ABI_VERSION,
+        minimum_layout,
+    };
+    ArtifactAbiRequirements::new(
+        requirement(
+            AbiKind::RUNTIME_CTX,
+            AbiLayout::of::<crate::context::JitRuntimeCtx>(),
+        ),
+        requirement(
+            AbiKind::CODE_CTX,
+            AbiLayout::of::<crate::context::JitCodeCtx>(),
+        ),
+        requirement(
+            AbiKind::NATIVE_FRAME,
+            AbiLayout::of::<crate::frame::JitFrame>(),
+        ),
+        HELPER_CATALOG_VERSION,
+        u32::try_from(NativeHelper::COUNT).expect("native helper count fits its ABI field"),
+    )
+}
+
+fn artifact_manifest_from_inspection(
+    key: &PersistentArtifactKey,
+    bytes: &[u8],
+    plan: &ArtifactConsumerPlan,
+    inspected: &InspectedArtifactObject,
+) -> Result<ArtifactManifest, ArtifactObjectError> {
+    let definitions = plan
+        .definitions
+        .values()
+        .map(|definition| {
+            let inspected = inspected.definitions.get(&definition.identity).ok_or(
+                ArtifactObjectError::UnknownDefinition {
+                    definition: definition.identity,
+                },
+            )?;
+            let linkage = match definition.linkage {
+                ArtifactConsumerLinkage::CatalogEntry => ArtifactDefinitionLinkage::CatalogEntry,
+                ArtifactConsumerLinkage::InternalBody => ArtifactDefinitionLinkage::InternalBody,
+            };
+            let calling_convention = match definition.calling_convention {
+                ArtifactCallConvention::Standard => ManifestCallConvention::SystemV,
+                ArtifactCallConvention::Tail => ManifestCallConvention::Tail,
+            };
+            Ok(ArtifactDefinition::new(
+                definition.identity,
+                linkage,
+                calling_convention,
+                inspected.code_size,
+                definition
+                    .local_bindings
+                    .iter()
+                    .map(|binding| binding.target)
+                    .collect(),
+                Vec::new(),
+            ))
+        })
+        .collect::<Result<Vec<_>, ArtifactObjectError>>()?;
+    let manifest = ArtifactManifest::try_new(
+        key.clone(),
+        ArtifactObjectIdentity::from_bytes(bytes),
+        artifact_abi_requirements(),
+        definitions,
+        plan.rejected_entries.iter().copied().collect(),
+        inspected.relocations.clone(),
+    )?;
+    manifest.validate_object(bytes)?;
+    Ok(manifest)
+}
+
+/// Emit one baseline object and complete manifest for a closed module plan.
 ///
 /// This consumes the canonical recipe and consumer binding projection. It does
-/// not rerun graph planning, select a subset, or introduce JIT namespaces.
+/// not rerun graph planning, select a subset, introduce JIT namespaces, or
+/// accept a lowering inventory that cannot be represented exactly.
 #[cfg_attr(not(test), allow(dead_code))]
-fn emit_artifact_module_object(
+fn emit_artifact_module_product(
     plan: &ArtifactConsumerPlan,
     module: &DreamModule,
     bif_table: &BifTable,
-) -> Result<ArtifactModuleObject, ArtifactObjectError> {
+) -> Result<ArtifactModuleProduct, ArtifactObjectError> {
     #[cfg(not(test))]
     let ArtifactPlanKey::Persistent(key) = &plan.artifact_key;
     #[cfg(test)]
@@ -2914,15 +3056,18 @@ fn emit_artifact_module_object(
     if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
         return Err(ArtifactObjectError::SourceMismatch);
     }
-    emit_artifact_module_object_with_key(plan, module, bif_table, key)
+    emit_artifact_module_product_with_key(plan, module, bif_table, key)
 }
 
-fn emit_artifact_module_object_with_key(
+fn emit_artifact_module_product_with_key(
     plan: &ArtifactConsumerPlan,
     module: &DreamModule,
     bif_table: &BifTable,
     key: &PersistentArtifactKey,
-) -> Result<ArtifactModuleObject, ArtifactObjectError> {
+) -> Result<ArtifactModuleProduct, ArtifactObjectError> {
+    if plan.artifact_key.digest() != key.digest() {
+        return Err(ArtifactObjectError::ArtifactIdentityMismatch);
+    }
     let mut object_module = baseline_object_module(key)?;
     let arena = ArtifactModuleBindingArena::declare(&mut object_module, plan)?;
     let label_map: HashMap<u32, &FunctionIr> = module
@@ -2941,7 +3086,7 @@ fn emit_artifact_module_object_with_key(
             });
         }
         let bound = &arena.definitions[&definition_identity];
-        let mut context = lower_artifact_definition(
+        let (mut context, materials) = lower_artifact_definition(
             &mut object_module,
             &arena,
             definition_identity,
@@ -2950,17 +3095,21 @@ fn emit_artifact_module_object_with_key(
             &label_map,
             bif_table,
         )?;
+        if !materials.is_empty() {
+            return Err(ArtifactObjectError::MaterialSerializationUnsupported {
+                definition: definition_identity,
+                count: materials.len(),
+            });
+        }
         arena.validate_completed_clif(definition_identity, &context.func)?;
         define_shared_clif(&mut object_module, bound.func_id, &mut context)?;
     }
 
-    let bytes = object_module.finish().emit()?;
-    validate_artifact_module_object(&bytes, plan)?;
-    Ok(ArtifactModuleObject {
-        artifact,
-        definitions: plan.definitions.keys().copied().collect(),
-        bytes,
-    })
+    let object = object_module.finish().emit()?;
+    let inspected = inspect_artifact_module_object(&object, plan)?;
+    let manifest = artifact_manifest_from_inspection(key, &object, plan, &inspected)?;
+    debug_assert_eq!(manifest.artifact(), artifact);
+    Ok(ArtifactModuleProduct { object, manifest })
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
@@ -16894,7 +17043,7 @@ mod tests {
                     4,
                     vec![
                         Instruction::Move {
-                            src: Operand::Literal(lit(Term::int(7))),
+                            src: Operand::Register(Register::X(0)),
                             dst: Register::X(0),
                         },
                         Instruction::Return,
@@ -17093,26 +17242,24 @@ mod tests {
     }
 
     fn emit_test_artifact_graph(
-        name: &str,
         module: &DreamModule,
         roots: impl IntoIterator<Item = u32>,
-        artifact: ArtifactKeyDigest,
         bif_table: &BifTable,
-    ) -> (ArtifactConsumerPlan, ArtifactModuleObject) {
-        let graph = ArtifactModulePlan::from_roots(module, artifact, bif_table, roots);
+    ) -> (ArtifactConsumerPlan, ArtifactModuleProduct) {
+        let raw = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+            .expect("committed fixture must parse")
+            .source_identity;
+        let key = persistent_test_key(raw);
+        let graph = ArtifactModulePlan::from_roots(module, key.digest(), bif_table, roots);
         assert!(
             graph.rejected_entries.is_empty(),
             "constructed recipe graph must be fully admitted"
         );
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("test graph must project exactly");
-        let raw = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
-            .expect("committed fixture must parse")
-            .source_identity;
-        let key = persistent_test_key(raw);
-        let object = emit_artifact_module_object_with_key(&plan, module, bif_table, &key)
-            .unwrap_or_else(|error| panic!("{name} complete test recipe graph: {error:?}"));
-        (plan, object)
+        let product = emit_artifact_module_product_with_key(&plan, module, bif_table, &key)
+            .expect("complete material-free recipe graph must produce an artifact");
+        (plan, product)
     }
 
     #[test]
@@ -17424,18 +17571,32 @@ mod tests {
         assert!(!backend.isa().flags().use_colocated_libcalls());
         assert_eq!(backend.isa().flags().opt_level(), settings::OptLevel::Speed);
 
-        let first = emit_artifact_module_object(&plan, &module, &bif_table)
+        let first = emit_artifact_module_product(&plan, &module, &bif_table)
             .expect("complete arithmetic module must emit");
-        let second = emit_artifact_module_object(&plan, &module, &bif_table)
+        let second = emit_artifact_module_product(&plan, &module, &bif_table)
             .expect("repeated complete arithmetic module must emit");
         assert_eq!(first, second);
-        assert_eq!(first.artifact, key.digest());
+        assert_eq!(first.manifest.artifact(), key.digest());
+        assert_eq!(first.manifest.key(), &key);
         assert_eq!(
-            first.definitions,
+            first
+                .manifest
+                .definitions()
+                .iter()
+                .map(|definition| definition.identity())
+                .collect::<Vec<_>>(),
             plan.definitions.keys().copied().collect::<Vec<_>>()
         );
+        assert_eq!(
+            first.manifest.rejected_entries(),
+            graph.rejected_entries.iter().copied().collect::<Vec<_>>()
+        );
+        first
+            .manifest
+            .validate_object(&first.object)
+            .expect("manifest must bind the finished object exactly");
 
-        let file = object::File::parse(first.bytes.as_slice()).expect("emitted ELF must parse");
+        let file = object::File::parse(first.object.as_slice()).expect("emitted ELF must parse");
         assert_eq!(file.format(), object::BinaryFormat::Elf);
         assert_eq!(file.architecture(), object::Architecture::X86_64);
         assert!(file.is_little_endian());
@@ -17458,58 +17619,140 @@ mod tests {
     }
 
     #[test]
-    fn complete_object_emission_consumes_every_canonical_recipe_shape() {
+    fn real_mutual_recursion_product_records_exact_local_relocations() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("rec_mutual", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("mutual-recursion fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("mutual-recursion plan must project");
+        assert!(
+            plan.definitions
+                .values()
+                .any(|definition| !definition.local_bindings.is_empty()),
+            "the real recursive fixture must retain a local native edge"
+        );
+
+        let product = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("material-free recursive fixture must produce one closed artifact");
+        assert!(!product.manifest.relocations().is_empty());
+        for definition in product.manifest.definitions() {
+            assert!(definition.code_size() > 0);
+            assert!(definition.materials().is_empty());
+            assert_eq!(
+                definition.local_contexts(),
+                plan.definitions[&definition.identity()]
+                    .local_bindings
+                    .iter()
+                    .map(|binding| binding.target)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let file = object::File::parse(product.object.as_slice()).expect("product ELF must parse");
+        for relocation in product.manifest.relocations() {
+            let source_definition = product
+                .manifest
+                .definitions()
+                .iter()
+                .find(|definition| definition.identity() == relocation.source())
+                .expect("relocation source definition");
+            assert!(
+                source_definition
+                    .local_contexts()
+                    .contains(&relocation.target()),
+                "actual relocation must target a declared context binding"
+            );
+            let source_name =
+                ArtifactFunctionSymbol::new(product.manifest.artifact(), relocation.source())
+                    .linker_name();
+            let source = file
+                .symbol_by_name(&source_name)
+                .expect("relocation source symbol");
+            let section = file
+                .section_by_index(source.section_index().expect("source text section"))
+                .expect("source section must exist");
+            let section_offset = source
+                .address()
+                .checked_add(relocation.offset())
+                .expect("definition-relative relocation offset must fit");
+            assert!(relocation.offset() < source.size());
+            let (_, object_relocation) = section
+                .relocations()
+                .find(|(offset, _)| *offset == section_offset)
+                .expect("manifest offset must resolve within the source definition");
+            let RelocationTarget::Symbol(target_index) = object_relocation.target() else {
+                panic!("reviewed relocation must target a symbol");
+            };
+            let target = file
+                .symbol_by_index(target_index)
+                .expect("relocation target symbol");
+            let expected_target =
+                ArtifactFunctionSymbol::new(product.manifest.artifact(), relocation.target())
+                    .linker_name();
+            assert_eq!(target.name(), Ok(expected_target.as_str()));
+        }
+        product
+            .manifest
+            .validate_object(&product.object)
+            .expect("manifest must retain exact recursive object identity");
+    }
+
+    #[test]
+    fn real_material_bearing_plan_fails_closed_before_object_finish() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_shared_callout_literals", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("literal call-out fixture must plan exactly");
+        let plan = ArtifactConsumerPlan::from_plan(&graph)
+            .expect("literal call-out plan must project exactly");
+
+        assert!(matches!(
+            emit_artifact_module_product(&plan, &module, &bif_table),
+            Err(ArtifactObjectError::MaterialSerializationUnsupported {
+                count,
+                ..
+            }) if count > 0
+        ));
+    }
+
+    #[test]
+    fn complete_product_emission_consumes_every_canonical_recipe_shape() {
         let bif_table = BifTable::new();
         let cases = vec![
-            (
-                "ordinary local graph",
-                s3d_graph_module(),
-                vec![2, 4],
-                ArtifactKeyDigest::new([0x70; 32]),
-            ),
+            ("ordinary local graph", s3d_graph_module(), vec![2, 4]),
             (
                 "single-member fused call",
                 recursion_callout_module(),
                 vec![2, 4],
-                ArtifactKeyDigest::new([0x71; 32]),
             ),
             (
                 "shared fused body and wrappers",
                 fused_pair_module(),
                 vec![2, 4],
-                ArtifactKeyDigest::new([0x72; 32]),
             ),
             (
                 "fused tail bodies",
                 tail_cycle_module("artifact_object_fused_tail", &[2, 4]),
                 vec![2, 4],
-                ArtifactKeyDigest::new([0x73; 32]),
             ),
             (
                 "tail bodies and wrappers",
                 tail_cycle_module("artifact_object_tail_wrappers", &[2, 4, 6]),
                 vec![2, 4, 6],
-                ArtifactKeyDigest::new([0x74; 32]),
             ),
             (
                 "ordinary recursion bodies",
                 non_fused_non_tail_cycle_module(),
                 vec![2, 4],
-                ArtifactKeyDigest::new([0x75; 32]),
             ),
         ];
         let mut recipes = BTreeSet::new();
 
-        for (name, module, roots, artifact) in cases {
-            let (plan, first) =
-                emit_test_artifact_graph(name, &module, roots.clone(), artifact, &bif_table);
-            let (_, second) = emit_test_artifact_graph(name, &module, roots, artifact, &bif_table);
-            assert_eq!(first, second, "{name} object determinism");
-            assert_eq!(
-                first.definitions,
-                plan.definitions.keys().copied().collect::<Vec<_>>(),
-                "{name} complete definition inventory"
-            );
+        for (name, module, roots) in cases {
+            let (plan, first) = emit_test_artifact_graph(&module, roots.clone(), &bif_table);
+            let (_, second) = emit_test_artifact_graph(&module, roots, &bif_table);
             for definition in plan.definitions.values() {
                 recipes.insert(match definition.recipe {
                     ArtifactEmissionRecipe::Ordinary { .. } => "ordinary",
@@ -17522,20 +17765,45 @@ mod tests {
                     ArtifactEmissionRecipe::FusedTail { .. } => "fused-tail",
                 });
             }
-
-            let file = object::File::parse(first.bytes.as_slice()).expect("test object must parse");
-            let relocation_count: usize = file
-                .sections()
-                .map(|section| section.relocations().count())
-                .sum();
-            if plan
-                .definitions
-                .values()
-                .any(|definition| !definition.local_bindings.is_empty())
-            {
+            assert_eq!(first, second, "{name} object determinism");
+            assert_eq!(
+                first
+                    .manifest
+                    .definitions()
+                    .iter()
+                    .map(|definition| definition.identity())
+                    .collect::<Vec<_>>(),
+                plan.definitions.keys().copied().collect::<Vec<_>>(),
+                "{name} complete definition inventory"
+            );
+            for definition in first.manifest.definitions() {
+                let expected_contexts = plan.definitions[&definition.identity()]
+                    .local_bindings
+                    .iter()
+                    .map(|binding| binding.target)
+                    .collect::<Vec<_>>();
                 assert!(
-                    relocation_count > 0,
-                    "{name} must prove its declared local edges in the machine object"
+                    definition.local_contexts() == expected_contexts,
+                    "{name} must preserve the complete dense context inventory"
+                );
+            }
+            let inspected = inspect_artifact_module_object(&first.object, &plan)
+                .expect("finished object must pass exact inspection");
+            assert_eq!(
+                first.manifest.relocations(),
+                inspected.relocations,
+                "{name} manifest must record every actual ELF relocation exactly"
+            );
+            for relocation in first.manifest.relocations() {
+                let source = first
+                    .manifest
+                    .definitions()
+                    .iter()
+                    .find(|definition| definition.identity() == relocation.source())
+                    .expect("relocation source definition");
+                assert!(
+                    source.local_contexts().contains(&relocation.target()),
+                    "{name} actual relocation must target a declared context binding"
                 );
             }
         }
@@ -17546,13 +17814,18 @@ mod tests {
             ArtifactModulePlan::new(&sieve, &key, &bif_table).expect("sieve must plan exactly");
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("sieve plan must project exactly");
-        let first = emit_artifact_module_object(&plan, &sieve, &bif_table)
+        let first = emit_artifact_module_product(&plan, &sieve, &bif_table)
             .expect("complete sieve object must emit");
-        let second = emit_artifact_module_object(&plan, &sieve, &bif_table)
+        let second = emit_artifact_module_product(&plan, &sieve, &bif_table)
             .expect("repeated complete sieve object must emit");
         assert_eq!(first, second);
         assert_eq!(
-            first.definitions,
+            first
+                .manifest
+                .definitions()
+                .iter()
+                .map(|definition| definition.identity())
+                .collect::<Vec<_>>(),
             plan.definitions.keys().copied().collect::<Vec<_>>()
         );
         for definition in plan.definitions.values() {
@@ -17583,13 +17856,7 @@ mod tests {
     fn finished_object_rejects_a_defined_but_unbound_local_relocation() {
         let bif_table = BifTable::new();
         let module = fused_pair_module();
-        let (mut plan, object) = emit_test_artifact_graph(
-            "unbound fused pair",
-            &module,
-            [2, 4],
-            ArtifactKeyDigest::new([0x76; 32]),
-            &bif_table,
-        );
+        let (mut plan, object) = emit_test_artifact_graph(&module, [2, 4], &bif_table);
         assert!(
             plan.definitions
                 .values()
@@ -17600,7 +17867,7 @@ mod tests {
         }
 
         assert!(matches!(
-            validate_artifact_module_object(&object.bytes, &plan),
+            inspect_artifact_module_object(&object.object, &plan),
             Err(ArtifactObjectError::UnboundLocalRelocation { .. })
         ));
     }
@@ -17617,7 +17884,7 @@ mod tests {
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
         assert!(matches!(
-            emit_artifact_module_object(&plan, &module, &bif_table),
+            emit_artifact_module_product(&plan, &module, &bif_table),
             Err(ArtifactObjectError::UnsupportedTarget(
                 UnsupportedTarget::Triple(triple)
             )) if triple == "aarch64-unknown-linux-gnu"
@@ -17638,7 +17905,7 @@ mod tests {
             ArtifactConsumerPlan::from_plan(&graph).expect("test graph must project exactly");
 
         assert!(matches!(
-            emit_artifact_module_object(&plan, &module, &bif_table),
+            emit_artifact_module_product(&plan, &module, &bif_table),
             Err(ArtifactObjectError::NonPersistentPlan)
         ));
     }
@@ -17705,7 +17972,7 @@ mod tests {
             "the final machine object must contain the import relocation under test"
         );
         assert!(matches!(
-            validate_artifact_module_object(&bytes, &plan),
+            inspect_artifact_module_object(&bytes, &plan),
             Err(ArtifactObjectError::UndefinedSymbol { symbol })
                 if symbol == "forbidden_machine_import"
         ));

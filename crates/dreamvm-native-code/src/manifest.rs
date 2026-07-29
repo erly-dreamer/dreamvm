@@ -874,18 +874,6 @@ impl ArtifactManifest {
                 });
             }
         }
-        for definition in &self.definitions {
-            for &target in &definition.local_contexts {
-                if !self.relocations.iter().any(|relocation| {
-                    relocation.source == definition.identity && relocation.target == target
-                }) {
-                    return Err(ArtifactManifestError::MissingLocalRelocation {
-                        definition: definition.identity,
-                        target,
-                    });
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1142,13 +1130,6 @@ pub enum ArtifactManifestError {
         /// Calling definition.
         definition: NativeFunctionIdentity,
         /// Target missing from the source context table.
-        target: NativeFunctionIdentity,
-    },
-    /// A dense local-context binding has no corresponding text relocation.
-    MissingLocalRelocation {
-        /// Calling definition.
-        definition: NativeFunctionIdentity,
-        /// Bound target without a text relocation.
         target: NativeFunctionIdentity,
     },
     /// A relocation site is outside its source symbol.
@@ -1852,6 +1833,56 @@ mod tests {
                 vec![out_of_range],
             ),
             Err(ArtifactManifestError::RelocationOffset { .. })
+        ));
+    }
+
+    #[test]
+    fn relocation_free_dense_context_bindings_round_trip() {
+        let (_, body) = identities();
+        let mut definitions = definitions(false);
+        definitions[1].local_contexts.push(body);
+        let manifest = ArtifactManifest::try_new(
+            key(),
+            ArtifactObjectIdentity::from_bytes(b"object"),
+            abi(),
+            definitions,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("unused cross and self bindings need no fabricated relocation");
+        let bytes = manifest.canonical_bytes();
+        assert_eq!(
+            ArtifactManifest::decode(&bytes, ArtifactManifestDecodeLimits::default()),
+            Ok(manifest)
+        );
+    }
+
+    #[test]
+    fn actual_relocation_requires_a_declared_context_binding() {
+        let (entry, body) = identities();
+        let mut definitions = definitions(false);
+        definitions[0].local_contexts.clear();
+        assert!(matches!(
+            ArtifactManifest::try_new(
+                key(),
+                ArtifactObjectIdentity::from_bytes(b"object"),
+                abi(),
+                definitions,
+                Vec::new(),
+                vec![ArtifactRelocation::new(
+                    entry,
+                    4,
+                    body,
+                    ArtifactRelocationKind::PltRelative,
+                    ArtifactRelocationEncoding::X86Branch,
+                    32,
+                    -4,
+                )],
+            ),
+            Err(ArtifactManifestError::UnboundRelocationTarget {
+                definition,
+                target,
+            }) if definition == entry && target == body
         ));
     }
 

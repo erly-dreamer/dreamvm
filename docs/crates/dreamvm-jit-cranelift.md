@@ -285,9 +285,9 @@ strictly JIT-only: it creates the `JITBuilder`, binds the process-lifetime
 runtime-helper table, owns arena memory, finalizes definitions behind the panic/poison
 boundary, extracts executable pointers, publishes dispatch entries, and (under
 `unsafe-jit`) invokes generated code. A private, non-executing object adapter
-emits the complete admitted definition graph for one exact module. The object
-is still an internal proof rather than an AOT product because no manifest,
-static-link consumer, or runtime binding path consumes it.
+emits the complete admitted material-free definition graph for one exact
+module as a single object-plus-manifest product. This remains an internal AOT
+product because no static-link consumer or runtime binding path consumes it.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
@@ -349,8 +349,9 @@ the definition graph; digest-only subset construction is test-only.
 Lowering hands every completed CLIF body to one backend-neutral definition
 seam with its already-declared `FuncId`; JIT binding ownership remains a
 separate adapter concern. The object adapter now uses this seam for every
-definition in the complete graph. No manifest, runtime registry, or AOT product
-is present.
+definition in the complete graph. Its consumer projection also retains the
+planner's rejected-entry inventory so bytecode-only fallback remains explicit
+in the manifest.
 
 Every planned definition carries a complete value-only emission recipe. The
 recipe distinguishes ordinary lowering, the list-filter specialization chosen
@@ -381,9 +382,13 @@ Cranelift version, baseline x86_64 Linux target, and initial static-object
 policy. It declares every catalog entry and internal body before lowering any
 recipe. Ordinary, specialized, recursion, fused, tail, shared-body, and wrapper
 recipes then use only the arena bindings projected for that definition.
-Runtime material values remain a manifest concern: reusable text refers to
-their stable context ordinals, so object emission does not serialize or embed
-the JIT material store. The backend emits PIC with frame pointers, no unwind
+Reusable text refers to runtime material values by stable context ordinal, but
+the JIT store is a typed Rust owner rather than a serialization format. The
+adapter therefore retains the lowering inventory and fails closed before
+finishing an object when any definition contains materials. Canonical ETF
+literals, select cases, operand encodings, bit-syntax commands, object data
+symbols, and the matching runtime materializer must land together before that
+boundary can widen. The backend emits PIC with frame pointers, no unwind
 metadata, non-colocated libcalls, and a per-function text section.
 
 After code generation, the adapter parses the final bytes as a relocatable
@@ -393,10 +398,23 @@ undefined symbol fails. A relocation is permitted only from a definition's
 own text section to one of that definition's declared local bindings, using the
 exact x86_64 PLT-relative branch form produced by the accepted PIC backend.
 Section, absolute, unbound, incompatible, and external relocation targets fail
-closed. Focused tests prove byte-for-byte complete-object determinism, every
-canonical recipe family, exact internal edges, and rejection of machine imports
-and defined but unbound targets. Manifest material serialization, static
-linking, runtime registration, and an AOT product remain open.
+closed. That one inspection produces the code sizes and normalized local
+relocations used to construct the manifest; it is not a second independent
+claim about the object. The manifest binds the complete persistent key and
+object digest to exact ABI requirements, stable definitions, linkage, calling
+conventions, dense catalog order, local-context bindings, rejected entries, code
+sizes, and reviewed relocations. Manifest validation then binds the finished
+object bytes back to that inventory. Dense context bindings and machine
+relocations are distinct inventories: SCC planning can retain a binding that
+one definition never calls. Every actual relocation must target a declared
+binding and match the final ELF exactly; a binding without a call site does not
+fabricate a relocation.
+
+Focused tests prove byte-for-byte product determinism, canonical manifest
+encoding, every recipe family, exact internal edges in a real recursive BEAM
+fixture, and rejection of machine imports, defined but unbound targets, and
+material-bearing lowering. Canonical material serialization, static linking,
+and runtime registration remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

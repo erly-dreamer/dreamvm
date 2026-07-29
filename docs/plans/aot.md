@@ -17,14 +17,13 @@ assembly, binding, and an executable workflow exist.
 
 ## Workflow
 
-Checked items are prerequisites already on main. AOT implementation is paused
-at the completed internal artifact-emission proof: canonical recipes, the
-minimum private object consumer, strict import validation, and one deterministic
-ordinary-leaf object are landed. AOT remains unavailable: no checked
-prerequisite implies that DREAM can emit a complete module, link, bind, or
-execute an AOT object. No unchecked phase below is active; reopening one
-requires an explicit portfolio decision and does not implicitly reopen AOT
-packaging, runtime registration, or a user-facing workflow.
+Checked items are prerequisites already on main. AOT implementation is active
+at the internal object-and-manifest boundary. Canonical recipes, complete
+material-free module emission, strict import validation, and a deterministic
+manifest derived from final ELF inspection are landed. Material-bearing plans
+still fail closed until their typed stores have canonical object
+serialization. AOT remains unavailable: no checked prerequisite implies that
+DREAM can link, bind, or execute an AOT object.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -74,10 +73,10 @@ packaging, runtime registration, or a user-facing workflow.
 
 ### A3 — object and assembly path
 
-> **Paused boundary.** The private consumer projection, pre-emission CLIF
-> import validation, and narrow ordinary-leaf object proof are complete. If
-> this program is explicitly reopened, the next slice widens that proof to the
-> complete per-module definition graph and manifest. Static assembly and
+> **Current boundary.** The private consumer projection, complete
+> material-free definition graph, pre-emission CLIF import validation, final
+> ELF inspection, and exact manifest product are complete. Material
+> serialization is the remaining part of the first item. Static assembly and
 > runtime registration remain separate later slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
@@ -92,7 +91,16 @@ packaging, runtime registration, or a user-facing workflow.
   repeated emissions, while a post-lowering machine import relocation is
   rejected.
 - [ ] Emit one deterministic object and complete manifest per exact module
-  artifact; reject unresolved, private, or incompatible imports.
+  artifact; reject unresolved, private, or incompatible imports. The
+  material-free product records exact object identity, ABI requirements,
+  definitions, linkage, calling conventions, catalog order, rejected entries,
+  local-context bindings, code sizes, and reviewed relocations from one
+  final-ELF inspection. Dense context bindings and machine relocations remain
+  distinct: every actual relocation requires a declared binding, while an
+  unused conservative binding does not fabricate a call site. Lowering
+  inventories are retained and material-bearing plans fail closed rather than
+  discarding stores. This item remains open until canonical typed material
+  blobs are emitted into the object and recorded in the manifest.
 - [ ] Make generated `dreamvm build` projects compile or copy exact objects,
   link them statically, retain descriptors under dead stripping, and expose
   artifact provenance without runtime-loaded sidecars.
@@ -122,8 +130,8 @@ The codebase has an exact raw-source identity, deterministic persistent key and
 artifact-local symbols, a versioned two-pointer native entry/context ABI,
 backend-neutral Cranelift declaration/definition/lowering, stable typed
 materialization stores, an indirect validated runtime-helper catalog, and one
-private ordinary-leaf `cranelift-object` proof. JIT finalization and
-executable-memory ownership remain in the JIT adapter.
+private complete material-free object-plus-manifest product. JIT finalization
+and executable-memory ownership remain in the JIT adapter.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -140,8 +148,7 @@ Recipes distinguish ordinary and specialized bodies, canonical SCC members and
 selected entries, standard versus tail calling convention, fused bodies, and
 wrapper-to-body relationships. This closes the definition-recipe prerequisite:
 an adapter consumes the recipe and must not rediscover those relationships or
-infer them from a role. There is still no complete per-module object, manifest,
-static-link consumer, runtime AOT registry, or AOT product.
+infer them from a role.
 
 The private object-consumer projection now retains only those stable values plus
 catalog-versus-internal linkage and dense local-context ordinals. A
@@ -152,18 +159,24 @@ must resolve through namespace zero to an allowed local binding with the exact
 native signature and relocation metadata. Runtime helpers remain indirect
 table calls, while libcalls and every other external symbol class fail closed.
 
-The narrow ordinary-leaf adapter consumes that projection without rerunning
-graph admission. It accepts only the exact baseline target/compiler/codegen
-policy, defines one closed leaf through `ObjectModule`, and rejects runtime
-materials until a manifest can represent them. It then parses the finished
-ELF rather than trusting completed CLIF alone: the exact artifact symbol and
-linkage must be present, every nonempty undefined symbol fails, and the narrow
-leaf product's relocation inventory must be empty. This proves the
-product-side guard against machine-lowering-introduced libcalls. Complete graph
-emission, material serialization, manifests, assembly, registration,
-execution, and product work remain open.
+The complete module adapter consumes that projection without rerunning graph
+admission. It accepts only the exact baseline target/compiler/codegen policy,
+defines the closed graph through one `ObjectModule`, and retains each
+definition's lowering inventory. A nonempty material store fails closed until
+canonical typed blob serialization and its runtime consumer land together.
 
-If object emission later resumes and completes, the
+The adapter parses the finished ELF rather than trusting completed CLIF alone.
+Exact symbols and linkage must match the plan, every nonempty undefined symbol
+fails, and only reviewed local branch relocations are accepted. The same
+inspection inventory supplies definition code sizes and relocations to the
+manifest. The manifest binds the exact persistent key, object digest, ABI
+requirements, definitions, catalog order, local contexts, rejected entries,
+and relocations back to the object bytes. Context bindings describe the dense
+runtime table; relocations independently describe actual final-object call
+sites and must all resolve through that table. Complete material serialization,
+assembly, registration, and execution remain open.
+
+If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
 defines a bounded maintainer use for deterministic artifacts as an offline
 introspection surface. That note does not reopen this program or make AOT

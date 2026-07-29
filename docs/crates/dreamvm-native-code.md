@@ -101,6 +101,11 @@ code.
   the current helper table, every native definition and local-context edge,
   dense typed material identities, rejected entries, and every normalized
   local relocation.
+- Context bindings and machine relocations are distinct inventories. Context
+  bindings describe the complete dense runtime table available to generated
+  code, including conservative SCC members that one definition may not call.
+  Relocations describe actual final-object call sites. Every relocation must
+  target a declared binding, but a binding need not fabricate a relocation.
 - Manifest construction assigns catalog ordinals from canonical definition
   order. Decode rejects schema disagreement, nonzero reserved fields, unknown
   tags, noncanonical order, duplicates, dangling graph edges, invalid ABI
@@ -136,8 +141,8 @@ code.
   insertion-order independent.
 - Manifest tests: round-trip a real-fixture-derived key; prove constructor
   order independence, dense catalog ordinals, object and material integrity
-  checks, closed local bindings, fallback-entry separation, and relocation
-  bounds.
+  checks, closed local bindings, fallback-entry separation, relocation-free
+  dense bindings, unbound-relocation rejection, and relocation bounds.
 - Codec-negative tests: reject damaged magic/version/flags, unknown tags,
   noncanonical inventories, incompatible ABI records, excessive counts,
   truncation, and trailing bytes. Large in-limit counts on truncated input do

@@ -56,7 +56,8 @@
 //!   runtime, and schema dimension of one native artifact.
 //! - [`ArtifactManifest`] binds that exact key to one finished object, its
 //!   closed definition graph, runtime materials, ABI requirements, fallback
-//!   entries, and local relocations.
+//!   entries, dense context bindings, and the distinct local relocations that
+//!   remain at actual call sites in the finished object.
 //! - [`ArtifactFunctionSymbol`] derives a deterministic, portable linker name
 //!   from an exact artifact digest and stable local function identity.
 //! - [`TargetSpec::support`] classifies a target against the initial contract.
