@@ -91,6 +91,11 @@ fn config_fetch(
         // The server died between `whereis` and the monitor: nothing to call and
         // no ref to await on -- the same `noproc` OTP raises for the same race.
         Err(GenCallError::NoProc) => return Err(noproc()),
+        Err(GenCallError::CallingSelf) => {
+            return Err(Exception::exit(Term::atom(erly_symbols::Atom::known(
+                "calling_self",
+            ))));
+        }
         Err(GenCallError::SendFailed) => return Err(Exception::badarg_no_interner()),
     };
 

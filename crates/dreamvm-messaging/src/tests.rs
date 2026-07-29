@@ -44,6 +44,7 @@ struct Pong {
 struct MockProc {
     sends: Vec<(Term, Term)>,
     monitor_ref: Option<TermRef>,
+    monitor_calls: usize,
     whereis: Option<TermPid>,
 }
 
@@ -52,6 +53,7 @@ impl MockProc {
         Self {
             sends: Vec::new(),
             monitor_ref: Some(dream_ref(999)),
+            monitor_calls: 0,
             whereis: None,
         }
     }
@@ -77,6 +79,7 @@ impl BifProcess for MockProc {
     }
 
     fn monitor(&mut self, _ctx: &mut (), _target: &TermPid) -> Option<TermRef> {
+        self.monitor_calls += 1;
         self.monitor_ref.clone()
     }
 
@@ -475,6 +478,20 @@ fn gen_call_send_reports_no_proc_when_the_server_cannot_be_monitored() {
         gen_call_send(&mut env, &dream_pid(20), Ping { seq: 1 }),
         Err(GenCallError::NoProc),
     ));
+}
+
+#[test]
+fn gen_call_send_rejects_self_before_monitoring_or_sending() {
+    let mut mock = MockProc::new();
+    let mut ctx = ();
+    let self_pid = dream_pid(1);
+    let mut env = Env::new_bif(&mut mock, &mut ctx, self_pid.clone());
+    assert!(matches!(
+        gen_call_send(&mut env, &self_pid, Ping { seq: 1 }),
+        Err(GenCallError::CallingSelf),
+    ));
+    assert_eq!(mock.monitor_calls, 0);
+    assert!(mock.sends.is_empty());
 }
 
 // ---------------------------------------------------------------------------

@@ -59,7 +59,9 @@ follow its normal timeout behavior.
 `gen_call_send` emits the plain-reference form expected by the scheduler's
 selective receive path. Off-VM callers use a process alias managed by the host
 runtime, where a timed-out call can cancel its alias and safely discard a late
-reply.
+reply. Like OTP, an in-scheduler synchronous call to the caller's own pid is
+rejected as `calling_self` before DREAM creates a monitor or sends a message;
+the caller maps that typed error to an exit.
 
 ## Ownership and suspension
 

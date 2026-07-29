@@ -28,6 +28,11 @@ impl GenCallRef {
 /// Why [`gen_call_send`] could not issue the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenCallError {
+    /// The caller targeted its own process.
+    ///
+    /// A synchronous call cannot be serviced while that same process waits for
+    /// the reply, so OTP exits with `calling_self` before monitoring or sending.
+    CallingSelf,
     /// The server could not be monitored (not alive, or not a local process):
     /// there is no one to call and no ref to await on.
     NoProc,
@@ -38,6 +43,7 @@ pub enum GenCallError {
 impl std::fmt::Display for GenCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CallingSelf => f.write_str("synchronous call targeted the calling process"),
             Self::NoProc => f.write_str("call target is not a monitorable local process"),
             Self::SendFailed => f.write_str("call request could not be sent"),
         }
@@ -60,19 +66,25 @@ impl std::error::Error for GenCallError {}
 ///
 /// # Errors
 ///
-/// Returns [`GenCallError::NoProc`] when the target cannot be monitored and
-/// [`GenCallError::SendFailed`] when the request cannot be sent.
+/// Returns [`GenCallError::CallingSelf`] before any monitor or send side effect
+/// when the target is the caller, [`GenCallError::NoProc`] when the target
+/// cannot be monitored, and [`GenCallError::SendFailed`] when the request
+/// cannot be sent.
 pub fn gen_call_send<E: EnvOps + ?Sized, R: Request>(
     env: &mut E,
     server: &Pid,
     req: R,
 ) -> Result<GenCallRef, GenCallError> {
+    let self_pid = env.self_pid();
+    if server == &self_pid {
+        return Err(GenCallError::CallingSelf);
+    }
+
     // Monitoring the server both mints the correlation ref and gives the caller
     // the DOWN it needs if the server dies mid-call (the OTP local-infinity
     // do_call contract). `None` means the server is not a monitorable local
     // process -- nothing to call.
     let mref = env.monitor(server).ok_or(GenCallError::NoProc)?;
-    let self_pid = env.self_pid();
 
     // {'$gen_call', {self(), Mref}, Req}
     let tag = Term::reference(mref.clone());
