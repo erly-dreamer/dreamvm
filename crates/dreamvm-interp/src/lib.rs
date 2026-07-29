@@ -11728,6 +11728,10 @@ fn copy_process_bif_args(args: &[Term]) -> SmallVec<[Term; 4]> {
     args.iter().cloned().collect()
 }
 
+fn copy_dynamic_apply_registers(registers: &[Term]) -> SmallVec<[Term; 4]> {
+    registers.iter().cloned().collect()
+}
+
 /// [`dispatch_process_bif_slot`] for a call whose arguments are already an owned
 /// slice independent of the process's register file -- the `apply_fun` re-entry
 /// (a dynamically-applied `fun M:F/A` that resolves to a process BIF).
@@ -18744,9 +18748,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
-    fn install_dynamic_apply_args(&mut self, args: &[Term]) -> Vec<Term> {
+    fn install_dynamic_apply_args(&mut self, args: &[Term]) -> SmallVec<[Term; 4]> {
         let saved_len = args.len().min(self.process.x_regs.len());
-        let saved = self.process.x_regs[..saved_len].to_vec();
+        let saved = copy_dynamic_apply_registers(&self.process.x_regs[..saved_len]);
         if let Some(last) = args.len().checked_sub(1) {
             self.process.ensure_x(last);
         }
@@ -18756,7 +18760,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         saved
     }
 
-    fn restore_dynamic_apply_args(&mut self, saved: Vec<Term>) {
+    fn restore_dynamic_apply_args(&mut self, saved: SmallVec<[Term; 4]>) {
         for (i, term) in saved.into_iter().enumerate() {
             self.process.x_regs[i] = term;
         }
@@ -35737,6 +35741,18 @@ mod tests {
 
         assert_eq!(copied.as_slice(), args.as_slice());
         assert!(!copied.spilled(), "common BIF arities must not allocate");
+    }
+
+    #[test]
+    fn common_dynamic_apply_register_saves_stay_inline() {
+        let registers = [Term::int(1), Term::int(2), Term::int(3), Term::int(4)];
+        let saved = copy_dynamic_apply_registers(&registers);
+
+        assert_eq!(saved.as_slice(), registers.as_slice());
+        assert!(
+            !saved.spilled(),
+            "common dynamic apply arities must not allocate"
+        );
     }
 
     /// OTP's `+fnuw` policy does more than drop an undecodable directory
