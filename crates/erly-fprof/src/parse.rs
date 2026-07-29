@@ -207,33 +207,11 @@ fn parse_call(
             ),
         });
     }
-    let callee = match parse_mfa_or_args(&payload[0]) {
-        Some(FprofMfaArgs::Arity(mfa)) => mfa,
-        Some(FprofMfaArgs::Args {
-            module,
-            function,
-            args,
-        }) => {
-            // Reduce arg-list form to arity form. The arg list
-            // is dropped for the typed `Call` variant; callers
-            // that need argument values can read the arg-list
-            // form by enabling fprof's `arity=false` flag and
-            // walking the raw events directly. For v0.1 the
-            // typed callee carries arity only.
-            Mfa {
-                module,
-                function,
-                arity: args.len() as u32,
-            }
-        }
-        None => {
-            return Err(FprofError::FieldShape {
-                frame_index,
-                field: "call.MFA",
-                detail: format!("{:?}", payload[0]),
-            });
-        }
-    };
+    let callee = parse_mfa_reducing_args(&payload[0]).ok_or_else(|| FprofError::FieldShape {
+        frame_index,
+        field: "call.MFA",
+        detail: format!("{:?}", payload[0]),
+    })?;
     let caller = parse_cp(&payload[1]).map_err(|detail| FprofError::FieldShape {
         frame_index,
         field: "call.cp",
@@ -276,23 +254,13 @@ where
     // `{M, F, ArgList}`. fprof's `mfarity/1` (`fprof.erl:1402`)
     // collapses both at handler time; we mirror that by reducing
     // arg-list to arity here.
-    match parse_mfa_or_args(&payload[0]) {
-        Some(FprofMfaArgs::Arity(mfa)) => Ok(build(Some(mfa))),
-        Some(FprofMfaArgs::Args {
-            module,
-            function,
-            args,
-        }) => Ok(build(Some(Mfa {
-            module,
-            function,
-            arity: args.len() as u32,
-        }))),
-        None => Err(FprofError::FieldShape {
+    parse_mfa_reducing_args(&payload[0])
+        .map(|mfa| build(Some(mfa)))
+        .ok_or_else(|| FprofError::FieldShape {
             frame_index,
             field: "return_to.MFA",
             detail: format!("{:?}", payload[0]),
-        }),
-    }
+        })
 }
 
 fn parse_single_mfa_or_zero<F>(
@@ -319,23 +287,13 @@ where
     if matches!(&payload[0], Term::SmallInteger(0) | Term::Integer(0)) {
         return Ok(build(None));
     }
-    match parse_mfa_or_args(&payload[0]) {
-        Some(FprofMfaArgs::Arity(mfa)) => Ok(build(Some(mfa))),
-        Some(FprofMfaArgs::Args {
-            module,
-            function,
-            args,
-        }) => Ok(build(Some(Mfa {
-            module,
-            function,
-            arity: args.len() as u32,
-        }))),
-        None => Err(FprofError::FieldShape {
+    parse_mfa_reducing_args(&payload[0])
+        .map(|mfa| build(Some(mfa)))
+        .ok_or_else(|| FprofError::FieldShape {
             frame_index,
             field: "in_out.MFA",
             detail: format!("{:?}", payload[0]),
-        }),
-    }
+        })
 }
 
 fn parse_gc(
@@ -531,6 +489,41 @@ fn parse_mfa_or_args(term: &Term) -> Option<FprofMfaArgs> {
         });
     }
     None
+}
+
+/// Parse an MFA while reducing an argument-list third element to its
+/// arity without cloning the arguments. Call, return, in, and out
+/// events retain only [`Mfa`]; spawned events use
+/// [`parse_mfa_or_args`] because their public shape preserves values.
+fn parse_mfa_reducing_args(term: &Term) -> Option<Mfa> {
+    let els = match term {
+        Term::Tuple(t) if t.len() == 3 => t,
+        _ => return None,
+    };
+    let module = atom_of(&els[0])?;
+    let function = atom_of(&els[1])?;
+    let arity = term_to_u32(&els[2]).or_else(|| proper_list_len(&els[2]))?;
+    Some(Mfa {
+        module,
+        function,
+        arity,
+    })
+}
+
+fn proper_list_len(term: &Term) -> Option<u32> {
+    let mut len = 0_u32;
+    let mut current = term;
+    loop {
+        match current {
+            Term::Nil => return Some(len),
+            Term::List { elements, tail } => {
+                let segment_len = u32::try_from(elements.len()).ok()?;
+                len = len.checked_add(segment_len)?;
+                current = tail.as_ref();
+            }
+            _ => return None,
+        }
+    }
 }
 
 fn proper_list_elements(term: &Term) -> Option<Vec<Term>> {
@@ -955,6 +948,48 @@ mod tests {
                 assert_eq!(m.function.as_str(), "f");
             }
             other => panic!("expected Spawned, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_spawned_with_chained_arg_list() {
+        let parent = Term::Pid(erly_symbols::Pid::new(
+            Atom::from_utf8(b"node@host").expect("valid atom"),
+            100,
+            0,
+            1,
+        ));
+        let args = Term::List {
+            elements: vec![atom("a"), atom("b")],
+            tail: Box::new(Term::List {
+                elements: vec![atom("c")],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("spawned"),
+            parent,
+            Term::Tuple(vec![atom("m"), atom("f"), args]),
+            ts(),
+        ]);
+
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Spawned {
+                init:
+                    FprofMfaArgs::Args {
+                        module,
+                        function,
+                        args,
+                    },
+                ..
+            } => {
+                assert_eq!(module.as_str(), "m");
+                assert_eq!(function.as_str(), "f");
+                assert_eq!(args, vec![atom("a"), atom("b"), atom("c")]);
+            }
+            other => panic!("expected Spawned with args, got {other:?}"),
         }
     }
 
