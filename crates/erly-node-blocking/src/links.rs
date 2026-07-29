@@ -101,6 +101,12 @@ pub(crate) struct MonitorRegistry {
     monitors: HashMap<Ref, MonitorEntry>,
     /// Reverse index: target_pid -> Vec<Ref> for efficient cleanup on disconnect.
     by_target_pid: HashMap<Pid, Vec<Ref>>,
+    /// Resolved target pid for each name-targeted monitor reference.
+    ///
+    /// The monitor entry retains the registered name because OTP reports that
+    /// name in `DOWN`. This companion index lets removal find the corresponding
+    /// `by_target_pid` bucket without scanning every monitored pid.
+    name_target_pid_by_ref: HashMap<Ref, Pid>,
     /// Reverse index: source_pid -> Vec<Ref> for process teardown.
     by_source_pid: HashMap<Pid, Vec<Ref>>,
     /// Target node for named-remote monitors (`MonitorTarget::Name` entries that
@@ -118,6 +124,7 @@ impl MonitorRegistry {
         Self {
             monitors: HashMap::new(),
             by_target_pid: HashMap::new(),
+            name_target_pid_by_ref: HashMap::new(),
             by_source_pid: HashMap::new(),
             named_target_node: HashMap::new(),
         }
@@ -193,9 +200,10 @@ impl MonitorRegistry {
             .or_default()
             .push(ref_.clone());
         self.by_target_pid
-            .entry(resolved)
+            .entry(resolved.clone())
             .or_default()
             .push(ref_.clone());
+        self.name_target_pid_by_ref.insert(ref_.clone(), resolved);
         self.monitors.insert(
             ref_,
             MonitorEntry {
@@ -215,29 +223,27 @@ impl MonitorRegistry {
                 self.by_source_pid.remove(&entry.from);
             }
         }
-        match entry.target {
-            // Pid target: indexed by the target pid -- O(1) bucket lookup.
-            MonitorTarget::Pid(ref pid) => {
-                if let Some(refs) = self.by_target_pid.get_mut(pid) {
-                    refs.retain(|r| r != ref_);
-                    if refs.is_empty() {
-                        self.by_target_pid.remove(pid);
-                    }
-                }
-            }
-            // Name target: an inbound name monitor (`add_name_targeted`) is
-            // indexed in `by_target_pid` under the resolved pid, which the
-            // entry does not record. Scan buckets to evict the ref. Local /
-            // outbound name monitors are absent from the index, so the scan
-            // is a no-op for them.
+        match &entry.target {
+            MonitorTarget::Pid(pid) => self.remove_target_ref(pid, ref_),
             MonitorTarget::Name(_) => {
-                self.by_target_pid.retain(|_, refs| {
-                    refs.retain(|r| r != ref_);
-                    !refs.is_empty()
-                });
+                if let Some(pid) = self.name_target_pid_by_ref.remove(ref_) {
+                    self.remove_target_ref(&pid, ref_);
+                }
             }
         }
         Some(entry)
+    }
+
+    fn remove_target_ref(&mut self, pid: &Pid, ref_: &Ref) {
+        let remove_bucket = if let Some(refs) = self.by_target_pid.get_mut(pid) {
+            refs.retain(|candidate| candidate != ref_);
+            refs.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.by_target_pid.remove(pid);
+        }
     }
 
     /// Target node for a named-remote monitor ref, if recorded.
@@ -333,5 +339,56 @@ mod tests {
         registry.remove(&named_ref);
         assert!(registry.refs_for_source_pid(&source).is_empty());
         assert!(!registry.has_pid(&source));
+    }
+
+    #[test]
+    fn named_target_index_removes_only_the_referenced_monitor() {
+        let source_a = pid(1);
+        let source_b = pid(2);
+        let shared_target = pid(3);
+        let other_target = pid(4);
+        let ref_a = reference(1);
+        let ref_b = reference(2);
+        let ref_other = reference(3);
+        let mut registry = MonitorRegistry::new();
+
+        registry.add_name_targeted(
+            ref_a.clone(),
+            source_a.clone(),
+            Atom::known("service"),
+            shared_target.clone(),
+        );
+        registry.add_name_targeted(
+            ref_b.clone(),
+            source_b,
+            Atom::known("service"),
+            shared_target.clone(),
+        );
+        registry.add_name_targeted(
+            ref_other.clone(),
+            source_a,
+            Atom::known("other_service"),
+            other_target.clone(),
+        );
+
+        registry.remove(&ref_a);
+
+        assert_eq!(
+            registry.by_target_pid.get(&shared_target),
+            Some(&vec![ref_b.clone()])
+        );
+        assert_eq!(
+            registry.by_target_pid.get(&other_target),
+            Some(&vec![ref_other.clone()])
+        );
+        assert!(!registry.name_target_pid_by_ref.contains_key(&ref_a));
+        assert_eq!(
+            registry.name_target_pid_by_ref.get(&ref_b),
+            Some(&shared_target)
+        );
+        assert_eq!(
+            registry.name_target_pid_by_ref.get(&ref_other),
+            Some(&other_target)
+        );
     }
 }

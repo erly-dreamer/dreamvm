@@ -2331,6 +2331,8 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   Monitor refs are reverse-indexed by source pid, so terminating a
   watcher visits only monitors that process created rather than
   scanning the full registry.
+  Name-targeted monitors retain a ref-to-resolved-pid index, so
+  demonitor updates only the affected target bucket.
   `process_info(Pid, registered_name)` uses the same O(1) reverse
   lookup rather than sorting the complete name table. Backpressure
   release checks temporarily take ownership of their paused-pid
