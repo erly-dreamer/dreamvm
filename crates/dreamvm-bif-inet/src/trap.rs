@@ -8,6 +8,7 @@
 use std::future::Future;
 
 use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::CancelToken;
 use dreamvm_term::{OffHeapTerm, Term};
 
 type TrapResult = Result<Term, Exception>;
@@ -18,6 +19,15 @@ fn closed_dead() -> TrapResult {
         Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom is valid UTF-8"))
     };
     Ok(Term::tuple(vec![atom(b"error"), atom(b"closed")]))
+}
+
+/// Raise `system_limit` if a blocking worker ends without publishing a result.
+///
+/// Unlike socket I/O, a local host operation has no meaningful `{error,
+/// closed}` result. Worker loss and admission failure are runtime resource
+/// failures, so they share the same exception shape.
+fn blocking_worker_dead() -> TrapResult {
+    Err(Exception::system_limit())
 }
 
 /// Drive an I/O future as a native trap.
@@ -47,5 +57,25 @@ where
         future,
         move |data| Ok(build(data)),
         closed_dead,
+    )
+}
+
+/// Drive blocking host work while deferring BEAM term construction until
+/// resume.
+///
+/// Scheduler-attributed calls use the shared bounded blocking pool and return
+/// a trap. Off-slot native calls run synchronously. `op` receives a
+/// cancellation token for operations that can check between bounded units of
+/// work.
+pub fn trap_blocking_build<OP, T, B>(op: OP, build: B) -> Result<NativeOutcome, Exception>
+where
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    T: Send + 'static,
+    B: FnOnce(T) -> Term + Send + 'static,
+{
+    dreamvm_resources::native_trap::trap_blocking_with(
+        op,
+        move |data| Ok(build(data)),
+        blocking_worker_dead,
     )
 }

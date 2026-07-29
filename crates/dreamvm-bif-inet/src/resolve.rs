@@ -4,6 +4,8 @@
 //! DREAM does not host that port program, so this module intercepts the public
 //! cross-module entry points. Forward lookup uses the OS resolver through
 //! Tokio; reverse lookup covers the hosts file and OTP's loopback self-entry.
+//! Both OS resolver calls and local filesystem lookups leave the scheduler
+//! through native traps; only validation and result construction run in-slot.
 //!
 //! # Why a BIF and not bytecode
 //!
@@ -45,7 +47,7 @@ use dreamvm_term::{ReprView, Term};
 use crate::atoms::{
     atom_eafnosupport, atom_einval, atom_error, atom_inet, atom_inet6, atom_nxdomain, atom_ok,
 };
-use crate::trap::trap_io_build;
+use crate::trap::{trap_blocking_build, trap_io_build};
 
 /// `{ok, Inner}`.
 fn ok_tuple(inner: Term) -> Term {
@@ -375,28 +377,27 @@ fn gethostbyaddr_impl(address: Term) -> Result<NativeOutcome, Exception> {
         None => return wrap(error_tuple(atom_einval())),
     };
 
-    // Consult the hosts file first -- this is what the `native` resolver
-    // (`getnameinfo` via `nss-files`) returns for the addresses OTP resolves
-    // locally, and it takes precedence over the loopback self-entry. On a box
-    // with the standard `127.0.0.1 localhost` line this yields `"localhost"`,
-    // matching OTP.
-    if let Some(name) = hosts_file_name_for(ip) {
-        return wrap(ok_tuple(make_hostent(&name, ip)));
-    }
+    // Reading `/etc/hosts` (and, for the loopback fallback, the kernel hostname
+    // file) may block on filesystem I/O. Preserve the current hosts-first
+    // lookup and per-call freshness, but run it on DREAM's bounded blocking
+    // pool so a slow mount cannot pin a scheduler slot. The worker returns
+    // plain Rust data; the hostent term is built only after the process resumes.
+    trap_blocking_build(
+        move |_cancel| local_reverse_name(ip),
+        move |name| match name {
+            Some(name) => ok_tuple(make_hostent(&name, ip)),
+            None => error_tuple(atom_nxdomain()),
+        },
+    )
+}
 
-    // Loopback self-entry: OTP's `[]`-tail special case answers the local
-    // hostname for the loopback addresses even when every lookup method misses
-    // (`inet.erl:3912-3915`). Only reached if the hosts file has no entry for
-    // the loopback address.
-    if ip.is_loopback()
-        && let Some(name) = os_hostname()
-    {
-        return wrap(ok_tuple(make_hostent(&name, ip)));
-    }
-
-    // No hosts-file entry and not a loopback self-entry -> nxdomain, exactly
-    // what OTP returns when `native`/`file` all miss.
-    wrap(error_tuple(atom_nxdomain()))
+/// Resolve the local reverse-lookup subset in OTP order.
+///
+/// The hosts file wins. If it misses, OTP's final lookup-list clause supplies
+/// the machine hostname for loopback addresses. A general PTR query is outside
+/// DREAM's current reverse-resolution scope.
+fn local_reverse_name(ip: IpAddr) -> Option<String> {
+    hosts_file_name_for(ip).or_else(|| ip.is_loopback().then(os_hostname).flatten())
 }
 
 /// Classify a `gethostbyaddr` Address: an ip_address() tuple or an IP-literal
@@ -533,7 +534,11 @@ mod tests {
     //! true differential against C BEAM; the resolver arms exercise loopback
     //! and the hosts file, which are deterministic on a box with the standard
     //! `/etc/hosts` `127.0.0.1 localhost` entry.
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
     use dreamvm_error::NativeOutcome;
+    use dreamvm_resources::{async_bif, blocking_pool};
 
     use super::*;
 
@@ -557,6 +562,11 @@ mod tests {
 
     fn fam(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
     }
 
     /// `{error, Atom}` matcher.
@@ -738,6 +748,52 @@ mod tests {
         };
         assert_eq!(tuple_ints(addr), vec![127, 0, 0, 1]);
         assert!(matches!(atail.view(), ReprView::Nil));
+    }
+
+    /// A reverse lookup issued from a scheduler-attributed call must yield
+    /// before reading `/etc/hosts`. The bounded blocking worker returns the
+    /// plain hostname and the resumed process builds the hostent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attributed_gethostbyaddr_traps_and_completes() {
+        let accounting = std::sync::Arc::new(
+            blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+        let outcome =
+            bif_gethostbyaddr_1_inner(v4(127, 0, 0, 1)).expect("reverse-lookup admission");
+        async_bif::clear_current_pid();
+        blocking_pool::clear_current();
+
+        let NativeOutcome::Trap(mut trap) = outcome else {
+            panic!("scheduler-attributed reverse lookup must trap, got {outcome:?}");
+        };
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            match trap.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.expect("reverse-lookup completion"),
+                Poll::Pending if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Poll::Pending => panic!("reverse-lookup trap did not complete"),
+            }
+        };
+
+        let inner = ok_inner(&result);
+        let ReprView::Tuple(hostent) = inner.view() else {
+            panic!("expected hostent, got {inner:?}");
+        };
+        assert_eq!(
+            crate::tcp::collect_list_bytes_pub(&hostent[1]).unwrap(),
+            b"localhost"
+        );
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "blocking-pool accounting must drain after completion"
+        );
     }
 
     #[test]

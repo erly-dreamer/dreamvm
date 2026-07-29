@@ -20,6 +20,8 @@
 //! `{could_not_start_server,inet_gethost_native}` under the default `[native]`
 //! lookup. The hermetic workaround was `inet_db:set_lookup([file])`; this test
 //! exercises the DEFAULT `[native]` path with no workaround.
+//! It also probes `gethostbyaddr/1,2`, because all three reverse entry points
+//! share DREAM's scheduler-safe hosts-file implementation.
 //!
 //! ## Why an escript differential
 //!
@@ -37,17 +39,20 @@ use std::process::Command;
 
 use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
-/// The probe script: each `_tm` entry point on a literal IP / loopback, plus
-/// the headline `ssh:connect` to a literal IP under the DEFAULT `[native]`
-/// lookup (no `set_lookup([file])` workaround). Wrapped in `try`/`catch` so a
-/// crash surfaces as a printed `{caught,...}` line rather than a non-zero exit
-/// -- making any regression visible in the byte-compared stdout.
+/// The probe script: each `_tm` entry point and the public reverse siblings on
+/// a literal IP / loopback, plus the headline `ssh:connect` to a literal IP
+/// under the DEFAULT `[native]` lookup (no `set_lookup([file])` workaround).
+/// Wrapped in `try`/`catch` so a crash surfaces as a printed `{caught,...}`
+/// line rather than a non-zero exit -- making any regression visible in the
+/// byte-compared stdout.
 const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     p("getaddr_tm", fun() -> inet:getaddr_tm("127.0.0.1", inet, infinity) end),
     p("getaddrs_tm", fun() -> inet:getaddrs_tm("127.0.0.1", inet, infinity) end),
     p("gethostbyname_tm", fun() -> inet:gethostbyname_tm("127.0.0.1", inet, infinity) end),
+    p("gethostbyaddr_1", fun() -> inet:gethostbyaddr({127,0,0,1}) end),
+    p("gethostbyaddr_2", fun() -> inet:gethostbyaddr({127,0,0,1}, infinity) end),
     p("gethostbyaddr_tm", fun() -> inet:gethostbyaddr_tm({127,0,0,1}, infinity) end),
     application:ensure_all_started(ssh),
     p("ssh_connect_litip", fun() ->
@@ -74,6 +79,8 @@ fn result_lines(stdout: &[u8]) -> Vec<String> {
             l.starts_with("getaddr_tm=")
                 || l.starts_with("getaddrs_tm=")
                 || l.starts_with("gethostbyname_tm=")
+                || l.starts_with("gethostbyaddr_1=")
+                || l.starts_with("gethostbyaddr_2=")
                 || l.starts_with("gethostbyaddr_tm=")
                 || l.starts_with("ssh_connect_litip=")
         })
@@ -108,14 +115,17 @@ fn dream_inet_gethost_tm_matches_otp() {
         .expect("spawn dreamvm escript");
     let dream_lines = result_lines(&dream_out.stdout);
 
-    // Sanity: OTP resolves all four `_tm` entry points and reaches TCP for the
-    // literal-IP ssh:connect (econnrefused, nothing listening on port 1).
+    // Sanity: OTP resolves all four `_tm` entry points, both public reverse
+    // siblings, and reaches TCP for the literal-IP ssh:connect (econnrefused,
+    // nothing listening on port 1).
     assert_eq!(
         otp_lines,
         vec![
             "getaddr_tm={ok,{127,0,0,1}}",
             "getaddrs_tm={ok,[{127,0,0,1}]}",
             "gethostbyname_tm={ok,{hostent,\"127.0.0.1\",[],inet,4,[{127,0,0,1}]}}",
+            "gethostbyaddr_1={ok,{hostent,\"localhost\",[],inet,4,[{127,0,0,1}]}}",
+            "gethostbyaddr_2={ok,{hostent,\"localhost\",[],inet,4,[{127,0,0,1}]}}",
             "gethostbyaddr_tm={ok,{hostent,\"localhost\",[],inet,4,[{127,0,0,1}]}}",
             "ssh_connect_litip={error,econnrefused}",
         ],

@@ -45,9 +45,10 @@
 //! the `prim_socket` and `prim_net` public APIs.
 //!
 //! Wait-bearing work never blocks a scheduler slot. Classic operations trap
-//! and resume through [`trap_io`]; modern `socket` accept, connect, send, and
-//! receive use OTP's select-message protocol. Non-waiting host operations stay
-//! synchronous.
+//! and resume through [`trap_io`]; classic reverse lookup uses the bounded
+//! blocking-trap pool; modern `socket` accept, connect, send, and receive use
+//! OTP's select-message protocol. Pure validation and non-blocking host
+//! operations stay synchronous.
 //!
 //! ## Main entry points
 //!
@@ -56,8 +57,8 @@
 //! - [`TcpRegistry`] / [`UdpRegistry`]: per-VM classic socket registries.
 //! - [`PrimSocketRegistry`]: per-VM modern `socket` handle registry.
 //! - [`InetMonitorRegistry`]: per-VM `inet:monitor/1` watcher registry.
-//! - [`trap_io`] / [`trap_io_build`]: I/O trap adapters over the shared native
-//!   trap machinery in `dreamvm-resources`.
+//! - [`trap_io`] / [`trap_io_build`]: async I/O trap adapters over the shared
+//!   native trap machinery in `dreamvm-resources`.
 //!
 //! ## Related crates
 //!

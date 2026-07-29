@@ -58,7 +58,8 @@ discarded without permitting handle-key reuse after `2^32` allocations.
 - A wait-bearing operation must never call `block_on` from a scheduler slot.
   Classic operations trap and park the calling process. `prim_socket`
   `accept`, `connect`, `send`, `sendto`, `recv`, and `recvfrom` use nonblocking
-  attempts plus OTP-compatible select notifications.
+  attempts plus OTP-compatible select notifications. Classic reverse lookup
+  runs through the bounded blocking-trap pool.
 - Trap producers store their result before waking the scheduler. Term
   construction that depends on a process region happens after resume, not on a
   worker. The shared blocking-trap producer uses Tokio's blocking pool when a
@@ -188,6 +189,10 @@ The crate implements the `inet` address parsers and formatter, forward lookup,
 common reverse lookup, hostname lookup, service lookup, and host-interface
 enumeration. `prim_net` supplies the corresponding modern `net` operations,
 including `getaddrinfo`, interface name/index conversion, and service lookup.
+Classic reverse lookup rereads `/etc/hosts` for every call so host-file edits
+remain visible without a stale cache. That read and the loopback hostname
+fallback run off the scheduler; the resumed process constructs the `hostent`
+term.
 
 ### Modern `socket`
 
@@ -314,8 +319,10 @@ claims that the behavior is permanently out of scope.
 - The classic forward resolver uses `tokio::net::lookup_host`, which can
   collapse duplicate addresses that OTP returns once per socket type.
 - Classic reverse lookup covers hosts-file entries and the loopback self-entry,
-  but does not perform a general PTR query. A valid address with only a remote
-  PTR record can therefore return `nxdomain` on DREAM.
+  in that order, but does not perform a general PTR query. Hosts-file reads are
+  deliberately uncached for per-call freshness and run on the bounded blocking
+  trap pool. A valid address with only a remote PTR record can therefore return
+  `nxdomain` on DREAM.
 - Timer-bearing classic resolution calls do not apply the supplied BEAM
   deadline to the host lookup.
 - `net:getifaddrs(Extra)` ignores the Linux network-namespace selector accepted
