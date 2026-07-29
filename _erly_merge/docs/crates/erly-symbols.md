@@ -326,9 +326,11 @@ implemented or classified as out-of-domain above.
     OTP 255-character cap bounds atom length to ~1 KB worst case;
     typical atoms (`gen_server`, `behaviour_info`) are 5-30 bytes
     and complete in tens of nanoseconds.
-  - Construction is `from_utf8`-validation cost (a UTF-8 walk)
-    plus an allocation for the `Arc<str>`. Bounded at the same
-    sub-microsecond range.
+  - Construction is `from_utf8`-validation cost plus an allocation
+    for the `Arc<str>`. Inputs of 255 bytes or fewer skip a separate
+    codepoint-count walk because their byte length already proves the
+    character cap. Longer multibyte inputs still count codepoints.
+    Construction remains bounded in the sub-microsecond range.
 - `ModuleRef` / `Pid` / `Port` / `Ref` / `NodeName` clone is also
   `O(1)`: each contains an `Atom` (which is `Arc<str>`) plus
   fixed-size scalars or another `Arc<str>`.
@@ -346,6 +348,16 @@ implemented or classified as out-of-domain above.
   not content length, consistent with `Arc<str>` semantics.
   Equality benefits from slice length short-circuit; hashing scales
   linearly with byte count as expected.
+- Construction measurements (rustc 1.94.0, x86_64 Linux, 2026-07-29):
+
+  | Constructor | ASCII 10 B | ASCII 250 B | Multibyte 255 chars |
+  | ----------- | ---------- | ----------- | ------------------- |
+  | `from_utf8` | 16.12 ns   | 18.50 ns    | 169.60 ns           |
+  | `FromStr`   | 14.97 ns   | 16.55 ns    | 23.97 ns            |
+
+  The byte-length fast path improved the measured ASCII cases by
+  7-24% versus the unconditional codepoint walk. The long multibyte
+  cases, which still require the walk, changed by at most 1.5%.
 - Benchmarks: Criterion target in `benches/atom.rs`. Re-run when
   the construction or comparison path changes.
 - Hash / clone / eq of `ModuleRef` / `NodeName` / `Pid` / `Port` /

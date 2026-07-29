@@ -1,4 +1,4 @@
-// Criterion benchmarks for Atom: clone, hash, and equality.
+// Criterion benchmarks for Atom: construction, clone, hash, and equality.
 //
 // Representative lengths (per scope doc performance budget):
 //   short  -- "gen_server"   (10 bytes / 10 chars)
@@ -15,6 +15,30 @@ use erly_symbols::Atom;
 fn make_atom(len: usize) -> Atom {
     let s: String = "a".repeat(len);
     Atom::from_utf8(s.as_bytes()).expect("ascii within cap")
+}
+
+fn bench_construct(c: &mut Criterion) {
+    let mut g = c.benchmark_group("atom/construct");
+    let inputs = [
+        ("ascii_10", "a".repeat(10)),
+        ("ascii_250", "a".repeat(250)),
+        ("multibyte_255", "\u{00e9}".repeat(255)),
+    ];
+    for (label, input) in &inputs {
+        g.bench_with_input(BenchmarkId::new("from_utf8", label), input, |b, input| {
+            b.iter(|| {
+                let atom = Atom::from_utf8(black_box(input.as_bytes())).expect("input within cap");
+                black_box(atom);
+            });
+        });
+        g.bench_with_input(BenchmarkId::new("from_str", label), input, |b, input| {
+            b.iter(|| {
+                let atom: Atom = black_box(input.as_str()).parse().expect("input within cap");
+                black_box(atom);
+            });
+        });
+    }
+    g.finish();
 }
 
 fn bench_clone(c: &mut Criterion) {
@@ -84,6 +108,7 @@ fn bench_eq_not_equal(c: &mut Criterion) {
 
 criterion_group!(
     benches,
+    bench_construct,
     bench_clone,
     bench_hash,
     bench_eq_equal,

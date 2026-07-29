@@ -65,7 +65,7 @@ impl Atom {
     /// 255 Unicode codepoints (OTP's cap is on characters, not bytes).
     pub fn from_utf8(bytes: &[u8]) -> Result<Self, AtomError> {
         let s = std::str::from_utf8(bytes).map_err(|_| AtomError::InvalidUtf8)?;
-        if s.chars().count() > 255 {
+        if s.len() > 255 && s.chars().count() > 255 {
             return Err(AtomError::TooLong);
         }
         Ok(Self {
@@ -140,7 +140,7 @@ impl FromStr for Atom {
     /// A `str` is always valid UTF-8, so `InvalidUtf8` is never returned
     /// from this constructor.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.chars().count() > 255 {
+        if s.len() > 255 && s.chars().count() > 255 {
             return Err(AtomError::TooLong);
         }
         Ok(Self {

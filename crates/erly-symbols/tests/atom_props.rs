@@ -78,17 +78,20 @@ proptest! {
     }
 }
 
-// 256-char multibyte atoms: from_utf8 also rejects on TooLong.
+// Multibyte atoms still enforce the character cap when their byte length
+// exceeds it.
 #[test]
-fn length_cap_multibyte_from_utf8() {
+fn length_cap_multibyte_from_utf8_and_str() {
     // U+00E9 (e-acute) encodes as 2 UTF-8 bytes but is 1 char.
     // 256 of them = 512 bytes but 256 chars -> TooLong.
     let s: String = "\u{00e9}".repeat(256);
     assert_eq!(Atom::from_utf8(s.as_bytes()), Err(AtomError::TooLong));
+    assert_eq!(s.parse::<Atom>(), Err(AtomError::TooLong));
 
     // 255 of them = 510 bytes but 255 chars -> OK.
     let s_ok: String = "\u{00e9}".repeat(255);
     assert!(Atom::from_utf8(s_ok.as_bytes()).is_ok());
+    assert!(s_ok.parse::<Atom>().is_ok());
 }
 
 // from_str round-trip for arbitrary valid strings up to 255 chars.
