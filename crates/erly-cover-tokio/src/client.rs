@@ -16,9 +16,14 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
+use futures_util::{StreamExt, stream};
 
 use crate::error::CoverTokioClientError;
 use crate::{CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter};
+
+/// Match the async RPC driver's bounded command channel so a large module set
+/// pipelines network round trips without making every module pending at once.
+const MAX_IN_FLIGHT_MODULE_RPCS: usize = 64;
 
 // ---------------------------------------------------------------------------
 // CoverTokioClient
@@ -260,8 +265,10 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         self.native_reset().await
     }
 
-    /// Snapshot + reset in one logical operation (two sequential RPCs per
-    /// module; not atomic across the module set).
+    /// Snapshot + reset in one logical operation. Each phase pipelines a
+    /// bounded number of per-module RPCs; the snapshot phase completes before
+    /// the reset phase begins, so the operation is not atomic across the
+    /// module set.
     ///
     /// Returns [`SessionNotBegun`] if `begin` has not been called.
     ///
@@ -380,14 +387,20 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
             path_used: CoverPath::Native,
             at: SystemTime::now(),
         };
-        for module in &self.instrumented {
-            let env = RpcEnvelope {
-                module: Atom::known("code"),
-                function: Atom::known("get_coverage"),
-                args: args_get_coverage(mode, module),
-                label: "code:get_coverage/2",
-            };
-            let reply = self.inner.run_rpc(env).await?;
+        let mut replies = stream::iter(&self.instrumented)
+            .map(|module| async move {
+                let env = RpcEnvelope {
+                    module: Atom::known("code"),
+                    function: Atom::known("get_coverage"),
+                    args: args_get_coverage(mode, module),
+                    label: "code:get_coverage/2",
+                };
+                self.inner.run_rpc(env).await.map(|reply| (module, reply))
+            })
+            .buffered(MAX_IN_FLIGHT_MODULE_RPCS);
+
+        while let Some(result) = replies.next().await {
+            let (module, reply) = result?;
             // Best-effort per module: not-covered is skipped, not a hard failure.
             match parse_get_coverage(mode, module.clone(), reply, &mut snap) {
                 Ok(()) => {}
@@ -400,14 +413,20 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// Issue `code:reset_coverage/1` for each instrumented module.
     async fn native_reset(&self) -> Result<(), CoverTokioClientError> {
-        for module in &self.instrumented {
-            let env = RpcEnvelope {
-                module: Atom::known("code"),
-                function: Atom::known("reset_coverage"),
-                args: args_reset_coverage(module),
-                label: "code:reset_coverage/1",
-            };
-            let reply = self.inner.run_rpc(env).await?;
+        let mut replies = stream::iter(&self.instrumented)
+            .map(|module| async move {
+                let env = RpcEnvelope {
+                    module: Atom::known("code"),
+                    function: Atom::known("reset_coverage"),
+                    args: args_reset_coverage(module),
+                    label: "code:reset_coverage/1",
+                };
+                self.inner.run_rpc(env).await
+            })
+            .buffered(MAX_IN_FLIGHT_MODULE_RPCS);
+
+        while let Some(result) = replies.next().await {
+            let reply = result?;
             parse_reset_coverage(reply).map_err(blocking_to_tokio_err)?;
         }
         Ok(())

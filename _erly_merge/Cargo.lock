@@ -1013,6 +1013,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "futures-util",
  "thiserror",
  "tokio",
 ]

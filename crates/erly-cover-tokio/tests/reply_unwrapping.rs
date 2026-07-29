@@ -16,9 +16,15 @@
 use erly_cover_tokio::{
     CoverConfig, CoverPath, CoverTokioClient, CoverTokioClientError, CoverageMode,
 };
+use std::collections::VecDeque;
+use std::fmt;
+use std::time::Duration;
+
+use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage};
 use erly_etf::Term;
+use erly_otp_harness::mock::extract_alias;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid, Ref};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -79,6 +85,85 @@ fn build_client(replies: Vec<Term>) -> CoverTokioClient<MockAsyncAdapter> {
 fn build_failing_client() -> CoverTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::failing();
     CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Test adapter that answers lifecycle RPCs immediately, then withholds
+/// coverage replies until two module requests are outstanding.
+///
+/// A sequential snapshot times out against this adapter. A pipelined snapshot
+/// receives both replies in one event batch.
+struct PipelineAdapter {
+    replies: VecDeque<Term>,
+    pending: VecDeque<(Ref, Pid)>,
+    sends: usize,
+}
+
+#[derive(Debug)]
+struct PipelineError;
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("pipeline adapter error")
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
+impl PipelineAdapter {
+    fn new(replies: Vec<Term>) -> Self {
+        Self {
+            replies: replies.into(),
+            pending: VecDeque::new(),
+            sends: 0,
+        }
+    }
+
+    fn reply_event(alias: Ref, from: Pid, reply: Term) -> DistEvent {
+        let tag = Term::List {
+            elements: vec![atom_term("alias")],
+            tail: Box::new(Term::Reference(alias.clone())),
+        };
+        DistEvent::Message(Box::new(DistMessage::AliasSend {
+            from,
+            alias,
+            message: Term::Tuple(vec![tag, reply]),
+            trace_token: None,
+        }))
+    }
+}
+
+impl AsyncAdapter for PipelineAdapter {
+    type Error = PipelineError;
+
+    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+        self.sends += 1;
+        if let Some(alias) = extract_alias(&msg) {
+            self.pending.push_back(alias);
+        }
+        Ok(())
+    }
+
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+        tokio::task::yield_now().await;
+
+        let ready = self.sends <= 3 || self.pending.len() >= 2;
+        if !ready {
+            return Ok(Vec::new());
+        }
+
+        let mut events = Vec::with_capacity(self.pending.len());
+        while let Some((alias, from)) = self.pending.pop_front() {
+            let Some(reply) = self.replies.pop_front() else {
+                break;
+            };
+            events.push(Self::reply_event(alias, from, reply));
+        }
+        Ok(events)
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        DFlags::default()
+    }
 }
 
 /// Default config for the native path, single module.
@@ -296,6 +381,37 @@ async fn snapshot_function_mode_returns_snapshot() {
 }
 
 #[tokio::test]
+async fn snapshot_pipelines_module_rpcs() {
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["mod_a", "mod_b"]),
+        proper_list(vec![fn_coverage_entry("run_a", 0, true)]),
+        proper_list(vec![fn_coverage_entry("run_b", 0, false)]),
+    ];
+    let adapter = PipelineAdapter::new(replies);
+    let mut client = CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    client.set_rpc_timeout(Duration::from_millis(100));
+    client
+        .begin(CoverConfig {
+            path: CoverPath::Native,
+            mode: CoverageMode::Function,
+            module_filter: erly_cover_tokio::ModuleFilter::Include(vec![
+                Atom::known("mod_a"),
+                Atom::known("mod_b"),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let snapshot = client.snapshot().await.unwrap();
+    assert_eq!(snapshot.modules.len(), 2);
+    assert_eq!(snapshot.modules[0].module.as_str(), "mod_a");
+    assert_eq!(snapshot.modules[1].module.as_str(), "mod_b");
+}
+
+#[tokio::test]
 async fn snapshot_not_covered_module_skipped() {
     // get_coverage/2 raises badarg for a module loaded before set_coverage_mode.
     // OTP wraps it as {badrpc, {'EXIT', {badarg, _}}} on the rex path.
@@ -349,6 +465,34 @@ async fn reset_ok_reply_succeeds() {
     client.begin(config).await.unwrap();
     let result = client.reset().await;
     assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[tokio::test]
+async fn reset_pipelines_module_rpcs() {
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["mod_a", "mod_b"]),
+        atom_term("ok"),
+        atom_term("ok"),
+    ];
+    let adapter = PipelineAdapter::new(replies);
+    let mut client = CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    client.set_rpc_timeout(Duration::from_millis(100));
+    client
+        .begin(CoverConfig {
+            path: CoverPath::Native,
+            mode: CoverageMode::Function,
+            module_filter: erly_cover_tokio::ModuleFilter::Include(vec![
+                Atom::known("mod_a"),
+                Atom::known("mod_b"),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    client.reset().await.unwrap();
 }
 
 #[tokio::test]

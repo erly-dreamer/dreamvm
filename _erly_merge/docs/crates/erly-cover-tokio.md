@@ -107,7 +107,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// Zero the counters in place.
     pub async fn reset(&self) -> Result<(), CoverTokioClientError>;
 
-    /// Snapshot + reset (two sequential RPCs per module; not atomic).
+    /// Snapshot + reset with bounded per-phase pipelining; not atomic.
     pub async fn snapshot_and_reset(
         &self,
     ) -> Result<CoverageSnapshot, CoverTokioClientError>;
@@ -310,8 +310,11 @@ risk by calling `begin`. Same-access caveat applies.
 
 - **Native path.** Per-counter read is a `persistent_term` lookup plus an
   atomic load. Driver task overhead is one oneshot channel + tokio waker
-  per RPC call (microseconds). The async overhead vs blocking is negligible
-  compared with the RPC round trip. "Don't be embarrassing" for v0.1.
+  per RPC call (microseconds). Snapshot and reset keep at most 64 module RPCs
+  in flight, matching the async RPC driver's command-channel bound. OTP's
+  `code:get_coverage/2` and `code:reset_coverage/1` operate independently per
+  module, so the client preserves result order without serializing network
+  round trips. "Don't be embarrassing" for v0.1.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger: a workload
   where async survey latency dominates a measurable caller outcome.
 
