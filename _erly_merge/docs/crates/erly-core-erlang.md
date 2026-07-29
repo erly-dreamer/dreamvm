@@ -450,6 +450,9 @@ but are not tuned to defeat attackers.
   width and appends spaces from fixed slices without per-space pushes
   or temporary strings. Binary and bit-binary segments format byte
   values and partial-tail widths directly into the render buffer.
+  Big-integer literals and variable names share one decimal converter
+  that writes into the render buffer and shrinks the active magnitude
+  after each long-division pass.
   Clean-mode annotation filtering streams retained terms into the
   formatter without allocating a temporary collection per node.
 - Benchmarks: not earned at v0.1. The budget number above is a

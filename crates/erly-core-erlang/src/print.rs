@@ -476,9 +476,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
         Term::Nil => out.push_str("[]"),
         Term::SmallInteger(i) => out.push_str(&i.to_string()),
         Term::Integer(i) => out.push_str(&i.to_string()),
-        Term::BigInt(big) => {
-            out.push_str(&big_to_decimal_string(&big.digits, big.sign));
-        }
+        Term::BigInt(big) => push_bigint_decimal(out, big),
         Term::Float(f) => {
             // core_pp uses float_to_list/1 which Rust can approximate via {:?}
             // The key property: the output must be parseable as a Core Erlang float.
@@ -835,67 +833,44 @@ fn format_var(n: &CVar, out: &mut String) {
 /// Render a `erly_etf::BigInt` as a signed decimal string.
 fn push_bigint_decimal(out: &mut String, b: &erly_etf::BigInt) {
     use erly_etf::Sign;
+
+    let Some(mut active_len) = b
+        .digits
+        .iter()
+        .rposition(|&digit| digit != 0)
+        .map(|i| i + 1)
+    else {
+        out.push('0');
+        return;
+    };
     if b.sign == Sign::Negative {
         out.push('-');
     }
-    if b.digits.is_empty() {
-        out.push('0');
-        return;
-    }
+
     // Convert little-endian base-256 digits to a decimal string by
-    // repeatedly dividing by 10.
-    let mut digits = b.digits.clone();
-    let mut decimal: Vec<u8> = Vec::with_capacity(digits.len() * 3);
-    while digits.iter().any(|&d| d != 0) {
+    // repeatedly dividing by 10. Each pass can shorten the active
+    // most-significant prefix, so later passes skip bytes that are zero.
+    let mut digits = b.digits[..active_len].to_vec();
+    let mut decimal: Vec<u8> = Vec::with_capacity(active_len * 3);
+    while active_len != 0 {
         let mut rem: u32 = 0;
-        for d in digits.iter_mut().rev() {
+        for d in digits[..active_len].iter_mut().rev() {
             let cur = rem * 256 + u32::from(*d);
             *d = (cur / 10) as u8;
             rem = cur % 10;
         }
         decimal.push(b'0' + rem as u8);
+        while active_len != 0 && digits[active_len - 1] == 0 {
+            active_len -= 1;
+        }
     }
-    for &c in decimal.iter().rev() {
-        out.push(c as char);
-    }
+    decimal.reverse();
+    out.push_str(std::str::from_utf8(&decimal).expect("decimal digits are valid UTF-8"));
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Convert a little-endian base-256 unsigned integer (BigInt digits) to its
-/// decimal string representation, prepending '-' for negative values.
-///
-/// Uses repeated division by 10 in-place. Works for integers of any size;
-/// no panic path on the digit buffer -- inputs are bounded by the wire format.
-fn big_to_decimal_string(digits: &[u8], sign: erly_etf::Sign) -> String {
-    if digits.iter().all(|&b| b == 0) {
-        return "0".to_string();
-    }
-    // Working copy; we mutate in-place to extract decimal digits.
-    let mut buf: Vec<u8> = digits.to_vec();
-    let mut decimal = String::new();
-    while !buf.iter().all(|&b| b == 0) {
-        // Divide buf by 10 in-place (big-endian sweep over little-endian storage:
-        // iterate from most-significant to least-significant byte).
-        let mut rem: u32 = 0;
-        for byte in buf.iter_mut().rev() {
-            let acc = (rem << 8) | u32::from(*byte);
-            // acc / 10 fits in u8 because acc < 256*10 = 2560 < 2^12.
-            *byte = (acc / 10) as u8;
-            rem = acc % 10;
-        }
-        // rem is the next decimal digit (least-significant first).
-        decimal.push(char::from(b'0' + rem as u8));
-    }
-    // Digits were accumulated least-significant first; reverse for display.
-    let mut s: String = decimal.chars().rev().collect();
-    if matches!(sign, erly_etf::Sign::Negative) {
-        s.insert(0, '-');
-    }
-    s
-}
 
 /// Format a sequence of nodes separated by `sep`, all on the same line.
 fn format_hseq(nodes: &[Cerl], sep: &str, ctxt: Ctxt, out: &mut String) {
@@ -1208,6 +1183,23 @@ mod tests {
     fn float_literal_keeps_scientific_rendering() {
         let value = EtfFloat::try_from(123.45).expect("finite float");
         assert_eq!(render_literal(&Term::Float(value)), "1.23450000000000003e2");
+    }
+
+    #[test]
+    fn bigint_literals_stream_canonical_decimal() {
+        use erly_etf::{BigInt, Sign};
+
+        let bigint = |sign, digits| Term::BigInt(BigInt { sign, digits });
+
+        assert_eq!(
+            render_literal(&bigint(Sign::Positive, vec![0, 0, 1, 0])),
+            "65536"
+        );
+        assert_eq!(
+            render_literal(&bigint(Sign::Negative, vec![0, 0, 1, 0])),
+            "-65536"
+        );
+        assert_eq!(render_literal(&bigint(Sign::Negative, vec![0, 0, 0])), "0");
     }
 
     #[test]
