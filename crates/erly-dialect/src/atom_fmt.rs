@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use erly_symbols::{Atom, push_atom_name};
+use erly_symbols::{Atom, write_atom_name};
 
 use crate::Dialect;
 
@@ -13,9 +13,7 @@ pub(crate) fn fmt_atom(f: &mut fmt::Formatter<'_>, dialect: Dialect, atom: &Atom
             // Erlang canonical quoting rules. Gleam has no widely-established
             // atom display convention; Erlang form is the v0.1 fallback per
             // ADR 0021.
-            let mut s = String::new();
-            push_atom_name(&mut s, atom.as_str());
-            f.write_str(&s)
+            write_atom_name(f, atom.as_str())
         }
         Dialect::Elixir => {
             // `nil`, `true`, and `false` render bare -- no colon prefix.
@@ -28,9 +26,7 @@ pub(crate) fn fmt_atom(f: &mut fmt::Formatter<'_>, dialect: Dialect, atom: &Atom
                 "nil" | "true" | "false" => f.write_str(atom.as_str()),
                 _ => {
                     f.write_str(":")?;
-                    let mut s = String::new();
-                    push_atom_name(&mut s, atom.as_str());
-                    f.write_str(&s)
+                    write_atom_name(f, atom.as_str())
                 }
             }
         }

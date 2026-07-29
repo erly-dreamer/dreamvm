@@ -174,6 +174,10 @@ per ADR 0004:
 - `write_atom_name<W: Write>(out: &mut W, name: &str) -> fmt::Result`
   -- the `fmt::Write`-generic variant of `push_atom_name`, for callers
   that write to a `Formatter` rather than a `String`.
+- `write_joined_atom_name<W, S>(out: &mut W, parts: &[S], separator: char)
+  -> fmt::Result` -- applies the same canonical quoting rules to a segmented
+  atom name while streaming the joined parts without an intermediate
+  allocation.
 - `parse_atom_name(input: &str) -> Option<(String, &str)>` -- parse a
   quoted or bare atom from source text, returning the decoded name and
   the remaining input. Inverse of `push_atom_name`.

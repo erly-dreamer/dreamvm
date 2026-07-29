@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use erly_symbols::{FunctionRef, ModuleRef, push_atom_name};
+use erly_symbols::{FunctionRef, ModuleRef, write_atom_name};
 
 use crate::{Dialect, module_fmt};
 
@@ -14,8 +14,8 @@ pub(crate) fn fmt_function(
 ) -> fmt::Result {
     match dialect {
         Dialect::Erlang => {
-            // Canonical OTP MFA form: `module:name/arity` with `push_atom_name`
-            // quoting on both atoms -- byte-equal to `dialect.mfa` for equivalent
+            // Canonical OTP MFA form: `module:name/arity` with canonical atom
+            // quoting. This is byte-equal to `dialect.mfa` for equivalent
             // inputs and consistent with the OTP shell's quoting convention.
             //
             // The module string is derived directly from the `ModuleRef` parts
@@ -23,22 +23,21 @@ pub(crate) fn fmt_function(
             // `Err(AtomError::TooLong)` for very long Elixir / Gleam module
             // names (> 255 chars). Joining parts directly is always valid and
             // produces the same BEAM atom string for well-formed modules.
-            let module_str = module_atom_str(func.module());
-            let mut s = String::new();
-            push_atom_name(&mut s, &module_str);
-            s.push(':');
-            push_atom_name(&mut s, func.name().as_str());
-            write!(f, "{}/{}", s, func.arity())
+            module_fmt::fmt_module(f, dialect, func.module())?;
+            f.write_str(":")?;
+            write_atom_name(f, func.name().as_str())?;
+            write!(f, "/{}", func.arity())
         }
         Dialect::Elixir => {
             // Elixir MFA convention: `Module.function/arity` (dot, not colon).
             // This matches Elixir's qualified-call capture syntax and how iex
             // shows MFAs for Elixir modules. Function name is canonical-quoted
-            // via `push_atom_name` to match the Erlang path's quoting contract.
+            // via the canonical atom writer to match the Erlang path's quoting
+            // contract.
             module_fmt::fmt_module(f, dialect, func.module())?;
-            let mut s = String::new();
-            push_atom_name(&mut s, func.name().as_str());
-            write!(f, ".{}/{}", s, func.arity())
+            f.write_str(".")?;
+            write_atom_name(f, func.name().as_str())?;
+            write!(f, "/{}", func.arity())
         }
         Dialect::Gleam => {
             // Gleam module rendering:
@@ -46,30 +45,20 @@ pub(crate) fn fmt_function(
             //   with arity for unambiguous output -- per ADR 0021 scope note).
             // - Non-Gleam modules: Erlang-form fallback `module:name/arity`.
             // Function name is canonical-quoted in both branches.
-            let mut s = String::new();
-            push_atom_name(&mut s, func.name().as_str());
             match func.module() {
                 ModuleRef::Gleam(_) => {
                     // mod/sub.function/arity
                     module_fmt::fmt_module(f, dialect, func.module())?;
-                    write!(f, ".{}/{}", s, func.arity())
+                    f.write_str(".")?;
                 }
                 _ => {
                     // Erlang-form fallback.
                     module_fmt::fmt_module(f, Dialect::Erlang, func.module())?;
-                    write!(f, ":{}/{}", s, func.arity())
+                    f.write_str(":")?;
                 }
             }
+            write_atom_name(f, func.name().as_str())?;
+            write!(f, "/{}", func.arity())
         }
     }
-}
-
-/// Derive the BEAM atom string for a `ModuleRef` without calling `to_atom()`.
-///
-/// `to_atom()` enforces OTP's 255-character atom cap and returns an error for
-/// very long Elixir / Gleam modules. For display purposes we want the BEAM atom
-/// string regardless of length, so we join parts directly. The result is the
-/// same string `to_atom()` would produce for well-formed inputs.
-fn module_atom_str(module: &ModuleRef) -> String {
-    module_fmt::module_atom_string(module)
 }

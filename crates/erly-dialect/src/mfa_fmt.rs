@@ -1,21 +1,20 @@
 //! Mfa rendering per dialect.
 //!
 //! `Mfa` carries only an `Atom` for the module field -- no source-language
-//! tag. At format time we classify the module atom via `ModuleRef::from_atom`
-//! and then follow the same per-variant rendering rules as `function_fmt`.
+//! tag. At format time we classify the borrowed module atom text and follow
+//! the same per-variant rendering rules as `function_fmt`.
 
 use std::fmt;
 
-use erly_symbols::{Atom, Mfa, ModuleRef, push_atom_name};
+use erly_symbols::{Atom, Mfa, write_atom_name};
 
-use crate::{Dialect, module_fmt};
+use crate::Dialect;
 
 /// Render `mfa` in `dialect` into `f`.
 ///
-/// The module atom is classified via `ModuleRef::from_atom` at format time
-/// so the per-variant rendering rules mirror those of `fmt_function`.
+/// The borrowed module atom is classified at format time so the per-variant
+/// rendering rules mirror those of `fmt_function`.
 pub(crate) fn fmt_mfa(f: &mut fmt::Formatter<'_>, dialect: Dialect, mfa: &Mfa) -> fmt::Result {
-    let module_ref = ModuleRef::from_atom(&mfa.module);
     match dialect {
         Dialect::Erlang => {
             // Canonical OTP MFA form: `module:function/arity`.
@@ -24,57 +23,71 @@ pub(crate) fn fmt_mfa(f: &mut fmt::Formatter<'_>, dialect: Dialect, mfa: &Mfa) -
         }
         Dialect::Elixir => {
             // Elixir MFA convention: `Module.function/arity` (dot, not colon).
-            // Module classification mirrors `function_fmt` / `module_fmt`.
-            module_fmt::fmt_module(f, dialect, &module_ref)?;
+            fmt_elixir_module_atom(f, mfa.module.as_str())?;
             write!(f, ".")?;
-            fmt_function_name(f, dialect, &mfa.function)?;
+            fmt_function_name(f, &mfa.function)?;
             write!(f, "/{}", mfa.arity)
         }
         Dialect::Gleam => {
             // Gleam module rendering mirrors `function_fmt`:
             // - Gleam modules: `mod/sub.function/arity`
             // - Non-Gleam modules: Erlang-form fallback `module:function/arity`
-            match &module_ref {
-                ModuleRef::Gleam(_) => {
-                    module_fmt::fmt_module(f, dialect, &module_ref)?;
-                    write!(f, ".")?;
-                    fmt_function_name(f, dialect, &mfa.function)?;
-                    write!(f, "/{}", mfa.arity)
-                }
-                _ => {
-                    // Erlang-form fallback.
-                    module_fmt::fmt_module(f, Dialect::Erlang, &module_ref)?;
-                    write!(f, ":")?;
-                    fmt_function_name(f, Dialect::Erlang, &mfa.function)?;
-                    write!(f, "/{}", mfa.arity)
-                }
+            if mfa.module.as_str().contains('@') {
+                fmt_gleam_module_atom(f, mfa.module.as_str())?;
+                write!(f, ".")?;
+                fmt_function_name(f, &mfa.function)?;
+                write!(f, "/{}", mfa.arity)
+            } else {
+                // Erlang-form fallback.
+                write_atom_name(f, mfa.module.as_str())?;
+                write!(f, ":")?;
+                fmt_function_name(f, &mfa.function)?;
+                write!(f, "/{}", mfa.arity)
             }
         }
     }
 }
 
 /// Erlang-canonical MFA rendering: `module:function/arity` with
-/// `push_atom_name` quoting on both atoms. Byte-equal to `Mfa::Display`.
+/// canonical atom quoting on both atoms. Byte-equal to `Mfa::Display`.
 fn fmt_erlang_mfa(
     f: &mut fmt::Formatter<'_>,
     module: &Atom,
     function: &Atom,
     arity: u32,
 ) -> fmt::Result {
-    let mut s = String::new();
-    push_atom_name(&mut s, module.as_str());
-    s.push(':');
-    push_atom_name(&mut s, function.as_str());
-    write!(f, "{}/{}", s, arity)
+    write_atom_name(f, module.as_str())?;
+    f.write_str(":")?;
+    write_atom_name(f, function.as_str())?;
+    write!(f, "/{}", arity)
 }
 
 /// Render the function-name atom for the given dialect.
 ///
-/// All dialects use `push_atom_name` for the bare-or-quoted decision.
+/// All dialects use the canonical atom writer for the bare-or-quoted decision.
 /// Elixir differs only by not adding the standalone atom `:` prefix in
 /// MFA context; the name is part of `Module.name/arity`.
-fn fmt_function_name(f: &mut fmt::Formatter<'_>, _dialect: Dialect, name: &Atom) -> fmt::Result {
-    let mut s = String::new();
-    push_atom_name(&mut s, name.as_str());
-    f.write_str(&s)
+fn fmt_function_name(f: &mut fmt::Formatter<'_>, name: &Atom) -> fmt::Result {
+    write_atom_name(f, name.as_str())
+}
+
+fn fmt_elixir_module_atom(f: &mut fmt::Formatter<'_>, module: &str) -> fmt::Result {
+    if module == "Elixir" {
+        f.write_str("Elixir")
+    } else if let Some(alias) = module.strip_prefix("Elixir.") {
+        f.write_str(alias)
+    } else {
+        f.write_str(":")?;
+        write_atom_name(f, module)
+    }
+}
+
+fn fmt_gleam_module_atom(f: &mut fmt::Formatter<'_>, module: &str) -> fmt::Result {
+    for (index, part) in module.split('@').enumerate() {
+        if index != 0 {
+            f.write_str("/")?;
+        }
+        f.write_str(part)?;
+    }
+    Ok(())
 }

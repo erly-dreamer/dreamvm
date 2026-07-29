@@ -106,6 +106,12 @@ fn elixir_gleam_module_uppercase_parts_are_single_quoted() {
     assert_eq!(elx().module(&m).to_string(), ":'Mod@Sub'");
 }
 
+#[test]
+fn elixir_gleam_module_preserves_atom_escaping() {
+    let m = ModuleRef::gleam(&["Mod's", "Line\n"]);
+    assert_eq!(elx().module(&m).to_string(), ":'Mod\\'s@Line\\n'");
+}
+
 // ---------------------------------------------------------------------------
 // FunctionRef formatting
 // ---------------------------------------------------------------------------

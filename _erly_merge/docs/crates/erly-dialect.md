@@ -141,10 +141,13 @@ Notes:
   single-quoted: `'Elixir.Foo.Bar':baz/0`. Both `dialect.function(&FunctionRef)`
   and `dialect.mfa(&Mfa)` produce byte-equal output for equivalent inputs;
   `Mfa::Display` is also byte-equal to `dialect.mfa` in Erlang dialect.
-- **Mfa module classification** uses `ModuleRef::from_atom` at format time.
+- **Mfa module classification** borrows the module atom text at format time.
   `Mfa` carries only an `Atom` for the module field; the dialect formatter
   classifies it on the fly (Erlang / Elixir / Gleam) to apply the appropriate
-  per-dialect rendering.
+  per-dialect rendering without constructing module parts.
+- **Atom and module rendering streams into `fmt::Formatter`.** Canonical atom
+  quoting, joined BEAM module atoms, function names, and MFA components do not
+  allocate intermediate strings or module-part vectors.
 - **Gleam primitive fallbacks** (Pid, Port, Ref, atom, list, tuple, map) are
   Erlang-form at v0.1. No widely-established Gleam runtime shell convention
   exists. The deferred entry below covers the revisit trigger.

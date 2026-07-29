@@ -95,6 +95,7 @@ mod type_ref;
 pub use atom::{Atom, AtomError};
 pub use atom_quoting::{
     is_bare_atom_name, is_reserved_word, parse_atom_name, push_atom_name, write_atom_name,
+    write_joined_atom_name,
 };
 pub use error::ConstructionError;
 pub use function_ref::FunctionRef;

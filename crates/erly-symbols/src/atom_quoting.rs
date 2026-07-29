@@ -34,16 +34,24 @@ pub fn is_bare_atom_name(s: &str) -> bool {
     }
     let mut chars = s.chars();
     match chars.next() {
-        Some(c) if c.is_ascii_lowercase() || is_latin1_atom_start_char(c) => {}
+        Some(c) if is_atom_start_char(c) => {}
         _ => return false,
     }
-    chars.all(|c| {
-        c.is_ascii_alphanumeric()
-            || c == '_'
-            || c == '@'
-            || is_latin1_atom_start_char(c)
-            || is_latin1_uppercase_supplement_char(c)
-    })
+    chars.all(is_atom_continuation_char)
+}
+
+#[inline]
+fn is_atom_start_char(c: char) -> bool {
+    c.is_ascii_lowercase() || is_latin1_atom_start_char(c)
+}
+
+#[inline]
+fn is_atom_continuation_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || c == '_'
+        || c == '@'
+        || is_latin1_atom_start_char(c)
+        || is_latin1_uppercase_supplement_char(c)
 }
 
 /// Returns `true` for Latin-1 lowercase supplement characters that OTP's
@@ -147,25 +155,129 @@ pub fn write_atom_name<W: std::fmt::Write>(out: &mut W, name: &str) -> std::fmt:
     }
     out.write_char('\'')?;
     for c in name.chars() {
-        match c {
-            '\'' => out.write_str("\\'")?,
-            '\\' => out.write_str("\\\\")?,
-            '\n' => out.write_str("\\n")?,
-            '\r' => out.write_str("\\r")?,
-            '\t' => out.write_str("\\t")?,
-            '\u{000b}' => out.write_str("\\v")?,
-            '\u{0008}' => out.write_str("\\b")?,
-            '\u{000c}' => out.write_str("\\f")?,
-            '\u{001b}' => out.write_str("\\e")?,
-            '\u{007f}' => out.write_str("\\d")?,
-            c if (c as u32) < 0x20 || ((c as u32) >= 0x7F && (c as u32) < 0xA0) => {
-                write!(out, "\\{:03o}", c as u32)?;
-            }
-            c => out.write_char(c)?,
-        }
+        write_escaped_atom_char(out, c)?;
     }
     out.write_char('\'')?;
     Ok(())
+}
+
+/// Write atom-name `parts`, joined by `separator`, to any
+/// [`std::fmt::Write`] implementor in source-level Erlang form.
+///
+/// This is the segmented counterpart to [`write_atom_name`]. It applies the
+/// bare-name and escaping rules to the complete joined name while streaming
+/// each part directly to `out`, avoiding an intermediate joined `String`.
+/// An empty `parts` slice writes the empty atom `''`.
+pub fn write_joined_atom_name<W, S>(out: &mut W, parts: &[S], separator: char) -> std::fmt::Result
+where
+    W: std::fmt::Write,
+    S: AsRef<str>,
+{
+    let bare = is_bare_joined_atom_name(parts, separator);
+    if !bare {
+        out.write_char('\'')?;
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            if bare {
+                out.write_char(separator)?;
+            } else {
+                write_escaped_atom_char(out, separator)?;
+            }
+        }
+        if bare {
+            out.write_str(part.as_ref())?;
+        } else {
+            for c in part.as_ref().chars() {
+                write_escaped_atom_char(out, c)?;
+            }
+        }
+    }
+    if !bare {
+        out.write_char('\'')?;
+    }
+    Ok(())
+}
+
+fn is_bare_joined_atom_name<S: AsRef<str>>(parts: &[S], separator: char) -> bool {
+    if is_reserved_joined_atom_name(parts, separator) {
+        return false;
+    }
+
+    let mut at_start = true;
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            if at_start {
+                if !is_atom_start_char(separator) {
+                    return false;
+                }
+                at_start = false;
+            } else if !is_atom_continuation_char(separator) {
+                return false;
+            }
+        }
+        for c in part.as_ref().chars() {
+            if at_start {
+                if !is_atom_start_char(c) {
+                    return false;
+                }
+                at_start = false;
+            } else if !is_atom_continuation_char(c) {
+                return false;
+            }
+        }
+    }
+    !at_start
+}
+
+fn is_reserved_joined_atom_name<S: AsRef<str>>(parts: &[S], separator: char) -> bool {
+    if parts.len() == 1 {
+        return is_reserved_word(parts[0].as_ref());
+    }
+    if !separator.is_ascii_lowercase() {
+        return false;
+    }
+    [
+        "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case",
+        "catch", "cond", "div", "else", "end", "fun", "if", "let", "maybe", "not", "of", "or",
+        "orelse", "receive", "rem", "try", "when", "xor",
+    ]
+    .iter()
+    .any(|keyword| joined_atom_name_eq(parts, separator, keyword))
+}
+
+fn joined_atom_name_eq<S: AsRef<str>>(parts: &[S], separator: char, expected: &str) -> bool {
+    let mut expected = expected.chars();
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 && expected.next() != Some(separator) {
+            return false;
+        }
+        for c in part.as_ref().chars() {
+            if expected.next() != Some(c) {
+                return false;
+            }
+        }
+    }
+    expected.next().is_none()
+}
+
+fn write_escaped_atom_char<W: std::fmt::Write>(out: &mut W, c: char) -> std::fmt::Result {
+    match c {
+        '\'' => out.write_str("\\'"),
+        '\\' => out.write_str("\\\\"),
+        '\n' => out.write_str("\\n"),
+        '\r' => out.write_str("\\r"),
+        '\t' => out.write_str("\\t"),
+        '\u{000b}' => out.write_str("\\v"),
+        '\u{0008}' => out.write_str("\\b"),
+        '\u{000c}' => out.write_str("\\f"),
+        '\u{001b}' => out.write_str("\\e"),
+        '\u{007f}' => out.write_str("\\d"),
+        c if (c as u32) < 0x20 || ((c as u32) >= 0x7F && (c as u32) < 0xA0) => {
+            write!(out, "\\{:03o}", c as u32)
+        }
+        c => out.write_char(c),
+    }
 }
 
 /// Parse one atom name from the front of `input`, returning `(atom_name,
@@ -535,6 +647,40 @@ mod tests {
         let mut s = String::new();
         push_atom_name(&mut s, "");
         assert_eq!(s, "''");
+    }
+
+    #[test]
+    fn joined_atom_name_applies_quoting_to_complete_name() {
+        let mut bare = String::new();
+        write_joined_atom_name(&mut bare, &["mod", "sub"], '@').unwrap();
+        assert_eq!(bare, "mod@sub");
+
+        let mut dotted = String::new();
+        write_joined_atom_name(&mut dotted, &["Elixir", "Foo"], '.').unwrap();
+        assert_eq!(dotted, "'Elixir.Foo'");
+
+        let mut escaped = String::new();
+        write_joined_atom_name(&mut escaped, &["odd module", "it's"], '@').unwrap();
+        assert_eq!(escaped, "'odd module@it\\'s'");
+    }
+
+    #[test]
+    fn joined_atom_name_handles_empty_and_reserved_names() {
+        let mut empty = String::new();
+        write_joined_atom_name::<_, &str>(&mut empty, &[], '@').unwrap();
+        assert_eq!(empty, "''");
+
+        let mut reserved = String::new();
+        write_joined_atom_name(&mut reserved, &["case"], '@').unwrap();
+        assert_eq!(reserved, "'case'");
+
+        let mut joined_reserved = String::new();
+        write_joined_atom_name(&mut joined_reserved, &["ca", "e"], 's').unwrap();
+        assert_eq!(joined_reserved, "'case'");
+
+        let mut empty_first_part = String::new();
+        write_joined_atom_name(&mut empty_first_part, &["", "part"], '@').unwrap();
+        assert_eq!(empty_first_part, "'@part'");
     }
 
     #[test]

@@ -105,6 +105,18 @@ fn erlang_gleam_module_is_beam_atom_verbatim() {
     assert_eq!(erl().module(&m).to_string(), "mod@sub");
 }
 
+#[test]
+fn erlang_joined_module_preserves_atom_escaping() {
+    let elixir = ModuleRef::elixir(&["Foo's", "Line\n"]);
+    assert_eq!(
+        erl().module(&elixir).to_string(),
+        "'Elixir.Foo\\'s.Line\\n'"
+    );
+
+    let gleam = ModuleRef::gleam(&["odd module", "line\n"]);
+    assert_eq!(erl().module(&gleam).to_string(), "'odd module@line\\n'");
+}
+
 // ---------------------------------------------------------------------------
 // FunctionRef formatting
 // ---------------------------------------------------------------------------

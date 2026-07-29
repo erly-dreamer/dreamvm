@@ -174,7 +174,7 @@ impl Dialect {
     /// Render an [`Atom`] in this dialect.
     ///
     /// - **Erlang**: bare if safe (`foo`), single-quoted otherwise (`'Foo'`,
-    ///   `'hello world'`). Uses the canonical `erly_symbols::push_atom_name`
+    ///   `'hello world'`). Uses the canonical `erly_symbols::write_atom_name`
     ///   quoting rules.
     /// - **Elixir**: colon-prefixed (`:foo`, `:'Foo'`).
     /// - **Gleam**: same as Erlang (Gleam has no widely-established atom
@@ -219,12 +219,11 @@ impl Dialect {
     /// Render an [`Mfa`] in this dialect.
     ///
     /// [`Mfa`] carries a plain `Atom` for the module field (no source-language
-    /// tag). The module atom is classified at format time via
-    /// `ModuleRef::from_atom`, and per-dialect rendering follows the same matrix
-    /// as [`Dialect::function`]:
+    /// tag). The borrowed module atom text is classified at format time, and
+    /// per-dialect rendering follows the same matrix as [`Dialect::function`]:
     ///
     /// - **Erlang**: `module:function/arity`. Atom quoting via
-    ///   `push_atom_name` on both module and function. Output is byte-equal to
+    ///   canonical quoting on both module and function. Output is byte-equal to
     ///   `format!("{}", mfa)` (the `Mfa::Display` impl).
     /// - **Elixir**: dispatch on the classified module variant:
     ///   - Erlang module (`lists`) -> `:lists.function/arity`
