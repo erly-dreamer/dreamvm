@@ -10,6 +10,7 @@
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
+use num_bigint::BigUint;
 
 use crate::expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
@@ -123,39 +124,17 @@ fn print_integer_list(p: &mut Printer, codepoints: &[u32]) {
 
 /// Print a BigInt as a decimal string, with optional `-` prefix.
 fn print_bigint(p: &mut Printer, big: &BigInt) {
-    // Convert little-endian base-256 digits to a decimal string.
-    // We compute digit by digit using repeated division.
     if big.sign == Sign::Negative {
         p.push_char('-');
     }
-    if big.digits.is_empty() {
-        p.push_char('0');
-        return;
+
+    let value = BigUint::from_bytes_le(&big.digits);
+    let mut decimal_digits = value.to_radix_be(10);
+    for digit in &mut decimal_digits {
+        *digit += b'0';
     }
-    // digits[0] is least significant. Build a mutable copy and divide by 10.
-    let mut digits = big.digits.clone();
-    let mut decimal_digits: Vec<u8> = Vec::new();
-    loop {
-        // Check if all digits are zero.
-        if digits.iter().all(|&d| d == 0) {
-            break;
-        }
-        // Divide by 10, collect remainder.
-        let mut rem: u32 = 0;
-        for d in digits.iter_mut().rev() {
-            let val = rem * 256 + (*d as u32);
-            *d = (val / 10) as u8;
-            rem = val % 10;
-        }
-        decimal_digits.push(rem as u8);
-    }
-    if decimal_digits.is_empty() {
-        p.push_char('0');
-    } else {
-        for &d in decimal_digits.iter().rev() {
-            p.push_char((b'0' + d) as char);
-        }
-    }
+    let decimal = std::str::from_utf8(&decimal_digits).expect("base-10 digits are ASCII");
+    p.push(decimal);
 }
 
 // ---------------------------------------------------------------------------

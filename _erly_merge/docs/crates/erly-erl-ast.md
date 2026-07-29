@@ -637,7 +637,9 @@ or carry explicit engineering-bounded deferral:
     type-heavy specs): under 5 milliseconds. Linear in form
     count, with per-clause and per-type-expr allocation.
   - Pretty-print of the parsed module: within a small factor
-    of parse cost.
+    of parse cost. Large integer literals use the workspace
+    `num-bigint` radix conversion and append one ASCII digit
+    vector without repeated whole-byte zero scans.
   - Structural equivalence consumes each direct cons spine once
     and completes in linear time. Proper integer suffixes collapse
     to strings without rescanning every remaining tail.

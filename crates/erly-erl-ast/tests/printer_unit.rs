@@ -800,6 +800,30 @@ fn print_expr_biginteger() {
     assert!(out.contains("256"), "got: {out}");
 }
 
+#[test]
+fn print_expr_very_large_negative_biginteger() {
+    let mut digits = vec![0u8; 512];
+    digits.push(1);
+    let expected = format!("-{}", num_bigint::BigUint::from_bytes_le(&digits));
+    let form = Form::Function {
+        name: a("f"),
+        arity: 0,
+        clauses: vec![fn_clause(
+            vec![],
+            vec![Expr::BigInteger {
+                value: BigInt {
+                    sign: Sign::Negative,
+                    digits,
+                },
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+
+    assert!(print_form(&form).contains(&expected));
+}
+
 // ---------------------------------------------------------------------------
 // Expressions: structural
 // ---------------------------------------------------------------------------
