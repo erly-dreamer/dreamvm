@@ -71,29 +71,6 @@ impl LimitTracker {
         }
         LimitDecision::Continue
     }
-
-    /// Return the remaining wall-clock budget, or `None` if
-    /// unbounded.
-    pub(crate) fn remaining_duration(&self) -> Option<Duration> {
-        let cap = self.limits.max_duration?;
-        let elapsed = self.started_at.elapsed();
-        if elapsed >= cap {
-            Some(Duration::ZERO)
-        } else {
-            Some(cap - elapsed)
-        }
-    }
-
-    /// The effective per-`next_event` read timeout, capped at the
-    /// remaining duration when both are set.
-    pub(crate) fn effective_read_timeout(&self) -> Option<Duration> {
-        match (self.limits.read_timeout, self.remaining_duration()) {
-            (Some(rt), Some(rem)) => Some(rt.min(rem)),
-            (Some(rt), None) => Some(rt),
-            (None, Some(rem)) => Some(rem),
-            (None, None) => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -128,22 +105,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_read_timeout_caps_at_remaining() {
-        let tracker = LimitTracker {
-            limits: Limits {
-                max_events: None,
-                max_duration: Some(Duration::from_millis(50)),
-                read_timeout: Some(Duration::from_secs(5)),
-            },
-            started_at: Instant::now(),
-            events_seen: 0,
-        };
-        let rt = tracker.effective_read_timeout().unwrap();
-        // Should be capped at the remaining wall-clock budget (~50 ms).
-        assert!(rt <= Duration::from_millis(50));
-    }
-
-    #[test]
     fn unbounded_session_never_stops_on_duration() {
         let tracker = LimitTracker::new(Limits {
             max_events: None,
@@ -151,6 +112,5 @@ mod tests {
             read_timeout: None,
         });
         assert_eq!(tracker.check_duration(), LimitDecision::Continue);
-        assert!(tracker.effective_read_timeout().is_none());
     }
 }

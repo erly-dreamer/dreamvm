@@ -268,7 +268,7 @@ impl<A: Adapter> TraceClient<A> {
 
         // Step 5: connect to the tracer port.
         let host = self.peer_info.name.host();
-        connect_tracer_port(host, listen_port)
+        connect_tracer_port(host, listen_port, recipe.limits.read_timeout)
     }
 
     /// Send `dbg:stop()` and drive it to completion, ignoring the
@@ -326,7 +326,7 @@ pub struct TraceSession<'a, A: Adapter = DistConnection> {
 
 impl<'a, A: Adapter> TraceSession<'a, A> {
     /// Pull the next typed event, blocking up to the recipe's
-    /// `read_timeout` (capped at the remaining wall-clock budget).
+    /// configured `read_timeout`.
     ///
     /// Returns `Ok(None)` on clean stop (limit reached, time up, or
     /// remote tracer closed); `Err(_)` on framing, transport, or RPC
@@ -342,8 +342,6 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
             return Ok(None);
         }
 
-        let read_timeout = self.limits.effective_read_timeout();
-
         let tracer = match self.tracer.as_mut() {
             Some(t) => t,
             None => {
@@ -352,20 +350,6 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
                 return Ok(None);
             }
         };
-
-        // The TracerClient's underlying TcpStream has a read timeout
-        // set at connect_tracer_port time. v0.1 does not refresh it
-        // per-call from the LimitTracker's effective budget --
-        // TracerClient does not expose a mutable handle to the
-        // socket, so we cannot tighten the timeout from here without
-        // a new upstream API. The wall-clock cap is still enforced
-        // before each read via `check_duration`, which short-circuits
-        // to `Ok(None)` when expired, so the practical impact is
-        // bounded to one extra `read_timeout` worth of waiting on a
-        // quiet stream after `max_duration` elapses. Tracking this
-        // as an Open question to revisit when a caller's workload
-        // exposes the gap.
-        let _ = read_timeout;
 
         match tracer.next_event() {
             Ok(Some(event)) => {
@@ -681,19 +665,31 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceClientError> {
 fn connect_tracer_port(
     host: &str,
     port: u16,
+    read_timeout: Option<Duration>,
 ) -> Result<TracerClient<TraceStream>, TraceClientError> {
+    connect_tracer_stream(host, port, read_timeout).map(TracerClient::new)
+}
+
+fn connect_tracer_stream(
+    host: &str,
+    port: u16,
+    read_timeout: Option<Duration>,
+) -> Result<TraceStream, TraceClientError> {
     // The remote node reports its hostname in `peer.name`. We
     // connect there directly; v0.1 does not silently rewrite the
     // host to localhost on failure, since on remote-node deployments
     // that would mask a misconfiguration by connecting to a
     // potentially-unrelated local port.
     let stream = TcpStream::connect((host, port)).map_err(TraceClientError::TracerListen)?;
-    // Reasonable default; the LimitTracker enforces the real
-    // wall-clock cap independently.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(TraceClientError::TracerListen)?;
-    Ok(TracerClient::new(BufReader::new(stream)))
+    configure_read_timeout(&stream, read_timeout).map_err(TraceClientError::TracerListen)?;
+    Ok(BufReader::new(stream))
+}
+
+fn configure_read_timeout(
+    stream: &TcpStream,
+    read_timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(read_timeout)
 }
 
 fn node_atom(node_name: &NodeName) -> Result<Atom, TraceClientError> {
@@ -712,6 +708,37 @@ fn is_pid(t: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connected_tracer_stream(read_timeout: Option<Duration>) -> TraceStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let stream =
+            connect_tracer_stream("127.0.0.1", port, read_timeout).expect("connect tracer stream");
+        let (_peer, _) = listener.accept().expect("accept tracer client");
+        stream
+    }
+
+    #[test]
+    fn tracer_port_uses_default_read_timeout() {
+        let read_timeout = crate::Limits::default().read_timeout;
+        let stream = connected_tracer_stream(read_timeout);
+
+        assert_eq!(
+            stream.get_ref().read_timeout().expect("read timeout"),
+            read_timeout
+        );
+    }
+
+    #[test]
+    fn tracer_port_uses_custom_read_timeout() {
+        let read_timeout = Some(Duration::from_secs(2));
+        let stream = connected_tracer_stream(read_timeout);
+
+        assert_eq!(
+            stream.get_ref().read_timeout().expect("read timeout"),
+            read_timeout
+        );
+    }
 
     // --- is_badrpc detection across all parsers ---
 

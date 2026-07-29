@@ -226,7 +226,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 
         // Step 5: connect to the tracer port.
         let host = self.peer_info.name.host();
-        connect_tracer_port(host, listen_port).await
+        connect_tracer_port(host, listen_port, recipe_cfg.limits.read_timeout).await
     }
 }
 
@@ -522,18 +522,35 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceTokioClientError> {
 async fn connect_tracer_port(
     host: &str,
     port: u16,
+    read_timeout: Option<Duration>,
 ) -> Result<TracerClient<TraceStream>, TraceTokioClientError> {
+    connect_tracer_stream(host, port, read_timeout)
+        .await
+        .map(TracerClient::new)
+}
+
+async fn connect_tracer_stream(
+    host: &str,
+    port: u16,
+    read_timeout: Option<Duration>,
+) -> Result<TraceStream, TraceTokioClientError> {
     let host = host.to_owned();
     tokio::task::spawn_blocking(move || {
         let stream = TcpStream::connect((host.as_str(), port))
             .map_err(TraceTokioClientError::TracerListen)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+        configure_read_timeout(&stream, read_timeout)
             .map_err(TraceTokioClientError::TracerListen)?;
-        Ok(TracerClient::new(BufReader::new(stream)))
+        Ok(BufReader::new(stream))
     })
     .await
     .map_err(|e| TraceTokioClientError::TracerListen(std::io::Error::other(e)))?
+}
+
+fn configure_read_timeout(
+    stream: &TcpStream,
+    read_timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(read_timeout)
 }
 
 fn node_atom(node_name: &erly_symbols::NodeName) -> Result<Atom, TraceTokioClientError> {
@@ -554,17 +571,50 @@ fn is_pid(t: &Term) -> bool {
 mod tests {
     use super::*;
 
+    async fn connected_tracer_stream(read_timeout: Option<Duration>) -> TraceStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accept = std::thread::spawn(move || listener.accept().expect("accept tracer client"));
+        let stream = connect_tracer_stream("127.0.0.1", port, read_timeout)
+            .await
+            .expect("connect tracer stream");
+        let _ = accept.join().expect("accept thread");
+        stream
+    }
+
     #[tokio::test]
     async fn tracer_port_connect_is_awaitable() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let port = listener.local_addr().expect("listener address").port();
         let accept = std::thread::spawn(move || listener.accept().expect("accept tracer client"));
 
-        let client = connect_tracer_port("127.0.0.1", port)
+        let client = connect_tracer_port("127.0.0.1", port, None)
             .await
             .expect("connect tracer port");
         drop(client);
         let _ = accept.join().expect("accept thread");
+    }
+
+    #[tokio::test]
+    async fn tracer_port_uses_default_read_timeout() {
+        let read_timeout = erly_trace_blocking::Limits::default().read_timeout;
+        let stream = connected_tracer_stream(read_timeout).await;
+
+        assert_eq!(
+            stream.get_ref().read_timeout().expect("read timeout"),
+            read_timeout
+        );
+    }
+
+    #[tokio::test]
+    async fn tracer_port_uses_custom_read_timeout() {
+        let read_timeout = Some(Duration::from_secs(2));
+        let stream = connected_tracer_stream(read_timeout).await;
+
+        assert_eq!(
+            stream.get_ref().read_timeout().expect("read timeout"),
+            read_timeout
+        );
     }
 
     // Session-level limit enforcement.

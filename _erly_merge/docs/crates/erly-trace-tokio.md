@@ -227,8 +227,8 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
 - Mock-adapter unit tests: control-plane reply shapes (tracer-setup
   RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
   and `NodeDown` paths, plus a `max_duration` limit-enforcement
-  test. Test count: 17 (12 inline in `session.rs`, 5 in
-  `tests/reply_unwrapping.rs`).
+  test and configured socket read-timeout coverage. Test count:
+  21 (16 inline in `session.rs`, 5 in `tests/reply_unwrapping.rs`).
 - No oracle file per ADR 0016 (adapter-crate oracle carve-out; wire-format
   oracle is `erly-trace-events` / `erly-etf`).
 - All five workspace gates green.

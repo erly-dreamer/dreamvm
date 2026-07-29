@@ -858,12 +858,13 @@ opportunity, but per the trust model that is out of scope.
   mid-session, post-condition trace state cleared. Uses
   `OtpFixture::start(...) -> Option` returning `None` when
   the OTP toolchain is absent; no `#[ignore]`.
-- **Inline unit tests**: `src/session.rs` (18 tests,
+- **Inline unit tests**: `src/session.rs` (20 tests,
   `is_badrpc` detection and reply parsing --
   `check_trace_pattern_reply_*`, `check_setup_reply_*`,
-  `parse_listen_port_reply_*`); `src/limits.rs` (4 tests,
-  `Limits` enforcement -- max_events, max_duration,
-  read_timeout boundary cases); `src/error.rs` (2 tests,
+  `parse_listen_port_reply_*`, configured socket read
+  timeouts); `src/limits.rs` (3 tests, `Limits` enforcement
+  for max_events, max_duration, and unbounded sessions);
+  `src/error.rs` (2 tests,
   `TraceClientError::Display` correctness).
 - **No separate oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out): the wire-format and event-shape oracles are owned by
@@ -922,16 +923,16 @@ not `Sync` (one caller per session, by design).
    composes the two and reports the friction (see
    *Speculative ergonomics*).
 5. **Per-call refresh of the tracer-port read timeout.**
-   `LimitTracker::effective_read_timeout` computes the right
-   per-`next_event` budget (capped at the remaining
-   `max_duration`), but `TraceSession` cannot apply it to the
-   underlying `TcpStream`: `TracerClient<R>` does not expose a
-   mutable handle to its reader. The wall-clock cap is still
-   enforced before each read via `check_duration`, so the
-   practical impact is one extra `read_timeout` of waiting on
-   a quiet stream after `max_duration` elapses. Resolution
-   needs an upstream `TracerClient::set_read_timeout(Duration)`
-   or `inner_mut() -> &mut R` API; the gap is bounded to one
+   Trace setup applies the recipe's configured `read_timeout`
+   to the tracer socket, but `TraceSession` cannot tighten it
+   to the remaining `max_duration` before each read:
+   `TracerClient<R>` does not expose a mutable handle to its
+   reader. The wall-clock cap is still enforced before each
+   read via `check_duration`, so the practical impact is one
+   extra `read_timeout` of waiting on a quiet stream after
+   `max_duration` elapses. Resolution needs an upstream
+   `TracerClient::set_read_timeout(Duration)` or
+   `inner_mut() -> &mut R` API; the gap is bounded to one
    extra `read_timeout` of waiting, so it waits for an
    upstream API extension rather than a local workaround.
 6. **`stop()` summary lost on cleanup error.**

@@ -110,9 +110,8 @@
 //!
 //! The session enforces the recipe's `max_events` and `max_duration`
 //! limits while the caller drives it through
-//! [`TraceTokioSession::next_event`]. The `read_timeout` field is
-//! validated with the rest of the recipe, but the tracer stream
-//! currently uses a fixed five-second socket read timeout.
+//! [`TraceTokioSession::next_event`]. The tracer stream uses the
+//! recipe's configured `read_timeout`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
