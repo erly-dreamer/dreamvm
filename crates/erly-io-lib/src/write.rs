@@ -800,12 +800,12 @@ fn write_bigint(out: &mut String, b: &BigInt) {
 fn bigint_decimal(digits: &[u8]) -> String {
     // Repeated division of the big-endian digit vector by 10.
     let mut be: Vec<u32> = digits.iter().rev().map(|&d| u32::from(d)).collect();
-    if be.iter().all(|&d| d == 0) {
+    let mut start = be.iter().position(|&d| d != 0).unwrap_or(be.len());
+    if start == be.len() {
         return "0".to_string();
     }
     let mut out = Vec::new();
-    let mut start = 0usize;
-    while be[start..].iter().any(|&d| d != 0) {
+    while start < be.len() {
         let mut rem = 0u32;
         for d in &mut be[start..] {
             let acc = rem * 256 + *d;
@@ -813,8 +813,9 @@ fn bigint_decimal(digits: &[u8]) -> String {
             rem = acc % 10;
         }
         out.push(b'0' + rem as u8);
-        // Trim leading zeros to keep the loop bounded.
-        while start + 1 < be.len() && be[start] == 0 {
+        // Trim every leading zero so `start == be.len()` terminates without
+        // rescanning the active magnitude.
+        while start < be.len() && be[start] == 0 {
             start += 1;
         }
     }
@@ -980,10 +981,26 @@ mod tests {
     use erly_etf::{NewFun, Term};
     use erly_symbols::{Atom, Pid};
 
-    use super::{PrintableRange, print_single_line, write};
+    use super::{PrintableRange, bigint_decimal, print_single_line, write};
 
     fn node() -> Atom {
         Atom::from_utf8(b"nonode@nohost").unwrap()
+    }
+
+    #[test]
+    fn bigint_decimal_handles_zero_and_redundant_high_bytes() {
+        assert_eq!(bigint_decimal(&[]), "0");
+        assert_eq!(bigint_decimal(&[0, 0, 0]), "0");
+        assert_eq!(bigint_decimal(&[1, 0, 0]), "1");
+        assert_eq!(bigint_decimal(&[0x39, 0x30, 0, 0]), "12345");
+    }
+
+    #[test]
+    fn bigint_decimal_renders_256_bit_magnitude() {
+        assert_eq!(
+            bigint_decimal(&[0xff; 32]),
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        );
     }
 
     // A local pid (creation 0) must render as OTP's three-field form

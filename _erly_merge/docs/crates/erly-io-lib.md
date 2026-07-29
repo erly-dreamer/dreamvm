@@ -163,8 +163,12 @@ entry index. Fixed-precision float mantissas preallocate their exact
 digit-and-decimal-point buffer, fill it once, and propagate rounding
 carry backwards in place; formatting is O(precision) with one
 mantissa allocation rather than rebuilding a vector per digit. No
-quadratic traversal blowups. Benchmark deferred with trigger per ADR
-0015: revisit if a caller renders large terms on a hot path.
+quadratic traversal blowups. Big-integer decimal rendering uses
+base-256 long division and advances an active-prefix index after each
+decimal digit; it does not rescan the magnitude merely to detect
+termination. The arithmetic remains quadratic with integer width.
+Benchmark deferred with trigger per ADR 0015: revisit if a caller
+renders large terms on a hot path.
 
 The public surface returns an owned `String`; it does not expose a
 caller-supplied writer. There is therefore no fallible-writer state
