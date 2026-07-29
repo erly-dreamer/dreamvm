@@ -3,6 +3,37 @@
 
 use erly_source::{ByteRange, Language, LineColumn, LineMap, SyntaxNode, parse};
 
+fn legacy_owned_kind_sequence(tree: &tree_sitter::Tree, source: &str) -> Vec<String> {
+    fn emit_gap(start: usize, end: usize, kinds: &mut Vec<String>) {
+        if start < end {
+            kinds.push("$gap".to_owned());
+        }
+    }
+
+    fn walk(node: tree_sitter::Node<'_>, kinds: &mut Vec<String>, cursor_byte: &mut usize) {
+        emit_gap(*cursor_byte, node.start_byte(), kinds);
+        kinds.push(node.kind().to_owned());
+        if node.child_count() == 0 {
+            *cursor_byte = node.end_byte();
+            return;
+        }
+
+        let mut inner_byte = node.start_byte();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            walk(child, kinds, &mut inner_byte);
+        }
+        emit_gap(inner_byte, node.end_byte(), kinds);
+        *cursor_byte = node.end_byte();
+    }
+
+    let mut kinds = Vec::new();
+    let mut cursor_byte = 0;
+    walk(tree.root_node(), &mut kinds, &mut cursor_byte);
+    emit_gap(cursor_byte, source.len(), &mut kinds);
+    kinds
+}
+
 fn smoke(language: Language, source: &str) {
     let parsed = parse(language, source);
     assert!(
@@ -113,7 +144,7 @@ fn erlang_arith_has_three_function_clauses() {
     let count = parsed
         .kind_strings
         .iter()
-        .filter(|k| k.as_str() == "function_clause")
+        .filter(|&&kind| kind == "function_clause")
         .count();
     assert_eq!(
         count, 3,
@@ -125,7 +156,7 @@ fn erlang_arith_has_three_function_clauses() {
 fn gleam_option_has_type_definition() {
     let parsed = parse(Language::Gleam, include_str!("fixtures/gleam/option.gleam"));
     // tree-sitter-gleam names the custom type declaration node "type_definition".
-    let has_type_def = parsed.kind_strings.iter().any(|k| k == "type_definition");
+    let has_type_def = parsed.kind_strings.contains(&"type_definition");
     assert!(
         has_type_def,
         "expected a 'type_definition' node in option.gleam"
@@ -214,4 +245,54 @@ fn empty_source_parses_for_each_language() {
             language
         );
     }
+}
+
+#[test]
+fn static_kind_sequence_matches_owned_representation_for_every_grammar() {
+    for (language, source) in [
+        (Language::Erlang, include_str!("fixtures/erlang/arith.erl")),
+        (Language::Elixir, include_str!("fixtures/elixir/pipe.ex")),
+        (Language::Gleam, include_str!("fixtures/gleam/option.gleam")),
+    ] {
+        let parsed = parse(language, source);
+        let legacy = legacy_owned_kind_sequence(&parsed.tree, source);
+        assert_eq!(
+            parsed.kind_strings,
+            legacy.iter().map(String::as_str).collect::<Vec<_>>(),
+            "kind sequence changed for {language:?}"
+        );
+    }
+}
+
+#[test]
+fn kind_names_and_gap_sentinel_reuse_static_storage() {
+    fn require_static(_: &'static str) {}
+
+    let source = "-module(static_kinds).\n\nfirst() -> ok.\nsecond() -> ok.\n";
+    let parsed = parse(Language::Erlang, source);
+    for &kind in &parsed.kind_strings {
+        require_static(kind);
+    }
+    assert_eq!(
+        parsed.kind_strings[0].as_ptr(),
+        parsed.tree.root_node().kind().as_ptr(),
+        "root kind should be the grammar-owned static string"
+    );
+
+    let gap_pointers: Vec<_> = parsed
+        .kind_strings
+        .iter()
+        .filter(|&&kind| kind == "$gap")
+        .map(|kind| kind.as_ptr())
+        .collect();
+    assert!(
+        gap_pointers.len() > 1,
+        "fixture should contain several gaps"
+    );
+    assert!(
+        gap_pointers
+            .iter()
+            .all(|pointer| *pointer == gap_pointers[0]),
+        "every gap should reuse one static sentinel"
+    );
 }

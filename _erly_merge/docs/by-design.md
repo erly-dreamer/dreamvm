@@ -430,6 +430,9 @@ The `$` prefix is intentional: no tree-sitter grammar node uses
 `$`-prefixed names, so there is no collision risk with any
 current or future grammar variant. Documented in the field doc on
 `ParsedSource::kind_strings` and in `docs/crates/erly-source.md`.
+The vector stores tree-sitter's grammar-owned `&'static str` names
+and a static `"$gap"` sentinel directly; gaps do not require an
+owned string allocation per occurrence.
 
 ## Why does erly-ttb have both strict `open` and `open_best_effort`?
 

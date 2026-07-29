@@ -89,12 +89,11 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Iterative fprof unwind.** `FprofAnalysis` now locates a return
-target before changing state, then charges unique frames
-rear-to-front with borrowed expected-O(1) membership. Missing
-targets reuse the original stack without clock mutation; undefined
-targets unwind heap-safely. A recursive OTP reference property,
-100,000-entry regression, oracle, and deep benchmark cover it.
+**Static source kind names.** `ParsedSource` now stores
+tree-sitter's grammar-owned `&'static str` kind names and one static
+`"$gap"` sentinel instead of allocating a `String` per CST entry.
+Exact former-owned sequences, static pointer identity, every grammar
+suite, and a 2,000-declaration multi-language benchmark cover it.
 
 ## Recent discoveries
 

@@ -19,3 +19,8 @@ tree-sitter-gleam = { workspace = true }
 rowan = { workspace = true }
 
 [dev-dependencies]
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "parse"
+harness = false

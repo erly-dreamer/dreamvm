@@ -6,10 +6,11 @@
 //! - A [`rowan::GreenNode`] whose structure mirrors the tree-sitter tree
 //!   exactly: every tree-sitter node becomes a rowan node, every leaf becomes
 //!   a rowan token.
-//! - A `Vec<String>` of raw tree-sitter `kind` strings in pre-order traversal
+//! - A `Vec<&'static str>` of raw tree-sitter `kind` strings in pre-order traversal
 //!   order, parallel to the green tree's nodes. Callers that need
 //!   grammar-level classification beyond the coarse [`SyntaxKind`] hash can
-//!   index into this vec.
+//!   index into this vec. Tree-sitter exposes node kinds as grammar-owned
+//!   static strings, so collecting the sequence does not allocate each name.
 //!
 //! # SyntaxKind
 //!
@@ -97,16 +98,16 @@ const GAP_KIND: &str = "$gap";
 pub(crate) fn build_green_tree(
     root: tree_sitter::Node<'_>,
     source: &str,
-) -> (rowan::GreenNode, Vec<String>) {
+) -> (rowan::GreenNode, Vec<&'static str>) {
     let mut builder = rowan::GreenNodeBuilder::new();
-    let mut kind_strings: Vec<String> = Vec::new();
+    let mut kind_strings: Vec<&'static str> = Vec::new();
 
     if root.child_count() == 0 && source.is_empty() {
         // Empty source: tree-sitter produces a zero-child root. Without an
         // explicit wrap, walk_node would emit only a token via builder.token,
         // leaving rowan's GreenNodeBuilder::finish to panic for lack of a root.
         let kind = SyntaxKind(hash_kind(root.kind()));
-        kind_strings.push(root.kind().to_owned());
+        kind_strings.push(root.kind());
         builder.start_node(kind.into());
         builder.finish_node();
     } else {
@@ -136,7 +137,7 @@ fn walk_node(
     node: tree_sitter::Node<'_>,
     source: &str,
     builder: &mut rowan::GreenNodeBuilder<'static>,
-    kind_strings: &mut Vec<String>,
+    kind_strings: &mut Vec<&'static str>,
     cursor_byte: &mut usize,
 ) {
     // Fill any gap between the end of the previous sibling (or parent start)
@@ -150,7 +151,7 @@ fn walk_node(
     );
 
     let kind = SyntaxKind(hash_kind(node.kind()));
-    kind_strings.push(node.kind().to_owned());
+    kind_strings.push(node.kind());
 
     if node.child_count() == 0 {
         // Leaf token: emit as a rowan token and advance the cursor.
@@ -188,13 +189,13 @@ fn emit_gap(
     end: usize,
     source: &str,
     builder: &mut rowan::GreenNodeBuilder<'static>,
-    kind_strings: &mut Vec<String>,
+    kind_strings: &mut Vec<&'static str>,
 ) {
     if start < end {
         let text = &source[start..end];
         let kind = SyntaxKind(hash_kind(GAP_KIND));
         builder.token(kind.into(), text);
-        kind_strings.push(GAP_KIND.to_owned());
+        kind_strings.push(GAP_KIND);
     }
 }
 

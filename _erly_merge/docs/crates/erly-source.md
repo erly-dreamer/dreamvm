@@ -118,7 +118,9 @@ pub struct ParsedSource {
     /// assigned to any tree-sitter node (whitespace, comments
     /// outside named nodes). Filter these if you want only
     /// grammar node kinds.
-    pub kind_strings: Vec<String>,
+    /// Grammar-owned static kind names in CST traversal order.
+    /// No per-node string allocation.
+    pub kind_strings: Vec<&'static str>,
     /// Parse errors recovered from `ERROR` and `MISSING` nodes.
     /// Empty for clean input.
     pub errors: Vec<ParseError>,
@@ -303,12 +305,16 @@ hardening per ADR's foundation-tier trust posture.
   file; under 50 milliseconds on a 10kLoC file. Tree-sitter is
   the dominant cost; rowan green-tree construction is linear in
   node count.
+- Kind-name collection stores tree-sitter's grammar-owned
+  `&'static str` values and one static `"$gap"` sentinel directly.
+  It allocates the traversal Vec, but not one owned string per CST
+  node or gap.
 - Error collection follows tree-sitter's `has_error` summary bit
   and skips clean subtrees. Clean inputs therefore do not incur a
   second full-tree walk just to prove that no recovery nodes exist.
-- Benchmarks: not earned at v0.1. Same posture as the phase-7.5
-  view crates: measurement comes when a caller surfaces a
-  workload the budget needs to be defended against.
+- `benches/parse.rs` covers 2,000-declaration Erlang, Elixir,
+  and Gleam inputs so CST allocation changes have a realistic
+  multi-language measurement.
 
 ## Test strategy
 
@@ -321,6 +327,12 @@ hardening per ADR's foundation-tier trust posture.
   for every fixture.
 - **Determinism property tests.** `parse(lang, src) == parse(lang,
   src)` for every fixture.
+- **Kind storage tests.** Exact static-vs-former-owned kind
+  sequences for representative Erlang, Elixir, and Gleam fixtures;
+  compile-time `'static` acceptance, grammar root pointer identity,
+  and repeated-gap sentinel pointer identity.
+- **Criterion benchmark.** `benches/parse.rs` parses synthetic
+  2,000-declaration source files for all three grammars.
 - **Safety tests** (`tests/error_snippet.rs`, 3 tests):
   `ParseError::message` safe truncation at UTF-8 codepoint
   boundaries -- covers the multi-byte character near the 40-byte

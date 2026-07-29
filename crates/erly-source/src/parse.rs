@@ -42,11 +42,13 @@ pub struct ParsedSource {
     /// Tree-sitter `kind` strings in pre-order traversal order, parallel to
     /// the green tree's nodes. Callers that want grammar-level classification
     /// beyond [`crate::SyntaxKind`]'s opaque hash can match on these strings.
+    /// Tree-sitter owns these names as static grammar data, so the vector
+    /// stores them directly without allocating one string per node.
     ///
     /// Synthetic `"$gap"` entries appear for source bytes not assigned to any
     /// tree-sitter node (whitespace, comments outside named nodes). Filter
     /// these if you want only grammar node kinds.
-    pub kind_strings: Vec<String>,
+    pub kind_strings: Vec<&'static str>,
     /// Parse errors recovered from `ERROR` and `MISSING` nodes. Empty for
     /// syntactically clean input.
     pub errors: Vec<ParseError>,
